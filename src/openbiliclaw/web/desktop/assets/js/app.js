@@ -10968,7 +10968,7 @@ ${cardFeedbackBarHtml()}`;
     const LLM_PROVIDER_DEFAULTS = {
       siliconflow_free: { model: "Qwen/Qwen3-8B", base_url: "" },
       openai: { model: "gpt-5-nano", base_url: "" },
-      claude: { model: "claude-sonnet-4-20250514", base_url: "" },
+      claude: { model: "claude-sonnet-5-5", base_url: "" },
       gemini: { model: "gemini-2.5-flash", base_url: "" },
       deepseek: { model: "deepseek-v4-flash", base_url: "https://api.deepseek.com" },
       openrouter: { model: "openai/gpt-4o-mini", base_url: "https://openrouter.ai/api/v1" },
