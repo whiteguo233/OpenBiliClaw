@@ -909,6 +909,7 @@ inspiration_search_enabled = true
 # serply_api_key 后则直连 HTTP API。
 # 可选加入 "parallel"：匿名 Parallel Search MCP grounding，无需 API Key；默认链不变。
 # 可选加入 "keenable"：Keenable 搜索 API 匿名免费 grounding，无需 API Key；默认链不变。
+# 可选加入 "tapline"：Tapline Brave 网页搜索 grounding，需要 tapline_api_key；默认链不变。
 inspiration_search_backends = ["local_cache", "platform_sources", "bing_rss", "exa", "you", "serply"]
 # Exa / You.com / Serply 直连 API Key（可选）。填写后走 Python 直连 HTTP API，
 # 不再依赖本机 mcporter CLI；留空时回退到 mcporter（若已安装，Serply 无 mcporter
@@ -918,9 +919,12 @@ inspiration_search_backends = ["local_cache", "platform_sources", "bing_rss", "e
 # Serply: https://serply.io（文档 https://serply.io/docs）→ X-Api-Key
 # Keenable 只使用免费匿名端点（https://api.keenable.ai/v1/search/public，
 #   带 X-Keenable-Title 标识调用方），没有 API Key 配置项。
+# Tapline: https://tapline.sh（文档 https://api.tapline.sh/openapi.json）→ X-API-Key；
+#   留空时读取环境变量 TAPLINE_API_KEY，两者都为空即跳过该后端。
 exa_api_key = ""
 you_api_key = ""
 serply_api_key = ""
+tapline_api_key = ""
 # 实验开关：开启且 inspiration provider 可用时，跳过旧 merged keyword planner，
 # 每轮 due 平台只用 inspiration flow 产词。
 inspiration_replace_merged_keywords = false
