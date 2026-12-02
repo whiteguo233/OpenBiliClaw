@@ -324,7 +324,7 @@ user chooses an OpenAI-compatible gateway / preset path.
 | 2. **★ 中转站 / OpenAI 协议兼容服务** ★第二推荐 | 选 preset 后自动填 | **国内买中转站 / OneAPI Key 的人走这个**;也覆盖 Kimi / MiniMax / 通义 / 智谱 / 商汤日日新 / Yi 官方 + Azure / vLLM / LMStudio | 看服务 | 看服务(日日新 / 智谱 GLM-4.7-Flash 有免费额度) |
 | 3. **OpenAI 官方** | `gpt-5-nano`(最便宜的 GPT-5;可选 gpt-5.4-nano / -mini / gpt-5.5 旗舰) | 已有 sk- 开头 Key | ✅ 需要 | $0.05/M(nano) ~ $30/M(5.5-pro) |
 | 4. **Gemini 官方** | `gemini-2.5-flash`(稳定;可选 gemini-3-flash-preview / gemini-3.1-pro-preview 旗舰 Public Preview 需付费项目) | Google AI Studio 申请 Key | ✅ 需要 | 免费档每天 1500 次 |
-| 5. **Claude 官方** | `claude-sonnet-4-6`(1M ctx;可选 claude-haiku-4-5 便宜 / claude-opus-4-7 旗舰) | Anthropic console | ✅ 需要 | $3-$75/M,按 token,质量高 |
+| 5. **Claude 官方** | `claude-sonnet-5-5`(1M ctx;可选 claude-haiku-5-5 便宜 / claude-opus-5-5 旗舰) | Anthropic console | ✅ 需要 | $2-$75/M,按 token,质量高 |
 | 6. **OpenRouter** | `openai/gpt-5-nano`(格式 `<vendor>/<model>`) | 一个 Key 跑多家 | ✅ 需要 | 按调用计费 |
 | 7. **OrcaRouter** | `openai/gpt-4o`(格式 `<vendor>/<model>`) | 一个 Key 跑 150+ 模型 / 网关级零信任安全 | ✅ 需要 | 按调用计费 |
 | 8. **Requesty** | `openai/gpt-4o-mini`(格式 `<vendor>/<model>`) | 一个 Key 跑多家模型 | ✅ 需要 | 按调用计费 |
