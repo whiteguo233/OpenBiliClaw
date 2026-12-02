@@ -1,5 +1,7 @@
 # YouTube 模块
 
+聊天工具打开 YouTube 视频时，`get_public_video_metadata(video_id)` 从公开视频的 oEmbed 接口取得标题和作者，返回原链接并注明字幕与视频正文缺失。
+
 ## 概述
 
 YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBiliClaw 画像链路，并在 discovery 阶段把 YouTube 视频作为候选供给。当前有四类入口：

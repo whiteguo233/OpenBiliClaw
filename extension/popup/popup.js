@@ -599,6 +599,7 @@ const backendConnectionCoordinator = createBackendConnectionCoordinator({
     const wasOnline = state.online;
     state.online = status !== "offline";
     setStatus(status);
+    updateChatAvailability();
     if (status === "offline") {
       offlineBackendPoller?.start();
       return;
@@ -6395,7 +6396,7 @@ async function switchPopupChatSession(sessionId) {
   lastChatHistorySignature = null;
   elements.chatMessages?.replaceChildren();
   dialogueTurnsById.clear();
-  elements.chatSendButton.disabled = false;
+  updateChatAvailability();
   elements.chatSendButton.textContent = "发出去";
   setChatSubtab("chat");
   await hydrateChatHistory();
@@ -9096,6 +9097,16 @@ function bindDialogueConfirmations() {
   renderDialogueContextBar();
 }
 
+const submittingChatSessions = new Set();
+
+function updateChatAvailability() {
+  const notice = document.getElementById("chatOfflineNotice");
+  if (notice) notice.hidden = state.online;
+  if (elements.chatSendButton) {
+    elements.chatSendButton.disabled = !state.online || submittingChatSessions.has(popupChatSessionId);
+  }
+}
+
 function bindChat() {
   if (
     !(elements.chatForm instanceof HTMLFormElement) ||
@@ -9104,6 +9115,12 @@ function bindChat() {
   ) {
     return;
   }
+
+  updateChatAvailability();
+  document.getElementById("chatRetryConnection")?.addEventListener("click", async () => {
+    if (await checkBackendStatus()) backendConnectionCoordinator.markHttpReachable();
+    else backendConnectionCoordinator.markOffline();
+  });
 
   // ── Rotating placeholder hints ──
   function rotatePlaceholder() {
@@ -9178,7 +9195,8 @@ function bindChat() {
     appendChatMessage("你", message, { turnId, part: "user" });
     const thinkingPlaceholder = appendChatThinkingPlaceholder(turnId);
     elements.chatInput.value = "";
-    elements.chatSendButton.disabled = true;
+    submittingChatSessions.add(sessionId);
+    updateChatAvailability();
     elements.chatSendButton.textContent = "发送中...";
     setChatStatus(getSubmissionProgressMessage("chat", "waiting_reply"), "info");
     clearSlowStatusTimer();
@@ -9238,9 +9256,10 @@ function bindChat() {
       setChatStatus(contextErrorMessage(error), "error");
       setHint(contextErrorMessage(error), "error");
     } finally {
+      submittingChatSessions.delete(sessionId);
       if (sessionId === popupChatSessionId) {
         clearSlowStatusTimer();
-        elements.chatSendButton.disabled = false;
+        updateChatAvailability();
         elements.chatSendButton.textContent = "发出去";
       }
     }

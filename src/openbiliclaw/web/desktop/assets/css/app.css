@@ -1248,6 +1248,7 @@
     .chat-markdown code { padding: 0.08em 0.28em; border-radius: 4px; background: var(--bg); font-size: 0.92em; }
     .chat-markdown pre code { padding: 0; background: transparent; }
     .chat-markdown a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+    .chat-markdown a[target="_blank"]::after { content: "↗"; margin-inline-start: .15em; font-size: .75em; }
     .chat-input { display: grid; grid-template-columns: 1fr auto; gap: var(--space-2); position: sticky; bottom: 0; background: var(--bg); padding-top: var(--space-3); }
     .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); min-width: 0; }
     /* English tab labels are wider than Chinese; let columns size to content
@@ -2490,10 +2491,10 @@
 .agent-process { width: min(100%, 760px); justify-self: start; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: color-mix(in oklab, var(--surface), var(--bg) 30%); padding: 6px 10px; font-size: var(--text-sm); }
 .agent-process > summary.agent-process-summary { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: var(--text-xs); font-weight: 750; cursor: pointer; list-style: none; padding: 3px 0; }
 .agent-process > summary.agent-process-summary::-webkit-details-marker { display: none; }
-.agent-process > summary.agent-process-summary::after { content: "▸"; margin-left: auto; color: var(--muted); transition: transform var(--motion-fast) var(--ease-standard); }
-.agent-process[open] > summary.agent-process-summary::after { transform: rotate(90deg); }
+.agent-process > summary.agent-process-summary::before { content: "▸"; color: var(--muted); transition: transform var(--motion-fast) var(--ease-standard); }
+.agent-process[open] > summary.agent-process-summary::before { transform: rotate(90deg); }
 .agent-process.is-live > summary.agent-process-summary { cursor: default; color: var(--accent); }
-.agent-process.is-live > summary.agent-process-summary::after { content: ""; }
+.agent-process.is-live > summary.agent-process-summary::before { content: ""; }
 .agent-process-steps { display: grid; gap: 8px; margin: 8px 0 2px; padding-left: 18px; }
 .agent-step { display: grid; gap: 6px; }
 .agent-step::marker { color: var(--muted); font-size: var(--text-xs); }

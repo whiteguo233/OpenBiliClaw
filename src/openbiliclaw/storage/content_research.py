@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
@@ -63,8 +64,12 @@ def find_content(
             WHERE (:platform='' OR platform=:platform)
               AND (:url='' OR url=:url OR (url='' AND platform='bilibili'
                        AND :url='https://www.bilibili.com/video/' || substr(item_key,10)))
-              AND (:query='' OR instr(lower(title || char(10) || author || char(10) ||
-                  description || char(10) || body || char(10) || tags), lower(:query)) > 0)
+              AND (:query='' OR NOT EXISTS (
+                  SELECT 1 FROM json_each(:terms) term
+                  WHERE instr(lower(title || char(10) || author || char(10) ||
+                              description || char(10) || body || char(10) || tags),
+                              lower(term.value)) = 0
+              ))
         )
         SELECT item_key, platform, title, author, url, material,
                substr(text, :offset+1, :chars) AS content, length(text) AS length
@@ -76,6 +81,7 @@ def find_content(
             {
                 "scope": scope,
                 "query": query,
+                "terms": json.dumps(query.split(), ensure_ascii=False),
                 "platform": platform,
                 "after": after,
                 "key": item_key,

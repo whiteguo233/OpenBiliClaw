@@ -2754,6 +2754,9 @@ class RuntimeContext:
             research_backends=chat_platform_backends(
                 research_native_backends, new_config, self.database, self.presence, self.event_hub
             ),
+            research_github=new_github_client,
+            research_bangumi=new_bangumi_client,
+            research_v2ex=new_v2ex_client,
             research_bilibili=new_bilibili_client
             if getattr(getattr(new_config.sources, "bilibili", None), "enabled", True)
             else None,

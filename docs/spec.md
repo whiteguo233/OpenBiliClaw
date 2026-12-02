@@ -510,7 +510,7 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
   chat agent loop (「聊一聊」) → POST /api/chat/agent/stream → API-owned durable producer
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
-                   → content research tools: local collections/cache/candidates ↔ enabled platform searches ↔ original text/subtitles
+                   → content research tools: paged collections/cache/candidates ↔ platform searches → stable URL → README / metadata / description / body / subtitles
                  → public web search / URL reader; note CAS writes / approval-gated deletes
                  → raw user intent + ToolTextGuard(delta/final) + explicit named-call evidence
                  → missing evidence / protocol-only reply → one corrective attempt

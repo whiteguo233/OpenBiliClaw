@@ -18079,9 +18079,8 @@ def create_app(
             None,
         )
         scheduler_cfg = getattr(getattr(ctx, "config", None), "scheduler", None)
-        background_tasks_enabled = bool(getattr(xhs_cfg, "enabled", False)) and bool(
-            getattr(scheduler_cfg, "enabled", True)
-        )
+        source_enabled = bool(getattr(xhs_cfg, "enabled", False))
+        scheduler_enabled = bool(getattr(scheduler_cfg, "enabled", True))
         _cancel_disabled_source_incremental_tasks("xhs")
 
         if _xhs_task_queue is not None:
@@ -18100,7 +18099,7 @@ def create_app(
         # tasks that were already pending before the config hot-reload. Keep
         # them pending so re-enabling can resume rather than silently discard
         # user-planned work. Explicit native-save jobs above remain available.
-        if not background_tasks_enabled:
+        if not source_enabled:
             return Response(status_code=204)
 
         # 204 No Content responses MUST NOT carry a body (RFC 7230).
@@ -18120,6 +18119,7 @@ def create_app(
             task_interval_seconds = 1200
         task = _xhs_task_queue.next_pending(
             only_ids=_init_owned_ids_filter(),
+            chat_search_only=not scheduler_enabled,
             min_interval_seconds=task_interval_seconds,
         )
         if task is None:

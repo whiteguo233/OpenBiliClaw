@@ -26,7 +26,7 @@ function harness({ switchDuringCreate = false, dropStream = false } = {}) {
   const elements = { chatForm: new Element(), chatInput: new Element(), chatSendButton: new Element() };
   const context = vm.createContext({
     HTMLFormElement: Element, HTMLTextAreaElement: Element, HTMLButtonElement: Element,
-    elements, state: { online: true }, popupPersonaSaving: new Set(), popupChatSessionId: "a",
+    elements, document: { getElementById() { return null; } }, submittingChatSessions: new Set(), state: { online: true }, popupPersonaSaving: new Set(), popupChatSessionId: "a",
     popupStreamingTurnIds: new Set(), activeChatPolls: new Map(), agentLoopAvailable: true,
     CHAT_SESSION: "popup", CHAT_POLL_INTERVAL_MS: 1200, CHAT_POLL_DEADLINE_MS: 180000,
     chatPlaceholderTimer: null, retainedChatDraft: "", dialogueContextSelection: null,
@@ -52,7 +52,7 @@ function harness({ switchDuringCreate = false, dropStream = false } = {}) {
       clearTimeout(id: number) { timers.delete(id); },
     },
   });
-  for (const name of ["pollChatTurnUntilSettled", "bindChat"]) vm.runInContext(popupFunction(name), context);
+  for (const name of ["updateChatAvailability", "pollChatTurnUntilSettled", "bindChat"]) vm.runInContext(popupFunction(name), context);
   context.bindChat();
   return {
     context, turn, calls, timers,
@@ -83,4 +83,18 @@ test("after a dropped stream popup polls the durable result instead of running t
   await [...h.timers.values()][0]();
   assert.deepEqual(h.calls, ["create", "agent-stream", "get"]);
   assert.equal(h.context.activeChatPolls.size, 0);
+});
+
+test("offline chat disables sending and shows the reconnect notice", () => {
+  const { context } = harness();
+  const notice = { hidden: true };
+  context.document.getElementById = (id: string) => id === "chatOfflineNotice" ? notice : null;
+  context.state.online = false;
+  context.updateChatAvailability();
+  assert.equal(notice.hidden, false);
+  assert.equal(context.elements.chatSendButton.disabled, true);
+  context.state.online = true;
+  context.updateChatAvailability();
+  assert.equal(notice.hidden, true);
+  assert.equal(context.elements.chatSendButton.disabled, false);
 });

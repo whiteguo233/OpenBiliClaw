@@ -56,8 +56,12 @@ class ExtensionResearchSearch:
             raise ResearchSourceError(f"{self.platform} 浏览器扩展未连接")
         queue_cls, field, event = _QUEUES[self.platform]
         queue = queue_cls(self.database)
-        if isinstance(queue, XhsTaskQueue) and queue.cooldown_remaining_seconds():
-            raise ResearchSourceError("小红书正在冷却")
+        if isinstance(queue, XhsTaskQueue):
+            if queue.cooldown_remaining_seconds():
+                raise ResearchSourceError("小红书正在冷却")
+            delay = int(queue.runtime_state().get("next_claim_delay_seconds", 0) or 0)
+            if delay:
+                raise ResearchSourceError(f"小红书检索间隔尚余 {delay} 秒，请稍后重试")
         if isinstance(queue, DyTaskQueue) and queue.discovery_retry_at():
             raise ResearchSourceError("抖音正在冷却")
         payload: dict[str, Any] = {
@@ -76,8 +80,23 @@ class ExtensionResearchSearch:
                 await self.hub.publish({"type": event, "source": "chat_research"})
             while True:
                 task = queue.get(task_id)
-                if not task or task["status"] == "failed":
-                    raise ResearchSourceError(f"{self.platform} 扩展搜索失败")
+                if not task:
+                    raise ResearchSourceError(f"{self.platform} 扩展任务不存在")
+                if task["status"] == "failed":
+                    reason = str(parse_task_result(task["result_json"]).get("error", ""))
+                    if reason.endswith("login_required"):
+                        detail = "平台要求登录"
+                    elif reason.endswith("access_blocked"):
+                        detail = "站点拦截了当前访问"
+                    elif reason in {"captcha_required", "verification_required"}:
+                        detail = "平台要求人工验证"
+                    elif reason == "xhs_empty_result":
+                        detail = "搜索页未返回可核验的笔记"
+                    elif reason == "sendMessage_failed":
+                        detail = "扩展未能连接到平台页面"
+                    else:
+                        detail = "扩展搜索失败"
+                    raise ResearchSourceError(f"{self.platform} {detail}")
                 if task["status"] == "completed":
                     result = parse_task_result(task["result_json"])
                     break

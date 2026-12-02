@@ -48,7 +48,10 @@
     return escapeHtml(value).replace(/\n/g, "<br>");
   }
 
-  const DISCOVERY_TOOL_LABELS = {
+  const TOOL_LABELS = {
+    search_local_content: "查找本地资料",
+    search_platform_content: "搜索平台内容",
+    read_content: "阅读原文",
     prepare_discovery_source: "准备内容来源",
     trial_discovery_source: "试跑内容来源",
     activate_discovery_source: "启用内容来源",
@@ -56,17 +59,34 @@
   };
 
   function toolDisplayName(name) {
-    return DISCOVERY_TOOL_LABELS[name] || String(name || "操作");
+    return TOOL_LABELS[name] || String(name || "操作");
   }
 
   function toolSummary(name, summary) {
     const value = String(summary || "");
     // Human-authored backend summaries may carry the exact source and change.
     // Only replace technical fallback summaries; full arguments stay in details.
-    if (DISCOVERY_TOOL_LABELS[name] && (!value || value === name || value.startsWith(`${name}(`))) {
+    if (TOOL_LABELS[name] && (!value || value === name || value.startsWith(`${name}(`))) {
       return toolDisplayName(name);
     }
     return value || `${name}()`;
+  }
+
+  function researchResultDetail(name, result, ok) {
+    if (!ok || !["search_local_content", "search_platform_content", "read_content"].includes(name)) return "";
+    try {
+      const page = JSON.parse(result);
+      if (name === "read_content") {
+        const types = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", readme: "README", body: "正文", web_text: "网页正文" };
+        const kind = types[page.material];
+        if (!kind) return "";
+        const title = String(page.title || "").slice(0, 80);
+        return " · " + kind + (title ? " · " + title : "");
+      }
+      return Array.isArray(page.items) ? ` · 本批 ${page.items.length} 条` : "";
+    } catch {
+      return "";
+    }
   }
 
   // ── SSE parsing ──────────────────────────────────────────────
@@ -622,7 +642,7 @@
 
   function renderToolItemMarkup(item, { compact = false } = {}) {
     const statusIcon = item.status === "ok" ? "✓" : item.status === "failed" ? "✗" : "…";
-    const summary = toolSummary(item.name, item.summary);
+    const summary = toolSummary(item.name, item.summary) + researchResultDetail(item.name, item.result, item.status === "ok");
     const detail = [
       '<div class="agent-tool-detail">',
       renderJsonBlock(item.arguments),
@@ -784,6 +804,7 @@
 
   global.OpenBiliClawAgentChat = {
     escapeHtml,
+    researchResultDetail,
     toolDisplayName,
     toolSummary,
     createAgentSseParser,

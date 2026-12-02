@@ -42,7 +42,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 | M2 SSE 流式接线 | ✅ | 新端点 `POST /api/chat/agent/stream` 真流式转发 `AgentEvent`；`SocraticDialogue.stream_agent_reply()` 复用 persona prompt / 历史 / 学习队列；除 `delta` 外的 loop 事件随 turn 落 `payload.agent_events`；旧 `/api/chat` 与 `/api/chat/stream` 保持共存 |
 | M2.5 token 级流式（issue #83） | ✅ | `LLMProvider.stream_complete()` / `stream_complete_with_tools()`（基类一次性回退，OpenAI 系 chat-completions flavor 真流式）→ `LLMService.stream_complete_with_native_tools()` / `stream_socratic_dialogue()` → `AgentLoop` 每跳产出 `delta` 事件（工具调用阶段内容同样逐 token 流出，该跳若带 tool_calls 则由 `thinking` 全文接管）→ SSE `delta` 事件（不落 `agent_events`）；`SocraticDialogue.respond_stream()` 让 legacy `/api/chat/stream` 与 CLI `chat` 在无工具配置下逐 token 输出（工具回合保持一次性最终回复）；registry 流式链只在**首个 delta 之前**允许 fallback（已吐字后失败直接上抛，避免重复文本） |
 | M3 扩展工具集（含 Web probe 共 18 个） | ✅ | 见下文「v1 标准工具集」：`AgentToolContext` + `build_agent_tool_registry()` 总装，read / soft_write / hard_write 三级权限，handler 全部防御性降级 |
-| 多平台内容研究 | ✅ | 默认口味伙伴在当前回合组合本地检索、平台搜索、原文阅读和按引用追问；[用户场景](../plans/2026-12-03-chat-content-research-spec.md) |
+| 多平台内容研究 | ✅ | 明确要求列全时跟随游标，要求打开第一条或逐条打开时按实际 URL 调用阅读工具，两者共用回合步数预算。空页会保留实际平台筛选。跟进有序清单时复核对应原链接，逐字引用直接使用读取结果。明确询问材料层级时补上实际取得的简介、标题等。用户点名 owner/repo 并要求对照本地与线上材料时，读对应的本地身份与原仓库链接，都会出现在工具轨迹中。默认口味伙伴在当前回合组合本地检索、平台搜索、原文阅读和按引用追问；[用户场景](../plans/2026-12-03-chat-content-research-spec.md) |
 | 公开网页与聊天笔记 | ✅ | search_web/read_webpage 按需联网并保留来源；agent_notes 可检索、CAS 更正和审批删除，后续聊天按权限注入有界引用 |
 | 对话收敛 | ✅ | 所有角色共享需求优先规则；口味探寻师只在用户主动探索时访谈，信息够用即总结，连续两轮提问后先收敛。详见下文 Skill 体系 |
 | 会话聊天风格 | ✅ | 六种表达模板独立于功能角色；会话持久化、发送时冻结，三端选择与示例预览，工具权限保持 |
@@ -239,7 +239,7 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 | `read_memory` | read | 记忆五层/core 摘要；layer=agent_notes 按 key/keyword 检索明确保存的笔记，offset 分页；精确查询保留完整 layer/key/value，转义导致过长时改用原文输出 |
 | `search_local_content(query?, scope?, platform?, after?, limit?)` | read | scope 为 collected / favorite / watch_later；返回稳定 item_key、链接、材料深度、has_more 与 next_after。query 是字面过滤；列全可用空 query 枚举。 |
 | `search_platform_content(platform, query, limit?)` | read | 在工具说明所列的已启用平台查一次，返回原始 URL 与搜索摘要，区分不支持、离线、冷却、限额及空结果。浏览器侧使用现有队列及每日额度；单次调用有等待上限。 |
-| `read_content(item_key 或 url, scope?, offset?, chars?)` | read | 本地按身份分段读取；指定 scope 和 URL 可在本地按原链接复核。仅传 URL 时读取公开静态网页，B 站视频读取指定分集（默认 P1）的可用字幕或简介。用 next_offset 续读。 |
+| `read_content(item_key 或 url, scope?, offset?, chars?)` | read | 本地按身份分段读取；指定 scope 和 URL 可在本地按原链接复核。仅传 URL 时可读取公开网页，B 站指定分集的字幕或简介，GitHub 公开 README，Bangumi 简介，V2EX 帖子正文，或 YouTube 标题与作者。用 next_offset 续读。 |
 | `search_web` | read | 按公开 query 搜索网页，返回标题、完整 URL、摘要与来源，失败不伪装成无结果 |
 | `read_webpage` | read | 阅读 HTTP(S) 公开 HTML/文本，逐跳校验并绑定公开 IP，返回最终 URL、标题、正文和截断状态 |
 | `search_history` | read | 历史对话（`chat_turns` 新增 `Database.search_chat_turns()`）+ 行为事件（`query_events`）关键词/时间范围检索 |

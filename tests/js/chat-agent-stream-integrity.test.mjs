@@ -58,7 +58,7 @@ for (const [surface, api] of [["mobile", mobile], ["popup", popup]]) {
 
 test("desktop: EOF before done cannot finalize the agent stream", async () => {
   const context = vm.createContext({
-    chatAgentCore: desktopCore, TextDecoder,
+    chatAgentCore: desktopCore, TextDecoder, withBearer: headers => headers,
     fetch: streamFetch([frame("final", { text: "尚未持久化的答复" })]),
     getApiBase: () => "/api", DEFAULT_API_BASE: "/api",
     ENDPOINTS: { chatAgentStream: "/chat/agent/stream" }, SHARED_CHAT_SESSION: "popup",
@@ -68,4 +68,12 @@ test("desktop: EOF before done cannot finalize the agent stream", async () => {
   await assert.rejects(context.streamAgentChatTurn({
     turnId: "t1", message: "你好", live: { finished: false },
   }), /中断/);
+});
+
+test("research progress shows plain labels and counts empty result pages", () => {
+  const chat = globalThis.OpenBiliClawAgentChat;
+  assert.equal(chat.toolSummary("search_local_content", "search_local_content(query)"), "查找本地资料");
+  assert.equal(chat.researchResultDetail("search_platform_content", '{"items":[]}', true), " · 本批 0 条");
+  assert.equal(chat.researchResultDetail("read_content", '{"items":[]}', true), "");
+  assert.equal(chat.researchResultDetail("read_content", '{"material":"metadata","title":"Blender"}', true), " · 元数据 · Blender");
 });

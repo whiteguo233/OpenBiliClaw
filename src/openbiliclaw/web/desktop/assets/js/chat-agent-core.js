@@ -317,7 +317,9 @@
       : call.approval
         ? "is-pending"
         : "is-running";
-    const summary = global.OpenBiliClawAgentChat?.toolSummary(call.toolName, call.summary) || call.summary;
+    const label = global.OpenBiliClawAgentChat?.toolSummary(call.toolName, call.summary) || call.summary;
+    const detail = global.OpenBiliClawAgentChat?.researchResultDetail?.(call.toolName, call.result?.text, call.result?.ok) || "";
+    const summary = label + detail;
     return `<span class="agent-tool-dot ${dotClass}" aria-hidden="true"></span><span class="agent-tool-summary">${escapeHtml(summary)}</span>`;
   }
 
@@ -414,9 +416,10 @@
     const errorNote = model.errorText
       ? `<p class="agent-process-error" role="alert">${escapeHtml(model.errorText)}</p>`
       : "";
+    const statusLabel = model.errorText ? "出错" : model.stepLimitText ? "已达步数上限" : model.finalText ? "已完成" : "";
     const summaryLabel = live
       ? `进行中…（${count} 步）`
-      : `过程（${count} 步）`;
+      : `过程（${count} 步）` + (statusLabel ? ` · ${statusLabel}` : "");
     const tag = live ? "div" : "details";
     const openAttr = live || options.expanded ? " open" : "";
     return `<${tag} class="agent-process${live ? " is-live" : ""}"${tag === "details" ? openAttr : ""}><summary class="agent-process-summary"><span class="agent-process-icon" aria-hidden="true">${live ? "⏳" : "⚙️"}</span>${escapeHtml(summaryLabel)}</summary><ol class="agent-process-steps">${rows}</ol>${limitNote}${errorNote}</${tag}>`;

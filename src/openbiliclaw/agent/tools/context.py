@@ -58,6 +58,9 @@ class AgentToolContext:
     config_update_hook: Any = None
     research_backends: tuple[PlatformSearchBackend, ...] = ()
     research_bilibili: Any = None
+    research_github: Any = None
+    research_bangumi: Any = None
+    research_v2ex: Any = None
 
 
 def build_agent_tool_registry(ctx: AgentToolContext) -> ToolRegistry:

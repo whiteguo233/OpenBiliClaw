@@ -3844,6 +3844,8 @@
     .chat-markdown code { padding: 0.08em 0.28em; border-radius: 4px; background: rgba(229, 237, 248, 0.72); font-size: 0.92em; }
     .chat-markdown pre code { padding: 0; background: transparent; }
     .chat-markdown a { color: var(--brand-strong); text-decoration: underline; text-underline-offset: 2px; }
+    .chat-markdown a[target="_blank"]::after { content: " ↗"; font-size: .78em; }
+    .chat-markdown a[data-citation-host]::after { content: " ↗ " attr(data-citation-host); overflow-wrap: anywhere; }
 
     .chat-thinking-content {
       display: inline-flex;
@@ -7037,6 +7039,7 @@
           </details>
           <div id="chatSubpanelChat" class="chat-subpanel">
             <div id="chatMessages" class="chat-messages" role="region" aria-label="口味对话记录" tabindex="0"></div>
+            <div id="chatOfflineNotice" class="chat-status" role="status" hidden>后端未连接。草稿可以继续编辑。 <button id="chatRetryConnection" type="button" class="action-button">重新连接</button></div>
             <form id="chatForm" class="chat-form">
               <details class="chat-source-guide">
                 <summary>添加来源 · 说明与示例</summary>
@@ -7053,7 +7056,7 @@
                   <span class="chat-input-label">写点你的想法和口味</span>
                   <textarea id="chatInput" class="chat-input" rows="2" placeholder="说说你最近怎么想——你是什么样的人、怎么想、喜欢什么、讨厌什么，为什么会停下来，都可以直接说。"></textarea>
                 </label>
-                <button id="chatSendButton" class="action-button action-primary chat-send-button" type="submit">发出去</button>
+                <button id="chatSendButton" disabled class="action-button action-primary chat-send-button" type="submit">发出去</button>
               </div>
               <p id="chatStatus" class="chat-status" aria-live="polite"></p>
             </form>

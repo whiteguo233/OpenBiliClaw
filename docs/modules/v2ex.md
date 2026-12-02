@@ -1,5 +1,7 @@
 # V2EX 来源模块
 
+聊天读取公开 Topic 原链接时，按 `/t/{id}` 调用既有 `get_topic`，按返回数据区分帖子正文和标题。
+
 ## 当前状态
 
 V2EX 已接入公开 discovery、可选 PAT、浏览器只读 bootstrap 和 guided init 主链：

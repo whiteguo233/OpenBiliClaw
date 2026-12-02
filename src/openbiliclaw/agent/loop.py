@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openbiliclaw.llm.base import LLMResponseError
 
+from .research_followups import ResearchFollowups
 from .research_scope import collection_scope, restrict_collection_tools
 from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_text
 from .tools.registry import tool_user_message, validate_tool_arguments
@@ -240,6 +241,7 @@ class AgentLoop:
         user_message: str,
         original_user_message: str | None = None,
         saved_scope: str = "",
+        reference_url: str = "",
         history: list[dict[str, str]] | None = None,
         tools: ToolRegistry | None = None,
         approval_context: Mapping[str, str] | None = None,
@@ -275,6 +277,9 @@ class AgentLoop:
         tool_names = {str(schema["function"]["name"]) for schema in tool_schemas}
         preserve_tool_text = preserves_tool_text(raw_request)
         required_tools = explicit_tool_requests(raw_request, tool_names)
+        followups = ResearchFollowups(raw_request, saved_scope, tool_names, reference_url)
+        if followups.enumerate:
+            required_tools.add("search_local_content")
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_instruction},
             *(dict(item) for item in (history or [])),
@@ -287,21 +292,31 @@ class AgentLoop:
         while step < self._max_steps:
             step += 1
             terminal: list[LLMResponse] = []
-            async for delta_event in self._stream_hop(
-                messages,
-                tool_schemas,
-                step=step,
-                terminal=terminal,
-                tool_names=tool_names,
-                preserve_tool_text=preserve_tool_text,
-                required_tools=required_tools,
-            ):
-                yield delta_event
-            response = terminal[0]
-            text = (response.content or "").strip()
-            calls = self._normalize_tool_calls(response)
+            if followups.pending:
+                name, arguments = followups.pending.popleft()
+                calls = [_NormalizedToolCall(f"research_{step}", name, arguments, "")]
+                text = ""
+                reasoning = ""
+            else:
+                async for delta_event in self._stream_hop(
+                    messages,
+                    tool_schemas,
+                    step=step,
+                    terminal=terminal,
+                    tool_names=tool_names,
+                    preserve_tool_text=preserve_tool_text,
+                    required_tools=required_tools,
+                ):
+                    yield delta_event
+                response = terminal[0]
+                text = (response.content or "").strip()
+                reasoning = response.reasoning_content or ""
+                calls = self._normalize_tool_calls(response)
             if not calls:
-                yield AgentEvent(type="final", step=step, text=text)
+                note = followups.material_note(text)
+                if note:
+                    yield AgentEvent(type="delta", step=step, text=note)
+                yield AgentEvent(type="final", step=step, text=text + note)
                 return
             plan = json.dumps(
                 [[call.name, call.arguments] for call in calls], sort_keys=True, ensure_ascii=False
@@ -315,7 +330,7 @@ class AgentLoop:
                     raise LLMResponseError(
                         "Repeated reads left explicitly requested tools uncalled."
                     )
-                logger.warning("Agent stopped repeated reads (model=%s)", response.model)
+                logger.warning("Agent stopped repeated reads")
                 yield AgentEvent(
                     type="thinking", step=step, text="读取结果没有变化，正在汇总已有信息。"
                 )
@@ -332,14 +347,17 @@ class AgentLoop:
                 answer = terminal[0]
                 if answer.tool_calls or not answer.content.strip():
                     raise LLMResponseError("Model failed to summarize after repeated reads.")
-                yield AgentEvent(type="final", step=step, text=answer.content.strip())
+                note = followups.material_note(answer.content)
+                if note:
+                    yield AgentEvent(type="delta", step=step, text=note)
+                yield AgentEvent(type="final", step=step, text=answer.content.strip() + note)
                 return
             # Assistant text accompanying tool calls is intermediate
             # reasoning, not the reply — surface it as a thinking step.
             if text:
                 yield AgentEvent(type="thinking", step=step, text=text)
 
-            messages.append(self._assistant_message(text, calls, response.reasoning_content))
+            messages.append(self._assistant_message(text, calls, reasoning))
             only_reads = True
             read_results: list[str] = []
             for call in calls:
@@ -441,6 +459,21 @@ class AgentLoop:
                 finally:
                     tool_user_message.reset(message_token)
 
+                ordered_titles = (
+                    followups.observe(call.name, call.arguments, result.content)
+                    if result.ok
+                    else None
+                )
+                if (
+                    not result.ok
+                    and followups.verbatim
+                    and followups.reference_url
+                    and call.name == "read_content"
+                    and call.arguments.get("url") == followups.reference_url
+                ):
+                    followups.quote_reply = (
+                        f"未能读取这条引用的原文，无法逐字核对。[原链接]({followups.reference_url})"
+                    )
                 only_reads = only_reads and result.ok
                 read_results.append(hashlib.sha256(result.content.encode()).hexdigest())
                 content, truncated = self._truncate_result(result.content)
@@ -459,6 +492,14 @@ class AgentLoop:
                     ok=result.ok,
                     truncated=truncated,
                 )
+                if ordered_titles:
+                    # The exact cursor page remains available in the trace. Give the
+                    # model the real cross-page order for its final selection.
+                    page = json.loads(result.content)
+                    page["titles_in_requested_order"] = ordered_titles
+                    ordered_page = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+                    if len(ordered_page) <= self._tool_result_max_chars:
+                        content = ordered_page
                 messages.append(
                     {
                         "role": "tool",
@@ -466,6 +507,9 @@ class AgentLoop:
                         "content": content,
                     }
                 )
+            if followups.quote_reply and not required_tools:
+                yield AgentEvent(type="final", step=step, text=followups.quote_reply)
+                return
             read_round = (plan, tuple(read_results)) if only_reads else None
             repeated_read_plan = (
                 plan if read_round is not None and read_round == previous_read_round else None
@@ -477,7 +521,10 @@ class AgentLoop:
             step=self._max_steps,
             text=f"已达到本次任务的步数上限（{self._max_steps} 跳）。",
         )
-        messages.append({"role": "user", "content": _STEP_LIMIT_WRAP_UP_INSTRUCTION})
+        wrap_instruction = _STEP_LIMIT_WRAP_UP_INSTRUCTION
+        if followups.pending:
+            wrap_instruction += "还有材料未读完，须明确报告当前是部分结果。"
+        messages.append({"role": "user", "content": wrap_instruction})
         if required_tools:
             raise LLMResponseError("Step limit left explicitly requested tools uncalled.")
         try:
@@ -501,7 +548,10 @@ class AgentLoop:
                 "上面的每一步工具调用和结果都在对话里，"
                 "还没完成的部分建议你告诉我继续，我会接着做。"
             )
-        yield AgentEvent(type="final", step=self._max_steps, text=wrap_up_text)
+        note = followups.material_note(wrap_up_text)
+        if note:
+            yield AgentEvent(type="delta", step=self._max_steps, text=note)
+        yield AgentEvent(type="final", step=self._max_steps, text=wrap_up_text + note)
 
     async def _complete(
         self,
@@ -679,6 +729,22 @@ class AgentLoop:
 
 def _summarize_tool_call(name: str, arguments: dict[str, Any], *, max_chars: int = 120) -> str:
     """One-line human summary of a tool call for the collapsed step view."""
+    if name == "search_local_content":
+        labels = {"favorite": "收藏", "watch_later": "稍后再看"}
+        label = labels.get(str(arguments.get("scope", "")), "本地资料")
+        verb = "继续查找" if arguments.get("after") else "查找"
+        query = f" · {arguments['query']}" if arguments.get("query") else ""
+        return f"{verb}{label}{query}"[:max_chars]
+    if name == "search_platform_content":
+        return f"搜索 {arguments.get('platform', '')} · {arguments.get('query', '')}"[:max_chars]
+    if name == "read_content":
+        from urllib.parse import urlsplit
+
+        try:
+            source = urlsplit(str(arguments.get("url", ""))).hostname
+        except ValueError:
+            source = ""
+        return f"阅读原文 · {source or arguments.get('item_key') or '本地资料'}"[:max_chars]
     if name == "probe_web_source":
         return f"探测网站 {arguments.get('url', '')}"[:max_chars]
     if name == "create_source" and arguments.get("source_type", "web") == "web":

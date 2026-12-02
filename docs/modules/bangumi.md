@@ -1,5 +1,7 @@
 # Bangumi 来源
 
+聊天读取条目原链接时，`BangumiClient.get_subject(subject_id)` 请求官方 `/v0/subjects/{id}`，优先返回条目简介。没有简介时标为标题。
+
 > Bangumi 是只读的正式内容来源。实现使用官方 `https://api.bgm.tv/v0`，不读取 Cookie、不申请 OAuth，也不提供任何站内写操作。默认匿名；可选配置个人令牌（Personal Access Token，Bearer）以自动识别当前用户并读取本人私密收藏。
 
 > **网络要求**：Bangumi API（`api.bgm.tv`）与封面 CDN（`lain.bgm.tv`）都是**海外服务**（Cloudflare），国内网络直连会连接超时（实测 2026-07-18），必须经代理出网；Bangumi 出口复用统一的 `[network]` outbound policy。`[network].mode` 的默认值自 v0.3.175 起是 `system`（继承环境 / 系统代理），机器上已有可用代理时开箱即可抓取；显式配了 `mode = "direct"` 的用户仍会超时，需改为 `system` 或 `custom`。

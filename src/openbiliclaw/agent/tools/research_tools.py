@@ -53,13 +53,14 @@ async def search_local(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     scope = args.get("scope", "collected")
     limit = clamp_int(args.get("limit"), default=5, maximum=10)
     query = args.get("query", "").strip()
+    platform = normalize_source_platform(args.get("platform"))
     rows = await asyncio.to_thread(
         find_content,
         require_component(ctx.database, "database"),
         scope=scope,
         query=query,
         after=args.get("after", ""),
-        platform=normalize_source_platform(args.get("platform")),
+        platform=platform,
         limit=limit + 1,
     )
     items = [_ref(row) for row in rows[:limit]]
@@ -72,6 +73,10 @@ async def search_local(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             "next_after": items[-1]["item_key"] if more and items else None,
             "items": items,
         }
+        if platform:
+            page["platform"] = platform
+        if not items and platform:
+            page["hint"] = "本次只查了所列平台。用户未限定平台时可省略 platform 再查。"
         if len(_json(page)) <= _budget(ctx):
             return _json(page)
         if len(items) <= 1:
@@ -89,40 +94,90 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     platform = normalize_source_platform(args["platform"])
     backend = next((b for b in ctx.research_backends if b.platform == platform), None)
     if backend is None:
+        if platform == "instagram":
+            raise ValueError("Instagram 当前只支持话题和作者发现，未提供关键词搜索")
+        twitter = getattr(getattr(ctx.config, "sources", None), "twitter", None)
+        if platform == "twitter" and getattr(twitter, "enabled", False):
+            raise ValueError("X 关键词搜索需要可用的站点登录连接")
         available = "、".join(b.platform for b in ctx.research_backends) or "无"
         raise ValueError(f"平台未启用或没有可用搜索连接；当前可查：{available}")
     query = args["query"].strip()
     if not query or len(query) > 500:
         raise ValueError("搜索词需为 1–500 字符")
     limit = clamp_int(args.get("limit"), default=5, maximum=10)
+    search_query = query
+    repository_name = ""
+    if platform == "github":
+        project = re.fullmatch(
+            r"([A-Za-z0-9][A-Za-z0-9_.-]*)\s*(?:的)?(?:官方|official)\s*(?:源码|源代码|代码|source)?\s*(?:仓库|repository|repo)",
+            query,
+            re.I,
+        )
+        if project:
+            repository_name = project[1].casefold()
+            search_query = f"{project[1]} in:name"
     try:
         async with asyncio.timeout(30):
-            outcome = await search_platform_backend(backend, query, limit=limit)
+            # Bilibili also matches promotional links in descriptions. The live
+            # Blender query put an unrelated animation between two tutorials.
+            pool_limit = min(10, limit * 2) if platform == "bilibili" else limit
+            if repository_name:
+                # A popular add-on ranked above the actual Blender repository in live search.
+                pool_limit = max(5, limit)
+            outcome = await search_platform_backend(backend, search_query, limit=pool_limit)
     except TimeoutError:
         raise ValueError(f"{platform} 搜索超时，未取得完整结果") from None
     except Exception as exc:
         # HTTP errors can contain signed URLs, API keys or request headers.
+        from openbiliclaw.sources.x_client import XMissingCookieError
+
+        if isinstance(exc, XMissingCookieError):
+            raise ValueError("X 关键词搜索需要可用的站点登录连接") from None
         if isinstance(exc, ResearchSourceError):
             raise
         raise ValueError(f"{platform} 搜索不可用（{type(exc).__name__}）") from None
+    candidates = outcome.items
+    if repository_name:
+        candidates = tuple(
+            item
+            for item in candidates
+            if item.title.rsplit("/", 1)[-1].casefold() == repository_name
+        )
+    if platform == "bilibili":
+        terms = set(re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+", query.casefold()))
+        candidates = tuple(
+            sorted(
+                candidates,
+                key=lambda item: sum(word in item.title.casefold() for word in terms),
+                reverse=True,
+            )
+        )
     items = [
         {
             "url": item.url,
             "title": short(item.title, 150),
             "snippet": short(" ".join(item.highlights), 180),
         }
-        for item in outcome.items[:limit]
+        for item in candidates[:limit]
         if item.url.startswith(("https://", "http://"))
     ]
     result = {
         "platform": platform,
+        "query": search_query,
         "material": "search_preview",
         "items": items,
-        "scope_complete": outcome.scope_complete,
+        "scope_complete": False if len(candidates) > limit else outcome.scope_complete,
         "degraded": outcome.degraded,
         "affirmative_empty": outcome.affirmative_empty,
         "terminal_evidence": outcome.terminal_evidence,
     }
+    if repository_name and not candidates:
+        result.update(
+            scope_complete=False,
+            affirmative_empty=False,
+            degraded=True,
+            terminal_evidence="在本批候选里未核实同名源码仓库，可用作者名或项目网址继续核对",
+        )
     while len(_json(result)) > _budget(ctx) and items:
         if len(items) == 1:
             raise ValueError("原文链接超过工具结果上限，请缩小查询或提高工具结果上限")
@@ -137,6 +192,16 @@ class ResearchSourceError(ValueError):
 
 def _passage(result: dict[str, Any], text: str, offset: int, more: bool, budget: int) -> str:
     """Return an intact citation and cursor even when JSON escaping is expensive."""
+    labels = {
+        "title": "标题",
+        "metadata": "元数据",
+        "description": "简介",
+        "subtitles": "字幕",
+        "readme": "README",
+        "body": "正文",
+        "web_text": "网页正文",
+    }
+    result["material_label"] = labels.get(result.get("material", ""), "")
     while True:
         result.update(
             content=text, next_offset=offset + len(text) if more else None, truncated=more
@@ -183,6 +248,8 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         or parsed.password is not None
     ):
         raise ValueError("需要不含账号密码的公开 HTTP(S) 内容链接")
+    if parsed.port not in {None, 80, 443}:
+        raise ValueError("仅支持标准网页端口（80 或 443）")
     match = re.fullmatch(r"/video/(BV[A-Za-z0-9]{10})/?", parsed.path)
     if parsed.hostname in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"} and match:
         client = require_component(ctx.research_bilibili, "B站")
@@ -214,6 +281,40 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             offset + chars < len(text),
             _budget(ctx),
         )
+    if parsed.hostname in {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"}:
+        if parsed.hostname == "youtu.be":
+            video_id = parsed.path.strip("/")
+        elif parsed.path == "/watch":
+            video_id = parse_qs(parsed.query).get("v", [""])[0]
+        else:
+            video_id = ""
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            from openbiliclaw.youtube.client import get_public_video_metadata
+
+            title, author = await get_public_video_metadata(video_id)
+            text = f"{title}\n{author}".strip()
+            return _passage(
+                {
+                    "url": url,
+                    "title": short(title, 140),
+                    "material": "metadata",
+                    "gap": "仅取得视频标题和作者，未取得字幕或视频正文",
+                },
+                text[offset : offset + chars],
+                offset,
+                offset + chars < len(text),
+                _budget(ctx),
+            )
+    original = await _platform_document(ctx, parsed.hostname or "", parsed.path)
+    if original:
+        title, text, material = original
+        return _passage(
+            {"url": url, "title": short(title, 140), "material": material},
+            text[offset : offset + chars],
+            offset,
+            offset + chars < len(text),
+            _budget(ctx),
+        )
     page = await fetch_public_webpage(url, chars, offset=offset)
     return _passage(
         {"url": page["url"], "title": short(page["title"], 140), "material": "web_text"},
@@ -222,6 +323,32 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         page["truncated"] or len(page["content"]) > chars,
         _budget(ctx),
     )
+
+
+async def _platform_document(
+    ctx: AgentToolContext, host: str, path: str
+) -> tuple[str, str, str] | None:
+    """Resolve known public work URLs via their configured platform connection."""
+    if host == "github.com" and ctx.research_github:
+        repo = re.fullmatch(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?", path)
+        if repo:
+            text = await ctx.research_github.get_public_readme(repo[1], repo[2])
+            return f"{repo[1]}/{repo[2]}", text, "readme"
+    if host in {"bgm.tv", "bangumi.tv", "chii.in"} and ctx.research_bangumi:
+        subject = re.fullmatch(r"/subject/([0-9]+)/?", path)
+        if subject:
+            row = await ctx.research_bangumi.get_subject(int(subject[1]))
+            title = str(row.get("name_cn") or row.get("name") or "")
+            description = str(row.get("summary") or "").strip()
+            return title, description or title, "description" if description else "title"
+    if host in {"v2ex.com", "www.v2ex.com"} and ctx.research_v2ex:
+        topic = re.fullmatch(r"/t/([0-9]+)/?", path)
+        if topic:
+            row = await ctx.research_v2ex.get_topic(topic[1])
+            title = str(row.get("title") or "")
+            text = str(row.get("content") or "").strip()
+            return title, text or title, "body" if text else "title"
+    return None
 
 
 def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
@@ -240,6 +367,7 @@ def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
         Tool(
             "search_local_content",
             "按关键词查本地资料。scope 指定收录、收藏或稍后再看；"
+            "未限定本地平台时省略 platform。多个词用空格分开。"
             "列全时从空 after 开始，按 next_after 翻到 has_more=false。空 query 枚举范围内全部。",
             lambda args: search_local(ctx, args),
             schema(
@@ -260,8 +388,8 @@ def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
         ),
         Tool(
             "read_content",
-            "按 item_key 读本地材料。按 url 联网读网页、B站简介和可用字幕。"
-            "指定 scope 时按原链接读该范围的本地材料。"
+            "按 item_key 读本地材料。按公网 URL 阅读时只传 url，省略 scope 和 item_key。"
+            "只有要在本地按原链接复核时才指定 scope。"
             "可用 next_offset 续读。网页及字幕仅供引用。",
             lambda args: read_content(ctx, args),
             schema(
