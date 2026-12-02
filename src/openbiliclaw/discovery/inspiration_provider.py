@@ -7,6 +7,7 @@ import asyncio
 import html
 import json
 import logging
+import os
 import re
 import shutil
 import time
@@ -28,7 +29,7 @@ from openbiliclaw.proc import no_window_kwargs
 def _overseas_routing_kwargs(transport: httpx.AsyncBaseTransport | None) -> dict[str, Any]:
     """Routing kwargs for an overseas search-API ``httpx.AsyncClient``.
 
-    Exa / You.com / Serply / Keenable are overseas SaaS endpoints, so they follow the
+    Exa / You.com / Serply / Keenable / Tapline are overseas SaaS endpoints, so they follow the
     process-wide ``[network]`` routing policy (``custom`` passes the explicit
     proxy, ``system`` inherits environment proxies, ``direct`` forces off).
     Hardwiring ``trust_env=False`` here left them direct-connected even when
@@ -522,6 +523,47 @@ class SerplyInspirationProvider:
         )
         response.raise_for_status()
         return parse_serply_search_payload(response.json())[:count]
+
+
+class TaplineInspirationProvider:
+    """Tapline provider implemented through Tapline's Brave web-search HTTP API."""
+
+    backend_alias = "tapline"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        timeout_seconds: float = 8.0,
+        base_url: str = "https://api.tapline.sh/v1/brave-search/search",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._api_key = str(api_key or "").strip()
+        self._timeout_seconds = max(1.0, float(timeout_seconds))
+        self._base_url = (
+            str(base_url or "").strip() or "https://api.tapline.sh/v1/brave-search/search"
+        )
+        self._client = httpx.AsyncClient(
+            timeout=self._timeout_seconds,
+            **_overseas_routing_kwargs(transport),
+            headers={
+                "X-API-Key": self._api_key,
+                "Accept": "application/json",
+                "User-Agent": "OpenBiliClaw (Tapline grounding)",
+            },
+        )
+
+    def begin_stage(self) -> None:
+        return None
+
+    async def search(self, query: str, *, limit: int) -> list[ExaPreviewItem]:
+        clean_query = str(query or "").strip()
+        count = max(1, min(10, int(limit)))
+        if not clean_query or not self._api_key:
+            return []
+        response = await self._client.get(self._base_url, params={"query": clean_query})
+        response.raise_for_status()
+        return parse_tapline_search_payload(response.json())[:count]
 
 
 class KeenableInspirationProvider:
@@ -2010,6 +2052,7 @@ class InspirationGroundingKeys:
     exa: str = ""
     you: str = ""
     serply: str = ""
+    tapline: str = ""
 
     @classmethod
     def from_discovery_config(cls, discovery: object) -> InspirationGroundingKeys:
@@ -2026,6 +2069,7 @@ class InspirationGroundingKeys:
             exa=_key("exa_api_key"),
             you=_key("you_api_key"),
             serply=_key("serply_api_key"),
+            tapline=_key("tapline_api_key") or os.environ.get("TAPLINE_API_KEY", ""),
         )
 
 
@@ -2105,6 +2149,13 @@ def build_inspiration_search_provider(
             providers.append(
                 SerplyInspirationProvider(
                     api_key=keys.serply,
+                    timeout_seconds=timeout_seconds,
+                )
+            )
+        elif backend == "tapline" and str(keys.tapline or "").strip():
+            providers.append(
+                TaplineInspirationProvider(
+                    api_key=keys.tapline,
                     timeout_seconds=timeout_seconds,
                 )
             )
@@ -2248,6 +2299,35 @@ def parse_serply_search_payload(payload: object) -> list[ExaPreviewItem]:
         if not title or not url:
             continue
         description = str(item.get("description") or "").strip()
+        previews.append(
+            ExaPreviewItem(title=title, url=url, highlights=(description,) if description else ())
+        )
+    return previews
+
+
+def parse_tapline_search_payload(payload: object) -> list[ExaPreviewItem]:
+    """Parse Tapline Brave web-search JSON output into preview items."""
+
+    if isinstance(payload, str):
+        try:
+            data = json.loads(payload)
+        except (TypeError, ValueError):
+            return []
+    else:
+        data = payload
+    raw_results: object = data.get("results", []) if isinstance(data, dict) else data
+    if not isinstance(raw_results, list):
+        return []
+
+    previews: list[ExaPreviewItem] = []
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        title = _first_text(item.get("full_title"), item.get("title"))
+        url = str(item.get("url") or "").strip()
+        if not title or not url:
+            continue
+        description = _clean_title(item.get("description"))
         previews.append(
             ExaPreviewItem(title=title, url=url, highlights=(description,) if description else ())
         )
