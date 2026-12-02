@@ -134,9 +134,13 @@ PRICING: dict[str, dict[str, tuple[float, float]]] = {
         "default": (0.001, 0.003),
     },
     "claude": {
-        # USD × 7.2; matches platform.claude.com 2026-05 pricing.
+        # USD × 7.2; matches platform.claude.com pricing (refreshed 2026-11).
         "claude-opus-4-7": (0.108, 0.540),  # $15/$75 per M (Opus tier)
         "claude-opus-4-6": (0.036, 0.180),  # $5/$25 per M
+        # Sonnet 5 / 5.5 are $2 / $10 per M — the current default and its
+        # predecessor generation; listed above the 4.x tier on purpose.
+        "claude-sonnet-5-5": (0.0144, 0.072),
+        "claude-sonnet-5": (0.0144, 0.072),
         "claude-sonnet-4-6": (0.0216, 0.108),  # $3/$15 per M
         "claude-sonnet-4-5": (0.0216, 0.108),
         "claude-haiku-4-5": (0.0054, 0.027),  # cheap tier

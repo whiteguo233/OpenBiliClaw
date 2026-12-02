@@ -533,7 +533,7 @@ base_url = "https://api.deepseek.com"
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
 | `api_key` | string | `""` | Anthropic API Key |
-| `model` | string | `"claude-sonnet-4-6"` | 模型名称 |
+| `model` | string | `"claude-sonnet-5-5"` | 模型名称。留空时回退到该值；2026-10-14 起 `claude-sonnet-4-20250514` 已下线 |
 | `base_url` | string | `""` | 留空 = Anthropic 官方 `https://api.anthropic.com`；使用第三方中转 / 网关时填其地址（需实现 Anthropic 协议 `/v1/messages`，issue #72） |
 | `reasoning_effort` | string | `"medium"` | Claude Sonnet 4.6+、Opus 4.5+ 等已确认型号映射到 `output_config.effort`；旧型号不发送。空渠道调用在支持型号上映射为最低安全档 `low` |
 

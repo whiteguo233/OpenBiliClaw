@@ -2107,9 +2107,10 @@ _PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     # OpenAI: gpt-4o-mini retired from ChatGPT in Feb 2026; gpt-5-nano
     # is the cheapest current-gen ($0.05 / $0.40 per 1M).
     "openai": {"base_url": "https://api.openai.com/v1", "model": "gpt-5-nano"},
-    # Claude: Sonnet 4.6 is the current main-line Sonnet (1M context).
-    # Opus 4.7 is top-tier; Haiku 4.5 is the budget option.
-    "claude": {"base_url": "", "model": "claude-sonnet-4-6"},
+    # Claude: Sonnet 5.5 is the current main-line Sonnet (1M context,
+    # $2 / $10 per 1M vs 4.6's $3 / $15).
+    # Opus 5.5 is top-tier; Haiku 5.5 is the budget option.
+    "claude": {"base_url": "", "model": "claude-sonnet-5-5"},
     # Gemini: 2.5-flash is the stable budget default (3-flash is preview;
     # 3.1-pro is reasoning flagship).
     "gemini": {"base_url": "", "model": "gemini-2.5-flash"},
@@ -2169,9 +2170,9 @@ _PROVIDER_MODEL_HINT: dict[str, str] = {
         "gemini-3.1-flash-lite-preview (最便宜)"
     ),
     "claude": (
-        "可选模型: claude-sonnet-4-6 (默认 / 1M 上下文) / "
-        "claude-haiku-4-5 (便宜) / claude-opus-4-7 (旗舰 / agentic 最强)。"
-        "claude-sonnet-4-5 仍可调"
+        "可选模型: claude-sonnet-5-5 (默认 / 1M 上下文) / "
+        "claude-haiku-5-5 (便宜) / claude-opus-5-5 (旗舰 / agentic 最强)。"
+        "claude-sonnet-4-6 仍可调"
     ),
     "openrouter": (
         "默认 openai/gpt-5-nano。OpenRouter 模型名格式: <vendor>/<model>,"
@@ -2242,7 +2243,7 @@ _OPENAI_COMPAT_PRESETS: tuple[tuple[str, dict[str, str]], ...] = (
             "hint": (
                 "看你中转站后端代理到哪个真实模型。中转站 / OneAPI 通常代理 "
                 "OpenAI (gpt-5-nano / gpt-5.4-mini / gpt-5.5) 或 "
-                "Claude (claude-sonnet-4-6 / claude-opus-4-7) 或国产模型,"
+                "Claude (claude-sonnet-5-5 / claude-opus-5-5) 或国产模型,"
                 "按你充值的那家给你的模型清单填"
             ),
             "embedding_alt": (
@@ -2745,7 +2746,7 @@ _LLM_MENU: tuple[tuple[str, str, str], ...] = (
     (
         "claude",
         "Claude 官方",
-        "默认 claude-sonnet-4-6。Anthropic console,按 token 付费,质量高",
+        "默认 claude-sonnet-5-5。Anthropic console,按 token 付费,质量高",
     ),
     (
         "openrouter",

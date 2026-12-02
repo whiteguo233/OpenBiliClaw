@@ -900,7 +900,7 @@ def _maybe_claude_provider(config: Config, overrides: dict[str, LLMProvider]) ->
         return None
     return ClaudeProvider(
         api_key=config.llm.claude.api_key,
-        model=config.llm.claude.model or "claude-sonnet-4-20250514",
+        model=config.llm.claude.model or "claude-sonnet-5-5",
         timeout=float(config.llm.timeout),
         base_url=config.llm.claude.base_url,
         proxy=_outbound_proxy(config.llm.claude.base_url),
