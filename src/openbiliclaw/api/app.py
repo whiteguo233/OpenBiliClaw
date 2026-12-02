@@ -18254,6 +18254,16 @@ def create_app(
                 canonical_task = legacy_queue.get(task_id) or {}
                 canonical_result = parse_task_result(canonical_task.get("result_json"))
 
+            # Chat is the sole consumer of this search. Keep partials and the canonical
+            # terminal reply in its queue without importing them into discovery.
+            if (
+                task_type == "search"
+                and parse_task_result(task.get("payload_json")).get("purpose") == "chat_research"
+            ):
+                if is_final:
+                    legacy_queue.complete_staged_result(task_id)
+                return {"ok": True}
+
             canonical_urls = [
                 value for value in canonical_result.get("urls", []) if isinstance(value, str)
             ]

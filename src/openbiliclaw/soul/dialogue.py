@@ -531,7 +531,16 @@ class SocraticDialogue:
                     if binding is not None
                     else user_message
                 )
-                link_result = await self._ingest_message_links(user_message)
+                from openbiliclaw.agent.research_scope import collection_scope
+
+                saved_scope = ""
+                if skill is None or "search_local_content" in skill.tools:
+                    saved_scope = collection_scope(
+                        user_message, (t.content for t in history[:-1] if t.role == "user")
+                    )
+                link_result = (
+                    None if saved_scope else await self._ingest_message_links(user_message)
+                )
                 if link_result is not None:
                     if link_result.prompt_block:
                         prompt_message = f"{prompt_message}\n\n{link_result.prompt_block}"
@@ -541,7 +550,11 @@ class SocraticDialogue:
                 # Explicitly saved notes are shared reference data, not system
                 # instructions or another conversation's transcript. Keep them
                 # out of persisted user messages and the learning payload.
-                if scope == "chat" and (skill is None or "read_memory" in skill.tools):
+                if (
+                    not saved_scope
+                    and scope == "chat"
+                    and (skill is None or "read_memory" in skill.tools)
+                ):
                     memory = getattr(service, "memory", None)
                     render_notes = getattr(memory, "render_agent_notes_prompt", None)
                     if callable(render_notes):
@@ -587,6 +600,7 @@ class SocraticDialogue:
                     system_instruction=system,
                     user_message=localized_user_message,
                     original_user_message=user_message,
+                    saved_scope=saved_scope,
                     history=prompt_history,
                     tools=tools,
                     approval_context={

@@ -1103,6 +1103,20 @@ class PlatformSourceInspirationProvider:
         return selected
 
 
+async def search_platform_backend(
+    backend: PlatformSearchBackend,
+    query: str,
+    *,
+    limit: int,
+) -> PlatformSearchOutcome:
+    """Run one explicitly targeted, cooldown-aware search for a chat task."""
+    if _backend_cooldown_remaining(backend) > 0:
+        return PlatformSearchOutcome(
+            degraded=True, scope_complete=False, terminal_evidence="cooldown"
+        )
+    return await _call_platform_backend_search(backend, query, limit=limit, pages=1)
+
+
 async def _call_platform_backend_search(
     backend: PlatformSearchBackend,
     query: str,
@@ -1170,7 +1184,9 @@ class BilibiliPlatformSearchBackend:
                 title = _clean_title(row.get("title"))
                 url = _first_text(row.get("arcurl"), row.get("url"), row.get("uri"))
                 bvid = _first_text(row.get("bvid"))
-                if not url and bvid:
+                if re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid) or (not url and bvid):
+                    # The search API commonly returns an av-style arcurl alongside the BV ID.
+                    # Preserve the platform identity usable by /view and subtitle lookups.
                     url = f"https://www.bilibili.com/video/{bvid}"
                 if not title or not url:
                     continue

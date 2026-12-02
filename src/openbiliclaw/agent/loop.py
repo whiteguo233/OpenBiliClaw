@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openbiliclaw.llm.base import LLMResponseError
 
+from .research_scope import collection_scope, restrict_collection_tools
 from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_text
 from .tools.registry import tool_user_message, validate_tool_arguments
 
@@ -238,6 +239,7 @@ class AgentLoop:
         system_instruction: str,
         user_message: str,
         original_user_message: str | None = None,
+        saved_scope: str = "",
         history: list[dict[str, str]] | None = None,
         tools: ToolRegistry | None = None,
         approval_context: Mapping[str, str] | None = None,
@@ -263,10 +265,14 @@ class AgentLoop:
         behavior is preserved.
         """
         registry = tools if tools is not None else self._tools
+        raw_request = user_message if original_user_message is None else original_user_message
+        if "search_local_content" in registry:
+            saved_scope = saved_scope or collection_scope(raw_request)
+            if saved_scope:
+                registry = restrict_collection_tools(registry, saved_scope)
         tool_schemas = registry.llm_schemas()
         approval_context = dict(approval_context or {})
         tool_names = {str(schema["function"]["name"]) for schema in tool_schemas}
-        raw_request = user_message if original_user_message is None else original_user_message
         preserve_tool_text = preserves_tool_text(raw_request)
         required_tools = explicit_tool_requests(raw_request, tool_names)
         messages: list[dict[str, Any]] = [

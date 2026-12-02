@@ -919,6 +919,31 @@ class BilibiliAPIClient:
                 break
         return tags
 
+    async def get_subtitle_tracks(self, bvid: str, cid: int) -> list[dict[str, Any]]:
+        """Return the subtitle tracks published for one exact Bilibili part."""
+        subtitles: list[dict[str, Any]] = []
+        player_data = await self._get_json(
+            "/x/player/wbi/v2",
+            params={"bvid": bvid, "cid": cid},
+        )
+        raw_subtitle = player_data.get("subtitle", {})
+        if isinstance(raw_subtitle, dict):
+            for item in raw_subtitle.get("subtitles", []) or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_url = str(item.get("subtitle_url", "") or "")
+                if raw_url.startswith("//"):
+                    raw_url = f"https:{raw_url}"
+                if raw_url:
+                    subtitles.append(
+                        {
+                            "lan": str(item.get("lan", "") or ""),
+                            "name": str(item.get("lan_doc", "") or item.get("lan", "")),
+                            "url": raw_url,
+                        }
+                    )
+        return subtitles
+
     async def get_play_info(
         self,
         bvid: str,
@@ -1074,26 +1099,7 @@ class BilibiliAPIClient:
 
         subtitles: list[dict[str, Any]] = []
         try:
-            player_data = await self._get_json(
-                "/x/player/wbi/v2",
-                params={"bvid": bvid, "cid": cid},
-            )
-            raw_subtitle = player_data.get("subtitle", {})
-            if isinstance(raw_subtitle, dict):
-                for item in raw_subtitle.get("subtitles", []) or []:
-                    if not isinstance(item, dict):
-                        continue
-                    raw_url = str(item.get("subtitle_url", "") or "")
-                    if raw_url.startswith("//"):
-                        raw_url = f"https:{raw_url}"
-                    if raw_url:
-                        subtitles.append(
-                            {
-                                "lan": str(item.get("lan", "") or ""),
-                                "name": str(item.get("lan_doc", "") or item.get("lan", "")),
-                                "url": raw_url,
-                            }
-                        )
+            subtitles = await self.get_subtitle_tracks(bvid, cid)
         except BilibiliAPIError:
             logger.debug("subtitle fetch failed for bvid=%s cid=%s", bvid, cid, exc_info=True)
 

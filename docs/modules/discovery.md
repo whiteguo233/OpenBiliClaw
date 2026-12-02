@@ -1,5 +1,11 @@
 # 内容发现引擎
 
+## 聊天内容研究（PR #150）
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 聊天定向平台搜索 | `search_platform_backend(backend, query, limit=…)` 对单个现有适配器执行有界搜索，复用平台冷却与可用的完成证据。 |
+
 公开 Web 的 `SourceFamilyRule.routed_by_network_mode=True` 表示 HTTP 发现消费 `[network]`；`requires_overseas_network=False` 保留，因为来源可能位于任何地区。Ego 仍使用宿主的网络设置，不能把后端模式当作它的出口开关。
 
 ## Provider 结构统一（2026-11-06，应用待发布）

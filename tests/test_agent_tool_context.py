@@ -18,6 +18,9 @@ class TestBuildAgentToolRegistry:
             # read
             "get_profile",
             "read_memory",
+            "search_local_content",
+            "search_platform_content",
+            "read_content",
             "search_web",
             "read_webpage",
             "search_history",
@@ -45,6 +48,9 @@ class TestBuildAgentToolRegistry:
         assert set(read_only.names) == {
             "get_profile",
             "read_memory",
+            "search_local_content",
+            "search_platform_content",
+            "read_content",
             "search_web",
             "read_webpage",
             "search_history",

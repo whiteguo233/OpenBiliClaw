@@ -2342,13 +2342,24 @@ class RuntimeContext:
         # passed to the controller, which launches its loop in run_forever and
         # injects its own deficit / catalyst口径. Flag-off (default) → the loop
         # no-ops → zero behavior change.
+        from openbiliclaw.discovery.inspiration_provider import build_platform_source_backends
+
+        research_native_backends = build_platform_source_backends(
+            new_config,
+            database=self.database,
+            bilibili_client=new_bilibili_client,
+            x_client=new_x_client,
+            bangumi_client=new_bangumi_client,
+            github_client=new_github_client,
+            v2ex_client=new_v2ex_client,
+            weibo_client=new_weibo_client,
+        )
         inspiration_provider = None
         if bool(getattr(discovery_cfg, "inspiration_search_enabled", False)):
             from openbiliclaw.config import derive_inspiration_breadth_params
             from openbiliclaw.discovery.inspiration_provider import (
                 InspirationGroundingKeys,
                 build_inspiration_search_provider,
-                build_platform_source_backends,
             )
 
             inspiration_params = derive_inspiration_breadth_params(
@@ -2358,16 +2369,7 @@ class RuntimeContext:
                 getattr(discovery_cfg, "inspiration_search_backends", None),
                 database=self.database,
                 grounding_keys=InspirationGroundingKeys.from_discovery_config(discovery_cfg),
-                platform_backends=build_platform_source_backends(
-                    new_config,
-                    database=self.database,
-                    bilibili_client=new_bilibili_client,
-                    x_client=new_x_client,
-                    bangumi_client=new_bangumi_client,
-                    github_client=new_github_client,
-                    v2ex_client=new_v2ex_client,
-                    weibo_client=new_weibo_client,
-                ),
+                platform_backends=research_native_backends,
                 platforms_per_probe=int(inspiration_params.platforms_per_probe),
                 riskcontrolled_probe_budget=int(inspiration_params.riskcontrolled_probe_budget),
                 pages_per_probe=int(inspiration_params.search_pages_per_probe),
@@ -2746,7 +2748,15 @@ class RuntimeContext:
             new_chat_approval_store = existing_approval_store
         else:
             new_chat_approval_store = ApprovalStore(approval_store_path)
+        from openbiliclaw.agent.tools.research_sources import chat_platform_backends
+
         new_agent_tool_context = AgentToolContext(
+            research_backends=chat_platform_backends(
+                research_native_backends, new_config, self.database, self.presence, self.event_hub
+            ),
+            research_bilibili=new_bilibili_client
+            if getattr(getattr(new_config.sources, "bilibili", None), "enabled", True)
+            else None,
             database=self.database,
             llm_service=new_llm_service,
             soul_engine=new_soul_engine,

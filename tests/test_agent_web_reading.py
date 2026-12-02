@@ -422,3 +422,16 @@ async def test_deep_html_is_rejected_before_unbounded_parser_work(network: dict[
     with pytest.raises(web.WebReadingError) as failure:
         await web.fetch_public_webpage("https://public.example/")
     assert failure.value.code == "complex_page"
+
+
+async def test_subtitle_tracks_only_return_real_cue_text_and_web_pages_can_continue(network):
+    network["handler"] = lambda _r: response(
+        b'{"body":[{"from":0,"to":1,"content":"first cue"},{"content":"second cue"}]}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert await web.fetch_subtitle_text("https://sub.example/track") == "first cue\nsecond cue"
+    with pytest.raises(web.WebReadingError, match="HTML"):
+        await web.fetch_public_webpage("https://sub.example/track")
+    network["handler"] = lambda _r: response(b"abcdef")
+    page = await web.fetch_public_webpage("https://text.example/doc", offset=3)
+    assert page["content"] == "def" and not page["truncated"]

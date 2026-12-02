@@ -1058,6 +1058,34 @@ class TestXhsObservedUrls:
 
 
 class TestXhsTaskResults:
+    def test_chat_search_keeps_partials_and_final_out_of_discovery(
+        self, xhs_task_client: tuple[TestClient, Database, RecordingMemoryManager]
+    ) -> None:
+        from openbiliclaw.sources.xhs_tasks import XhsTaskQueue
+
+        client, db, memory = xhs_task_client
+        queue = XhsTaskQueue(db)
+        task_id = queue.enqueue_with_id("search", {"keyword": "教程", "purpose": "chat_research"})
+        assert task_id and queue.next_pending()
+        for status in ("partial", "ok"):
+            url = f"https://www.xiaohongshu.com/explore/note-{status}"
+            response = client.post(
+                "/api/sources/xhs/task-result",
+                json={
+                    "task_id": task_id,
+                    "status": status,
+                    "urls": [url],
+                    "notes": [{"title": status, "note_id": f"note-{status}", "url": url}],
+                },
+            )
+            assert response.status_code == 200
+            assert db.conn.execute("SELECT count(*) FROM discovery_candidates").fetchone()[0] == 0
+            assert db.conn.execute("SELECT count(*) FROM xhs_observed_urls").fetchone()[0] == 0
+        task = queue.get(task_id)
+        assert task["status"] == "completed"
+        assert len(json.loads(task["result_json"])["notes"]) == 2
+        assert not memory.events
+
     def test_xhs_bootstrap_partial_results_accumulate_until_final(
         self,
         xhs_task_client: tuple[TestClient, Database, RecordingMemoryManager],

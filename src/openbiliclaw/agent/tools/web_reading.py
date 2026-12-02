@@ -273,7 +273,9 @@ def _decode_page(body: bytes, content_type: str) -> str:
         return body.decode("utf-8", errors="replace")
 
 
-async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
+async def _fetch_page(
+    url: httpx.URL, max_chars: int, *, offset: int = 0, subtitles: bool = False
+) -> dict[str, Any]:
     visited: set[str] = set()
     for hop in range(_MAX_REDIRECTS + 1):
         if str(url) in visited:
@@ -329,7 +331,11 @@ async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
                 )
             content_type = response.headers.get("content-type", "")
             media_type = content_type.partition(";")[0].strip().lower()
-            if media_type not in _CONTENT_TYPES:
+            if media_type not in (
+                {"application/json", "application/octet-stream", "text/plain"}
+                if subtitles
+                else _CONTENT_TYPES
+            ):
                 raise WebReadingError("unsupported_type", "这个链接不是可读取的 HTML 或文本网页。")
             # Ask for identity and reject servers that ignore it: reading
             # raw chunks avoids an unbounded automatic decompression step.
@@ -354,7 +360,19 @@ async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
                 body.extend(chunk)
         text = _decode_page(bytes(body), content_type)
         title = ""
-        if media_type in {"text/html", "application/xhtml+xml"}:
+        if subtitles:
+            try:
+                cues = json.loads(text)["body"]
+                if not isinstance(cues, list):
+                    raise ValueError("invalid cue list")
+                text = "\n".join(
+                    entry["content"]
+                    for entry in cues
+                    if isinstance(entry, dict) and isinstance(entry.get("content"), str)
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WebReadingError("invalid_subtitle", "字幕格式不可读") from exc
+        elif media_type in {"text/html", "application/xhtml+xml"}:
             parser = _PageTextParser()
             parser.feed(text)
             parser.close()
@@ -372,13 +390,15 @@ async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
             "url": str(url),
             "title": title,
             "content_type": media_type,
-            "truncated": len(text) > max_chars,
-            "content": text[:max_chars],
+            "truncated": len(text) > offset + max_chars,
+            "content": text[offset : offset + max_chars],
         }
     raise WebReadingError("too_many_redirects", "网页跳转过多，暂时无法读取。")
 
 
-async def fetch_public_webpage(url: str, max_chars: int = _DEFAULT_CONTENT_CHARS) -> dict[str, Any]:
+async def fetch_public_webpage(
+    url: str, max_chars: int = _DEFAULT_CONTENT_CHARS, *, offset: int = 0
+) -> dict[str, Any]:
     """Read bounded public HTML/text; raise ``WebReadingError`` on failure.
 
     This reusable fetch boundary never uses runtime cookies/proxies. The
@@ -390,6 +410,8 @@ async def fetch_public_webpage(url: str, max_chars: int = _DEFAULT_CONTENT_CHARS
     )
     try:
         async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
+            if offset:
+                return await _fetch_page(parsed, limit, offset=max(0, offset))
             return await _fetch_page(parsed, limit)
     except (TimeoutError, httpx.TimeoutException) as exc:
         raise WebReadingError("timeout", "读取网页超时，请稍后再试。") from exc
@@ -397,6 +419,16 @@ async def fetch_public_webpage(url: str, max_chars: int = _DEFAULT_CONTENT_CHARS
         raise WebReadingError(
             "connection_failed", "无法连接这个网页，请检查链接或稍后再试。"
         ) from exc
+
+
+async def fetch_subtitle_text(url: str) -> str:
+    """Read a platform-supplied subtitle track with the public, cookie-free transport."""
+    try:
+        async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
+            value = await _fetch_page(_parse_public_url(url), MAX_RESPONSE_BYTES, subtitles=True)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise WebReadingError("subtitle_unavailable", "字幕服务暂不可用") from exc
+    return str(value["content"])
 
 
 async def _read_webpage(args: dict[str, Any]) -> str:
