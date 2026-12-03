@@ -2,7 +2,7 @@
 
 # 🦀 OpenBiliClaw
 
-**A general-purpose personalized content discovery Agent — runs locally, understands you across platforms, built only for you**
+**Your personal content agent — runs on your machine, keeps learning who you are, and finds what's worth your time across the web**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -10,7 +10,7 @@
 [![Downloads](https://img.shields.io/github/downloads/whiteguo233/OpenBiliClaw/total?style=flat-square&label=downloads&logo=github)](https://github.com/whiteguo233/OpenBiliClaw/releases)
 [![Stars](https://img.shields.io/github/stars/whiteguo233/OpenBiliClaw?style=flat-square&label=stars&logo=github)](https://github.com/whiteguo233/OpenBiliClaw)
 [![CI](https://img.shields.io/github/actions/workflow/status/whiteguo233/OpenBiliClaw/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/whiteguo233/OpenBiliClaw/actions/workflows/ci.yml)
-[![Discussion](https://img.shields.io/badge/LINUX_DO-Discussion-orange?style=flat-square&logo=discourse)](https://linux.do/t/topic/1978894)
+[![Discussion](https://img.shields.io/badge/LINUX_DO-Discussion-orange?style=flat-square&logo=discourse)](https://linux.do/t/topic/2473663)
 [![Chrome Web Store](https://img.shields.io/chrome-web-store/v/cdfjfkdjjhdaccbldipkjhpibnfbiamg?style=flat-square&label=Chrome%20Web%20Store&logo=googlechrome&logoColor=white&color=4285F4)](https://chromewebstore.google.com/detail/cdfjfkdjjhdaccbldipkjhpibnfbiamg)
 [![Gitee Mirror](https://img.shields.io/badge/Gitee-Mirror-C71D23?style=flat-square&logo=gitee&logoColor=white)](https://gitee.com/whiteguo233/OpenBiliClaw)
 [![DSH Plugin Market](https://img.shields.io/static/v1?label=%E2%AD%90%20DSH&message=Plugin%20Market&color=7C3AED&style=flat-square)](https://dshfind.com/zh/plugins)
@@ -61,7 +61,7 @@ China code mirror: [OpenBiliClaw on AtomGit](https://atomgit.com/whiteguo233/Ope
 
 ## OpenBiliClaw in 10 Seconds
 
-A local-first, private, open-source, self-improving content discovery Agent. It continuously deepens a five-layer psychological profile from your cross-platform activity, feedback, and chat, then proactively searches **Bilibili, Xiaohongshu (RedNote), Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram**, plus **any website or RSS feed** you describe in chat.
+Platform feeds work for the platform. OpenBiliClaw works for you. It is an open-source personal agent that runs on your own machine: it learns who you are from your browsing, feedback, and chat, keeps that understanding as a profile you can read and correct, then goes out to **Bilibili, Xiaohongshu (RedNote), Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram**, plus **any website or RSS feed** you describe in chat, and tells you why each pick fits you.
 
 | Cross-platform | Zero-setup free models | Local-first | Trainable |
 |---|---|---|---|
