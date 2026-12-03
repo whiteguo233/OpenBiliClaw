@@ -229,21 +229,27 @@
 ## ❓ 一问一答
 
 **OpenBiliClaw 是什么？**
+
 一个开源的内容推荐 Personal Agent。它跑在你自己的电脑上，从你的浏览、反馈和对话里理解你，再替你去 14 个平台和任意网站找内容，每条推荐都附上理由。
 
 **和 B 站、抖音、小红书自带的推荐有什么区别？**
+
 平台推荐优化的是平台自己的停留时长和广告收入，而且只推本平台的内容。OpenBiliClaw 只为你一个人工作：画像存在你本机，你能看到它怎么理解你、随时纠正，推荐来自多个平台混排。
 
 **只支持 B 站吗？**
+
 不是。名字来自 B 站，但从 v0.3.0 起已支持 B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram，以及你在聊天里一句话订阅的任意网站和 RSS。
 
 **需要自己的 API Key 吗？要花钱吗？**
+
 不需要。项目内置硅基流动提供的免费模型和向量服务，装好就能用；也可以换成你自己的 OpenAI、Claude、Gemini、DeepSeek 或本地 Ollama。项目本身 MIT 开源、免费。
 
 **我的数据会上传吗？**
+
 行为记录、画像、候选池和对话历史都存在你本机的 SQLite，项目没有自己的服务器。去各平台找内容时会访问这些平台，调用模型时请求发给你选择的模型服务。
 
 **和 OpenClaw 这类通用 Personal Agent 是什么关系？**
+
 可以配合使用。OpenBiliClaw 内置 Agent Bridge 和 Skill，OpenClaw、Hermes、DeepSeek Harness 里的 Agent 可以读取你的推荐和画像，主动推送惊喜内容。
 
 ## ✨ 核心特性

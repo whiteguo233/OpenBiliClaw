@@ -227,21 +227,27 @@ Recommendation algorithms are essentially a **middleman** balancing engagement, 
 ## ❓ Q&A
 
 **What is OpenBiliClaw?**
+
 An open-source personal agent for content recommendation. It runs on your own machine, learns who you are from your browsing, feedback, and chat, then searches 14 platforms and any website on your behalf, with a reason for each pick.
 
 **How is it different from the feeds on Bilibili, TikTok, or YouTube?**
+
 Platform feeds optimize for the platform's watch time and ad revenue, and only show that platform's content. OpenBiliClaw works only for you: your profile stays on your machine, you can read and correct how it understands you, and picks are mixed across platforms.
 
 **Is it Bilibili-only?**
+
 No. The name comes from Bilibili, but since v0.3.0 it covers Bilibili, Xiaohongshu, Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram, and any website or RSS feed you add in chat.
 
 **Do I need an API key? Does it cost anything?**
+
 No. Free models and embeddings from SiliconFlow are built in, so it works right after install. You can switch to your own OpenAI, Claude, Gemini, DeepSeek, or local Ollama. The project is MIT-licensed and free.
 
 **Is my data uploaded anywhere?**
+
 Behavior history, profile, candidate pool, and chat history live in a local SQLite database, and the project runs no server of its own. Fetching content contacts the platforms themselves, and model calls go to the provider you choose.
 
 **How does it relate to general personal agents like OpenClaw?**
+
 They work together. OpenBiliClaw ships an Agent Bridge and Skills, so agents in OpenClaw, Hermes, or DeepSeek Harness can read your recommendations and taste profile and push surprise picks to you.
 
 ## ✨ Key Features
