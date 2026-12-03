@@ -68,7 +68,7 @@ def test_docs_homepage_mentions_current_platform_sources() -> None:
     assert "docs/platform-source-acceptance.instagram.md" in html
     assert "Linux.do、V2EX、微博等十一类来源" not in html
     assert "Weibo, and eight other platform sources" not in html
-    assert "登录微博后可在初始化时通过同源只读任务导入收藏、关注和互动" in html
+    assert "登录微博后，初始化时能导入你的收藏、关注和互动" in html
     assert f'"softwareVersion": "{project_version}"' in html
 
 
@@ -92,8 +92,8 @@ def test_docs_homepage_matches_readme_product_positioning() -> None:
 def test_docs_homepage_chinese_weibo_translation_is_chinese() -> None:
     html = (ROOT / "docs/index.html").read_text(encoding="utf-8")
 
-    assert html.count("公开 discovery 覆盖 search / hot / creator") == 2
-    assert html.count("Public discovery covers search, hot, and creator") == 1
+    assert html.count("搜索、热搜和博主内容不用登录") == 2
+    assert html.count("Search, trending, and creator posts work without signing in") == 1
 
 
 def test_docs_homepage_explains_notarized_macos_installation() -> None:

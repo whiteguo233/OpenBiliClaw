@@ -2010,31 +2010,31 @@ docker compose -f docker-compose.prebuilt.yml up -d
           <article class="source-card reveal" data-source="bilibili" data-categories="video">
             <span class="source-tag">Bilibili</span>
             <h3 data-i18n="sourceBiliTitle">B 站</h3>
-            <p data-i18n="sourceBiliText">历史、收藏、关注、搜索、趋势、关联链和跨域探索共同提供候选。</p>
+            <p data-i18n="sourceBiliText">读你的历史、收藏和关注来了解你，再按画像搜索、看热门、顺着相关视频往下找。需要在装了插件的浏览器登录 B 站。</p>
           </article>
 
           <article class="source-card reveal" data-source="xiaohongshu" data-categories="video">
             <span class="source-tag">Xiaohongshu</span>
             <h3 data-i18n="sourceXhsTitle">小红书</h3>
-            <p data-i18n="sourceXhsText">通过浏览器插件任务桥读取收藏、喜欢和页面内容，不由后端直接爬取。</p>
+            <p data-i18n="sourceXhsText">读你的收藏和点赞，也会按画像搜索笔记、看你关注的博主。全部在你已登录的浏览器里完成，后端不直接爬取。</p>
           </article>
 
           <article class="source-card reveal" data-source="douyin" data-categories="video">
             <span class="source-tag">Douyin</span>
             <h3 data-i18n="sourceDouyinTitle">抖音</h3>
-            <p data-i18n="sourceDouyinText">初始化信号走扩展任务；search、hot 和 feed 从抖音首页 DOM 操作触发，并被动收集页面响应。</p>
+            <p data-i18n="sourceDouyinText">读你的使用记录来了解你；搜索、热点和推荐流都通过浏览器插件在抖音页面里完成。</p>
           </article>
 
           <article class="source-card reveal" data-source="youtube" data-categories="video anonymous">
             <span class="source-tag">YouTube</span>
             <h3 data-i18n="sourceYoutubeTitle">YouTube</h3>
-            <p data-i18n="sourceYoutubeText">插件读取观看历史、订阅和点赞用于画像初始化，也支持 Takeout 离线导入；日常发现由后端搜索、热门和频道内容补池。</p>
+            <p data-i18n="sourceYoutubeText">读你的观看历史、订阅和点赞来了解你，也可以导入 Google Takeout 文件；日常由后端搜索、看热门和频道更新。</p>
           </article>
 
           <article class="source-card reveal" data-source="tiktok" data-categories="video anonymous">
             <span class="source-tag">TikTok</span>
             <h3 data-i18n="sourceTiktokTitle">TikTok（正式可用）</h3>
-            <p data-i18n="sourceTiktokText">正式可用、默认关闭。未登录可发现推荐流、话题和创作者视频；浏览器登录后可关键词搜索，需海外网络。</p>
+            <p data-i18n="sourceTiktokText">正式可用、默认关闭。不登录也能看推荐流、话题和创作者视频；在浏览器登录后可以按关键词搜索。需要海外网络。</p>
             <div class="source-links">
               <a href="https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/modules/tiktok.md" data-i18n="sourceTiktokEvidence">连接指南</a> ·
               <a href="https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/platform-source-acceptance.tiktok.md" data-i18n="sourceTiktokAcceptance">实测范围</a>
@@ -2044,55 +2044,55 @@ docker compose -f docker-compose.prebuilt.yml up -d
           <article class="source-card reveal" data-source="x" data-categories="community">
             <span class="source-tag">X / Twitter</span>
             <h3 data-i18n="sourceXTitle">X（Twitter）</h3>
-            <p data-i18n="sourceXText">初始化信号和 Cookie 由插件同步，后端以只读会话执行搜索、For You 与关注作者发现，推文使用文字卡片呈现。</p>
+            <p data-i18n="sourceXText">需要在浏览器登录 X。它会按画像搜索、看 For You 和你关注的作者，只读不发帖；推文以文字卡片显示。</p>
           </article>
 
           <article class="source-card reveal" data-source="zhihu" data-categories="community">
             <span class="source-tag">Zhihu</span>
             <h3 data-i18n="sourceZhihuTitle">知乎</h3>
-            <p data-i18n="sourceZhihuText">初始化信号和 search / hot / feed / creator / related discovery 都走已登录浏览器插件任务。</p>
+            <p data-i18n="sourceZhihuText">在你已登录的浏览器里读取你的知乎记录，并搜索问题、看热榜、推荐流、关注的作者和相关回答。</p>
           </article>
 
           <article class="source-card reveal" data-source="reddit" data-categories="community">
             <span class="source-tag">Reddit</span>
             <h3 data-i18n="sourceRedditTitle">Reddit</h3>
-            <p data-i18n="sourceRedditText">saved / upvoted / subscribed 初始化走插件；日常发现默认走内置 rdt-cli（自动同步会话），不可用时自动回退插件任务。</p>
+            <p data-i18n="sourceRedditText">读你收藏、点赞和订阅的版块来了解你；日常发现由后端完成，会自动同步浏览器的登录状态。</p>
           </article>
 
           <article class="source-card reveal" data-source="linuxdo" data-categories="community anonymous">
             <span class="source-tag">Linux.do</span>
             <h3 data-i18n="sourceLinuxdoTitle">Linux.do</h3>
-            <p data-i18n="sourceLinuxdoText">公开 search / hot / feed / creator / related 无需登录；书签 / 点赞 / 阅读记录用已登录浏览器同源只读 GET，只回传归一化字段。</p>
+            <p data-i18n="sourceLinuxdoText">搜索、热门和最新话题不用登录；登录后还能读你的书签、点赞和阅读记录，只读取、不改动，Cookie 不离开浏览器。</p>
           </article>
 
           <article class="source-card reveal" data-source="bangumi" data-categories="community anonymous">
             <span class="source-tag">Bangumi</span>
             <h3 data-i18n="sourceBangumiTitle">Bangumi</h3>
-            <p data-i18n="sourceBangumiText">官方匿名只读 API 提供条目搜索、排名和按日期浏览；填个人令牌或公开用户名即可导入收藏用于初始化。</p>
+            <p data-i18n="sourceBangumiText">用官方接口免登录搜索条目、看排行、按日期浏览；填用户名或个人令牌就能导入你的收藏。</p>
           </article>
 
           <article class="source-card reveal" data-source="v2ex" data-categories="community anonymous">
             <span class="source-tag">V2EX</span>
             <h3 data-i18n="sourceV2exTitle">V2EX</h3>
-            <p data-i18n="sourceV2exText">匿名公开发现覆盖 search / Node / Tab / hot / latest；已登录浏览器或可选 PAT 可只读导入本人主题、回复与收藏。</p>
+            <p data-i18n="sourceV2exText">搜索、节点、热门和最新话题不用登录；登录浏览器或填访问令牌后，能导入你自己的主题、回复和收藏。</p>
           </article>
 
           <article class="source-card reveal" data-source="weibo" data-categories="community anonymous">
             <span class="source-tag">Weibo</span>
             <h3 data-i18n="sourceWeiboTitle">微博</h3>
-            <p data-i18n="sourceWeiboText">公开 discovery 覆盖 search / hot / creator；登录微博后可在初始化时通过同源只读任务导入收藏、关注和互动，Cookie 不离开浏览器。</p>
+            <p data-i18n="sourceWeiboText">搜索、热搜和博主内容不用登录；登录微博后，初始化时能导入你的收藏、关注和互动，Cookie 不离开浏览器。</p>
           </article>
 
           <article class="source-card reveal" data-source="github" data-categories="community anonymous">
             <span class="source-tag">GitHub</span>
             <h3 data-i18n="sourceGithubTitle">GitHub</h3>
-            <p data-i18n="sourceGithubText">官方 REST API 匿名发现公开 repository；填公开用户名即可用 starred repositories 初始化画像，PAT 可选。</p>
+            <p data-i18n="sourceGithubText">用官方接口免登录发现公开仓库；填你的用户名，就能用你 Star 过的仓库来了解你，访问令牌可选。</p>
           </article>
 
           <article class="source-card reveal" data-source="instagram" data-categories="video">
             <span class="source-tag">Instagram</span>
             <h3 data-i18n="sourceInstagramTitle">Instagram（正式可用）</h3>
-            <p data-i18n="sourceInstagramText">正式可用、默认关闭。按话题和创作者发现内容；同一浏览器登录后可有界导入近期点赞、收藏和关注，需海外网络。</p>
+            <p data-i18n="sourceInstagramText">正式可用、默认关闭。按话题和创作者找内容；在同一个浏览器登录后，可以导入近期的点赞、收藏和关注。需要海外网络。</p>
             <div class="source-links">
               <a href="https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/modules/instagram.md" data-i18n="sourceInstagramSetup">连接指南</a> ·
               <a href="https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/platform-source-acceptance.instagram.md" data-i18n="sourceInstagramEvidence">实测范围</a>
@@ -2102,7 +2102,7 @@ docker compose -f docker-compose.prebuilt.yml up -d
           <article class="source-card reveal" data-source="web" data-categories="anonymous custom">
             <span class="source-tag">Web &amp; RSS</span>
             <h3 data-i18n="sourceWebTitle">通用 Web 与 RSS</h3>
-            <p data-i18n="sourceWebText">在「聊一聊」粘贴网站 URL 与内容需求，自动预览 RSS / Sitemap 或静态与动态页面（macOS 托管 Ego Lite，支持应用内人工登录接管），确认订阅后加入内容发现。</p>
+            <p data-i18n="sourceWebText">在「聊一聊」粘贴网站 URL，说一句想看什么，它会先试抓给你看；macOS 上需要登录的网站可以在应用里手动登录。确认订阅后加入内容发现。</p>
           </article>
         </div>
 
@@ -2467,39 +2467,39 @@ docker compose -f docker-compose.prebuilt.yml up -d
         filterAnonymous: "公开免登录可用",
         filterCustom: "自定义网站 / RSS",
         sourceBiliTitle: "B 站",
-        sourceBiliText: "历史、收藏、关注、搜索、趋势、关联链和跨域探索共同提供候选。",
+        sourceBiliText: "读你的历史、收藏和关注来了解你，再按画像搜索、看热门、顺着相关视频往下找。需要在装了插件的浏览器登录 B 站。",
         sourceXhsTitle: "小红书",
-        sourceXhsText: "通过浏览器插件任务桥读取收藏、喜欢和页面内容，不由后端直接爬取。",
+        sourceXhsText: "读你的收藏和点赞，也会按画像搜索笔记、看你关注的博主。全部在你已登录的浏览器里完成，后端不直接爬取。",
         sourceDouyinTitle: "抖音",
-        sourceDouyinText: "初始化信号走扩展任务；search、hot 和 feed 从抖音首页 DOM 操作触发，并被动收集页面响应。",
+        sourceDouyinText: "读你的使用记录来了解你；搜索、热点和推荐流都通过浏览器插件在抖音页面里完成。",
         sourceYoutubeTitle: "YouTube",
-        sourceYoutubeText: "插件读取观看历史、订阅和点赞用于画像初始化，也支持 Takeout 离线导入；日常发现由后端搜索、热门和频道内容补池。",
+        sourceYoutubeText: "读你的观看历史、订阅和点赞来了解你，也可以导入 Google Takeout 文件；日常由后端搜索、看热门和频道更新。",
         sourceTiktokTitle: "TikTok（正式可用）",
-        sourceTiktokText: "正式可用、默认关闭。未登录可发现推荐流、话题和创作者视频；浏览器登录后可关键词搜索，需海外网络。",
+        sourceTiktokText: "正式可用、默认关闭。不登录也能看推荐流、话题和创作者视频；在浏览器登录后可以按关键词搜索。需要海外网络。",
         sourceTiktokEvidence: "连接指南",
         sourceTiktokAcceptance: "实测范围",
         sourceXTitle: "X（Twitter）",
-        sourceXText: "初始化信号和 Cookie 由插件同步，后端以只读会话执行搜索、For You 与关注作者发现，推文使用文字卡片呈现。",
+        sourceXText: "需要在浏览器登录 X。它会按画像搜索、看 For You 和你关注的作者，只读不发帖；推文以文字卡片显示。",
         sourceZhihuTitle: "知乎",
-        sourceZhihuText: "初始化信号和 search / hot / feed / creator / related discovery 都走已登录浏览器插件任务。",
+        sourceZhihuText: "在你已登录的浏览器里读取你的知乎记录，并搜索问题、看热榜、推荐流、关注的作者和相关回答。",
         sourceRedditTitle: "Reddit",
-        sourceRedditText: "saved / upvoted / subscribed 初始化走插件；日常发现默认走内置 rdt-cli（自动同步会话），不可用时自动回退插件任务。",
+        sourceRedditText: "读你收藏、点赞和订阅的版块来了解你；日常发现由后端完成，会自动同步浏览器的登录状态。",
         sourceLinuxdoTitle: "Linux.do",
-        sourceLinuxdoText: "公开 search / hot / feed / creator / related 无需登录；书签 / 点赞 / 阅读记录用已登录浏览器同源只读 GET，只回传归一化字段。",
+        sourceLinuxdoText: "搜索、热门和最新话题不用登录；登录后还能读你的书签、点赞和阅读记录，只读取、不改动，Cookie 不离开浏览器。",
         sourceBangumiTitle: "Bangumi",
-        sourceBangumiText: "官方匿名只读 API 提供条目搜索、排名和按日期浏览；填个人令牌或公开用户名即可导入收藏用于初始化。",
+        sourceBangumiText: "用官方接口免登录搜索条目、看排行、按日期浏览；填用户名或个人令牌就能导入你的收藏。",
         sourceV2exTitle: "V2EX",
-        sourceV2exText: "匿名公开发现覆盖 search / Node / Tab / hot / latest；已登录浏览器或可选 PAT 可只读导入本人主题、回复与收藏。",
+        sourceV2exText: "搜索、节点、热门和最新话题不用登录；登录浏览器或填访问令牌后，能导入你自己的主题、回复和收藏。",
         sourceWeiboTitle: "微博",
-        sourceWeiboText: "公开 discovery 覆盖 search / hot / creator；登录微博后可在初始化时通过同源只读任务导入收藏、关注和互动，Cookie 不离开浏览器。",
+        sourceWeiboText: "搜索、热搜和博主内容不用登录；登录微博后，初始化时能导入你的收藏、关注和互动，Cookie 不离开浏览器。",
         sourceGithubTitle: "GitHub",
-        sourceGithubText: "官方 REST API 匿名发现公开 repository；填公开用户名即可用 starred repositories 初始化画像，PAT 可选。",
+        sourceGithubText: "用官方接口免登录发现公开仓库；填你的用户名，就能用你 Star 过的仓库来了解你，访问令牌可选。",
         sourceInstagramTitle: "Instagram（正式可用）",
-        sourceInstagramText: "正式可用、默认关闭。按话题和创作者发现内容；同一浏览器登录后可有界导入近期点赞、收藏和关注，需海外网络。",
+        sourceInstagramText: "正式可用、默认关闭。按话题和创作者找内容；在同一个浏览器登录后，可以导入近期的点赞、收藏和关注。需要海外网络。",
         sourceInstagramSetup: "连接指南",
         sourceInstagramEvidence: "实测范围",
         sourceWebTitle: "通用 Web 与 RSS",
-        sourceWebText: "在「聊一聊」粘贴网站 URL 与内容需求，自动预览 RSS / Sitemap 或静态与动态页面（macOS 托管 Ego Lite，支持应用内人工登录接管），确认订阅后加入内容发现。",
+        sourceWebText: "在「聊一聊」粘贴网站 URL，说一句想看什么，它会先试抓给你看；macOS 上需要登录的网站可以在应用里手动登录。确认订阅后加入内容发现。",
         sourcesNetwork: "Instagram 与 TikTok 均需海外网络：后端沿现有网络/代理设置，浏览器任务使用浏览器自身代理。插件默认包含两者的站点访问权限；请在设置中手动启用来源，并查看对应连接指南。",
         screensEyebrow: "Product",
         screensTitle: "一套本地后端，五种使用入口。",
@@ -2738,39 +2738,39 @@ docker compose -f docker-compose.prebuilt.yml up -d
         filterAnonymous: "Public / No Login",
         filterCustom: "Custom Sites / RSS",
         sourceBiliTitle: "Bilibili",
-        sourceBiliText: "History, favorites, follows, search, trends, related chains, and exploration all contribute candidates.",
+        sourceBiliText: "Reads your history, favorites, and follows to learn your taste, then searches, checks trends, and follows related videos. Sign in to Bilibili in the browser with the extension.",
         sourceXhsTitle: "Xiaohongshu",
-        sourceXhsText: "Favorites, likes, and page content are read through the browser extension task bridge, not by direct backend crawling.",
+        sourceXhsText: "Reads your saves and likes, and searches notes and followed creators based on your profile. Everything runs in your signed-in browser; the backend does not crawl it directly.",
         sourceDouyinTitle: "Douyin",
-        sourceDouyinText: "Init signals use extension tasks; search, hot, and feed trigger from the Douyin home page via DOM interactions.",
+        sourceDouyinText: "Reads your activity to learn your taste; search, trending, and the feed all run on the Douyin page through the browser extension.",
         sourceYoutubeTitle: "YouTube",
-        sourceYoutubeText: "The extension reads watch history, subscriptions, and likes for profile init, with offline Takeout import; backend search and trends refill the pool.",
+        sourceYoutubeText: "Reads your watch history, subscriptions, and likes to learn your taste, or imports a Google Takeout file; day to day the backend searches, checks trends, and follows channels.",
         sourceTiktokTitle: "TikTok (official)",
-        sourceTiktokText: "Officially available, disabled by default. Discover public feeds, hashtags, and creators without login; sign in for keyword search (overseas access required).",
+        sourceTiktokText: "Officially available, disabled by default. Browse the feed, hashtags, and creators without signing in; sign in through the browser for keyword search. Requires overseas network access.",
         sourceTiktokEvidence: "Setup",
         sourceTiktokAcceptance: "Tested scope",
         sourceXTitle: "X (Twitter)",
-        sourceXText: "The extension syncs init signals and cookies; the backend runs read-only search, For You, and followed-author discovery as text cards.",
+        sourceXText: "Sign in to X in your browser. It searches, reads For You, and follows authors you follow, read-only with no posting; tweets show as text cards.",
         sourceZhihuTitle: "Zhihu",
-        sourceZhihuText: "Init signals plus search / hot / feed / creator / related discovery all run through logged-in browser extension tasks.",
+        sourceZhihuText: "Reads your Zhihu activity in your signed-in browser, then searches questions, the hot list, the feed, followed authors, and related answers.",
         sourceRedditTitle: "Reddit",
-        sourceRedditText: "Init signals run through extension tasks; discovery defaults to backend rdt-cli with synced session and falls back to extension tasks if unavailable.",
+        sourceRedditText: "Reads your saved posts, upvotes, and subscribed subreddits to learn your taste; the backend handles daily discovery and syncs your browser session automatically.",
         sourceLinuxdoTitle: "Linux.do",
-        sourceLinuxdoText: "Public search / hot / feed / creator / related needs no login; bookmarks / likes / read history run same-origin GETs in-browser without uploading cookies.",
+        sourceLinuxdoText: "Search, hot, and latest topics work without signing in; once signed in it can read your bookmarks, likes, and reading history, read-only, without uploading cookies.",
         sourceBangumiTitle: "Bangumi",
-        sourceBangumiText: "Official anonymous read-only API provides search, ranked, and date browsing; add a personal token or public username for collection init.",
+        sourceBangumiText: "Uses the official API to search entries, see rankings, and browse by date without signing in; add your username or a personal token to import your collection.",
         sourceV2exTitle: "V2EX",
-        sourceV2exText: "Anonymous discovery covers search, Node, Tab, hot, and latest; logged-in browser or optional PAT reads topics, replies, and favorites.",
+        sourceV2exText: "Search, nodes, hot, and latest topics work without signing in; sign in through the browser or add an access token to import your own topics, replies, and favorites.",
         sourceWeiboTitle: "Weibo",
-        sourceWeiboText: "Public discovery covers search, hot, and creator; a signed-in Weibo browser can import favorites, follows, and mentions during init via read-only same-origin tasks without sending cookies to the backend.",
+        sourceWeiboText: "Search, trending, and creator posts work without signing in; after you sign in to Weibo, setup can import your favorites, follows, and interactions without sending cookies to the backend.",
         sourceGithubTitle: "GitHub",
-        sourceGithubText: "Official REST API anonymously discovers public repositories; a public username seeds starred repositories, while a PAT is optional.",
+        sourceGithubText: "Uses the official API to find public repositories without signing in; add your username and it learns from the repositories you starred. An access token is optional.",
         sourceInstagramTitle: "Instagram (official)",
-        sourceInstagramText: "Officially available, disabled by default. Discover topics and creators; sign in within the same browser for bounded likes/saves/follows import (overseas access required).",
+        sourceInstagramText: "Officially available, disabled by default. Finds content by topic and creator; sign in within the same browser to import recent likes, saves, and follows. Requires overseas network access.",
         sourceInstagramSetup: "Setup",
         sourceInstagramEvidence: "Tested scope",
         sourceWebTitle: "Generic Web & RSS",
-        sourceWebText: "Paste a website URL in Chat to preview RSS / Sitemap or static and dynamic pages (managed Ego Lite on macOS with in-app login takeover), then approve the subscription to add it to discovery.",
+        sourceWebText: "Paste a website URL in Chat and say what you want from it, and it fetches a preview first; on macOS you can sign in to sites that need it inside the app. Then approve the subscription to add it to discovery.",
         sourcesNetwork: "Instagram and TikTok need overseas connectivity. The backend follows your configured network/proxy route; browser tasks use the browser's own proxy. Enable each source in Settings and check its setup guide.",
         screensEyebrow: "Product",
         screensTitle: "One local backend, five ways to use it.",
