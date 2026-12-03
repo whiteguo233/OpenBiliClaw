@@ -44,6 +44,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 | M3 扩展工具集（含 Web probe 共 18 个） | ✅ | 见下文「v1 标准工具集」：`AgentToolContext` + `build_agent_tool_registry()` 总装，read / soft_write / hard_write 三级权限，handler 全部防御性降级 |
 | 多平台内容研究 | ✅ | 明确要求列全时跟随游标，要求打开第一条或逐条打开时按实际 URL 调用阅读工具，两者共用回合步数预算。空页会保留实际平台筛选。跟进有序清单时复核对应原链接，逐字引用直接使用读取结果。明确询问材料层级时补上实际取得的简介、标题等。用户点名 owner/repo 并要求对照本地与线上材料时，读对应的本地身份与原仓库链接，都会出现在工具轨迹中。默认口味伙伴在当前回合组合本地检索、平台搜索、原文阅读和按引用追问；[用户场景](../plans/2026-12-03-chat-content-research-spec.md) |
 | 公开网页与聊天笔记 | ✅ | search_web/read_webpage 按需联网并保留来源；agent_notes 可检索、CAS 更正和审批删除，后续聊天按权限注入有界引用 |
+| 选购核对 | ✅ | 在本轮已读材料中核对完整型号、规格、独立实测和在售报价；预算或报价有缺口时给带来源的候选。 |
 | 对话收敛 | ✅ | 所有角色共享需求优先规则；口味探寻师只在用户主动探索时访谈，信息够用即总结，连续两轮提问后先收敛。详见下文 Skill 体系 |
 | 会话聊天风格 | ✅ | 六种表达模板独立于功能角色；会话持久化、发送时冻结，三端选择与示例预览，工具权限保持 |
 | M4 skill 加载与切换 | ✅ | `agent/skill.py`：`SkillDefinition` + `*/SKILL.md` 解析（手写 frontmatter 子集，无 YAML 依赖）+ `load_skill_catalog()`（内置 → `data/skills/` 覆盖，非法文件跳过记日志）；4 个内置 skill；`suggest_skill` 元工具 + 端点 skill 绑定，见下文「Skill 体系（M4）」 |
@@ -105,6 +106,10 @@ agent/
 ## 公开 API
 
 ### AgentLoop
+
+购买决策在现有 `AgentLoop.run` 中使用独立的本轮证据。可选参数 `purchase_context` 携带同一会话中连续购买追问的预算和型号语境。检索结果触发有界阅读，已出现于公开材料的型号可继续定向查商品、规格与实测。模型通过本轮临时工具 `submit_purchase_choice` 提供型号、已读 URL 和短摘。正文、字幕可以支撑引文，搜索预览、标题和视频简介只提供线索。未核实的最终草稿不发送到 SSE。
+
+`read_content` 和 `read_webpage` 读取商品页时可附 `offers`，其中包含 `product`、`currency` 和 `price`。商品页公开的单一有效在售报价或明确购物页面中的可见标价可用于核对预算。价格区间、券后榜单、店铺首页与缺货页面无法单独支撑下单建议。公开网页最多读取 2 MiB，以覆盖实际约 1.8–1.9 MB 的商品详情与独立评测 HTML；字幕上限为 1 MiB，送入模型的正文仍按字符数分段。只有描述性商品标记时可继续核对页面可见的唯一标价与购买按钮。确认首选时同时给出正文规格和独立资料的原文链接；正文开头重复的标题不计为证据。存在普通价和优惠价时用普通价核对预算，附上商家写明的优惠条件。预算内售价无从核实或模型服务在查证中断时，答复交付已取得的材料与缺口。
 
 ```python
 from openbiliclaw.agent.loop import AgentLoop, AgentEvent

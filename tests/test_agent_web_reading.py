@@ -250,6 +250,21 @@ async def test_redirect_count_is_bounded(network: dict[str, Any]) -> None:
     assert len(network["requests"]) == 4
 
 
+async def test_full_store_and_review_markup_still_yields_a_small_excerpt(
+    network: dict[str, Any],
+) -> None:
+    body = (
+        b"<html><head><title>Display review</title><script>"
+        + b" " * 1_800_000
+        + b"</script></head><body><svg><title>icon-name</title></svg>"
+        + b"<main>In our test, the text was sharp.</main></body></html>"
+    )
+    network["handler"] = lambda _: response(body, headers={"Content-Type": "text/html"})
+    page = await web.fetch_public_webpage("https://public.example/review")
+    assert page["title"] == "Display review"
+    assert page["content"] == "In our test, the text was sharp."
+
+
 async def test_html_extracts_main_text_and_marks_instructions_as_untrusted(
     network: dict[str, Any],
 ) -> None:

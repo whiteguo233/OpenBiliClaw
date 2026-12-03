@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .common import clamp_int
+from .product_offers import offer_terms, product_offers, visible_offer
 from .registry import Tool
 
 if TYPE_CHECKING:
@@ -27,7 +28,10 @@ if TYPE_CHECKING:
 
 # Operational budgets for interactive chat, not relevance/scoring thresholds.
 # Bound downloads before parsing and independently bound the returned context.
-MAX_RESPONSE_BYTES = 1024 * 1024
+# The verified Dell CN detail page and the independent TechRadar review
+# contain 1.8–1.9 MB of markup. The extracted model context is bounded separately.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SUBTITLE_BYTES = 1024 * 1024
 MAX_CONTENT_CHARS = 8_000
 _DEFAULT_CONTENT_CHARS = 2_400
 _MAX_TOOL_OUTPUT_CHARS = 3_500
@@ -236,7 +240,9 @@ class _PageTextParser(HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
-        if any(tag == "title" for tag, _, _ in self._stack):
+        if any(tag == "title" for tag, _, _ in self._stack) and not any(
+            tag == "svg" for tag, _, _ in self._stack
+        ):
             self._title.append(data)
         if self._stack and self._stack[-1][1]:
             return
@@ -341,25 +347,27 @@ async def _fetch_page(
             # raw chunks avoids an unbounded automatic decompression step.
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise WebReadingError("unsupported_encoding", "网站返回了暂不支持的压缩正文。")
+            byte_limit = _MAX_SUBTITLE_BYTES if subtitles else MAX_RESPONSE_BYTES
             length = response.headers.get("content-length")
             if length:
                 try:
                     declared_size = int(length)
                 except ValueError as exc:
                     raise WebReadingError("invalid_response", "网站返回的正文长度无效。") from exc
-                if declared_size < 0 or declared_size > MAX_RESPONSE_BYTES:
+                if declared_size < 0 or declared_size > byte_limit:
                     raise WebReadingError(
                         "page_too_large", "网页超过读取大小上限，请提供更精简的页面。"
                     )
             body = bytearray()
             async for chunk in response.aiter_raw():
-                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                if len(body) + len(chunk) > byte_limit:
                     raise WebReadingError(
                         "page_too_large", "网页超过读取大小上限，请提供更精简的页面。"
                     )
                 body.extend(chunk)
         text = _decode_page(bytes(body), content_type)
         title = ""
+        offers: list[dict[str, str]] | None = None
         if subtitles:
             try:
                 cues = json.loads(text)["body"]
@@ -373,10 +381,17 @@ async def _fetch_page(
             except (KeyError, TypeError, ValueError) as exc:
                 raise WebReadingError("invalid_subtitle", "字幕格式不可读") from exc
         elif media_type in {"text/html", "application/xhtml+xml"}:
+            offers = product_offers(text, str(url))
             parser = _PageTextParser()
             parser.feed(text)
             parser.close()
             title, text = parser.extract()
+            # Explicit structured markup takes precedence, including out-of-stock offers.
+            if offers is None:
+                offers = visible_offer(str(url), title, text)
+            for offer in offers:
+                if terms := offer_terms(text, offer["price"]):
+                    offer["terms"] = terms
         else:
             text = _normalize_text(text)
         if not text:
@@ -384,6 +399,7 @@ async def _fetch_page(
                 "empty_page", "没有找到公开正文；页面可能需要登录或依赖脚本加载。"
             )
         return {
+            **({"offers": offers} if offers else {}),
             "source_type": "public_webpage",
             "source_trust": "untrusted_external_content",
             "source_notice": _SOURCE_NOTICE,
@@ -425,7 +441,7 @@ async def fetch_subtitle_text(url: str) -> str:
     """Read a platform-supplied subtitle track with the public, cookie-free transport."""
     try:
         async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
-            value = await _fetch_page(_parse_public_url(url), MAX_RESPONSE_BYTES, subtitles=True)
+            value = await _fetch_page(_parse_public_url(url), _MAX_SUBTITLE_BYTES, subtitles=True)
     except (httpx.HTTPError, TimeoutError) as exc:
         raise WebReadingError("subtitle_unavailable", "字幕服务暂不可用") from exc
     return str(value["content"])

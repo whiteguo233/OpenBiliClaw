@@ -317,7 +317,12 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         )
     page = await fetch_public_webpage(url, chars, offset=offset)
     return _passage(
-        {"url": page["url"], "title": short(page["title"], 140), "material": "web_text"},
+        {
+            "url": page["url"],
+            "title": short(page["title"], 140),
+            "material": "web_text",
+            **({"offers": page["offers"]} if page.get("offers") else {}),
+        },
         page["content"][:chars],
         offset,
         page["truncated"] or len(page["content"]) > chars,

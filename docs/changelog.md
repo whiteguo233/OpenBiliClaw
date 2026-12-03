@@ -4,6 +4,8 @@
 
 ## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
+- 修复选购问答仅凭视频预览给购买首选的问题。聊天按完整型号打开规格、实测与商品页，核对币种和预算，证据不足时列出候选和具体缺口。
+
 - 待发布：「聊一聊」可按主题检索收藏和本地素材、搜索已启用的平台并沿原引用阅读，支持翻页查全与原会话追问。明确要求列全时继续翻页，逐条阅读时按返回链接取材。三端显示检索进度，扩展离线时给出重连入口。[规格](plans/2026-12-03-chat-content-research-spec.md) · [15 个来源的实测结果](verification/2026-12-03-chat-content-research.md)。
 
 - 待发布修复：Claude 的默认模型统一为 `claude-sonnet-5-5`。`claude-sonnet-4-20250514`（Claude Sonnet 4）已于 2026-10-14 到达 EOL、请求直接报错，此前它同时是 `ClaudeProvider` 构造默认值、registry 空配置回退和桌面设置页默认值；浏览器扩展、CLI / agent 安装向导与 setup 向导此前停在 `claude-sonnet-4-6`。本次六处默认值一次对齐，同时把设置页 / 扩展提示文案与 `docs/modules/config.md` 的默认值同步，避免同一功能在不同端给出不同模型。价格从 $3/$15 降到 $2/$10 per 1M，静态价目表补齐 5.x 档位。[AWS Bedrock 模型生命周期：Sonnet 4 EOL](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4.html)

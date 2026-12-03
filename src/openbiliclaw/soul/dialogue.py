@@ -596,18 +596,24 @@ class SocraticDialogue:
                     prompt_user_message, str(getattr(service, "output_language", "") or "")
                 )
                 reply = ""
+                from openbiliclaw.agent.purchase_research import purchase_request
                 from openbiliclaw.agent.research_followups import previous_item_url
 
                 prior_answer = next(
                     (t.content for t in reversed(history[:-1]) if t.role == "agent"), ""
                 )
                 reference_url = previous_item_url(user_message, prior_answer)
+                buying = ""
+                for turn in history[-(DIALOGUE_WINDOW_TURNS * 2) :]:
+                    if turn.role == "user":
+                        buying = purchase_request(turn.content, buying)
                 async for event in agent_loop.run(
                     system_instruction=system,
                     user_message=localized_user_message,
                     original_user_message=user_message,
                     saved_scope=saved_scope,
                     **({"reference_url": reference_url} if reference_url else {}),
+                    **({"purchase_context": buying} if buying else {}),
                     history=prompt_history,
                     tools=tools,
                     approval_context={
