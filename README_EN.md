@@ -15,7 +15,7 @@
 [![Gitee Mirror](https://img.shields.io/badge/Gitee-Mirror-C71D23?style=flat-square&logo=gitee&logoColor=white)](https://gitee.com/whiteguo233/OpenBiliClaw)
 [![DSH Plugin Market](https://img.shields.io/static/v1?label=%E2%AD%90%20DSH&message=Plugin%20Market&color=7C3AED&style=flat-square)](https://dshfind.com/zh/plugins)
 
-[Homepage](https://whiteguo233.github.io/OpenBiliClaw/) | English | [中文](README.md)
+[Homepage](https://whiteguo233.github.io/OpenBiliClaw/?lang=en) | English | [中文](README.md)
 
 China code mirror: [OpenBiliClaw on AtomGit](https://atomgit.com/whiteguo233/OpenBiliClaw)
 
@@ -249,6 +249,14 @@ Behavior history, profile, candidate pool, and chat history live in a local SQLi
 **How does it relate to general personal agents like OpenClaw?**
 
 They work together. OpenBiliClaw ships an Agent Bridge and Skills, so agents in OpenClaw, Hermes, or DeepSeek Harness can read your recommendations and taste profile and push surprise picks to you.
+
+**Will it trap me in a filter bubble?**
+
+It does not just repeat what you already watch. Based on your profile it suggests areas you have never tried as interest probes; hits become long-term interests, misses quietly drop out.
+
+**How do I install it?**
+
+Download the macOS or Windows desktop installer and add the browser extension from the Chrome Web Store. Sign in to Bilibili or other platforms in that browser, then click once on the setup page to build your first profile. Docker and AI-assisted deployment also work.
 
 ## ✨ Key Features
 

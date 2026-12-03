@@ -6,11 +6,13 @@
 
 ### macOS 打开桌面安装包提示「无法验证开发者」或「未经安全验证」？
 
-当前 Release 是 ad-hoc signed、未 notarized 的实验性预发布。先把应用拖进「应用程序」，再右键 / Control-click `OpenBiliClaw.app` →「打开」→ 在弹窗里再点「打开」；也可以到「系统设置 → 隐私与安全性」点击「仍要打开」。
+现在 GitHub Release 上的 macOS 安装包都经过 Developer ID 签名和 Apple 公证，拖进「应用程序」后双击即可打开，不需要解除隔离。
+
+如果仍然看到这个提示，通常是装了很早的旧版本，或者是自己本地打包、没有公证的版本。先到 [Latest Release](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 换成最新安装包；本地打包的版本可以右键 / Control-click `OpenBiliClaw.app` →「打开」→ 在弹窗里再点「打开」，也可以到「系统设置 → 隐私与安全性」点击「仍要打开」。
 
 ### macOS 提示「OpenBiliClaw.app 已损坏，无法打开」？
 
-通常是下载隔离属性导致。确认安装包来自本项目 [Releases](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 后运行：
+只有旧版本或本地自行打包、没有公证的安装包会遇到，通常是下载隔离属性导致。确认安装包来自本项目 [Releases](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 后运行：
 
 ```bash
 APP="/Applications/OpenBiliClaw.app"

@@ -9,7 +9,7 @@
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
     <xhtml:link rel="alternate" hreflang="zh-CN" href="https://whiteguo233.github.io/OpenBiliClaw/" />
-    <xhtml:link rel="alternate" hreflang="en" href="https://whiteguo233.github.io/OpenBiliClaw/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://whiteguo233.github.io/OpenBiliClaw/?lang=en" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://whiteguo233.github.io/OpenBiliClaw/" />
     <image:image>
       <image:loc>https://whiteguo233.github.io/OpenBiliClaw/images/screenshot-recommend.png</image:loc>
@@ -32,5 +32,14 @@
       <image:loc>https://whiteguo233.github.io/OpenBiliClaw/images/screenshot-chat.png</image:loc>
       <image:title>侧边栏聊天界面</image:title>
     </image:image>
+  </url>
+  <url>
+    <loc>https://whiteguo233.github.io/OpenBiliClaw/?lang=en</loc>
+    <lastmod>2026-12-03</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.9</priority>
+    <xhtml:link rel="alternate" hreflang="zh-CN" href="https://whiteguo233.github.io/OpenBiliClaw/" />
+    <xhtml:link rel="alternate" hreflang="en" href="https://whiteguo233.github.io/OpenBiliClaw/?lang=en" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://whiteguo233.github.io/OpenBiliClaw/" />
   </url>
 </urlset>
