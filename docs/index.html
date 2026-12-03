@@ -591,104 +591,50 @@
 
     .hero-top-strip {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 10px 14px;
-      margin-bottom: 24px;
-      padding-bottom: 14px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-    }
-
-    .hero-eco-links {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .eco-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      min-height: 30px;
-      padding: 0 11px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 999px;
-      background: rgba(255, 255, 255, 0.06);
-      color: rgba(255, 255, 255, 0.88);
-      font-size: 12px;
-      font-weight: 700;
-      text-decoration: none;
-      transition: background 150ms ease, border-color 150ms ease;
-    }
-
-    .eco-pill:hover,
-    .eco-pill:focus-visible {
-      border-color: rgba(255, 255, 255, 0.34);
-      background: rgba(255, 255, 255, 0.12);
-      outline: 0;
-    }
-
-    .eco-pill .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 999px;
-      background: var(--cyan);
-    }
-
-    .eco-pill.accent .dot {
-      background: var(--pink);
+      margin-bottom: 28px;
     }
 
     .hero-sponsor {
       display: inline-flex;
       align-items: center;
       flex-wrap: wrap;
-      gap: 10px;
+      gap: 8px 10px;
+      color: rgba(255, 255, 255, 0.5);
+      font-size: 12px;
       text-decoration: none;
+      transition: color 150ms ease;
     }
 
-    .hero-sponsor-eyebrow {
-      color: rgba(255, 255, 255, 0.56);
+    .hero-sponsor:hover,
+    .hero-sponsor:focus-visible {
+      color: rgba(255, 255, 255, 0.78);
+      outline: 0;
+    }
+
+    .hero-sponsor-powered {
       font-size: 10.5px;
-      font-weight: 750;
+      font-weight: 700;
       letter-spacing: 0.1em;
       text-transform: uppercase;
     }
 
-    .hero-sponsor-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 5px 10px;
-      border-radius: 9px;
-      background: #fff;
-      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.24);
-      transition: transform 150ms ease;
-    }
-
-    .hero-sponsor:hover .hero-sponsor-badge,
-    .hero-sponsor:focus-visible .hero-sponsor-badge {
-      transform: translateY(-1px);
-    }
-
-    .hero-sponsor-powered {
-      color: #6b7280;
-      font-size: 9.5px;
-      font-weight: 750;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-    }
-
-    .hero-sponsor-badge img {
-      width: 104px;
+    /* The logo PNG has an opaque near-black box; lighten lets the hero background show through. */
+    .hero-sponsor img {
+      width: 92px;
       height: auto;
+      mix-blend-mode: lighten;
+      opacity: 0.86;
+      transition: opacity 150ms ease;
     }
 
-    .hero-sponsor-copy {
-      color: rgba(255, 255, 255, 0.65);
-      font-size: 12px;
+    .hero-sponsor:hover img,
+    .hero-sponsor:focus-visible img {
+      opacity: 1;
+    }
+
+    .hero-sponsor-copy::before {
+      content: "·";
+      margin-right: 10px;
     }
 
     .hero-grid {
@@ -1642,7 +1588,6 @@
 
       .hero-top-strip {
         margin-bottom: 24px;
-        padding-bottom: 16px;
       }
 
       .hero-metrics,
@@ -1723,31 +1668,10 @@
     <section class="hero section dark">
       <div class="inner">
         <div class="hero-top-strip">
-          <div class="hero-eco-links" aria-label="生态与镜像入口" data-i18n-attr="aria-label:heroEcoAria">
-            <a class="eco-pill accent" href="https://github.com/whiteguo233/dsh-openbiliclaw" target="_blank" rel="noopener noreferrer">
-              <span class="dot" aria-hidden="true"></span>
-              <span data-i18n="ecoDshPill">DeepSeek Harness 客户端插件</span>
-            </a>
-            <a class="eco-pill" href="https://github.com/whiteguo233/OpenBiliClaw-mobile" target="_blank" rel="noopener noreferrer">
-              <span class="dot" aria-hidden="true"></span>
-              <span data-i18n="ecoMobilePill">Flutter 原生移动 / 桌面 App</span>
-            </a>
-            <a class="eco-pill" href="https://gitee.com/whiteguo233/openbiliclaw/tree/main" target="_blank" rel="noopener noreferrer">
-              <span class="dot" aria-hidden="true"></span>
-              <span data-i18n="ecoGiteePill">Gitee 源码镜像</span>
-            </a>
-            <a class="eco-pill" href="https://atomgit.com/whiteguo233/OpenBiliClaw" target="_blank" rel="noopener noreferrer">
-              <span class="dot" aria-hidden="true"></span>
-              <span data-i18n="ecoAtomgitPill">AtomGit 镜像</span>
-            </a>
-          </div>
           <a class="hero-sponsor" href="https://www.siliconflow.cn" target="_blank" rel="noopener noreferrer" aria-label="Powered by SiliconFlow">
-            <span class="hero-sponsor-eyebrow" data-i18n="heroSponsorEyebrow">Technology partner</span>
-            <span class="hero-sponsor-badge">
-              <span class="hero-sponsor-powered">Powered by</span>
-              <img src="images/siliconflow-logo.png" alt="SiliconFlow" width="104" height="15">
-            </span>
-            <span class="hero-sponsor-copy" data-i18n="heroSponsorCopy">感谢硅基流动提供免费模型额度与推理支持。</span>
+            <span class="hero-sponsor-powered">Powered by</span>
+            <img src="images/siliconflow-logo-dark.png" alt="SiliconFlow" width="92" height="13">
+            <span class="hero-sponsor-copy" data-i18n="heroSponsorCopy">感谢硅基流动提供免费模型额度与推理支持</span>
           </a>
         </div>
 
@@ -2361,13 +2285,7 @@ docker compose -f docker-compose.prebuilt.yml up -d
         langToggleAria: "语言切换",
         starLinkLabel: "Star",
         starLinkAria: "在 GitHub 上给 OpenBiliClaw 点 Star",
-        heroEcoAria: "生态与镜像入口",
-        ecoDshPill: "DeepSeek Harness 客户端插件",
-        ecoMobilePill: "Flutter 原生移动 / 桌面 App",
-        ecoGiteePill: "Gitee 源码镜像",
-        ecoAtomgitPill: "AtomGit 镜像",
-        heroSponsorEyebrow: "Technology partner",
-        heroSponsorCopy: "感谢硅基流动提供免费模型额度与推理支持。",
+        heroSponsorCopy: "感谢硅基流动提供免费模型额度与推理支持",
         heroEyebrow: "开源 · 跑在你的电脑上 · 只为你一个人工作",
         heroTitle: "你的全网内容推荐 Personal Agent。",
         heroLead: "平台的推荐替平台工作，OpenBiliClaw 替你工作。它跑在你自己的电脑上，持续理解你，替你从 B 站、YouTube、小红书、X、Reddit 等 14 个平台和任意网站找值得看的内容。",
@@ -2632,13 +2550,7 @@ docker compose -f docker-compose.prebuilt.yml up -d
         langToggleAria: "Language switcher",
         starLinkLabel: "Star",
         starLinkAria: "Star OpenBiliClaw on GitHub",
-        heroEcoAria: "Ecosystem and source mirrors",
-        ecoDshPill: "DeepSeek Harness Plugin",
-        ecoMobilePill: "Flutter Native Mobile / Desktop App",
-        ecoGiteePill: "Gitee Mirror",
-        ecoAtomgitPill: "AtomGit Mirror",
-        heroSponsorEyebrow: "Technology partner",
-        heroSponsorCopy: "Thanks to SiliconFlow for free model credits and inference support.",
+        heroSponsorCopy: "Free model credits and inference from SiliconFlow",
         heroEyebrow: "Open source · runs on your machine · works only for you",
         heroTitle: "Your personal agent for content recommendation across the web.",
         heroLead: "Platform feeds work for the platform. OpenBiliClaw works for you. It runs on your own machine, keeps learning who you are, and finds what's worth your time across 14 platforms like Bilibili, YouTube, Xiaohongshu, X, and Reddit, plus any website.",
