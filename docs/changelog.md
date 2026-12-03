@@ -4,7 +4,7 @@
 
 ## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
-- 文档：README 中英文、项目主页与 GitHub About 统一改为「Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。
+- 文档：README 中英文、项目主页与 GitHub About 统一改为「内容推荐 Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。
 
 - 待发布修复：Claude 的默认模型统一为 `claude-sonnet-5-5`。`claude-sonnet-4-20250514`（Claude Sonnet 4）已于 2026-10-14 到达 EOL、请求直接报错，此前它同时是 `ClaudeProvider` 构造默认值、registry 空配置回退和桌面设置页默认值；浏览器扩展、CLI / agent 安装向导与 setup 向导此前停在 `claude-sonnet-4-6`。本次六处默认值一次对齐，同时把设置页 / 扩展提示文案与 `docs/modules/config.md` 的默认值同步，避免同一功能在不同端给出不同模型。价格从 $3/$15 降到 $2/$10 per 1M，静态价目表补齐 5.x 档位。[AWS Bedrock 模型生命周期：Sonnet 4 EOL](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4.html)
 

@@ -2,9 +2,9 @@
 
 # 🦀 OpenBiliClaw
 
-**你的 Personal Agent——跑在你自己的电脑上，持续理解你，替你去全网找值得看的内容**
+**你的内容推荐 Personal Agent——跑在你自己的电脑上，持续理解你，替你去全网找值得看的内容**
 
-*Your personal agent — runs on your machine, keeps learning who you are, and finds what's worth your time*
+*Your personal agent for content recommendation — runs on your machine, keeps learning who you are, and finds what's worth your time*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -63,7 +63,7 @@
 
 ## 10 秒看懂 OpenBiliClaw
 
-平台的推荐替平台工作，OpenBiliClaw 替你工作。它是一个开源、跑在你自己电脑上的 **Personal Agent**（只为你一个人工作的专属 Agent）：从你的浏览、反馈和对话里持续理解你，把这份理解写成你看得懂、也能随时纠正的画像，再带着它主动去 **B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram** 以及你用一句话订阅的**任意网站和 RSS** 里替你找内容，并说清楚每一条为什么适合你。
+平台的推荐替平台工作，OpenBiliClaw 替你工作。它是一个开源、专做内容推荐的 **Personal Agent**，跑在你自己的电脑上，只为你一个人工作：从你的浏览、反馈和对话里持续理解你，把这份理解写成你看得懂、也能随时纠正的画像，再带着它主动去 **B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram** 以及你用一句话订阅的**任意网站和 RSS** 里替你找内容，并说清楚每一条为什么适合你。
 
 | 跨平台 | 零门槛试用 | 本地优先 | 越用越懂你 |
 |---|---|---|---|
@@ -207,7 +207,7 @@
 
 ## 为什么需要 OpenBiliClaw？
 
-> 名字起源于 B 站（`Bili` = Bilibili，`Claw` = 爪子），项目最早只支持 B 站。从 v0.3.0 起已演进为通用跨平台 Agent，覆盖 B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram 与自定义网站 / RSS，持续扩展更多来源。
+> 名字起源于 B 站（`Bili` = Bilibili，`Claw` = 爪子），项目最早只支持 B 站。从 v0.3.0 起已演进为跨平台的内容推荐 Personal Agent，覆盖 B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram 与自定义网站 / RSS，持续扩展更多来源。
 
 传统推荐系统本质上是站在流量和广告指标一侧的**中间商**——它在十几个商业目标之间权衡排序，用户满意只是留存和变现的副产品；更麻烦的是每个平台彼此割裂，你在 B 站看机械键盘、在小红书研究咖啡器具、在 GitHub 收藏 Agent 项目，没有任何平台替你把这些线索拼成完整的“你”。
 

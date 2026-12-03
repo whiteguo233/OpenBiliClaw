@@ -2,7 +2,7 @@
 
 # 🦀 OpenBiliClaw
 
-**Your personal agent — runs on your machine, keeps learning who you are, and finds what's worth your time across the web**
+**Your personal agent for content recommendation — runs on your machine, keeps learning who you are, and finds what's worth your time across the web**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -61,7 +61,7 @@ China code mirror: [OpenBiliClaw on AtomGit](https://atomgit.com/whiteguo233/Ope
 
 ## OpenBiliClaw in 10 Seconds
 
-Platform feeds work for the platform. OpenBiliClaw works for you. It is an open-source **personal agent** that runs on your own machine: it learns who you are from your browsing, feedback, and chat, keeps that understanding as a profile you can read and correct, then goes out to **Bilibili, Xiaohongshu (RedNote), Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram**, plus **any website or RSS feed** you describe in chat, and tells you why each pick fits you.
+Platform feeds work for the platform. OpenBiliClaw works for you. It is an open-source **personal agent for content recommendation** that runs on your own machine and works only for you: it learns who you are from your browsing, feedback, and chat, keeps that understanding as a profile you can read and correct, then goes out to **Bilibili, Xiaohongshu (RedNote), Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram**, plus **any website or RSS feed** you describe in chat, and tells you why each pick fits you.
 
 | Cross-platform | Zero-setup free models | Local-first | Trainable |
 |---|---|---|---|
@@ -205,7 +205,7 @@ Full changelog: [docs/changelog.md](docs/changelog.md).
 
 ## Why OpenBiliClaw?
 
-> The name comes from Bilibili (`Bili` = Bilibili, `Claw` = "the claw that grabs content for you") — the project started as a Bilibili-only tool. Since v0.3.0 it has evolved into a general cross-platform Agent covering Bilibili, Xiaohongshu, Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram, and custom websites / RSS.
+> The name comes from Bilibili (`Bili` = Bilibili, `Claw` = "the claw that grabs content for you") — the project started as a Bilibili-only tool. Since v0.3.0 it has evolved into a cross-platform personal agent for content recommendation covering Bilibili, Xiaohongshu, Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram, and custom websites / RSS.
 
 Recommendation algorithms are essentially a **middleman** balancing engagement, ad revenue, and creator retention — your satisfaction is only a byproduct. Worse, every platform is a data silo: what you learn on Bilibili, bookmark on Xiaohongshu, and star on GitHub never connect into one picture of you.
 
