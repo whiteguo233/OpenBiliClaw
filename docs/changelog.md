@@ -4,7 +4,7 @@
 
 ## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
-- 文档：README 中英文、项目主页与 GitHub About 统一改为「全网内容推荐 Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。README 首屏先讲定位，DSH 公告、国内源和交流群挪到「快速开始」之后；README 与主页新增选型问答（主页带 FAQPage 结构化数据），新增 `docs/llms.txt`，修正主页残留的旧定位文案、旧版本号与 sitemap 日期。主页默认显示中文、英文版改用 `?lang=en`（hreflang 与 sitemap 同步），不再按浏览器语言自动切换，避免搜索引擎只收录英文；主页新增对比表与两条问答，安装区改为和 README 一致的四步；`docs/faq.md` 里过时的 macOS「未公证」说明已更正。主页 15 张平台卡片改成普通用户能看懂的说法：每张只讲能看到什么、要不要登录，技术细节留在模块文档。
+- 文档：README 中英文、项目主页与 GitHub About 统一改为「全网内容推荐 Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。README 首屏先讲定位，DSH 公告、国内源和交流群挪到「快速开始」之后；README 与主页新增选型问答（主页带 FAQPage 结构化数据），新增 `docs/llms.txt`，修正主页残留的旧定位文案、旧版本号与 sitemap 日期。主页默认显示中文、英文版改用 `?lang=en`（hreflang 与 sitemap 同步），不再按浏览器语言自动切换，避免搜索引擎只收录英文；主页新增对比表与两条问答，安装区改为和 README 一致的四步；`docs/faq.md` 里过时的 macOS「未公证」说明已更正。主页 15 张平台卡片改成普通用户能看懂的说法：每张只讲能看到什么、要不要登录，技术细节留在模块文档。社交预览图（`docs/images/social-preview-{zh,en}.png`）换成新定位标题加真实推荐页截图。
 
 - 待发布修复：Claude 的默认模型统一为 `claude-sonnet-5-5`。`claude-sonnet-4-20250514`（Claude Sonnet 4）已于 2026-10-14 到达 EOL、请求直接报错，此前它同时是 `ClaudeProvider` 构造默认值、registry 空配置回退和桌面设置页默认值；浏览器扩展、CLI / agent 安装向导与 setup 向导此前停在 `claude-sonnet-4-6`。本次六处默认值一次对齐，同时把设置页 / 扩展提示文案与 `docs/modules/config.md` 的默认值同步，避免同一功能在不同端给出不同模型。价格从 $3/$15 降到 $2/$10 per 1M，静态价目表补齐 5.x 档位。[AWS Bedrock 模型生命周期：Sonnet 4 EOL](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4.html)
 
