@@ -2,9 +2,9 @@
 
 # 🦀 OpenBiliClaw
 
-**你的私人内容 Agent——跑在你自己的电脑上，持续理解你，替你去全网找值得看的内容**
+**你的 Personal Agent——跑在你自己的电脑上，持续理解你，替你去全网找值得看的内容**
 
-*Your personal content agent — runs on your machine, keeps learning who you are, and finds what's worth your time*
+*Your personal agent — runs on your machine, keeps learning who you are, and finds what's worth your time*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -63,7 +63,7 @@
 
 ## 10 秒看懂 OpenBiliClaw
 
-平台的推荐替平台工作，OpenBiliClaw 替你工作。它是一个开源、跑在你自己电脑上的私人 Agent：从你的浏览、反馈和对话里持续理解你，把这份理解写成你看得懂、也能随时纠正的画像，再带着它主动去 **B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram** 以及你用一句话订阅的**任意网站和 RSS** 里替你找内容，并说清楚每一条为什么适合你。
+平台的推荐替平台工作，OpenBiliClaw 替你工作。它是一个开源、跑在你自己电脑上的 **Personal Agent**（只为你一个人工作的专属 Agent）：从你的浏览、反馈和对话里持续理解你，把这份理解写成你看得懂、也能随时纠正的画像，再带着它主动去 **B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram** 以及你用一句话订阅的**任意网站和 RSS** 里替你找内容，并说清楚每一条为什么适合你。
 
 | 跨平台 | 零门槛试用 | 本地优先 | 越用越懂你 |
 |---|---|---|---|

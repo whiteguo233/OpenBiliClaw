@@ -75,9 +75,9 @@ def test_docs_homepage_mentions_current_platform_sources() -> None:
 def test_docs_homepage_matches_readme_product_positioning() -> None:
     html = (ROOT / "docs/index.html").read_text(encoding="utf-8")
 
-    assert "私人 Agent · 跑在你的电脑上 · 只为你一个人工作" in html
-    assert "替你工作的私人内容 Agent。" in html
-    assert "A personal content agent that works for you." in html
+    assert "Personal Agent · 跑在你的电脑上 · 只为你一个人工作" in html
+    assert "你的 Personal Agent，替你去全网找内容。" in html
+    assert "Your personal agent, finding what's worth your time." in html
     assert "喜欢、不感兴趣和聊天反馈都会改变后续推荐" in html
     assert "一套本地后端，五种使用入口" in html
     assert "浏览器插件、桌面 Web、移动 Web、Flutter 原生客户端和 DSH 客户端插件" in html
