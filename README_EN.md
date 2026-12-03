@@ -30,35 +30,6 @@ China code mirror: [OpenBiliClaw on AtomGit](https://atomgit.com/whiteguo233/Ope
   <sub>Model compute support: thanks to <a href="https://www.siliconflow.cn">SiliconFlow</a> for free model credits and inference support · <a href="docs/partners.md">Partnership details</a></sub>
 </p>
 
-> ### 🆕 Big update: OpenBiliClaw now runs inside DeepSeek Harness
->
-> New **DSH client plugin** — install OpenBiliClaw into [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness): a persistent fourth column (Recommendations / Library / Chat / Profile / Settings) in the DSH web GUI, plus 22 Agent Bridge tools so agents can read recommendations, answer probes, and close the learning loop — browse cross-platform personalized content while you work in DSH. → [`github.com/whiteguo233/dsh-openbiliclaw`](https://github.com/whiteguo233/dsh-openbiliclaw)
->
-> 📱 Want a native app? The Flutter mobile client (Android / iOS / Web / desktop) lives in the separate repo [`OpenBiliClaw-mobile`](https://github.com/whiteguo233/OpenBiliClaw-mobile): recommendations, chat, profile, favorites / watch-later / 30-day history — all talking to the same local backend.
-
-> 🇨🇳 **Mainland China sources**: [Gitee](https://gitee.com/whiteguo233/openbiliclaw/tree/main) and [AtomGit](https://atomgit.com/whiteguo233/OpenBiliClaw) host source mirrors. Get the latest installers and extension packages from [GitHub Release](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) ([123 Cloud](https://4001474255.share.123pan.cn/123pan/IxbZMh-90KO3) currently holds v0.3.213 archive files only).
-
-## 💬 Community
-
-<div align="center">
-
-<table>
-  <tr>
-    <td align="center" valign="middle" width="420">
-      <img src="docs/images/user-community-qrcode.png" width="240" alt="QQ user community QR code" /><br/>
-      <b>QQ Community</b><br/>
-      <sub>Group <code>1073034112</code> · Scan to join</sub>
-    </td>
-    <td align="center" valign="middle" width="420">
-      <a href="https://discord.gg/PU6Xgch8yg"><img src="docs/images/discord-community-qrcode.jpg" width="240" alt="Discord community QR code" /></a><br/>
-      <b>Discord Community</b><br/>
-      <sub>Scan or <a href="https://discord.gg/PU6Xgch8yg">click to join</a> — invite never expires</sub>
-    </td>
-  </tr>
-</table>
-
-</div>
-
 ## OpenBiliClaw in 10 Seconds
 
 Platform feeds work for the platform. OpenBiliClaw works for you. It is an open-source **personal agent for content recommendation** that runs on your own machine and works only for you: it learns who you are from your browsing, feedback, and chat, keeps that understanding as a profile you can read and correct, then goes out to **Bilibili, Xiaohongshu (RedNote), Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram**, plus **any website or RSS feed** you describe in chat, and tells you why each pick fits you.
@@ -97,6 +68,35 @@ Four steps for most users. Firefox / Safari, Docker, shell script, and manual so
    - **Desktop Web**: visit `http://127.0.0.1:8420/web` (or `http://127.0.0.1:8420/`)
    - **Browser sidebar**: click the OpenBiliClaw extension icon on any supported site
    - **Mobile**: scan the extension header QR code to open `http://<your-LAN-IP>:8420/m/` (save to Home Screen), or install the native [Flutter client](https://github.com/whiteguo233/OpenBiliClaw-mobile) (Android / iOS include embedded [Tailnet](docs/modules/tailnet.md) access away from home)
+
+> ### 🆕 Big update: OpenBiliClaw now runs inside DeepSeek Harness
+>
+> New **DSH client plugin** — install OpenBiliClaw into [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness): a persistent fourth column (Recommendations / Library / Chat / Profile / Settings) in the DSH web GUI, plus 22 Agent Bridge tools so agents can read recommendations, answer probes, and close the learning loop — browse cross-platform personalized content while you work in DSH. → [`github.com/whiteguo233/dsh-openbiliclaw`](https://github.com/whiteguo233/dsh-openbiliclaw)
+>
+> 📱 Want a native app? The Flutter mobile client (Android / iOS / Web / desktop) lives in the separate repo [`OpenBiliClaw-mobile`](https://github.com/whiteguo233/OpenBiliClaw-mobile): recommendations, chat, profile, favorites / watch-later / 30-day history — all talking to the same local backend.
+
+> 🇨🇳 **Mainland China sources**: [Gitee](https://gitee.com/whiteguo233/openbiliclaw/tree/main) and [AtomGit](https://atomgit.com/whiteguo233/OpenBiliClaw) host source mirrors. Get the latest installers and extension packages from [GitHub Release](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) ([123 Cloud](https://4001474255.share.123pan.cn/123pan/IxbZMh-90KO3) currently holds v0.3.213 archive files only).
+
+## 💬 Community
+
+<div align="center">
+
+<table>
+  <tr>
+    <td align="center" valign="middle" width="420">
+      <img src="docs/images/user-community-qrcode.png" width="240" alt="QQ user community QR code" /><br/>
+      <b>QQ Community</b><br/>
+      <sub>Group <code>1073034112</code> · Scan to join</sub>
+    </td>
+    <td align="center" valign="middle" width="420">
+      <a href="https://discord.gg/PU6Xgch8yg"><img src="docs/images/discord-community-qrcode.jpg" width="240" alt="Discord community QR code" /></a><br/>
+      <b>Discord Community</b><br/>
+      <sub>Scan or <a href="https://discord.gg/PU6Xgch8yg">click to join</a> — invite never expires</sub>
+    </td>
+  </tr>
+</table>
+
+</div>
 
 ## 📸 Feature Preview
 
@@ -223,6 +223,26 @@ Recommendation algorithms are essentially a **middleman** balancing engagement, 
 > | Data ownership | Platform-owned | Usually cloud | 100% local SQLite |
 > | Explanations | "Guess you'll like" | None | Friend-like reasoning tailored to you |
 > | Customizability | None | Low | Swap LLMs / edit profile / add sites / plug in Agents |
+
+## ❓ Q&A
+
+**What is OpenBiliClaw?**
+An open-source personal agent for content recommendation. It runs on your own machine, learns who you are from your browsing, feedback, and chat, then searches 14 platforms and any website on your behalf, with a reason for each pick.
+
+**How is it different from the feeds on Bilibili, TikTok, or YouTube?**
+Platform feeds optimize for the platform's watch time and ad revenue, and only show that platform's content. OpenBiliClaw works only for you: your profile stays on your machine, you can read and correct how it understands you, and picks are mixed across platforms.
+
+**Is it Bilibili-only?**
+No. The name comes from Bilibili, but since v0.3.0 it covers Bilibili, Xiaohongshu, Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram, and any website or RSS feed you add in chat.
+
+**Do I need an API key? Does it cost anything?**
+No. Free models and embeddings from SiliconFlow are built in, so it works right after install. You can switch to your own OpenAI, Claude, Gemini, DeepSeek, or local Ollama. The project is MIT-licensed and free.
+
+**Is my data uploaded anywhere?**
+Behavior history, profile, candidate pool, and chat history live in a local SQLite database, and the project runs no server of its own. Fetching content contacts the platforms themselves, and model calls go to the provider you choose.
+
+**How does it relate to general personal agents like OpenClaw?**
+They work together. OpenBiliClaw ships an Agent Bridge and Skills, so agents in OpenClaw, Hermes, or DeepSeek Harness can read your recommendations and taste profile and push surprise picks to you.
 
 ## ✨ Key Features
 

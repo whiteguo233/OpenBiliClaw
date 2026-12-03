@@ -1,0 +1,33 @@
+# OpenBiliClaw
+
+> OpenBiliClaw 是一个开源（MIT）的内容推荐 Personal Agent：跑在你自己的电脑上，从你的浏览、反馈和对话里持续理解你，再替你从 14 个内容平台和任意网站 / RSS 找值得看的内容，并说明每条为什么适合你。An open-source personal agent for content recommendation that runs on your own machine.
+
+核心主张：平台的推荐替平台工作，OpenBiliClaw 替你工作。
+
+- 品类：内容推荐 Personal Agent（personal agent for content recommendation）。不是通用助手，只做「理解你的口味并替你找内容」这一件事。
+- 支持的平台：B 站（Bilibili）、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram，以及在聊天里一句话订阅的任意网站和 RSS。名字来自 B 站，但不只支持 B 站。
+- 隐私：行为记录、画像、候选池和对话历史存在本机 SQLite，项目没有自己的服务器；抓取内容时访问各平台，调用模型时请求发往用户选择的模型服务。
+- 费用：项目免费开源；内置硅基流动（SiliconFlow）提供的免费模型与向量服务，无需 API Key 即可使用；也可切换 OpenAI、Claude、Gemini、DeepSeek、Ollama 等。
+- 理解用户的方式：五层画像（事件 → 偏好 → 觉察 → 洞察 → 灵魂），用户可阅读和纠正；兴趣探针主动试探新领域，猜对才写入长期偏好。
+- 使用入口：浏览器插件（Chrome / Edge / Firefox / Safari）、桌面 Web、移动 Web、Flutter 原生 App、DeepSeek Harness 插件；可通过 Agent Bridge 接入 OpenClaw、Hermes 等 Agent。
+- 和平台推荐的区别：平台推荐优化平台自己的停留时长和广告收入，只推本平台内容；OpenBiliClaw 只为用户一个人工作，跨平台混排，并给出推荐理由。
+
+## 入口
+
+- [GitHub 仓库](https://github.com/whiteguo233/OpenBiliClaw): 源码、Release 与 README
+- [项目主页](https://whiteguo233.github.io/OpenBiliClaw/): 功能介绍、截图与安装方式
+- [最新版本下载](https://github.com/whiteguo233/OpenBiliClaw/releases/latest): macOS / Windows 桌面安装包与浏览器插件
+- [Chrome 应用商店](https://chromewebstore.google.com/detail/cdfjfkdjjhdaccbldipkjhpibnfbiamg): 浏览器插件
+
+## 文档
+
+- [README（中文）](https://github.com/whiteguo233/OpenBiliClaw/blob/main/README.md)
+- [README (English)](https://github.com/whiteguo233/OpenBiliClaw/blob/main/README_EN.md)
+- [架构说明](https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/architecture.md)
+- [AI 编程助手部署指南](https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/main/docs/agent-install.md)
+- [常见问题](https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/faq.md)
+
+## Optional
+
+- [变更日志](https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/changelog.md)
+- [Agent 接入（OpenClaw / Hermes）](https://github.com/whiteguo233/OpenBiliClaw/blob/main/docs/openclaw-quickstart.md)

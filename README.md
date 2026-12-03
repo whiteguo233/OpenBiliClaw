@@ -32,35 +32,6 @@
   <sub>模型算力支持：感谢 <a href="https://www.siliconflow.cn">硅基流动（SiliconFlow）</a> 提供免费模型额度与推理支持 · <a href="docs/partners.md">合作说明</a></sub>
 </p>
 
-> ### 🆕 重要更新：OpenBiliClaw 现在可以装进 DeepSeek Harness
->
-> 新增 **DSH 客户端插件** —— 把 OpenBiliClaw 装进 [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness)：DSH 界面常驻第四栏（推荐 / 内容库 / 对话 / 画像 / 设置），并注册 22 个 Agent Bridge 工具，让 DSH 里的 Agent 也能读推荐、答探测、闭环学习——边用 DSH 干活，边刷跨平台个性化内容。→ [`github.com/whiteguo233/dsh-openbiliclaw`](https://github.com/whiteguo233/dsh-openbiliclaw)
->
-> 📱 想要原生 App？Flutter 移动端客户端（Android / iOS / Web / 桌面）在独立仓库 [`OpenBiliClaw-mobile`](https://github.com/whiteguo233/OpenBiliClaw-mobile)：推荐、对话、画像、收藏 / 稍后再看 / 30 天历史一应俱全，连接同一本地后端。
-
-> 🇨🇳 **国内源**：[Gitee](https://gitee.com/whiteguo233/openbiliclaw/tree/main) 与 [AtomGit](https://atomgit.com/whiteguo233/OpenBiliClaw) 提供源码镜像；最新版安装包与插件请从 [GitHub Release](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 获取（[123 云盘](https://4001474255.share.123pan.cn/123pan/IxbZMh-90KO3)目前仅保留 v0.3.213 历史文件）。
-
-## 💬 用户交流群
-
-<div align="center">
-
-<table>
-  <tr>
-    <td align="center" valign="middle" width="420">
-      <img src="docs/images/user-community-qrcode.png" width="240" alt="QQ 用户交流群二维码" /><br/>
-      <b>QQ 用户群</b><br/>
-      <sub>群号 <code>1073034112</code> · 扫码加入交流</sub>
-    </td>
-    <td align="center" valign="middle" width="420">
-      <a href="https://discord.gg/PU6Xgch8yg"><img src="docs/images/discord-community-qrcode.jpg" width="240" alt="Discord 社区二维码" /></a><br/>
-      <b>Discord 社区</b><br/>
-      <sub>扫码或<a href="https://discord.gg/PU6Xgch8yg">点击加入</a>，链接长期有效</sub>
-    </td>
-  </tr>
-</table>
-
-</div>
-
 ## 10 秒看懂 OpenBiliClaw
 
 平台的推荐替平台工作，OpenBiliClaw 替你工作。它是一个开源、专做内容推荐的 **Personal Agent**，跑在你自己的电脑上，只为你一个人工作：从你的浏览、反馈和对话里持续理解你，把这份理解写成你看得懂、也能随时纠正的画像，再带着它主动去 **B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram** 以及你用一句话订阅的**任意网站和 RSS** 里替你找内容，并说清楚每一条为什么适合你。
@@ -99,6 +70,35 @@
    - **桌面大屏**：访问 `http://127.0.0.1:8420/web`（或直接打开 `http://127.0.0.1:8420/`）
    - **浏览器侧边栏**：在任意支持站点点击 OpenBiliClaw 扩展图标
    - **手机端**：用插件顶部二维码打开移动端 Web `http://<局域网 IP>:8420/m/`（可添加到主屏幕），或安装原生 [Flutter 客户端](https://github.com/whiteguo233/OpenBiliClaw-mobile)（Android / iOS 支持内嵌 [Tailnet](docs/modules/tailnet.md) 跨网络直连回家）
+
+> ### 🆕 重要更新：OpenBiliClaw 现在可以装进 DeepSeek Harness
+>
+> 新增 **DSH 客户端插件** —— 把 OpenBiliClaw 装进 [DeepSeek Harness](https://github.com/deepseek-ai/DeepSeek-Harness)：DSH 界面常驻第四栏（推荐 / 内容库 / 对话 / 画像 / 设置），并注册 22 个 Agent Bridge 工具，让 DSH 里的 Agent 也能读推荐、答探测、闭环学习——边用 DSH 干活，边刷跨平台个性化内容。→ [`github.com/whiteguo233/dsh-openbiliclaw`](https://github.com/whiteguo233/dsh-openbiliclaw)
+>
+> 📱 想要原生 App？Flutter 移动端客户端（Android / iOS / Web / 桌面）在独立仓库 [`OpenBiliClaw-mobile`](https://github.com/whiteguo233/OpenBiliClaw-mobile)：推荐、对话、画像、收藏 / 稍后再看 / 30 天历史一应俱全，连接同一本地后端。
+
+> 🇨🇳 **国内源**：[Gitee](https://gitee.com/whiteguo233/openbiliclaw/tree/main) 与 [AtomGit](https://atomgit.com/whiteguo233/OpenBiliClaw) 提供源码镜像；最新版安装包与插件请从 [GitHub Release](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 获取（[123 云盘](https://4001474255.share.123pan.cn/123pan/IxbZMh-90KO3)目前仅保留 v0.3.213 历史文件）。
+
+## 💬 用户交流群
+
+<div align="center">
+
+<table>
+  <tr>
+    <td align="center" valign="middle" width="420">
+      <img src="docs/images/user-community-qrcode.png" width="240" alt="QQ 用户交流群二维码" /><br/>
+      <b>QQ 用户群</b><br/>
+      <sub>群号 <code>1073034112</code> · 扫码加入交流</sub>
+    </td>
+    <td align="center" valign="middle" width="420">
+      <a href="https://discord.gg/PU6Xgch8yg"><img src="docs/images/discord-community-qrcode.jpg" width="240" alt="Discord 社区二维码" /></a><br/>
+      <b>Discord 社区</b><br/>
+      <sub>扫码或<a href="https://discord.gg/PU6Xgch8yg">点击加入</a>，链接长期有效</sub>
+    </td>
+  </tr>
+</table>
+
+</div>
 
 ## 📸 功能预览
 
@@ -225,6 +225,26 @@
 > | 数据归属 | 平台所有 | 通常云端 | 100% 本地 SQLite |
 > | 推荐解释 | “猜你喜欢” | 无 | 像朋友一样说清为什么适合你 |
 > | 可定制性 | 不可控 | 低 | 换模型 / 改画像 / 加网站 / 接 Agent |
+
+## ❓ 一问一答
+
+**OpenBiliClaw 是什么？**
+一个开源的内容推荐 Personal Agent。它跑在你自己的电脑上，从你的浏览、反馈和对话里理解你，再替你去 14 个平台和任意网站找内容，每条推荐都附上理由。
+
+**和 B 站、抖音、小红书自带的推荐有什么区别？**
+平台推荐优化的是平台自己的停留时长和广告收入，而且只推本平台的内容。OpenBiliClaw 只为你一个人工作：画像存在你本机，你能看到它怎么理解你、随时纠正，推荐来自多个平台混排。
+
+**只支持 B 站吗？**
+不是。名字来自 B 站，但从 v0.3.0 起已支持 B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram，以及你在聊天里一句话订阅的任意网站和 RSS。
+
+**需要自己的 API Key 吗？要花钱吗？**
+不需要。项目内置硅基流动提供的免费模型和向量服务，装好就能用；也可以换成你自己的 OpenAI、Claude、Gemini、DeepSeek 或本地 Ollama。项目本身 MIT 开源、免费。
+
+**我的数据会上传吗？**
+行为记录、画像、候选池和对话历史都存在你本机的 SQLite，项目没有自己的服务器。去各平台找内容时会访问这些平台，调用模型时请求发给你选择的模型服务。
+
+**和 OpenClaw 这类通用 Personal Agent 是什么关系？**
+可以配合使用。OpenBiliClaw 内置 Agent Bridge 和 Skill，OpenClaw、Hermes、DeepSeek Harness 里的 Agent 可以读取你的推荐和画像，主动推送惊喜内容。
 
 ## ✨ 核心特性
 
