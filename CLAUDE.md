@@ -244,3 +244,7 @@ Pre-merge checklist:
 ## Development Order
 
 Follow `docs/v0.1-todolist.md` roadmap: Connect -> Understand -> Discover -> Recommend -> Learn -> Extension -> Stable Delivery. Do not skip lower layers to build upper-layer features.
+
+## Agent Skills
+
+This repo has the `mattpocock-skills` Claude Code plugin installed (v1.2.3). Its issue-tracker, triage-label, and domain-doc conventions are configured **in `AGENTS.md` under `## Agent skills`** — that file is the single source for those settings, deliberately kept there so non-Claude agents read them independently. Consult it before running `/to-spec`, `/to-tickets`, `/triage`, or `/wayfinder`; the detail lives in `docs/agents/`.

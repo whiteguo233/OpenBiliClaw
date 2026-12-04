@@ -35,3 +35,21 @@ Python 统一使用 4 空格缩进、类型注解和清晰的模块边界；公�
 每次提交、合回 main 或发版，以及任何改动接口、模块边界、数据流、配置、CLI、依赖或对外集成的变更，均强制按范围同步模块文档、变更日志、架构图、CLI 与配置文档、安装器文档；权威逐项清单见 [CLAUDE.md「Documentation Requirements」](CLAUDE.md#documentation-requirements)。
 
 AGENTS.md 面向可能不会自动加载 CLAUDE.md 的非 Claude agent，因此本义务在此独立生效：即使未自动读取 CLAUDE.md，也必须打开上述链接并遵循清单，缺少相应文档更新的分支不得合入。
+
+## Agent skills
+
+本仓库安装了 `mattpocock-skills` Claude Code 插件（v1.2.3，来源 `mattpocock/skills`）。其中 `to-spec`、`to-tickets`、`triage`、`wayfinder`、`grill-with-docs`、`implement` 等 skill 依赖下面三项按仓库配置的约定。
+
+### Issue tracker
+
+issue、spec 与 triage 状态以 markdown 文件保存在 `.scratch/<feature-slug>/` 下，不依赖远程 CLI。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+使用五角色默认词表（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`），在本地 tracker 中体现为每个 issue 文件的 `Status:` 行。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+单上下文布局：仓库根 `CONTEXT.md` 加 `docs/adr/`，两者当前尚不存在，由 `/domain-modeling` 惰性创建。详见 `docs/agents/domain.md`。
+
+> 本段刻意放在 AGENTS.md 而非 CLAUDE.md：同上，非 Claude agent 需要独立读到这些配置。CLAUDE.md 侧只在文档要求处指回本文件。
