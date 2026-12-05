@@ -41,6 +41,13 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from openbiliclaw.image_service_port import (
+    await_published_port,
+    clear_published_port,
+    port_file_path,
+    preferred_port,
+    publish_url,
+)
 from openbiliclaw.proc import (
     ChildProcessSupervisor,
     ManagedChild,
@@ -1491,6 +1498,16 @@ def main() -> None:
 
     # The image proxy is always a dedicated child, even in the legacy
     # single-API-process fallback, so image work cannot stall API serving.
+    # It prefers OPENBILICLAW_IMAGE_SERVICE_PORT but binds the next free port
+    # when that one is taken, publishing the real port to this handoff file.
+    # ``openbiliclaw start`` does the same; both must read it back, because the
+    # child is the same module in both install modes.
+    image_service_port_file = port_file_path(
+        runtime_config.logging.directory_path
+        if runtime_config is not None
+        else project_root / "logs"
+    )
+    clear_published_port(image_service_port_file)
     children.append(
         ManagedChild(
             "image-service",
@@ -1503,8 +1520,17 @@ def main() -> None:
 
     try:
         child_supervisor.start()
-        image_service_port = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421")
-        os.environ["OPENBILICLAW_IMAGE_SERVICE_URL"] = f"http://127.0.0.1:{image_service_port}"
+        published_image_port = await_published_port(image_service_port_file)
+        if published_image_port is None:
+            # No handoff: the child crashed or could not write the file. Warn
+            # instead of silently proxying to a port we know may be taken.
+            published_image_port = preferred_port()
+            print(
+                "[OpenBiliClaw] 未读到 image-service 发布的端口"
+                f"（{image_service_port_file}），"
+                f"暂按 {published_image_port} 反代；封面图可能不可用。"
+            )
+        publish_url(published_image_port)
 
         if use_tray:
             # Windowed build: uvicorn runs in the background and a tray icon owns the

@@ -38,6 +38,16 @@ def _prevent_real_login_item_changes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(entry, "_reconcile_packaged_autostart", lambda _config: None)
 
 
+@pytest.fixture(autouse=True)
+def _skip_image_service_handoff_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The entry waits for a real child to publish a port; tests stub the child.
+
+    Without this every ``main()`` test would burn the full 10s handoff timeout
+    and then exercise the fallback path instead of the configured one.
+    """
+    monkeypatch.setattr(entry, "await_published_port", lambda *_args, **_kwargs: "8421")
+
+
 def test_reconcile_packaged_autostart_uses_shared_runtime_reconcile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

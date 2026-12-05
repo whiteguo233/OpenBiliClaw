@@ -591,6 +591,8 @@ TLS 初始化只复用默认 certifi CA 的 `SSLContext`：进程内最多 4 项
 
 成功响应会带 `Cache-Control: public, max-age=86400` 和 `X-Content-Type-Options: nosniff`，并写入本地图片缓存。缓存回退只用于上游网络失败、超时或 5xx 类上游错误；URL / redirect 白名单失败、非图片 Content-Type、超过 10MB 等校验类错误会保留 403 / 400 / 413 等明确状态，不会被统一折叠成 502。该接口按本地单用户后端设计，默认只应暴露在 `127.0.0.1` 或用户可信局域网；若用 `--host 0.0.0.0` 对外监听，应在反向代理层自行加访问控制。
 
+独立 `image_service` 子进程承载这套抓取/压缩工作。`OPENBILICLAW_IMAGE_SERVICE_PORT`（默认 8421）只是**偏好**而不是硬性要求：机器上另一个本地监听器（另一个实例、PowerShell 控制面等）占住它时，子进程在 `preferred..preferred+15` 内绑定第一个空闲端口，并把实际端口原子写入 `OPENBILICLAW_IMAGE_SERVICE_PORT_FILE`（默认 `<logs>/image-service.port`）。父进程等该文件出现后再设置 `OPENBILICLAW_IMAGE_SERVICE_URL`，因此 `openbiliclaw start` 与冻结桌面入口在非默认端口上仍能反代封面图。整段窗口都被占用时子进程仍然响亮失败（`RuntimeError`），不会静默降级；父进程在超时内读不到端口时打印告警并退回配置端口，而不是假装反代成功。父侧读取与 URL 组装集中在 `image_service_port.py`，两个启动入口共用，`tests/test_image_service_port.py` 的结构守卫防止任一入口再写死 URL。
+
 ### Boot Autostart API
 
 ```python
@@ -606,7 +608,7 @@ warning = autostart.reconcile(config)
 
 - `AutostartStatus(supported, registered, platform, mechanism, reason, detail)`：API、CLI 和插件 UI 共享的状态模型。`mechanism` 固定为 `launchd` / `windows_run` / `xdg_autostart` / `none`。
 - `build_launch_spec(config)`：生成登录项执行命令，固定为当前 Python 解释器执行 `-m openbiliclaw.cli start`，并注入 `OPENBILICLAW_PROJECT_ROOT`；如果能找到 `ollama`，会把其目录加入登录项 `PATH`。
-- `active_env_managed_inputs(config)`：检测会在桌面登录会话里丢失的环境变量来源（`OPENBILICLAW_*`、provider API key env、抖音 Cookie env），用于拒绝开启自启动。判定基准是 `snapshot_startup_env()` 在进程启动、写入任何运行时变量之前记录的 `OPENBILICLAW_*` 集合：`start` 与冻结桌面入口随后自己注入的 `OPENBILICLAW_FULL_WORKER`、`OPENBILICLAW_RECOMMENDATION_SOCK` / `_PORT`、`OPENBILICLAW_IMAGE_SERVICE_URL`、`OPENBILICLAW_RUNTIME_DATA_DIR` 等每次都重建，不算用户配置；调用方真正导出的同名变量仍在快照里，照常阻止注册。快照未建立（例如单测直接调用）时退回保守行为，所有已设置的 `OPENBILICLAW_*` 都计入。仅冻结程序中与实际随包目录一致且存在的 `OPENBILICLAW_SPONSORED_BUNDLE` 被视为可重建的内部路径；任意外部路径仍阻止注册。
+- `active_env_managed_inputs(config)`：检测会在桌面登录会话里丢失的环境变量来源（`OPENBILICLAW_*`、provider API key env、抖音 Cookie env），用于拒绝开启自启动。判定基准是 `snapshot_startup_env()` 在进程启动、写入任何运行时变量之前记录的 `OPENBILICLAW_*` 集合：`start` 与冻结桌面入口随后自己注入的 `OPENBILICLAW_FULL_WORKER`、`OPENBILICLAW_RECOMMENDATION_SOCK` / `_PORT`、`OPENBILICLAW_IMAGE_SERVICE_PORT` / `_PORT_FILE`、`OPENBILICLAW_IMAGE_SERVICE_URL`、`OPENBILICLAW_RUNTIME_DATA_DIR` 等每次都重建，不算用户配置；调用方真正导出的同名变量仍在快照里，照常阻止注册。快照未建立（例如单测直接调用）时退回保守行为，所有已设置的 `OPENBILICLAW_*` 都计入。仅冻结程序中与实际随包目录一致且存在的 `OPENBILICLAW_SPONSORED_BUNDLE` 被视为可重建的内部路径；任意外部路径仍阻止注册。
 - `autostart_shadowed(intended)`：写后 reload effective config，检测 `config.local.toml` 或环境变量是否覆盖了 `[autostart].enabled`。
 - `build_restart_env()`：为源码自动更新的 `os.execve()` 重启复制环境，移除启动快照之后注入的 `OPENBILICLAW_*`，让下一进程重新构建 worker、推荐传输和图片服务接线；保留调用方原本导出的同名变量、provider 凭据和其它环境。未建立快照时保守保留全部变量；不修改当前进程环境，重启失败后现有服务仍可继续运行。测试通过共享 fixture 在每个用例前重置快照、结束后恢复，避免 CLI／桌面入口污染其它守卫用例。
 - `reconcile(config)`：让配置 intent 与当前用户 OS 登录项对账；`enabled=false` 时移除残留项，`enabled=true` 且登录项缺失时在 env guard 通过后补注册。CLI daemon 与冻结桌面入口使用同一实现，失败返回可记录的警告而不阻断启动。

@@ -1303,6 +1303,13 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
 
     from openbiliclaw.api.app import create_app
     from openbiliclaw.config import load_config
+    from openbiliclaw.image_service_port import (
+        await_published_port,
+        clear_published_port,
+        port_file_path,
+        preferred_port,
+        publish_url,
+    )
     from openbiliclaw.proc import (
         ChildProcessSupervisor,
         ManagedChild,
@@ -1388,6 +1395,11 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
                 ),
             ]
         )
+    # The image service prefers its configured port but falls back to the next
+    # free one. It publishes whichever port it bound to this file; the parent
+    # must read it back instead of assuming the configured value.
+    image_service_port_file = port_file_path(load_config().logging.directory_path)
+    clear_published_port(image_service_port_file)
     children.append(
         ManagedChild(
             "image-service",
@@ -1433,14 +1445,29 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
 
         # Dedicated image proxy process: image fetching/compression lives here,
         # so it cannot squeeze recommendation serving / reshuffle / chat APIs.
+        _image_port_hint = preferred_port()
+        published_image_port = await_published_port(image_service_port_file)
+        if published_image_port is None:
+            # The child never published: it crashed, or the handoff file is not
+            # writable. Fall back to the configured port but say so — silently
+            # proxying to a port we already know is busy is the original bug.
+            published_image_port = _image_port_hint
+            _print_status_panel(
+                "warning",
+                "Image Proxy 端口",
+                f"未读到 image-service 发布的端口（{image_service_port_file}），"
+                f"暂按配置端口 {published_image_port} 反代；封面图可能不可用。",
+            )
         _print_status_panel(
             "info",
             "Image Proxy 进程",
-            f"已启动独立 image-proxy pid={child_pids.get('image-service')}（端口 8421）",
+            f"已启动独立 image-proxy pid={child_pids.get('image-service')}"
+            f"（端口 {published_image_port}）",
         )
-        # Main API forwards image requests to this local service.
-        image_service_port = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421")
-        os.environ["OPENBILICLAW_IMAGE_SERVICE_URL"] = f"http://127.0.0.1:{image_service_port}"
+        # Main API forwards image requests to this local service. The child may
+        # have fallen back to another port when the preferred one was taken, so
+        # trust the port it publishes rather than the configured default.
+        publish_url(published_image_port)
 
         listeners = create_wildcard_listener_sockets(host, port)
         if listeners is None:
