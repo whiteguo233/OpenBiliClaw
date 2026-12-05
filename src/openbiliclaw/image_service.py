@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import socket
 import time
 
 import uvicorn
@@ -63,10 +64,60 @@ async def image_proxy(url: str = Query(...)) -> Response:
     )
 
 
+def _port_available(host: str, port: int) -> bool:
+    """Report whether ``host:port`` can still be bound.
+
+    The default port is only a preference: on a busy machine something else
+    (another OpenBiliClaw instance, or an unrelated loopback listener) may
+    already hold it. Probing first turns a hard crash-loop into a fallback.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
+def resolve_port(host: str, preferred: int, span: int = 16) -> int:
+    """Return the first bindable port at or after ``preferred``.
+
+    Raises when the whole window is taken, so the caller still fails loudly
+    instead of silently serving nowhere.
+    """
+    for candidate in range(preferred, preferred + max(1, span)):
+        if _port_available(host, candidate):
+            return candidate
+    raise RuntimeError(
+        f"no free port in {preferred}..{preferred + span - 1} for the image service"
+    )
+
+
 def main() -> None:
-    port = int(os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421"))
+    preferred = int(os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421"))
     host = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_HOST", "127.0.0.1")
+    port = resolve_port(host, preferred)
+    if port != preferred:
+        logger.warning(
+            "image-service port %d is busy, falling back to %d", preferred, port
+        )
+    # Publish the effective port so the parent can reach this instance even
+    # when the fallback moved it. cli.py reads this file instead of assuming
+    # the configured default.
+    _publish_port(port)
     uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
+def _publish_port(port: int) -> None:
+    """Write the bound port next to the project's runtime state."""
+    target = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT_FILE", "").strip()
+    if target == "":
+        return
+    try:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(str(port))
+    except OSError:
+        logger.debug("could not publish image-service port to %s", target)
 
 
 if __name__ == "__main__":

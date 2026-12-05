@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import AsyncExitStack, suppress
@@ -1232,6 +1233,28 @@ def _worker_mode_requested() -> bool:
     return value not in {"0", "false", "no", "off"}
 
 
+def _await_image_service_port(preferred: str, port_file: str, timeout_seconds: float = 10.0) -> str:
+    """返回 image-service 实际绑定的端口。
+
+    子进程在首选端口被占用时会顺延到相邻空闲端口，并把结果写入
+    ``OPENBILICLAW_IMAGE_SERVICE_PORT_FILE``。父进程必须按它发布的端口
+    拼 URL，否则主 API 会反代到一个没人监听的地址。读不到时退回配置值。
+    """
+    if port_file.strip() == "":
+        return preferred
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            with open(port_file, encoding="utf-8") as handle:
+                published = handle.read().strip()
+            if published.isdigit():
+                return published
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return preferred
+
+
 def _spawn_background_child(name: str, module: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
     """拉起一个后台子进程,并把它的 stdout/stderr 落盘到 logs/child-<name>.log。
 
@@ -1388,6 +1411,16 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
                 ),
             ]
         )
+    # The image service may fall back to another port when its preferred one is
+    # taken; this file is how it tells the parent which port it actually bound.
+    image_service_port_file = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT_FILE", "").strip()
+    if image_service_port_file == "":
+        image_service_port_file = str(
+            load_config().logging.directory_path / "image-service.port"
+        )
+        os.environ["OPENBILICLAW_IMAGE_SERVICE_PORT_FILE"] = image_service_port_file
+    with suppress(OSError):
+        Path(image_service_port_file).unlink()
     children.append(
         ManagedChild(
             "image-service",
@@ -1433,13 +1466,20 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
 
         # Dedicated image proxy process: image fetching/compression lives here,
         # so it cannot squeeze recommendation serving / reshuffle / chat APIs.
+        _image_port_hint = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421")
         _print_status_panel(
             "info",
             "Image Proxy 进程",
-            f"已启动独立 image-proxy pid={child_pids.get('image-service')}（端口 8421）",
+            f"已启动独立 image-proxy pid={child_pids.get('image-service')}"
+            f"（端口 {_image_port_hint}，被占用时自动顺延）",
         )
-        # Main API forwards image requests to this local service.
-        image_service_port = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421")
+        # Main API forwards image requests to this local service. The child may
+        # have fallen back to another port when the preferred one was taken, so
+        # trust the port it publishes rather than the configured default.
+        image_service_port = _await_image_service_port(
+            os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421"),
+            os.environ.get("OPENBILICLAW_IMAGE_SERVICE_PORT_FILE", ""),
+        )
         os.environ["OPENBILICLAW_IMAGE_SERVICE_URL"] = f"http://127.0.0.1:{image_service_port}"
 
         listeners = create_wildcard_listener_sockets(host, port)
