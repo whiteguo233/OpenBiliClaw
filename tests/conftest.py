@@ -25,6 +25,25 @@ def _isolate_autostart_startup_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_image_service_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep image-service wiring out of every test, and out of its neighbours.
+
+    ``openbiliclaw start`` and the frozen desktop entry write these straight into
+    ``os.environ`` so the API process can reach the child proxy. A test that runs
+    either entry (or the wiring helpers) would otherwise hand the next test a
+    live port/URL — and the autostart env guard reads exactly that environment.
+    """
+    from openbiliclaw import image_service_port
+
+    for name in (
+        image_service_port.IMAGE_SERVICE_PORT_ENV,
+        image_service_port.IMAGE_SERVICE_PORT_FILE_ENV,
+        image_service_port.IMAGE_SERVICE_URL_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _default_test_client_is_local(monkeypatch: pytest.MonkeyPatch) -> None:
     """Model the local app origin; security tests pass an explicit peer/origin.
 
