@@ -3788,6 +3788,43 @@ eval_prefilter_mode = "  Shadow  "
 
         assert config.discovery.gen_batch == 30  # env var mis-nested → default kept
 
+    def test_image_service_wiring_env_vars_do_not_break_load_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Runtime image-proxy wiring must not crash config loading.
+
+        ``OPENBILICLAW_IMAGE_SERVICE_PORT`` and ``..._PORT_FILE`` both split into
+        ``image/service/port[/file]``: the generic walk used to write the first
+        one as a string and then descend into it for the second, raising
+        ``TypeError`` from every later ``load_config()`` in that process. The
+        parent sets both on itself when it spawns the image service.
+        """
+        toml_path = tmp_path / "c.toml"
+        toml_path.write_text("[api]\nport = 18420\n", encoding="utf-8")
+        monkeypatch.setenv("OPENBILICLAW_IMAGE_SERVICE_PORT", "8421")
+        monkeypatch.setenv("OPENBILICLAW_IMAGE_SERVICE_PORT_FILE", str(tmp_path / "p.port"))
+        monkeypatch.setenv("OPENBILICLAW_IMAGE_SERVICE_URL", "http://127.0.0.1:8422")
+        monkeypatch.setenv("OPENBILICLAW_IMAGE_SERVICE_HOST", "127.0.0.1")
+
+        config = load_config(toml_path)
+
+        assert config.api.port == 18420
+        # The real env-override path still works alongside the skipped wiring.
+        monkeypatch.setenv("OPENBILICLAW_API_PORT", "18421")
+        assert load_config(toml_path).api.port == 18421
+
+    def test_env_override_collision_with_scalar_is_ignored(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A name collision must not take down every later ``load_config()``."""
+        toml_path = tmp_path / "c.toml"
+        toml_path.write_text('[fabric]\nservice = "already-a-string"\n', encoding="utf-8")
+        monkeypatch.setenv("OPENBILICLAW_FABRIC_SERVICE_PORT", "8422")
+
+        config = load_config(toml_path)
+
+        assert config.api.port == 8420  # defaults intact, no crash
+
     def test_discovery_round_trips_through_save_load(self, tmp_path: Path) -> None:
         config_path = tmp_path / "config.toml"
         config = Config()

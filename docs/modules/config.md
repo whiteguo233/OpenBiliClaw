@@ -1557,6 +1557,8 @@ Web 仅在全局开关开启且至少存在一个 enabled recipe 时参与有效
 >
 > **环境变量覆盖**：本段字段名都是多词键（如 `kw_cache_high`），与 `[scheduler]` 多词字段一样，**不被** 通用 `OPENBILICLAW_SECTION_KEY` 覆盖机制支持——`OPENBILICLAW_DISCOVERY_GEN_BATCH` 会被按 `_` 拆成 `discovery.gen.batch` 而落不到字段上（静默保持默认，不报错）。需要覆盖请直接改 `config.toml`。
 >
+> 两个例外：① 父进程写给子进程的图片服务接线变量（`OPENBILICLAW_IMAGE_SERVICE_HOST` / `_PORT` / `_PORT_FILE` / `_URL`）整组跳过覆盖扫描——它们不是用户配置，按 `_` 拆开会凭空造出一个 `[image]` 表；② 任何环境变量名与磁盘上的标量字段撞车时（例如已有 `[fabric] service = "x"` 又设 `OPENBILICLAW_FABRIC_SERVICE_PORT`），该覆盖被忽略、保留磁盘值——旧实现会在这里抛 `TypeError`，让同一进程之后**每一次** `load_config()` 都失败。
+>
 > 非法 / 缺失 / 超范围的数值字段都会回退到上表默认值（与 `[scheduler]` 数值字段同一套 `_normalize_scheduler_int` 规范化）；`discovery` 写成非表（标量）时整段回退默认。
 
 #### `inspiration_breadth` 档位派生表（Phase 2）
