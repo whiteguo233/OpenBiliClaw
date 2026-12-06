@@ -2392,6 +2392,7 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
             or env_key in TLS_PROXY_ENV_VARS
             or env_key in TAILNET_ENV_VARS
             or env_key in _TAILNET_RUNTIME_ENV_VARS
+            or env_key in _IMAGE_SERVICE_WIRING_ENV_VARS
         ):
             continue
         incremental_field = _SOURCE_INCREMENTAL_ENV_FIELDS.get(env_key)
@@ -2401,9 +2402,24 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
                 scheduler[incremental_field] = env_value
             continue
         parts = env_key[len(prefix) :].lower().split("_")
-        current = raw
+        current: Any = raw
         for part in parts[:-1]:
-            current = current.setdefault(part, {})
+            if not isinstance(current, dict):
+                current = None
+                break
+            nested = current.get(part)
+            if nested is None:
+                nested = {}
+                current[part] = nested
+            elif not isinstance(nested, dict):
+                # The name collides with a scalar setting (``fabric.service``
+                # already holds a string): ignore the override instead of
+                # raising from every later ``load_config()``.
+                current = None
+                break
+            current = nested
+        if not isinstance(current, dict):
+            continue
         current[parts[-1]] = env_value
     return raw
 
@@ -4542,6 +4558,21 @@ _TAILNET_RUNTIME_ENV_VARS: frozenset[str] = frozenset(
     {
         "OPENBILICLAW_TAILNET_AUTH_KEY",
         "OPENBILICLAW_TAILNET_HELPER",
+    }
+)
+
+# Parent -> child image-proxy wiring, not user configuration. These names split
+# into ``image/service/port[/file]``, so the generic override walk would invent a
+# bogus ``[image]`` section and — with both set — descend into the string the
+# first one wrote and raise ``TypeError`` from *every* later ``load_config()``.
+# The parent sets them on itself at startup, so that crash would take the
+# daemon down right as it wires the image proxy. See ``image_service_port.py``.
+_IMAGE_SERVICE_WIRING_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "OPENBILICLAW_IMAGE_SERVICE_HOST",
+        "OPENBILICLAW_IMAGE_SERVICE_PORT",
+        "OPENBILICLAW_IMAGE_SERVICE_PORT_FILE",
+        "OPENBILICLAW_IMAGE_SERVICE_URL",
     }
 )
 

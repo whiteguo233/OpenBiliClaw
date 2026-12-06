@@ -8,6 +8,7 @@
 - 文档：`AGENTS.md` 新增「Agent skills」配置段（本地 markdown issue tracker、triage 标签、domain 文档约定），细节在 `docs/agents/`；`CLAUDE.md` 指回该段。
 
 - 待发布修复：image-service 不再把 8421 当硬性要求。端口被其它本地监听器占用时，子进程在 `preferred..preferred+15` 内顺延绑定，并把实际端口原子写入 handoff 文件；`openbiliclaw start` 与桌面打包入口都按发布端口拼 `OPENBILICLAW_IMAGE_SERVICE_URL`（读不到时打印告警后才会退回配置端口）。修复 Windows 上一台机器 8421 被 PowerShell 控制面稳定占用后，封面图长期 404、而 `logs/child-image-service.log` 只有 2392 条 bind traceback 的静默失败。父侧接线收敛到 `image_service_port.py`，两个启动入口共用，结构守卫测试防止再次写死。
+- 待发布修复：`OPENBILICLAW_IMAGE_SERVICE_PORT` 与 `..._PORT_FILE` 同时存在时不再让 `load_config()` 抛 `TypeError`。通用 `OPENBILICLAW_SECTION_KEY` 覆盖会把两者都拆成 `image/service/port[/file]`，先写入字符串、再往字符串里下钻，导致该进程之后每一次配置加载都失败（用户自己设过图片服务端口时，子进程 spawn 全部报错）。图片服务接线这四个变量改为整组跳过覆盖扫描；同时把「变量名撞上标量字段」从抛异常改成忽略覆盖。
 
 - 待发布修复：Claude 的默认模型统一为 `claude-sonnet-5-5`。`claude-sonnet-4-20250514`（Claude Sonnet 4）已于 2026-10-14 到达 EOL、请求直接报错，此前它同时是 `ClaudeProvider` 构造默认值、registry 空配置回退和桌面设置页默认值；浏览器扩展、CLI / agent 安装向导与 setup 向导此前停在 `claude-sonnet-4-6`。本次六处默认值一次对齐，同时把设置页 / 扩展提示文案与 `docs/modules/config.md` 的默认值同步，避免同一功能在不同端给出不同模型。价格从 $3/$15 降到 $2/$10 per 1M，静态价目表补齐 5.x 档位。[AWS Bedrock 模型生命周期：Sonnet 4 EOL](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4.html)
 
