@@ -251,7 +251,7 @@ class OpenAIProvider(LLMProvider):
             if (
                 not content.strip()
                 and self._provider_name == "openai_compatible"
-                and not self._is_minimax_flash(effective_model)
+                and not self._requires_minimax_adaptive_reasoning(effective_model)
                 and reasoning_effort is not None
                 and not effective_reasoning_effort
                 and self._reasoning_like_content(getattr(choice, "message", None))
@@ -407,7 +407,7 @@ class OpenAIProvider(LLMProvider):
             tool_calls=tool_calls or None,
             reasoning_content=(
                 str(getattr(message, "reasoning_content", "") or "")
-                if self._is_minimax_flash(effective_model)
+                if self._requires_minimax_adaptive_reasoning(effective_model)
                 else ""
             ),
         )
@@ -589,7 +589,7 @@ class OpenAIProvider(LLMProvider):
                 if content:
                     parts.append(content)
                     yield LLMStreamChunk(delta=content)
-                if self._is_minimax_flash(kwargs["model"]):
+                if self._requires_minimax_adaptive_reasoning(kwargs["model"]):
                     reasoning_parts.append(str(getattr(delta, "reasoning_content", "") or ""))
                 for raw_call in getattr(delta, "tool_calls", None) or []:
                     index = int(getattr(raw_call, "index", 0) or 0)
@@ -1167,7 +1167,7 @@ class OpenAIProvider(LLMProvider):
         current: list[str] = []
         text_pattern = ""
         if self._is_minimax_endpoint():
-            current = ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+            current = ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"]
             text_pattern = r"(?:minimax-(?:m\d|text-\d|vl-\d)|abab\d)"
         elif (urlparse(self.base_url).hostname or "").lower() == "openrouter.ai":
             # Live catalog (2026-10-23) lists the paid route only; a ``:free``
@@ -1216,11 +1216,11 @@ class OpenAIProvider(LLMProvider):
         """
 
         normalized = effort.strip().lower()
-        if self._is_minimax_flash(model):
-            # Flash always reasons: empty means the API default, not disabled.
+        if self._requires_minimax_adaptive_reasoning(model):
+            # These models always reason: empty means the API default, not disabled.
             if normalized and normalized not in {"low", "medium", "high", "xhigh", "max"}:
                 raise LLMProviderError(
-                    "MiniMax-M3.1-Flash requires adaptive reasoning; use low, medium, "
+                    f"{model} requires adaptive reasoning; use low, medium, "
                     "high, xhigh, max, or leave reasoning_effort empty."
                 )
             if self._provider_name == "openrouter":
@@ -1238,10 +1238,14 @@ class OpenAIProvider(LLMProvider):
 
     def _is_minimax_endpoint(self) -> bool:
         parsed = urlparse(self.base_url)
-        return (parsed.hostname or "").lower() in {"api.minimax.io", "api.minimaxi.com"}
+        return (parsed.hostname or "").lower() in {
+            "api.minimax.io",
+            "api.minimax.cn",
+            "api.minimaxi.com",
+        }
 
-    def _is_minimax_flash(self, model: str) -> bool:
-        return (self._is_minimax_endpoint() and model == "MiniMax-M3.1-Flash") or (
+    def _requires_minimax_adaptive_reasoning(self, model: str) -> bool:
+        return (self._is_minimax_endpoint() and model in {"MiniMax-M4", "MiniMax-M3.1-Flash"}) or (
             (urlparse(self.base_url).hostname or "").lower() == "openrouter.ai"
             and model == "minimax/minimax-m3.1-flash"
         )

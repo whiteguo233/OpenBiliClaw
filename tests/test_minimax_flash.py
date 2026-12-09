@@ -144,6 +144,20 @@ async def test_explicit_responses_flavor_preserves_flash_effort_and_client_histo
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("base_url", ["https://api.minimax.io/v1", "https://api.minimax.cn/v1"])
+async def test_m4_requires_adaptive_reasoning_on_direct_endpoints(wire, base_url):
+    make, requests = wire
+    provider = make(model="MiniMax-M4", base_url=base_url)
+    messages = [{"role": "user", "content": "hello"}]
+    await provider.complete(messages, reasoning_effort="xhigh")
+    body = json.loads(requests[0].content)
+    assert body["model"] == "MiniMax-M4"
+    assert body["reasoning_effort"] == "xhigh"
+    with pytest.raises(LLMProviderError, match="requires adaptive reasoning"):
+        await provider.complete(messages, reasoning_effort="none")
+    assert len(requests) == 1
+
+
 async def test_domestic_direct_endpoint_uses_same_flash_contract(wire):
     make, requests = wire
     await make(base_url="https://api.minimaxi.com/v1", effort="max").complete(
@@ -198,7 +212,8 @@ async def test_flash_error_never_retries_with_thinking_disabled(wire):
     assert "enable_thinking" not in json.loads(requests[0].content)
 
 
-async def test_tool_response_reasoning_and_history_replay(wire):
+@pytest.mark.parametrize("model", [FLASH, "MiniMax-M4"])
+async def test_tool_response_reasoning_and_history_replay(wire, model):
     make, requests = wire
     call = {
         "id": "call-weather",
@@ -206,11 +221,12 @@ async def test_tool_response_reasoning_and_history_replay(wire):
         "function": {"name": "weather", "arguments": '{"city":"Shanghai"}'},
     }
     provider = make(
+        model=model,
         reply={
             "id": "chat-tool",
             "object": "chat.completion",
             "created": 0,
-            "model": FLASH,
+            "model": model,
             "choices": [
                 {
                     "index": 0,
@@ -257,7 +273,8 @@ async def test_tool_response_reasoning_and_history_replay(wire):
     assert body["messages"][1]["reasoning_content"] == response.reasoning_content
 
 
-async def test_streamed_tool_reasoning_is_replayed_without_display(wire):
+@pytest.mark.parametrize("model", [FLASH, "MiniMax-M4"])
+async def test_streamed_tool_reasoning_is_replayed_without_display(wire, model):
     make, requests = wire
     deltas = [
         {"role": "assistant", "reasoning_content": "Check "},
@@ -279,13 +296,13 @@ async def test_streamed_tool_reasoning_is_replayed_without_display(wire):
             "id": "stream-test",
             "object": "chat.completion.chunk",
             "created": 0,
-            "model": FLASH,
+            "model": model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
         }
         for delta in deltas
     ]
     stream = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
-    provider = make(reply=stream + "data: [DONE]\n\n")
+    provider = make(model=model, reply=stream + "data: [DONE]\n\n")
     chunks = [
         chunk
         async for chunk in provider.stream_complete_with_tools(
@@ -298,7 +315,7 @@ async def test_streamed_tool_reasoning_is_replayed_without_display(wire):
     message = AgentLoop._assistant_message(
         response.content, AgentLoop._normalize_tool_calls(response), response.reasoning_content
     )
-    followup = make()
+    followup = make(model=model)
     await followup.complete_with_tools(
         [message, {"role": "tool", "tool_call_id": "call-1", "content": "sunny"}], tools=[]
     )
@@ -373,8 +390,15 @@ async def test_unrelated_compatible_endpoint_keeps_reasoning_behavior(wire):
     [
         (
             "https://api.minimax.io/v1",
-            ["MiniMax-M2.7", "MiniMax-M3", "MiniMax-Music-2.0", FLASH, "speech-02-hd"],
-            [FLASH, "MiniMax-M3", "MiniMax-Music-2.0", "speech-02-hd"],
+            [
+                "MiniMax-M2.7",
+                "MiniMax-M4",
+                "MiniMax-M3",
+                "MiniMax-Music-2.0",
+                FLASH,
+                "speech-02-hd",
+            ],
+            ["MiniMax-M4", FLASH, "MiniMax-M3", "MiniMax-Music-2.0", "speech-02-hd"],
         ),
         (
             "https://api.minimaxi.com/v1",

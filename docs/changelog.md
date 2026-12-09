@@ -4,6 +4,8 @@
 
 ## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
+- Show MiniMax-M4 when the direct provider advertises it and preserve its adaptive reasoning in tool conversations.
+
 - 文档：README 中英文、项目主页与 GitHub About 统一改为「全网内容推荐 Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。README 首屏先讲定位，DSH 公告、国内源和交流群挪到「快速开始」之后；README 与主页新增选型问答（主页带 FAQPage 结构化数据），新增 `docs/llms.txt`，修正主页残留的旧定位文案、旧版本号与 sitemap 日期。主页默认显示中文、英文版改用 `?lang=en`（hreflang 与 sitemap 同步），不再按浏览器语言自动切换，避免搜索引擎只收录英文；主页新增对比表与两条问答，安装区改为和 README 一致的四步；`docs/faq.md` 里过时的 macOS「未公证」说明已更正。主页 15 张平台卡片改成普通用户能看懂的说法：每张只讲能看到什么、要不要登录，技术细节留在模块文档。社交预览图（`docs/images/social-preview-{zh,en}.png`）换成新定位标题加真实推荐页截图。
 - 文档：`AGENTS.md` 新增「Agent skills」配置段（本地 markdown issue tracker、triage 标签、domain 文档约定），细节在 `docs/agents/`；`CLAUDE.md` 指回该段。
 
