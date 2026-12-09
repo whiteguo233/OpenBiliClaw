@@ -108,6 +108,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 本地 Ollama GPU → CPU 自动回退 | ✅ | 正式向量请求与诊断共享 endpoint/model 模式；CPU 实际返回有效向量后才确认恢复。 |
 | 2.1 Provider 实现 | ✅ | OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenAI-compatible，带 retry + 超时 |
 | OpenAI SDK 首次资源加载 | ✅ | Chat Completions / Responses 的惰性资源属性在工作线程解析，避免首次就绪探测同步导入 SDK 时阻塞封面、推荐及其它 HTTP 请求；实际异步请求与流仍运行在原事件循环。 |
+| MiniMax-M4 | ✅ | Discovery on direct MiniMax endpoints, adaptive effort validation and reasoning replay for tool calls |
 | MiniMax-M3.1-Flash 预设 | ✅ | CLI 与 `--llm-preset minimax` 默认 Flash；直连与 OpenRouter 模型发现优先当前文本模型、隐藏历史别名；Flash 自适应推理校验、`reasoning_content` 回放、$0.15 / $0.60（缓存 0.10）计价 |
 | Responses JSON 输入契约（issue #265） | ✅ | 拆分 system 后检查 `input`，缺少 JSON 标记时追加最小 user 指令，避免偏好分析 HTTP 400。 |
 | v0.3.x OrcaRouter Provider 支持 | ✅ | 新增 `OrcaRouterProvider`（OpenAI 兼容协议）：一个 Key 跑 150+ 模型，默认 `openai/gpt-4o`，默认端点 `https://api.orcarouter.ai/v1`；沿用统一超时 / 重试 / 错误归一化 / JSON mode 与 per-call model 覆盖。网关把 `reasoning_effort` 与嵌套 `reasoning` 对象都原样转发给上游路由，非推理模型会以 HTTP 400 拒绝（已对 `openai/gpt-4o` 实测），因此适配器**不发送任何推理参数**，推理模型使用自身默认档位 |
@@ -210,7 +211,8 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 The CLI MiniMax preset and `agent_bootstrap.py --llm-preset minimax` default to
 `MiniMax-M3.1-Flash` at `https://api.minimax.io/v1`. The current text suggestions
-are Flash first, then `MiniMax-M3`; saved legacy and custom model IDs remain usable.
+include `MiniMax-M4`, Flash and `MiniMax-M3` when the direct endpoint advertises them.
+M4 uses adaptive reasoning on the official global and China endpoints.
 Direct MiniMax model discovery hides historical text suggestions but leaves
 non-text models intact. OpenRouter discovery prioritizes the advertised
 `minimax/minimax-m3.1-flash` route and `minimax/minimax-m3`; it does not invent
