@@ -168,17 +168,18 @@ async def test_domestic_direct_endpoint_uses_same_flash_contract(wire):
     assert json.loads(requests[0].content)["reasoning_effort"] == "max"
 
 
-async def test_openrouter_verified_flash_uses_gateway_reasoning_schema(wire):
+@pytest.mark.parametrize("model", ["minimax/minimax-m4", "minimax/minimax-m3.1-flash"])
+async def test_openrouter_adaptive_models_use_gateway_reasoning_schema(wire, model):
     make, requests = wire
     provider = make(
         gateway=True,
-        model="minimax/minimax-m3.1-flash",
+        model=model,
         base_url="https://openrouter.ai/api/v1",
         effort="high",
     )
     await provider.complete([{"role": "user", "content": "hello"}])
     body = json.loads(requests[0].content)
-    assert body["model"] == "minimax/minimax-m3.1-flash"
+    assert body["model"] == model
     assert body["reasoning"] == {"effort": "high"}
     assert "reasoning_effort" not in body
     with pytest.raises(LLMProviderError, match="requires adaptive reasoning"):
@@ -239,7 +240,7 @@ async def test_tool_response_reasoning_and_history_replay(wire, model):
                     "finish_reason": "tool_calls",
                 }
             ],
-        }
+        },
     )
     tools = [
         {
@@ -412,9 +413,15 @@ async def test_unrelated_compatible_endpoint_keeps_reasoning_behavior(wire):
                 "minimax/minimax-01",
                 "minimax/minimax-m3",
                 "minimax/minimax-m3.1-flash",
+                "minimax/minimax-m4",
                 "other/model",
             ],
-            ["minimax/minimax-m3.1-flash", "minimax/minimax-m3", "other/model"],
+            [
+                "minimax/minimax-m4",
+                "minimax/minimax-m3.1-flash",
+                "minimax/minimax-m3",
+                "other/model",
+            ],
         ),
         (
             "https://relay.example/v1",
@@ -439,6 +446,19 @@ async def test_discovery_filters_text_only_and_never_invents_routes(
 def test_flash_cost_uses_direct_list_and_cache_prices(provider):
     assert estimate_cost(provider, FLASH, 1_000_000, 1_000_000) == 5.4
     assert estimate_cost(provider, FLASH, 1_000_000, 0, 1_000_000) == 0.108
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("openai", "MiniMax-M4"),
+        ("openai_compatible", "MiniMax-M4"),
+        ("openrouter", "minimax/minimax-m4"),
+    ],
+)
+def test_m4_cost_uses_international_list_price(provider, model):
+    assert estimate_cost(provider, model, 1_000_000, 1_000_000) == 28.08
+    assert estimate_cost(provider, model, 1_000_000, 0, 1_000_000) == 0.36
 
 
 def test_openrouter_flash_route_reports_the_advertised_list_price():

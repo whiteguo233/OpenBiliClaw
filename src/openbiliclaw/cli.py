@@ -2319,7 +2319,7 @@ _OPENAI_COMPAT_PRESETS: tuple[tuple[str, dict[str, str]], ...] = (
             "base_url": "https://api.minimax.io/v1",
             "default_model": "MiniMax-M3.1-Flash",
             "hint": (
-                "MiniMax-M3.1-Flash (默认 / 最新 / 1M ctx / 自适应推理) / MiniMax-M3。"
+                "MiniMax-M3.1-Flash (默认) / MiniMax-M4 (1M ctx / 自适应推理) / MiniMax-M3。"
                 "旧模型与自定义 ID 仍可用"
             ),
             "domain_alt": (

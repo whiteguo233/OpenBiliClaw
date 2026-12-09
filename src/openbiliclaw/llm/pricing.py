@@ -107,6 +107,7 @@ PRICING: dict[str, dict[str, tuple[float, float]]] = {
         # model names here so the cost report remains useful for them.
         "kimi-k2.6": (0.001, 0.004),
         "kimi-k2.5": (0.001, 0.004),
+        "MiniMax-M4": (0.00576, 0.02232),  # $0.80/$3.10 per M
         "MiniMax-M3.1-Flash": (0.00108, 0.00432),  # $0.15/$0.60 per M
         "MiniMax-M3": (0.00432, 0.01728),  # Conservative >512k estimate: $0.60/$2.40 per M
         "MiniMax-M2.7": (0.00216, 0.00864),  # $0.30/$1.20 per M
@@ -123,6 +124,7 @@ PRICING: dict[str, dict[str, tuple[float, float]]] = {
     },
     "openai_compatible": {
         # Direct MiniMax list-price estimate; custom gateways may charge differently.
+        "MiniMax-M4": (0.00576, 0.02232),  # $0.80/$3.10 per M
         "MiniMax-M3.1-Flash": (0.00108, 0.00432),
         # Generic OpenAI-protocol relays (SenseNova, BigModel, …) host
         # arbitrary models at arbitrary list prices. Without a row, the
@@ -174,6 +176,7 @@ PRICING: dict[str, dict[str, tuple[float, float]]] = {
         # list price ($0.15/$0.60 per M, 2026-10-23), so estimating it at
         # the generic fallback would overstate the cost report for the
         # exact route model discovery recommends.
+        "minimax/minimax-m4": (0.00576, 0.02232),
         "minimax/minimax-m3.1-flash": (0.00108, 0.00432),
         "default": (0.005, 0.015),
     },
@@ -268,7 +271,9 @@ def estimate_cost(
     non_cached = prompt_tokens - cached_tokens - cache_write_tokens
 
     discount = CACHE_HIT_DISCOUNT.get(provider, 0.5)
-    if model in {"MiniMax-M3.1-Flash", "minimax/minimax-m3.1-flash"}:
+    if model in {"MiniMax-M4", "minimax/minimax-m4"}:
+        discount = 0.05 / 0.80  # International list prices per million cached and uncached input.
+    elif model in {"MiniMax-M3.1-Flash", "minimax/minimax-m3.1-flash"}:
         discount = 0.10  # $0.015 per M cached input on the direct and OpenRouter list prices.
     estimate = (
         (non_cached / 1000.0) * input_rate
