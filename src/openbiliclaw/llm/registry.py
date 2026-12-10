@@ -18,6 +18,11 @@ from .dashscope_provider import DashScopeEmbeddingProvider
 from .gemini_provider import GeminiProvider, gemini_sdk_available
 from .ollama_provider import OllamaEmbeddingProvider, OllamaProvider
 from .openai_provider import DeepSeekProvider, OpenAIProvider
+from .opencode_go_provider import (
+    OPENCODE_GO_DEFAULT_BASE_URL,
+    OPENCODE_GO_DEFAULT_MODEL,
+    OpenCodeGoProvider,
+)
 from .openrouter_provider import OpenRouterProvider
 from .orcarouter_provider import OrcaRouterProvider
 from .requesty_provider import RequestyProvider
@@ -97,6 +102,7 @@ def _build_user_llm_registry(
         ("requesty", _maybe_requesty_provider(config, overrides)),
         ("api_route", _maybe_api_route_provider(config, overrides)),
         ("cheaperinference", _maybe_cheaperinference_provider(config, overrides)),
+        ("opencode_go", _maybe_opencode_go_provider(config, overrides)),
     ]
 
     for _name, provider in provider_specs:
@@ -266,6 +272,7 @@ def _build_instance_provider(
         "requesty": _maybe_requesty_provider,
         "api_route": _maybe_api_route_provider,
         "cheaperinference": _maybe_cheaperinference_provider,
+        "opencode_go": _maybe_opencode_go_provider,
         "openai_compatible": _maybe_openai_compatible_provider,
     }
     factory = factories.get(provider_type)
@@ -1093,6 +1100,33 @@ def _maybe_cheaperinference_provider(
     return CheaperInferenceProvider(
         api_key=cfg.api_key,
         model=cfg.model or "gpt-5.4-mini",
+        base_url=base_url,
+        timeout=float(config.llm.timeout),
+        proxy=_outbound_proxy(base_url),
+        trust_env=_outbound_trust_env(base_url),
+        reasoning_effort=cfg.reasoning_effort,
+    )
+
+
+def _maybe_opencode_go_provider(
+    config: Config, overrides: dict[str, LLMProvider]
+) -> LLMProvider | None:
+    """OpenCode Go subscription gateway (OpenAI-compatible).
+
+    Requires a Go API key; the endpoint defaults to the Go inference path and
+    the adapter adds the ``x-opencode-session`` + user-agent headers that Go
+    enforces for chat requests. The base URL stays overridable so a relay in
+    front of Go keeps working.
+    """
+    if "opencode_go" in overrides:
+        return overrides["opencode_go"]
+    cfg = config.llm.opencode_go
+    if not cfg.api_key.strip():
+        return None
+    base_url = cfg.base_url.strip() or OPENCODE_GO_DEFAULT_BASE_URL
+    return OpenCodeGoProvider(
+        api_key=cfg.api_key,
+        model=cfg.model or OPENCODE_GO_DEFAULT_MODEL,
         base_url=base_url,
         timeout=float(config.llm.timeout),
         proxy=_outbound_proxy(base_url),

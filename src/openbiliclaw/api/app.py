@@ -1306,6 +1306,7 @@ _RESETTABLE_CONFIG_FIELDS = {
     "llm.requesty.api_key": ("llm", "requesty", "api_key"),
     "llm.api_route.api_key": ("llm", "api_route", "api_key"),
     "llm.cheaperinference.api_key": ("llm", "cheaperinference", "api_key"),
+    "llm.opencode_go.api_key": ("llm", "opencode_go", "api_key"),
     "llm.openai_compatible.api_key": ("llm", "openai_compatible", "api_key"),
     "llm.embedding.api_key": ("llm", "embedding", "api_key"),
 }
@@ -21990,6 +21991,7 @@ def create_app(
                 requesty=_provider_out(_legacy_provider_projection("requesty")),
                 api_route=_provider_out(_legacy_provider_projection("api_route")),
                 cheaperinference=_provider_out(_legacy_provider_projection("cheaperinference")),
+                opencode_go=_provider_out(_legacy_provider_projection("opencode_go")),
                 embedding=EmbeddingConfigOut(
                     provider=cfg.llm.embedding.provider,
                     model=cfg.llm.embedding.model,
@@ -23122,6 +23124,7 @@ def create_app(
                 "requesty",
                 "api_route",
                 "cheaperinference",
+                "opencode_go",
             }:
                 return "", None
             instance_id = normalized_type.replace("_", "-")
@@ -23202,6 +23205,7 @@ def create_app(
             "requesty",
             "api_route",
             "cheaperinference",
+            "opencode_go",
         ):
             if provider_name in llm_data and isinstance(llm_data[provider_name], dict):
                 if bool(getattr(cfg.llm, "instance_routing", False)) and not native_payload:
@@ -23464,6 +23468,22 @@ def create_app(
                 provider=provider,
                 models=list(CHAT_MODELS),
                 message="内置免费模型目录，按实例选择。",
+                latency_ms=int((time.perf_counter() - started) * 1000),
+            )
+        if provider == "opencode_go":
+            # Go lists its models at /inference/go/v1/models, which is not part
+            # of the OpenAI-compatible base URL this draft would probe.
+            return ConfigModelDiscoveryResponse(
+                ok=False,
+                instance_id=target_instance_id,
+                provider=provider,
+                reasoning_efforts=efforts,
+                reasoning_efforts_source=effort_source,
+                error=(
+                    "OpenCode Go lists its models at "
+                    "https://opencode.ai/console/go#models; copy a model id from the "
+                    "console and enter it manually."
+                ),
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
         if provider not in {

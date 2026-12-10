@@ -62,6 +62,7 @@ CACHE_HIT_DISCOUNT: dict[str, float] = {
     "requesty": 0.50,
     "api_route": 0.50,
     "cheaperinference": 0.50,
+    "opencode_go": 0.50,
     "sponsored": 1.0,
     "siliconflow_free": 1.0,
     "ollama": 0.0,  # local; cached or not, cost is 0
@@ -197,6 +198,13 @@ PRICING: dict[str, dict[str, tuple[float, float]]] = {
     "cheaperinference": {
         # Gateway pricing follows the upstream model. Without knowing the
         # model, use the same midrange estimate as OpenRouter.
+        "default": (0.005, 0.015),
+    },
+    "opencode_go": {
+        # Subscription gateway: the monthly fee already covers included
+        # usage, so marginal cost is closer to zero. The budget model still
+        # needs a per-token estimate for the "extra usage" fallback, so keep
+        # the conservative relay-tier default instead of pricing it at 0.
         "default": (0.005, 0.015),
     },
     "sponsored": {"default": (0.0, 0.0)},  # historical usage records

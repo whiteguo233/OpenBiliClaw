@@ -75,6 +75,7 @@ _RELAY_PROVIDERS = frozenset(
         "requesty",
         "api_route",
         "cheaperinference",
+        "opencode_go",
     }
 )
 

@@ -640,7 +640,7 @@ PY
         echo ""
         echo "  1. Open the setup wizard for the recommended free Qwen + BGE-M3 option."
         echo "     If this build has no verified runtime release, choose your own provider:"
-        echo "     Supported: deepseek | openai | gemini | claude | openrouter | requesty | api_route | cheaperinference | openai_compatible"
+        echo "     Supported: deepseek | openai | gemini | claude | openrouter | requesty | api_route | cheaperinference | opencode_go | openai_compatible"
         echo "     (Local Ollama is embedding-only here — not offered as a chat provider.)"
         echo ""
         echo "  2. Free chat offers cloud BGE-M3 (default) or local Ollama embedding."
@@ -665,6 +665,7 @@ PY
                 echo "         Requesty:   https://app.requesty.ai/api-keys"
                 echo "         API Route:  https://global.api-route.com/"
                 echo "         Cheaper Inference: https://cheaperinference.com/signup"
+                echo "         OpenCode Go:       https://opencode.ai/console"
                 ;;
         esac
         case "$missing" in

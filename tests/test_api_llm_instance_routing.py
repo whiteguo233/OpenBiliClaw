@@ -420,3 +420,41 @@ def test_discover_models_reports_non_openai_protocol_provider_as_manual_only(
     assert body["reasoning_efforts"] == ["low", "medium", "high"]
     assert "does not expose" in body["error"]
     assert path.read_bytes() == before
+
+
+def test_discover_models_points_opencode_go_at_the_console_model_list(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    config = Config(
+        llm=LLMConfig(
+            instance_routing=True,
+            instances={
+                "opencode-go-main": LLMInstanceConfig(
+                    name="OpenCode Go",
+                    provider_type="opencode_go",
+                    enabled=True,
+                    api_key="oc-secret",
+                    model="kimi-k3",
+                )
+            },
+            default_chain=["opencode-go-main"],
+        )
+    )
+    client, path = _client(monkeypatch, tmp_path, config)
+    before = path.read_bytes()
+
+    response = client.post(
+        "/api/config/discover-models",
+        json={"instance_id": "opencode-go-main", "config": {}},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert body["provider"] == "opencode_go"
+    assert body["models"] == []
+    # Go's model list lives outside the OpenAI-compatible base URL, so the UI
+    # sends users to the console instead of probing a 404.
+    assert "https://opencode.ai/console/go#models" in body["error"]
+    assert path.read_bytes() == before

@@ -648,7 +648,7 @@ print(f"SERVICE_ERRORS={' | '.join(service_errors)}")
         Write-Host ''
         Write-Host '  1. Open the setup wizard for the recommended free Qwen + BGE-M3 option.'
         Write-Host '     If this build has no verified runtime release, choose your own provider:'
-        Write-Host '     Supported: deepseek | openai | gemini | claude | openrouter | requesty | api_route | cheaperinference | openai_compatible'
+        Write-Host '     Supported: deepseek | openai | gemini | claude | openrouter | requesty | api_route | cheaperinference | opencode_go | openai_compatible'
         Write-Host '     (Local Ollama is embedding-only here - not offered as a chat provider.)'
         Write-Host ''
         if ($missing -match 'api_key') {
@@ -661,6 +661,7 @@ print(f"SERVICE_ERRORS={' | '.join(service_errors)}")
             Write-Host '         Requesty:   https://app.requesty.ai/api-keys'
             Write-Host '         API Route:  https://global.api-route.com/'
             Write-Host '         Cheaper Inference: https://cheaperinference.com/signup'
+            Write-Host '         OpenCode Go:       https://opencode.ai/console'
             Write-Host ''
         }
         if ($missing -match 'bilibili.cookie') {

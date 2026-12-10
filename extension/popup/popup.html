@@ -7197,6 +7197,7 @@
             <option value="requesty">Requesty</option>
             <option value="api_route">API Route</option>
             <option value="cheaperinference">Cheaper Inference</option>
+            <option value="opencode_go">OpenCode Go</option>
             <option value="openai_compatible">OpenAI 协议兼容 (Groq/Together/Azure/vLLM)</option>
           </select>
         </div>
@@ -7222,6 +7223,7 @@
             <option value="requesty">Requesty</option>
             <option value="api_route">API Route</option>
             <option value="cheaperinference">Cheaper Inference</option>
+            <option value="opencode_go">OpenCode Go</option>
             <option value="openai_compatible">OpenAI 协议兼容 (Groq/Together/Azure/vLLM)</option>
           </select>
         </div>
@@ -7397,6 +7399,24 @@
             <input id="cfgCheaperinferenceBaseUrl" type="text" placeholder="https://api.cheaperinference.com/v1">
           </div>
         </div>
+        <!-- OpenCode Go -->
+        <div class="settings-provider-fields" data-provider="opencode_go">
+          <p class="settings-hint">
+            OpenCode Go 订阅网关（$10/月起）。chat 请求需要 x-opencode-session 头，适配器会自动生成稳定 session id，并用自己的 User-Agent 标识客户端。
+          </p>
+          <div class="settings-field">
+            <label for="cfgOpencodeGoKey">OpenCode Go API Key</label>
+            <input id="cfgOpencodeGoKey" type="password" autocomplete="off" placeholder="OpenCode Console 里的 API Key">
+          </div>
+          <div class="settings-field">
+            <label for="cfgOpencodeGoModel">Model</label>
+            <input id="cfgOpencodeGoModel" type="text" placeholder="kimi-k3">
+          </div>
+          <div class="settings-field">
+            <label for="cfgOpencodeGoBaseUrl">Base URL</label>
+            <input id="cfgOpencodeGoBaseUrl" type="text" placeholder="https://opencode.ai/inference/go/openai/v1">
+          </div>
+        </div>
         <!-- OpenAI Compatible -->
         <div class="settings-provider-fields" data-provider="openai_compatible">
           <p class="settings-hint">
@@ -7487,6 +7507,7 @@
             <option value="requesty">Requesty</option>
             <option value="api_route">API Route</option>
             <option value="cheaperinference">Cheaper Inference</option>
+            <option value="opencode_go">OpenCode Go</option>
             <option value="openai_compatible">OpenAI 协议兼容</option>
           </select>
         </div>
@@ -7508,6 +7529,7 @@
             <option value="requesty">Requesty</option>
             <option value="api_route">API Route</option>
             <option value="cheaperinference">Cheaper Inference</option>
+            <option value="opencode_go">OpenCode Go</option>
             <option value="openai_compatible">OpenAI 协议兼容</option>
           </select>
         </div>
@@ -7529,6 +7551,7 @@
             <option value="requesty">Requesty</option>
             <option value="api_route">API Route</option>
             <option value="cheaperinference">Cheaper Inference</option>
+            <option value="opencode_go">OpenCode Go</option>
             <option value="openai_compatible">OpenAI 协议兼容</option>
           </select>
         </div>
@@ -7550,6 +7573,7 @@
             <option value="requesty">Requesty</option>
             <option value="api_route">API Route</option>
             <option value="cheaperinference">Cheaper Inference</option>
+            <option value="opencode_go">OpenCode Go</option>
             <option value="openai_compatible">OpenAI 协议兼容</option>
           </select>
         </div>
@@ -9225,6 +9249,7 @@
                 <option value="requesty">Requesty</option>
                 <option value="api_route">API Route</option>
                 <option value="cheaperinference">Cheaper Inference</option>
+                <option value="opencode_go">OpenCode Go</option>
                 <option value="ollama">Ollama</option>
                 <option value="openai_compatible">OpenAI-compatible</option>
               </select>

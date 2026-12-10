@@ -157,3 +157,26 @@ def test_cheaperinference_provider_exposed_across_web_surfaces() -> None:
     assert 'cheaperinference: "gpt-5.4-mini"' in setup_html
     assert 'id="cfgCheaperinferenceKey"' in popup_html
     assert 'setVal("cfgCheaperinferenceKey", cfg.llm?.cheaperinference?.api_key)' in popup_js
+
+
+def test_opencode_go_provider_exposed_across_web_surfaces() -> None:
+    desktop_html = (ROOT / "src/openbiliclaw/web/desktop/index.html").read_text(encoding="utf-8")
+    desktop_js = (ROOT / "src/openbiliclaw/web/desktop/assets/js/app.js").read_text(
+        encoding="utf-8"
+    )
+    setup_html = (ROOT / "src/openbiliclaw/web/setup/index.html").read_text(encoding="utf-8")
+    popup_html = (ROOT / "extension/popup/popup.html").read_text(encoding="utf-8")
+    popup_js = (ROOT / "extension/popup/popup.js").read_text(encoding="utf-8")
+
+    for html in (desktop_html, setup_html, popup_html):
+        assert '<option value="opencode_go">OpenCode Go</option>' in html
+    for js in (desktop_js, popup_js):
+        assert 'opencode_go: "OpenCode Go"' in js
+        assert (
+            'opencode_go: { model: "kimi-k3", '
+            'base_url: "https://opencode.ai/inference/go/openai/v1" }'
+        ) in js
+    assert 'opencode_go: ["https://opencode.ai/console", "OpenCode Go"]' in setup_html
+    assert 'opencode_go: "kimi-k3"' in setup_html
+    assert 'id="cfgOpencodeGoKey"' in popup_html
+    assert 'setVal("cfgOpencodeGoKey", cfg.llm?.opencode_go?.api_key)' in popup_js

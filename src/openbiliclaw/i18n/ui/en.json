@@ -216,6 +216,8 @@
     "OpenBiliClaw 首页": "OpenBiliClaw Home",
     "OpenBiliClaw：后端未启动，先运行 openbiliclaw start": "OpenBiliClaw: backend isn't running — run openbiliclaw start first",
     "OpenBiliClaw：后端还没初始化，点击图标开始引导初始化": "OpenBiliClaw: backend isn't set up yet — click the icon to start guided setup",
+    "OpenCode Console 里的 API Key": "API key from the OpenCode Console",
+    "OpenCode Go 订阅网关（$10/月起）。chat 请求需要 x-opencode-session 头，适配器会自动生成稳定 session id，并用自己的 User-Agent 标识客户端。": "OpenCode Go is a subscription gateway ($10/month and up). Chat requests require the x-opencode-session header; the adapter generates a stable session id and identifies itself with its own User-Agent.",
     "P1 用户视觉画像、P2 弹幕语义、P3 视频关键帧本质都是排序信号加权，不是过滤。P1/P3 依赖多模态 image embedding，P2 只需文本 embedding；P1 每个极性反馈不足 8 条时会安全 no-op。关闭开关会保留缓存与参数并回退到原排序，不影响现有主流程；关键帧和弹幕目前仅作用于 B 站。": "P1 visual user profile, P2 danmaku semantics and P3 video keyframes are all ranking-signal weights, not filters. P1/P3 depend on multimodal image embedding, while P2 only needs text embedding; P1 safely no-ops when there are fewer than 8 feedback items per polarity. Turning a switch off keeps the cache and parameters and falls back to the original ranking, without affecting the main flow; keyframes and danmaku currently apply to Bilibili only.",
     "P2 弹幕摘要字数上限": "P2 danmaku summary character limit",
     "P2 弹幕预热视频数上限": "P2 danmaku warm-up video limit",

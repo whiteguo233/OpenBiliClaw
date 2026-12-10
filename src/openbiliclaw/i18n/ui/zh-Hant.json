@@ -217,6 +217,8 @@
     "OpenBiliClaw 首页": "OpenBiliClaw 首頁",
     "OpenBiliClaw：后端未启动，先运行 openbiliclaw start": "OpenBiliClaw：後端未啟動，先執行 openbiliclaw start",
     "OpenBiliClaw：后端还没初始化，点击图标开始引导初始化": "OpenBiliClaw：後端還沒初始化，點選圖示開始引導初始化",
+    "OpenCode Console 里的 API Key": "OpenCode Console 裡的 API Key",
+    "OpenCode Go 订阅网关（$10/月起）。chat 请求需要 x-opencode-session 头，适配器会自动生成稳定 session id，并用自己的 User-Agent 标识客户端。": "OpenCode Go 訂閱閘道器（$10/月起）。chat 請求需要 x-opencode-session 頭，介面卡會自動生成穩定 session id，並用自己的 User-Agent 標識客戶端。",
     "P1 用户视觉画像、P2 弹幕语义、P3 视频关键帧本质都是排序信号加权，不是过滤。P1/P3 依赖多模态 image embedding，P2 只需文本 embedding；P1 每个极性反馈不足 8 条时会安全 no-op。关闭开关会保留缓存与参数并回退到原排序，不影响现有主流程；关键帧和弹幕目前仅作用于 B 站。": "P1 使用者視覺畫像、P2 彈幕語義、P3 影片關鍵幀本質都是排序訊號加權，不是過濾。P1/P3 依賴多模態 image embedding，P2 只需文字 embedding；P1 每個極性反饋不足 8 條時會安全 no-op。關閉開關會保留快取與引數並回退到原排序，不影響現有主流程；關鍵幀和彈幕目前僅作用於 B 站。",
     "P2 弹幕摘要字数上限": "P2 彈幕摘要字數上限",
     "P2 弹幕预热视频数上限": "P2 彈幕預熱影片數上限",

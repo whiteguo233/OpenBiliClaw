@@ -29,6 +29,7 @@ from openbiliclaw.llm.claude_provider import ClaudeProvider
 from openbiliclaw.llm.gemini_provider import GeminiProvider, gemini_sdk_available
 from openbiliclaw.llm.ollama_provider import OllamaProvider
 from openbiliclaw.llm.openai_provider import DeepSeekProvider, OpenAIProvider
+from openbiliclaw.llm.opencode_go_provider import OpenCodeGoProvider
 from openbiliclaw.llm.openrouter_provider import OpenRouterProvider
 from openbiliclaw.llm.orcarouter_provider import OrcaRouterProvider
 from openbiliclaw.llm.requesty_provider import RequestyProvider
@@ -2009,6 +2010,70 @@ async def test_cheaperinference_list_models_keeps_only_text_models(
     monkeypatch.setattr(provider, "_create_model_list", fake_catalog)
 
     assert await provider.list_models() == ["claude-sonnet-5", "gpt-5.4-mini", "untyped-model"]
+
+
+def test_opencode_go_provider_defaults_and_session_header() -> None:
+    provider = OpenCodeGoProvider(api_key="sk-test")
+
+    assert provider.name == "opencode_go"
+    assert provider.base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert provider._model == "kimi-k3"
+    assert provider.supports_embedding is False
+    headers = provider._extra_headers()
+    # Go asks clients to identify themselves instead of sending the SDK default.
+    assert headers["User-Agent"].startswith("OpenBiliClaw/")
+    assert headers["x-opencode-session"] == provider.session_id
+    assert len(provider.session_id) == 32
+    assert provider._openai_reasoning_effort("kimi-k3", "high") is None
+
+
+def test_opencode_go_session_id_is_stable_per_endpoint_and_model() -> None:
+    first = OpenCodeGoProvider(api_key="sk-test", model="kimi-k3")
+    second = OpenCodeGoProvider(api_key="sk-test", model="kimi-k3")
+    other_model = OpenCodeGoProvider(api_key="sk-test", model="glm-5.4")
+    other_base = OpenCodeGoProvider(
+        api_key="sk-test",
+        model="kimi-k3",
+        base_url="https://relay.example.com/v1",
+    )
+    explicit = OpenCodeGoProvider(api_key="sk-test", session_id="conversation-1")
+
+    # Deterministic across instances / restarts so upstream prompt cache and
+    # routing keep the same conversation identity.
+    assert first.session_id == second.session_id
+    assert first.session_id != other_model.session_id
+    assert first.session_id != other_base.session_id
+    assert explicit._extra_headers()["x-opencode-session"] == "conversation-1"
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_complete_sends_session_and_user_agent_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = OpenCodeGoProvider(api_key="sk-test")
+    captured: dict[str, object] = {}
+
+    async def fake_request(**kwargs: object) -> SimpleNamespace:
+        captured.update(kwargs)
+        return _openai_response("opencode-go-ok")
+
+    monkeypatch.setattr(provider, "_request_with_retry", fake_request)
+    response = await provider.complete([{"role": "user", "content": "hi"}])
+
+    assert response.content == "opencode-go-ok"
+    assert captured["extra_headers"] == provider._extra_headers()
+    # Reasoning params are not forwarded: Go routes both reasoning and
+    # non-reasoning models behind one endpoint.
+    assert "reasoning_effort" not in captured
+    assert "extra_body" not in captured
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_model_discovery_points_at_console() -> None:
+    provider = OpenCodeGoProvider(api_key="sk-test")
+
+    with pytest.raises(NotImplementedError, match="console/go"):
+        await provider.list_models()
 
 
 def test_requesty_provider_accepts_regional_base_url() -> None:

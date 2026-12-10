@@ -97,6 +97,7 @@ SUPPORTED_PROVIDERS = (
     "requesty",
     "api_route",
     "cheaperinference",
+    "opencode_go",
 )
 REMOTE_PROVIDERS = (
     "openai",
@@ -109,6 +110,7 @@ REMOTE_PROVIDERS = (
     "requesty",
     "api_route",
     "cheaperinference",
+    "opencode_go",
 )
 
 # Providers whose backend has no embeddings endpoint. When a user picks
@@ -125,6 +127,7 @@ PROVIDERS_WITHOUT_EMBED = (
     "requesty",
     "api_route",
     "cheaperinference",
+    "opencode_go",
 )
 
 
@@ -212,6 +215,7 @@ HUMAN_LLM_MENU: tuple[tuple[str, str, str], ...] = (
     ("requesty", "Requesty 聚合", "openai/gpt-4o-mini"),
     ("api_route", "API Route 聚合", "gpt-5.5"),
     ("cheaperinference", "Cheaper Inference 聚合", "gpt-5.4-mini"),
+    ("opencode_go", "OpenCode Go 订阅", "kimi-k3"),
 )
 
 HUMAN_OPENAI_COMPAT_PRESETS: tuple[str, ...] = (
@@ -237,6 +241,7 @@ PROVIDER_MODEL_DEFAULTS: dict[str, str] = {
     "requesty": "openai/gpt-4o-mini",
     "api_route": "gpt-5.5",
     "cheaperinference": "gpt-5.4-mini",
+    "opencode_go": "kimi-k3",
     "ollama": "qwen2.5:7b",
 }
 
@@ -248,6 +253,7 @@ PROVIDER_BASE_URL_DEFAULTS: dict[str, str] = {
     "requesty": "https://router.requesty.ai/v1",
     "api_route": "https://global.api-route.com/v1",
     "cheaperinference": "https://api.cheaperinference.com/v1",
+    "opencode_go": "https://opencode.ai/inference/go/openai/v1",
 }
 
 
@@ -2157,6 +2163,7 @@ def _ensure_llm_instance(project_dir: Path, provider: str) -> str:
         "requesty": "Requesty",
         "api_route": "API Route",
         "cheaperinference": "Cheaper Inference",
+        "opencode_go": "OpenCode Go",
     }
     update_config_secret(
         config_path,
@@ -3353,6 +3360,7 @@ remote = {
     "requesty",
     "api_route",
     "cheaperinference",
+    "opencode_go",
 }
 instances = llm.get("instances", {}) if isinstance(llm.get("instances"), dict) else {}
 chain = llm.get("default_chain", []) if isinstance(llm.get("default_chain"), list) else []
@@ -3809,13 +3817,18 @@ def run(args: argparse.Namespace) -> int:
             return 3
         emit(BootstrapResult("ok", "dependencies_installed", {}))
         # Source installs use the same signed binary as desktop/Docker; no Rust toolchain.
-        sdk_python = project_dir / ".venv" / (
-            "Scripts/python.exe" if os.name == "nt" else "bin/python"
+        sdk_python = (
+            project_dir / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         )
         if sdk_python.exists():
             try:
                 run_streaming(
-                    [str(sdk_python), "-m", "openbiliclaw.runtime.sponsored_bundle", "--if-available"],
+                    [
+                        str(sdk_python),
+                        "-m",
+                        "openbiliclaw.runtime.sponsored_bundle",
+                        "--if-available",
+                    ],
                     cwd=project_dir,
                 )
             except RuntimeError as exc:

@@ -84,6 +84,8 @@ Popup 的 LLM 实例、默认链与模块选择支持 `api_route`（API Route）
 
 Popup 的 LLM 实例、默认链与模块选择支持 `cheaperinference`（Cheaper Inference），新实例预填 `gpt-5.4-mini` 与 `https://api.cheaperinference.com/v1`；API Key 经后端配置接口保存，模型发现与探测复用既有入口。
 
+Popup 的 LLM 实例、默认链与模块选择同样支持 `opencode_go`（OpenCode Go），新实例预填 `kimi-k3` 与 `https://opencode.ai/inference/go/openai/v1`；`x-opencode-session` 头由后端适配器生成，插件侧无额外配置项。模型发现对该类型不可用，界面按后端 `ok=false` 提示去 OpenCode 控制台取模型 ID。
+
 ## 完整候选评估器选项
 
 与 Web 统一用一句话说明 Jev 仅替换候选内容评估、聊天和画像等仍沿用原有 LLM 配置。

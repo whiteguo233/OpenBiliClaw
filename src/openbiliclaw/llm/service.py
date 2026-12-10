@@ -1197,6 +1197,7 @@ class LLMService:
             "requesty",
             "api_route",
             "cheaperinference",
+            "opencode_go",
         }:
             return False
 

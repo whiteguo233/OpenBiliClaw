@@ -1,7 +1,7 @@
 # OpenBiliClaw configuration example
 # Copy this file to config.toml and edit as needed.
 # 首次运行如果缺少 config.toml，程序会自动基于本文件生成模板。
-# 使用远程模型（OpenAI / Claude / Gemini / DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference）时，需要为调用链中的实例填写 api_key。
+# 使用远程模型（OpenAI / Claude / Gemini / DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go）时，需要为调用链中的实例填写 api_key。
 # 本地 Ollama 主要用于向量检索（embedding, bge-m3）。作为聊天 provider 属高级用法：
 # 捆绑的 Ollama 只装了 embedding 模型，小体积本地聊天模型达不到内容管线质量线，
 # 因此图形向导 / init / bootstrap 都不再推荐把它当聊天默认。确要如此的高级用户可手动
@@ -138,7 +138,7 @@ default_chain = ["deepseek"]
 concurrency = 3
 # Global request timeout for all LLM providers (seconds).
 # Applies to OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter /
-# OrcaRouter / Requesty / API Route / Cheaper Inference / openai_compatible. Allowed range: 10..1200. Default 1200s (20 minutes).
+# OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go / openai_compatible. Allowed range: 10..1200. Default 1200s (20 minutes).
 timeout = 1200
 # 估算校准系数（issue #353）。llm_usage 的费用来自静态价目表；如果实测账单
 # 稳定地是估算的 N 倍（尤其走 openai_compatible / 中转时），把这里设成 N，
@@ -216,6 +216,16 @@ catalog_path = ""
 # base_url = "https://api.cheaperinference.com/v1"
 #
 # default_chain = ["deepseek", "cheaperinference"]
+#
+# [llm.instances.opencode-go]
+# name = "OpenCode Go 订阅"
+# provider_type = "opencode_go"
+# enabled = true
+# api_key = "your-opencode-go-key"
+# model = "kimi-k3"
+# base_url = "https://opencode.ai/inference/go/openai/v1"
+#
+# default_chain = ["deepseek", "opencode-go"]
 
 # 两个固定免费实例共用普通路由：将所需 ID 加入 default_chain / 模块链。
 # 下列配置由程序管理，不可编辑；可同时加入两个实例并调整顺序。
@@ -388,7 +398,7 @@ executable = ""
 headed = false
 
 # ── 海外网络路由（仅作用于海外客户端）──
-# 作用范围：OpenAI / Claude / Gemini / DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / openai_compatible
+# 作用范围：OpenAI / Claude / Gemini / DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go / openai_compatible
 # 的 chat + embedding、YouTube(yt-dlp)、X(twitter-cli)、Reddit(rdt-cli /
 # OpenCLI)、Bangumi(api.bgm.tv 与封面 CDN lain.bgm.tv 均为海外 Cloudflare,
 # 国内网络直连易超时,需走代理)、GitHub 内容来源 / 自动更新、Codex OAuth。

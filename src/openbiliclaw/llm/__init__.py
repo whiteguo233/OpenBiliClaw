@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from .gemini_provider import GeminiProvider
     from .ollama_provider import OllamaProvider
     from .openai_provider import DeepSeekProvider, OpenAIProvider
+    from .opencode_go_provider import OpenCodeGoProvider
     from .openrouter_provider import OpenRouterProvider
     from .orcarouter_provider import OrcaRouterProvider
     from .registry import (
@@ -57,6 +58,7 @@ _LAZY_EXPORTS = {
     "OllamaProvider": ".ollama_provider",
     "DeepSeekProvider": ".openai_provider",
     "OpenAIProvider": ".openai_provider",
+    "OpenCodeGoProvider": ".opencode_go_provider",
     "OpenRouterProvider": ".openrouter_provider",
     "OrcaRouterProvider": ".orcarouter_provider",
     "RegistryBuildError": ".registry",
@@ -104,6 +106,7 @@ __all__ = [
     "LLMTimeoutError",
     "OllamaProvider",
     "OpenAIProvider",
+    "OpenCodeGoProvider",
     "OpenRouterProvider",
     "OrcaRouterProvider",
     "RegistryBuildError",

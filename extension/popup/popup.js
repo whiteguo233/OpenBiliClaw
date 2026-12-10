@@ -10174,6 +10174,7 @@ function bindSettings() {
     requesty: "Requesty",
     api_route: "API Route",
     cheaperinference: "Cheaper Inference",
+    opencode_go: "OpenCode Go",
     ollama: "Ollama",
     openai_compatible: "OpenAI-compatible",
   };
@@ -10188,6 +10189,7 @@ function bindSettings() {
     requesty: { model: "openai/gpt-4o-mini", base_url: "https://router.requesty.ai/v1" },
     api_route: { model: "gpt-5.5", base_url: "https://global.api-route.com/v1" },
     cheaperinference: { model: "gpt-5.4-mini", base_url: "https://api.cheaperinference.com/v1" },
+    opencode_go: { model: "kimi-k3", base_url: "https://opencode.ai/inference/go/openai/v1" },
     ollama: { model: "qwen2.5:7b", base_url: "http://127.0.0.1:11434/v1" },
     openai_compatible: { model: "", base_url: "" },
   };
@@ -11025,6 +11027,9 @@ function bindSettings() {
     setVal("cfgCheaperinferenceKey", cfg.llm?.cheaperinference?.api_key);
     setVal("cfgCheaperinferenceModel", cfg.llm?.cheaperinference?.model);
     setVal("cfgCheaperinferenceBaseUrl", cfg.llm?.cheaperinference?.base_url);
+    setVal("cfgOpencodeGoKey", cfg.llm?.opencode_go?.api_key);
+    setVal("cfgOpencodeGoModel", cfg.llm?.opencode_go?.model);
+    setVal("cfgOpencodeGoBaseUrl", cfg.llm?.opencode_go?.base_url);
     setVal("cfgOpenaiCompatibleKey", cfg.llm?.openai_compatible?.api_key);
     setVal("cfgOpenaiCompatibleModel", cfg.llm?.openai_compatible?.model);
     setVal("cfgOpenaiCompatibleBaseUrl", cfg.llm?.openai_compatible?.base_url);

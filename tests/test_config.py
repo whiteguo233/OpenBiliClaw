@@ -1295,6 +1295,61 @@ def test_validate_runtime_config_requires_cheaperinference_api_key() -> None:
         validate_runtime_config(config)
 
 
+def test_build_config_supports_opencode_go_provider() -> None:
+    config = _build_config(
+        {
+            "llm": {
+                "default_provider": "opencode_go",
+                "opencode_go": {
+                    "api_key": "oc_test",
+                    "model": "glm-5.4",
+                    "base_url": "https://opencode.ai/inference/go/openai/v1",
+                },
+            }
+        }
+    )
+
+    assert config.llm.default_provider == "opencode_go"
+    assert config.llm.opencode_go.api_key == "oc_test"
+    assert config.llm.opencode_go.model == "glm-5.4"
+    assert config.llm.opencode_go.base_url == "https://opencode.ai/inference/go/openai/v1"
+
+
+def test_validate_runtime_config_requires_opencode_go_api_key() -> None:
+    config = Config(
+        llm=LLMConfig(
+            default_provider="opencode_go",
+            opencode_go=LLMProviderConfig(model="kimi-k3"),
+        )
+    )
+
+    with pytest.raises(ConfigError, match="llm.opencode_go.api_key"):
+        validate_runtime_config(config)
+
+
+def test_opencode_go_instance_accepts_supported_provider_type() -> None:
+    config = _build_config(
+        {
+            "llm": {
+                "instance_routing": True,
+                "instances": {
+                    "opencode-go-main": {
+                        "name": "OpenCode Go",
+                        "provider_type": "opencode_go",
+                        "api_key": "oc_test",
+                        "model": "kimi-k3",
+                    }
+                },
+                "default_chain": ["opencode-go-main"],
+            }
+        }
+    )
+
+    instance = config.llm.instances["opencode-go-main"]
+    assert instance.provider_type == "opencode_go"
+    assert instance.model == "kimi-k3"
+
+
 def test_validate_runtime_config_requires_requesty_api_key() -> None:
     config = Config(
         llm=LLMConfig(

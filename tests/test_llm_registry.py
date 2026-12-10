@@ -290,6 +290,61 @@ def test_build_llm_registry_omits_cheaperinference_without_api_key() -> None:
     assert "cheaperinference" not in registry.available_providers
 
 
+def test_build_llm_registry_registers_opencode_go() -> None:
+    config = Config(
+        llm=LLMConfig(
+            default_provider="opencode_go",
+            opencode_go=LLMProviderConfig(api_key="oc_test"),
+        )
+    )
+
+    registry = build_llm_registry(config)
+
+    provider = registry.get("opencode_go")
+    assert registry.default_provider == "opencode_go"
+    assert provider.base_url == "https://opencode.ai/inference/go/openai/v1"
+    assert provider._model == "kimi-k3"
+    assert provider._extra_headers()["x-opencode-session"] == provider.session_id
+
+
+def test_build_llm_registry_registers_opencode_go_instance() -> None:
+    config = Config(
+        llm=LLMConfig(
+            instance_routing=True,
+            instances={
+                "opencode-go-main": LLMInstanceConfig(
+                    name="OpenCode Go",
+                    provider_type="opencode_go",
+                    api_key="oc_test",
+                    model="glm-5.4",
+                )
+            },
+            default_chain=["opencode-go-main"],
+        )
+    )
+
+    registry = build_llm_registry(config)
+
+    provider = registry.get("opencode-go-main")
+    assert registry.default_provider == "opencode-go-main"
+    assert provider.name == "opencode_go"
+    assert provider._model == "glm-5.4"
+    assert provider.base_url == "https://opencode.ai/inference/go/openai/v1"
+
+
+def test_build_llm_registry_omits_opencode_go_without_api_key() -> None:
+    config = Config(
+        llm=LLMConfig(
+            default_provider="deepseek",
+            deepseek=LLMProviderConfig(api_key="sk-deepseek", model="deepseek-v4-flash"),
+            opencode_go=LLMProviderConfig(model="kimi-k3"),
+        )
+    )
+    registry = build_llm_registry(config)
+
+    assert "opencode_go" not in registry.available_providers
+
+
 def test_build_llm_registry_omits_requesty_without_api_key() -> None:
     config = Config(
         llm=LLMConfig(

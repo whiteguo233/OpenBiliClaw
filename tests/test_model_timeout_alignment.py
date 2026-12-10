@@ -50,6 +50,7 @@ def test_init_budget_allows_one_timeout_and_both_recovery_halves():
         ("requesty", "RequestyProvider"),
         ("api_route", "ApiRouteProvider"),
         ("cheaperinference", "CheaperInferenceProvider"),
+        ("opencode_go", "OpenCodeGoProvider"),
         ("openai_compatible", "OpenAIProvider"),
     ],
 )

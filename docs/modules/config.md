@@ -496,7 +496,7 @@ base_url = "https://api.deepseek.com"
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
 | `name` | string | 实例 ID | 设置页显示名称，可重复 |
-| `provider_type` | string | `""` | 适配器类型：`openai` / `claude` / `gemini` / `deepseek` / `ollama` / `openrouter` / `orcarouter` / `requesty` / `api_route` / `cheaperinference` / `openai_compatible` |
+| `provider_type` | string | `""` | 适配器类型：`openai` / `claude` / `gemini` / `deepseek` / `ollama` / `openrouter` / `orcarouter` / `requesty` / `api_route` / `cheaperinference` / `opencode_go` / `openai_compatible` |
 | `enabled` | bool | `true` | 是否允许注册和引用；停用实例不能留在任何链里 |
 | `api_key` | string | `""` | 此实例自己的凭据；API 默认只回显掩码 |
 | `model` | string | `""` | 此实例固定使用的聊天模型 |
@@ -632,6 +632,20 @@ Cheaper Inference 是 OpenAI 兼容的多模型网关，一个 Key 即可调用�
 | `base_url` | `"https://api.cheaperinference.com/v1"` | OpenAI 兼容接口，可覆盖 |
 
 Cheaper Inference 适配器不发送 `reasoning_effort`，且不提供 embedding；需要向量化时单独配置 `[llm.embedding]`。「获取模型」只列出 `GET /v1/models` 中 `type` 为 `text` 的聊天模型，图像 / 视频模型不会出现。
+
+#### OpenCode Go（`provider_type = "opencode_go"`）
+
+OpenCode Go 是 OpenCode 的订阅网关（Go / Go Plus，$10/月起），走 OpenAI 兼容端点 `https://opencode.ai/inference/go/openai/v1`。Go 对 chat 请求有两条协议外要求：必须带稳定的 `x-opencode-session` 头（缺失直接 HTTP 400，用于上游路由与 prompt cache），并用自己的 User-Agent 而非 SDK 默认值。两项都由适配器自动补齐，用户只需填 Key 与模型名；session id 由 endpoint + model 确定性派生，进程重启后不变。
+
+| 键 | 默认值 | 说明 |
+|----|--------|------|
+| `api_key` | `""` | OpenCode Go API Key；加入调用链时必填 |
+| `model` | `"kimi-k3"` | 模型 ID，见 https://opencode.ai/console/go#models |
+| `base_url` | `"https://opencode.ai/inference/go/openai/v1"` | OpenAI 兼容接口，可覆盖（例如前置中转） |
+
+适配器不发送 `reasoning_effort`：Go 在同一端点上同时路由推理 / 非推理模型，透传该字段可能被拒。「获取模型」不接 Go——它的 `/v1/models` 位于 `/inference/go/v1/models`，不在 OpenAI 兼容 base_url 下，界面会提示去 Go 控制台复制模型 ID。`supports_embedding = False`：Go 的 embedding / decision 端点不需要 session 头，但本适配器只覆盖 chat 路径，向量化请单独配置 `[llm.embedding]`。
+
+> ⚠️ OpenCode Go 的服务条款把目标流量描述为 coding agent 请求，并声明会监控滥用。把该订阅用于本项目的批量内容评估属于用户自己的订阅决定，是否合规由用户自行确认；OpenBiliClaw 不代用户绕过该监控。
 
 #### OpenAI-compatible（`provider_type = "openai_compatible"`）
 

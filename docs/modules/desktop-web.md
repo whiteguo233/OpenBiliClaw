@@ -171,6 +171,8 @@ LLM 实例设置页可选择 `api_route`（API Route），新实例预填 `gpt-5
 
 LLM 实例设置页可选择 `cheaperinference`（Cheaper Inference），新实例预填 `gpt-5.4-mini` 与 `https://api.cheaperinference.com/v1`；模型发现、探测及保存沿用既有 OpenAI 兼容实例流程。首次运行 `/setup/` 向导也提供该选项与 API Key 入口。
 
+LLM 实例设置页同样可选择 `opencode_go`（OpenCode Go 订阅网关），新实例预填 `kimi-k3` 与 `https://opencode.ai/inference/go/openai/v1`；`x-opencode-session` 与 User-Agent 由后端适配器补齐，前端不需要额外字段。该类型的「获取模型」不可用（Go 的模型目录不在 OpenAI 兼容 base_url 下），页面按后端 `ok=false` 的说明提示去控制台复制模型 ID；首次运行 `/setup/` 向导与保存 / 探测流程沿用既有实例流程。
+
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 聊天来源引导 | ✅ | PC 聊天输入框上方是默认收起的「添加网站 / RSS 来源 · 说明与示例」单行折叠条，展开后含网站和 RSS 两个自然语言示例、试跑确认及管理／异常位置。默认折叠，已有历史也保持折叠，不改草稿或提交请求；会话头压成一行、待聊确认条与记录区间距同步收紧，把高度留给聊天记录 |

@@ -190,6 +190,7 @@
           <option value="requesty">Requesty</option>
           <option value="api_route">API Route</option>
           <option value="cheaperinference">Cheaper Inference</option>
+          <option value="opencode_go">OpenCode Go</option>
           <option value="openai_compatible">OpenAI 兼容接口（自建 / 第三方）</option>
         </select>
 
@@ -440,6 +441,7 @@
       requesty: ["https://app.requesty.ai/api-keys", "Requesty"],
       api_route: ["https://global.api-route.com/", "API Route"],
       cheaperinference: ["https://cheaperinference.com/signup", "Cheaper Inference"],
+      opencode_go: ["https://opencode.ai/console", "OpenCode Go"],
       openai_compatible: ["", ""],
     };
     const DEFAULT_MODELS = {
@@ -453,6 +455,7 @@
       requesty: "openai/gpt-4o-mini",
       api_route: "gpt-5.5",
       cheaperinference: "gpt-5.4-mini",
+      opencode_go: "kimi-k3",
       openai_compatible: "",
     };
     const MODEL_DISCOVERY_PROVIDERS = new Set([
@@ -617,10 +620,15 @@
     function renderProvider() {
       const p = $("#provider").value;
       const free = p === "siliconflow_free";
-      $("#reasoningEffort").hidden = free;
-      document.querySelector('label[for="reasoningEffort"]').style.display = free ? "none" : "";
+      // OpenCode Go 的适配器不发送 reasoning_effort（同一端点同时路由推理 /
+      // 非推理模型），向导不展示这个必然被忽略的字段。
+      const hidesReasoning = free || p === "opencode_go";
+      $("#reasoningEffort").hidden = hidesReasoning;
+      document.querySelector('label[for="reasoningEffort"]').style.display = hidesReasoning
+        ? "none"
+        : "";
       document.querySelector('label[for="model"]').textContent = free ? "选择内置模型实例" : "模型名";
-      $("#reasoningEffortHint").hidden = free;
+      $("#reasoningEffortHint").hidden = hidesReasoning;
       const isCompat = p === "openai_compatible";
       const isClaude = p === "claude";
       const isOpenAI = p === "openai";

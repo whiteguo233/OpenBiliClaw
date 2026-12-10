@@ -1916,6 +1916,7 @@ class _ProviderAttemptUsageRecorder:
                 "requesty",
                 "api_route",
                 "cheaperinference",
+                "opencode_go",
                 "deepseek",
             }:
                 continue
@@ -2488,6 +2489,7 @@ def validate_json_minify_transport(
             "requesty",
             "api_route",
             "cheaperinference",
+            "opencode_go",
             "deepseek",
         }:
             if call.get("provider_attempt_accounting") != "raw_adapter_attempts":
@@ -2953,6 +2955,7 @@ def validate_candidate_transport_experiment(
             "requesty",
             "api_route",
             "cheaperinference",
+            "opencode_go",
             "deepseek",
         }:
             if call.get("provider_attempt_accounting") != "raw_adapter_attempts":
