@@ -1,5 +1,9 @@
 # OpenBiliClaw install instructions (for AI agents)
 
+## Optional local speech preview
+
+The chat reader uses the existing yt-dlp dependency for YouTube captions. If the backend can already run FFmpeg and OpenAI Whisper and has a trusted local `~/.cache/whisper/tiny.pt`, a request for captions on a single public Bilibili video may transcribe up to the first minute when no caption track can be read. The app never installs these programs or downloads the model. See [the Bilibili module](modules/bilibili.md).
+
 ## Phone QR connections (2026-10-26)
 
 Desktop packages and AI / script installs default to `0.0.0.0`; preserve a user's explicit loopback setting. The local `Health URL` is intentionally loopback and must not be encoded as a phone link. Open Desktop Web / extension **手机版** and choose LAN, Tailscale or public/custom access. Both surfaces refresh `/api/qr-info` each time; missing detection never produces a loopback QR. The companion Android / iOS App now offers **扫码连接** to save the endpoint and connection mode; a phone camera opens the same `/m/` URL. System Tailscale uses direct App transport; an embedded helper adds `?obc_connection=tailscale` for the App's built-in transport. First-time enrollment and existing password login are still required. No new installation dependency or config field. For Docker, enter a reachable host URL with its published port. See [connection protocol](mobile-connection.md).

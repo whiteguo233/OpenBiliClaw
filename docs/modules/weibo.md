@@ -6,6 +6,7 @@
 
 | 能力 | 当前行为 |
 |---|---|
+| 聊天读帖 | 保留明确未折叠的原帖字段。折叠长文在本轮首次阅读时尝试按原帖编号展开。 |
 | 搜索 | `search`：从统一关键词 planner claim 普通关键词，读取公开微博并写入统一待评估池 |
 | 热搜 | `hot`：先读取热搜词，再以热搜词搜索真实微博；热搜词本身不是内容候选 |
 | 作者 | `creator`：只使用本轮 search / hot 已发现的作者 UID，读取其公开微博 |
@@ -180,6 +181,8 @@ openbiliclaw discover --source weibo --limit 20 --force
 正式路径要求 `[sources.weibo].enabled=true`，按配置的 modes、预算、cadence、cooldown 和 pool share 执行，并进入统一 candidate pipeline。`--strategy` 对微博无效；分支由 `source_modes` 决定。
 
 ## API 与来源状态
+
+`WeiboClient.get_long_text(mid)` 使用同一个匿名访客请求 GET /statuses/extend，仅接受数字微博 ID。清理 HTML，核对已读片段开头和长度。结果不一致、失败或仍截断时保留平台片段标记，续读不重复请求。
 
 微博复用平台中立控制面；个人 bootstrap 另外提供 capability-specific task endpoints：
 

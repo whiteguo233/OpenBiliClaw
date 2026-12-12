@@ -1537,6 +1537,9 @@ class WeiboPlatformSearchBackend:
         rows = getattr(page, "rows", getattr(page, "data", page))
         if not isinstance(rows, list):
             return []
+        from functools import partial
+
+        from openbiliclaw.sources.research_documents import remember_post
         from openbiliclaw.sources.weibo import weibo_post_to_content
 
         previews: list[ExaPreviewItem] = []
@@ -1546,6 +1549,20 @@ class WeiboPlatformSearchBackend:
             content = weibo_post_to_content(row, strategy="weibo-search")
             if content is None or not content.content_url:
                 continue
+            expand = getattr(self._client, "get_long_text", None)
+            remember_post(
+                "weibo",
+                content.content_url,
+                content.title,
+                content.body_text,
+                complete=row.get("isLongText") is False
+                and not row.get("truncated")
+                and len(content.body_text) < 8000
+                and "展开全文" not in content.body_text,
+                expand=partial(expand, content.content_id)
+                if row.get("isLongText") is True and callable(expand)
+                else None,
+            )
             previews.append(
                 ExaPreviewItem(
                     title=_clean_title(content.title),
@@ -1839,6 +1856,17 @@ def _x_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
             url = f"https://x.com/i/web/status/{tweet_id}"
     if not title or not url:
         return None
+    from openbiliclaw.sources.research_documents import remember_post
+
+    if tweet_id and re.search(r"/status/" + re.escape(tweet_id) + r"(?:[/?#]|$)", url):
+        remember_post(
+            "twitter",
+            url,
+            title,
+            article_text or _first_text(row.get("full_text"), raw_text),
+            complete=not row.get("truncated")
+            and (bool(article_text or row.get("full_text")) or row.get("truncated") is False),
+        )
     return ExaPreviewItem(
         title=_clean_title(title),
         url=url,

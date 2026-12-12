@@ -41,6 +41,7 @@ _REASONS = {
     "network_error": "网络连接失败",
     "connection_failed": "网络连接失败",
     "unconfirmed": "搜索页未返回可核验的内容",
+    "public_page_unavailable": "公开话题页暂不可用",
 }
 
 
@@ -97,10 +98,12 @@ class ResearchChannels:
                 state.issue = state.last_issue = _REASONS.get(result.reason, "搜索失败")
                 return
             rows = page.get("items", page.get("results"))
-            if page.get("coverage") and source in {"v2ex", "tiktok"}:
-                state.coverage = (
-                    "只查了最新和热门主题" if source == "v2ex" else "只查了相关话题标签"
-                )
+            if page.get("coverage"):
+                state.coverage = {
+                    "v2ex": "只查了最新和热门主题",
+                    "tiktok": "只查了相关话题标签",
+                    "instagram": "只查了公开话题页",
+                }.get(source, "")
             state.last_count = len(rows) if isinstance(rows, list) else 0
             if rows and isinstance(rows, list):
                 state.hits = True

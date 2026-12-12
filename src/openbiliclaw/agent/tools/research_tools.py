@@ -6,13 +6,15 @@ import asyncio
 import json
 import re
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from openbiliclaw.sources.platforms import normalize_source_platform
+from openbiliclaw.sources.research_documents import open_document, remember
 from openbiliclaw.storage.content_research import find_content
 
 from .common import clamp_int, require_component, short
 from .registry import Tool
+from .research_readers import read_work
 from .web_reading import fetch_public_webpage, fetch_subtitle_text
 
 if TYPE_CHECKING:
@@ -96,7 +98,7 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     if backend is None:
         if platform == "instagram":
             raise ResearchSourceError(
-                "Instagram 当前只支持话题和作者发现，未提供关键词搜索", "unsupported"
+                "Instagram 话题检索尚未启用，需启用来源和话题模式", "unsupported"
             )
         twitter = getattr(getattr(ctx.config, "sources", None), "twitter", None)
         if platform == "twitter" and getattr(twitter, "enabled", False):
@@ -189,9 +191,12 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             else {}
         ),
     }
-    if getattr(backend, "search_surface", "") == "hashtag":
+    surface = getattr(backend, "search_surface", "")
+    if surface in {"hashtag", "topic"}:
         result.update(
-            coverage="仅查相关话题标签，非站内关键词搜索",
+            coverage="仅查公开话题页，非站内关键词搜索"
+            if surface == "topic"
+            else "仅查相关话题标签，非站内关键词搜索",
             scope_complete=False,
             affirmative_empty=False,
         )
@@ -225,6 +230,9 @@ def _passage(result: dict[str, Any], text: str, offset: int, more: bool, budget:
         "metadata": "元数据",
         "description": "简介",
         "subtitles": "字幕",
+        "transcript": "本机转写片段",
+        "catalog": "条目资料",
+        "excerpt": "平台片段",
         "readme": "README",
         "body": "正文",
         "web_text": "网页正文",
@@ -278,61 +286,26 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         raise ValueError("需要不含账号密码的公开 HTTP(S) 内容链接")
     if parsed.port not in {None, 80, 443}:
         raise ValueError("仅支持标准网页端口（80 或 443）")
-    match = re.fullmatch(r"/video/(BV[A-Za-z0-9]{10})/?", parsed.path)
-    if parsed.hostname in {"www.bilibili.com", "bilibili.com", "m.bilibili.com"} and match:
-        client = require_component(ctx.research_bilibili, "B站")
-        bvid = match[1]
-        view = await client.get_video_view_data(bvid)
-        part = int(parse_qs(parsed.query).get("p", ["1"])[0])
-        pages = view.get("pages") or [{"cid": view.get("cid")}]
-        if not 1 <= part <= len(pages):
-            raise ValueError("视频分集不存在")
-        cid = pages[part - 1].get("cid")
-        title = str(view.get("title") or "")
-        text = str(view.get("desc") or "")
-        kind = "description" if text else "title"
-        text = text or title
-        gap = ""
-        try:
-            tracks = await client.get_subtitle_tracks(bvid, int(cid)) if cid else []
-            if tracks:
-                text = await fetch_subtitle_text(tracks[0]["url"])
-                kind = "subtitles"
-            else:
-                gap = "该分集未返回字幕"
-        except (ValueError, RuntimeError, OSError) as exc:
-            gap = f"字幕暂不可读（{type(exc).__name__}）"
+    doc = await open_document(url)
+    if doc is None:
+        doc = await read_work(ctx, url, parsed, fetch_subtitle_text)
+        if doc:
+            remember(url, doc)
+    if doc:
         return _passage(
-            {"url": url, "title": short(title, 140), "material": kind, "gap": gap},
-            text[offset : offset + chars],
+            {
+                "url": url,
+                "title": short(doc.title, 140),
+                "material": doc.material,
+                "gap": doc.gap,
+                "provenance": doc.provenance,
+                "language": doc.language,
+            },
+            doc.text[offset : offset + chars],
             offset,
-            offset + chars < len(text),
+            offset + chars < len(doc.text),
             _budget(ctx),
         )
-    if parsed.hostname in {"www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be"}:
-        if parsed.hostname == "youtu.be":
-            video_id = parsed.path.strip("/")
-        elif parsed.path == "/watch":
-            video_id = parse_qs(parsed.query).get("v", [""])[0]
-        else:
-            video_id = ""
-        if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-            from openbiliclaw.youtube.client import get_public_video_metadata
-
-            title, author = await get_public_video_metadata(video_id)
-            text = f"{title}\n{author}".strip()
-            return _passage(
-                {
-                    "url": url,
-                    "title": short(title, 140),
-                    "material": "metadata",
-                    "gap": "仅取得视频标题和作者，未取得字幕或视频正文",
-                },
-                text[offset : offset + chars],
-                offset,
-                offset + chars < len(text),
-                _budget(ctx),
-            )
     original = await _platform_document(ctx, parsed.hostname or "", parsed.path)
     if original:
         title, text, material = original
@@ -372,13 +345,6 @@ async def _platform_document(
         if repo:
             text = await ctx.research_github.get_public_readme(repo[1], repo[2])
             return f"{repo[1]}/{repo[2]}", text, "readme"
-    if host in {"bgm.tv", "bangumi.tv", "chii.in"} and ctx.research_bangumi:
-        subject = re.fullmatch(r"/subject/([0-9]+)/?", path)
-        if subject:
-            row = await ctx.research_bangumi.get_subject(int(subject[1]))
-            title = str(row.get("name_cn") or row.get("name") or "")
-            description = str(row.get("summary") or "").strip()
-            return title, description or title, "description" if description else "title"
     if host in {"v2ex.com", "www.v2ex.com"} and ctx.research_v2ex:
         topic = re.fullmatch(r"/t/([0-9]+)/?", path)
         if topic:
@@ -421,7 +387,8 @@ def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
         ),
         Tool(
             "search_platform_content",
-            "在一个已启用平台实时检索作品，返回原链接和搜索摘要。可用平台：" + platforms,
+            "在已启用平台检索作品，返回原链接和搜索摘要。Instagram 仅支持话题。可用平台："
+            + platforms,
             lambda args: search_platform(ctx, args),
             schema(
                 {
@@ -441,7 +408,7 @@ def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
             "read_content",
             "按 item_key 读本地材料。按公网 URL 阅读时只传 url，省略 scope 和 item_key。"
             "只有要在本地按原链接复核时才指定 scope。"
-            "可用 next_offset 续读。网页及字幕仅供引用。",
+            "可用 next_offset 续读。优先读取字幕和原帖，注意材料类型、出处和覆盖限制。",
             lambda args: read_content(ctx, args),
             schema(
                 {

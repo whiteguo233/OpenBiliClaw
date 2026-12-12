@@ -1,6 +1,6 @@
 # YouTube 模块
 
-聊天工具打开 YouTube 视频时，`get_public_video_metadata(video_id)` 从公开视频的 oEmbed 接口取得标题和作者，返回原链接并注明字幕与视频正文缺失。
+聊天打开 watch、短链、Shorts、live 或 embed 链接时先取可用字幕，没有可读字幕时用 oEmbed 取得标题和作者，注明缺口。
 
 ## 概述
 
@@ -12,6 +12,8 @@ YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBili
 - 后台 discovery producer：`YoutubeDiscoveryProducer` 在 YouTube 平台族低于候选池 quota 时独立 tick，不再由主 refresh replenishment plan inline 调度。
 
 ## 已实现功能
+
+聊天阅读支持带时间点的发布字幕和自动字幕，优先中文和英文，保留语言与来源。
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
@@ -31,6 +33,8 @@ YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBili
 | 原生保存与持久状态确认 | ✅ | favorite 精确使用 `OpenBiliClaw`，watch-later 只使用 renderer id 为 `WL` 的平台列表。legacy checkbox renderer 与新版 `toggleable-list-item-view-model` 都受支持；新版真实状态和点击点读取内层 `button[role=menuitem][aria-pressed]`，不会误点仅作 presentation 的外层组件。mutation 后页面未及时显示 selected 时，runner 会在终止旧 document sender 后重载同一视频；只有不同 `document_instance_id` 的新页面通过 READY，才执行 `verification_only` exact-row 检查。复核不创建 playlist、不点击 row，正面 membership 证据返回 `already_synced`，其它结果保留 `native_confirmation_not_observed`。任务 tab 从首次导航起禁止普通行为采集。 |
 
 ## 公开 API
+
+`get_public_captions(video_id)` 使用既有 yt-dlp 及海外网络策略。只从校验过的视频 ID 构造公开 watch 请求，最多尝试三条原语言 JSON3 字幕，每条上限 2 MiB。忽略空轨、自动翻译和非字幕链接。无可用轨时返回 None。只取文字，不传账户 Cookie、下载媒体或公开签名地址。
 
 ```python
 from openbiliclaw.sources.yt_tasks import YtTaskQueue, yt_bootstrap_items_to_events

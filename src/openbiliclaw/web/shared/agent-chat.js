@@ -75,7 +75,7 @@
     return value || `${name}()`;
   }
 
-  const materialTypes = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", readme: "README", body: "正文", web_text: "网页正文" };
+  const materialTypes = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", transcript: "本机转写片段", catalog: "条目资料", excerpt: "平台片段", readme: "README", body: "正文", web_text: "网页正文" };
   const researchSearch = new Set(["search_local_content", "search_platform_content", "search_web"]);
   const researchRead = new Set(["read_content", "read_webpage"]);
 
@@ -87,7 +87,8 @@
         const kind = materialTypes[page.material] || (name === "read_webpage" ? "网页正文" : "");
         if (!kind) return "";
         const title = String(page.title || "").slice(0, 80);
-        return " · " + kind + (title ? " · " + title : "");
+        const source = String(page.provenance || kind).slice(0, 60);
+        return " · " + source + (page.language ? " (" + String(page.language).slice(0, 15) + ")" : "") + (title ? " · " + title : "");
       }
       const rows = page.items || page.results;
       return Array.isArray(rows) ? ` · 本批 ${rows.length} 条` : "";
@@ -110,6 +111,16 @@
         escapeHtml([...labels].join("，")) + '</span></li>';
     });
     return '<ul class="agent-channels" aria-label="各来源检索情况">' + items.join("") + '</ul>';
+  }
+
+  function captionDownload(doc) {
+    if (!["subtitles", "transcript"].includes(doc.kind)) return "";
+    const name = doc.kind === "transcript" ? "转写片段" : "字幕片段";
+    // Plain text only. No signed track URL and no extra network request on replay.
+    const lines = [doc.title, doc.url, doc.note, ...doc.passages];
+    const text = lines.filter(Boolean).join("\n\n").replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    return '<a download="' + name + '.txt" href="data:text/plain;charset=utf-8,' +
+      encodeURIComponent(text) + '">保存' + name + '（TXT）</a>';
   }
 
   // Rebuild from real tool events on every surface, including persisted turns.
@@ -143,9 +154,14 @@
           const kind = name === "read_webpage" ? "web_text" : page.material;
           const primary = ["body", "web_text", "subtitles", "readme"].includes(kind);
           const key = (page.item_key ? "local:" : "public:") + url.href;
-          if (docs.has(key) && !primary) continue;
+          const previous = docs.get(key);
+          if (previous && !primary && previous.kind !== kind) continue;
           const label = (page.item_key ? "本地" : "") + (materialTypes[kind] || "材料类型未知") + " · " + url.hostname.replace(/^www\./, "");
-          docs.set(key, { url: url.href, title: String(page.title || url.hostname).slice(0, 80), primary, label });
+          const passages = previous?.kind === kind ? previous.passages : [];
+          const content = String(page.content).slice(0, 4000);
+          if (passages.length < 8 && !passages.includes(content)) passages.push(content);
+          const note = [page.provenance, page.language, page.gap].filter(Boolean).join(" · ").slice(0, 240);
+          docs.set(key, { url: url.href, title: String(page.title || url.hostname).slice(0, 80), primary, label, kind, note, passages });
         } catch { unknown++; }
       }
     }
@@ -156,11 +172,20 @@
     if (channels.size) labels.push(channels.size + " 个来源");
     else if (searches) labels.push("检索 " + searches + " 次");
     labels.push("已读原文 " + full + " 份");
-    if (items.length > full) labels.push("仅概要 " + (items.length - full) + " 份");
+    const supplementary = items.filter(doc => ["catalog", "transcript", "excerpt"].includes(doc.kind)).length;
+    if (supplementary) labels.push("补充材料 " + supplementary + " 份");
+    const summaries = items.length - full - supplementary;
+    if (summaries) labels.push("仅概要 " + summaries + " 份");
     if (failed) labels.push(failed + " 次未成功");
     if (unknown) labels.push(unknown + " 份无法确认");
     if (pending) labels.push("查询中");
-    const rows = items.map(doc => '<li>' + escapeHtml(doc.label) + ' · <a target="_blank" rel="noopener noreferrer" href="' + escapeHtml(doc.url) + '">' + escapeHtml(doc.title) + '</a></li>');
+    const rows = items.map(doc => {
+      const link = '<a target="_blank" rel="noopener noreferrer" href="' + escapeHtml(doc.url) + '">' + escapeHtml(doc.title) + '</a>';
+      const note = doc.note ? '<div class="agent-source-note">' + escapeHtml(doc.note) + '</div>' : "";
+      const text = doc.passages.map(content => '<div dir="auto">' + escapeHtml(content) + '</div>').join("");
+      const details = '<details class="agent-source-text"><summary>查看已读片段</summary>' + note + '<div tabindex="0" role="region" aria-label="已读片段">' + text + '</div>' + captionDownload(doc) + '</details>';
+      return '<li>' + escapeHtml(doc.label) + ' · ' + link + details + '</li>';
+    });
     const sources = rows.length ? '<ul class="agent-sources" aria-label="本轮读取的资料">' + rows.join("") + '</ul>' : "";
     return { summary: labels.join(" · "), list: channelMarkup(channels) + sources };
   }

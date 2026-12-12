@@ -111,7 +111,9 @@ class ResearchFollowups:
         self._urls: set[str] = set()
         if not reference_url and not scope and may_read and "http" in request:
             wants_read = re.search(
-                r"读取|阅读|打开|看一下|read_content|\b(?:read|open)\b", request, re.I
+                r"读取|阅读|打开|看一下|字幕|转写|转录|转文字|视频.{0,6}讲了什么|transcri(?:be|pt)|read_content|\b(?:read|open)\b",
+                request,
+                re.I,
             )
             restricted = re.search(r"本地|收藏|稍后再看|不要|不用|无需|do not|don't", request, re.I)
             if wants_read and not restricted:
@@ -123,6 +125,15 @@ class ResearchFollowups:
             re.search(r"逐字|原样引用|原樣引用|verbatim", request, re.I)
         ) and not re.search(
             r"翻译|翻譯|分析|比较|比較|为什么|為什麼|translate|analy[sz]e|compare", request, re.I
+        )
+        self.caption_request = bool(
+            self.reference_url
+            and re.search(r"字幕|转写|转录|转文字|transcri(?:be|pt)", request, re.I)
+            and not re.search(
+                r"讲了什么|总结|概括|翻译|分析|比较|依据|根据|有哪些|为什么|材料|简介|summari[sz]e|compare|translate|analy[sz]e",
+                request,
+                re.I,
+            )
         )
         self.quote_reply = ""
         self.show_material = bool(
@@ -192,13 +203,28 @@ class ResearchFollowups:
                 if label not in labels:
                     labels.append(label)
                 self._read_titles[url] = str(data.get("title", ""))
-            if self.verbatim and url == self.reference_url and isinstance(data.get("content"), str):
+            if (
+                self.caption_request
+                and url == self.reference_url
+                and data.get("material") not in {"subtitles", "transcript"}
+            ):
+                gap = data.get("gap") or "未取得可读字幕"
+                self.quote_reply = f"{gap}。[原链接]({url})"
+                return None
+            if (
+                (self.verbatim or self.caption_request)
+                and url == self.reference_url
+                and isinstance(data.get("content"), str)
+            ):
                 passage = data["content"].strip()
                 if passage:
                     quoted = "\n".join("> " + line for line in passage.splitlines())
-                    self.quote_reply = (
-                        f"{data.get('material_label') or '原文'}\n\n{quoted}\n\n[原链接]({url})"
-                    )
+                    label = data.get("provenance") or data.get("material_label") or "原文"
+                    if data.get("language"):
+                        label += f"（{data['language']}）"
+                    if data.get("gap"):
+                        label += "。" + str(data["gap"])
+                    self.quote_reply = f"{label}\n\n{quoted}\n\n[原链接]({url})"
                     if data.get("truncated"):
                         self.quote_reply += "（当前读取的片段）"
             return None

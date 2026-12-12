@@ -1,5 +1,9 @@
 # Docker 部署指南
 
+## 聊天字幕和可选本机转写
+
+字幕和原帖阅读沿用已有依赖。可选的 B 站片段转写要求后端容器内能运行 ffmpeg 与 whisper，并在容器运行用户的 `~/.cache/whisper/tiny.pt` 提供可信本地模型。宿主机安装的命令不会自动进入容器。缺少条件时仍可读取公开字幕和作品数据，应用不会自动下载模型。
+
 ## 远程认证变更（2026-11-06）
 
 默认 `api.auth.enabled=false` 只开放可信本机私有 API，安装和初始化不会开启访问密码。Docker bridge、局域网、HTTPS/反向代理通常属于远程访问，首次连接前须通过容器内 `openbiliclaw set-password` 或 `OPENBILICLAW_API_AUTH_ENABLED=true` + `OPENBILICLAW_API_AUTH_PASSWORD` 配置密码；重启后登录。不能通过关闭密码来开放端口。详见[认证契约](modules/api-auth.md)。

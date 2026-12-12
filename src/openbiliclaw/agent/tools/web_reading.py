@@ -387,13 +387,17 @@ async def _fetch_page(
         product_links: list[str] = []
         if subtitles:
             try:
+                from openbiliclaw.sources.research_documents import timed_line
+
                 cues = json.loads(text)["body"]
                 if not isinstance(cues, list):
                     raise ValueError("invalid cue list")
                 text = "\n".join(
-                    entry["content"]
+                    timed_line(entry.get("from"), entry["content"].strip())
                     for entry in cues
-                    if isinstance(entry, dict) and isinstance(entry.get("content"), str)
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("content"), str)
+                    and entry["content"].strip()
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise WebReadingError("invalid_subtitle", "字幕格式不可读") from exc
@@ -413,7 +417,8 @@ async def _fetch_page(
                     offer["terms"] = terms
         else:
             text = _normalize_text(text)
-        if not text:
+        # Some JS-only product pages return a single punctuation placeholder.
+        if not text or (not subtitles and not text.strip(" .。…\n\r\t")):
             raise WebReadingError(
                 "empty_page", "没有找到公开正文；页面可能需要登录或依赖脚本加载。"
             )

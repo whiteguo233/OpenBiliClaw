@@ -1,12 +1,14 @@
 # Bangumi 来源
 
-聊天读取条目原链接时，`BangumiClient.get_subject(subject_id)` 请求官方 `/v0/subjects/{id}`，优先返回条目简介。没有简介时标为标题。
+聊天读取条目原链接时，结合条目与分集接口显示目录资料。评分、日期与剧情梗概仅用于核对条目事实。
 
 > Bangumi 是只读的正式内容来源。实现使用官方 `https://api.bgm.tv/v0`，不读取 Cookie、不申请 OAuth，也不提供任何站内写操作。默认匿名；可选配置个人令牌（Personal Access Token，Bearer）以自动识别当前用户并读取本人私密收藏。
 
 > **网络要求**：Bangumi API（`api.bgm.tv`）与封面 CDN（`lain.bgm.tv`）都是**海外服务**（Cloudflare），国内网络直连会连接超时（实测 2026-07-18），必须经代理出网；Bangumi 出口复用统一的 `[network]` outbound policy。`[network].mode` 的默认值自 v0.3.175 起是 `system`（继承环境 / 系统代理），机器上已有可用代理时开箱即可抓取；显式配了 `mode = "direct"` 的用户仍会超时，需改为 `system` 或 `custom`。
 
 ## 已实现功能
+
+聊天读取日期、评分与人数、集数、正篇名称、播出日期及分集介绍，分集接口失败仍返回可用的条目资料。
 
 | 能力 | 状态 | 说明 |
 |------|------|------|
@@ -53,6 +55,8 @@ explicit public username → public collections → unified events → guided in
 `BangumiDiscoveryProducer` 是 fetch-only producer。它维护 search/ranked/latest 各自的 UTC 日预算、cursor、最小调度间隔和持久化 cooldown；遇到 `429` 时遵循合法 `Retry-After`，停止本轮剩余请求，并让后续 runtime tick 继续恢复。429 属于上游暂时限流，当前及尚未执行的关键词会 rollback，不会被误记 zero-yield；若前面的关键词已经产出候选，这些候选仍以 `partial` 结果入队并计入实际预算。官方 browse API 会在持久化 offset 超出缩小后的 total 时返回 400；producer 对非零 cursor 的首次 `invalid_request` 会先持久化归零、再仅重试一次，避免 ranked/latest 永久卡死。ranked/latest 还会为每个 mode 持久化 subject-type 起始位：即使单轮 `limit` 小于类型数，后续轮次也会依次覆盖 book/game/music/real，不会长期只抓配置列表第一项。预算只按跨分支去重并应用最终 `limit` 后仍保留的候选扣减，分支召回的重复或被截断条目只进入 `discovered` 诊断、不消耗额度。空搜索结果和领取后规范化为空的关键词会标为 zero-yield/failed，而不是伪装成已使用或反复 rollback。当所有启用分支都因当日预算耗尽（`branch_limit <= 0`）而完全没有发起请求时，producer 返回顶层 `reason=budget_exhausted`（而非 `empty`），`mode_results` 逐分支如实记为 `budget_exhausted`，CLI 据此提示"今日预算已用完，可在配置页调整分支预算"而非误报"官方 API 可达但无可转换条目"；只要有任一分支真正跑通（即便为空），仍按 `empty`/`partial`/`ok` 判定。
 
 ## 公开 API
+
+`BangumiClient.get_subject_episodes(subject_id)` 通过官方 GET /v0/episodes 读取最多 25 个正篇分集，仅保留对应条目。与 `get_subject` 共用限速。
 
 ### `BangumiClient`
 

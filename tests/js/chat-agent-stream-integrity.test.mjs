@@ -128,3 +128,26 @@ test("concurrent source results stay on their steps and are readable after reloa
     assert.doesNotMatch(html, /<test>/);
   }
 });
+
+test("source details show escaped timed passages and keep supplementary evidence distinct", () => {
+  const shared = globalThis.OpenBiliClawAgentChat;
+  const url = "https://www.youtube.com/watch?v=Y-rmzh0PI3c";
+  const events = [
+    { url, material: "subtitles", language: "zh-CN", content: "[02:20] 一段 <img onerror=alert(1)>" },
+    { url, material: "subtitles", language: "zh-CN", content: "[02:25] 下一段" },
+    { url: "https://bgm.tv/subject/1", material: "catalog", content: "评分" },
+    { url: "https://www.bilibili.com/video/BV1234567890", material: "transcript", provenance: "本机转写前 40 秒", content: "[00:11] 文字", gap: "可能有误" }
+  ].flatMap((row, i) => [
+    { type: "tool_call", step: i + 1, tool_name: "read_content", arguments: { url: row.url } },
+    { type: "tool_result", step: i + 1, tool_name: "read_content", ok: true, text: JSON.stringify(row) }
+  ]);
+  const { list, summary } = shared.researchProgress(shared.agentRunFromEvents(events).steps);
+  assert.match(summary, /已读原文 1 份 · 补充材料 2 份/);
+  assert.equal(list.match(/查看已读片段/g).length, 3);
+  assert.match(list, /02:20.*&lt;img.*02:25.*下一段/);
+  assert.match(list, /本机转写前 40 秒 · 可能有误/);
+  assert.match(list, /download="字幕片段.txt" href="data:text\/plain;charset=utf-8,/);
+  assert.match(list, /download="转写片段.txt"/);
+  assert.equal(list.match(/ download=/g).length, 2);
+  assert.doesNotMatch(list, /<img/);
+});

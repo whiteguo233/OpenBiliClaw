@@ -395,6 +395,9 @@ async def test_explicit_per_item_read_uses_only_urls_from_the_platform(library):
 async def test_youtube_metadata_preserves_link_and_discloses_missing_transcript(monkeypatch):
     from openbiliclaw.agent.tools.research_tools import read_content
 
+    monkeypatch.setattr(
+        "openbiliclaw.youtube.captions.get_public_captions", AsyncMock(return_value=None)
+    )
     metadata = AsyncMock(return_value=("A Blender film", "Blender"))
     monkeypatch.setattr("openbiliclaw.youtube.client.get_public_video_metadata", metadata)
     url = "https://www.youtube.com/watch?v=Y-rmzh0PI3c"

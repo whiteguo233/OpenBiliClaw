@@ -419,7 +419,7 @@ class AgentLoop:
             if parallel:
                 for i, call in enumerate(calls):
                     yield _call_event(call, step + i)
-                message_token = tool_user_message.set(user_message)
+                message_token = tool_user_message.set(raw_request)
                 try:
                     async with asyncio.TaskGroup() as group:
                         pending = [
@@ -521,7 +521,7 @@ class AgentLoop:
                 if parallel:
                     result = pending[i].result()
                 else:
-                    message_token = tool_user_message.set(user_message)
+                    message_token = tool_user_message.set(raw_request)
                     try:
                         result = await research.dispatch(call.name, call.arguments)
                     finally:

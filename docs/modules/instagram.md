@@ -12,6 +12,8 @@
 
 ## 能力边界
 
+聊天工具 `search_platform_content` 仅在来源启用且允许 topic 时复用 `InstagramTaskQueue`，每次最多一页，遵守原有每日话题预算。可查看返回的媒体说明片段。返回范围固定为话题，不能据此断定全站无匹配。公开页不可用、离线、限流、验证及登录分别提示。
+
 | 能力 | 当前行为 |
 | --- | --- |
 | 内容发现 | `topic` 读取直接 `/popular/<topic>/` 或可用的 hashtag-recent 公共分页；`creator` 读取明确用户名的公开时间线 |

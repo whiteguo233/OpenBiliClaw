@@ -66,6 +66,10 @@ class DanmakuFetchResult:
         return self.status in {"success", "no_data"}
 
 
+class SubtitleLoginRequiredError(BilibiliAPIError):
+    """The player requires a signed-in viewer for this part's caption tracks."""
+
+
 class BilibiliAuthExpiredError(BilibiliAPIError):
     """Raised when Bilibili reports the current Cookie is logged out."""
 
@@ -942,6 +946,8 @@ class BilibiliAPIClient:
                             "url": raw_url,
                         }
                     )
+        if not subtitles and player_data.get("need_login_subtitle"):
+            raise SubtitleLoginRequiredError("获取该分集字幕需要登录 B 站")
         return subtitles
 
     async def get_play_info(

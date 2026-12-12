@@ -4,6 +4,7 @@
 
 | 已实现能力 | 公开接口与行为 |
 | --- | --- |
+| 原帖字段 | 聊天搜索微博与 X 时通过 `remember_post` 保留同站原帖字段。登录后的扩展可保留 Reddit 原帖，知乎、Linux.do、小红书、抖音与 Instagram 仅按实际字段显示片段。搜索结果的展示摘要仍限长。常规发现任务没有聊天回合缓存。 |
 | 聊天定向平台搜索 | `search_platform_backend(backend, query, limit=…)` 对单个现有适配器执行有界搜索，复用平台冷却与可用的完成证据。 |
 
 公开 Web 的 `SourceFamilyRule.routed_by_network_mode=True` 表示 HTTP 发现消费 `[network]`；`requires_overseas_network=False` 保留，因为来源可能位于任何地区。Ego 仍使用宿主的网络设置，不能把后端模式当作它的出口开关。

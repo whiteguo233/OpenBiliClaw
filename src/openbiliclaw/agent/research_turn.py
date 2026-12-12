@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from openbiliclaw.sources.link_ingest import extract_urls
 from openbiliclaw.sources.platforms import infer_source_platform_from_url
+from openbiliclaw.sources.research_documents import Document, documents
 
 from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
 from .research_channels import ResearchChannels, channel
@@ -33,6 +34,8 @@ _GUIDE = """
 再按缺口补查或改关键词。用本地 item_key 读历史材料，公开网页只传 url。优先覆盖用户点名的来源。
 最后先回答用户想做的判断，说明理由、关键分歧和适用条件。每个关键判断紧跟本轮已读原文的
 Markdown 链接，使用工具返回的完整 URL。只读到简介或检索摘要时要说明，不能当作原文。
+注意 provenance、gap 和时间码。本机转写仅覆盖标明的片段，不能代替发布字幕。
+条目资料只证明所列平台数据。
 如覆盖不足，明确还缺什么。不要把两个同站链接说成跨平台验证。"""
 Action = tuple[str, dict[str, Any]]
 
@@ -61,7 +64,7 @@ class Material:
             if (
                 len(text) < 30
                 or re.search(r"[<>{}\x60]|https?://|!\[|\]\(", text)
-                or not re.match(r"[\w一-龥]", text)
+                or not re.match(r"(?:\[\d+:\d{2}\] )?[\w一-龥]", text)
             ):
                 continue
             sentence = re.split(r"(?<=[。！？])|(?<=[.!?])\s+", text, maxsplit=1)[0]
@@ -184,6 +187,7 @@ class ResearchTurn:
             self.registry = registry.subset(
                 _SEARCH | _READ | explicit_tool_requests(request, set(registry.names))
             )
+        self._documents: dict[str, Document] = {}
         self.materials: dict[tuple[str, bool], Material] = {}
         self.attempted: set[tuple[str, str, int]] = set()
         self.searched = self.channels.searches
@@ -315,13 +319,17 @@ class ResearchTurn:
             )
         if blocked := self.channels.blocked_search(name, args):
             return blocked
-        if not self.sources.restricted or self.sources.local:
-            return await self.registry.dispatch(name, args)
-        token = redirect_allowed.set(self.sources.allows_url)
+        active = documents.set(self._documents)
         try:
-            return await self.registry.dispatch(name, args)
+            if not self.sources.restricted or self.sources.local:
+                return await self.registry.dispatch(name, args)
+            token = redirect_allowed.set(self.sources.allows_url)
+            try:
+                return await self.registry.dispatch(name, args)
+            finally:
+                redirect_allowed.reset(token)
         finally:
-            redirect_allowed.reset(token)
+            documents.reset(active)
 
     def observe(self, name: str, args: dict[str, Any], result: ToolResult) -> list[str] | None:
         """Advance the plan using only the actual result, before display truncation."""
@@ -351,12 +359,16 @@ class ResearchTurn:
             return None
         if (
             not result.ok
-            and f.verbatim
+            and (f.verbatim or f.caption_request)
             and f.reference_url
             and name == "read_content"
             and args.get("url") == f.reference_url
         ):
-            f.quote_reply = f"未能读取这条引用的原文，无法逐字核对。[原链接]({f.reference_url})"
+            f.quote_reply = (
+                f"未能取得这条链接的字幕。[原链接]({f.reference_url})"
+                if f.caption_request
+                else f"未能读取这条引用的原文，无法逐字核对。[原链接]({f.reference_url})"
+            )
         titles = f.observe(name, args, result.content) if result.ok else None
         if name not in _SEARCH | _READ:
             return titles
@@ -502,6 +514,9 @@ class ResearchTurn:
                     "title": "仅标题",
                     "description": "仅简介",
                     "metadata": "仅元数据",
+                    "catalog": "条目与分集资料",
+                    "transcript": "本机转写片段，可能有误",
+                    "excerpt": "仅平台片段",
                     "search_preview": "仅搜索摘要",
                 }.get(doc.kind, "未核实正文")
             )
