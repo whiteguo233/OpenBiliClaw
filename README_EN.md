@@ -409,7 +409,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
-│  Chat · live & saved → posts, captions, local speech → citations & gaps       │
+│  Chat · posts, captions & speech → citations & gaps; archives unverified      │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │
 └───────────────────────────────────────────────────────────────────────────────┘

@@ -21,6 +21,8 @@ _STOP = {
     "unauthorized",
     "verification_required",
     "access_blocked",
+    "navigation_failed",
+    "endpoint_unavailable",
     "unsupported",
     "disabled",
     "cooldown",
@@ -34,6 +36,8 @@ _REASONS = {
     "unauthorized": "需要登录",
     "verification_required": "需要人工验证",
     "access_blocked": "站点限制访问",
+    "endpoint_unavailable": "搜索接口不可用",
+    "navigation_failed": "浏览器未能打开搜索页",
     "disconnected": "扩展未连接到页面",
     "unsupported": "不支持关键词搜索",
     "disabled": "没有启用搜索连接",
@@ -41,10 +45,17 @@ _REASONS = {
     "rate_limited": "达到请求限额",
     "timeout": "请求超时",
     "network_error": "网络连接失败",
+    "upstream_unavailable": "站点服务暂不可用",
+    "invalid_response": "返回内容无法解析",
     "connection_failed": "网络连接失败",
     "unconfirmed": "搜索页未返回可核验的内容",
     "public_page_unavailable": "公开话题页暂不可用",
 }
+
+
+def issue_label(reason: str) -> str:
+    """Only display recognized problems; providers may include private response data."""
+    return _REASONS.get(reason, "搜索失败")
 
 
 def channel(name: str, args: dict[str, Any]) -> str:
@@ -83,6 +94,7 @@ class ResearchChannels:
         self.searches: dict[str, _Search] = {}
         self.read_failures: dict[tuple[str, str], str] = {}
         self._pending: dict[str, deque[dict[str, Any]]] = {}
+        self._title_only: set[str] = set()
         self._seen: set[tuple[str, str]] = set()
         self._per_source: dict[str, int] = {}
         # The initial pass can open at least one hit per named platform plus
@@ -99,11 +111,13 @@ class ResearchChannels:
                 "timeout",
                 "network_error",
                 "connection_failed",
+                "upstream_unavailable",
+                "invalid_response",
             }
             if not result.ok:
                 if result.reason in _STOP:
                     state.blocked = result.reason
-                state.issue = state.last_issue = _REASONS.get(result.reason, "搜索失败")
+                state.issue = state.last_issue = issue_label(result.reason)
                 return
             rows = page.get("items", page.get("results"))
             if page.get("coverage"):
@@ -114,6 +128,12 @@ class ResearchChannels:
                 }.get(source, "")
             state.last_count = len(rows) if isinstance(rows, list) else 0
             if rows and isinstance(rows, list):
+                if name == "search_local_content" and args.get("platform"):
+                    platform = normalize_source_platform(args["platform"])
+                    if all(isinstance(r, dict) and r.get("material") == "title" for r in rows):
+                        self._title_only.add(platform)
+                    else:
+                        self._title_only.discard(platform)
                 state.hits = True
                 state.issue = ""
             elif page.get("terminal_evidence") == "cooldown":
@@ -163,7 +183,10 @@ class ResearchChannels:
             return ""
         status = state.last_issue or f"本批 {state.last_count} 条"
         if name == "search_local_content" and args.get("platform"):
-            status = f"{normalize_source_platform(args['platform'])} 历史收录，{status}"
+            platform = normalize_source_platform(args["platform"])
+            status = f"{platform} 历史收录，{status}"
+            if platform in self._title_only and not state.last_issue:
+                status += "，仅标题"
         return " · ".join(filter(None, (source, status, state.coverage)))
 
     def restricted_access(self, source: str) -> bool:
@@ -194,6 +217,7 @@ class ResearchChannels:
             search = self.searches.get(src)
             prefix = f"本批命中 {search.last_count} 条，" if search and search.last_count else ""
             notes.append(f"{src}（{prefix}{reason}）")
+        notes.extend(f"{source}（本批历史收录仅标题）" for source in sorted(self._title_only))
         return "、".join(dict.fromkeys(notes))
 
     def offer(self, source: str, read: dict[str, Any]) -> None:

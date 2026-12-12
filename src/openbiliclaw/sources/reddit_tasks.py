@@ -983,6 +983,55 @@ def build_reddit_command(
     raise ValueError(f"unsupported reddit discovery mode: {mode}")
 
 
+class RedditCommandError(RuntimeError):
+    """A classified command failure, safe to expose without the command output."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(f"Reddit command failed ({code})")
+
+
+def _rdt_search_items(completed: subprocess.CompletedProcess[str]) -> list[dict[str, Any]]:
+    """Decode one listing, not an upstream error disguised as zero search hits."""
+    for output in (completed.stdout, completed.stderr if completed.returncode else None):
+        if not output:
+            continue
+        raw = output.strip()
+        try:
+            data, end = json.JSONDecoder().raw_decode(raw)
+        except ValueError:
+            continue
+        error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(error, dict):
+            reason = {
+                "not_authenticated": "login_required",
+                "forbidden": "access_blocked",
+                "rate_limited": "rate_limited",
+                "api_error": "upstream_unavailable",
+            }.get(str(error.get("code")), "unavailable")
+            raise RedditCommandError(reason)
+        if completed.returncode:
+            continue
+        # rdt sometimes prints this pagination hint even in JSON mode.
+        tail = raw[end:].strip()
+        if tail and not tail.startswith("▸ More: rdt search "):
+            raise RedditCommandError("invalid_response")
+        if isinstance(data, dict) and data.get("ok") is False:
+            raise RedditCommandError("unavailable")
+        items = _extract_item_dicts(data)
+        if items:
+            return items
+        # Only a recognized listing can establish an empty batch.
+        while isinstance(data, dict) and "data" in data:
+            data = data["data"]
+        if data == [] or (
+            isinstance(data, dict)
+            and any(data.get(k) == [] for k in ("children", "items", "results", "posts"))
+        ):
+            return []
+    raise RedditCommandError("unavailable" if completed.returncode else "invalid_response")
+
+
 def run_reddit_command(
     args: list[str],
     *,
@@ -992,6 +1041,8 @@ def run_reddit_command(
     """Execute one Reddit command and parse its structured output."""
 
     completed = (runner or _subprocess_run)(args, timeout=timeout)
+    if args[:2] == ["rdt", "search"] and "--json" in args:
+        return _rdt_search_items(completed)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(detail or f"Reddit command failed: exit {completed.returncode}")

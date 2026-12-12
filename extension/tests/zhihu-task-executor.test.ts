@@ -331,7 +331,7 @@ test("executeZhihuTask reports login_required when Zhihu redirects to signin", a
     assert.equal(result.status, "failed");
     assert.equal(result.error, "zhihu_login_required");
     assert.equal(result.debug?.login_required, true);
-    assert.equal(result.debug?.current_url, "https://www.zhihu.com/signin?next=%2F");
+    assert.equal(result.debug?.current_url, "https://www.zhihu.com/signin");
     assert.equal(result.debug?.http_status, 400);
   } finally {
     globalThis.fetch = originalFetch;
@@ -663,6 +663,53 @@ test("executeZhihuTask applies separate caps to activity likes and favorites", a
     assert.equal(result.scope_counts.zhihu_activity_like, 2);
     assert.equal(result.scope_counts.zhihu_activity_favorite, 2);
     assert.equal(result.items.length, 4);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("executeZhihuTask search distinguishes login, access, request and transport failures", async () => {
+  const originalFetch = globalThis.fetch;
+  const run = () => executeZhihuTask({ task_id: "error-cases", type: "search", keywords: ["testing"] });
+  const cases: [number, string, string][] = [
+    [401, "Unauthorized", "login_required"],
+    [403, "403 Forbidden <a href='/login'>login</a>", "access_blocked"],
+    [429, "login required", "rate_limited"],
+    [503, "Unavailable", "upstream_unavailable"],
+    [200, "<html>login button</html>", "invalid_response"],
+    [200, '{"unexpected":true}', "invalid_response"],
+    [403, '{"error":{"message":"请先登录"}}', "login_required"],
+    [403, "请完成安全验证", "verification_required"],
+    [400, "BadRequestError", "task_failed"],
+    [403, '{"error":{"code":10003,"message":"请求参数异常"}}', "task_failed"],
+  ];
+  try {
+    for (const [status, text, expected] of cases) {
+      globalThis.fetch = async () => new Response(text, { status });
+      const result = await run();
+      assert.equal(result.status, "failed", text);
+      assert.equal(result.error, "zhihu_" + expected, text);
+      assert.equal(JSON.stringify(result).includes(text), false);
+    }
+    for (const [error, code] of [
+      [new DOMException("not public", "AbortError"), "request_timeout"],
+      [new TypeError("not public"), "network_error"],
+    ] as const) {
+      globalThis.fetch = async () => { throw error; };
+      const result = await run();
+      assert.equal(result.error, "zhihu_" + code);
+      assert.ok(!JSON.stringify(result).includes("not public"));
+    }
+    globalThis.fetch = async () => {
+      const page = new Response("<html></html>", { status: 200 });
+      Object.defineProperty(page, "url", { value: "https://www.zhihu.com/signin?next=not-public" });
+      return page;
+    };
+    const redirected = await run();
+    assert.equal(redirected.error, "zhihu_login_required");
+    assert.ok(!JSON.stringify(redirected).includes("not-public"));
+    globalThis.fetch = async () => Response.json({ data: [] });
+    assert.equal((await run()).status, "empty");
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -41,7 +41,7 @@ def find_content(
         keys = f"""SELECT item_key FROM saved_memberships
                    WHERE list_kind = :scope AND item_key {key_filter}"""
     sql = f"""
-        WITH keys(item_key) AS ({keys}), materials AS (
+        WITH keys(item_key) AS ({keys}), stored AS (
             SELECT k.item_key, substr(k.item_key, 1, instr(k.item_key, ':')-1) AS platform,
                 coalesce(nullif(c.title,''), nullif(d.title,''), s.title,'') AS title,
                 coalesce(nullif(c.author_name,''), nullif(c.up_name,''),
@@ -49,13 +49,22 @@ def find_content(
                          s.author_name,'') AS author,
                 coalesce(nullif(s.content_url,''), nullif(c.content_url,''),
                          d.content_url,'') AS url,
-                coalesce(nullif(c.body_text,''), d.body_text,'') AS body,
-                coalesce(nullif(c.description,''), d.description,'') AS description,
+                coalesce(nullif(c.body_text,''), d.body_text,'') AS raw_body,
+                coalesce(nullif(c.description,''), d.description,'') AS raw_description,
                 coalesce(nullif(c.tags,'[]'), d.tags,'') AS tags
             FROM keys k
             LEFT JOIN content_cache c ON c.item_key=k.item_key
             LEFT JOIN discovery_candidates d ON d.candidate_key=k.item_key
             LEFT JOIN saved_items s ON s.item_key=k.item_key
+        ), materials AS (
+            SELECT *,
+                CASE WHEN trim(raw_body,:spaces) COLLATE NOCASE IN ('','[removed]','[deleted]')
+                     THEN '' ELSE raw_body END AS body,
+                CASE WHEN trim(raw_description,:spaces) COLLATE NOCASE
+                          IN ('','[removed]','[deleted]')
+                          OR trim(raw_description,:spaces) = trim(title,:spaces)
+                     THEN '' ELSE raw_description END AS description
+            FROM stored
         ), matched AS (
             SELECT *, CASE WHEN body != '' THEN 'body' WHEN description != '' THEN 'description'
                            WHEN title != '' THEN 'title' ELSE 'metadata' END AS material,
@@ -79,6 +88,7 @@ def find_content(
         rows = conn.execute(
             sql,
             {
+                "spaces": " \t\n\r\v\f\u00a0\u3000",
                 "scope": scope,
                 "query": query,
                 "terms": json.dumps(query.split(), ensure_ascii=False),

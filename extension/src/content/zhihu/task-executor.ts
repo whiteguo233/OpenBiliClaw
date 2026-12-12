@@ -215,15 +215,55 @@ function currentUrl(): string {
   }
 }
 
-function isLoginRequiredError(error: unknown): error is ZhihuHttpError {
-  if (!(error instanceof ZhihuHttpError)) return false;
-  const href = currentUrl();
-  if (href.includes("/signin")) return true;
-  if (error.status === 401) return true;
-  if (error.status === 403) {
-    return !error.body.includes("10003") && !error.body.includes("请求参数异常");
+function isSignInPage(url: string): boolean {
+  return /^https:\/\/(?:www\.)?zhihu\.com\/signin(?:[/?#]|$)/i.test(url);
+}
+
+function zhihuFailure(error: unknown): string {
+  if (error instanceof Error && error.name === "AbortError") return "zhihu_request_timeout";
+  if (error instanceof DOMException && error.name === "NetworkError") return "zhihu_network_error";
+  if (!(error instanceof ZhihuHttpError)) return "zhihu_task_failed";
+  const { status, body, requestUrl } = error;
+  if (status === 429) return "zhihu_rate_limited";
+  if (status >= 500) return "zhihu_upstream_unavailable";
+  if (status === 401) return "zhihu_login_required";
+  if (/安全验证|人机验证|请完成验证|verify you are human/i.test(body)) {
+    return "zhihu_verification_required";
   }
-  return error.status === 400 && error.body.includes("BadRequestError");
+  if (
+    isSignInPage(currentUrl()) || isSignInPage(requestUrl) ||
+    /请先登录|登录后才能|未登录|登录已失效|login[_ ]required/i.test(body)
+  ) return "zhihu_login_required";
+  if (status === 403 && !body.includes("10003") && !body.includes("请求参数异常")) {
+    return "zhihu_access_blocked";
+  }
+  return status === 200 ? "zhihu_invalid_response" : "zhihu_task_failed";
+}
+
+// Alternative endpoint formats can fix parameter errors, not site restrictions.
+function shouldStopZhihuTask(error: unknown): boolean {
+  const code = zhihuFailure(error);
+  return code === "zhihu_login_required" || code === "zhihu_access_blocked" ||
+    code === "zhihu_rate_limited" || code === "zhihu_verification_required";
+}
+
+function failedZhihuTask(taskId: string, error: unknown): ZhihuTaskResult {
+  const code = zhihuFailure(error);
+  const debug: Record<string, unknown> = {};
+  if (error instanceof ZhihuHttpError) debug.http_status = error.status;
+  if (code === "zhihu_login_required") {
+    debug.login_required = true;
+    const href = currentUrl();
+    if (isSignInPage(href)) debug.current_url = href.split(/[?#]/, 1)[0];
+  }
+  return {
+    task_id: taskId,
+    status: "failed",
+    items: [],
+    scope_counts: countItems([]),
+    error: code,
+    debug,
+  };
 }
 
 function answerUrl(questionId: string, answerId: string, fallback = ""): string {
@@ -559,26 +599,32 @@ export function normalizeZhihuRelatedItem(
   return normalizeZhihuDiscoveryObject(raw, "zhihu_related", "zhihu-related", seedUrl);
 }
 
-async function fetchWithTimeout(url: string): Promise<Response> {
+async function fetchText(url: string): Promise<string> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), ZHIHU_FETCH_TIMEOUT_MS);
   try {
-    return await fetch(url, { credentials: "include", signal: controller.signal });
+    const response = await fetch(url, { credentials: "include", signal: controller.signal });
+    const text = await response.text();
+    if (!response.ok || isSignInPage(response.url)) {
+      throw new ZhihuHttpError(response.status, text.slice(0, 500), response.url || url);
+    }
+    return text;
+  } catch (error) {
+    if (controller.signal.aborted) throw new DOMException("Timed out", "AbortError");
+    if (error instanceof TypeError) throw new DOMException("Fetch failed", "NetworkError");
+    throw error;
   } finally {
     clearTimeout(timeoutId);
   }
 }
 
 async function fetchJson(url: string): Promise<Record<string, unknown>> {
-  const response = await fetchWithTimeout(url);
-  if (!response.ok) throw new ZhihuHttpError(response.status, await response.text(), url);
-  return asRecord(parseJsonPreservingLargeIntegers(await response.text()));
-}
-
-async function fetchText(url: string): Promise<string> {
-  const response = await fetchWithTimeout(url);
-  if (!response.ok) throw new ZhihuHttpError(response.status, await response.text(), url);
-  return await response.text();
+  const text = await fetchText(url);
+  try {
+    return asRecord(parseJsonPreservingLargeIntegers(text));
+  } catch {
+    throw new ZhihuHttpError(200, text.slice(0, 500), url);
+  }
 }
 
 async function fetchReadHistory(maxItems: number): Promise<ZhihuBootstrapItem[]> {
@@ -616,7 +662,10 @@ async function fetchSearchResults(
     const payload = await fetchJson(
       `/api/v4/search_v3?t=general&q=${encodeURIComponent(query)}&correction=1&offset=${offset}&limit=${limit}`,
     );
-    const data = Array.isArray(payload.data) ? payload.data : [];
+    if (!Array.isArray(payload.data)) {
+      throw new ZhihuHttpError(200, str(asRecord(payload.error).message), "/api/v4/search_v3");
+    }
+    const data = payload.data;
     for (const row of data) {
       const item = normalizeZhihuSearchResult(row, query, sourceKeywordId);
       if (item) out.push(item);
@@ -741,7 +790,7 @@ async function fetchActivity(
     try {
       return await fetchActivityFromUrl(url, maxItems);
     } catch (error) {
-      if (isLoginRequiredError(error)) throw error;
+      if (shouldStopZhihuTask(error)) throw error;
       lastError = error;
     }
   }
@@ -849,7 +898,7 @@ async function fetchCollections(
       collections = await fetchMemberCollections(profileSlug, maxCollections);
       debug.zhihu_collection_source = "favlists_api";
     } catch (error) {
-      if (isLoginRequiredError(error)) throw error;
+      if (shouldStopZhihuTask(error)) throw error;
       debug.zhihu_collection_api_error = error instanceof Error ? error.message : String(error);
     }
   }
@@ -876,7 +925,7 @@ async function fetchCollections(
           `/api/v4/favlists/${collection.id}/items?offset=${offset}&limit=${limit}`,
         );
       } catch (error) {
-        if (isLoginRequiredError(error)) throw error;
+        if (shouldStopZhihuTask(error)) throw error;
         payload = await fetchJson(
           `/api/v4/collections/${collection.id}/items?offset=${offset}&limit=${limit}`,
         );
@@ -974,13 +1023,12 @@ export async function executeZhihuTask(msg: ZhihuExecuteMessage): Promise<ZhihuT
         debug.zhihu_activity = rows.length;
         items.push(...rows);
       } catch (error) {
-        if (isLoginRequiredError(error)) throw error;
+        if (shouldStopZhihuTask(error)) throw error;
         debug.zhihu_activity = 0;
         debug.zhihu_activity_error = error instanceof Error ? error.message : String(error);
         if (error instanceof ZhihuHttpError) {
           debug.zhihu_activity_request_url = error.requestUrl;
           debug.zhihu_activity_http_status = error.status;
-          debug.zhihu_activity_response_body = error.body.slice(0, 300);
         }
       }
     }
@@ -990,13 +1038,12 @@ export async function executeZhihuTask(msg: ZhihuExecuteMessage): Promise<ZhihuT
         Object.assign(debug, result.debug);
         items.push(...result.items);
       } catch (error) {
-        if (isLoginRequiredError(error)) throw error;
+        if (shouldStopZhihuTask(error)) throw error;
         debug.zhihu_collection = 0;
         debug.zhihu_collection_error = error instanceof Error ? error.message : String(error);
         if (error instanceof ZhihuHttpError) {
           debug.zhihu_collection_request_url = error.requestUrl;
           debug.zhihu_collection_http_status = error.status;
-          debug.zhihu_collection_response_body = error.body.slice(0, 300);
         }
       }
     }
@@ -1013,34 +1060,7 @@ export async function executeZhihuTask(msg: ZhihuExecuteMessage): Promise<ZhihuT
       debug,
     };
   } catch (error) {
-    if (isLoginRequiredError(error)) {
-      debug.login_required = true;
-      debug.current_url = currentUrl();
-      debug.http_status = error.status;
-      debug.request_url = error.requestUrl;
-      debug.response_body = error.body.slice(0, 300);
-      return {
-        task_id: taskId,
-        status: "failed",
-        items: [],
-        scope_counts: countItems([]),
-        error: "zhihu_login_required",
-        debug,
-      };
-    }
-    if (error instanceof ZhihuHttpError) {
-      debug.request_url = error.requestUrl;
-      debug.http_status = error.status;
-      debug.response_body = error.body.slice(0, 300);
-    }
-    return {
-      task_id: taskId,
-      status: "failed",
-      items: [],
-      scope_counts: countItems([]),
-      error: error instanceof Error ? error.message : String(error),
-      debug,
-    };
+    return failedZhihuTask(taskId, error);
   }
 }
 
@@ -1091,34 +1111,7 @@ async function executeZhihuDiscoveryTask(msg: ZhihuExecuteMessage): Promise<Zhih
       debug,
     };
   } catch (error) {
-    if (isLoginRequiredError(error)) {
-      debug.login_required = true;
-      debug.current_url = currentUrl();
-      debug.http_status = error.status;
-      debug.request_url = error.requestUrl;
-      debug.response_body = error.body.slice(0, 300);
-      return {
-        task_id: taskId,
-        status: "failed",
-        items: [],
-        scope_counts: countItems([]),
-        error: "zhihu_login_required",
-        debug,
-      };
-    }
-    if (error instanceof ZhihuHttpError) {
-      debug.request_url = error.requestUrl;
-      debug.http_status = error.status;
-      debug.response_body = error.body.slice(0, 300);
-    }
-    return {
-      task_id: taskId,
-      status: "failed",
-      items: [],
-      scope_counts: countItems([]),
-      error: error instanceof Error ? error.message : String(error),
-      debug,
-    };
+    return failedZhihuTask(taskId, error);
   }
 }
 
@@ -1148,34 +1141,7 @@ async function executeZhihuSearchTask(msg: ZhihuExecuteMessage): Promise<ZhihuTa
       debug,
     };
   } catch (error) {
-    if (isLoginRequiredError(error)) {
-      debug.login_required = true;
-      debug.current_url = currentUrl();
-      debug.http_status = error.status;
-      debug.request_url = error.requestUrl;
-      debug.response_body = error.body.slice(0, 300);
-      return {
-        task_id: taskId,
-        status: "failed",
-        items: [],
-        scope_counts: countItems([]),
-        error: "zhihu_login_required",
-        debug,
-      };
-    }
-    if (error instanceof ZhihuHttpError) {
-      debug.request_url = error.requestUrl;
-      debug.http_status = error.status;
-      debug.response_body = error.body.slice(0, 300);
-    }
-    return {
-      task_id: taskId,
-      status: "failed",
-      items: [],
-      scope_counts: countItems([]),
-      error: error instanceof Error ? error.message : String(error),
-      debug,
-    };
+    return failedZhihuTask(taskId, error);
   }
 }
 

@@ -929,3 +929,67 @@ def test_agent_stream_applies_scoped_success_effects_once(tmp_path: Path) -> Non
         assert client.post("/api/chat/agent/stream", json=payload).status_code == 200
     assert len(updates) == 1
     assert "安静科普" in updates[0]["summary"]
+
+
+def test_caption_track_survives_durable_api_replay_without_a_second_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real loop, event serialization, SQLite turn and SSE replay."""
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.sources.captions import CaptionTrack, Cue
+    from openbiliclaw.sources.research_documents import Document
+    from openbiliclaw.youtube import captions
+
+    url = "https://www.youtube.com/shorts/Y-rmzh0PI3c"
+    track = CaptionTrack(tuple(Cue(f"line {i}", i * 1000, i * 1000 + 500) for i in range(500)))
+    fetch = AsyncMock(
+        return_value=Document(
+            "Film",
+            track.text,
+            "subtitles",
+            "YouTube 发布字幕",
+            language="en",
+            track=track,
+            complete=True,
+        )
+    )
+    monkeypatch.setattr(captions, "get_public_captions", fetch)
+
+    class CaptionDialogue(FakeAgentDialogue):
+        async def stream_agent_reply(self, agent_loop: Any, message: str, **kwargs: Any) -> Any:
+            self.agent_calls.append({"turn_id": kwargs["turn_id"]})
+            async for event in agent_loop.run(system_instruction="", user_message=message):
+                yield event
+
+    dialogue = CaptionDialogue([])
+    app = _app(tmp_path, dialogue)
+    app.state.runtime_context.agent_loop = AgentLoop(
+        llm=AsyncMock(), tools=build_agent_tool_registry(AgentToolContext())
+    )
+    payload = {"turn_id": "track-retry", "message": "请给我完整字幕 " + url, "streaming": True}
+    with TestClient(app) as client:
+        assert client.post("/api/chat/turns", json=payload).status_code == 200
+        first = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+        saved = client.get("/api/chat/turns/track-retry").json()
+        retry = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+
+    assert saved["status"] == "completed" and saved["reply"] == first[-1][1]["reply"]
+    assert retry == first and first[-1][0] == "done"
+    assert saved["payload"]["agent_events"] == [e for kind, e in first if kind != "done"]
+    [result] = [
+        event for kind, event in first if kind == "tool_result" and event.get("caption_track")
+    ]
+    page = json.loads(result["text"])
+    assert (
+        page["url"] == url and page["provenance"] == "YouTube 发布字幕" and page["language"] == "en"
+    )
+    assert page["truncated"] and "line 499" not in result["text"]
+    assert result["caption_track"] == {
+        "complete": True,
+        "cues": [[i * 1000, i * 1000 + 500, f"line {i}"] for i in range(500)],
+    }
+    assert dialogue.agent_calls == [{"turn_id": "track-retry"}]
+    fetch.assert_awaited_once_with("Y-rmzh0PI3c")

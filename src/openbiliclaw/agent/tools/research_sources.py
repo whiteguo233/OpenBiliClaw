@@ -9,13 +9,18 @@ from openbiliclaw.discovery.inspiration import ExaPreviewItem
 from openbiliclaw.sources.dy_tasks import DyTaskQueue
 from openbiliclaw.sources.instagram import instagram_item_to_content
 from openbiliclaw.sources.instagram_tasks import InstagramTaskQueue
-from openbiliclaw.sources.linuxdo_tasks import LinuxdoTaskQueue, linuxdo_discovery_items_to_contents
-from openbiliclaw.sources.reddit_tasks import RedditTaskQueue, reddit_items_to_contents
+from openbiliclaw.sources.linuxdo_tasks import (
+    LinuxdoTaskQueue,
+    linuxdo_discovery_items_to_contents,
+    linuxdo_task_timeout_seconds,
+)
+from openbiliclaw.sources.reddit_tasks import RedditTaskQueue
 from openbiliclaw.sources.research_documents import remember_post
 from openbiliclaw.sources.task_result_protocol import parse_task_result
 from openbiliclaw.sources.xhs_tasks import XhsTaskQueue
 from openbiliclaw.sources.zhihu_tasks import ZhihuTaskQueue, zhihu_discovery_items_to_contents
 
+from ..research_channels import issue_label
 from .research_tools import ResearchSourceError
 
 if TYPE_CHECKING:
@@ -41,6 +46,56 @@ _QUEUES: dict[
     "reddit": (RedditTaskQueue, "items", "reddit_task_available"),
     "linuxdo": (LinuxdoTaskQueue, "items", "linuxdo_task_available"),
 }
+
+
+_TASK_ISSUES = {
+    "http_401": "login_required",
+    "http_403": "access_blocked",
+    "http_429": "rate_limited",
+    "login_required": "login_required",
+    "access_blocked": "access_blocked",
+    "rate_limited": "rate_limited",
+    "captcha_required": "verification_required",
+    "verification_required": "verification_required",
+    "challenge": "verification_required",
+    "challenge_required": "verification_required",
+    "request_timeout": "timeout",
+    "task_timeout": "timeout",
+    "api_timeout": "timeout",
+    "api_rate_limited": "rate_limited",
+    "search_navigation_failed": "navigation_failed",
+    "search_ui_not_triggered": "navigation_failed",
+    "navigation_failed": "navigation_failed",
+    "api_http_error": "upstream_unavailable",
+    "api_collection_failed": "unconfirmed",
+    "timeout": "timeout",
+    "network_error": "network_error",
+    "upstream_unavailable": "upstream_unavailable",
+    "invalid_response": "invalid_response",
+    "public_page_unavailable": "public_page_unavailable",
+    "empty_result": "unconfirmed",
+    "sendMessage_failed": "disconnected",
+}
+
+
+def _task_failure(platform: str, reason: str) -> ResearchSourceError:
+    """Map only this executor's known errors. A general 403 does not establish logout."""
+    prefix = {"xiaohongshu": "xhs", "douyin": "dy"}.get(platform, platform)
+    if reason.startswith("sendMessage_failed:"):
+        reason = "sendMessage_failed"
+    code = _TASK_ISSUES.get(reason.removeprefix(prefix + "_"), "unavailable")
+    return ResearchSourceError(f"{platform} {issue_label(code)}", code)
+
+
+_CLAIM_WAIT = 30.0
+_POLL_INTERVAL = 0.5
+
+
+def _execution_wait(platform: str, payload: dict[str, Any]) -> float:
+    """Mirror one-keyword browser task budgets, allowing a short terminal callback."""
+    if platform == "linuxdo":
+        return linuxdo_task_timeout_seconds("search", payload) + 5
+    return {"douyin": 180, "zhihu": 90, "reddit": 70, "xiaohongshu": 30}.get(platform, 30) + 5
 
 
 class ExtensionResearchSearch:
@@ -100,48 +155,27 @@ class ExtensionResearchSearch:
         if not task_id:
             raise ResearchSourceError(f"{self.platform} 搜索未获队列额度", "rate_limited")
         try:
-            if self.hub:
-                await self.hub.publish({"type": event, "source": "chat_research"})
-            while True:
-                task = queue.get(task_id)
-                if not task:
-                    raise ResearchSourceError(f"{self.platform} 扩展任务不存在")
-                if task["status"] == "failed":
-                    reason = str(parse_task_result(task["result_json"]).get("error", ""))
-                    code = "unavailable"
-                    if reason.endswith("login_required") or reason in {"http_401", "http_403"}:
-                        code = "login_required"
-                        detail = "平台要求登录"
-                    elif reason.endswith("access_blocked"):
-                        code = "access_blocked"
-                        detail = "站点拦截了当前访问"
-                    elif reason in {"http_429", "rate_limited"}:
-                        code = "rate_limited"
-                        detail = "平台限制请求频率"
-                    elif reason in {
-                        "captcha_required",
-                        "verification_required",
-                        "challenge",
-                        "challenge_required",
-                    }:
-                        code = "verification_required"
-                        detail = "平台要求人工验证"
-                    elif reason == "public_page_unavailable":
-                        code = "public_page_unavailable"
-                        detail = "公开话题页暂不可用，无法确认是否有匹配"
-                    elif reason == "xhs_empty_result":
-                        code = "unconfirmed"
-                        detail = "搜索页未返回可核验的笔记"
-                    elif reason == "sendMessage_failed":
-                        code = "disconnected"
-                        detail = "扩展未能连接到平台页面"
-                    else:
-                        detail = "扩展搜索失败"
-                    raise ResearchSourceError(f"{self.platform} {detail}", code)
-                if task["status"] == "completed":
-                    result = parse_task_result(task["result_json"])
-                    break
-                await asyncio.sleep(0.5)
+            async with asyncio.timeout(_CLAIM_WAIT) as deadline:
+                if self.hub:
+                    await self.hub.publish({"type": event, "source": "chat_research"})
+                claimed = False
+                while True:
+                    task = queue.get(task_id)
+                    if not task:
+                        raise ResearchSourceError(f"{self.platform} 扩展任务不存在")
+                    if task["status"] == "failed":
+                        reason = str(parse_task_result(task["result_json"]).get("error", ""))
+                        raise _task_failure(self.platform, reason)
+                    if task["status"] == "completed":
+                        result = parse_task_result(task["result_json"])
+                        break
+                    if not claimed and task["status"] == "in_progress":
+                        claimed = True
+                        deadline.reschedule(
+                            asyncio.get_running_loop().time()
+                            + _execution_wait(self.platform, payload)
+                        )
+                    await asyncio.sleep(_POLL_INTERVAL)
         finally:
             # Uses the queue's terminal compare-and-set; a completed callback wins.
             if (task := queue.get(task_id)) and task["status"] not in {"completed", "failed"}:
@@ -164,7 +198,9 @@ class ExtensionResearchSearch:
                 and content.content_type != "user"
             ]
         elif self.platform == "reddit":
-            contents = reddit_items_to_contents(rows, strategy="reddit-search")
+            from openbiliclaw.discovery.inspiration_provider import reddit_search_previews
+
+            return reddit_search_previews(rows, limit=len(rows))
         else:
             previews = []
             for row in rows:
@@ -189,11 +225,6 @@ class ExtensionResearchSearch:
                         )
                     )
             return previews
-        full_posts = {
-            (str(item.get("url")), str(item.get("selftext") or item.get("body") or "").strip())
-            for item in rows
-            if self.platform == "reddit" and not item.get("truncated")
-        }
         for row in contents:
             if (
                 row.content_url
@@ -205,7 +236,7 @@ class ExtensionResearchSearch:
                     row.content_url,
                     row.title,
                     row.body_text,
-                    complete=(row.content_url, row.body_text) in full_posts,
+                    complete=False,
                 )
         return [
             ExaPreviewItem(

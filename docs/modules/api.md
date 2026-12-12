@@ -5,7 +5,8 @@
 | 已实现能力 | 公开接口与行为 |
 | --- | --- |
 | 字幕轨附件 | `POST /api/chat/agent/stream` 与 `GET /api/chat/turns/{turn_id}` 的 `read_content` 成功事件可带 `caption_track`。`cues` 是按原顺序排列的 `[起始毫秒或 null, 结束毫秒或 null, 文本]` 数组，`complete` 标记当前字幕轨或分集是否完整。每轮最多一轨、两万条、512 KiB 行数据。旧客户端仍可读 `text`。 |
-| 历史收录 | 按指定平台自动补查的 `read_content` 输出 `material=snapshot`、来源和未在线核实提示，保留实时搜索的失败原因。 |
+| 历史收录 | 受限平台的补查和后续本地读取中，历史正文返回 `material=snapshot`，简介仍为 `description`。两者都保留 `provenance`、未在线核实的 `gap` 和原搜索限制。只有标题不自动读。 |
+| 字幕回放 | 同一已完成回合重发 `POST /api/chat/agent/stream` 复用已保存的附件、来源与时间码，不再取字幕。工具正文仍按页显示。 |
 | 渠道回放 | `POST /api/chat/agent/stream` 和 `GET /api/chat/turns/{turn_id}` 的搜索 `tool_result` 复用可选 `summary`。同一批多个 `tool_call` 可先于结果到达，按 `step` 和 `tool_name` 配对。V2EX 可为聊天单独装配匿名读连接。 |
 | 聊天研究工具 | `POST /api/chat/agent/stream` 复用现有工具事件和会话。运行时按源配置及可用连接装配默认角色的本地检索、平台搜索和按引用阅读工具。检索返回本批结果与游标，每次自动翻页、读取原链接均产生独立工具事件。最终结果可用 `GET /api/chat/turns/{turn_id}` 复核。 |
 | 小红书聊天检索回调 | 通过既有 task-result 回调积累各批结果，仅供发起检索的会话读取。来源已启用、后台调度关闭时，next-task 仍可领取聊天显式提交的搜索；同队列的自动任务保留，间隔、冷却、每日预算和初始化隔离继续生效。扩展未取到可核验的笔记会明确提示。 |

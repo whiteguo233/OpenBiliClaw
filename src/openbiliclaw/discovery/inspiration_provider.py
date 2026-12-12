@@ -1282,41 +1282,88 @@ class RedditPlatformSearchBackend:
     async def search(self, query: str, *, limit: int, pages: int = 1) -> list[ExaPreviewItem]:
         from openbiliclaw.sources.reddit_tasks import (
             CommandRunner,
+            RedditCommandError,
             build_reddit_command,
+            local_reddit_credential_status,
             run_reddit_command,
         )
 
         count = max(1, int(limit))
         args = build_reddit_command(self._backend, mode="search", query=query, limit=count)
+        # rdt would otherwise try to refresh a missing or stale session from a browser.
+        if args[0] == "rdt" and self._runner is None:
+            status = await asyncio.to_thread(local_reddit_credential_status)
+            if status.state != "ready":
+                raise RedditCommandError("login_required")
         rows = await asyncio.to_thread(
             run_reddit_command,
             args,
             runner=cast("CommandRunner | None", self._runner),
             timeout=max(self._timeout_seconds, float(count) * 3.0),
         )
-        previews: list[ExaPreviewItem] = []
-        for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            title = _clean_title(row.get("title") or row.get("body"))
-            url = _first_text(row.get("url"), row.get("permalink"))
-            if url.startswith("/"):
-                url = f"https://www.reddit.com{url}"
-            if not title or not url:
-                continue
-            subreddit = _first_text(row.get("subreddit"))
-            if subreddit and not subreddit.startswith("r/"):
-                subreddit = f"r/{subreddit}"
-            highlights = _clean_highlights(
-                [
-                    _clean_title(row.get("selftext")),
-                    _clean_title(row.get("body")),
-                    subreddit,
-                    _first_text(row.get("author")),
-                ]
+        return reddit_search_previews(rows, limit=count)
+
+
+def _reddit_post_url(row: dict[str, Any]) -> str:
+    """Only attach a post or comment to its own Reddit permalink, never its outbound link."""
+    from openbiliclaw.sources.reddit_tasks import reddit_bootstrap_item_key
+
+    for field in ("permalink", "url"):
+        raw = str(row.get(field) or "").strip()
+        if short := re.fullmatch(r"https?://redd\.it/([a-z0-9]+)/?(?:[?#].*)?", raw, re.I):
+            raw = f"/comments/{short[1]}/"
+        match = re.fullmatch(
+            r"(?:https?://(?:(?:www|old|new)\.)?reddit\.com)?"
+            r"(/(?:(?:r|user)/[\w-]+/)?comments/([a-z0-9]+)(?:/[\w%.-]+(?:/([a-z0-9]+))?)?/?)"
+            r"(?:[?#].*)?",
+            raw,
+            re.I,
+        )
+        if not match:
+            continue
+        path, post_id, comment_id = match.groups()
+        parent = str(row.get("link_id") or "").lower().removeprefix("t3_")
+        if comment_id and parent and parent != post_id.lower():
+            continue
+        expected = "t1_" + comment_id if comment_id else "t3_" + post_id
+        if reddit_bootstrap_item_key({**row, "url": path}).lower() == expected.lower():
+            return "https://www.reddit.com" + path
+        return ""
+    # Some command results contain only an outbound link and a stable post ID.
+    # Never use a comment ID to construct a link to a post.
+    key = reddit_bootstrap_item_key({**row, "url": "", "link": "", "permalink": ""})
+    if re.fullmatch("t3_[a-z0-9]+", key, re.I) and not row.get("permalink"):
+        return f"https://www.reddit.com/comments/{key[3:]}/"
+    return ""
+
+
+def reddit_search_previews(rows: list[dict[str, Any]], *, limit: int) -> list[ExaPreviewItem]:
+    """Share native Reddit text across command and browser search for the current turn."""
+    from openbiliclaw.sources.research_documents import remember_post
+
+    previews: list[ExaPreviewItem] = []
+    for row in rows:
+        url = _reddit_post_url(row)
+        native = row.get("selftext") or row.get("body")
+        text = native or row.get("text") or row.get("content")
+        body = text.strip() if isinstance(text, str) else ""
+        if body.lower() in {"[removed]", "[deleted]"}:
+            body = ""
+        title = _clean_title(row.get("title") or body[:80])
+        if not title or not url:
+            continue
+        if body:
+            remember_post(
+                "reddit", url, title, body, complete=bool(native) and not row.get("truncated")
             )
-            previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
-        return _dedupe_previews(previews, limit=count)
+        subreddit = _first_text(row.get("subreddit"))
+        if subreddit and not subreddit.startswith("r/"):
+            subreddit = f"r/{subreddit}"
+        highlights = _clean_highlights(
+            [_clean_title(body), subreddit, _first_text(row.get("author"))]
+        )
+        previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
+    return _dedupe_previews(previews, limit=limit)
 
 
 class DouyinPlatformSearchBackend:

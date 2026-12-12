@@ -12,8 +12,9 @@ from openbiliclaw.sources.platforms import normalize_source_platform
 from openbiliclaw.sources.research_documents import open_document, remember
 from openbiliclaw.storage.content_research import find_content
 
+from ..research_channels import issue_label
 from .common import clamp_int, require_component, short
-from .registry import Tool, archived_platform
+from .registry import Tool, archived_platforms
 from .research_readers import read_work
 from .web_reading import fetch_public_webpage, fetch_subtitle_track
 
@@ -123,7 +124,10 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             repository_name = project[1].casefold()
             search_query = f"{project[1]} in:name"
     try:
-        async with asyncio.timeout(30):
+        # The extension has separate bounded waits for queue pickup and execution.
+        from .research_sources import ExtensionResearchSearch
+
+        async with asyncio.timeout(None if isinstance(backend, ExtensionResearchSearch) else 30):
             # Bilibili also matches promotional links in descriptions. The live
             # Blender query put an unrelated animation between two tutorials.
             pool_limit = min(10, limit * 2) if platform == "bilibili" else limit
@@ -135,18 +139,50 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         raise ResearchSourceError(f"{platform} 搜索超时，未取得完整结果", "timeout") from None
     except Exception as exc:
         # HTTP errors can contain signed URLs, API keys or request headers.
-        from openbiliclaw.sources.x_client import XMissingCookieError
+        import subprocess
 
-        if isinstance(exc, XMissingCookieError):
-            raise ResearchSourceError(
-                "X 关键词搜索需要可用的站点登录连接", "login_required"
-            ) from None
+        import httpx
+
+        from openbiliclaw.sources.reddit_tasks import RedditCommandError
+        from openbiliclaw.sources.x_client import (
+            XAuthError,
+            XBlockedError,
+            XEndpointUnavailableError,
+            XMissingCookieError,
+            XRateLimitError,
+        )
+
         if isinstance(exc, ResearchSourceError):
             raise
-        code = str(getattr(exc, "code", ""))
-        if code in {"timeout", "network_error", "rate_limited", "unauthorized"}:
-            raise ResearchSourceError(f"{platform} 搜索不可用（{code}）", code) from None
-        raise ResearchSourceError(f"{platform} 搜索不可用（{type(exc).__name__}）") from None
+        if isinstance(exc, (XAuthError, XMissingCookieError)):
+            code = "login_required"
+        elif isinstance(exc, RedditCommandError):
+            code = exc.code
+        elif isinstance(exc, XBlockedError):
+            code = "access_blocked"
+        elif isinstance(exc, XEndpointUnavailableError):
+            code = "endpoint_unavailable"
+        elif isinstance(exc, XRateLimitError):
+            code = "rate_limited"
+        elif isinstance(exc, (httpx.TimeoutException, subprocess.TimeoutExpired)):
+            code = "timeout"
+        elif isinstance(exc, httpx.NetworkError):
+            code = "network_error"
+        elif isinstance(exc, httpx.HTTPStatusError):
+            status = exc.response.status_code
+            code = {
+                401: "login_required",
+                403: "access_blocked",
+                404: "endpoint_unavailable",
+                408: "timeout",
+                410: "endpoint_unavailable",
+                429: "rate_limited",
+            }.get(status, "upstream_unavailable" if status >= 500 else "unavailable")
+        else:
+            code = str(getattr(exc, "code", ""))
+            if code not in {"timeout", "network_error", "rate_limited", "unauthorized"}:
+                code = "unavailable"
+        raise ResearchSourceError(f"{platform} {issue_label(code)}", code) from None
     candidates = outcome.items
     if repository_name:
         candidates = tuple(
@@ -272,10 +308,18 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             raise ValueError("在指定范围内找不到这个内容引用")
         row = rows[0]
         ref = _ref(row)
-        if source := archived_platform.get():
+        source = row["platform"]
+        if source in archived_platforms.get():
+            original = ref["material"]
+            label = {
+                "body": "历史收录",
+                "description": "仅历史简介",
+                "title": "仅历史标题",
+                "metadata": "仅历史元数据",
+            }[original]
             ref.update(
-                material="snapshot",
-                provenance=source + " 历史收录",
+                material="snapshot" if original == "body" else original,
+                provenance=f"{source} {label}",
                 gap="未能在线核实，不能作为实时证据",
             )
         return _passage(

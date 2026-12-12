@@ -515,7 +515,8 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
                        → ResearchChannels → batches of ≤3 independent searches, one extension job per batch
                          → round-robin reads → turn-local documents by exact URL
                            → native posts / timed captions / catalog / optional resumable local speech
-                           → restricted channel + explicit query + permitted scope → same-platform archive (unverified)
+                           → classified channel failure + explicit query + permitted scope
+                             → same-platform archive: body > description; unverified even on follow-up
                            → bounded excerpts and provenance → citations or explicit gaps
                        → compare cited documents by source → repair once or return evidence and gaps
                        → purchase decisions → per-model specs + independent review + current offer → budget comparison

@@ -24,7 +24,7 @@ from .research_scope import (
 )
 from .tool_text import explicit_tool_requests
 from .tools.product_offers import transaction_page
-from .tools.registry import ToolRegistry, ToolResult, archived_platform
+from .tools.registry import ToolRegistry, ToolResult, archived_platforms
 from .tools.web_reading import redirect_allowed
 
 _SEARCH = {"search_local_content", "search_platform_content", "search_web"}
@@ -203,7 +203,6 @@ class ResearchTurn:
         self._caption_sent = False
         self._archive_query = ""
         self._archive_sources: dict[str, bool] = {}
-        self._archive_keys: dict[str, str] = {}
         self.materials: dict[tuple[str, bool], Material] = {}
         self.attempted: set[tuple[str, str, int]] = set()
         self.searched = self.channels.searches
@@ -357,10 +356,10 @@ class ResearchTurn:
             )
         if blocked := self.channels.blocked_search(name, args):
             return blocked
-        archive = archived_platform.set(
-            self._archive_keys.get(str(args.get("item_key") or ""), "")
-            if name == "read_content"
-            else ""
+        # A model may page beyond the first auto-read or open another archived
+        # hit by URL. Resolve its platform from the local row, not model arguments.
+        archive = archived_platforms.set(
+            frozenset(self._archive_sources) if name == "read_content" else frozenset()
         )
         active = documents.set(self._documents)
         try:
@@ -373,7 +372,7 @@ class ResearchTurn:
                 redirect_allowed.reset(token)
         finally:
             documents.reset(active)
-            archived_platform.reset(archive)
+            archived_platforms.reset(archive)
 
     def observe(self, name: str, args: dict[str, Any], result: ToolResult) -> list[str] | None:
         """Advance the plan using only the actual result, before display truncation."""
@@ -435,19 +434,20 @@ class ResearchTurn:
                 and self._archive_sources.get(platform)
                 and args.get("scope") == "collected"
             ):
-                # Never turn a saved title into a surrogate for the inaccessible page.
-                for row in page.get("items") or []:
-                    if not isinstance(row, dict):
-                        continue
-                    item_key = str(row.get("item_key") or "")
-                    if (
-                        item_key.startswith(platform + ":")
-                        and row.get("material") == "body"
-                        and row.get("url")
-                    ):
-                        self._archive_keys[item_key] = platform
-                        self.channels.offer("本地", {"scope": "collected", "item_key": item_key})
-                        break
+                # A saved description is a useful lead only if no post text was found.
+                # Keep title-only hits out of read_content and the evidence count.
+                rows = [
+                    row
+                    for row in page.get("items") or []
+                    if isinstance(row, dict)
+                    and row.get("url")
+                    and str(row.get("item_key") or "").startswith(platform + ":")
+                    and row.get("material") in {"body", "description"}
+                ]
+                if rows:
+                    best = min(rows, key=lambda r: r["material"] != "body")
+                    item_key = str(best["item_key"])
+                    self.channels.offer("本地", {"scope": "collected", "item_key": item_key})
                 return titles
         if not self.guarded:
             return titles
@@ -614,7 +614,7 @@ class ResearchTurn:
                 if doc.primary
                 else {
                     "title": "仅标题",
-                    "description": "仅简介",
+                    "description": "仅历史简介，未在线核实" if doc.local else "仅简介",
                     "metadata": "仅元数据",
                     "catalog": "条目与分集资料",
                     "transcript": "本机语音转写，可能有误",
