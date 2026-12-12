@@ -18,6 +18,7 @@ from openbiliclaw.discovery.inspiration import ExaPreviewItem
 from openbiliclaw.llm.base import LLMResponse
 from openbiliclaw.saved_sync.models import SavedItemInput
 from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+from openbiliclaw.sources.captions import CaptionTrack, Cue
 from openbiliclaw.storage.database import Database
 
 
@@ -217,8 +218,8 @@ async def test_source_error_is_not_empty_and_bilibili_subtitles_reference_exact_
     error = await tools.dispatch("search_platform_content", {"platform": "zhihu", "query": "剪辑"})
     assert not error.ok and "未启用" in error.content
     monkeypatch.setattr(
-        "openbiliclaw.agent.tools.research_tools.fetch_subtitle_text",
-        AsyncMock(return_value="分集二的字幕"),
+        "openbiliclaw.agent.tools.research_tools.fetch_subtitle_track",
+        AsyncMock(return_value=CaptionTrack((Cue("分集二的字幕", None, None),))),
     )
     url = "https://www.bilibili.com/video/BV1234567890?p=2"
     page = await call(tools, "read_content", url=url)

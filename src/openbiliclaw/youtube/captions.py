@@ -8,16 +8,17 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from openbiliclaw.sources.research_documents import Document, timed_line
+from openbiliclaw.sources.captions import CaptionTrack, Cue
+from openbiliclaw.sources.research_documents import Document
 
 from .client import _ytdlp_options
 
 _MAX_BYTES = 2 * 1024 * 1024
 
 
-def _cues(raw: bytes) -> str:
+def _track(raw: bytes) -> CaptionTrack:
     if not raw or len(raw) > _MAX_BYTES:
-        return ""
+        return CaptionTrack(())
     data = json.loads(raw)
     lines = []
     for event in data.get("events", []):
@@ -29,9 +30,11 @@ def _cues(raw: bytes) -> str:
             if isinstance(s, dict) and isinstance(s.get("utf8"), str)
         ).strip()
         start = event.get("tStartMs")
-        if text and isinstance(start, int) and start >= 0:
-            lines.append(timed_line(start / 1000, text))
-    return "\n".join(lines)
+        if text and isinstance(start, int) and 0 <= start < 360_000_000:
+            duration = event.get("dDurationMs")
+            end = start + duration if isinstance(duration, int) and duration > 0 else None
+            lines.append(Cue(text, start, end))
+    return CaptionTrack(tuple(lines))
 
 
 def _tracks(info: dict[str, Any]) -> list[tuple[bool, str, str]]:
@@ -92,16 +95,18 @@ def _read(video_id: str) -> Document | None:
         for automatic, lang, url in _tracks(info)[:3]:
             try:
                 with client.urlopen(url) as response:
-                    text = _cues(response.read(_MAX_BYTES + 1))
+                    track = _track(response.read(_MAX_BYTES + 1))
             except Exception:
                 continue
-            if text:
+            if track.cues:
                 return Document(
                     str(info.get("title") or video_id),
-                    text,
+                    track.text,
                     "subtitles",
                     "YouTube 自动字幕" if automatic else "YouTube 发布字幕",
                     language=lang,
+                    track=track,
+                    complete=True,
                 )
     return None
 

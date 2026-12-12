@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, parse_qs
 
@@ -18,6 +19,8 @@ from .registry import tool_user_message
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    from openbiliclaw.sources.captions import CaptionTrack
 
     from .context import AgentToolContext
 
@@ -36,7 +39,7 @@ def _wants_speech(url: str) -> bool:
 
 
 async def _bilibili(
-    client: Any, url: str, bvid: str, part: int, fetch: Callable[[str], Awaitable[str]]
+    client: Any, url: str, bvid: str, part: int, fetch: Callable[[str], Awaitable[CaptionTrack]]
 ) -> Document:
     view = await client.get_video_view_data(bvid)
     pages = view.get("pages") or [{"cid": view.get("cid")}]
@@ -61,17 +64,19 @@ async def _bilibili(
                 if not track.get("url"):
                     continue
                 try:
-                    text = await fetch(track["url"])
+                    subtitles = await fetch(track["url"])
                 except (ValueError, RuntimeError, OSError, httpx.HTTPError):
                     continue
-                if text.strip():
+                if subtitles.cues:
                     language = str(track.get("lan") or "")
                     return Document(
                         title,
-                        text,
+                        subtitles.text,
                         "subtitles",
                         "B 站自动字幕" if language.startswith("ai-") else "B 站发布字幕",
                         language=language,
+                        track=subtitles,
+                        complete=True,
                     )
     except SubtitleLoginRequiredError:
         gap = "播放器要求登录才能读取该分集字幕"
@@ -80,16 +85,18 @@ async def _bilibili(
     if cid and _wants_speech(url):
         from openbiliclaw.bilibili.transcription import transcribe_preview
 
-        preview = await transcribe_preview(bvid, cid, title)
-        if preview:
-            return Document(
-                title,
-                preview.text,
-                preview.material,
-                preview.provenance,
-                gap + "。" + preview.gap,
-                preview.language,
+        request = tool_user_message.get()
+        at = re.search(r"从第?\s*(\d{1,6})\s*秒", request)
+        start = int(at[1]) if at else 0
+        extended = bool(
+            start
+            or re.search(
+                r"完整|全(?:片|部|程|集|文)|整(?:集|段|个|部)|继续转写|\bfull\b", request, re.I
             )
+        )
+        preview = await transcribe_preview(bvid, cid, title, extended=extended, start=start)
+        if preview:
+            return replace(preview, gap=gap + "。" + preview.gap)
         gap += "，本机未能生成音频转写"
     description = str(view.get("desc") or "").strip()
     stats = view.get("stat") or {}
@@ -149,7 +156,10 @@ async def _bangumi(client: Any, subject_id: int) -> Document:
 
 
 async def read_work(
-    ctx: AgentToolContext, url: str, parsed: SplitResult, fetch: Callable[[str], Awaitable[str]]
+    ctx: AgentToolContext,
+    url: str,
+    parsed: SplitResult,
+    fetch: Callable[[str], Awaitable[CaptionTrack]],
 ) -> Document | None:
     """Resolve a public work link using only its platform-specific identifiers."""
     host, path = parsed.hostname, parsed.path

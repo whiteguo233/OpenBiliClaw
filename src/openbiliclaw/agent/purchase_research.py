@@ -156,7 +156,7 @@ class PurchaseResearch:
         self.searches = 0
         self.corrections = 0
         self.scope = scope or source_scope(request)
-        self.web_allowed = "search_web" in names and not self.scope.restricted
+        self.web_allowed = "search_web" in names and self.scope.permits("search_web", {})
         if not self.scope.local and (
             self.scope.urls
             or re.search(r"打开|阅读|核对|参考|\b(?:open|read|verify)\b", request, re.I)

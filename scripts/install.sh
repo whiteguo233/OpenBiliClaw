@@ -774,7 +774,7 @@ PY
     echo "Language: choose 简体中文 / 繁體中文 / English in the wizard or /setup/."
     echo "  CLI: openbiliclaw init --language en (or zh-Hans / zh-Hant)"
     echo ""
-    echo "Optional Bilibili speech preview uses locally installed ffmpeg, whisper and ~/.cache/whisper/tiny.pt."
+    echo "Optional Bilibili speech preview and longer transcription use locally installed ffmpeg, whisper and ~/.cache/whisper/tiny.pt."
     echo "Reference docs:"
     echo "  - $INSTALL_DIR/docs/agent-install.md     (install guide)"
     echo "  - $INSTALL_DIR/docs/agent-deployment.md  (troubleshooting)"

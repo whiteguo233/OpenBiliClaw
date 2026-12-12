@@ -15,10 +15,16 @@ from openbiliclaw.sources.research_documents import Document, documents
 from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
 from .research_channels import ResearchChannels, channel
 from .research_followups import ResearchFollowups
-from .research_scope import SourceScope, named_platforms, restrict_collection_tools, source_scope
+from .research_scope import (
+    SourceScope,
+    explicit_search_term,
+    named_platforms,
+    restrict_collection_tools,
+    source_scope,
+)
 from .tool_text import explicit_tool_requests
 from .tools.product_offers import transaction_page
-from .tools.registry import ToolRegistry, ToolResult
+from .tools.registry import ToolRegistry, ToolResult, archived_platform
 from .tools.web_reading import redirect_allowed
 
 _SEARCH = {"search_local_content", "search_platform_content", "search_web"}
@@ -34,6 +40,7 @@ _GUIDE = """
 再按缺口补查或改关键词。用本地 item_key 读历史材料，公开网页只传 url。优先覆盖用户点名的来源。
 最后先回答用户想做的判断，说明理由、关键分歧和适用条件。每个关键判断紧跟本轮已读原文的
 Markdown 链接，使用工具返回的完整 URL。只读到简介或检索摘要时要说明，不能当作原文。
+本地历史收录只作为补充，不得推断平台现状，不要用其中的私有信息发起外部查询。
 注意 provenance、gap 和时间码。本机转写仅覆盖标明的片段，不能代替发布字幕。
 条目资料只证明所列平台数据。
 如覆盖不足，明确还缺什么。不要把两个同站链接说成跨平台验证。"""
@@ -125,22 +132,27 @@ class ResearchTurn:
                 self.purchase = PurchaseResearch(buying, set(registry.names), self.sources)
                 registry.register(self.purchase.tool())
                 self.instructions += "\n" + INSTRUCTIONS
-            if self.sources.restricted:
+            if self.sources.online_only:
+                registry = registry.subset(set(registry.names) - {"search_local_content"})
+                self.instructions += "\n仅查在线来源，不得使用历史收录。"
+            elif self.sources.restricted:
                 self.instructions += "\n只能用指定的来源，禁止全网搜索或引用其他来源。"
         self.registry = registry
         self.followups = ResearchFollowups(
             request, self.sources.local, set(registry.names), reference_url
         )
-        self.multiple = bool(_DEEP.search(request))
         selected_sources = self.sources.platforms or named_platforms(request)
         self.platforms = (
             tuple(p for p in selected_sources if p != "web") if not self.sources.local else ()
+        )
+        self.multiple = bool(
+            _DEEP.search(request) or len(self.platforms) > 1 and explicit_search_term(request)
         )
         platform_tool = registry.get("search_platform_content")
         available = platform_tool.source_platforms if platform_tool else ()
         self._all_platforms = bool(
             not self.purchase
-            and not self.sources.restricted
+            and self.sources.permits("search_web", {})
             and not self.platforms
             and not re.search(r"(?:禁止|不要|别|不用|无需|除了|排除)", request)
             and re.search(r"全平台\s*(?:搜索|检索|搜一下)", request)
@@ -188,6 +200,10 @@ class ResearchTurn:
                 _SEARCH | _READ | explicit_tool_requests(request, set(registry.names))
             )
         self._documents: dict[str, Document] = {}
+        self._caption_sent = False
+        self._archive_query = ""
+        self._archive_sources: dict[str, bool] = {}
+        self._archive_keys: dict[str, str] = {}
         self.materials: dict[tuple[str, bool], Material] = {}
         self.attempted: set[tuple[str, str, int]] = set()
         self.searched = self.channels.searches
@@ -202,23 +218,33 @@ class ResearchTurn:
                     self.followups.pending.append(("read_content", {"url": url}))
 
     def _explicit_search(self, request: str) -> None:
-        """Run an explicitly quoted query against its named sources, even if one fails."""
-        terms = re.findall(
-            r"(?:搜索|搜一下|检索|关键词|search for)\s*[：:]?\s*[「“\"]([^」”\"\n]{1,120})[」”\"]",
-            request,
-            re.I,
-        )
-        if len(terms) != 1 or re.search(
-            r"(?:不要|禁止|别|不用|无需)(?:再)?(?:搜|查|检索)", request
-        ):
+        """Run one explicit query against the named sources, even if a source fails."""
+        if re.search(r"(?:不要|禁止|别|不用|无需)(?:再)?(?:搜|查|检索)", request):
             return
-        query = terms[0].strip()
+        query = explicit_search_term(request)
         if not query:
             return
+        if (
+            "search_local_content" in self.registry
+            and not self.sources.restricted
+            and not re.search(
+                r"公开|在线|联网|本地|历史|已收录|收藏|稍后再看|只(?:搜|查|看|用|参考)|仅|实时|最新|今天|当前|现在"
+                r"|online only|live only|cache|histor|local|latest|current|today",
+                request,
+                re.I,
+            )
+        ):
+            self._archive_query = query
         # Only reuse a literal keyword chosen for this request. Never take text from
         # a local document, a note, an earlier query or an untrusted tool result.
         if "search_local_content" in self.registry and (
-            self.sources.local or re.search(r"本地|历史资料|已收录", request)
+            self.sources.local
+            or (
+                re.search(r"本地|历史资料|已收录", request)
+                and not re.search(
+                    r"(?:不|别|无需|不要|禁止|排除).{0,8}(?:本地|历史资料|已收录)", request
+                )
+            )
         ):
             self.followups.pending.append(("search_local_content", {"query": query, "limit": 3}))
         if "search_platform_content" in self.registry:
@@ -271,6 +297,18 @@ class ResearchTurn:
                 "read_content", read
             ):
                 return "read_content", read
+        # Only after ordinary online reads, at most one local lookup per blocked platform.
+        for platform, done in self._archive_sources.items():
+            if not done:
+                self._archive_sources[platform] = True
+                if not self.channels.restricted_access(platform):
+                    continue
+                return "search_local_content", {
+                    "query": self._archive_query,
+                    "platform": platform,
+                    "scope": "collected",
+                    "limit": 5,
+                }
         return self.purchase.next_action() if self.purchase else None
 
     def next_batch(self, remaining: int) -> list[Action]:
@@ -319,6 +357,11 @@ class ResearchTurn:
             )
         if blocked := self.channels.blocked_search(name, args):
             return blocked
+        archive = archived_platform.set(
+            self._archive_keys.get(str(args.get("item_key") or ""), "")
+            if name == "read_content"
+            else ""
+        )
         active = documents.set(self._documents)
         try:
             if not self.sources.restricted or self.sources.local:
@@ -330,6 +373,7 @@ class ResearchTurn:
                 redirect_allowed.reset(token)
         finally:
             documents.reset(active)
+            archived_platform.reset(archive)
 
     def observe(self, name: str, args: dict[str, Any], result: ToolResult) -> list[str] | None:
         """Advance the plan using only the actual result, before display truncation."""
@@ -378,6 +422,33 @@ class ResearchTurn:
             raw_page = None
         page = raw_page if isinstance(raw_page, dict) else {}
         self.channels.observe(name, args, result, page)
+        platform = str(args.get("platform") or "")
+        if (
+            self._archive_query
+            and args.get("query") == self._archive_query
+            and platform in self.platforms
+        ):
+            if name == "search_platform_content" and self.channels.restricted_access(platform):
+                self._archive_sources.setdefault(platform, False)
+            elif (
+                name == "search_local_content"
+                and self._archive_sources.get(platform)
+                and args.get("scope") == "collected"
+            ):
+                # Never turn a saved title into a surrogate for the inaccessible page.
+                for row in page.get("items") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    item_key = str(row.get("item_key") or "")
+                    if (
+                        item_key.startswith(platform + ":")
+                        and row.get("material") == "body"
+                        and row.get("url")
+                    ):
+                        self._archive_keys[item_key] = platform
+                        self.channels.offer("本地", {"scope": "collected", "item_key": item_key})
+                        break
+                return titles
         if not self.guarded:
             return titles
         if (
@@ -409,13 +480,44 @@ class ResearchTurn:
             return titles
         return titles
 
+    def caption_attachment(self, name: str, args: dict[str, Any]) -> dict[str, object] | None:
+        """Offer one requested track for replay without putting it into model messages."""
+        follow = self.followups
+        if (
+            name != "read_content"
+            or self._caption_sent
+            or not follow.caption_request
+            or self.sources.local
+            or args.get("scope")
+            or args.get("url") != follow.reference_url
+        ):
+            return None
+        doc = self._documents.get(follow.reference_url)
+        if not doc or not doc.track or doc.material not in {"subtitles", "transcript"}:
+            return None
+        self._caption_sent = True
+        attachment = doc.track.attachment(complete=doc.complete)
+        if follow.quote_reply:
+            if attachment:
+                scope = (
+                    ("整集转写" if doc.material == "transcript" else "完整字幕轨")
+                    if doc.complete
+                    else "本段转写"
+                )
+                follow.quote_reply += f"\n\n展开资料可保存{scope}。"
+                if doc.material == "transcript" and "本次转写到第" in doc.gap:
+                    follow.quote_reply += "可回复“继续转写”或“完整转写”。"
+            else:
+                follow.quote_reply += "\n\n字幕超出本轮附件上限，目前仅可保存展示的片段。"
+        return attachment
+
     def _extend(self, name: str, args: dict[str, Any], page: dict[str, Any]) -> None:
         # Reuse only a public search term, never a local query or raw conversation.
         if name == "search_platform_content" and args.get("query"):
             if (
                 self.multiple
                 and not self.platforms
-                and not self.sources.restricted
+                and self.sources.permits("search_web", {})
                 and "search_web" in self.registry
                 and "网页" not in self.searched
             ):
@@ -515,8 +617,9 @@ class ResearchTurn:
                     "description": "仅简介",
                     "metadata": "仅元数据",
                     "catalog": "条目与分集资料",
-                    "transcript": "本机转写片段，可能有误",
+                    "transcript": "本机语音转写，可能有误",
                     "excerpt": "仅平台片段",
+                    "snapshot": "历史收录，未在线核实",
                     "search_preview": "仅搜索摘要",
                 }.get(doc.kind, "未核实正文")
             )

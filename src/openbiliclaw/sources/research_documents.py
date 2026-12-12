@@ -13,6 +13,8 @@ from .platforms import infer_source_platform_from_url
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from .captions import CaptionTrack
+
 
 @dataclass(frozen=True)
 class Document:
@@ -25,6 +27,8 @@ class Document:
     gap: str = ""
     language: str = ""
     expand: Callable[[], Awaitable[str]] | None = field(default=None, repr=False, compare=False)
+    track: CaptionTrack | None = field(default=None, repr=False, kw_only=True)
+    complete: bool = field(default=False, kw_only=True)
 
 
 documents: ContextVar[dict[str, Document] | None] = ContextVar("research_documents", default=None)
@@ -104,11 +108,3 @@ async def open_document(url: str) -> Document | None:
         pass
     cache[url] = resolved
     return resolved
-
-
-def timed_line(seconds: object, text: str) -> str:
-    """Prefix a cue with its position when the provider supplied one."""
-    if isinstance(seconds, (float, int)) and 0 <= seconds < 10**7:
-        minutes, second = divmod(int(seconds), 60)
-        return f"[{minutes:02}:{second:02}] {text}"
-    return text

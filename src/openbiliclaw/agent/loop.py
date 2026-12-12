@@ -155,6 +155,7 @@ class AgentEvent:
     truncated: bool = False
     approval_id: str = ""
     impact: str = ""
+    caption_track: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for SSE / JSON transport (M2 wires this into /api/chat)."""
@@ -174,6 +175,8 @@ class AgentEvent:
         if self.type == "tool_result":
             data["ok"] = self.ok
             data["truncated"] = self.truncated
+            if self.caption_track:
+                data["caption_track"] = self.caption_track
         return data
 
 
@@ -544,6 +547,9 @@ class AgentLoop:
                     text=content,
                     ok=result.ok,
                     summary=research.channels.summary(call.name, call.arguments),
+                    caption_track=research.caption_attachment(call.name, call.arguments)
+                    if result.ok and not truncated
+                    else None,
                     truncated=truncated,
                 )
                 if ordered_titles:

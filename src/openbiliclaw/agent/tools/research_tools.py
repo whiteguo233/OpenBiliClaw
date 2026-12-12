@@ -13,9 +13,9 @@ from openbiliclaw.sources.research_documents import open_document, remember
 from openbiliclaw.storage.content_research import find_content
 
 from .common import clamp_int, require_component, short
-from .registry import Tool
+from .registry import Tool, archived_platform
 from .research_readers import read_work
-from .web_reading import fetch_public_webpage, fetch_subtitle_text
+from .web_reading import fetch_public_webpage, fetch_subtitle_track
 
 if TYPE_CHECKING:
     from .context import AgentToolContext
@@ -230,9 +230,10 @@ def _passage(result: dict[str, Any], text: str, offset: int, more: bool, budget:
         "metadata": "元数据",
         "description": "简介",
         "subtitles": "字幕",
-        "transcript": "本机转写片段",
+        "transcript": "本机语音转写",
         "catalog": "条目资料",
         "excerpt": "平台片段",
+        "snapshot": "历史收录",
         "readme": "README",
         "body": "正文",
         "web_text": "网页正文",
@@ -270,8 +271,15 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         if not rows:
             raise ValueError("在指定范围内找不到这个内容引用")
         row = rows[0]
+        ref = _ref(row)
+        if source := archived_platform.get():
+            ref.update(
+                material="snapshot",
+                provenance=source + " 历史收录",
+                gap="未能在线核实，不能作为实时证据",
+            )
         return _passage(
-            _ref(row),
+            ref,
             row["content"],
             offset,
             offset + len(row["content"]) < row["length"],
@@ -288,7 +296,7 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         raise ValueError("仅支持标准网页端口（80 或 443）")
     doc = await open_document(url)
     if doc is None:
-        doc = await read_work(ctx, url, parsed, fetch_subtitle_text)
+        doc = await read_work(ctx, url, parsed, fetch_subtitle_track)
         if doc:
             remember(url, doc)
     if doc:

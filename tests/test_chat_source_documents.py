@@ -21,6 +21,7 @@ from openbiliclaw.bilibili import transcription
 from openbiliclaw.bilibili.api import BilibiliAPIClient, SubtitleLoginRequiredError
 from openbiliclaw.config import Config
 from openbiliclaw.discovery.inspiration_provider import WeiboPlatformSearchBackend
+from openbiliclaw.sources.captions import CaptionTrack, Cue
 from openbiliclaw.sources.instagram_tasks import InstagramTaskQueue
 from openbiliclaw.sources.research_documents import (
     Document,
@@ -120,8 +121,8 @@ def test_youtube_real_cues_ignore_empty_events_and_use_source_time():
         {"tStartMs": 3000, "segs": [{"utf8": "\n"}]},
         {"tStartMs": 140320, "segs": [{"utf8": "一"}, {"utf8": "二"}]},
     ]
-    assert captions._cues(json.dumps({"events": events}).encode()) == "[02:20] 一二"
-    assert captions._cues(b"x" * (captions._MAX_BYTES + 1)) == ""
+    assert captions._track(json.dumps({"events": events}).encode()).text == "[02:20] 一二"
+    assert captions._track(b"x" * (captions._MAX_BYTES + 1)).text == ""
 
 
 def test_youtube_uses_first_readable_track_and_never_exposes_signed_url(monkeypatch):
@@ -168,8 +169,10 @@ def _bili(tracks):
 
 async def test_bili_prefers_chinese_and_retries_empty_track_for_same_part(monkeypatch):
     c = _bili([{"url": "english", "lan": "en"}, {"url": "china", "lan": "zh-CN"}])
-    fetch = AsyncMock(side_effect=["", "[02:11] actual"])
-    monkeypatch.setattr("openbiliclaw.agent.tools.research_tools.fetch_subtitle_text", fetch)
+    fetch = AsyncMock(
+        side_effect=[CaptionTrack(()), CaptionTrack((Cue("actual", 131000, 132000),))]
+    )
+    monkeypatch.setattr("openbiliclaw.agent.tools.research_tools.fetch_subtitle_track", fetch)
     page = json.loads(await read_content(AgentToolContext(research_bilibili=c), {"url": BILI}))
     assert [call.args[0] for call in fetch.await_args_list] == ["china", "english"]
     c.get_subtitle_tracks.assert_awaited_once_with("BV1234567890", 92)
@@ -223,7 +226,7 @@ async def test_local_transcription_requires_preinstalled_tools(monkeypatch):
     fetch.assert_not_called()
 
 
-async def test_clip_rejects_unknown_media_hosts(monkeypatch):
+async def test_clip_rejects_unknown_media_hosts(monkeypatch, tmp_path):
     c = SimpleNamespace(
         close=AsyncMock(),
         get_play_info=AsyncMock(
@@ -231,7 +234,9 @@ async def test_clip_rejects_unknown_media_hosts(monkeypatch):
         ),
     )
     monkeypatch.setattr(transcription, "BilibiliAPIClient", lambda: c)
-    assert not await transcription._public_clip("BV1234567890", 92)
+    assert not await transcription._public_clip(
+        "BV1234567890", 92, tmp_path / "test.mp4", limit=400
+    )
     c.close.assert_awaited_once()
 
 
@@ -396,3 +401,189 @@ async def test_reddit_selftext_is_distinct_from_preview_and_deleted_post():
         assert await open_document(rows[1].url) is None
     finally:
         documents.reset(binding)
+
+
+async def test_track_attachment_is_complete_but_tool_results_stay_paged(monkeypatch):
+    cues = tuple(Cue(f"line {i}", i * 1000, i * 1000 + 500) for i in range(500))
+    track = CaptionTrack(cues)
+    fetch = AsyncMock(
+        return_value=Document(
+            "film",
+            track.text,
+            "subtitles",
+            "YouTube 发布字幕",
+            language="en",
+            track=track,
+            complete=True,
+        )
+    )
+    monkeypatch.setattr(captions, "get_public_captions", fetch)
+    tools = build_agent_tool_registry(AgentToolContext())
+    events = [
+        e
+        async for e in AgentLoop(llm=AsyncMock(), tools=tools).run(
+            system_instruction="", user_message="请给我完整字幕 " + YT
+        )
+    ]
+    event = next(e for e in events if e.type == "tool_result")
+    assert "line 499" not in event.text and json.loads(event.text)["truncated"]
+    assert "line 499" not in events[-1].text and "完整字幕轨" in events[-1].text
+    assert event.to_dict()["caption_track"]["cues"][-1] == (499000, 499500, "line 499")
+    t = turn(AgentToolContext(), "跨平台研究 " + YT)
+    await dispatch(t, url=YT)
+    assert t.caption_attachment("read_content", {"url": YT}) is None
+
+
+def test_oversize_captions_do_not_truncate_into_a_false_full_download():
+    track = CaptionTrack((Cue("甲" * 190000, 0, 1000),))
+    assert track.attachment(complete=True) is None
+
+
+def test_asr_uses_absolute_times_and_never_calls_a_partial_track_complete():
+    data = {
+        "segments": [
+            {"text": "speech", "start": 0.1, "end": 1.0},
+            {"text": "ignored", "start": 8.0, "end": 9.0},
+        ]
+    }
+    clip = transcription._Clip(70, True)
+    part = transcription._result("test", data, clip, 65, 5.0)
+    assert part.track.cues == (Cue("speech", 65100, 66000),)
+    assert part.text.startswith("[01:05]") and not part.complete
+    assert transcription._result("test", data, clip, 0, 70.0).complete
+    incomplete = transcription._result("test", data, transcription._Clip(70, False), 0, 60.0)
+    assert not incomplete.complete and "第 60 秒" in incomplete.gap
+
+
+def test_continuation_binds_only_the_original_user_link():
+    from openbiliclaw.agent.research_followups import resume_transcription
+
+    label = f"本机 Whisper 片段转写 00:00–00:50（zh）。本次转写到第 50 秒\n\n[原链接]({BILI})"
+    prior = "给我字幕 " + BILI
+    assert resume_transcription("继续转写", prior, label) == f"从第 50 秒继续转写 {BILI}"
+    assert resume_transcription("完整转写", prior, label) == "完整转写 " + BILI
+    assert resume_transcription("继续转写", prior, label.replace(BILI, YT)) == "继续转写"
+    assert resume_transcription("继续转写", prior + " " + YT, label) == "继续转写"
+    assert resume_transcription("继续转写", "无链接", label) == "继续转写"
+    next_label = label.replace("第 50 秒", "第 1850 秒")
+    assert (
+        resume_transcription("继续转写", "继续转写", next_label, earlier=[(prior, label)])
+        == f"从第 1850 秒继续转写 {BILI}"
+    )
+    assert (
+        resume_transcription("完整转写", "继续转写", next_label, earlier=[(prior, label)])
+        == "完整转写 " + BILI
+    )
+    assert (
+        resume_transcription("继续转写", "讲个笑话", next_label, earlier=[(prior, label)])
+        == "继续转写"
+    )
+    assert (
+        resume_transcription(
+            "继续转写", "继续转写", next_label.replace(BILI, YT), earlier=[(prior, label)]
+        )
+        == "继续转写"
+    )
+
+
+async def test_bili_cdn_redirect_rechecks_origin_before_any_more_io(monkeypatch, tmp_path):
+    import httpx
+
+    seen = []
+
+    async def send(request):
+        seen.append(request.url.host)
+        return httpx.Response(302, headers={"Location": "https://other.example/file"})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(send))
+    monkeypatch.setattr(transcription.httpx, "AsyncClient", lambda **kwargs: client)
+    bili = SimpleNamespace(
+        DEFAULT_USER_AGENT="test",
+        get_play_info=AsyncMock(return_value={"audio": {"url": "https://cdn.bilivideo.com/item"}}),
+        close=AsyncMock(),
+    )
+    monkeypatch.setattr(transcription, "BilibiliAPIClient", lambda: bili)
+    assert not await transcription._public_clip("BV1234567890", 44, tmp_path / "demo", limit=100)
+    assert seen == ["cdn.bilivideo.com"]
+
+
+def test_two_named_sources_can_start_from_a_simple_keyword_without_research_phrasing():
+    session = turn(AgentToolContext(), "请在知乎和 Reddit 搜索 Blender")
+    actions = [session.next_action(), session.next_action()]
+    assert [a[1]["platform"] for a in actions] == ["zhihu", "reddit"]
+    assert all(a[1]["query"] == "Blender" for a in actions)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected"),
+    [
+        ("跨平台研究，", True),
+        ("跨平台研究，只", False),
+        ("跨平台研究，只查最新数据，", False),
+        ("跨平台研究，不要用本地资料，", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("reason", "issue"), [("login_required", "需要登录"), ("timeout", "请求超时")]
+)
+async def test_limited_live_sources_fall_back_to_matching_snapshots_only_when_allowed(
+    tmp_path, prefix, expected, reason, issue
+):
+    from openbiliclaw.agent.tools.research_tools import ResearchSourceError
+
+    db = Database(tmp_path / "local.db")
+    db.initialize()
+    try:
+        db.cache_content(
+            "zhihu:1234",
+            source_platform="zhihu",
+            content_id="1234",
+            title="Blender",
+            content_url="https://www.zhihu.com/question/1234",
+            body_text="historical only",
+        )
+        db.cache_content(
+            "github:12",
+            source_platform="github",
+            content_id="12",
+            title="Blender",
+            content_url="https://github.com/test/12",
+            body_text="unrelated platform",
+        )
+
+        async def blocked(*args, **kwargs):
+            raise ResearchSourceError(issue, reason)
+
+        source = SimpleNamespace(platform="zhihu", search=blocked)
+        t = turn(
+            AgentToolContext(database=db, research_backends=(source,)),
+            prefix + ("在知乎搜索「Blender」" if reason == "timeout" else "在知乎搜索 Blender"),
+        )
+        if "不要用本地" in prefix:
+            assert "search_local_content" not in t.registry.names
+            refused = await t.dispatch(
+                "read_content", {"item_key": "zhihu:1234", "scope": "collected"}
+            )
+            assert not refused.ok and refused.error == "source_scope"
+            assert t.sources.permits("search_web", {"query": "Blender"})
+        actions = []
+        results = []
+        while action := t.next_action():
+            name, args = action
+            actions.append(name)
+            result = await t.dispatch(name, args)
+            t.observe(name, args, result)
+            results.append(result.content)
+            assert len(actions) <= 3
+        assert actions[0] == "search_platform_content"
+        if expected:
+            assert actions == ["search_platform_content", "search_local_content", "read_content"]
+            read = json.loads(results[-1])
+            assert read["material"] == "snapshot" and read["content"] == "historical only"
+            assert "unrelated platform" not in str(results)
+            assert issue in t.partial() and "历史收录" in t.partial()
+            assert not next(iter(t.materials.values())).primary
+        else:
+            assert actions == ["search_platform_content"]
+    finally:
+        db.close()

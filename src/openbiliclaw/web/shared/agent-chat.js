@@ -75,7 +75,7 @@
     return value || `${name}()`;
   }
 
-  const materialTypes = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", transcript: "本机转写片段", catalog: "条目资料", excerpt: "平台片段", readme: "README", body: "正文", web_text: "网页正文" };
+  const materialTypes = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", transcript: "本机语音转写", catalog: "条目资料", excerpt: "平台片段", snapshot: "历史收录", readme: "README", body: "正文", web_text: "网页正文" };
   const researchSearch = new Set(["search_local_content", "search_platform_content", "search_web"]);
   const researchRead = new Set(["read_content", "read_webpage"]);
 
@@ -113,14 +113,36 @@
     return '<ul class="agent-channels" aria-label="各来源检索情况">' + items.join("") + '</ul>';
   }
 
-  function captionDownload(doc) {
+  function trackView(track) {
+    const cues = track?.cues;
+    if (!Array.isArray(cues) || !cues.length || cues.length > 20000) return null;
+    const pad = (n, digits = 2) => String(n).padStart(digits, "0");
+    const valid = ms => Number.isSafeInteger(ms) && ms >= 0 && ms < 360000000;
+    const stamp = ms => pad(Math.floor(ms / 3600000)) + ":" + pad(Math.floor(ms / 60000) % 60)
+      + ":" + pad(Math.floor(ms / 1000) % 60) + "," + pad(ms % 1000, 3);
+    const lines = [], blocks = [];
+    for (const cue of cues) {
+      if (!Array.isArray(cue) || typeof cue[2] !== "string" || !cue[2].trim()) return null;
+      const [start, end, text] = cue;
+      const time = valid(start) ? "[" + pad(Math.floor(start / 60000)) + ":" + pad(Math.floor(start / 1000) % 60) + "] " : "";
+      lines.push(time + text);
+      if (valid(start) && valid(end) && end > start) {
+        const plain = text.replace(/\r?\n\s*\n/g, "\n").replace(/[<>]/g, c => c === "<" ? "＜" : "＞");
+        blocks.push(String(lines.length) + "\r\n" + stamp(start) + " --> " + stamp(end) + "\r\n" + plain);
+      }
+    }
+    return { text: lines.join("\n"), complete: track.complete === true, count: lines.length,
+      srt: blocks.length === lines.length ? blocks.join("\r\n\r\n") + "\r\n" : "" };
+  }
+
+  function captionDownload(doc, track) {
     if (!["subtitles", "transcript"].includes(doc.kind)) return "";
-    const name = doc.kind === "transcript" ? "转写片段" : "字幕片段";
-    // Plain text only. No signed track URL and no extra network request on replay.
-    const lines = [doc.title, doc.url, doc.note, ...doc.passages];
-    const text = lines.filter(Boolean).join("\n\n").replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
-    return '<a download="' + name + '.txt" href="data:text/plain;charset=utf-8,' +
-      encodeURIComponent(text) + '">保存' + name + '（TXT）</a>';
+    const speech = doc.kind === "transcript";
+    const name = track?.complete ? (speech ? "整集转写" : "完整字幕轨") : (speech ? "转写片段" : "字幕片段");
+    const link = (ext, data) => '<a download="' + name + '.' + ext + '" href="data:text/plain;charset=utf-8,' +
+      encodeURIComponent(data.replace(/[\uD800-\uDFFF]/gu, "\uFFFD")) + '">保存' + name + '（' + ext.toUpperCase() + '）</a>';
+    const text = [doc.title, doc.url, doc.note, ...(track ? [track.text] : doc.passages)].filter(Boolean).join("\n\n");
+    return link("txt", text) + (track?.srt ? " " + link("srt", track.srt) : "");
   }
 
   // Rebuild from real tool events on every surface, including persisted turns.
@@ -161,7 +183,9 @@
           const content = String(page.content).slice(0, 4000);
           if (passages.length < 8 && !passages.includes(content)) passages.push(content);
           const note = [page.provenance, page.language, page.gap].filter(Boolean).join(" · ").slice(0, 240);
-          docs.set(key, { url: url.href, title: String(page.title || url.hostname).slice(0, 80), primary, label, kind, note, passages });
+          const track = (item.toolName ? item.result?.captionTrack : item.captionTrack)
+            || (previous?.kind === kind ? previous.track : null);
+          docs.set(key, { url: url.href, title: String(page.title || url.hostname).slice(0, 80), primary, label, kind, note, passages, track });
         } catch { unknown++; }
       }
     }
@@ -172,7 +196,7 @@
     if (channels.size) labels.push(channels.size + " 个来源");
     else if (searches) labels.push("检索 " + searches + " 次");
     labels.push("已读原文 " + full + " 份");
-    const supplementary = items.filter(doc => ["catalog", "transcript", "excerpt"].includes(doc.kind)).length;
+    const supplementary = items.filter(doc => ["catalog", "transcript", "excerpt", "snapshot"].includes(doc.kind)).length;
     if (supplementary) labels.push("补充材料 " + supplementary + " 份");
     const summaries = items.length - full - supplementary;
     if (summaries) labels.push("仅概要 " + summaries + " 份");
@@ -182,8 +206,11 @@
     const rows = items.map(doc => {
       const link = '<a target="_blank" rel="noopener noreferrer" href="' + escapeHtml(doc.url) + '">' + escapeHtml(doc.title) + '</a>';
       const note = doc.note ? '<div class="agent-source-note">' + escapeHtml(doc.note) + '</div>' : "";
-      const text = doc.passages.map(content => '<div dir="auto">' + escapeHtml(content) + '</div>').join("");
-      const details = '<details class="agent-source-text"><summary>查看已读片段</summary>' + note + '<div tabindex="0" role="region" aria-label="已读片段">' + text + '</div>' + captionDownload(doc) + '</details>';
+      const track = trackView(doc.track);
+      const title = track ? "查看" + (doc.kind === "transcript" ? "转写" : "字幕") + "（" + track.count + " 条）" : "查看已读片段";
+      const text = (track ? [track.text] : doc.passages).map(content => '<div dir="auto">' + escapeHtml(content) + '</div>').join("");
+      const details = '<details class="agent-source-text"><summary>' + title + '</summary>' + note +
+        '<div tabindex="0" role="region" aria-label="来源文字">' + text + '</div>' + captionDownload(doc, track) + '</details>';
       return '<li>' + escapeHtml(doc.label) + ' · ' + link + details + '</li>';
     });
     const sources = rows.length ? '<ul class="agent-sources" aria-label="本轮读取的资料">' + rows.join("") + '</ul>' : "";
@@ -359,6 +386,7 @@
           && candidate.status === "running");
       if (item) {
         item.result = String(data.text || "");
+        if (data.caption_track) item.captionTrack = data.caption_track;
         item.resultSummary = String(data.summary || "");
         item.truncated = data.truncated === true;
         item.status = data.ok === false ? "failed" : "ok";

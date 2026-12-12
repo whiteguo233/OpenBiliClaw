@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from openbiliclaw.sources.captions import CaptionTrack, Cue
+
 from .common import clamp_int
 from .product_offers import offer_terms, product_offers, transaction_page, visible_offer
 from .registry import Tool
@@ -387,18 +389,21 @@ async def _fetch_page(
         product_links: list[str] = []
         if subtitles:
             try:
-                from openbiliclaw.sources.research_documents import timed_line
-
                 cues = json.loads(text)["body"]
                 if not isinstance(cues, list):
                     raise ValueError("invalid cue list")
-                text = "\n".join(
-                    timed_line(entry.get("from"), entry["content"].strip())
-                    for entry in cues
-                    if isinstance(entry, dict)
-                    and isinstance(entry.get("content"), str)
-                    and entry["content"].strip()
+                track = CaptionTrack(
+                    tuple(
+                        Cue.from_seconds(entry["content"], entry.get("from"), entry.get("to"))
+                        for entry in cues
+                        if isinstance(entry, dict)
+                        and isinstance(entry.get("content"), str)
+                        and entry["content"].strip()
+                    )
                 )
+                if not track.cues:
+                    raise ValueError("empty cues")
+                return {"content": track.text, "track": track}
             except (KeyError, TypeError, ValueError) as exc:
                 raise WebReadingError("invalid_subtitle", "字幕格式不可读") from exc
         elif media_type in {"text/html", "application/xhtml+xml"}:
@@ -484,14 +489,22 @@ async def fetch_public_webpage(
         ) from exc
 
 
-async def fetch_subtitle_text(url: str) -> str:
+async def fetch_subtitle_track(url: str) -> CaptionTrack:
     """Read a platform-supplied subtitle track with the public, cookie-free transport."""
     try:
         async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
             value = await _fetch_page(_parse_public_url(url), _MAX_SUBTITLE_BYTES, subtitles=True)
     except (httpx.HTTPError, TimeoutError) as exc:
         raise WebReadingError("subtitle_unavailable", "字幕服务暂不可用") from exc
-    return str(value["content"])
+    track = value["track"]
+    if not isinstance(track, CaptionTrack):
+        raise WebReadingError("invalid_subtitle", "未取得可用的字幕")
+    return track
+
+
+async def fetch_subtitle_text(url: str) -> str:
+    """Expose the previous plain-text API to callers that do not need timings."""
+    return (await fetch_subtitle_track(url)).text
 
 
 async def _read_webpage(args: dict[str, Any]) -> str:

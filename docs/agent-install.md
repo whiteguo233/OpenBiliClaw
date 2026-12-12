@@ -1,8 +1,8 @@
 # OpenBiliClaw install instructions (for AI agents)
 
-## Optional local speech preview
+## Optional local speech transcription
 
-The chat reader uses the existing yt-dlp dependency for YouTube captions. If the backend can already run FFmpeg and OpenAI Whisper and has a trusted local `~/.cache/whisper/tiny.pt`, a request for captions on a single public Bilibili video may transcribe up to the first minute when no caption track can be read. The app never installs these programs or downloads the model. See [the Bilibili module](modules/bilibili.md).
+The chat reader uses the existing yt-dlp dependency for YouTube captions. If the backend can already run FFmpeg and OpenAI Whisper and has a trusted local `~/.cache/whisper/tiny.pt`, a request for captions on a single public Bilibili video may transcribe up to the first minute when no caption track can be read. An explicit whole-part or continuation request can process up to 30 minutes per run, within a 10-minute timeout and the first 128 MiB of anonymously playable media. Use “继续转写” to resume or “完整转写” to start from zero. The backend removes temporary media. Requested caption tracks and transcripts can persist in chat history for TXT or SRT export. The app never installs these programs or downloads the model. See [the Bilibili module](modules/bilibili.md).
 
 ## Phone QR connections (2026-10-26)
 

@@ -26,6 +26,8 @@ _STOP = {
     "cooldown",
     "rate_limited",
     "disconnected",
+    "unconfirmed",
+    "public_page_unavailable",
 }
 _REASONS = {
     "login_required": "需要登录",
@@ -71,6 +73,7 @@ class _Search:
     last_count: int = 0
     last_issue: str = ""
     blocked: str = ""
+    connection_issue: bool = False
 
 
 class ResearchChannels:
@@ -92,6 +95,11 @@ class ResearchChannels:
         source = channel(name, args)
         if name.startswith("search_"):
             state = self.searches.setdefault(source, _Search())
+            state.connection_issue = not result.ok and result.reason in {
+                "timeout",
+                "network_error",
+                "connection_failed",
+            }
             if not result.ok:
                 if result.reason in _STOP:
                     state.blocked = result.reason
@@ -154,7 +162,22 @@ class ResearchChannels:
         if state is None:
             return ""
         status = state.last_issue or f"本批 {state.last_count} 条"
+        if name == "search_local_content" and args.get("platform"):
+            status = f"{normalize_source_platform(args['platform'])} 历史收录，{status}"
         return " · ".join(filter(None, (source, status, state.coverage)))
+
+    def restricted_access(self, source: str) -> bool:
+        """Distinguish unavailable connections from an actual empty search."""
+        state = self.searches.get(source)
+        return bool(
+            state
+            and not state.hits
+            and (
+                state.connection_issue
+                or state.blocked
+                and state.blocked not in {"unsupported", "disabled"}
+            )
+        )
 
     def needs_read(self, source: str) -> bool:
         """A known block or empty batch cannot be repaired by repeating the same plan."""

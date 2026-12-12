@@ -79,10 +79,16 @@ def restrict_collection_tools(tools: ToolRegistry, scope: str) -> ToolRegistry:
     return subset
 
 
+_ONLINE = re.compile(
+    r"(?:只|仅)(?:限|使用|参考|看|查|用|搜|在|从)(?:实时|在线|线上|公开网页|联网)"
+    r"|(?:不要|不用|不查|别|无需|禁止|排除)(?:再|使用|查|用|搜索|参考|看|读|我的){0,3}(?:本地|历史收录|已收录|缓存)"
+    r"|\b(?:online|live) only\b|(?:do not|don't) (?:use|search|read) (?:local|cached)\b",
+    re.I,
+)
 _OFFLINE = re.compile(
     r"(?:别|不要|不必|不用|无需|禁止)(?:去|再)?(?:上网|联网|查网)|"
     r"(?:只|仅)(?:限|使用|参考|看|查|用|搜|在|从)(?:我(?:的)?)?本地|"
-    r"\boffline only\b|only (?:use|search) local|do not (?:search|browse)",
+    r"\boffline only\b|only (?:use|search) local|do not (?:search|browse)(?! (?:local|cached))",
     re.I,
 )
 _ONLY = re.compile(
@@ -107,16 +113,34 @@ _PLATFORM_NAMES = {
 _STORES = {"京东": "jd.com", "天猫": "tmall.com", "淘宝": "taobao.com"}
 
 
+# A short bare term must end the request. Never send a trailing instruction
+# or personal context as part of an automatic multi-platform query.
+_SEARCH_TERM = re.compile(
+    r'(?:搜索|搜一下|检索|关键词|search for)(?:\s*[：:]?\s*[「“"]([^」”"\n]{1,120})[」”"]'
+    r"|(?:[ \t]+|[：:][ \t]*)([\w][\w+#.-]{0,39})[ \t]*[。！!？?]?\s*$)",
+    re.I,
+)
+
+
+def explicit_search_term(request: str) -> str:
+    """Reuse only a single user-selected literal from a search command."""
+    matches = list(_SEARCH_TERM.finditer(request))
+    if len(matches) != 1:
+        return ""
+    bare = matches[0][2]
+    if bare and re.search(
+        r"我的|我(?:的)?(?:历史|资料|收藏|私信|笔记)|本地|私有|内部|密码|密钥|token|password",
+        bare,
+        re.I,
+    ):
+        return ""
+    return (matches[0][1] or bare).strip()
+
+
 def named_platforms(text: str) -> tuple[str, ...]:
     """Return supported source names in the order the user requested them."""
-    # Quoted keywords are data. Searching for “GitHub” on Bilibili must
-    # not implicitly add GitHub as a destination.
-    text = re.sub(
-        r'(?:搜索|搜一下|检索|关键词|search for)\s*[：:]?\s*[「“"]([^」”"\n]+)[」”"]',
-        " ",
-        text,
-        flags=re.I,
-    )
+    # Searching for GitHub on Bilibili must not add GitHub as a destination.
+    text = _SEARCH_TERM.sub(" ", text)
     found = []
     for rule in SOURCE_FAMILY_RULES:
         aliases = [re.escape(alias) for alias in rule.platform_aliases if len(alias) > 2]
@@ -137,13 +161,16 @@ class SourceScope:
     urls: tuple[str, ...] = ()
     domains: tuple[str, ...] = ()
     links_only: bool = False
+    online_only: bool = False
 
     @property
     def restricted(self) -> bool:
-        return bool(self.local or self.platforms or self.domains or self.links_only)
+        return bool(
+            self.local or self.platforms or self.domains or self.links_only or self.online_only
+        )
 
     def allows_url(self, url: str) -> bool:
-        if not self.restricted:
+        if self.online_only or not self.restricted:
             return True
         try:
             parsed = urlsplit(url)
@@ -167,6 +194,8 @@ class SourceScope:
         if self.local:
             # The per-turn registry binds both handlers to the selected local scope.
             return name in {"read_content", "search_local_content"}
+        if self.online_only and name in {"search_web", "search_platform_content"}:
+            return True
         if name == "search_platform_content":
             return normalize_source_platform(args.get("platform")) in self.platforms
         if name in {"read_content", "read_webpage"}:
@@ -191,6 +220,8 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
             domains = tuple(domain for name, domain in _STORES.items() if name in clause)
             if platforms or domains:
                 return SourceScope(platforms=platforms, domains=domains)
+        if _ONLINE.search(text):
+            return SourceScope(online_only=True)
         if _EXPAND.search(text) or not _FOLLOWUP.search(text):
             break
     return SourceScope()

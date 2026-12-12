@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.sources.link_ingest import extract_urls
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 _ALL = re.compile(
     r"所有|全部|(?:收藏|再看)(?:夹|夾)?[里裡中内內]的?每[个個条條]|列全|列齐|列齊|\b(?:all|every)\b",
@@ -34,6 +37,39 @@ _FIRST = re.compile(
     r"|(?:open|read) the first\b",
     re.I,
 )
+
+
+_RESUME = re.compile(r"(?:请|帮我)?(?:继续转写|接着转写|完整转写|转写整集)[吧。！! ]*")
+
+
+def resume_transcription(
+    request: str,
+    previous_request: str,
+    previous_reply: str,
+    *,
+    earlier: Iterable[tuple[str, str]] = (),
+) -> str:
+    """Resolve adjacent continuations back to a single link supplied by the user."""
+    if not _RESUME.fullmatch(request.strip()):
+        return request
+    replies = [previous_reply]
+    for question, answer in earlier:
+        if not _RESUME.fullmatch(previous_request.strip()):
+            break
+        previous_request = question
+        replies.append(answer)
+    links = extract_urls(previous_request)
+    if len(links) != 1 or not all(
+        reply.startswith("本机 Whisper ") and f"[原链接]({links[0]})" in reply for reply in replies
+    ):
+        return request
+    label = previous_reply.partition("\n")[0]
+    if "继续" in request or "接着" in request:
+        cursor = re.search(r"本次转写到第 (\d{1,6}) 秒", label)
+        if not cursor:
+            return request
+        return f"从第 {cursor[1]} 秒继续转写 {links[0]}"
+    return "完整转写 " + links[0]
 
 
 def previous_item_url(request: str, previous_reply: str) -> str:

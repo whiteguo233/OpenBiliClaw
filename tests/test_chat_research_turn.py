@@ -515,9 +515,21 @@ async def test_channel_recovery_and_safe_diagnostics_after_initial_failure():
     assert "must-not-echo" not in answer
 
 
+def test_public_search_term_omits_personal_context_and_multi_term_requests():
+    from openbiliclaw.agent.research_scope import explicit_search_term
+
+    assert explicit_search_term("请跨平台检索：显示器。") == "显示器"
+    assert explicit_search_term("深度研究，在知乎搜索 Blender") == "Blender"
+    assert not explicit_search_term("在知乎搜索 Blender，附言：公司编号 789")
+    assert not explicit_search_term("搜索「公开资料」再搜索 私有材料")
+    assert not explicit_search_term("帮我搜索一下之前分享过的工作记录")
+    assert not explicit_search_term("全平台搜索 我的笔记")
+
+
 def test_destinations_do_not_come_from_quoted_keywords():
     scope = source_scope("只在 X 和 L站搜索「GitHub」，跨平台比较")
     assert scope.platforms == ("twitter", "linuxdo")
+    assert source_scope("只在知乎搜索 GitHub").platforms == ("zhihu",)
     assert scope.permits("search_platform_content", {"platform": "x"})
     assert not scope.permits("search_platform_content", {"platform": "github"})
     assert not scope.permits("search_web", {})

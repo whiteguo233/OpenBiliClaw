@@ -606,12 +606,33 @@ class SocraticDialogue:
                 )
                 reply = ""
                 from openbiliclaw.agent.purchase_research import purchase_request
-                from openbiliclaw.agent.research_followups import previous_item_url
+                from openbiliclaw.agent.research_followups import (
+                    previous_item_url,
+                    resume_transcription,
+                )
 
                 prior_answer = next(
                     (t.content for t in reversed(history[:-1]) if t.role == "agent"), ""
                 )
                 reference_url = previous_item_url(user_message, prior_answer)
+                research_request = user_message
+                if (
+                    not sources.local
+                    and len(history) >= 3
+                    and history[-2].role == "agent"
+                    and history[-3].role == "user"
+                ):
+                    research_request = resume_transcription(
+                        user_message,
+                        history[-3].content,
+                        prior_answer,
+                        earlier=(
+                            (history[i].content, history[i + 1].content)
+                            if history[i].role == "user" and history[i + 1].role == "agent"
+                            else ("", "")
+                            for i in range(len(history) - 5, -1, -2)
+                        ),
+                    )
                 buying = ""
                 for turn in history[-(DIALOGUE_WINDOW_TURNS * 2) :]:
                     if turn.role == "user":
@@ -626,7 +647,7 @@ class SocraticDialogue:
                 async for event in agent_loop.run(
                     system_instruction=system,
                     user_message=localized_user_message,
-                    original_user_message=user_message,
+                    original_user_message=research_request,
                     saved_scope=sources.local,
                     **context,
                     history=prompt_history,

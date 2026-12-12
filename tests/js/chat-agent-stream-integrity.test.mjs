@@ -151,3 +151,29 @@ test("source details show escaped timed passages and keep supplementary evidence
   assert.equal(list.match(/ download=/g).length, 2);
   assert.doesNotMatch(list, /<img/);
 });
+
+test("a full track survives desktop and shared replay without merging it into the model preview", () => {
+  const shared = globalThis.OpenBiliClawAgentChat;
+  const url = "https://www.youtube.com/watch?v=Y-rmzh0PI3c";
+  const events = [
+    { type: "tool_call", step: 1, tool_name: "read_content", arguments: {url} },
+    { type: "tool_result", step: 1, tool_name: "read_content", ok: true,
+      text: JSON.stringify({url, material:"subtitles", content:"first", truncated:true}),
+      caption_track: {complete:true,cues:[[1200,2600,"first"],[3612003,3614100,"later <img src=x>"]]} },
+    { type: "final", text: "done" }
+  ];
+  const run = shared.agentRunFromEvents(events);
+  for (const html of [desktopCore.agentProcessMarkup(desktopCore.buildAgentProcess(events)), shared.renderAgentRunMarkup(run,{collapsed:true}),shared.renderAgentRunMarkup(run,{compact:true})]) {
+    assert.match(html, /查看字幕（2 条）/);
+    assert.match(html, /later &lt;img src=x&gt;/);
+    assert.doesNotMatch(html, /<img src=x>/);
+    const files = [...html.matchAll(/download="([^"]+)" href="data:text\/plain;charset=utf-8,([^"]+)"/g)];
+    assert.deepEqual(files.map(x => x[1]),["完整字幕轨.txt","完整字幕轨.srt"]);
+    assert.match(decodeURIComponent(files[0][2]),/\[60:12\] later/);
+    assert.match(decodeURIComponent(files[1][2]),/01:00:12,003 --> 01:00:14,100\r\nlater ＜img src=x＞/);
+  }
+  events[1].caption_track={complete:false,cues:[[0,null,"no end"]]};
+  const partial=shared.researchProgress(shared.agentRunFromEvents(events).steps).list;
+  assert.match(partial,/字幕片段.txt/);
+  assert.doesNotMatch(partial,/完整字幕轨|\.srt/);
+});
