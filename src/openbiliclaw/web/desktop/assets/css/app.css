@@ -2489,6 +2489,14 @@
 
 /* 过程折叠组件（AI Coding 风格） */
 .agent-process { width: min(100%, 760px); justify-self: start; border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: color-mix(in oklab, var(--surface), var(--bg) 30%); padding: 6px 10px; font-size: var(--text-sm); }
+.agent-sources {
+  margin: 6px 0 10px;
+  padding-inline: 1.8em .8em;
+  font-size: 12px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.agent-sources a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .agent-process > summary.agent-process-summary { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: var(--text-xs); font-weight: 750; cursor: pointer; list-style: none; padding: 3px 0; }
 .agent-process > summary.agent-process-summary::-webkit-details-marker { display: none; }
 .agent-process > summary.agent-process-summary::before { content: "▸"; color: var(--muted); transition: transform var(--motion-fast) var(--ease-standard); }

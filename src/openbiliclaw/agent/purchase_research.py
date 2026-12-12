@@ -5,18 +5,15 @@ from __future__ import annotations
 import json
 import re
 from collections import deque
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
 from openbiliclaw.sources.link_ingest import extract_urls
-from openbiliclaw.sources.platforms import (
-    SOURCE_FAMILY_RULES,
-    infer_source_platform_from_url,
-    normalize_source_platform,
-)
 
-from .tools.product_offers import transaction_page
+from .research_scope import SourceScope, source_scope
+from .tools.product_offers import store_search_site, transaction_page
 from .tools.registry import Tool
 
 _BUY = re.compile(
@@ -33,18 +30,6 @@ _BUDGET_BUY = re.compile(
 _FOLLOW = re.compile(
     r"刚才|那款|这[款些几]|其中|上面|首选|第一款|第二款|多少钱|那(?:价格|预算)|办公为主|"
     r"核[实对].{0,10}价格|which of|what about",
-    re.I,
-)
-_OFFLINE = re.compile(
-    r"(?:别|不要|不必|不用|无需|禁止)(?:去|再)?(?:上网|联网|搜索|查网)|"
-    r"\boffline\b|do not (?:search|browse)",
-    re.I,
-)
-_RESTRICTED = re.compile(
-    r"(?:只(?:在|看|用|查|参考|搜)|仅(?:限|在|看|用|查)|仅根据|只根据|"
-    r"\bonly (?:use|on|from|search)\b)\s*(?:我给的|本地|收藏|下面|以下|"
-    r"这[一两几二三]?个(?:链接|页面)|"
-    r"B\s*站|哔哩|知乎|小红书|抖音|微博|京东|天猫|官网|厂商|[a-z][a-z0-9.]+\b)",
     re.I,
 )
 _NUMBER = r"\d+(?:,\d{3})*(?:\.\d+)?"
@@ -68,10 +53,10 @@ def _amount(raw: str) -> Decimal:
 
 
 INSTRUCTIONS = (
-    "本次是购买决策。先用用户授权的来源找候选，再选一个完整型号定向搜索。"
+    "本次是购买决策。先用用户授权的来源找候选，按完整型号分别核对。"
     "在允许公开搜索时，用 search_web 分开找厂商规格、独立实测、当地在售商品页，"
     "用 read_content 打开；搜索预览只用于发现。卖家价格不可读时补查厂商直营商城。"
-    "用户没指定型号时，可换另一款预算内有公开报价的候选。"
+    "用户没指定型号时，优先查询有标价的厂商直营商品页，至少比较两款，分别提交，明确差异。"
     "不得拼接不同后缀、套装或地区型号。讨论或发布时的价格不能证明现价。"
     "用 submit_purchase_choice 提交具体型号和从原文逐字摘录的规格、实测依据，"
     "每次至少一项有依据即可提交候选。找到同一型号的在售报价则填写其页面 URL。"
@@ -145,10 +130,20 @@ def _site(url: str) -> str:
     return ".".join(host[-count:])
 
 
+@dataclass(frozen=True)
+class Candidate:
+    """A snapshot backed by validated material for a single product variant."""
+
+    model: str
+    evidence: str
+    missing: str
+    verified: str = ""
+
+
 class PurchaseResearch:
     """Per-turn search, read, and quote evidence. Store only actual tool returns."""
 
-    def __init__(self, request: str, names: set[str]) -> None:
+    def __init__(self, request: str, names: set[str], scope: SourceScope | None = None) -> None:
         self.pending: deque[tuple[str, dict[str, Any]]] = deque()
         self.pages: dict[str, list[dict[str, Any]]] = {}
         self._opened: set[str] = set()
@@ -160,41 +155,16 @@ class PurchaseResearch:
         self._discovery_search_queued = False
         self.searches = 0
         self.corrections = 0
-        self.web_allowed = (
-            "search_web" in names
-            and not _RESTRICTED.search(request)
-            and not _OFFLINE.search(request)
-        )
-        self.offline = bool(_OFFLINE.search(request))
-        restriction = _RESTRICTED.search(request)
-        self.allowed_platforms: set[str] = set()
-        self.allowed_urls: set[str] = set()
-        if restriction:
-            clause = re.split(r"[，。；！？?!;\n]", request[restriction.start() :], maxsplit=1)[0]
-            labels = {
-                "bilibili": r"B\s*站|哔哩哔哩",
-                "xiaohongshu": "小红书",
-                "douyin": "抖音",
-                "zhihu": "知乎",
-                "weibo": "微博",
-            }
-            for rule in SOURCE_FAMILY_RULES:
-                aliases = [re.escape(a) for a in rule.platform_aliases if len(a) > 2]
-                pattern = r"(?<![A-Za-z0-9])(?:" + "|".join(aliases) + r")(?![A-Za-z0-9])"
-                if re.search(pattern, clause, re.I) or (
-                    rule.family in labels and re.search(labels[rule.family], clause, re.I)
-                ):
-                    self.allowed_platforms.add(rule.family)
-            if re.search("链接|页面|网址|these links|these pages", clause, re.I):
-                self.allowed_urls.update(extract_urls(request))
-                self.allowed_platforms.clear()
-        if not self.offline and (
-            self.allowed_urls
+        self.scope = scope or source_scope(request)
+        self.web_allowed = "search_web" in names and not self.scope.restricted
+        if not self.scope.local and (
+            self.scope.urls
             or re.search(r"打开|阅读|核对|参考|\b(?:open|read|verify)\b", request, re.I)
         ):
             for link in extract_urls(request)[:4]:
-                self._scheduled.add(link)
-                self.pending.append(("read_content", {"url": link, "chars": 2800}))
+                if self.scope.allows_url(link):
+                    self._scheduled.add(link)
+                    self.pending.append(("read_content", {"url": link, "chars": 2800}))
         self.candidate = ""
         self.model = ""
         self.missing = "同款规格、独立实测和预算内在售价"
@@ -206,6 +176,14 @@ class PurchaseResearch:
         self._submissions: dict[tuple[str, int], int] = {}
         self.stalled = False
         self.confirmed = ""
+        self._candidates: dict[str, Candidate] = {}
+        self._compare = bool(
+            re.search(r"推荐哪|推荐一|哪[款个]|对比|比较|挑选|which|compare", request, re.I)
+        )
+        self._review_probes: set[str] = set()
+        self._catalog_reads = 0
+        self._store_searches: set[str] = set()
+        self._subject = ""
         self.minimum, self.maximum = Decimal(0), Decimal("Infinity")
         self.currency = next(
             (
@@ -252,24 +230,58 @@ class PurchaseResearch:
                 ):
                     self.budget_known = False
 
+    def start(self, request: str, platforms: list[str]) -> None:
+        """For an explicit cross-platform purchase, start with a public product noun only."""
+        if (
+            not platforms
+            or not self.web_allowed
+            or not self.budget_known
+            or not self.maximum.is_finite()
+            or extract_urls(request)
+        ):
+            return
+        # No raw user sentence, notes, URL parameters or prior history in scheduled searches.
+        match = re.search(
+            r"买(?:一[台个款部双套副])?([\u4e00-\u9fff]{2,8})(?=[，。！？、,\s]|$)", request
+        )
+        if not match or self.currency != "CNY":
+            return
+        self._subject = match[1]
+        if re.search(r"我的|我们|公司|联系|地址|号码|账号|订单|(?:预算|价格|价位)", self._subject):
+            self._subject = ""
+            return
+        for platform in platforms[:2]:
+            self.pending.append(
+                (
+                    "search_platform_content",
+                    {"query": self._subject + " 评测", "platform": platform, "limit": 3},
+                )
+            )
+        self._discovery_search_queued = True
+        self.pending.append(
+            (
+                "search_web",
+                {
+                    "query": f"{self._subject} {self.minimum}-{self.maximum}元 "
+                    "价格 官网商城 加入购物车",
+                    "limit": 5,
+                },
+            )
+        )
+
+    def _catalog(self, data: dict[str, Any]) -> None:
+        """Only follow a bounded selection of public, same-origin catalogue links."""
+        for link in data.get("product_links", []):
+            if self._catalog_reads >= 3 or len(self._scheduled) >= 12:
+                break
+            if link not in self._opened | self._scheduled and transaction_page(link):
+                self._catalog_reads += 1
+                self._scheduled.add(link)
+                self.pending.append(("read_content", {"url": link, "chars": 2800}))
+
     def permits(self, name: str, args: dict[str, Any]) -> bool:
         """Respect explicit platform/link restrictions before dispatching a model call."""
-        if not self.allowed_platforms and not self.allowed_urls:
-            return True
-        if name == "submit_purchase_choice":
-            return True
-        if name == "search_platform_content":
-            return normalize_source_platform(args.get("platform")) in self.allowed_platforms
-        if name in {"read_content", "read_webpage"}:
-            url = str(args.get("url") or "")
-            try:
-                return (
-                    url in self.allowed_urls
-                    or infer_source_platform_from_url(url) in self.allowed_platforms
-                )
-            except ValueError:
-                return False
-        return False
+        return self.scope.permits(name, args)
 
     def tool(self) -> Tool:
         fields = {
@@ -359,17 +371,13 @@ class PurchaseResearch:
                     passages.append(data)
                     self.stalled = False
                 self._opened.add(final_url)
-                if data.get("material") == "web_text" and not self._probed and self.searches:
+                if self.web_allowed:
+                    self._check_offers(data, final_url)
+                    if not data.get("offers"):
+                        self._catalog(data)
+                if data.get("material") == "web_text" and len(self._probed) < 2 and self.searches:
                     # A price table's label is a lead, not a verified merchant quote.
-                    lines = data["content"].splitlines()
-                    for label, entry in zip(lines, lines[1:], strict=False):
-                        if (
-                            re.match(r"\s*[¥￥$€£]\s*\d", entry)
-                            and re.fullmatch(r"[\w .+/-]{4,65}", label)
-                            and re.search(r"[A-Za-z][A-Za-z0-9/-]*\d|\d[A-Za-z]", label)
-                        ):
-                            self._probe_model(label.strip())
-                            break
+                    self._price_table(data["content"])
             return
         if name == "search_web" and not self.web_allowed:
             return
@@ -378,20 +386,111 @@ class PurchaseResearch:
         items = data.get("results", data.get("items"))
         if not isinstance(items, list):
             return
-        if name == "search_web" and re.search("在售|retailer product", str(args.get("query"))):
+        if name == "search_web" and self._subject and not self._store_searches:
+            # A search may only surface oversized category pages. Ask for actual product
+            # pages from observed stores, including those whose categories could not open.
+            for row in items:
+                if not isinstance(row, dict) or transaction_page(str(row.get("url", ""))):
+                    continue
+                url = str(row.get("url", ""))
+                host = store_search_site(url, self._subject)
+                if not re.fullmatch(r"[a-z0-9./-]+", host) or host in self._store_searches:
+                    continue
+                if not re.search(
+                    r"官网|官方|商城|商店|专卖|旗舰店|直营|/shop/", str(row.get("title", "")) + url
+                ):
+                    continue
+                self._store_searches.add(host)
+                self.pending.append(
+                    (
+                        "search_web",
+                        {
+                            "query": f"site:{host} {self._subject} "
+                            f"{self.minimum}-{self.maximum}元 加入购物车 现价 ¥ 产品详情",
+                            "limit": 4,
+                        },
+                    )
+                )
+                if len(self._store_searches) >= 2:
+                    break
+        if name == "search_web":
             items = sorted(
                 (item for item in items if isinstance(item, dict)),
                 key=lambda item: not transaction_page(str(item.get("url", ""))),
             )
         for item in items:
             link = item.get("url") if isinstance(item, dict) else None
-            if not isinstance(link, str) or link in self._scheduled or link in self._opened:
+            if (
+                not isinstance(link, str)
+                or link in self._scheduled
+                or link in self._opened
+                or not self.scope.allows_url(link)
+            ):
                 continue
-            if not batch or len(self._scheduled) >= 10:
+            if not batch or len(self._scheduled) >= 14:
                 break
+            if len(self._scheduled) >= 10 and not (
+                transaction_page(link)
+                or any(sku in str(item).casefold() for sku in self._review_probes)
+            ):
+                continue
             self.pending.append(("read_content", {"url": link, "chars": 2800}))
             self._scheduled.add(link)
             batch -= 1
+
+    def _price_table(self, content: str) -> None:
+        """Read a possible SKU above a price. A measurement is not an identifier."""
+        lines = content.splitlines()
+        for i, entry in enumerate(lines):
+            amount = re.match(rf"\s*[¥￥$€£]\s*({_NUMBER})", entry)
+            if (
+                not amount
+                or self.budget_known
+                and not self.minimum <= _amount(amount[1]) <= self.maximum
+            ):
+                continue
+            for label in reversed(lines[max(0, i - 2) : i]):
+                if not label or len(label) > 140 or re.match(r"\s*[¥￥$€£]", label):
+                    break
+                # Exclude 240Hz, 1ms, 4K and long spec lines. Keep variant suffixes.
+                sku = re.search(
+                    r"(?<![A-Za-z0-9./-])(?=[A-Za-z0-9/-]{3,}(?![A-Za-z0-9/-]))"
+                    r"(?=[A-Za-z0-9/-]*\d)(?=[A-Za-z0-9/-]*[A-Za-z])"
+                    r"[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)*(?![A-Za-z0-9./-])",
+                    label,
+                )
+                if not sku or re.fullmatch(
+                    r"\d+(?:Hz|ms|nit|inch|W|GB|TB|K|bit|mm|cm|P|R|x\d+)", sku[0], re.I
+                ):
+                    continue
+                name = (
+                    label.strip() if re.fullmatch(r"[\w .+/-]{4,40}", label, re.ASCII) else sku[0]
+                )
+                self._probe_model(name)
+                break
+            if len(self._probed) >= 2:
+                return
+
+    def _check_offers(self, data: dict[str, Any], url: str) -> None:
+        # Prefer an in-budget, observed product identifier to a price-list lead.
+        for offer in data.get("offers", []):
+            if len(self._review_probes) >= 2 or not self._offer_note(offer, url)[1]:
+                continue
+            model = re.split(r"\s+[-–—]\s+", offer["product"])[-1].strip()
+            if (
+                not re.fullmatch(r"[\w .+/-]{4,65}", model)
+                or not re.search(r"[A-Za-z]", model)
+                or not re.search(r"\d", model)
+            ):
+                continue
+            if model.casefold() not in self._review_probes:
+                self._review_probes.add(model.casefold())
+                self.pending.appendleft(
+                    (
+                        "search_web",
+                        {"query": f"{model} independent review 测试 使用体验", "limit": 4},
+                    )
+                )
 
     def next_action(self) -> tuple[str, dict[str, Any]] | None:
         while self.pending:
@@ -434,7 +533,11 @@ class PurchaseResearch:
             if excerpt:
                 self.candidate += "\n\n原文摘录：“" + excerpt + "”"
         key = model.casefold()
-        if self.web_allowed and key not in self._probed and len(self._probed) < 2:
+        if (
+            self.web_allowed
+            and key not in self._probed | self._review_probes
+            and len(self._probed) < 2
+        ):
             self._probed.add(key)
             qualifiers = (
                 (
@@ -690,9 +793,13 @@ class PurchaseResearch:
                     if review_site == _site(offer_url):
                         missing.append("独立于商家的实测")
                     if not missing:
-                        self.confirmed = f"首选 **{model}**。{shelf}\n\n{body}"
+                        verified = f"**{model}**。{shelf}\n\n{body}"
+                        self._candidates[key] = Candidate(model, self.candidate, "", verified)
+                        self.confirmed = "首选 " + verified
                         return "已核对同款规格、独立资料与在售价格。"
         self.missing = "、".join(dict.fromkeys(missing))
+        if key not in self._candidates or not self._candidates[key].verified:
+            self._candidates[key] = Candidate(model, self.candidate, self.missing)
         if rejected:
             raise ValueError(
                 "已保留可核对的原文。请重新核对"
@@ -701,21 +808,95 @@ class PurchaseResearch:
             )
         return f"已保存有原文的候选。仍待核实：{self.missing}。"
 
+    @property
+    def needs_comparison(self) -> bool:
+        """Allow a second proposal for an open-ended choice, within the turn budget."""
+        return (
+            self._compare
+            and self.web_allowed
+            and len(self._candidates) < 2
+            and self.corrections < 2
+            and not self.stalled
+        )
+
     def partial(self) -> str:
+        """Retain all supported candidates even when a later attempt fails."""
+        if not self._candidates:
+            return self._unsubmitted()
+        verified = [c for c in self._candidates.values() if c.verified]
+        if len(verified) > 1:
+            parts = ["以下型号均有预算内报价、规格和独立实测。可按使用需求对照原文选择。"]
+            parts.extend(c.verified for c in verified[:3])
+        elif verified:
+            parts = ["首选 " + verified[0].verified]
+            if self._compare:
+                parts.append("本轮只有这一款完成了三项核对，无法据此认定它优于所有同价位产品。")
+        else:
+            parts = ["现有材料只支持列出候选，尚不能确定哪款适合下单。"]
+        incomplete = [c for c in self._candidates.values() if not c.verified]
+        for candidate in incomplete[:3]:
+            parts.append(f"{candidate.evidence}\n\n仍待核实：{candidate.missing}。")
+        displayed = "\n".join(parts)
+        other_prices = []
+        for url, pages in self.pages.items():
+            for page in pages:
+                for offer in page.get("offers", []):
+                    note, _ = self._offer_note(offer, url)
+                    if note not in displayed and note not in other_prices:
+                        other_prices.append(f"- {offer['product']}。{note}")
+        if other_prices:
+            parts.append(
+                "其他读到的标价（尚未完成同款核对）\n" + "\n".join(dict.fromkeys(other_prices[:3]))
+            )
+        return "\n\n".join(parts)
+
+    def _priced_comparison(self) -> str:
+        """Give a price-only decision when no grounded synthesis is available."""
+        offers: dict[str, tuple[Decimal, str, str, str]] = {}
+        conflicts: set[str] = set()
+        for url, pages in self.pages.items():
+            for page in pages:
+                for offer in page.get("offers", []):
+                    if offer.get("terms") or not self._offer_note(offer, url)[1]:
+                        continue
+                    model = offer["product"]
+                    price = Decimal(offer["price"])
+                    if model in offers and price != offers[model][0]:
+                        conflicts.add(model)
+                    offers[model] = (price, model, url, offer["currency"])
+        ranked = sorted(value for name, value in offers.items() if name not in conflicts)
+        if len(ranked) < 2 or len({row[3] for row in ranked}) != 1:
+            return ""
+        low, high = ranked[0], ranked[1]
+        currency = low[3]
+        if low[0] == high[0]:
+            lead = "两款预算内商品的标价相同，单看价格无法区分。"
+        else:
+            lead = (
+                f"如果优先省钱，已核价的候选中 **{low[1]}** 标价最低，"
+                f"比 **{high[1]}** 少 **{high[0] - low[0]} {currency}**。"
+            )
+        rows = [lead]
+        for price, model, url, _ in ranked[:3]:
+            spec_url, spec = self._product_spec(model, "")
+            details = f"。商品页规格 {spec}" if spec and spec_url == url else ""
+            rows.append(f"- [{model}]({url}) **{price} {currency}**{details}")
+        rows.append("以上按商品页标价比较，尚未核对每款的独立实测，不能据此判断综合体验。")
+        return "\n\n".join(rows)
+
+    def _unsubmitted(self) -> str:
+        if comparison := self._priced_comparison():
+            return comparison
         prices = []
         for url, pages in self.pages.items():
             for page in pages:
                 for offer in page.get("offers", []):
-                    if self.model and not _identity(offer["product"], self.model):
-                        continue
                     note, _ = self._offer_note(offer, url)
                     line = f"- {offer['product']}。{note}"
                     if note not in self.candidate and line not in prices:
                         prices.append(line)
-        if self.candidate:
+        if self.candidate and not prices:
             details = self.candidate
-            if prices:
-                details += "\n\n本轮读到的商品页标价\n" + "\n".join(prices[:3])
             related = []
             for url, pages in self.pages.items():
                 page = pages[0]
@@ -738,6 +919,8 @@ class PurchaseResearch:
             parts = [
                 "目前无法确认哪一款值得在这个预算内下单。还缺少能相互核对的同款规格、独立实测和当前在售价。"
             ]
+        if prices and self.candidate:
+            parts.append(self.candidate)
         if self.pages:
             parts.append("本次打开的资料")
             for url, pages in list(self.pages.items())[:4]:

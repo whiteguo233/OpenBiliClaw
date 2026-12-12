@@ -75,21 +75,67 @@
     return value || `${name}()`;
   }
 
+  const materialTypes = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", readme: "README", body: "正文", web_text: "网页正文" };
+  const researchSearch = new Set(["search_local_content", "search_platform_content", "search_web"]);
+  const researchRead = new Set(["read_content", "read_webpage"]);
+
   function researchResultDetail(name, result, ok) {
-    if (!ok || !["search_local_content", "search_platform_content", "read_content"].includes(name)) return "";
+    if (!ok || (!researchSearch.has(name) && !researchRead.has(name))) return "";
     try {
       const page = JSON.parse(result);
-      if (name === "read_content") {
-        const types = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", readme: "README", body: "正文", web_text: "网页正文" };
-        const kind = types[page.material];
+      if (researchRead.has(name)) {
+        const kind = materialTypes[page.material] || (name === "read_webpage" ? "网页正文" : "");
         if (!kind) return "";
         const title = String(page.title || "").slice(0, 80);
         return " · " + kind + (title ? " · " + title : "");
       }
-      return Array.isArray(page.items) ? ` · 本批 ${page.items.length} 条` : "";
+      const rows = page.items || page.results;
+      return Array.isArray(rows) ? ` · 本批 ${rows.length} 条` : "";
     } catch {
       return "";
     }
+  }
+
+  // Rebuild from real tool events on every surface, including persisted turns.
+  function researchProgress(steps) {
+    let searches = 0, failed = 0, pending = 0, unknown = 0;
+    const docs = new Map();
+    for (const step of steps) {
+      for (const item of step.toolCalls || step.items || []) {
+        const name = item.toolName || item.name;
+        if (!researchSearch.has(name) && !researchRead.has(name)) continue;
+        const status = item.toolName ? (!item.result ? "running" : item.result.ok ? "ok" : "failed") : item.status;
+        if (status === "running") { pending++; continue; }
+        if (status !== "ok") { failed++; continue; }
+        if (researchSearch.has(name)) { searches++; continue; }
+        try {
+          const page = JSON.parse(item.toolName ? item.result.text : item.result);
+          const url = new URL(page.url);
+          if (!["http:", "https:"].includes(url.protocol) || !String(page.content || "").trim()) {
+            unknown++;
+            continue;
+          }
+          const kind = name === "read_webpage" ? "web_text" : page.material;
+          const primary = ["body", "web_text", "subtitles", "readme"].includes(kind);
+          const key = (page.item_key ? "local:" : "public:") + url.href;
+          if (docs.has(key) && !primary) continue;
+          const label = (page.item_key ? "本地" : "") + (materialTypes[kind] || "材料类型未知") + " · " + url.hostname.replace(/^www\./, "");
+          docs.set(key, { url: url.href, title: String(page.title || url.hostname).slice(0, 80), primary, label });
+        } catch { unknown++; }
+      }
+    }
+    const items = [...docs.values()];
+    if (!items.length && !searches && !pending && !failed && !unknown) return null;
+    const full = items.filter(doc => doc.primary).length;
+    const labels = [];
+    if (searches) labels.push("检索 " + searches + " 次");
+    labels.push("已读原文 " + full + " 份");
+    if (items.length > full) labels.push("仅概要 " + (items.length - full) + " 份");
+    if (failed) labels.push(failed + " 次未成功");
+    if (unknown) labels.push(unknown + " 份无法确认");
+    if (pending) labels.push("查询中");
+    const rows = items.map(doc => '<li>' + escapeHtml(doc.label) + ' · <a target="_blank" rel="noopener noreferrer" href="' + escapeHtml(doc.url) + '">' + escapeHtml(doc.title) + '</a></li>');
+    return { summary: labels.join(" · "), list: rows.length ? '<ul class="agent-sources" aria-label="本轮读取的资料">' + rows.join("") + '</ul>' : "" };
   }
 
   // ── SSE parsing ──────────────────────────────────────────────
@@ -699,14 +745,16 @@
     if (run.error) {
       parts.push(`<p class="agent-run-error" role="alert">${plainTextMarkup(run.error)}</p>`);
     }
-    const body = parts.join("");
+    const progress = researchProgress(run.steps);
+    const body = (progress?.list || "") + parts.join("");
+    const label = progress ? escapeHtml(progress.summary) : "";
     if (!collapsed) {
-      return `<div class="agent-run${compact ? " is-compact" : ""}" data-agent-run>${body}</div>`;
+      return `<div class="agent-run${compact ? " is-compact" : ""}" data-agent-run>${label}${body}</div>`;
     }
     const steps = agentRunStepCount(run);
     return [
       `<details class="agent-run is-collapsed${compact ? " is-compact" : ""}" data-agent-run>`,
-      `<summary class="agent-run-toggle">执行过程（${steps} 步${run.settled ? "，已完成" : ""}）</summary>`,
+      `<summary class="agent-run-toggle">${label || `执行过程（${steps} 步${run.settled ? "，已完成" : ""}）`}</summary>`,
       body,
       "</details>",
     ].join("");
@@ -808,6 +856,7 @@
   global.OpenBiliClawAgentChat = {
     escapeHtml,
     researchResultDetail,
+    researchProgress,
     toolDisplayName,
     toolSummary,
     createAgentSseParser,

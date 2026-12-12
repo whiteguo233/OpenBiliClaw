@@ -13,6 +13,7 @@ import ipaddress
 import json
 import re
 import socket
+from contextvars import ContextVar
 from email.message import Message
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
@@ -20,11 +21,17 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from .common import clamp_int
-from .product_offers import offer_terms, product_offers, visible_offer
+from .product_offers import offer_terms, product_offers, transaction_page, visible_offer
 from .registry import Tool
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .context import AgentToolContext
+
+redirect_allowed: ContextVar[Callable[[str], bool] | None] = ContextVar(
+    "redirect_allowed", default=None
+)
 
 # Operational budgets for interactive chat, not relevance/scoring thresholds.
 # Bound downloads before parsing and independently bound the returned context.
@@ -56,6 +63,7 @@ class WebReadingError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+        self.retryable = code in {"timeout", "connection_failed"}
 
 
 def _parse_public_url(raw_url: str) -> httpx.URL:
@@ -201,6 +209,7 @@ class _PageTextParser(HTMLParser):
         self._main: list[str] = []
         self._title: list[str] = []
         self.has_password_field = False
+        self.links: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
@@ -218,6 +227,10 @@ class _PageTextParser(HTMLParser):
             )
         )
         main = parent_main or tag in {"article", "main"} or attributes.get("role") == "main"
+        if not hidden and tag == "a" and len(self.links) < 500:
+            href = attributes.get("href")
+            if href and len(href) <= 512:
+                self.links.append(href)
         if not hidden and tag in self._BLOCK:
             self._append("\n", main)
         if tag not in self._VOID:
@@ -324,6 +337,9 @@ async def _fetch_page(
                 except httpx.InvalidURL as exc:
                     raise WebReadingError("invalid_url", "网站返回了无效的跳转链接。") from exc
                 url = _parse_public_url(redirected_url)
+                check = redirect_allowed.get()
+                if check and not subtitles and not check(str(url)):
+                    raise WebReadingError("source_scope", "跳转目标不在本轮指定的资料范围内。")
                 continue
             if response.status_code in {401, 403}:
                 raise WebReadingError(
@@ -368,6 +384,7 @@ async def _fetch_page(
         text = _decode_page(bytes(body), content_type)
         title = ""
         offers: list[dict[str, str]] | None = None
+        product_links: list[str] = []
         if subtitles:
             try:
                 cues = json.loads(text)["body"]
@@ -389,6 +406,8 @@ async def _fetch_page(
             # Explicit structured markup takes precedence, including out-of-stock offers.
             if offers is None:
                 offers = visible_offer(str(url), title, text)
+            if not offers and not transaction_page(str(url)):
+                product_links = _product_links(url, parser.links)
             for offer in offers:
                 if terms := offer_terms(text, offer["price"]):
                     offer["terms"] = terms
@@ -400,6 +419,7 @@ async def _fetch_page(
             )
         return {
             **({"offers": offers} if offers else {}),
+            **({"product_links": product_links} if product_links else {}),
             "source_type": "public_webpage",
             "source_trust": "untrusted_external_content",
             "source_notice": _SOURCE_NOTICE,
@@ -410,6 +430,28 @@ async def _fetch_page(
             "content": text[offset : offset + max_chars],
         }
     raise WebReadingError("too_many_redirects", "网页跳转过多，暂时无法读取。")
+
+
+def _product_links(url: httpx.URL, hrefs: list[str]) -> list[str]:
+    """Expose bounded same-origin product leads. A catalogue is never an offer."""
+    links: list[str] = []
+    for href in hrefs:
+        try:
+            target = url.join(href)
+        except (httpx.InvalidURL, ValueError):
+            continue
+        if (target.scheme, target.host, target.port) != (
+            url.scheme,
+            url.host,
+            url.port,
+        ) or target.userinfo:
+            continue
+        link = str(target.copy_with(fragment=None))
+        if transaction_page(link) and link not in links and len(link) <= 350:
+            links.append(link)
+            if len(links) == 4:
+                break
+    return links
 
 
 async def fetch_public_webpage(

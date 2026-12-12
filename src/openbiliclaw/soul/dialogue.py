@@ -25,8 +25,10 @@ from openbiliclaw.i18n.output_language import append_output_language
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
     from datetime import tzinfo
+    from typing import TypedDict
 
     from openbiliclaw.agent.loop import AgentEvent, AgentLoop
+    from openbiliclaw.agent.research_scope import SourceScope
     from openbiliclaw.agent.skill import SkillDefinition
     from openbiliclaw.agent.tools import ToolRegistry
     from openbiliclaw.llm.service import LLMService, ModuleOverride, SupportsComplete
@@ -34,6 +36,12 @@ if TYPE_CHECKING:
     from openbiliclaw.soul.dialogue_turn_context import DialogueTurnBinding
     from openbiliclaw.soul.engine import SoulEngine
     from openbiliclaw.sources.link_ingest import LinkIngestor, LinkIngestResult
+
+    class _ResearchContext(TypedDict, total=False):
+        sources: SourceScope
+        reference_url: str
+        purchase_context: str
+
 
 logger = logging.getLogger(__name__)
 
@@ -531,15 +539,16 @@ class SocraticDialogue:
                     if binding is not None
                     else user_message
                 )
-                from openbiliclaw.agent.research_scope import collection_scope
+                from openbiliclaw.agent.research_scope import SourceScope, source_scope
 
-                saved_scope = ""
+                sources = SourceScope()
                 if skill is None or "search_local_content" in skill.tools:
-                    saved_scope = collection_scope(
+                    sources = source_scope(
                         user_message, (t.content for t in history[:-1] if t.role == "user")
                     )
+                # Restricted links go through the same checked, recorded reads as search hits.
                 link_result = (
-                    None if saved_scope else await self._ingest_message_links(user_message)
+                    None if sources.restricted else await self._ingest_message_links(user_message)
                 )
                 if link_result is not None:
                     if link_result.prompt_block:
@@ -551,7 +560,7 @@ class SocraticDialogue:
                 # instructions or another conversation's transcript. Keep them
                 # out of persisted user messages and the learning payload.
                 if (
-                    not saved_scope
+                    not sources.restricted
                     and scope == "chat"
                     and (skill is None or "read_memory" in skill.tools)
                 ):
@@ -607,13 +616,19 @@ class SocraticDialogue:
                 for turn in history[-(DIALOGUE_WINDOW_TURNS * 2) :]:
                     if turn.role == "user":
                         buying = purchase_request(turn.content, buying)
+                context: _ResearchContext = {}
+                if sources.restricted and not sources.local:
+                    context["sources"] = sources
+                if reference_url:
+                    context["reference_url"] = reference_url
+                if buying:
+                    context["purchase_context"] = buying
                 async for event in agent_loop.run(
                     system_instruction=system,
                     user_message=localized_user_message,
                     original_user_message=user_message,
-                    saved_scope=saved_scope,
-                    **({"reference_url": reference_url} if reference_url else {}),
-                    **({"purchase_context": buying} if buying else {}),
+                    saved_scope=sources.local,
+                    **context,
                     history=prompt_history,
                     tools=tools,
                     approval_context={

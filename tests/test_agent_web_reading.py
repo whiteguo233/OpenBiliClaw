@@ -450,3 +450,16 @@ async def test_subtitle_tracks_only_return_real_cue_text_and_web_pages_can_conti
     network["handler"] = lambda _r: response(b"abcdef")
     page = await web.fetch_public_webpage("https://text.example/doc", offset=3)
     assert page["content"] == "def" and not page["truncated"]
+
+
+async def test_source_limit_stops_redirect_before_the_next_request(network: dict[str, Any]) -> None:
+    network["handler"] = lambda _: response(
+        status=302, headers={"Location": "https://other.example/page"}
+    )
+    token = web.redirect_allowed.set(lambda url: url == "https://public.example/")
+    try:
+        with pytest.raises(web.WebReadingError, match="跳转目标"):
+            await web.fetch_public_webpage("https://public.example/")
+        assert len(network["requests"]) == 1
+    finally:
+        web.redirect_allowed.reset(token)

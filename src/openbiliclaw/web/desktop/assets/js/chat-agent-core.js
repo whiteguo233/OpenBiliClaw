@@ -417,12 +417,13 @@
       ? `<p class="agent-process-error" role="alert">${escapeHtml(model.errorText)}</p>`
       : "";
     const statusLabel = model.errorText ? "出错" : model.stepLimitText ? "已达步数上限" : model.finalText ? "已完成" : "";
-    const summaryLabel = live
+    const progress = global.OpenBiliClawAgentChat?.researchProgress?.(steps);
+    const summaryLabel = progress ? progress.summary + (model.errorText || model.stepLimitText ? " · " + statusLabel : "") : live
       ? `进行中…（${count} 步）`
       : `过程（${count} 步）` + (statusLabel ? ` · ${statusLabel}` : "");
     const tag = live ? "div" : "details";
     const openAttr = live || options.expanded ? " open" : "";
-    return `<${tag} class="agent-process${live ? " is-live" : ""}"${tag === "details" ? openAttr : ""}><summary class="agent-process-summary"><span class="agent-process-icon" aria-hidden="true">${live ? "⏳" : "⚙️"}</span>${escapeHtml(summaryLabel)}</summary><ol class="agent-process-steps">${rows}</ol>${limitNote}${errorNote}</${tag}>`;
+    return `<${tag} class="agent-process${live ? " is-live" : ""}"${tag === "details" ? openAttr : ""}><summary class="agent-process-summary"><span class="agent-process-icon" aria-hidden="true">${live ? "⏳" : "⚙️"}</span>${escapeHtml(summaryLabel)}</summary>${progress?.list || ""}<ol class="agent-process-steps">${rows}</ol>${limitNote}${errorNote}</${tag}>`;
   }
 
   // ── 任务汇总卡（agent_task_summary turn） ────────────────────

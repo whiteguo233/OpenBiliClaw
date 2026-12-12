@@ -322,6 +322,7 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             "title": short(page["title"], 140),
             "material": "web_text",
             **({"offers": page["offers"]} if page.get("offers") else {}),
+            **({"product_links": page["product_links"]} if page.get("product_links") else {}),
         },
         page["content"][:chars],
         offset,
@@ -358,7 +359,8 @@ async def _platform_document(
 
 def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
     """Register the three reads with the enabled source names in the tool schema."""
-    platforms = ", ".join(b.platform for b in ctx.research_backends) or "当前无可用源"
+    enabled = tuple(dict.fromkeys(b.platform for b in ctx.research_backends))
+    platforms = ", ".join(enabled) or "当前无可用源"
 
     def schema(props: dict[str, Any], *required: str) -> dict[str, Any]:
         return {
@@ -389,7 +391,16 @@ def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
             "search_platform_content",
             "在一个已启用平台实时检索作品，返回原链接和搜索摘要。可用平台：" + platforms,
             lambda args: search_platform(ctx, args),
-            schema({"query": _STRING, "platform": _STRING, "limit": _LIMIT}, "query", "platform"),
+            schema(
+                {
+                    "query": _STRING,
+                    "platform": _STRING,
+                    "limit": _LIMIT,
+                },
+                "query",
+                "platform",
+            ),
+            source_platforms=enabled,
         ),
         Tool(
             "read_content",

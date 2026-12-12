@@ -15,6 +15,7 @@ intercepted into pending approvals instead of being executed.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -24,12 +25,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from openbiliclaw.llm.base import LLMProviderError, LLMResponseError
 from openbiliclaw.llm.service import LLMServiceError
 
-from .purchase_research import INSTRUCTIONS as PURCHASE_INSTRUCTIONS
-from .purchase_research import PurchaseResearch, purchase_request
-from .research_followups import ResearchFollowups
-from .research_scope import collection_scope, restrict_collection_tools
+from .research_turn import ResearchTurn
 from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_text
-from .tools.registry import ToolResult, tool_user_message, validate_tool_arguments
+from .tools.registry import tool_user_message, validate_tool_arguments
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -37,6 +35,7 @@ if TYPE_CHECKING:
     from openbiliclaw.config import Config
     from openbiliclaw.llm.base import LLMResponse, LLMStreamChunk
 
+    from .research_scope import SourceScope
     from .tools import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -244,6 +243,7 @@ class AgentLoop:
         user_message: str,
         original_user_message: str | None = None,
         saved_scope: str = "",
+        sources: SourceScope | None = None,
         reference_url: str = "",
         purchase_context: str = "",
         history: list[dict[str, str]] | None = None,
@@ -272,36 +272,22 @@ class AgentLoop:
         """
         registry = tools if tools is not None else self._tools
         raw_request = user_message if original_user_message is None else original_user_message
-        if "search_local_content" in registry:
-            saved_scope = saved_scope or collection_scope(raw_request)
-            if saved_scope:
-                registry = restrict_collection_tools(registry, saved_scope)
-        purchase = None
-        buying = purchase_context or purchase_request(raw_request)
-        if buying and not saved_scope and "read_content" in registry:
-            purchase = PurchaseResearch(buying, set(registry.names))
-            if purchase.offline:
-                purchase = None
-                registry = restrict_collection_tools(registry, "collected")
-                system_instruction += "\n用户要求离线。仅用已有资料，不能声称核实了当前在售价。"
-            else:
-                research_tools = {
-                    "search_local_content",
-                    "search_platform_content",
-                    "search_web",
-                    "read_content",
-                    "read_webpage",
-                }
-                named = explicit_tool_requests(raw_request, set(registry.names))
-                registry = registry.subset(research_tools | named)
-                registry.register(purchase.tool())
-                system_instruction += "\n" + PURCHASE_INSTRUCTIONS
+        research = ResearchTurn(
+            raw_request,
+            registry,
+            sources=sources,
+            saved_scope=saved_scope,
+            reference_url=reference_url,
+            purchase_context=purchase_context,
+        )
+        registry = research.registry
+        system_instruction += research.instructions
         tool_schemas = registry.llm_schemas()
         approval_context = dict(approval_context or {})
         tool_names = {str(schema["function"]["name"]) for schema in tool_schemas}
         preserve_tool_text = preserves_tool_text(raw_request)
         required_tools = explicit_tool_requests(raw_request, tool_names)
-        followups = ResearchFollowups(raw_request, saved_scope, tool_names, reference_url)
+        followups = research.followups
         if followups.enumerate:
             required_tools.add("search_local_content")
         messages: list[dict[str, Any]] = [
@@ -316,43 +302,40 @@ class AgentLoop:
         while step < self._max_steps:
             step += 1
             terminal: list[LLMResponse] = []
-            scheduled = followups.pending.popleft() if followups.pending else None
-            if not scheduled and purchase:
-                scheduled = purchase.next_action()
+            scheduled = research.next_action()
             if scheduled:
                 name, arguments = scheduled
                 calls = [_NormalizedToolCall(f"research_{step}", name, arguments, "")]
                 text = ""
                 reasoning = ""
             else:
-                available = tool_schemas
-                if (
-                    purchase
-                    and purchase.web_allowed
-                    and (purchase.searches or purchase.corrections)
-                    and not required_tools
-                    and not purchase.web_queries
-                ):
-                    available = [s for s in tool_schemas if s["function"]["name"] == "search_web"]
+                available = research.schemas(tool_schemas, required_tools)
                 try:
-                    async for delta_event in self._stream_hop(
-                        messages,
-                        available,
-                        step=step,
-                        terminal=terminal,
-                        tool_names=tool_names,
-                        preserve_tool_text=preserve_tool_text,
-                        required_tools=required_tools,
+                    # Once there is something to return, bound a stalled synthesis.
+                    # Cancellation from the caller must still propagate normally.
+                    async with asyncio.timeout(
+                        research.synthesis_timeout
+                        if research.can_salvage and not required_tools
+                        else None
                     ):
-                        if not purchase or delta_event.type != "delta":
-                            yield delta_event
+                        async for delta_event in self._stream_hop(
+                            messages,
+                            available,
+                            step=step,
+                            terminal=terminal,
+                            tool_names=tool_names,
+                            preserve_tool_text=preserve_tool_text,
+                            required_tools=required_tools,
+                        ):
+                            if not research.guarded or delta_event.type != "delta":
+                                yield delta_event
                 except (LLMProviderError, LLMServiceError, TimeoutError):
-                    if not purchase or not (purchase.pages or purchase.searches) or required_tools:
+                    if not research.can_salvage or required_tools:
                         raise
                     yield AgentEvent(
                         type="final",
                         step=step,
-                        text=purchase.partial() + "\n模型服务未完成后续核对。",
+                        text=research.partial() + "\n模型服务未完成后续核对。",
                     )
                     return
                 response = terminal[0]
@@ -360,19 +343,12 @@ class AgentLoop:
                 reasoning = response.reasoning_content or ""
                 calls = self._normalize_tool_calls(response)
             if not calls:
-                if purchase:
-                    if purchase.corrections < 2:
-                        purchase.corrections += 1
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": "请以完整型号查原厂规格、在售商品页及实测，"
-                                "打开实际原文，调用 submit_purchase_choice 引用已读材料。"
-                                "网页不可读时换一个允许的来源；遵守原问题的来源限制。",
-                            }
-                        )
+                if research.guarded:
+                    checked_reply, correction = research.finish(text)
+                    if correction:
+                        messages.append({"role": "user", "content": correction})
                         continue
-                    yield AgentEvent(type="final", step=step, text=purchase.partial())
+                    yield AgentEvent(type="final", step=step, text=checked_reply)
                     return
                 note = followups.material_note(text)
                 if note:
@@ -391,8 +367,8 @@ class AgentLoop:
                     raise LLMResponseError(
                         "Repeated reads left explicitly requested tools uncalled."
                     )
-                if purchase:
-                    yield AgentEvent(type="final", step=step, text=purchase.partial())
+                if research.guarded:
+                    yield AgentEvent(type="final", step=step, text=research.partial())
                     return
                 logger.warning("Agent stopped repeated reads")
                 yield AgentEvent(
@@ -418,7 +394,7 @@ class AgentLoop:
                 return
             # Assistant text accompanying tool calls is intermediate
             # reasoning, not the reply — surface it as a thinking step.
-            if text and not purchase:
+            if text and not research.guarded:
                 yield AgentEvent(type="thinking", step=step, text=text)
 
             messages.append(self._assistant_message(text, calls, reasoning))
@@ -519,34 +495,10 @@ class AgentLoop:
                     continue
                 message_token = tool_user_message.set(user_message)
                 try:
-                    if purchase and not purchase.permits(call.name, call.arguments):
-                        result = ToolResult(
-                            ok=False,
-                            content="本轮限定了资料来源，此请求未执行。",
-                            error="source_scope",
-                        )
-                    else:
-                        result = await registry.dispatch(call.name, call.arguments)
+                    result = await research.dispatch(call.name, call.arguments)
                 finally:
                     tool_user_message.reset(message_token)
-
-                if purchase:
-                    purchase.observe(call.name, call.arguments, result.content, result.ok)
-                ordered_titles = (
-                    followups.observe(call.name, call.arguments, result.content)
-                    if result.ok
-                    else None
-                )
-                if (
-                    not result.ok
-                    and followups.verbatim
-                    and followups.reference_url
-                    and call.name == "read_content"
-                    and call.arguments.get("url") == followups.reference_url
-                ):
-                    followups.quote_reply = (
-                        f"未能读取这条引用的原文，无法逐字核对。[原链接]({followups.reference_url})"
-                    )
+                ordered_titles = research.observe(call.name, call.arguments, result)
                 only_reads = only_reads and result.ok
                 read_results.append(hashlib.sha256(result.content.encode()).hexdigest())
                 content, truncated = self._truncate_result(result.content)
@@ -580,14 +532,8 @@ class AgentLoop:
                         "content": content,
                     }
                 )
-            if purchase and purchase.confirmed and not required_tools:
-                yield AgentEvent(type="final", step=step, text=purchase.confirmed)
-                return
-            if purchase and purchase.stalled and not purchase.pending and not required_tools:
-                yield AgentEvent(type="final", step=step, text=purchase.partial())
-                return
-            if followups.quote_reply and not required_tools and not purchase:
-                yield AgentEvent(type="final", step=step, text=followups.quote_reply)
+            if not required_tools and (answer_text := research.early_answer()):
+                yield AgentEvent(type="final", step=step, text=answer_text)
                 return
             read_round = (plan, tuple(read_results)) if only_reads else None
             repeated_read_plan = (
@@ -606,8 +552,8 @@ class AgentLoop:
         messages.append({"role": "user", "content": wrap_instruction})
         if required_tools:
             raise LLMResponseError("Step limit left explicitly requested tools uncalled.")
-        if purchase:
-            yield AgentEvent(type="final", step=self._max_steps, text=purchase.partial())
+        if research.guarded:
+            yield AgentEvent(type="final", step=self._max_steps, text=research.partial())
             return
         try:
             terminal = []

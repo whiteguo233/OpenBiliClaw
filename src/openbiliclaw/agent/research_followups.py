@@ -37,20 +37,35 @@ _FIRST = re.compile(
 
 
 def previous_item_url(request: str, previous_reply: str) -> str:
-    """Resolve an ordinal against the most recent answer's numbered citations."""
+    """Resolve an ordinal against the most recent answer's numbered or bulleted citations."""
+    if re.search(r"^(?:请)?(?:再试|重试|重新打开|重新读)", request) and not extract_urls(request):
+        retry = re.fullmatch(
+            r"未能读取这条引用的原文，无法逐字核对。\[原链接\]\((https?://[^\s]+)\)",
+            previous_reply.strip(),
+        )
+        if retry:
+            return retry[1]
     if not re.search(
-        r"刚才|剛才|上[面次条條]|前面|清[单單]|你(?:说|說|列|给|給)的|previous|above", request, re.I
+        r"^第[一二三四五六七八九十0-9]+[条項项个款]|刚才|剛才|上[面次条條]|前面|清[单單]|你(?:说|說|列|给|給)的|previous|above",
+        request,
+        re.I,
     ):
         return ""
-    ordinal = re.search(r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[条條项項个個]", request)
+    ordinal = re.search(r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[条條项項个個款]", request)
     if not ordinal:
         return ""
     token = ordinal[1]
     number = int(token) if token.isdecimal() else "一二三四五六七八九十".index(token) + 1
     item = re.search(rf"(?ms)^\s*{number}[.、)]\s*(.*?)(?=^\s*\d+[.、)]\s|\Z)", previous_reply)
-    if not item:
-        return ""
-    link = re.search(r"https?://[^\s)<>\]，。；]+", item[1])
+    if item:
+        entry = item[1]
+    else:
+        # Our price comparisons and partial answers use source-linked bullets.
+        rows = re.findall(r"(?m)^[-*] +(\[[^\n]*?\]\(https?://[^\n]+)", previous_reply)
+        if not 1 <= number <= len(rows) or re.search(r"(?m)^\d+[.、)]\s", previous_reply):
+            return ""
+        entry = rows[number - 1]
+    link = re.search(r"https?://[^\s)<>\]，。；]+", entry)
     return link[0].rstrip(".,;") if link else ""
 
 
@@ -71,6 +86,7 @@ class ResearchFollowups:
             re.I,
         )
         may_read = "read_content" in names and not skip_read
+        self.may_read = may_read
         self.open_each = bool(may_read and _OPEN_EACH.search(request))
         self.open_first = bool(
             may_read

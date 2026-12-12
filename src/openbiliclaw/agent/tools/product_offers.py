@@ -113,6 +113,24 @@ def product_offers(html: str, url: str) -> list[dict[str, str]] | None:
     return result if len(result) == 1 else []
 
 
+def store_search_site(url: str, subject: str) -> str:
+    """Narrow observed catalogue hosts to their corresponding detail pages."""
+    try:
+        page = urlsplit(url)
+    except ValueError:
+        return ""
+    host = page.hostname or ""
+    if host == "www.dell.com" and page.path.startswith("/zh-cn/shop/"):
+        return host + "/zh-cn/shop/monitors/apd/" if "显示器" in subject else host
+    if host == "jd.com" or host.endswith(".jd.com"):
+        return "item.jd.com"
+    if host == "tmall.com" or host.endswith(".tmall.com"):
+        return "detail.tmall.com"
+    if host == "s.lenovo.com.cn":
+        return "item.lenovo.com.cn"
+    return host
+
+
 def transaction_page(url: str) -> bool:
     """Recognize individual merchant detail pages eligible for a visible offer."""
     try:

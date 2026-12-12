@@ -462,3 +462,107 @@ def test_general_verdict_needs_a_concrete_observation_in_the_read_paragraph():
     with pytest.raises(ValueError, match="实测"):
         state.submit({**choice(), "review_quote": verdict})
     assert not state.confirmed
+
+
+def test_three_line_catalogue_uses_identifier_not_measurements_and_checks_two_candidates():
+    state = PurchaseResearch(REQUEST, {"search_web", "read_content"})
+    state.observe("search_web", {"query": "显示器"}, '{"results":[]}', True)
+    page = {
+        "url": SHOP,
+        "title": "商城目录",
+        "material": "web_text",
+        "content": "拯救者 LEGION 34W-2c 34英寸WQHD 240Hz超宽电竞带鱼屏 显示器\n"
+        "WQHD(3440x1440) | 1500R 21:9 | 硬件护眼\n￥1899\n"
+        "联想Lenovo L24-4e 23.8英寸FHD 100Hz高色域三边窄显示器\n"
+        "原生240Hz刷新率丨1ms GTG响应时间丨QHD IPS技术面板\n￥1499\n"
+        "Any E72D\n￥3000",
+    }
+    state.observe("read_content", {"url": SHOP}, json.dumps(page), True)
+    queries = [args["query"] for name, args in state.pending if name == "search_web"]
+    assert any("34W-2c" in q for q in queries)
+    assert any("L24-4e" in q for q in queries)
+    assert not any("240Hz" in q or "E72D" in q or "1ms" in q for q in queries)
+    assert not state.confirmed
+
+
+def test_multi_candidate_verdict_persists_after_over_budget_alternative():
+    state = PurchaseResearch(REQUEST, {"search_web", "read_content"})
+    for index, model in enumerate((MODEL, "View M29P")):
+        proposal = {
+            k: v.replace(MODEL, model).replace("m27p", "m29p" if index else "m27p")
+            for k, v in choice().items()
+        }
+        for role in ("spec", "review", "offer"):
+            url = proposal[role + "_url"]
+            page = {
+                "url": url,
+                "title": model,
+                "material": "web_text",
+                "content": proposal.get(role + "_quote", "加入购物车"),
+            }
+            if role == "offer":
+                page["offers"] = [
+                    {"product": model, "price": "2099" if index else "1499", "currency": "CNY"}
+                ]
+            state.observe("read_content", {"url": url}, json.dumps(page), True)
+        state.submit(proposal)
+        assert state.needs_comparison == (index == 0)
+    answer = state.partial()
+    assert all(x in answer for x in ["首选 **View M27P**", "View M29P", "1499", "2099", "超出预算"])
+    assert "首选 **View M29P**" not in answer
+
+
+def test_automatic_discovery_uses_only_public_subject_and_limited_sources():
+    request = "我现在想买一台显示器，价位一千到两千元，全平台比较。附言：内部工单2345。"
+    state = PurchaseResearch(request, {"search_web", "search_platform_content"})
+    state.start(request, ["bilibili", "v2ex", "youtube"])
+    assert len(state.pending) == 3
+    assert all(
+        "内部" not in args["query"] and "2345" not in args["query"] for _, args in state.pending
+    )
+    assert "1000-2000元" in state.pending[-1][1]["query"]
+    restricted = PurchaseResearch("只看B站，" + request, {"search_web", "search_platform_content"})
+    restricted.start(request, ["bilibili"])
+    assert not restricted.pending
+
+
+def test_offer_prompts_independent_review_not_repeated_catalogue_or_seller():
+    state = PurchaseResearch(REQUEST, {"search_web", "read_content"})
+    item = {
+        "url": SHOP,
+        "title": MODEL,
+        "content": "加入购物车",
+        "material": "web_text",
+        "offers": [{"product": "View Monitor - M27P", "price": "1600", "currency": "CNY"}],
+    }
+    for _ in range(2):
+        state.observe("read_content", {"url": SHOP}, json.dumps(item), True)
+    action = state.next_action()
+    assert action[0] == "search_web" and "M27P independent review" in action[1]["query"]
+    assert not state.next_action()
+
+
+def test_price_only_comparison_does_not_claim_a_winner_or_use_a_conditional_quote():
+    state = PurchaseResearch(REQUEST, {"read_content"})
+    for index, (price, spec) in enumerate(
+        [("1899", "3840 x 2160（120 Hz）"), ("1209", "1920 x 1080 120 Hz"), ("1099", "X")]
+    ):
+        model = f"Test M{index}Q"
+        offer = {"price": price, "currency": "CNY", "product": model}
+        if index == 2:
+            offer["terms"] = "会员价"
+        url = f"https://seller.example/products/{index}"
+        page = {
+            "url": url,
+            "title": model,
+            "material": "web_text",
+            "content": "分辨率/刷新率\n" + spec,
+            "offers": [offer],
+        }
+        state.observe("read_content", {"url": url}, json.dumps(page), True)
+    text = state.partial()
+    assert all(
+        t in text
+        for t in ["Test M1Q", "Test M0Q", "690 CNY", "3840 x 2160", "1920 x 1080", "独立实测"]
+    )
+    assert "首选" not in text and "Test M2Q" not in text

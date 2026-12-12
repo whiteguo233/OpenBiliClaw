@@ -77,3 +77,32 @@ test("research progress shows plain labels and counts empty result pages", () =>
   assert.equal(chat.researchResultDetail("read_content", '{"items":[]}', true), "");
   assert.equal(chat.researchResultDetail("read_content", '{"material":"metadata","title":"Blender"}', true), " · 元数据 · Blender");
 });
+
+test("desktop, mobile and popup show the same opened material and gaps on replay", () => {
+  const shared = globalThis.OpenBiliClawAgentChat;
+  const events = [];
+  function add(name, result, ok = true) {
+    const step = events.length + 1;
+    events.push({ type: "tool_call", step, tool_name: name, arguments: {} },
+      { type: "tool_result", step, tool_name: name, ok, text: JSON.stringify(result) });
+  }
+  const url = "https://example.org/doc";
+  add("search_web", { results: [{ url }, { url: "https://unread.test/" }] });
+  add("read_content", { url, content: "摘要", material: "description" });
+  add("read_content", { url, content: "第一段", material: "body" });
+  add("read_webpage", { url, title: "<img src=x>", content: "第二段" });
+  add("read_content", { url, item_key: "local", content: "历史", material: "description" });
+  add("read_content", { url: "javascript:alert(1)", content: "假正文", material: "body" });
+  add("search_platform_content", {}, false);
+  events.push({ type: "final", text: "回答" });
+  const run = shared.agentRunFromEvents(events);
+  const desktop = desktopCore.agentProcessMarkup(desktopCore.buildAgentProcess(events));
+  for (const html of [desktop, shared.renderAgentRunMarkup(run, { collapsed: true }), shared.renderAgentRunMarkup(run, { compact: true })]) {
+    assert.match(html, /检索 1 次 · 已读原文 1 份 · 仅概要 1 份 · 1 次未成功 · 1 份无法确认/);
+    assert.match(html, /本地简介/);
+    assert.match(html, /&lt;img src=x&gt;/);
+    assert.doesNotMatch(html, /href="(?:javascript:|https:\/\/unread)|<img src=x>/);
+  }
+  assert.equal(shared.researchProgress([{ items: [{ name: "read_memory" }] }]), null);
+  assert.equal(shared.researchResultDetail("search_web", '{"results":[{},{}]}', true), " · 本批 2 条");
+});
