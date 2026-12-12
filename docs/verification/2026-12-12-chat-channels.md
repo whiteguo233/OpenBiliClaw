@@ -45,10 +45,13 @@
 
 ```bash
 python scripts/smoke_chat_research.py --port 18761 links scoped
-python scripts/smoke_chat_research.py --port 18761 all monitor
+# 示例：按隔离实例实际启用的关键词、话题及网页渠道填写完整清单
+python scripts/smoke_chat_research.py --port 18761 --all-platforms github,v2ex,web all monitor
 ```
 
-`checks_passed` 检查回合保存、流式终态和对应场景的工具边界。另查 `model_interrupted`、`comparison_incomplete`、`primary_documents` 和 `cited_primary` 判断资料深度。本次使用脚本验证了第一行，另两个场景通过相同接口的详细记录程序执行。正式验收应复核判据及来源对结论的支持。
+历史 JSON 中的 `checks_passed` 只检查回合保存、流式终态和对应场景的工具边界。另查 `model_interrupted`、`comparison_incomplete`、`primary_documents` 和 `cited_primary` 判断资料深度。旧记录使用脚本验证了第一行，另两个场景通过相同接口的详细记录程序执行。正式验收应复核判据及来源对结论的支持。
+
+新版分别报告 `flow_passed`（回放及调用边界）、`quality_passed`（最低证据要求）和 `all_coverage_passed`（仅 all，指定关键词尝试的渠道是否与给定清单一致）。`checks_passed` 和退出码要求适用项全部通过；all 未提供清单时覆盖为 null、退出非零。尝试不代表成功或搜遍全站；限制与空结果仍须另查。跨平台要求至少两家来源的在线原文及完整引用，历史收录不计；links 要求两个指定链接，monitor 保守核对同一行的完整商品名、引用和结构化无条件预算内人民币标价。未匹配则人工核对。通过不证明语义、报价有效性或选购结论。
 
 ```bash
 pytest -q --disable-warnings tests/test_chat*.py tests/test_agent*.py tests/test_purchase*.py tests/test_*v2ex*.py tests/test_tiktok*.py tests/test_*inspiration*.py tests/test_config.py
