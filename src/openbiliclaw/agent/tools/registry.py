@@ -56,7 +56,9 @@ class Tool:
     impact_hint: str = ""
     approval_summary: Callable[[dict[str, Any]], str] | None = None
     # Actual registered search capabilities, independent of translated tool text.
-    source_platforms: tuple[str, ...] = ()
+    source_platforms: tuple[str, ...] | None = None
+    # These sources share a browser worker and must not race to claim its tab.
+    extension_platforms: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,8 @@ class ToolResult:
     content: str
     error: str = ""
     retryable: bool = False
+    # Optional adapter reason, independent of the generic dispatch error.
+    reason: str = ""
 
 
 def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> list[str]:
@@ -242,6 +246,7 @@ class ToolRegistry:
                 content=f"工具执行出错: {exc}",
                 error="handler_error",
                 retryable=getattr(exc, "retryable", False) is True,
+                reason=str(getattr(exc, "code", "")),
             )
         return ToolResult(ok=True, content=str(value))
 

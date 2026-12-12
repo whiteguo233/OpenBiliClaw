@@ -511,10 +511,12 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
                    → SourceScope (before link ingestion and tool execution)
-                     → ResearchTurn → local collections / platform search / public web → bounded document reads
+                     → ResearchTurn → local collections / live platform connections / public web
+                       → ResearchChannels → batches of ≤3 independent searches, one extension job per batch
+                         → round-robin reads → per-source limits, primary documents and partial material
                        → compare cited documents by source → repair once or return evidence and gaps
                        → purchase decisions → per-model specs + independent review + current offer → budget comparison
-                     → shared tool events → reading coverage and source links on desktop / mobile / popup
+                     → shared tool events by step → source status and links on desktop / mobile / popup
                  → public web search / URL reader; note CAS writes / approval-gated deletes
                  → raw user intent + ToolTextGuard(delta/final) + explicit named-call evidence
                  → missing evidence / protocol-only reply → one corrective attempt

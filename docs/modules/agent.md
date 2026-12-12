@@ -42,6 +42,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 | M2 SSE 流式接线 | ✅ | 新端点 `POST /api/chat/agent/stream` 真流式转发 `AgentEvent`；`SocraticDialogue.stream_agent_reply()` 复用 persona prompt / 历史 / 学习队列；除 `delta` 外的 loop 事件随 turn 落 `payload.agent_events`；旧 `/api/chat` 与 `/api/chat/stream` 保持共存 |
 | M2.5 token 级流式（issue #83） | ✅ | `LLMProvider.stream_complete()` / `stream_complete_with_tools()`（基类一次性回退，OpenAI 系 chat-completions flavor 真流式）→ `LLMService.stream_complete_with_native_tools()` / `stream_socratic_dialogue()` → `AgentLoop` 每跳产出 `delta` 事件（工具调用阶段内容同样逐 token 流出，该跳若带 tool_calls 则由 `thinking` 全文接管）→ SSE `delta` 事件（不落 `agent_events`）；`SocraticDialogue.respond_stream()` 让 legacy `/api/chat/stream` 与 CLI `chat` 在无工具配置下逐 token 输出（工具回合保持一次性最终回复）；registry 流式链只在**首个 delta 之前**允许 fallback（已吐字后失败直接上抛，避免重复文本） |
 | M3 扩展工具集（含 Web probe 共 18 个） | ✅ | 见下文「v1 标准工具集」：`AgentToolContext` + `build_agent_tool_registry()` 总装，read / soft_write / hard_write 三级权限，handler 全部防御性降级 |
+| 渠道调度 | ✅ | 独立检索每批最多三路，共用浏览器的扩展任务串行，结果按来源轮流打开。每次检索独立计步。 |
 | 研究回合 | ✅ | 共享来源限制与步骤预算。对比时区分预览和已读原文，核对链接，模型中断时保留材料及缺口。选购分别保留不同型号。 |
 | 多平台内容研究 | ✅ | 明确要求列全时跟随游标，要求打开第一条或逐条打开时按实际 URL 调用阅读工具，两者共用回合步数预算。空页会保留实际平台筛选。跟进有序清单时复核对应原链接，逐字引用直接使用读取结果。明确询问材料层级时补上实际取得的简介、标题等。用户点名 owner/repo 并要求对照本地与线上材料时，读对应的本地身份与原仓库链接，都会出现在工具轨迹中。默认口味伙伴在当前回合组合本地检索、平台搜索、原文阅读和按引用追问；[用户场景](../plans/2026-12-03-chat-content-research-spec.md) |
 | 公开网页与聊天笔记 | ✅ | search_web/read_webpage 按需联网并保留来源；agent_notes 可检索、CAS 更正和审批删除，后续聊天按权限注入有界引用 |
@@ -110,9 +111,13 @@ agent/
 
 ### 研究回合与选购
 
+`ResearchTurn.next_batch(remaining)` 只合并自动调度的只读平台或网页搜索，保留序号和独立工具结果。最多同时执行三个，`Tool.extension_platforms` 中的平台每批最多一个。主动取消会取消整批并释放扩展任务。模型发起的调用和写操作仍逐个处理。只有同一个回合内可共享 `ResearchChannels` 的检索状态。已阻断的渠道遇到换词重试也不会反复要求登录。超时、空批次、搜索不完整、仅有简介和读取失败分别记录，`ToolResult.reason` 仅按已知原因映射到用户提示。
+
+“全平台搜索「关键词」”会查询已注册的关键词源及公开网页。不支持关键词的来源可点名以查看限制。限定本地、仅用链接或指定平台时先执行来源约束。带人民币预算的明确购买问题可先用商品类别检索。默认首批最多两个评测来源和公开网页，多平台选购在搜索失败或空批次时还有最多两个替补。用户指定的平台不受默认两路选择限制，也不自动替换。没有完成模型综合时，可比较同币种、同款、无附加条件的预算内标价。办公显示器只有在所有列出型号都有规格且一款的横纵像素均严格更高时，才按相同缩放的显示空间给出条件建议。第三方短摘要求同品牌、同型号、跨站、非售卖页，并保留尚未完成独立验证的提示。
+
 `AgentLoop.run(sources=...)` 可接收对话层生成的 `SourceScope`。没有显式范围时从当前用户原文识别。范围在调用工具前生效。只用本地时将读取绑定到本地数据源。按链接或平台限定的通用网页读取也校验跳转目标。用户的明确工具要求、写操作审批和主动取消仍由循环管理。
 
-`ResearchTurn` 按回合维护自动取材、工具返回和收尾。明确要求跨平台研究或有资料范围的比较时，模型负责选择查询与综合结论。程序在自动阅读时区分本地标识、URL 和偏移量，最多补读 6 条普通搜索结果。用户指定链接或商品详情的连接失败和超时每个地址至多重试一次，合计最多两次。限流、拒绝访问或越界都不会触发此重试。`ToolResult.retryable` 由执行端声明，不接受模型提供。
+`ResearchTurn` 按回合维护自动取材、工具返回和收尾。明确要求跨平台研究或有资料范围的比较时，模型负责选择查询与综合结论。程序在自动阅读时区分本地标识、URL 和偏移量，普通结果自动补读预算取 6 和点名平台数加 2 中较大的值。每个来源先留两条不同的候选，优先补读尚未覆盖的来源。用户指定链接或商品详情的连接失败和超时每个地址至多重试一次，合计最多两次。限流、拒绝访问或越界都不会触发此重试。`ToolResult.retryable` 由执行端声明，不接受模型提供。
 
 明确写出带引号的搜索词和来源时，先在点名的本地资料库和公开平台分别查同一关键词。普通任务由模型选择检索词。工具注册时通过 `Tool.source_platforms` 声明可检索的平台，自动检索不解析提示文案。
 

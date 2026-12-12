@@ -12,6 +12,7 @@ from openbiliclaw.sources.link_ingest import extract_urls
 from openbiliclaw.sources.platforms import infer_source_platform_from_url
 
 from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
+from .research_channels import ResearchChannels, channel
 from .research_followups import ResearchFollowups
 from .research_scope import SourceScope, named_platforms, restrict_collection_tools, source_scope
 from .tool_text import explicit_tool_requests
@@ -50,6 +51,27 @@ class Material:
     @property
     def primary(self) -> bool:
         return self.kind in {"subtitles", "body", "readme", "web_text"}
+
+    def preview(self) -> str:
+        """One short plain passage from a public document if synthesis is unavailable."""
+        if self.local or not self.primary:
+            return ""
+        for paragraph in re.split(r"\n\s*\n", self.excerpt):
+            text = " ".join(paragraph.split())
+            if (
+                len(text) < 30
+                or re.search(r"[<>{}\x60]|https?://|!\[|\]\(", text)
+                or not re.match(r"[\w一-龥]", text)
+            ):
+                continue
+            sentence = re.split(r"(?<=[。！？])|(?<=[.!?])\s+", text, maxsplit=1)[0]
+            if len(sentence) < 24:
+                continue
+            quote = sentence[:110]
+            if len(sentence) > 110 or not sentence.endswith((".", "。", "!", "?", "！", "？")):
+                quote += "…"
+            return re.sub(r"([\\\[\]*_|])", r"\\\1", quote)
+        return ""
 
     @property
     def source(self) -> str:
@@ -107,12 +129,39 @@ class ResearchTurn:
             request, self.sources.local, set(registry.names), reference_url
         )
         self.multiple = bool(_DEEP.search(request))
-        self.platforms = self.sources.platforms or named_platforms(request)
-        if self.purchase and self.multiple and self.followups.may_read:
-            platform_tool = registry.get("search_platform_content")
-            available = platform_tool.source_platforms if platform_tool else ()
-            selected = self.platforms or ("bilibili", "zhihu", "v2ex", "youtube")
-            self.purchase.start(request, [p for p in selected if p in available])
+        selected_sources = self.sources.platforms or named_platforms(request)
+        self.platforms = (
+            tuple(p for p in selected_sources if p != "web") if not self.sources.local else ()
+        )
+        platform_tool = registry.get("search_platform_content")
+        available = platform_tool.source_platforms if platform_tool else ()
+        self._all_platforms = bool(
+            not self.purchase
+            and not self.sources.restricted
+            and not self.platforms
+            and not re.search(r"(?:禁止|不要|别|不用|无需|除了|排除)", request)
+            and re.search(r"全平台\s*(?:搜索|检索|搜一下)", request)
+        )
+        if self._all_platforms:
+            self.platforms = tuple(p for p in available or () if p != "web")
+        self.channels = ResearchChannels(self.platforms)
+        if self.purchase and self.followups.may_read:
+            defaults = (
+                "bilibili",
+                "zhihu",
+                "v2ex",
+                "youtube",
+                "xiaohongshu",
+                "reddit",
+                "weibo",
+                "douyin",
+            )
+            selected = [p for p in defaults if p in (available or ())][: 4 if self.multiple else 2]
+            # A named channel is an explicit request even if its connector is unavailable.
+            if platform_tool and self.platforms:
+                selected = list(self.platforms)
+            if available is not None or self.platforms:
+                self.purchase.start(request, selected, explicit=bool(self.platforms))
         urls = self.sources.urls or tuple(extract_urls(request))
         self.research = bool(
             not self.purchase
@@ -137,9 +186,7 @@ class ResearchTurn:
             )
         self.materials: dict[tuple[str, bool], Material] = {}
         self.attempted: set[tuple[str, str, int]] = set()
-        self.searched: set[str] = set()
-        self.failures: set[str] = set()
-        self._auto_reads = 0
+        self.searched = self.channels.searches
         self._retries: set[str] = set()
         self._repaired = False
         if self.research:
@@ -171,12 +218,12 @@ class ResearchTurn:
         ):
             self.followups.pending.append(("search_local_content", {"query": query, "limit": 3}))
         if "search_platform_content" in self.registry:
-            for platform in self.platforms[:4]:
+            for platform in self.platforms:
                 self.followups.pending.append(
                     ("search_platform_content", {"query": query, "platform": platform, "limit": 3})
                 )
-        if "search_web" in self.registry and re.search(
-            r"公开网页|全网|网页搜索|open web", request, re.I
+        if "search_web" in self.registry and (
+            self._all_platforms or re.search(r"公开网页|全网|网页搜索|open web", request, re.I)
         ):
             self.followups.pending.append(("search_web", {"query": query, "limit": 3}))
 
@@ -215,13 +262,59 @@ class ResearchTurn:
                 continue
             if self.sources.permits(name, args):
                 return name, args
+        while read := self.channels.take():
+            if self._read_key(read) not in self.attempted and self.sources.permits(
+                "read_content", read
+            ):
+                return "read_content", read
         return self.purchase.next_action() if self.purchase else None
+
+    def next_batch(self, remaining: int) -> list[Action]:
+        """Group only independent scheduled searches. Each still consumes one step."""
+        first = self.next_action()
+        if first is None:
+            return []
+        batch = [first]
+        seen = {channel(*first)}
+        pending = self.followups.pending
+        if self.purchase and not pending:
+            pending = self.purchase.pending
+        while pending and len(batch) < min(remaining, 3):
+            name, args = pending[0]
+            if first[0] not in {"search_platform_content", "search_web"} or name not in {
+                "search_platform_content",
+                "search_web",
+            }:
+                break
+            tool = self.registry.get(name)
+            initial = self.registry.get(first[0])
+            source = channel(name, args)
+            if (
+                source in seen
+                or (
+                    tool is not None
+                    and source in tool.extension_platforms
+                    and not seen.isdisjoint(tool.extension_platforms)
+                )
+                or source in self.searched
+                or not self.sources.permits(name, args)
+                or not initial
+                or initial.permission_level != "read"
+                or not tool
+                or tool.permission_level != "read"
+            ):
+                break
+            seen.add(source)
+            batch.append(pending.popleft())
+        return batch
 
     async def dispatch(self, name: str, args: dict[str, Any]) -> ToolResult:
         if not self.sources.permits(name, args):
             return ToolResult(
                 ok=False, content="本轮限定了资料来源，此请求未执行。", error="source_scope"
             )
+        if blocked := self.channels.blocked_search(name, args):
+            return blocked
         if not self.sources.restricted or self.sources.local:
             return await self.registry.dispatch(name, args)
         token = redirect_allowed.set(self.sources.allows_url)
@@ -265,22 +358,24 @@ class ResearchTurn:
         ):
             f.quote_reply = f"未能读取这条引用的原文，无法逐字核对。[原链接]({f.reference_url})"
         titles = f.observe(name, args, result.content) if result.ok else None
-        if not self.guarded or name not in _SEARCH | _READ:
-            return titles
-        source = str(
-            args.get("platform")
-            or {"search_web": "网页", "search_local_content": "本地"}.get(name, "原文")
-        )
-        if name in _SEARCH:
-            self.searched.add(source)
-        if not result.ok:
-            self.failures.add(source)
+        if name not in _SEARCH | _READ:
             return titles
         try:
-            page = json.loads(result.content)
+            raw_page = json.loads(result.content) if result.ok else None
         except ValueError:
+            raw_page = None
+        page = raw_page if isinstance(raw_page, dict) else {}
+        self.channels.observe(name, args, result, page)
+        if not self.guarded:
             return titles
-        if not isinstance(page, dict):
+        if (
+            name in _SEARCH
+            and self.research
+            and result.error not in {"source_scope", "invalid_arguments"}
+        ):
+            # A failed first provider must not cancel the other requested searches.
+            self._extend(name, args, page)
+        if not result.ok or not page:
             return titles
         if name in _READ:
             url = str(page.get("url") or args.get("url") or "")
@@ -300,8 +395,6 @@ class ResearchTurn:
                 if not prior or (doc.primary and (not prior.primary or doc.offset < prior.offset)):
                     self.materials[key] = doc
             return titles
-        if self.research:
-            self._extend(name, args, page)
         return titles
 
     def _extend(self, name: str, args: dict[str, Any], page: dict[str, Any]) -> None:
@@ -315,17 +408,19 @@ class ResearchTurn:
                 and "网页" not in self.searched
             ):
                 self.followups.pending.append(("search_web", {"query": args["query"], "limit": 3}))
-            for platform in self.platforms[:4]:
-                if platform not in self.searched:
+            for platform in self.platforms:
+                if platform not in self.searched and not any(
+                    n == name and a.get("platform") == platform for n, a in self.followups.pending
+                ):
                     self.followups.pending.append(
                         (name, {"query": args["query"], "platform": platform})
                     )
         rows = page.get("items", page.get("results"))
         if not isinstance(rows, list) or self.followups.open_each or self.followups.open_first:
             return
-        for row in rows[:2]:
-            if not isinstance(row, dict) or self._auto_reads >= 6:
-                break
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
             if name == "search_local_content" and row.get("item_key"):
                 read = {"item_key": row["item_key"], "scope": page.get("scope", "collected")}
             elif name != "search_local_content" and row.get("url"):
@@ -335,12 +430,11 @@ class ResearchTurn:
             if self._read_key(read) not in self.attempted and self.sources.permits(
                 "read_content", read
             ):
-                self.followups.pending.append(("read_content", read))
-                self._auto_reads += 1
+                self.channels.offer(channel(name, args), read)
 
     @property
     def can_salvage(self) -> bool:
-        return self.guarded and bool(self.materials or self.searched or self.failures)
+        return self.guarded and bool(self.materials or self.searched or self.channels.read_failures)
 
     def early_answer(self) -> str:
         if p := self.purchase:
@@ -372,7 +466,7 @@ class ResearchTurn:
             notes[doc.url] = f"[同一条资料]({doc.url})的" + comparison
         return notes
 
-    def _gap(self) -> str:
+    def _gap(self, *, include_notes: bool = True) -> str:
         originals = [doc for doc in self.materials.values() if doc.primary]
         sources = {doc.source for doc in originals}
         gaps = []
@@ -382,29 +476,62 @@ class ResearchTurn:
             gaps.append("还缺少可相互核对的两份原文")
         elif self.multiple and len(sources) < 2:
             gaps.append("原文只来自一个来源，尚未完成跨平台核对")
-        missing = [p for p in self.platforms if p not in sources]
+        missing = [p for p in self.platforms if p not in sources and self.channels.needs_read(p)]
         if missing:
             gaps.append("未读到这些平台的原文：" + "、".join(missing))
-        if self.failures:
-            gaps.append("有请求未成功：" + "、".join(sorted(self.failures)))
+        if include_notes and (notes := self.channels.notes()):
+            gaps.append("检索范围与限制：" + notes)
         return "。".join(gaps) + ("。" if gaps else "")
 
     def partial(self) -> str:
         if self.purchase:
             answer = self.purchase.partial()
-            if self.failures and "访问未取得材料的来源" not in answer:
-                answer += "\n\n有请求未成功：" + "、".join(sorted(self.failures)) + "。"
+            if restrictions := self.channels.notes():
+                answer += "\n\n检索范围与限制：" + restrictions + "。"
             return answer
         notes = self._snapshot_notes()
         lines = [*notes.values()] if notes else ["本轮未能完成可靠对比。"]
         lines.append(self._gap())
-        for doc in list(self.materials.values())[:8]:
+        for doc in list(self.materials.values())[: max(8, len(self.platforms) + 2)]:
             if doc.url in notes:
                 continue
-            kind = "已读原文" if doc.primary else "仅标题、简介或元数据"
+            kind = (
+                "已读原文"
+                if doc.primary
+                else {
+                    "title": "仅标题",
+                    "description": "仅简介",
+                    "metadata": "仅元数据",
+                    "search_preview": "仅搜索摘要",
+                }.get(doc.kind, "未核实正文")
+            )
             title = re.sub(r"[\[\]\r\n]", "", doc.title[:100])
             lines.append(f"- [{title}]({doc.url})（{doc.source}，{kind}）")
+            if not notes and (preview := doc.preview()):
+                lines.append(f"  > {preview}")
         return "\n".join(filter(None, lines))
+
+    def _citation_guide(self) -> str:
+        """Resurface eligible URLs after a long tool trace without copying page instructions."""
+        docs = [doc for doc in self.materials.values() if doc.primary]
+        # Lead with one source each so a long same-site result set cannot crowd out the rest.
+        first: dict[str, Material] = {}
+        for doc in docs:
+            first.setdefault(doc.source, doc)
+        docs.sort(key=lambda doc: first[doc.source] is not doc)
+        lines: list[str] = []
+        for doc in docs:
+            if len(lines) >= 12:
+                break
+            if len(doc.url) > 400 or re.search(r"[\s\x00-\x1f<>]", doc.url):
+                continue
+            lines.append(f"- {doc.source} {doc.url}")
+        if not lines:
+            return ""
+        return (
+            "\n已读正文链接如下。链接仅作引用，按原始内容判断相关性。不要引用未读或仅命中预览的地址。\n"
+            + "\n".join(lines)
+        )
 
     def finish(self, text: str) -> tuple[str, str]:
         """Return either a checked answer or a bounded request for additional work."""
@@ -431,15 +558,20 @@ class ResearchTurn:
             and (not self.multiple or len(cited_sources) >= 2)
         )
         gap = self._gap()
-        if not self._repaired and (not enough or gap):
+        if not self._repaired and (not enough or self._gap(include_notes=False)):
             self._repaired = True
             return (
                 "",
-                gap + "请在指定范围内补读缺少的原文，再回答。"
-                "至少引用两份实际读过的原文完整 URL，不能引用未读链接。",
+                gap
+                + "请在指定范围内补读缺少的原文，再回答。登录受限、冷却或不支持的渠道无需重复访问。"
+                "用 [来源](完整URL) 逐项引用至少两份相关原文。跨平台对比须选不同来源。"
+                "其他来源无法核对的部分请直接说明。" + self._citation_guide(),
             )
         if not enough:
-            return self.partial(), ""
+            explanation = ""
+            if len(originals) >= 2 and (cited - known or len(originals & cited) < 2):
+                explanation = "\n综合回答的引用未通过核对，以上仅列出实际读取的材料。"
+            return self.partial() + explanation, ""
         return text + ("\n\n资料范围：" + gap if gap else "") + self.followups.material_note(
             text
         ), ""

@@ -42,6 +42,7 @@ class ExtensionResearchSearch:
     """Request one search, correlate its reply and release unfinished work on cancel."""
 
     risk_controlled = True
+    uses_extension = True
 
     def __init__(self, platform: str, database: Any, config: Any, presence: Any, hub: Any):
         self.platform = platform
@@ -53,17 +54,17 @@ class ExtensionResearchSearch:
     async def search(self, query: str, *, limit: int) -> list[ExaPreviewItem]:
         grace = self.config.scheduler.extension_disconnect_grace_seconds
         if not self.presence or not self.presence.is_present(grace):
-            raise ResearchSourceError(f"{self.platform} 浏览器扩展未连接")
+            raise ResearchSourceError(f"{self.platform} 浏览器扩展未连接", "disconnected")
         queue_cls, field, event = _QUEUES[self.platform]
         queue = queue_cls(self.database)
         if isinstance(queue, XhsTaskQueue):
             if queue.cooldown_remaining_seconds():
-                raise ResearchSourceError("小红书正在冷却")
+                raise ResearchSourceError("小红书正在冷却", "cooldown")
             delay = int(queue.runtime_state().get("next_claim_delay_seconds", 0) or 0)
             if delay:
-                raise ResearchSourceError(f"小红书检索间隔尚余 {delay} 秒，请稍后重试")
+                raise ResearchSourceError(f"小红书检索间隔尚余 {delay} 秒，请稍后重试", "cooldown")
         if isinstance(queue, DyTaskQueue) and queue.discovery_retry_at():
-            raise ResearchSourceError("抖音正在冷却")
+            raise ResearchSourceError("抖音正在冷却", "cooldown")
         payload: dict[str, Any] = {
             "keywords": [query],
             "max_items_per_keyword": limit,
@@ -74,7 +75,7 @@ class ExtensionResearchSearch:
         cfg = getattr(self.config.sources, self.platform)
         task_id = queue.enqueue_with_id("search", payload, daily_budget=cfg.daily_search_budget)
         if not task_id:
-            raise ResearchSourceError(f"{self.platform} 搜索未获队列额度")
+            raise ResearchSourceError(f"{self.platform} 搜索未获队列额度", "rate_limited")
         try:
             if self.hub:
                 await self.hub.publish({"type": event, "source": "chat_research"})
@@ -84,19 +85,25 @@ class ExtensionResearchSearch:
                     raise ResearchSourceError(f"{self.platform} 扩展任务不存在")
                 if task["status"] == "failed":
                     reason = str(parse_task_result(task["result_json"]).get("error", ""))
+                    code = "unavailable"
                     if reason.endswith("login_required"):
+                        code = "login_required"
                         detail = "平台要求登录"
                     elif reason.endswith("access_blocked"):
+                        code = "access_blocked"
                         detail = "站点拦截了当前访问"
                     elif reason in {"captcha_required", "verification_required"}:
+                        code = "verification_required"
                         detail = "平台要求人工验证"
                     elif reason == "xhs_empty_result":
+                        code = "unconfirmed"
                         detail = "搜索页未返回可核验的笔记"
                     elif reason == "sendMessage_failed":
+                        code = "disconnected"
                         detail = "扩展未能连接到平台页面"
                     else:
                         detail = "扩展搜索失败"
-                    raise ResearchSourceError(f"{self.platform} {detail}")
+                    raise ResearchSourceError(f"{self.platform} {detail}", code)
                 if task["status"] == "completed":
                     result = parse_task_result(task["result_json"])
                     break

@@ -101,13 +101,22 @@ _PLATFORM_NAMES = {
     "zhihu": "知乎",
     "weibo": "微博",
     "youtube": "油管",
-    "twitter": "推特",
+    "twitter": r"推特|(?<![A-Za-z0-9])X(?![A-Za-z0-9]|\s*\d)",
+    "linuxdo": "L站",
 }
 _STORES = {"京东": "jd.com", "天猫": "tmall.com", "淘宝": "taobao.com"}
 
 
 def named_platforms(text: str) -> tuple[str, ...]:
     """Return supported source names in the order the user requested them."""
+    # Quoted keywords are data. Searching for “GitHub” on Bilibili must
+    # not implicitly add GitHub as a destination.
+    text = re.sub(
+        r'(?:搜索|搜一下|检索|关键词|search for)\s*[：:]?\s*[「“"]([^」”"\n]+)[」”"]',
+        " ",
+        text,
+        flags=re.I,
+    )
     found = []
     for rule in SOURCE_FAMILY_RULES:
         aliases = [re.escape(alias) for alias in rule.platform_aliases if len(alias) > 2]

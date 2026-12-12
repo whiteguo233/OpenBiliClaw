@@ -185,6 +185,16 @@ class _NormalizedToolCall:
     arguments_raw: str
 
 
+def _call_event(call: _NormalizedToolCall, step: int) -> AgentEvent:
+    return AgentEvent(
+        type="tool_call",
+        step=step,
+        tool_name=call.name,
+        arguments=call.arguments,
+        summary=_summarize_tool_call(call.name, call.arguments),
+    )
+
+
 class AgentLoop:
     """Bounded multi-hop tool-calling loop."""
 
@@ -302,10 +312,12 @@ class AgentLoop:
         while step < self._max_steps:
             step += 1
             terminal: list[LLMResponse] = []
-            scheduled = research.next_action()
+            scheduled = research.next_batch(self._max_steps - step + 1)
             if scheduled:
-                name, arguments = scheduled
-                calls = [_NormalizedToolCall(f"research_{step}", name, arguments, "")]
+                calls = [
+                    _NormalizedToolCall(f"research_{step + i}", name, arguments, "")
+                    for i, (name, arguments) in enumerate(scheduled)
+                ]
                 text = ""
                 reasoning = ""
             else:
@@ -400,15 +412,27 @@ class AgentLoop:
             messages.append(self._assistant_message(text, calls, reasoning))
             only_reads = True
             read_results: list[str] = []
-            for call in calls:
-                summary = _summarize_tool_call(call.name, call.arguments)
-                yield AgentEvent(
-                    type="tool_call",
-                    step=step,
-                    tool_name=call.name,
-                    arguments=call.arguments,
-                    summary=summary,
-                )
+            # Only independent automatic read-only searches can run together.
+            # Use distinct step IDs so live and replayed events pair with the
+            # right channel even when several calls have the same tool name.
+            parallel = len(scheduled) > 1
+            if parallel:
+                for i, call in enumerate(calls):
+                    yield _call_event(call, step + i)
+                message_token = tool_user_message.set(user_message)
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        pending = [
+                            group.create_task(research.dispatch(c.name, c.arguments)) for c in calls
+                        ]
+                finally:
+                    tool_user_message.reset(message_token)
+            for i, call in enumerate(calls):
+                if parallel:
+                    if i:
+                        step += 1
+                else:
+                    yield _call_event(call, step)
                 tool = registry.get(call.name)
                 if tool is not None:
                     # An attempt (including a validation error or an approval
@@ -437,6 +461,7 @@ class AgentLoop:
                         )
                         continue
                     content = ""
+                    summary = _summarize_tool_call(call.name, call.arguments)
                     try:
                         if tool.approval_summary is not None:
                             resolved_summary = tool.approval_summary(dict(call.arguments))
@@ -493,11 +518,14 @@ class AgentLoop:
                         }
                     )
                     continue
-                message_token = tool_user_message.set(user_message)
-                try:
-                    result = await research.dispatch(call.name, call.arguments)
-                finally:
-                    tool_user_message.reset(message_token)
+                if parallel:
+                    result = pending[i].result()
+                else:
+                    message_token = tool_user_message.set(user_message)
+                    try:
+                        result = await research.dispatch(call.name, call.arguments)
+                    finally:
+                        tool_user_message.reset(message_token)
                 ordered_titles = research.observe(call.name, call.arguments, result)
                 only_reads = only_reads and result.ok
                 read_results.append(hashlib.sha256(result.content.encode()).hexdigest())
@@ -515,6 +543,7 @@ class AgentLoop:
                     tool_name=call.name,
                     text=content,
                     ok=result.ok,
+                    summary=research.channels.summary(call.name, call.arguments),
                     truncated=truncated,
                 )
                 if ordered_titles:

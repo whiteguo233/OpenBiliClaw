@@ -1373,10 +1373,15 @@ class TiktokPlatformSearchBackend:
     def cooldown_remaining(self) -> float:
         return _backend_cooldown_remaining(self._client)
 
+    @property
+    def search_surface(self) -> str:
+        """Guest searches cover a hashtag, not the full keyword index."""
+        return "keyword" if getattr(self._client, "search_available", False) else "hashtag"
+
     async def search(self, query: str, *, limit: int, pages: int = 1) -> list[ExaPreviewItem]:
         count = max(1, int(limit))
         rows: list[Any] | None
-        if bool(getattr(self._client, "search_available", False)):
+        if self.search_surface == "keyword":
             search = getattr(self._client, "search_videos", None)
             if not callable(search):
                 return []

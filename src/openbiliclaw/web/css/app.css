@@ -3105,6 +3105,25 @@ body.auth-locked #tab-bar {
   color: var(--text-secondary);
 }
 
+.agent-channels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15em), 1fr));
+  gap: 4px 10px;
+  margin: 8px 0;
+  padding: 0 .5em;
+  font-size: 12px;
+  line-height: 1.55;
+  list-style: none;
+}
+.agent-channels li {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  padding: 3px 0;
+  overflow-wrap: anywhere;
+}
+.agent-channels strong { flex: 0 0 4.8em; }
+.agent-channels span { opacity: .85; }
 .agent-sources {
   margin: 6px 0 10px;
   padding-inline: 1.8em .8em;

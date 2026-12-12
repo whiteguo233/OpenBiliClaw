@@ -23,6 +23,8 @@ V2EX 已接入公开 discovery、可选 PAT、浏览器只读 bootstrap 和 guid
 
 官方协议依据：[V2EX API 2.0](https://global.v2ex.com/help/api) 和 [V2EX 官方 RSS / JSON Feed](https://blog.v2ex.com/rss/)。
 
+聊天搜索只覆盖最新和热门主题。搜索页无匹配不代表全站无匹配。可单独为聊天选择匿名网络连接，后台发现、账户验证与 PAT 连接保持原路由。
+
 ## 来源契约
 
 | 字段 | 约定 |
@@ -96,6 +98,7 @@ enabled = false
 username = ""
 access_token = ""
 token_env = "OPENBILICLAW_V2EX_TOKEN"
+chat_use_network = false
 source_modes = ["search", "node", "tab", "hot", "latest"]
 tab_modes = ["tech", "creative", "qna"]
 node_allowlist = []
@@ -161,6 +164,7 @@ openbiliclaw init --yes-v2ex
 
 | API | 说明 |
 |---|---|
+| `V2EXClient.public_network_reader()` | 懒创建独立、无 PAT 的公开读取连接，按应用网络设置访问，父客户端关闭时一起释放。 |
 | `V2EXClient` | 只读 HTTP client，负责匿名 API / Feed / API 2.0、解码后响应上限、gzip 头归一、限流和错误归一化 |
 | `V2EXPage` | 统一的分页 / Feed 行容器 |
 | `V2EXAPIError` | `unauthorized`、`rate_limited`、`not_found`、`schema_changed` 等稳定错误 |

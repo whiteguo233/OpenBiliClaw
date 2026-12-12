@@ -827,6 +827,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 | 本轮修复 | 行为 |
 |---|---|
+| TikTok 话题边界 | 聊天检索可识别访客话题结果，避免将空话题推断为全站零命中。 |
 | 通用网页稳定身份 | LLM 简称 ID 不用于通用网页去重；有有效链接时使用规范化完整 URL。 |
 
 | 任务 | 状态 | 说明 |
@@ -928,6 +929,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 推荐预热只在安全成功条件下写完成状态，便于下一轮重试失败的 source / sprite / embedding。
 
 ## 公开 API
+
+`TiktokPlatformSearchBackend.search_surface` 说明实际搜索面，返回 `keyword` 或 `hashtag`。聊天工具据此标注检索覆盖。
 
 `sources.platforms.SourceFamilyRule` 的 `routed_by_network_mode` 表示后端 HTTP 是否消费统一网络模式；`requires_overseas_network` 单独声明地域要求。公开 Web 前者为 true、后者为 false，不能据此将所有动态站点标为海外，也不能改变 Ego 宿主的网络设置。
 

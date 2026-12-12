@@ -184,6 +184,10 @@ class PurchaseResearch:
         self._catalog_reads = 0
         self._store_searches: set[str] = set()
         self._subject = ""
+        self._backup_platforms: deque[str] = deque()
+        self._office_display = bool(
+            re.search("显示器", request) and re.search("办公|表格|文档|编程|写代码", request)
+        )
         self.minimum, self.maximum = Decimal(0), Decimal("Infinity")
         self.currency = next(
             (
@@ -230,11 +234,11 @@ class PurchaseResearch:
                 ):
                     self.budget_known = False
 
-    def start(self, request: str, platforms: list[str]) -> None:
-        """For an explicit cross-platform purchase, start with a public product noun only."""
+    def start(self, request: str, platforms: list[str], *, explicit: bool = False) -> None:
+        """Start bounded buying tasks with only the public product noun and price range."""
         if (
-            not platforms
-            or not self.web_allowed
+            (not self.web_allowed and not (explicit and self.scope.platforms))
+            or re.search(r"不要搜|不要查|别搜|别查|禁止搜|无需搜", request)
             or not self.budget_known
             or not self.maximum.is_finite()
             or extract_urls(request)
@@ -242,7 +246,8 @@ class PurchaseResearch:
             return
         # No raw user sentence, notes, URL parameters or prior history in scheduled searches.
         match = re.search(
-            r"买(?:一[台个款部双套副])?([\u4e00-\u9fff]{2,8})(?=[，。！？、,\s]|$)", request
+            r"买(?:一[台个款部双套副])?([\u4e00-\u9fff]{2,8}?)(?:的话)?(?=[，。！？、,\s]|$)",
+            request,
         )
         if not match or self.currency != "CNY":
             return
@@ -250,13 +255,19 @@ class PurchaseResearch:
         if re.search(r"我的|我们|公司|联系|地址|号码|账号|订单|(?:预算|价格|价位)", self._subject):
             self._subject = ""
             return
-        for platform in platforms[:2]:
+        if not explicit:
+            self._backup_platforms.extend(platforms[2:4])
+        for platform in platforms if explicit else platforms[:2]:
+            if not self.scope.permits("search_platform_content", {"platform": platform}):
+                continue
             self.pending.append(
                 (
                     "search_platform_content",
                     {"query": self._subject + " 评测", "platform": platform, "limit": 3},
                 )
             )
+        if not self.web_allowed:
+            return
         self._discovery_search_queued = True
         self.pending.append(
             (
@@ -268,6 +279,19 @@ class PurchaseResearch:
                 },
             )
         )
+
+    def _replace_unavailable_platform(self) -> None:
+        if self._backup_platforms:
+            self.pending.appendleft(
+                (
+                    "search_platform_content",
+                    {
+                        "platform": self._backup_platforms.popleft(),
+                        "query": self._subject + " 评测",
+                        "limit": 3,
+                    },
+                )
+            )
 
     def _catalog(self, data: dict[str, Any]) -> None:
         """Only follow a bounded selection of public, same-origin catalogue links."""
@@ -328,6 +352,8 @@ class PurchaseResearch:
                 self.pending.append(("search_web", {"query": query, "limit": 4}))
                 self._discovery_search_queued = True
         if not ok:
+            if name == "search_platform_content":
+                self._replace_unavailable_platform()
             try:
                 host = urlsplit(url).hostname if url.startswith(("https://", "http://")) else None
             except ValueError:
@@ -384,6 +410,8 @@ class PurchaseResearch:
         # Allocate reads across searches instead of exhausting the budget on one platform.
         batch = 2 if name == "search_web" else 1
         items = data.get("results", data.get("items"))
+        if name == "search_platform_content" and not items:
+            self._replace_unavailable_platform()
         if not isinstance(items, list):
             return
         if name == "search_web" and self._subject and not self._store_searches:
@@ -850,6 +878,52 @@ class PurchaseResearch:
             )
         return "\n\n".join(parts)
 
+    def _review_excerpt(self, product: str, store: str) -> str:
+        """Keep a concrete same-variant observation, without certifying a recommendation."""
+        parts = re.split(r"\s+[-–—]\s+", product)
+        brand = parts[0].split()[0] if parts[0].strip() else ""
+        sku = parts[-1].strip()
+        if not (
+            re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{1,30}", brand)
+            and re.fullmatch(r"[A-Za-z0-9-]{5,28}", sku)
+            and re.search(r"\d", sku)
+            and re.search("[A-Za-z]", sku)
+        ):
+            return ""
+        for url, pages in self.pages.items():
+            if _site(url) == _site(store) or any(row.get("offers") for row in pages):
+                continue
+            for page in pages:
+                title = str(page.get("title", ""))
+                if (
+                    page.get("material") not in {"web_text", "body", "subtitles"}
+                    or not re.search(r"\breview\b|评测|实测", title, re.I)
+                    or not re.search(rf"\b{re.escape(brand)}\b", title, re.I)
+                    or not _identity(title, sku)
+                    or re.search(
+                        r"横评|对比|合集|赞助|广告|\b(?:vs|roundup|sponsored|comparison)\b",
+                        title,
+                        re.I,
+                    )
+                ):
+                    continue
+                for sentence in re.split(r"\n|(?<=[。！？])|(?<=\.)\s+", page["content"]):
+                    excerpt = sentence.strip()
+                    if (
+                        12 <= len(excerpt) <= 105
+                        and not re.search(r"[<>\[\]\x60*]|https?://|[$¥￥]", excerpt)
+                        and not re.search(r"\b[A-Za-z]+\d{2,}[A-Za-z0-9-]*\b", excerpt)
+                        and re.search(
+                            r"测得|实测|文字清晰|没有.{0,8}接口|text clarity|measured"
+                            r"|no USB ports?|feels? .{0,20}responsive",
+                            excerpt,
+                            re.I,
+                        )
+                        and self._quote(url, excerpt, sku, review=True)
+                    ):
+                        return f"。[{_site(url)} 评测]({url})提到“{excerpt}”"
+        return ""
+
     def _priced_comparison(self) -> str:
         """Give a price-only decision when no grounded synthesis is available."""
         offers: dict[str, tuple[Decimal, str, str, str]] = {}
@@ -877,11 +951,27 @@ class PurchaseResearch:
                 f"比 **{high[1]}** 少 **{high[0] - low[0]} {currency}**。"
             )
         rows = [lead]
+        resolutions = []
         for price, model, url, _ in ranked[:3]:
             spec_url, spec = self._product_spec(model, "")
             details = f"。商品页规格 {spec}" if spec and spec_url == url else ""
-            rows.append(f"- [{model}]({url}) **{price} {currency}**{details}")
-        rows.append("以上按商品页标价比较，尚未核对每款的独立实测，不能据此判断综合体验。")
+            if self._office_display and details:
+                match = re.search(r"(\d{3,5})\s*[xX×]\s*(\d{3,5})", spec)
+                if match:
+                    resolutions.append((int(match[1]), int(match[2]), model, url))
+            review = self._review_excerpt(model, url)
+            rows.append(f"- [{model}]({url}) **{price} {currency}**{details}{review}")
+        if len(resolutions) == len(ranked[:3]) and len(resolutions) > 1:
+            best = max(resolutions)
+            if all(best[0] > r[0] and best[1] > r[1] for r in resolutions if r != best):
+                rows.insert(
+                    0,
+                    f"办公时如果更看重同一缩放比例下能显示的内容，我会选 [{best[2]}]({best[3]})。"
+                    f"商品页标明 {best[0]} × {best[1]}，横纵像素数都高于其余列出的候选。",
+                )
+        rows.append(
+            "以上按商品页标价和已核实的规格比较，尚未核对每款的独立实测，不能据此判断综合体验。"
+        )
         return "\n\n".join(rows)
 
     def _unsubmitted(self) -> str:

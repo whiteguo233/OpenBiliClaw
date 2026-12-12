@@ -106,3 +106,25 @@ test("desktop, mobile and popup show the same opened material and gaps on replay
   assert.equal(shared.researchProgress([{ items: [{ name: "read_memory" }] }]), null);
   assert.equal(shared.researchResultDetail("search_web", '{"results":[{},{}]}', true), " · 本批 2 条");
 });
+
+
+test("concurrent source results stay on their steps and are readable after reload", () => {
+  const shared = globalThis.OpenBiliClawAgentChat;
+  const name = "search_platform_content";
+  const events = [
+    {type: "tool_call", tool_name: name, step: 1, arguments: {platform: "zhihu"}},
+    {type: "tool_call", tool_name: name, step: 2, arguments: {platform: "v2ex"}},
+    {type: "tool_result", tool_name: name, step: 2, ok: true, text: '{"items":[]}',summary: "v2ex · 本批未找到匹配 · 只查了最新和热门主题"},
+    {type: "tool_result", tool_name: name, step: 1, ok: false, text: "失败",summary: "zhihu · 需要登录 <test>"},
+    {type: "final", text: "回答"},
+  ];
+  const run = shared.agentRunFromEvents(events);
+  assert.match(run.steps[0].items[0].resultSummary, /zhihu/);
+  assert.match(shared.researchProgress(run.steps).summary, /2 个来源/);
+  for (const html of [desktopCore.agentProcessMarkup(desktopCore.buildAgentProcess(events)),
+    shared.renderAgentRunMarkup(run, { compact: true })]) {
+    assert.match(html, /知乎<\/strong><span>需要登录 &lt;test&gt;/);
+    assert.match(html, /V2EX<\/strong><span>本批未找到匹配，只查了最新和热门主题/);
+    assert.doesNotMatch(html, /<test>/);
+  }
+});

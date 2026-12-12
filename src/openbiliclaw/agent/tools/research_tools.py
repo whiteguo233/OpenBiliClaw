@@ -95,12 +95,16 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     backend = next((b for b in ctx.research_backends if b.platform == platform), None)
     if backend is None:
         if platform == "instagram":
-            raise ValueError("Instagram 当前只支持话题和作者发现，未提供关键词搜索")
+            raise ResearchSourceError(
+                "Instagram 当前只支持话题和作者发现，未提供关键词搜索", "unsupported"
+            )
         twitter = getattr(getattr(ctx.config, "sources", None), "twitter", None)
         if platform == "twitter" and getattr(twitter, "enabled", False):
-            raise ValueError("X 关键词搜索需要可用的站点登录连接")
+            raise ResearchSourceError("X 关键词搜索需要可用的站点登录连接", "login_required")
         available = "、".join(b.platform for b in ctx.research_backends) or "无"
-        raise ValueError(f"平台未启用或没有可用搜索连接；当前可查：{available}")
+        raise ResearchSourceError(
+            f"平台未启用或没有可用搜索连接；当前可查：{available}", "disabled"
+        )
     query = args["query"].strip()
     if not query or len(query) > 500:
         raise ValueError("搜索词需为 1–500 字符")
@@ -126,16 +130,21 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
                 pool_limit = max(5, limit)
             outcome = await search_platform_backend(backend, search_query, limit=pool_limit)
     except TimeoutError:
-        raise ValueError(f"{platform} 搜索超时，未取得完整结果") from None
+        raise ResearchSourceError(f"{platform} 搜索超时，未取得完整结果", "timeout") from None
     except Exception as exc:
         # HTTP errors can contain signed URLs, API keys or request headers.
         from openbiliclaw.sources.x_client import XMissingCookieError
 
         if isinstance(exc, XMissingCookieError):
-            raise ValueError("X 关键词搜索需要可用的站点登录连接") from None
+            raise ResearchSourceError(
+                "X 关键词搜索需要可用的站点登录连接", "login_required"
+            ) from None
         if isinstance(exc, ResearchSourceError):
             raise
-        raise ValueError(f"{platform} 搜索不可用（{type(exc).__name__}）") from None
+        code = str(getattr(exc, "code", ""))
+        if code in {"timeout", "network_error", "rate_limited", "unauthorized"}:
+            raise ResearchSourceError(f"{platform} 搜索不可用（{code}）", code) from None
+        raise ResearchSourceError(f"{platform} 搜索不可用（{type(exc).__name__}）") from None
     candidates = outcome.items
     if repository_name:
         candidates = tuple(
@@ -170,7 +179,22 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         "degraded": outcome.degraded,
         "affirmative_empty": outcome.affirmative_empty,
         "terminal_evidence": outcome.terminal_evidence,
+        **(
+            {
+                "coverage": "仅在最新和热门主题中筛选，不代表站内全文搜索",
+                "scope_complete": False,
+                "affirmative_empty": False,
+            }
+            if platform == "v2ex"
+            else {}
+        ),
     }
+    if getattr(backend, "search_surface", "") == "hashtag":
+        result.update(
+            coverage="仅查相关话题标签，非站内关键词搜索",
+            scope_complete=False,
+            affirmative_empty=False,
+        )
     if repository_name and not candidates:
         result.update(
             scope_complete=False,
@@ -188,6 +212,10 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
 
 class ResearchSourceError(ValueError):
     """A source availability message that is safe to present to chat."""
+
+    def __init__(self, message: str, code: str = "unavailable") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _passage(result: dict[str, Any], text: str, offset: int, more: bool, budget: int) -> str:
@@ -335,6 +363,10 @@ async def _platform_document(
     ctx: AgentToolContext, host: str, path: str
 ) -> tuple[str, str, str] | None:
     """Resolve known public work URLs via their configured platform connection."""
+    if host in {"www.tiktok.com", "tiktok.com"}:
+        from .tiktok_reading import tiktok_document
+
+        return await tiktok_document(path)
     if host == "github.com" and ctx.research_github:
         repo = re.fullmatch(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?", path)
         if repo:
@@ -401,6 +433,9 @@ def build_research_tools(ctx: AgentToolContext) -> list[Tool]:
                 "platform",
             ),
             source_platforms=enabled,
+            extension_platforms=frozenset(
+                b.platform for b in ctx.research_backends if getattr(b, "uses_extension", False)
+            ),
         ),
         Tool(
             "read_content",

@@ -6,7 +6,8 @@
 
 | 已实现功能 | 公开接口与行为 |
 | --- | --- |
-| 资料摘要 | `OpenBiliClawAgentChat.researchProgress(steps)` 从工具事件重建检索次数、已读原文、仅概要和失败次数。多段阅读按 URL 和本地或在线身份去重。 |
+| 渠道明细 | `OpenBiliClawAgentChat.researchProgress(steps)` 按搜索结果的 `summary` 汇总不同来源，分列展示可用范围和访问限制。窄屏自动换列。原文清单仍按实际读取去重。旧记录缺少摘要时沿用成功检索次数。 |
+| 资料摘要 | `OpenBiliClawAgentChat.researchProgress(steps)` 从工具事件重建来源数、已读原文、仅概要和失败次数。多段阅读按 URL 和本地或在线身份去重。 |
 | 资料链接 | 展开后显示来源域名、材料类型和标题。只为可解析的 HTTP(S) 地址生成链接，保留逐步过程供复核。历史回放沿用同一逻辑，无需新增接口或迁移历史会话。 |
 
 ## 初始化画像完整性（2026-11-11，待发布）

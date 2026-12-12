@@ -598,3 +598,25 @@ def test_explicit_public_url_read_omits_local_membership_filter():
     assert list(task.pending) == [("read_content", {"url": "https://example.com/"})]
     local = ResearchFollowups("只在本地查看 https://example.com/", "", {"read_content"})
     assert not local.pending
+
+
+@pytest.mark.parametrize(
+    "handle,identifier",
+    [
+        ("coffee", "7083620430933970222"),
+        ("other", "7083620430933970222"),
+        ("coffee", "7083620430933970223"),
+    ],
+)
+def test_tiktok_public_caption_requires_an_exact_work_and_author(handle, identifier):
+    from openbiliclaw.agent.tools.tiktok_reading import _caption
+    from openbiliclaw.agent.tools.web_reading import WebReadingError
+
+    video = {"author": {"uniqueId": "coffee"}, "id": "7083620430933970222", "desc": "研磨手冲"}
+    payload = {"__DEFAULT_SCOPE__": {"webapp.video-detail": {"itemInfo": {"itemStruct": video}}}}
+    markup = '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">' + json.dumps(payload) + "</script>"
+    if handle == "coffee" and identifier == video["id"]:
+        assert _caption(markup, handle, identifier) == "研磨手冲"
+    else:
+        with pytest.raises(WebReadingError):
+            _caption(markup, handle, identifier)

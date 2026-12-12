@@ -96,16 +96,41 @@
     }
   }
 
+  const researchLabels = new Map(Object.entries({
+    bilibili: "B 站", zhihu: "知乎", xiaohongshu: "小红书", douyin: "抖音", weibo: "微博",
+    github: "GitHub", youtube: "YouTube", tiktok: "TikTok", reddit: "Reddit", twitter: "X",
+    linuxdo: "Linux.do", v2ex: "V2EX", bangumi: "Bangumi", instagram: "Instagram",
+  }));
+
+  function channelMarkup(channels) {
+    if (!channels.size) return "";
+    const items = Array.from(channels, ([source, labels]) => {
+      const label = researchLabels.get(source) || source;
+      return '<li><strong>' + escapeHtml(label) + '</strong><span>' +
+        escapeHtml([...labels].join("，")) + '</span></li>';
+    });
+    return '<ul class="agent-channels" aria-label="各来源检索情况">' + items.join("") + '</ul>';
+  }
+
   // Rebuild from real tool events on every surface, including persisted turns.
   function researchProgress(steps) {
     let searches = 0, failed = 0, pending = 0, unknown = 0;
     const docs = new Map();
+    const channels = new Map();
     for (const step of steps) {
       for (const item of step.toolCalls || step.items || []) {
         const name = item.toolName || item.name;
         if (!researchSearch.has(name) && !researchRead.has(name)) continue;
         const status = item.toolName ? (!item.result ? "running" : item.result.ok ? "ok" : "failed") : item.status;
         if (status === "running") { pending++; continue; }
+        const summary = item.toolName ? item.result?.summary : item.resultSummary;
+        if (researchSearch.has(name) && summary) {
+          const [source, ...details] = String(summary).split(" · ");
+          if (details.length) {
+            if (!channels.has(source)) channels.set(source, new Set());
+            for (const detail of details) channels.get(source).add(detail);
+          }
+        }
         if (status !== "ok") { failed++; continue; }
         if (researchSearch.has(name)) { searches++; continue; }
         try {
@@ -128,14 +153,16 @@
     if (!items.length && !searches && !pending && !failed && !unknown) return null;
     const full = items.filter(doc => doc.primary).length;
     const labels = [];
-    if (searches) labels.push("检索 " + searches + " 次");
+    if (channels.size) labels.push(channels.size + " 个来源");
+    else if (searches) labels.push("检索 " + searches + " 次");
     labels.push("已读原文 " + full + " 份");
     if (items.length > full) labels.push("仅概要 " + (items.length - full) + " 份");
     if (failed) labels.push(failed + " 次未成功");
     if (unknown) labels.push(unknown + " 份无法确认");
     if (pending) labels.push("查询中");
     const rows = items.map(doc => '<li>' + escapeHtml(doc.label) + ' · <a target="_blank" rel="noopener noreferrer" href="' + escapeHtml(doc.url) + '">' + escapeHtml(doc.title) + '</a></li>');
-    return { summary: labels.join(" · "), list: rows.length ? '<ul class="agent-sources" aria-label="本轮读取的资料">' + rows.join("") + '</ul>' : "" };
+    const sources = rows.length ? '<ul class="agent-sources" aria-label="本轮读取的资料">' + rows.join("") + '</ul>' : "";
+    return { summary: labels.join(" · "), list: channelMarkup(channels) + sources };
   }
 
   // ── SSE parsing ──────────────────────────────────────────────
@@ -307,6 +334,7 @@
           && candidate.status === "running");
       if (item) {
         item.result = String(data.text || "");
+        item.resultSummary = String(data.summary || "");
         item.truncated = data.truncated === true;
         item.status = data.ok === false ? "failed" : "ok";
       }

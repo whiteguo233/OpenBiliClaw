@@ -2750,13 +2750,23 @@ class RuntimeContext:
             new_chat_approval_store = ApprovalStore(approval_store_path)
         from openbiliclaw.agent.tools.research_sources import chat_platform_backends
 
+        research_v2ex = new_v2ex_client
+        if new_v2ex_client is not None and getattr(v2ex_cfg, "chat_use_network", False):
+            from openbiliclaw.discovery.inspiration_provider import V2EXPlatformSearchBackend
+
+            research_v2ex = new_v2ex_client.public_network_reader()
+            # The inspiration provider keeps the original direct client and PAT.
+            research_native_backends = [
+                V2EXPlatformSearchBackend(research_v2ex) if b.platform == "v2ex" else b
+                for b in research_native_backends
+            ]
         new_agent_tool_context = AgentToolContext(
             research_backends=chat_platform_backends(
                 research_native_backends, new_config, self.database, self.presence, self.event_hub
             ),
             research_github=new_github_client,
             research_bangumi=new_bangumi_client,
-            research_v2ex=new_v2ex_client,
+            research_v2ex=research_v2ex,
             research_bilibili=new_bilibili_client
             if getattr(getattr(new_config.sources, "bilibili", None), "enabled", True)
             else None,

@@ -642,6 +642,8 @@ bootstrap_limit = 300
 # An optional PAT enables API 2.0 member/node/topic calls; it is never used for
 # writes. Browser-login bootstrap/favorites are not part of this backend phase.
 [sources.v2ex]
+# 仅让聊天中的匿名主题搜索及阅读遵循 [network]。不转发账户令牌。
+chat_use_network = false
 enabled = false
 # 扩展在线周期回拉开关。默认 false；需要同时开启 [scheduler] source_incremental_enabled。
 incremental_enabled = false

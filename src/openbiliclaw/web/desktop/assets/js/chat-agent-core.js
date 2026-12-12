@@ -212,6 +212,7 @@
         ) || [...bucket.toolCalls].reverse().find((item) => item.result === null);
       const result = {
         text: text(event.text),
+        summary: text(event.summary),
         ok: event.ok !== false,
         truncated: event.truncated === true,
       };

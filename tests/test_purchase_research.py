@@ -566,3 +566,52 @@ def test_price_only_comparison_does_not_claim_a_winner_or_use_a_conditional_quot
         for t in ["Test M1Q", "Test M0Q", "690 CNY", "3840 x 2160", "1920 x 1080", "独立实测"]
     )
     assert "首选" not in text and "Test M2Q" not in text
+
+
+@pytest.mark.parametrize(
+    "title,show",
+    [
+        ("Acme Monitor Review (H2700X)", True),
+        ("Other Monitor Review (H2700X)", False),
+        ("Acme Monitor Review (H2700X Pro)", False),
+        ("Acme H2700X vs H2700Z Review", False),
+        ("Acme H2700X sponsored review", False),
+    ],
+)
+def test_office_comparison_cites_resolution_and_checks_review_variant(title, show):
+    state = PurchaseResearch(REQUEST + "主要办公和表格。", {"read_content"})
+    for model, price, pixels in [
+        ("Acme Display - H2400X", "1150", "1920 x 1080"),
+        ("Acme Display - H2700X", "1680", "3840 × 2160"),
+    ]:
+        url = f"https://shop.example/{price}"
+        state.pages[url] = [
+            {
+                "url": url,
+                "title": model,
+                "material": "web_text",
+                "content": "分辨率\n" + pixels,
+                "offers": [{"product": model, "price": price, "currency": "CNY"}],
+            }
+        ]
+    review = "https://lab.example/article"
+    state.pages[review] = [
+        {"title": title, "material": "web_text", "content": "No USB ports. Extra unrelated text."}
+    ]
+    text = state.partial()
+    assert "同一缩放比例" in text and "530 CNY" in text and "尚未核对每款" in text
+    assert ("No USB ports." in text) == show and (review in text) == show
+    assert not state.confirmed
+
+
+def test_budgeted_purchase_replaces_failed_platform_without_expanding_an_explicit_scope():
+    for explicit in [False, True]:
+        state = PurchaseResearch(REQUEST, {"read_content", "search_platform_content", "search_web"})
+        state.start(REQUEST, ["bilibili", "zhihu", "v2ex", "youtube"], explicit=explicit)
+        start = [state.next_action(), state.next_action()]
+        assert start[0][1]["platform"] == "bilibili"
+        state.observe("search_platform_content", start[0][1], "", False)
+        state.observe("search_platform_content", start[1][1], '{"items":[]}', True)
+        assert sorted(
+            a["platform"] for n, a in state.pending if n == "search_platform_content"
+        ) == ["v2ex", "youtube"]

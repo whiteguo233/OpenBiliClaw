@@ -129,7 +129,14 @@ async def test_previews_and_fabricated_links_cannot_be_promoted(kind):
         Model(bad, bad), [Tool("read_content", "", lambda a: document(a["url"], kind))]
     )
     assert not any("未验证的推断" in e.text or "made.up" in e.text for e in events)
-    assert "仅标题" in events[-1].text
+    expected = {
+        "description": "仅简介",
+        "metadata": "仅元数据",
+        "title": "仅标题",
+        "search_preview": "仅搜索摘要",
+    }
+    assert expected[kind] in events[-1].text
+    assert "已读原文" not in events[-1].text
     assert A in events[-1].text and B in events[-1].text
 
 
@@ -390,3 +397,235 @@ async def test_compare_stored_and_live_snapshot_bound_to_one_url(online, expecte
     answer = f"两份摘录见 [链接]({A})。"
     checked = await run(Model(LLMResponse(content=answer)), tools, question)
     assert checked[-1].text == answer
+
+
+async def test_parallel_search_pairs_results_and_rotates_sources_before_second_reads():
+    import asyncio
+
+    active = peak = 0
+    calls = []
+    opened = []
+    ready = asyncio.Event()
+    hosts = {
+        "github": "github.com",
+        "v2ex": "v2ex.com",
+        "bilibili": "www.bilibili.com",
+        "zhihu": "www.zhihu.com",
+        "bangumi": "bgm.tv",
+    }
+
+    async def search(args):
+        nonlocal active, peak
+        source = args["platform"]
+        calls.append(source)
+        active += 1
+        peak = max(peak, active)
+        if active == 3:
+            ready.set()
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            a, b = [f"https://{hosts[source]}/{n}" for n in (1, 2)]
+            return json.dumps({"items": [{"url": a}, {"url": a}, {"url": b}]})
+        finally:
+            active -= 1
+
+    def read(args):
+        opened.append(args["url"])
+        return document(args["url"])
+
+    events = await run(
+        Model(LLMProviderError("down")),
+        [Tool("search_platform_content", "", search), Tool("read_content", "", read)],
+        "请在 GitHub、V2EX、B站、知乎和 Bangumi 搜索「Python」，跨平台比较",
+        limit=20,
+    )
+    assert peak == 3
+    assert calls == list(hosts)
+    assert opened[:5] == [f"https://{host}/1" for host in hosts.values()]
+    assert len(opened) == len(set(opened)) == 7
+    for i, source in enumerate(hosts, 1):
+        step = [e for e in events if e.step == i]
+        assert [e.type for e in step] == ["tool_call", "tool_result"]
+        assert step[0].arguments["platform"] == source
+        assert step[1].to_dict()["summary"].startswith(source)
+
+
+async def test_budget_and_cancellation_cover_all_inflight_searches():
+    import asyncio
+
+    started = asyncio.Event()
+    running = set()
+    released = set()
+
+    async def wait(args):
+        platform = args["platform"]
+        running.add(platform)
+        if len(running) == 2:
+            started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.add(platform)
+
+    task = asyncio.create_task(
+        run(
+            Model(),
+            [Tool("search_platform_content", "", wait), Tool("read_content", "", lambda _: "")],
+            "在 GitHub、V2EX、B站搜索「AI」，跨平台比较",
+            limit=2,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert running == released == {"github", "v2ex"}
+
+
+async def test_channel_recovery_and_safe_diagnostics_after_initial_failure():
+    from openbiliclaw.agent.tools.research_tools import ResearchSourceError
+
+    seen = []
+
+    def search(args):
+        platform = args["platform"]
+        seen.append(platform)
+        if platform == "zhihu":
+            raise ResearchSourceError("must-not-echo", "login_required")
+        if platform == "v2ex":
+            return json.dumps({"items": [], "coverage": "latest_hot"})
+        if platform == "bilibili":
+            return json.dumps({"items": [], "degraded": True, "terminal_evidence": "cooldown"})
+        return json.dumps({"items": [{"url": A}]})
+
+    events = await run(
+        Model(
+            call("search_platform_content", platform="zhihu", query="fastapi"),
+            LLMProviderError("down"),
+        ),
+        [
+            Tool("search_platform_content", "", search),
+            Tool("read_content", "", lambda _: document(A)),
+        ],
+        "跨平台对比知乎、GitHub、V2EX、B站的资料",
+    )
+    assert seen == ["zhihu", "github", "v2ex", "bilibili"]
+    answer = events[-1].text
+    assert all(x in answer for x in ["需要登录", "最新和热门主题", "本批未找到匹配", "正在冷却", A])
+    assert "must-not-echo" not in answer
+
+
+def test_destinations_do_not_come_from_quoted_keywords():
+    scope = source_scope("只在 X 和 L站搜索「GitHub」，跨平台比较")
+    assert scope.platforms == ("twitter", "linuxdo")
+    assert scope.permits("search_platform_content", {"platform": "x"})
+    assert not scope.permits("search_platform_content", {"platform": "github"})
+    assert not scope.permits("search_web", {})
+    assert source_scope("只用“知乎”搜索「B站」").platforms == ("zhihu",)
+
+
+async def test_ordinary_budget_question_starts_with_public_terms_and_web_only_is_supported():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    request = "我想买一台显示器，预算1000到2000元，推荐哪款？附言：公司代码789。"
+    for available in [(), ("v2ex", "bilibili")]:
+        registry = ToolRegistry(
+            [
+                Tool("search_platform_content", "", lambda _: "", source_platforms=available),
+                Tool("search_web", "", lambda _: ""),
+                Tool("read_content", "", lambda _: ""),
+            ]
+        )
+        turn = ResearchTurn(request, registry)
+        actions = turn.next_batch(3)
+        assert {a.get("platform") for _, a in actions} == {None, *available}
+        assert actions[-1][0] == "search_web"
+        assert all("显示器" in a["query"] and "789" not in a["query"] for _, a in actions)
+        assert not ResearchTurn("不要联网，" + request, registry).next_batch(3)
+
+
+async def test_explicit_all_uses_registered_channels_and_never_exports_local_only_keyword():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    platform = Tool(
+        "search_platform_content",
+        "",
+        lambda _: "{}",
+        source_platforms=("bilibili", "github", "v2ex"),
+    )
+    tools = ToolRegistry(
+        [
+            platform,
+            Tool("search_web", "", lambda _: "{}"),
+            Tool("read_content", "", lambda _: "{}"),
+            Tool("search_local_content", "", lambda _: "{}"),
+        ]
+    )
+    request = "全平台搜索「FastAPI」，对比入门资料"
+    state = ResearchTurn(request, tools)
+    assert [a["platform"] for n, a in state.next_batch(4)] == list(platform.source_platforms)
+    assert state.next_action()[0] == "search_web"
+    scoped = ResearchTurn("不要联网，" + request, tools)
+    assert [a[0] for a in scoped.next_batch(4)] == ["search_local_content"]
+    assert not scoped.next_action()
+    only = ResearchTurn("只看B站，我想买显示器，预算1000到2000元，推荐哪款？", tools)
+    assert only.next_action()[1]["platform"] == "bilibili"
+    assert only.next_action() is None
+
+
+async def test_repeated_login_required_does_not_poll_extension_again_and_new_turn_can_retry():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools.research_tools import ResearchSourceError
+
+    send_count = 0
+
+    def search(args):
+        nonlocal send_count
+        send_count += 1
+        raise ResearchSourceError("登录", "login_required")
+
+    name = "search_platform_content"
+    tools = ToolRegistry([Tool(name, "", search), Tool("read_content", "", lambda _: "")])
+    for i in range(2):
+        state = ResearchTurn("在知乎跨平台比较", tools)
+        args = {"platform": "zhihu", "query": "Python"}
+        state.observe(name, args, await state.dispatch(name, args))
+        blocked = await state.dispatch(name, dict(args, query="Go"))
+        assert not blocked.ok and blocked.reason == "login_required"
+        assert send_count == i + 1
+
+
+def test_shared_extension_worker_never_receives_competing_searches():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    platforms = ("github", "zhihu", "reddit", "linuxdo")
+    registry = ToolRegistry(
+        [
+            Tool(
+                "search_platform_content",
+                "",
+                lambda _: "",
+                source_platforms=platforms,
+                extension_platforms=frozenset({"zhihu", "reddit", "linuxdo"}),
+            ),
+            Tool("read_content", "", lambda _: ""),
+        ]
+    )
+    turn = ResearchTurn("全平台搜索「编程」，交叉核对", registry)
+    batches = [[a["platform"] for _, a in turn.next_batch(10)] for _ in range(3)]
+    assert batches == [["github", "zhihu"], ["reddit"], ["linuxdo"]]
+
+
+def test_repair_guide_lists_only_primary_material_and_never_copies_tool_text():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools.registry import ToolResult
+
+    registry = ToolRegistry([Tool("read_content", "", lambda _: "")])
+    state = ResearchTurn("跨平台比较这些原文", registry)
+    for url, kind in [(A, "readme"), (B, "body"), ("https://example.com/", "description")]:
+        state.observe("read_content", {"url": url}, ToolResult(True, document(url, kind)))
+    _, guide = state.finish("没有引用的回答")
+    assert A in guide and B in guide
+    assert "有原文内容" not in guide and "example.com" not in guide
+    text = f"[项目]({A})和[讨论]({B})"
+    assert state.finish(text) == (text, "")
