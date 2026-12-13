@@ -8922,9 +8922,9 @@ def create_app(
         ``mid`` proves the fish is not the owner's own account; ``cookie`` is
         compared with the fish's; ``uname`` is the exact text the owner
         notification has to mention (B站 resolves ``@昵称`` from the comment
-        text, so a stale nickname would silently drop the mention). A stale
-        answer is harmless, and a 10-minute cache keeps the status endpoint
-        from doing a nav call on every poll.
+        text, so a stale nickname would silently drop the mention). The
+        cache must not survive a switch of the main account, lab owner, or
+        active data directory.
 
         When the owner's cookie is dead, the lab config's ``owner_mid`` is the
         fallback reference: it keeps the isolation check and DM targeting
@@ -8938,13 +8938,17 @@ def create_app(
 
         cached = getattr(app.state, "fish_main_account_cache", None)
         now = _time.monotonic()
-        if isinstance(cached, tuple) and now - float(cached[0]) < 600:
-            return int(cached[1]), str(cached[2]), str(cached[3])
         cfg = _pin_active_runtime_config(load_config())
         cookie = resolve_runtime_cookie(
             data_dir=cfg.data_path,
             configured_cookie=str(getattr(cfg.bilibili, "cookie", "") or ""),
         )
+        from openbiliclaw.fish.config import load_fish_config
+
+        lab = load_fish_config(cfg.data_path)
+        cache_key = (str(cfg.data_path), cookie, lab.owner_mid)
+        if isinstance(cached, tuple) and cached[1] == cache_key and now - float(cached[0]) < 600:
+            return int(cached[2]), cookie, str(cached[3])
         mid = 0
         uname = ""
         if cookie:
@@ -8962,14 +8966,14 @@ def create_app(
                 uname = ""
             finally:
                 await client.close()
-        if mid <= 0:
-            from openbiliclaw.fish.config import load_fish_config
-
-            lab = load_fish_config(cfg.data_path)
-            if int(lab.owner_mid) > 0:
-                mid = int(lab.owner_mid)
-                uname = await _owner_name_for_mid(mid) or uname
-        app.state.fish_main_account_cache = (now, mid, cookie, uname)
+        if mid <= 0 and lab.owner_mid > 0:
+            mid = lab.owner_mid
+            if lab.notify_owner and not lab.owner_name:
+                uname = await _owner_name_for_mid(mid)
+        # Only cache a confirmed identity. A failed probe must not pin a
+        # temporary fallback after the main account starts working again.
+        elif mid > 0:
+            app.state.fish_main_account_cache = (now, cache_key, mid, uname)
         return mid, cookie, uname
 
     async def _owner_name_for_mid(mid: int) -> str:
@@ -8995,26 +8999,19 @@ def create_app(
         from openbiliclaw.fish.store import FishStore
 
         llm = getattr(ctx, "llm_service", None)
-        signature = (str(data_dir), id(llm))
+        proxy = _fish_bilibili_proxy()
+        signature = (str(data_dir), id(llm), proxy)
         cached = getattr(app.state, "fish_engine_cache", None)
         if isinstance(cached, tuple) and cached[0] == signature:
             return cached[1]
 
         async def _candidates(limit: int) -> list[Any]:
-            try:
-                # Reuse the existing ranked pool verbatim: the main pipeline
-                # already decided what is worth visiting. ``exclude_processed``
-                # drops rows the owner already liked / disliked / dismissed /
-                # commented on, so the fish does not walk into places the owner
-                # has already reacted to. The fish's *own* history never touches
-                # these rows — it lives in ``fish/ledger.jsonl``.
-                return recommendation_pool_seeds(ctx.database, limit)
-            except Exception:  # noqa: BLE001 - empty pool is a normal state
-                return []
+            # Preserve actual read errors; an unavailable DB is not an empty pool.
+            return recommendation_pool_seeds(ctx.database, limit)
 
         engine = BlueFishEngine(
             data_dir=data_dir,
-            account=FishAccount(data_dir),
+            account=FishAccount(data_dir, proxy=proxy),
             store=FishStore(data_dir),
             llm=llm,
             candidate_provider=_candidates,
@@ -9023,6 +9020,11 @@ def create_app(
                 proxy=_fish_bilibili_proxy(),
             ),
             main_account_provider=_fish_main_account,
+            runtime_current=lambda: (
+                getattr(ctx, "llm_service", None) is llm
+                and _fish_data_dir() == data_dir
+                and _fish_bilibili_proxy() == proxy
+            ),
             # Plans are written by the comment-thread discovery route into the
             # same ``fish/`` directory; consuming one here skips a second
             # comment fetch and acts in the same round that discovered it.
@@ -9069,19 +9071,12 @@ def create_app(
         denied = _bilibili_credential_gate(request)
         if denied is not None:
             return denied
-        from openbiliclaw.fish.config import (
-            FishConfig,
-            load_fish_config,
-            save_fish_config,
-        )
+        from openbiliclaw.fish.config import patch_fish_config
 
-        data_dir = _fish_data_dir()
-        current = load_fish_config(data_dir).to_public_dict()
         if isinstance(payload.get("config"), dict):
             payload = cast("dict[str, Any]", payload["config"])
-        current.update({k: v for k, v in payload.items() if k in current})
-        normalized = save_fish_config(data_dir, FishConfig(**cast("Any", current)))
-        return {"ok": True, "config": normalized.to_public_dict()}
+        normalized, warnings = patch_fish_config(_fish_data_dir(), payload)
+        return {"ok": True, "config": normalized.to_public_dict(), "warnings": warnings}
 
     @app.post("/api/fish/account", response_model=None)
     async def fish_set_account(
@@ -9099,20 +9094,18 @@ def create_app(
                 status_code=400,
                 content={"ok": False, "message": "Cookie 不能为空"},
             )
-        account = FishAccount(_fish_data_dir())
-        try:
-            account.save_cookie(cookie)
-        except ValueError as exc:
-            return JSONResponse(status_code=400, content={"ok": False, "message": str(exc)})
+        account = FishAccount(_fish_data_dir(), proxy=_fish_bilibili_proxy())
         main_mid, main_cookie, _main_uname = await _fish_main_account()
-        status = await account.status(main_mid=main_mid, main_cookie=main_cookie)
+        status = await account.status(
+            main_mid=main_mid, main_cookie=main_cookie, candidate_cookie=cookie
+        )
         if not status.authenticated or not status.isolated:
-            account.clear_cookie()
             return {
                 "ok": False,
                 "message": status.message,
                 "account": _fish_account_payload(status),
             }
+        account.save_cookie(cookie)
         return {"ok": True, "message": "大肥鱼登录成功。", "account": _fish_account_payload(status)}
 
     @app.post("/api/fish/account/qrcode", response_model=None)
@@ -9160,10 +9153,8 @@ def create_app(
     ) -> dict[str, Any] | JSONResponse:
         """Poll the fish QR session; persist the cookie once B站 confirms it.
 
-        The same isolation rule as the paste path applies: an account whose
-        mid or cookie matches the owner's is rejected and the freshly written
-        cookie is rolled back, so a mis-scan can never leave the fish pointing
-        at the owner's own account.
+        Like pasted credentials, validate in memory first. A rejected scan
+        must never replace (even briefly) the known-good stored account.
         """
         denied = _bilibili_credential_gate(request)
         if denied is not None:
@@ -9193,21 +9184,19 @@ def create_app(
                 "status": "error",
                 "message": "二维码已确认，但没有拿到 Cookie，请重试或改用粘贴。",
             }
-        account = FishAccount(_fish_data_dir())
-        try:
-            account.save_cookie(cookie)
-        except ValueError as exc:
-            return {"ok": False, "status": "rejected", "message": str(exc)}
+        account = FishAccount(_fish_data_dir(), proxy=_fish_bilibili_proxy())
         main_mid, main_cookie, _main_uname = await _fish_main_account()
-        account_status = await account.status(main_mid=main_mid, main_cookie=main_cookie)
+        account_status = await account.status(
+            main_mid=main_mid, main_cookie=main_cookie, candidate_cookie=cookie
+        )
         if not account_status.authenticated or not account_status.isolated:
-            account.clear_cookie()
             return {
                 "ok": False,
                 "status": "rejected",
                 "message": account_status.message,
                 "account": _fish_account_payload(account_status),
             }
+        account.save_cookie(cookie)
         return {
             "ok": True,
             "status": "logged_in",
@@ -9230,15 +9219,15 @@ def create_app(
     async def fish_run(
         request: Request, payload: Annotated[dict[str, Any], Body()]
     ) -> dict[str, Any] | JSONResponse:
-        """Run one pass now (dry-run by default unless the config says otherwise)."""
+        """Preview unless both the saved setting and request explicitly permit a write."""
         denied = _bilibili_credential_gate(request)
         if denied is not None:
             return denied
         dry_run = payload.get("dry_run")
         engine = _fish_engine_for(_fish_data_dir())
         result = await engine.run_once(
-            trigger=str(payload.get("trigger") or "manual"),
-            dry_run=bool(dry_run) if isinstance(dry_run, bool) else None,
+            trigger="manual",
+            dry_run=dry_run is not False,
         )
         return {
             "ok": result.ok,
@@ -26479,7 +26468,9 @@ def create_app(
             try:
                 from openbiliclaw.fish.engine import run_fish_loop
 
-                data_dir = _fish_data_dir()
+                task = getattr(app.state, "fish_task", None)
+                if task is not None and not task.done():
+                    return
 
                 async def _fish_discovery_tick() -> None:
                     # One route through the standard discovery pipeline: the
@@ -26490,8 +26481,8 @@ def create_app(
 
                 app.state.fish_task = asyncio.create_task(
                     run_fish_loop(
-                        _fish_engine_for(data_dir),
-                        data_dir=data_dir,
+                        _fish_engine_for,
+                        data_dir=_fish_data_dir,
                         discovery_tick=_fish_discovery_tick,
                     ),
                     name="blue_fish_loop",

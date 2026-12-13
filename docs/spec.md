@@ -297,6 +297,10 @@ admitted copy-ready content → unread / current dislikes / temporal / history f
                            └ remaining identities → ordinary feed / shared inventory
 view / dismiss / dislike → committed state → delight.refreshed → UI refill + bounded supply wake
 
+Blue Fish (opt-in): single writer → eligibility + account checks → current pool + comment snapshot
+                    → interactive preview → isolated ledger only
+                    → permitted action → durable reservation → acknowledgement / uncertain (no replay)
+
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
 source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → LLM sparse v7 / Jev evaluation
 

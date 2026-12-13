@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from openbiliclaw.memory.json_state import exclusive_file_lock
+
 from .config import fish_home
 
 if TYPE_CHECKING:
@@ -72,6 +74,7 @@ class PlannedComment:
     ctime: int = 0
     root: int = 0
     parent: int = 0
+    mid: int = 0
 
 
 @dataclass(frozen=True)
@@ -111,7 +114,7 @@ class FishPlanStore:
         """Store one plan, replacing an older plan for the same video."""
         if not plan.bvid.strip():
             return
-        with self._lock:
+        with self._lock, exclusive_file_lock(self._path.with_suffix(".lock")):
             plans = [existing for existing in self._load() if existing.bvid != plan.bvid]
             plans.append(plan)
             self._write(plans[-MAX_PLANS:])
@@ -119,7 +122,9 @@ class FishPlanStore:
     def take_fresh(self, *, now: datetime | None = None) -> FishPlan | None:
         """Pop the newest fresh plan; drop everything that expired."""
         current = (now or datetime.now(UTC)).astimezone(UTC)
-        with self._lock:
+        if not self._path.exists():
+            return None
+        with self._lock, exclusive_file_lock(self._path.with_suffix(".lock")):
             plans = self._load()
             fresh = [plan for plan in plans if self._is_fresh(plan, current)]
             if len(fresh) != len(plans):
@@ -129,8 +134,7 @@ class FishPlanStore:
             if not fresh:
                 return None
             chosen = fresh[-1]
-            self._write(fresh[:-1])
-            return chosen
+            return chosen if self._write(fresh[:-1]) else None
 
     def pending(self, *, now: datetime | None = None) -> list[FishPlan]:
         """Return fresh plans without consuming them (status/debug only)."""
@@ -152,7 +156,7 @@ class FishPlanStore:
             return []
         try:
             raw: Any = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             logger.warning("Blue Fish plan file unreadable: %s", exc)
             return []
         rows = raw.get("plans") if isinstance(raw, dict) else raw
@@ -165,7 +169,7 @@ class FishPlanStore:
                 plans.append(plan)
         return plans
 
-    def _write(self, plans: list[FishPlan]) -> None:
+    def _write(self, plans: list[FishPlan]) -> bool:
         payload = {"version": 1, "plans": [_plan_payload(plan) for plan in plans]}
         try:
             self._home.mkdir(parents=True, exist_ok=True)
@@ -175,10 +179,12 @@ class FishPlanStore:
                 encoding="utf-8",
             )
             os.replace(tmp, self._path)
-        except OSError as exc:
+            return True
+        except (OSError, UnicodeError) as exc:
             # A plan is an optimisation, never a precondition: a read-only data
             # directory must not make the fish loop crash.
             logger.warning("Blue Fish plan write failed: %s", exc)
+            return False
 
 
 def _plan_payload(plan: FishPlan) -> dict[str, Any]:
@@ -200,6 +206,7 @@ def _plan_payload(plan: FishPlan) -> dict[str, Any]:
                 "ctime": int(comment.ctime),
                 "root": int(comment.root),
                 "parent": int(comment.parent),
+                "mid": int(comment.mid),
             }
             for comment in plan.comments
         ],
@@ -223,7 +230,7 @@ def _plan_from_payload(row: Any) -> FishPlan | None:
                 continue
             try:
                 rpid = int(item.get("rpid") or 0)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             message = str(item.get("message") or "").strip()
             if rpid <= 0 or not message:
@@ -237,11 +244,12 @@ def _plan_from_payload(row: Any) -> FishPlan | None:
                     ctime=_int(item.get("ctime")),
                     root=_int(item.get("root")),
                     parent=_int(item.get("parent")),
+                    mid=_int(item.get("mid")),
                 )
             )
     try:
         recommendation_id = int(row.get("recommendation_id") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         recommendation_id = 0
     return FishPlan(
         bvid=bvid,
@@ -259,5 +267,5 @@ def _plan_from_payload(row: Any) -> FishPlan | None:
 def _int(value: object) -> int:
     try:
         return int(str(value or 0).strip() or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0

@@ -441,6 +441,7 @@ docker restart openbiliclaw-backend
 │    Soul Engine    │   Memory System   │ Discovery Engine  │  Recommendation   │
 │ 五层心理画像演化  │   多层网状记忆    │ 15 类来源统一准入 │ 混排·多样性·解释  │
 ├───────────────────┴───────────────────┴───────────────────┴───────────────────┤
+│  蓝鱼实验室（默认关闭）：独立小号 · 预览隔离 · 发送前记账 · 回执不明不重发    │
 │  Web 采集：HTTP Feed · 托管 Ego Lite（macOS / Windows Beta）                  │
 │  LLM & Embedding 路由（预置硅基流动免费模型 · Ollama · 多渠道有序故障切换链） │
 │  LLM 成本：价格目录 · 每日 CNY 上限/预留 · 峰谷 · 同模型选价                  │

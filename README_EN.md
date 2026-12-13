@@ -440,6 +440,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │ 5-Layer Profiling │ Layered Networked │  15-Source Pool   │ Mix · Diversity   │
 │  & Probe Dialogue │   Memory Store    │  & Jev/LLM Eval   │ & Warm Reasons    │
 ├───────────────────┴───────────────────┴───────────────────┴───────────────────┤
+│  Blue Fish (opt-in): isolated previews · durable intents · no blind retries   │
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │

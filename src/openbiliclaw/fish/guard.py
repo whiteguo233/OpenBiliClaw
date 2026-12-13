@@ -8,6 +8,7 @@ fish stayed quiet instead of silently doing nothing.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -83,6 +84,24 @@ def check_can_run(
     """Decide whether this run may proceed at all."""
     if not config.enabled:
         return GateResult(False, "disabled", "「养蓝色大肥鱼」还没开启。")
+    identity = check_identity(authenticated=authenticated, isolated=isolated)
+    if not identity.ok:
+        return identity
+    return check_time_and_quota(
+        config,
+        today_published=today_published,
+        last_published_at=last_published_at,
+        now=now,
+        dry_run=dry_run,
+        manual=manual,
+        failure_streak=failure_streak,
+        last_failure_at=last_failure_at,
+        local_now=local_now,
+    )
+
+
+def check_identity(*, authenticated: bool, isolated: bool) -> GateResult:
+    """Check account-level gates after local preflight and before reading content."""
     if not authenticated:
         return GateResult(False, "not_logged_in", "大肥鱼还没登录，先给它一个独立的 B 站账号。")
     if not isolated:
@@ -91,6 +110,22 @@ def check_can_run(
             "account_not_isolated",
             "大肥鱼用的是你自己的账号 —— 它必须是独立的小号，已拒绝运行。",
         )
+    return _OK
+
+
+def check_time_and_quota(
+    config: FishConfig,
+    *,
+    today_published: int,
+    last_published_at: datetime | None,
+    now: datetime,
+    dry_run: bool,
+    manual: bool,
+    failure_streak: int = 0,
+    last_failure_at: datetime | None = None,
+    local_now: datetime | None = None,
+) -> GateResult:
+    """Cheap local preflight: avoid logging in just to discover a closed window."""
     if dry_run:
         # A preview publishes nothing, so it costs neither quota nor the
         # minimum interval. It still needs a working account to read comments.
@@ -158,9 +193,15 @@ def check_reply_text(config: FishConfig, text: str) -> GateResult:
             "too_long",
             f"回复 {len(body)} 字，超过上限 {config.max_chars} 字，这一条跳过。",
         )
-    lowered = body.lower()
+    normalized = unicodedata.normalize("NFKC", body).casefold()
+    if re.search(
+        r"@|https?\s*:|://|www\.|b23\.tv|bilibili\.com|[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]",
+        normalized,
+    ):
+        return GateResult(False, "unsafe_text", "正文含额外提及、链接或控制符，已拦截。")
+    lowered = normalized
     for word in config.blocked_words:
-        needle = str(word).strip().lower()
+        needle = unicodedata.normalize("NFKC", str(word)).strip().casefold()
         if needle and needle in lowered:
             return GateResult(False, "blocked_word", f"回复命中屏蔽词「{word}」，这一条跳过。")
     return _OK

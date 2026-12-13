@@ -74,7 +74,13 @@ class FishAccount:
 
     def load_cookie(self) -> str:
         """Return the saved fish cookie, or an empty string."""
-        return self._auth.load_cookie().strip()
+        # The daemon outlives the settings request that clears this file.
+        # AuthManager otherwise retains the previous in-memory cookie.
+        try:
+            return AuthManager(self._home, proxy=self._proxy).load_cookie().strip()
+        except (OSError, ValueError, AttributeError):
+            logger.warning("Blue Fish cookie file unreadable")
+            return ""
 
     def save_cookie(self, cookie: str) -> str:
         """Persist a fish cookie after trimming it."""
@@ -93,9 +99,15 @@ class FishAccount:
         mine = self.load_cookie()
         return bool(mine) and mine == str(other_cookie).strip()
 
-    async def status(self, *, main_mid: int = 0, main_cookie: str = "") -> FishAccountStatus:
+    async def status(
+        self,
+        *,
+        main_mid: int = 0,
+        main_cookie: str = "",
+        candidate_cookie: str | None = None,
+    ) -> FishAccountStatus:
         """Validate the fish cookie and check it is not the owner's account."""
-        cookie = self.load_cookie()
+        cookie = self.load_cookie() if candidate_cookie is None else candidate_cookie.strip()
         if not cookie:
             return FishAccountStatus(
                 has_cookie=False,
@@ -105,16 +117,16 @@ class FishAccount:
         client = self._client_factory(cookie)
         try:
             nav = await client.get_nav_info()
-        except Exception as exc:  # noqa: BLE001 - surfaced to the UI verbatim
-            logger.warning("Blue Fish cookie validation failed: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - upstream may include credentials
+            logger.warning("Blue Fish cookie validation failed (%s)", type(exc).__name__)
             return FishAccountStatus(
                 has_cookie=True,
                 authenticated=False,
-                message=f"大肥鱼的 Cookie 校验失败：{exc}",
+                message="大肥鱼的 Cookie 校验失败，请稍后重试。",
             )
         finally:
             await client.close()
-        if not nav.is_login:
+        if not nav.is_login or int(nav.mid or 0) <= 0:
             return FishAccountStatus(
                 has_cookie=True,
                 authenticated=False,
