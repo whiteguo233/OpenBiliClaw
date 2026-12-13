@@ -176,6 +176,9 @@ if (el.enabled && el.saveConfig) {
     const config = payload?.config || {};
     const parts = [];
     if (state.ledger_healthy === false) parts.push("运行账本不可用，已禁止发送");
+    if (state.waiting_for_inventory === true && config.enabled && config.dry_run === false) {
+      parts.push("后台等推荐池补充，手动预览仍可用");
+    }
     if (state.uncertain_total > 0) {
       parts.push(`有 ${state.uncertain_total} 条发送结果未确认，不自动重发`);
     }

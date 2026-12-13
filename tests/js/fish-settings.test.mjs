@@ -31,7 +31,7 @@ async function setup(surface, config) {
     }
     if (endpoint === "/fish/status") {
       if (statusFailure) throw new Error("offline");
-      return { config, state: { ledger_healthy: false, uncertain_total: 2 } };
+      return { config, state: { ledger_healthy: false, uncertain_total: 2, waiting_for_inventory: true } };
     }
     if (endpoint === "/fish/run") {
       return body.dry_run
@@ -75,6 +75,7 @@ for (const surface of Object.keys(surfaces)) {
   test(`${surface}: preview preserves edited form and displays reply when status refresh fails`, async () => {
     const h = await setup(surface, { enabled: true, dry_run: true, persona_name: "已保存" });
     assert.match(h.node("fishStatusLine").textContent, /账本不可用.*2 条发送结果未确认/);
+    assert.doesNotMatch(h.node("fishStatusLine").textContent, /后台等推荐池补充/);
     h.node("fishPersonaName").value = "未保存";
     h.failStatus();
     await h.click("fishPreviewBtn");
@@ -86,6 +87,7 @@ for (const surface of Object.keys(surfaces)) {
 
   test(`${surface}: sending with saved configuration needs confirmation and keeps returned status`, async () => {
     const h = await setup(surface, { enabled: true, dry_run: false });
+    assert.match(h.node("fishStatusLine").textContent, /后台等推荐池补充/);
     await h.click("fishRunBtn");
     assert.equal(h.runCalls().length, 0);
     assert.match(h.node("fishRunResult").textContent, /取消/);
