@@ -36,7 +36,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 | M1 SOURCE_TOOLS 迁移 | ✅ | `agent/tools/source_tools.py` 是 probe_web_source / create_source / list_sources / toggle_source 的唯一事实来源（JSON Schema + 权限级：probe/list=read，create/toggle=hard_write）；`sources/tools.py` 保留 `SOURCE_TOOLS` 旧扁平结构与 `SourceToolDispatcher` 同步接口，委托同一组 handler |
 | M1 原生 function calling | ✅ | 见 [llm 模块](llm.md)：OpenAI 系 chat-completions flavor 原生 FC，其余 provider 走 prompt 模拟兜底 |
 | M1 多跳 AgentLoop | ✅ | `agent/loop.py`：`AgentLoop.run()` 异步生成器逐跳产出事件，默认 64 跳上限（`[agent]` 配置），超限后无工具收尾汇报 |
-| 指定链接综合 | ✅ | 内置口味伙伴在指定原文已有可用片段、无需继续调用工具时，仅精简角色操作说明，保留逐页证据和引用检查 |
+| 指定链接综合 | ✅ | 内置口味伙伴在指定原文已有可用片段、无需继续调用工具时，精简角色操作说明，提供已读原文引用格式，保留逐页证据和引用检查 |
 | 工具协议正文防护 | ✅ | `agent/tool_text.py` 在流式正文及最终回复中检查独立的工具 JSON（含误包成 JSON 代码块的调用），隔离该段及后续未经执行支持的声明；只处理完整、已注册工具的协议封套，普通正文实时输出，其他代码/引用及用户明确要求的原样数据保留。无正常答复时仅纠正一次，再次失败上抛；不会从正文执行工具 |
 | 明确调用的执行记录检查 | ✅ | `explicit_tool_requests()` 只识别用户原文中直接点名已注册工具的调用指令；没有调用记录时暂存正文并最多纠正一次，仍无调用则失败。失败调用和审批登记都计为尝试，检查本身不执行或重放操作。 |
 | 重复读取收敛 | ✅ | 连续两轮成功的只读工具、参数及完整结果均相同，模型又提出同一组调用时，第三次不执行，使用已有结果做一次无工具汇总；不同参数/结果/工具及写操作不触发此规则 |
@@ -118,6 +118,8 @@ agent/
 ### 研究回合与选购
 
 `AgentLoop.run(fixed_synthesis_instruction=...)` 允许对话层提供不包含工具目录的系统提示。仅在指定链接进入无工具综合或漏引纠正时使用；另行要求的工具尚未执行时仍用常规提示。研究范围、引用约束、每页工具记录和模型预算不变。
+
+`ResearchTurn.citation_guide()` 在限定链接、关闭工具的首次综合及漏引纠正时，只为指定集合内本轮已读的在线原文提供 Markdown 引用格式，最多 12 项、每条地址至多 400 字符，排除不适合原样插入的地址。标题和正文不会复制进清单。模板只给模型，不写入回复或工具记录，不代替 `finish()` 的原文与引用检查。
 
 `ResearchTurn.caption_attachment` 在单条视频索取字幕的成功阅读事件中附加一次 `CaptionTrack`。`sources.captions.Cue` 保留原始起止时间。`Document.track` 供回合内取用，附件独立于发给模型的分页文字。详见[回放字段](api.md)与[文件校验](../verification/2026-12-12-chat-tracks.md)。
 

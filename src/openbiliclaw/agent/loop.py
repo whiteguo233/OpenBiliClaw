@@ -333,7 +333,8 @@ class AgentLoop:
             else:
                 available = research.schemas(tool_schemas, required_tools)
                 hop_messages = messages
-                if fixed_synthesis_instruction and research.synthesis_only and not required_tools:
+                fixed = research.synthesis_only and not required_tools
+                if fixed and fixed_synthesis_instruction:
                     # Keep every tool page, history entry and citation repair intact.
                     hop_messages = [
                         {
@@ -342,6 +343,9 @@ class AgentLoop:
                         },
                         *messages[1:],
                     ]
+                # Only the model sees the template. A repair already carries it.
+                if fixed and not research.citation_only and (guide := research.citation_guide()):
+                    hop_messages = [*hop_messages, {"role": "user", "content": guide}]
                 try:
                     # Once there is something to return, bound a stalled synthesis.
                     # Cancellation from the caller must still propagate normally.

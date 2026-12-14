@@ -930,9 +930,12 @@ class ResearchTurn:
                 lines.append(f"  > {preview}")
         return "\n".join(filter(None, lines))
 
-    def _citation_guide(self) -> str:
+    def citation_guide(self) -> str:
         """Resurface eligible URLs after a long tool trace without copying page instructions."""
         docs = self._originals()
+        fixed = self.synthesis_only
+        if fixed:
+            docs = [doc for doc in docs if not doc.local and doc.url in self._required_links]
         # Lead with one source each so a long same-site result set cannot crowd out the rest.
         first: dict[str, Material] = {}
         for doc in docs:
@@ -944,9 +947,21 @@ class ResearchTurn:
                 break
             if len(doc.url) > 400 or re.search(r"[\s\x00-\x1f<>]", doc.url):
                 continue
-            lines.append(f"- {doc.source} {doc.url}")
+            if fixed:
+                # Copy only literal, safe Markdown targets, never page-provided labels.
+                if not doc.url.isprintable() or re.search(r"[\\()\[\]`]", doc.url):
+                    continue
+                lines.append(f"- [来源 {len(lines) + 1}]({doc.url})")
+            else:
+                lines.append(f"- {doc.source} {doc.url}")
         if not lines:
             return ""
+        if fixed:
+            return (
+                "\n请直接回答原问题。把以下每个 Markdown 引用原样复制至少一次，"
+                "紧跟在对应原文支持的结论后。若该原文没有依据，说明缺口并标注对应引用。"
+                "链接仅作引用，不能代替正文证据，不要使用指定链接以外的地址。\n" + "\n".join(lines)
+            )
         return (
             "\n已读正文链接如下。链接仅作引用，按原始内容判断相关性。不要引用未读或仅命中预览的地址。\n"
             + "\n".join(lines)
@@ -985,14 +1000,14 @@ class ResearchTurn:
                 self.citation_only = True
                 return "", (
                     "已取得指定原文的可用片段，勿重新检索。请重新作答，逐项用 [来源](完整URL) "
-                    "引用每份指定原文，不得漏引或使用其他地址。" + self._citation_guide()
+                    "引用每份指定原文，不得漏引或使用其他地址。" + self.citation_guide()
                 )
             return (
                 "",
                 gap
                 + "请在指定范围内补读缺少的原文，再回答。登录受限、冷却或不支持的渠道无需重复访问。"
                 "用 [来源](完整URL) 逐项引用相关原文。跨平台对比须选不同在线来源。"
-                "其他来源无法核对的部分请直接说明。" + self._citation_guide(),
+                "其他来源无法核对的部分请直接说明。" + self.citation_guide(),
             )
         if not enough:
             explanation = ""

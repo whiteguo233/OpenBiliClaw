@@ -694,6 +694,12 @@ async def test_fixed_link_synthesis_only_omits_unavailable_builtin_tools(custom:
         assert ("角色切换说明" in system) is custom
         assert (skill.system_prompt in system) is custom
         assert "prepare_discovery_source" not in system
+        assert messages[-1]["role"] == "user"
+        for index, url in enumerate((a, b), start=1):
+            marker = f"[来源 {index}]({url})"
+            assert marker in messages[-1]["content"]
+            assert sum(m.get("content", "").count(marker) for m in messages) == 1
+        assert proof not in messages[-1]["content"]
         assert [m["content"] for m in messages if m["role"] == "tool"] == reads
 
 
@@ -719,3 +725,24 @@ async def test_explicit_link_tool_request_preserves_skill_until_synthesis() -> N
     before, after = llm.calls
     assert before["tools"] and skill.system_prompt in before["messages"][0]["content"]
     assert not after["tools"] and skill.system_prompt not in after["messages"][0]["content"]
+    assert before["messages"][-1]["role"] == "tool"
+    assert f"[来源 1]({a})" in after["messages"][-1]["content"]
+
+
+def test_fixed_citation_template_uses_only_bounded_safe_public_primary_links() -> None:
+    from openbiliclaw.agent.research_turn import Material, ResearchTurn
+
+    urls = [f"https://github.com/org/r{i}" for i in range(15)]
+    invalid = ["https://github.com/org/" + "x" * 420, "https://github.com/org/hidden\u202e"]
+    state = ResearchTurn(
+        "只用以下链接核对：" + " ".join([*invalid, *urls]),
+        ToolRegistry([Tool("read_content", "", lambda _: "")]),
+    )
+    assert state.sources.links_only
+    for url in ["https://example.org/outside", *invalid, *urls]:
+        state.materials[url, False] = Material(url, "untrusted", "body", False, "sample", 0)
+    state.materials[urls[0], True] = Material(urls[0], "local", "body", True, "secret", 0)
+    guide = state.citation_guide()
+    assert guide.count("[来源 ") == 12 and urls[12] not in guide
+    assert guide.count(f"]({urls[0]})") == 1
+    assert not any(t in guide for t in ("untrusted", "sample", "secret", "outside", *invalid))
