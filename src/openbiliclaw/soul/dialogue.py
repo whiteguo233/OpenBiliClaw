@@ -540,14 +540,12 @@ class SocraticDialogue:
                     if binding is not None
                     else user_message
                 )
-                from openbiliclaw.agent.research_scope import SourceScope, source_scope
+                from openbiliclaw.agent.research_scope import source_scope
                 from openbiliclaw.agent.skill import DEFAULT_SKILL_NAME
 
-                sources = SourceScope()
-                if skill is None or "search_local_content" in skill.tools:
-                    sources = source_scope(
-                        user_message, (t.content for t in history[:-1] if t.role == "user")
-                    )
+                sources = source_scope(
+                    user_message, (t.content for t in history[:-1] if t.role == "user")
+                )
                 # Restricted links go through the same checked, recorded reads as search hits.
                 link_result = (
                     None if sources.restricted else await self._ingest_message_links(user_message)

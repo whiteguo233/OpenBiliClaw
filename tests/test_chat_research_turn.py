@@ -1388,3 +1388,48 @@ async def test_followup_quotes_only_one_complete_sentence_from_second_source(pro
     assert second == B and events[-1].type == "final"
     assert proof in events[-1].text and B in events[-1].text
     assert not any(part in events[-1].text for part in (A, "Heading!", another))
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "Selections under 200 lines need confirmation.",
+        "Selections over 200 bytes need confirmation.",
+        "Selections at least 200 lines need confirmation.",
+    ],
+)
+async def test_threshold_must_match_source_operator_and_unit(unsupported):
+    invented = f"可以确认超过 200 行会触发确认。[甲]({A}) [乙]({B})"
+    events = await run(
+        Model(LLMResponse(content=invented)),
+        [
+            Tool(
+                "read_content",
+                "",
+                lambda a: json.dumps({"url": a["url"], "content": unsupported, "material": "body"}),
+            )
+        ],
+        "超过 200 行要二次确认吗？" + REQUEST,
+    )
+    assert "无法核实：200" in events[-1].text
+    assert all(invented not in e.text for e in events)
+
+
+def test_individual_link_deny_also_rejects_fragment_and_alternate_read_tool():
+    scope = source_scope(f"不要打开这个链接：{A}")
+    assert scope.restricted
+    assert scope.permits("read_content", {"url": B})
+    for tool in ("read_content", "read_webpage"):
+        assert not scope.permits(tool, {"url": A})
+        assert not scope.permits(tool, {"url": A + "#history"})
+
+
+async def test_blanket_read_ban_is_kept_when_a_role_only_has_other_tools():
+    tool = Tool("custom_read", "", lambda _: pytest.fail("must not dispatch"))
+    events = await run(
+        Model(call("custom_read"), LLMResponse(content="没有读取网页。")),
+        [tool],
+        f"不要打开任何网页：{A}",
+    )
+    assert all(not e.ok for e in events if e.type == "tool_result")
+    assert events[-1].text == "没有读取网页。"

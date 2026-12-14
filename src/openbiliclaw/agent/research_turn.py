@@ -14,10 +14,11 @@ from openbiliclaw.sources.platforms import infer_source_platform_from_url
 from openbiliclaw.sources.research_documents import Document, documents
 
 from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
-from .research_channels import ResearchChannels, channel
+from .research_channels import ResearchChannels, channel, issue_label
 from .research_followups import ResearchFollowups
 from .research_scope import (
     SourceScope,
+    allowed_read_directions,
     cross_platform_request,
     explicit_search_term,
     named_platforms,
@@ -52,12 +53,43 @@ _MAX_CONTINUATIONS = 4
 _MAX_PER_DOCUMENT = 2
 # A request can supply a numeric condition, but is not itself evidence for it.
 _THRESHOLD = re.compile(
-    r"(?:超过|大于|小于|少于|多于|至少|至多|不满|上限|下限|[<>≤≥]=?|"
+    r"(?P<op>超过|大于|小于|少于|多于|至少|至多|不满|上限|下限|>=|<=|[<>≤≥]|"
     r"\b(?:over|above|under|below|more than|less than|at least|at most|exceeds?))"
-    r"\s*(\d{1,12}(?:\.\d{1,6})?)(?![\d.])"
-    r"(?!\s*(?:个|条|点|项|份|方面|字|段|句|sources?|points?|examples?))",
+    r"\s*(?P<value>\d{1,12}(?:\.\d{1,6})?)(?![\d.])"
+    r"(?!\s*(?:个|条|点|项|份|方面|字(?!节)|段|句|sources?|points?|examples?))"
+    r"(?:\s*(?P<unit>行|字节|页|秒|分钟|毫秒|小时|%|"
+    r"(?:lines?|bytes?|pages?|seconds?|minutes?|milliseconds?|hours?)\b))?",
     re.I,
 )
+_THRESHOLD_OPS = {
+    ">": ("超过", "大于", "多于", "over", "above", "more than", "exceed", "exceeds"),
+    "<": ("小于", "少于", "不满", "under", "below", "less than"),
+    ">=": ("≥", "至少", "下限", "at least"),
+    "<=": ("≤", "至多", "上限", "at most"),
+}
+_THRESHOLD_UNITS = {
+    "line": "行",
+    "byte": "字节",
+    "page": "页",
+    "second": "秒",
+    "minute": "分钟",
+    "millisecond": "毫秒",
+    "hour": "小时",
+}
+
+
+def _conditions(text: str) -> set[tuple[str, str, str]]:
+    """Recognize comparable numeric literals, not whether a claim is supported."""
+    found = set()
+    for match in _THRESHOLD.finditer(re.sub(r"https?://\S+", "", text)):
+        op, value, unit = match["op"].casefold(), match["value"], (match["unit"] or "").casefold()
+        op = next((key for key, aliases in _THRESHOLD_OPS.items() if op in aliases), op)
+        if "." in value:
+            value = value.rstrip("0").rstrip(".")
+        found.add((op, value, _THRESHOLD_UNITS.get(unit.rstrip("s"), unit)))
+    return found
+
+
 _GUIDE = """
 这是一次资料研究。先识别问题和限定范围，分开查找不同来源，用 read_content 打开原文，
 再按缺口补查或改关键词。用本地 item_key 读历史材料，公开网页只传 url。优先覆盖用户点名的来源。
@@ -127,7 +159,7 @@ class Material:
                 or re.search(r"[<>{}\x60\[\]]|://|www\.", line, re.I)
             ):
                 continue
-            matches = requested.intersection(_THRESHOLD.findall(line))
+            matches = requested.intersection(value for _, value, _ in _conditions(line))
             if matches and not seen.intersection(matches):
                 seen.update(matches)
                 quotes.append(line)
@@ -163,7 +195,7 @@ class ResearchTurn:
         self.sources = sources or (
             SourceScope(local=saved_scope) if saved_scope else source_scope(request)
         )
-        if not (_SEARCH | _READ).intersection(registry.names):
+        if not self.sources.no_web and not (_SEARCH | _READ).intersection(registry.names):
             self.sources = SourceScope()
         self.instructions = ""
         self.purchase: PurchaseResearch | None = None
@@ -189,6 +221,11 @@ class ResearchTurn:
                 self.instructions += "\n只能用指定的来源，禁止全网搜索或引用其他来源。"
         scoped, _ = split_platform_exclusions(request)
         direction = search_directions(scoped)
+        if self.sources.no_web:
+            self.instructions += "\n不得访问网页或抓取链接；只能处理用户已经提供的文字。"
+            registry = registry.subset(set())
+        elif self.sources.denied_urls:
+            self.instructions += "\n不要访问用户明确排除的链接，也不要用它们作为证据。"
         if self.sources.excluded:
             self.instructions += "\n排除平台：" + "、".join(sorted(self.sources.excluded))
             self.instructions += "。请仅使用其余允许的平台，不使用通用网页搜索。"
@@ -198,7 +235,7 @@ class ResearchTurn:
         # Only remove that modifier for scheduling, never from the user's prompt.
         scheduling = scoped
         if self.sources.links_only and self.sources.urls:
-            scheduling = _OTHER_PAGES_ONLY.sub("", scoped)
+            scheduling = allowed_read_directions(_OTHER_PAGES_ONLY.sub("", scoped))
         self.followups = ResearchFollowups(
             scheduling, self.sources.local, set(registry.names), reference_url
         )
@@ -261,7 +298,12 @@ class ResearchTurn:
         supplied = tuple(
             url
             for url in extract_urls(scoped)
-            if not (self.sources.excluded or self.sources.links_only)
+            if not (
+                self.sources.excluded
+                or self.sources.links_only
+                or self.sources.no_web
+                or self.sources.denied_urls
+            )
             or self.sources.allows_url(url)
         )
         urls = self.sources.urls or supplied
@@ -270,11 +312,7 @@ class ResearchTurn:
         # A follow-up ("the second one") inherits the allow-list, not a
         # requirement to re-open the entire previous comparison.
         self._required_links = frozenset(supplied if self.sources.links_only else ())
-        self._thresholds = (
-            set(_THRESHOLD.findall(re.sub(r"https?://\S+", "", direction)))
-            if self._required_links
-            else set()
-        )
+        self._thresholds = _conditions(direction) if self._required_links else set()
         wants_original = bool(
             _ORIGINAL_REQUEST.search(direction)
             and not (self.followups.open_each or self.followups.open_first)
@@ -528,12 +566,18 @@ class ResearchTurn:
         active = documents.set(self._documents)
         try:
             if not self.sources.restricted or self.sources.local:
-                return await self.registry.dispatch(name, args)
-            token = redirect_allowed.set(self.sources.allows_url)
-            try:
-                return await self.registry.dispatch(name, args)
-            finally:
-                redirect_allowed.reset(token)
+                result = await self.registry.dispatch(name, args)
+            else:
+                token = redirect_allowed.set(self.sources.allows_url)
+                try:
+                    result = await self.registry.dispatch(name, args)
+                finally:
+                    redirect_allowed.reset(token)
+            if self.guarded and name in _SEARCH | _READ and result.error == "handler_error":
+                # The registry logs exception diagnostics locally. Keep those
+                # details out of both the chat stream and the model prompt.
+                return replace(result, content=issue_label(result.reason))
+            return result
         finally:
             documents.reset(active)
             archived_platforms.reset(archive)
@@ -866,16 +910,21 @@ class ResearchTurn:
         ]
 
     def _missing_thresholds(self) -> set[str]:
-        """Check for the requested numeric conditions, not semantic entailment."""
+        """Require the observed operator and unit, not an unrelated matching number."""
         if not self._thresholds:
             return set()
         found = {
-            value
+            (op, value, unit)
             for doc in self._originals()
             if not doc.local and doc.url in self._required_links
-            for value in _THRESHOLD.findall(re.sub(r"https?://\S+", "", doc.excerpt))
+            for op, value, unit in _conditions(doc.excerpt)
         }
-        return self._thresholds - found
+        return {
+            value
+            for op, value, unit in self._thresholds
+            if (op, value, unit) not in found
+            and (unit or not any(o == op and v == value for o, v, _ in found))
+        }
 
     def _gap(self, *, include_notes: bool = True) -> str:
         originals = self._originals()
@@ -942,9 +991,9 @@ class ResearchTurn:
                 synthesis_failed
                 and self._thresholds
                 and doc.url in self._required_links
-                and self._thresholds.intersection(_THRESHOLD.findall(doc.excerpt))
+                and (matched := self._thresholds & _conditions(doc.excerpt))
             ):
-                for line in doc.threshold_quotes(self._thresholds, quoted):
+                for line in doc.threshold_quotes({value for _, value, _ in matched}, quoted):
                     lines.append(f"  > 原文摘录（仅数值匹配）：`{line}`")
             elif preview := doc.preview():
                 lines.append(f"  > {preview}")

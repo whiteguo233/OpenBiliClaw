@@ -1394,3 +1394,94 @@ def test_repeated_v2ex_search_uses_one_bounded_feed_pair_in_durable_turn(tmp_pat
     one, two = [e for kind, e in first if kind == "tool_result"]
     assert one["text"] == two["text"] and "复用本轮结果" in two["summary"]
     assert "最新和热门" in saved["reply"] and "本批未找到匹配" in saved["reply"]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "attempt", "expected"),
+    [
+        ("只读下面这个链接：{a}", 0, (0,)),
+        ("只用下面这两个链接，分别概括：{a} {b}", 1, (0, 1)),
+        ("地址只是目录，不要打开任何网页：{a} {b}", 1, ()),
+        ("这些链接只是例子，不要读取任何链接：{a} {b}", 1, ()),
+        ("These are examples. Do not open any page: {a} {b}", 0, ()),
+        ("These are examples; don’t fetch any webpage: {a} {b}", 0, ()),
+        ("只读这个链接：{a}。其他网页不要打开。{b}", 1, (0,)),
+        ("下面两个链接只读第一个，第二个不要打开。{a} {b}", 1, (0,)),
+        ("只读这一个 GitHub 链接：{a}。不要打开这个链接：{b}", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。{b} 不要打开。", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。不要打开其他网页。", 1, (0,)),
+        ("Only read this GitHub link: {a}. Do not open any other pages.", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。{b} 只用于说明题目，不是资料来源。", 1, (0,)),
+        ("只用下面两条链接：{a} {b}。除此以外，不要打开任何网页。", 2, (0, 1)),
+        ("只读下面两个指定链接，排除 GitHub：{a} {c}。", 0, (2,)),
+        ("不要联网，仅查本地。这个地址只作为匹配条件：{a}", 0, ()),
+        ("只用下面这份项目 README，说明用途。{a}。顺便提到 {b}，不作为来源。", 1, (0,)),
+        ("只用这两份项目 README。{a} {b}", 2, (0, 1)),
+        ("Only read this GitHub link: {a}. Do not open this other link: {b}.", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。不要打开这个 V2EX 链接：{c}", 2, (0,)),
+        ("先别读这个链接：{b}。只读这个 GitHub 链接：{a}", 1, (0,)),
+        ("只用以下两个链接。不要阅读原文。{a} {b}", 0, ()),
+    ],
+)
+def test_source_policy_applies_before_ingest_and_at_tool_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    attempt: int,
+    expected: tuple[int, ...],
+) -> None:
+    import httpx
+
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.dialogue import SocraticDialogue
+    from openbiliclaw.sources.link_ingest import LinkIngestor
+
+    urls = (
+        "https://github.com/qa/alpha",
+        "https://github.com/qa/beta",
+        "https://www.v2ex.com/t/123",
+    )
+    opens: list[str] = []
+
+    def mock_fetch(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"explicit source restriction reached eager fetch: {request.url}")
+
+    original_init = SocraticDialogue.__init__
+
+    def inject_ingestor(dialogue, *args, **kwargs) -> None:
+        kwargs["link_ingestor"] = LinkIngestor(
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_fetch))
+        )
+        original_init(dialogue, *args, **kwargs)
+
+    monkeypatch.setattr(SocraticDialogue, "__init__", inject_ingestor)
+
+    def read(args):
+        if not args.get("scope"):
+            opens.append(args["url"])
+        return json.dumps({"url": args["url"], "material": "readme", "content": "QA only."})
+
+    class Model:
+        def __init__(self) -> None:
+            self.first = True
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            if self.first and kwargs["tools"]:
+                self.first = False
+                return LLMResponse(
+                    tool_calls=[
+                        {"id": "try", "name": "read_content", "arguments": {"url": urls[attempt]}}
+                    ]
+                )
+            return LLMResponse(
+                content="\n".join(f"[资料]({urls[i]})" for i in expected) or "不读取。"
+            )
+
+    _durable_research(
+        tmp_path,
+        prompt.format(a=urls[0], b=urls[1], c=urls[2]),
+        Model(),
+        ToolRegistry([Tool("read_content", "", read)]),
+    )
+    assert set(opens) == {urls[i] for i in expected}

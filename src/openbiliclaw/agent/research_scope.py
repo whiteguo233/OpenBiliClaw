@@ -100,13 +100,15 @@ _ONLY = re.compile(
     re.I,
 )
 _LINKS = re.compile(
-    r"^(?:我给的|下[面列]|以下|这|给定的|these|the)?.{0,8}(?:链接|页面|网址|links?|pages?)|^https?://",
+    r"^(?:我给的|下[面列]|以下|这|给定的|these|the)?.{0,8}(?:链接|页面|网址|links?|pages?|readmes?)|^https?://",
     re.I,
 )
-_LINK_NOUN = re.compile(r"链接|页面|网址|(?<![a-z0-9])(?:links?|pages?|urls?)(?![a-z0-9])", re.I)
+_LINK_NOUN = re.compile(
+    r"链接|页面|网址|(?<![a-z0-9])(?:links?|pages?|urls?|readmes?)(?![a-z0-9])", re.I
+)
 _LINK_MODIFIERS = re.compile(
-    r"我给的|下[面列]|以下|这|给定|指定|提供|来自|公开|原始|的|[\d一二两三四五六七八九十个条份页些]"
-    r"|[\s、,/&和与或]|\b(?:the|these|following|specified|provided|public|original|one|two|three|and|or)\b",
+    r"我给的|下[面列]|以下|这|给定|指定|提供|来自|公开|原始|项目|文档|仓库|的|[\d一二两三四五六七八九十个条份页些]"
+    r"|[\s、,/&和与或]|\b(?:the|this|these|following|specified|provided|public|original|one|two|three|and|or)\b",
     re.I,
 )
 _PLATFORM_NAMES = {
@@ -286,6 +288,120 @@ def _link_selection(clause: str) -> tuple[str, ...] | None:
     return tuple(p for p in named_platforms(prefix) if p != "web")
 
 
+# Parse directives outside the URLs themselves. Keep the input URLs byte-exact
+# for evidence and citations; ordinal references follow their displayed order.
+_READ_DENIAL = re.compile(
+    r"(?<![分特])(?:不要|禁止|别|別|不许|不用|无需)\s*(?:再\s*)?"
+    r"(?:打开|访问|阅读|读取|查看|读)(?!完)"
+    r"|\b(?:do not|don['’]t|never)\s+(?:open|visit|read|fetch)\b",
+    re.I,
+)
+_BACKGROUND = re.compile(
+    r"不(?:作(?:为)?|是)\s*(?:资料)?来源|仅(?:作|供)背景|"
+    r"\b(?:background only|not a source)\b",
+    re.I,
+)
+_ALL_PAGES = re.compile(
+    r"^\s*(?:(?:任何|所有|一切)(?:网页|网站|页面|网址|链接|原文)"
+    r"|(?:网页|网站|页面|网址|链接|原文)\s*$)"
+    r"|^\s*(?:网页|页面|链接|原文)\s*(?:都|一律)"
+    r"|^\s*(?:any|all)\s+(?:web\s*)?(?:pages?|links?|urls?|websites?)\b",
+    re.I,
+)
+_OTHER_PAGES = re.compile(
+    r"(?:除此[之以]外|except for (?:these|the specified))"
+    r"|^\s*(?:(?:任何|所有)?其他|(?:any\s+)?other\s+(?:web\s*)?)"
+    r"(?:网页|网站|页面|网址|链接|原文|pages?|links?|urls?|websites?)",
+    re.I,
+)
+_ORDINAL = re.compile(
+    r"第\s*(?P<n>[1-9]\d?|[一二三四五六七八九十])\s*[个条项份篇]?"
+    r"|\b(?P<en>first|second|third|fourth|fifth|sixth)\b",
+    re.I,
+)
+_READ_ONLY_ORDINAL = re.compile(
+    r"(?:只|仅)(?:能)?(?:读|读取|阅读|打开|访问)\s*(?:下面的?)?\s*第\s*"
+    r"|\bonly\s+(?:read|open|visit)\s+the\s+(?:first|second|third|fourth|fifth|sixth)\b",
+    re.I,
+)
+_DECLARED_LINK_COUNT = re.compile(
+    r"(?P<n>[1-9]\d?|[一二两三四五六七八九十])\s*(?:个|条|份|篇|页)"
+    r"|\b(?P<en>one|two|three|four|five|six)\b",
+    re.I,
+)
+_URL_SLOT = re.compile(r"\ue000(\d+)\ue001")
+
+
+def _ordinal_index(match: re.Match[str]) -> int:
+    token = (match["n"] or match["en"]).casefold()
+    if token.isdecimal():
+        return int(token) - 1
+    if token in "一二两三四五六七八九十":
+        return "一二三四五六七八九十".index(token.replace("两", "二"))
+    return {
+        "first": 0,
+        "second": 1,
+        "third": 2,
+        "fourth": 3,
+        "fifth": 4,
+        "sixth": 5,
+        "one": 0,
+        "two": 1,
+        "three": 2,
+        "four": 3,
+        "five": 4,
+        "six": 5,
+    }[token]
+
+
+def _link_read_limits(text: str) -> tuple[bool, frozenset[str], tuple[str, ...] | None]:
+    """Return a blanket ban, individually denied URLs, and any ordinal allow-list."""
+    urls = extract_urls(text)
+    masked = text
+    for i, url in sorted(enumerate(urls), key=lambda item: -len(item[1])):
+        masked = masked.replace(url, f"\ue000{i}\ue001")
+    denied: set[str] = set()
+    selected: tuple[str, ...] | None = None
+    if ordinal_only := _READ_ONLY_ORDINAL.search(masked):
+        index = _ORDINAL.search(masked, ordinal_only.start())
+        if index:
+            n = _ordinal_index(index)
+            selected = (urls[n],) if n < len(urls) else ()
+    masked = re.sub(r"(除此[之以]外)\s*[,，]\s*", r"\1 ", masked)
+    for clause in re.split(r"[，。；！？,;!?\n]|\.(?=\s|$)", masked):
+        ban = _READ_DENIAL.search(clause)
+        if not ban and not _BACKGROUND.search(clause):
+            continue
+        after = clause[ban.end() :] if ban else ""
+        if ban and (_OTHER_PAGES.search(clause[: ban.start()]) or _OTHER_PAGES.match(after)):
+            # The general ban names other pages, not the fixed sources.
+            continue
+        if ban and _ALL_PAGES.match(after):
+            return True, frozenset(), ()
+        slots = [int(m[1]) for m in _URL_SLOT.finditer(clause)]
+        if ban and not after.strip() and not slots and not _ORDINAL.search(clause):
+            return True, frozenset(), ()
+        if slots:
+            denied.update(urls[n] for n in slots)
+        elif ban:
+            denied.update(
+                urls[n] for m in _ORDINAL.finditer(clause) if (n := _ordinal_index(m)) < len(urls)
+            )
+    return False, frozenset(denied), selected
+
+
+def allowed_read_directions(request: str) -> str:
+    """Remove narrow deny phrases only from an already-enforced fixed read plan."""
+    return _READ_DENIAL.sub("", request)
+
+
+def _exact_url_key(url: str) -> tuple[str, str, str]:
+    # Fragments never change what the server receives. Do not expand a ban to
+    # unrelated paths or overwrite the exact citation string.
+    parsed = urlsplit(url)
+    return (parsed.netloc.casefold(), parsed.path.rstrip("/"), parsed.query)
+
+
 @dataclass(frozen=True)
 class SourceScope:
     """User-selected sources for one turn, independent of the model and research task."""
@@ -297,12 +413,15 @@ class SourceScope:
     links_only: bool = False
     online_only: bool = False
     excluded: frozenset[str] = frozenset()
+    denied_urls: frozenset[str] = frozenset()
+    no_web: bool = False
 
     @property
     def remaining_platforms(self) -> bool:
         """Excluding a site never expands an explicit positive scope."""
         return bool(
-            self.excluded and not (self.local or self.platforms or self.links_only or self.domains)
+            self.excluded
+            and not (self.local or self.platforms or self.links_only or self.domains or self.no_web)
         )
 
     def _permits_platform(self, platform: str) -> bool:
@@ -321,12 +440,18 @@ class SourceScope:
             or self.links_only
             or self.online_only
             or self.excluded
+            or self.denied_urls
+            or self.no_web
         )
 
     def allows_url(self, url: str) -> bool:
-        if not self.restricted or (self.online_only and not self.excluded):
+        if self.no_web or self.local:
+            return False
+        if not self.restricted:
             return True
         try:
+            if any(_exact_url_key(url) == _exact_url_key(denied) for denied in self.denied_urls):
+                return False
             parsed = urlsplit(url)
             host = parsed.hostname or ""
             platform = infer_source_platform_from_url(url)
@@ -337,6 +462,10 @@ class SourceScope:
                 and host
                 and (
                     url in self.urls
+                    or (
+                        not (self.links_only or self.platforms or self.domains or self.excluded)
+                        and (self.online_only or self.denied_urls)
+                    )
                     or self._permits_platform(platform)
                     or any(host == d or host.endswith("." + d) for d in self.domains)
                 )
@@ -348,14 +477,16 @@ class SourceScope:
         """Apply before dispatch, including automatic follow-ups and explicit tools."""
         if not self.restricted:
             return True
+        if self.no_web:
+            return False
         if self.local:
             # The per-turn registry binds both handlers to the selected local scope.
             return name in {"read_content", "search_local_content"}
         # Generic web search cannot enforce site exclusions. Use only known
         # platform adapters and check URLs again before reads and redirects.
         if (
-            self.online_only
-            and not self.excluded
+            (self.online_only or self.denied_urls)
+            and not (self.excluded or self.platforms or self.links_only or self.domains)
             and name in {"search_web", "search_platform_content"}
         ):
             return True
@@ -371,31 +502,53 @@ class SourceScope:
 def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceScope:
     """A new choice replaces a previous one. Only referential turns inherit restrictions."""
     excluded: frozenset[str] = frozenset()
+    denied: frozenset[str] = frozenset()
     for original in (request, *reversed(tuple(prior_user_turns))):
         scoped, negative = split_platform_exclusions(original)
         text = search_directions(scoped)
         excluded |= negative
+        no_web, denied_here, ordinal_urls = _link_read_limits(_SEARCH_TERM.sub(" ", original))
+        denied |= denied_here
+        if no_web:
+            return SourceScope(no_web=True)
         if local := collection_scope(text):
             return SourceScope(local=local)
         if _OFFLINE.search(text):
             return SourceScope(local="collected")
+        if ordinal_urls is not None:
+            bound = SourceScope(denied_urls=denied, excluded=excluded)
+            urls = tuple(url for url in ordinal_urls if bound.allows_url(url))
+            return SourceScope(urls=urls, links_only=True, excluded=excluded, denied_urls=denied)
         if match := _ONLY.search(text):
             clause = re.split(r"[，。；！？?!;\n]", text[match.end() :], maxsplit=1)[0]
             if (sites := _link_selection(clause)) is not None:
                 # “指定的 GitHub 链接” is an intersection, not a grant to all of GitHub.
-                bound = SourceScope(platforms=sites)
-                urls = tuple(url for url in extract_urls(scoped) if bound.allows_url(url))
-                return SourceScope(urls=urls, links_only=True, excluded=excluded)
+                bound = SourceScope(platforms=sites, excluded=excluded, denied_urls=denied)
+                positive = _ONLY.search(scoped)
+                after_positive = extract_urls(scoped[positive.end() :]) if positive else []
+                candidates = after_positive or extract_urls(scoped)
+                noun = _LINK_NOUN.search(clause)
+                prefix = clause[: noun.start()] if noun else ""
+                if declared := _DECLARED_LINK_COUNT.search(prefix):
+                    candidates = candidates[: _ordinal_index(declared) + 1]
+                elif re.search(r"(?:这[个一份条篇]|這[個一份條篇]|\bthis\b)", prefix, re.I):
+                    candidates = candidates[:1]
+                urls = tuple(url for url in candidates if bound.allows_url(url))
+                return SourceScope(
+                    urls=urls, links_only=True, excluded=excluded, denied_urls=denied
+                )
             platforms, domains = _selected_sites(clause)
             # Keep recognized natural forms that put a qualifier before the list.
             if not (platforms or domains):
                 platforms = named_platforms(clause)
                 domains = tuple(domain for name, domain in _STORES.items() if name in clause)
             if platforms or domains:
-                return SourceScope(platforms=platforms, domains=domains, excluded=excluded)
+                return SourceScope(
+                    platforms=platforms, domains=domains, excluded=excluded, denied_urls=denied
+                )
         if _ONLINE.search(text):
-            return SourceScope(online_only=True, excluded=excluded)
+            return SourceScope(online_only=True, excluded=excluded, denied_urls=denied)
         narrowing = negative and not text.strip(" ，。；、！？.?!,;\t\n")
         if _EXPAND.search(text) or not (_FOLLOWUP.search(text) or narrowing):
             break
-    return SourceScope(excluded=excluded)
+    return SourceScope(excluded=excluded, denied_urls=denied)
