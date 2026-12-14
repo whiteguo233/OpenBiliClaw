@@ -1255,3 +1255,33 @@ def test_fixed_link_reads_exhaust_retries_before_deciding_on_inference(
         assert hops and hops[0] == 4 and "1 份指定原文未读到" in reply
     else:
         assert hops == [4] and "模型比较" in reply
+
+
+def test_named_fixed_links_without_spaces_stop_after_two_failed_reads_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, call
+
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a, b = "https://github.com/octocat/Hello-World", "https://github.com/org/repo"
+    question = f"只用以下两个指定的 GitHub 链接，比较两份资料：{a}、{b}。然后说明用途。"
+    monkeypatch.setattr(
+        "openbiliclaw.agent.tools.research_tools.fetch_public_webpage",
+        lambda *a, **kw: pytest.fail("no generic web request"),
+    )
+    read = AsyncMock(side_effect=ValueError("unreadable"))
+    ctx = AgentToolContext(research_github=SimpleNamespace(get_public_readme=read))
+    calls = []
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            calls.append(kwargs)
+            return LLMResponse(content="不应调用模型")
+
+    first, saved = _durable_research(tmp_path, question, Model(), build_agent_tool_registry(ctx))
+    assert read.await_args_list == [call("octocat", "Hello-World"), call("org", "repo")]
+    assert calls == [] and "2 份指定原文未读到" in saved["reply"]
+    assert [e["arguments"]["url"] for kind, e in first if kind == "tool_call"] == [a, b]
+    assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]

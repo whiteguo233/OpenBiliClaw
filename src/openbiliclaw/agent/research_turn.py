@@ -236,7 +236,8 @@ class ResearchTurn:
         supplied = tuple(
             url
             for url in extract_urls(scoped)
-            if not self.sources.excluded or self.sources.allows_url(url)
+            if not (self.sources.excluded or self.sources.links_only)
+            or self.sources.allows_url(url)
         )
         urls = self.sources.urls or supplied
         if self.sources.excluded:

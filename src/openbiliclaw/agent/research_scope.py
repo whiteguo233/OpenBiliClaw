@@ -102,6 +102,12 @@ _LINKS = re.compile(
     r"^(?:我给的|下[面列]|以下|这|给定的|these|the)?.{0,8}(?:链接|页面|网址|links?|pages?)|^https?://",
     re.I,
 )
+_LINK_NOUN = re.compile(r"链接|页面|网址|(?<![a-z0-9])(?:links?|pages?|urls?)(?![a-z0-9])", re.I)
+_LINK_MODIFIERS = re.compile(
+    r"我给的|下[面列]|以下|这|给定|指定|提供|来自|公开|原始|的|[\d一二两三四五六七八九十个条份页些]"
+    r"|[\s、,/&和与或]|\b(?:the|these|following|specified|provided|public|original|one|two|three|and|or)\b",
+    re.I,
+)
 _PLATFORM_NAMES = {
     "bilibili": r"B\s*站|哔哩哔哩",
     "xiaohongshu": "小红书",
@@ -236,6 +242,21 @@ def named_platforms(text: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(m.lastgroup for m in matches if m.lastgroup))
 
 
+def _link_selection(clause: str) -> tuple[str, ...] | None:
+    """Recognize a fixed-link noun phrase, never a site-wide search instruction."""
+    if clause.startswith(("https://", "http://")):
+        return ()
+    noun = _LINK_NOUN.search(clause, 0, 80)
+    if not noun:
+        return () if _LINKS.match(clause) else None
+    prefix = clause[: noun.start()]
+    # Preserve the old short forms, but only extend them for explicit
+    # modifiers and registered platform names, not arbitrary intervening text.
+    if not _LINKS.match(clause) and _LINK_MODIFIERS.sub("", _PLATFORM.sub("", prefix)):
+        return None
+    return tuple(p for p in named_platforms(prefix) if p != "web")
+
+
 @dataclass(frozen=True)
 class SourceScope:
     """User-selected sources for one turn, independent of the model and research task."""
@@ -331,10 +352,11 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
             return SourceScope(local="collected")
         if match := _ONLY.search(text):
             clause = re.split(r"[，。；！？?!;\n]", text[match.end() :], maxsplit=1)[0]
-            if _LINKS.search(clause):
-                return SourceScope(
-                    urls=tuple(extract_urls(scoped)), links_only=True, excluded=excluded
-                )
+            if (sites := _link_selection(clause)) is not None:
+                # “指定的 GitHub 链接” is an intersection, not a grant to all of GitHub.
+                bound = SourceScope(platforms=sites)
+                urls = tuple(url for url in extract_urls(scoped) if bound.allows_url(url))
+                return SourceScope(urls=urls, links_only=True, excluded=excluded)
             platforms = named_platforms(clause)
             domains = tuple(domain for name, domain in _STORES.items() if name in clause)
             if platforms or domains:

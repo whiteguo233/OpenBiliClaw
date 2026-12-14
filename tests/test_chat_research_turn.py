@@ -1087,3 +1087,35 @@ def test_threshold_quotes_are_bounded_and_never_from_local_or_offscreen_text():
     assert not replace(doc, local=True).threshold_quotes(values, set())
     assert doc.threshold_quotes(values, set()) == lines[:4]
     assert replace(doc, offset=400, more=True).threshold_quotes(values, set()) == lines[1:-1]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "只用以下两个指定的 GitHub 链接",
+        "只用下列两条来自 GitHub 的公开网址",
+        "仅参考这两个 GitHub 原始 URL",
+        "only use the following two specified GitHub links",
+    ],
+)
+def test_named_platform_qualifies_fixed_links_instead_of_granting_site_access(prefix):
+    other = "https://github.com/org/b"
+    question = f"{prefix}，比较两份原文。{A}、{other}。另有一条其他平台资料 {B}"
+    for scope in [source_scope(question), source_scope("继续核对第一条", [question])]:
+        assert scope.links_only and scope.urls == (A, other)
+        assert scope.allows_url(A) and not scope.allows_url(B)
+        assert not scope.allows_url("https://github.com/org/c")
+        assert not scope.permits("search_platform_content", {"platform": "github"})
+        assert not scope.permits("search_web", {})
+    assert not source_scope(question + "，排除 GitHub").allows_url(A)
+
+
+def test_fixed_link_qualifier_neither_loosens_exclusions_nor_hijacks_keyword_search():
+    scope = source_scope(f"只用以下两个指定的 GitHub 和 V2EX 链接，排除 GitHub。{A}、{B}")
+    assert scope.links_only and scope.allows_url(B) and not scope.allows_url(A)
+    assert not scope.allows_url("https://www.v2ex.com/t/456")
+    for request in ["只在 GitHub 搜索「链接」", "只查 GitHub，搜索「Python」，附原始链接"]:
+        site = source_scope(request)
+        assert not site.links_only and site.permits(
+            "search_platform_content", {"platform": "github"}
+        )
