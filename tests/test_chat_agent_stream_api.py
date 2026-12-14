@@ -1131,9 +1131,9 @@ def test_platform_exclusion_survives_plan_model_calls_and_durable_replay(tmp_pat
     assert redirect_allowed.get() is None
 
 
-@pytest.mark.parametrize("in_readme", [True, False])
+@pytest.mark.parametrize("in_readme,timeout", [(True, False), (False, False), (True, True)])
 def test_research_reads_later_evidence_once_before_synthesis_and_replay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_readme: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_readme: bool, timeout: bool
 ) -> None:
     """Real readers with synthetic upstream bodies; only the second README page has the rule."""
     from unittest.mock import AsyncMock
@@ -1149,7 +1149,12 @@ def test_research_reads_later_evidence_once_before_synthesis_and_replay(
     )
     post = "插入的是带路径和行号的引用，不是源码。" + "说明。" * 550
     later = "Selections over 200 lines require a second confirmation."
-    guide = "Introduction. " * 260 + (later if in_readme else "") + "\nMac 全屏请使用翻页组合键。"
+    guide = (
+        "Introduction. " * 260
+        + "\n"
+        + (later if in_readme else "")
+        + "\nMac 全屏请使用翻页组合键。"
+    )
     get_topic = AsyncMock(return_value={"title": "说明", "content": post})
     get_readme = AsyncMock(return_value=guide)
     ctx = AgentToolContext(
@@ -1168,6 +1173,8 @@ def test_research_reads_later_evidence_once_before_synthesis_and_replay(
             seen.append(kwargs["tools"])
             pages = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
             body = "".join(page["content"] for page in pages if page["url"] == repo)
+            if timeout:
+                raise TimeoutError
             rule = "需二次确认" if later in body else false_claim
             return LLMResponse(
                 content=(
@@ -1187,7 +1194,13 @@ def test_research_reads_later_evidence_once_before_synthesis_and_replay(
     assert pages[2]["next_offset"] is None and pages[2]["material"] == "readme"
     assert pages[1]["content"] + pages[2]["content"] == guide
     assert topic in saved["reply"] and repo in saved["reply"]
-    if in_readme:
+    if timeout:
+        assert seen == [[]]
+        assert "模型服务未完成" in saved["reply"] and "需二次确认" not in saved["reply"]
+        assert saved["reply"].count(later) == 1
+        assert saved["reply"].index(repo) < saved["reply"].index(later)
+        assert "原文摘录（仅数值匹配）" in saved["reply"] and "Introduction." not in saved["reply"]
+    elif in_readme:
         assert seen == [[]]
         assert "需二次确认" in saved["reply"] and "翻页组合键" in saved["reply"]
     else:

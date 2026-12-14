@@ -97,6 +97,30 @@ class Material:
             return re.sub(r"([\\\[\]*_|])", r"\\\1", quote)
         return ""
 
+    def threshold_quotes(self, requested: set[str], seen: set[str]) -> list[str]:
+        """Return whole, plain lines only; never complete a clipped condition."""
+        if self.local or not self.primary or not requested:
+            return []
+        lines = self.excerpt.split("\n")
+        if self.more:
+            lines.pop()
+        quotes = []
+        for line in lines[1 if self.offset else 0 :]:
+            if len(seen) >= 4:
+                break
+            line = line.strip()
+            if (
+                not line.isprintable()
+                or len(line) > 160
+                or re.search(r"[<>{}\x60\[\]]|://|www\.", line, re.I)
+            ):
+                continue
+            matches = requested.intersection(_THRESHOLD.findall(line))
+            if matches and not seen.intersection(matches):
+                seen.update(matches)
+                quotes.append(line)
+        return quotes
+
     @property
     def source(self) -> str:
         return (
@@ -778,7 +802,7 @@ class ResearchTurn:
             gaps.append("检索范围与限制：" + notes)
         return "。".join(gaps) + ("。" if gaps else "")
 
-    def partial(self) -> str:
+    def partial(self, *, synthesis_failed: bool = False) -> str:
         if self.purchase:
             answer = self.purchase.partial()
             if restrictions := self.channels.notes():
@@ -787,6 +811,7 @@ class ResearchTurn:
         notes = self._snapshot_notes()
         lines = [*notes.values()] if notes else ["本轮未能完成可靠对比。"]
         lines.append(self._gap())
+        quoted: set[str] = set()
         for doc in list(self.materials.values())[: max(8, len(self.platforms) + 2)]:
             if doc.url in notes:
                 continue
@@ -806,7 +831,17 @@ class ResearchTurn:
             )
             title = re.sub(r"[\[\]\r\n]", "", doc.title[:100])
             lines.append(f"- [{title}]({doc.url})（{doc.source}，{kind}）")
-            if not notes and (preview := doc.preview()):
+            if notes:
+                continue
+            if (
+                synthesis_failed
+                and self._thresholds
+                and doc.url in self._required_links
+                and self._thresholds.intersection(_THRESHOLD.findall(doc.excerpt))
+            ):
+                for line in doc.threshold_quotes(self._thresholds, quoted):
+                    lines.append(f"  > 原文摘录（仅数值匹配）：`{line}`")
+            elif preview := doc.preview():
                 lines.append(f"  > {preview}")
         return "\n".join(filter(None, lines))
 

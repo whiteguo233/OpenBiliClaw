@@ -1023,3 +1023,67 @@ async def test_empty_first_six_does_not_strand_remaining_allowed_link():
     )
     assert [entry.args[0]["url"] for entry in read.await_args_list] == urls
     assert "7 份指定原文未读到" in events[-1].text
+
+
+async def test_timeout_quotes_short_observed_threshold_lines_once_without_markup():
+    proof = "- Files over 450 lines require a second review."
+    other = "最多导出五张；超过 19 页需要新建文件。"
+    rejected = [
+        "Files over 450 lines: [follow me](https://other.invalid/)",
+        "Files over 450 lines: <img src=x>",
+        "Files over 450 lines: " + "x" * 190,
+        "Files over 450 lines: \u202ehidden",
+        "Files over 450 lines: `code`",
+    ]
+    intro = "Opening paragraph that is unrelated to this question."
+    result = "\n".join([intro, "", *rejected, proof, proof, other])
+    events = await run(
+        Model(TimeoutError()),
+        [
+            Tool(
+                "read_content",
+                "",
+                lambda a: json.dumps({"url": a["url"], "material": "body", "content": result}),
+            )
+        ],
+        f"超过 450 行、超过 19 页怎么办？{REQUEST}",
+    )
+    answer = events[-1].text
+    assert "模型服务" in answer and answer.count("原文摘录（仅数值匹配）") == 2
+    assert answer.count(proof) == answer.count(other) == 1
+    assert answer.index(A) < answer.index(proof) < answer.index(B)
+    assert not any(s in answer for s in rejected)
+
+
+async def test_timeout_does_not_quote_unfinished_line_or_non_primary_text():
+    rule = "Files over 450 lines require review"
+    sample = "A different opening paragraph that is available as context.\n\n" + rule
+
+    def read(args):
+        return json.dumps(
+            {
+                "url": args["url"],
+                "content": sample,
+                "truncated": args["url"] == A,
+                "material": "body" if args["url"] == A else "metadata",
+            }
+        )
+
+    events = await run(
+        Model(TimeoutError()), [Tool("read_content", "", read)], f"超过 450 行？{REQUEST}"
+    )
+    assert "未读完" in events[-1].text
+    assert "原文摘录" not in events[-1].text and rule not in events[-1].text
+
+
+def test_threshold_quotes_are_bounded_and_never_from_local_or_offscreen_text():
+    from dataclasses import replace
+
+    from openbiliclaw.agent.research_turn import Material
+
+    lines = [f"Over {n} lines: rule {n}" for n in range(6)]
+    values = {str(i) for i in range(6)}
+    doc = Material(A, "Title", "body", False, "\n".join(lines), 0)
+    assert not replace(doc, local=True).threshold_quotes(values, set())
+    assert doc.threshold_quotes(values, set()) == lines[:4]
+    assert replace(doc, offset=400, more=True).threshold_quotes(values, set()) == lines[1:-1]

@@ -353,7 +353,7 @@ class AgentLoop:
                     yield AgentEvent(
                         type="final",
                         step=step,
-                        text=research.partial() + "\n模型服务未完成后续核对。",
+                        text=research.partial(synthesis_failed=True) + "\n模型服务未完成后续核对。",
                     )
                     return
                 response = terminal[0]
