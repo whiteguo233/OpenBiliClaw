@@ -357,6 +357,10 @@ class AgentLoop:
                 text = (response.content or "").strip()
                 reasoning = response.reasoning_content or ""
                 calls = self._normalize_tool_calls(response)
+                if calls and research.citation_only and not required_tools:
+                    # A provider may emit calls despite receiving no tools. A
+                    # citation repair never grants another read or another hop.
+                    calls, text = [], ""
             if not calls:
                 if research.guarded:
                     checked_reply, correction = research.finish(text)

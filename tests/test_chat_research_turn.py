@@ -641,3 +641,126 @@ def test_repair_guide_lists_only_primary_material_and_never_copies_tool_text():
     assert "有原文内容" not in guide and "example.com" not in guide
     text = f"[项目]({A})和[讨论]({B})"
     assert state.finish(text) == (text, "")
+
+
+async def test_in_depth_is_not_the_same_as_cross_platform():
+    """Two same-site originals satisfy a deep dive restricted to that one site."""
+    other = "https://github.com/org/b"
+    answer = f"适用条件：[甲]({A})、[乙]({other})"
+    searches = []
+
+    def search(args):
+        searches.append(args["platform"])
+        return json.dumps({"items": [{"url": A}, {"url": other}]})
+
+    events = await run(
+        Model(LLMResponse(content=answer), LLMResponse(content=answer)),
+        [
+            Tool("search_platform_content", "", search),
+            Tool("search_web", "", lambda _: pytest.fail("out of scope")),
+            Tool("read_content", "", lambda a: document(a["url"])),
+        ],
+        "只在 GitHub 深度搜索「Python」，比较这两个项目",
+    )
+    assert searches == ["github"]
+    assert events[-1].text == answer
+
+
+async def test_only_one_allowed_link_does_not_demand_an_unrelated_second_source():
+    answer = f"原文说：[甲]({A})"
+    events = await run(
+        Model(LLMResponse(content=answer), LLMResponse(content=answer)),
+        [Tool("read_content", "", lambda a: document(a["url"]))],
+        "只用这个链接深度研究：" + A,
+    )
+    assert events[-1].text == answer
+
+
+async def test_local_body_does_not_complete_a_cross_platform_claim():
+    def read(args):
+        if args.get("item_key"):
+            return json.dumps(
+                {"url": B, "item_key": "v2ex:123", "content": "本地材料", "material": "body"}
+            )
+        return document(A)
+
+    overclaim = LLMResponse(content=f"跨站确认 [甲]({A}) [乙]({B})")
+    events = await run(
+        Model(
+            call("read_content", item_key="v2ex:123"),
+            call("read_content", url=A),
+            overclaim,
+            overclaim,
+        ),
+        [Tool("read_content", "", read)],
+        "跨平台研究，核对本地与线上材料",
+    )
+    assert "跨站确认" not in events[-1].text
+    assert "未在线核实" in events[-1].text
+    assert A in events[-1].text and B in events[-1].text
+
+
+@pytest.mark.parametrize("verb", ["只对比", "只比较", "只核对", "只参考"])
+def test_explicit_verbs_keep_supplied_links_restricted(verb):
+    scope = source_scope(f"{verb}下面两个链接：{A} 和 {B}")
+    assert scope.links_only and scope.allows_url(A) and scope.allows_url(B)
+    assert not scope.permits("search_web", {})
+    assert not scope.allows_url("https://github.com/org/c")
+
+
+async def test_three_link_brief_cannot_hide_an_uncited_third_original():
+    third = "https://docs.python.org/3/"
+    draft = LLMResponse(content=f"三者均一致 [甲]({A}) [乙]({B})")
+    events = await run(
+        Model(draft, draft),
+        [Tool("read_content", "", lambda a: document(a["url"]))],
+        f"只用以下三个链接，分别概括主要用途，分别引用。{A} {B} {third}",
+    )
+    assert "三者均一致" not in events[-1].text
+    assert all(url in events[-1].text for url in (A, B, third))
+    assert "引用未通过核对" in events[-1].text
+
+
+async def test_blocked_public_page_is_not_reported_as_empty_or_unknown():
+    from openbiliclaw.agent.tools.web_reading import WebReadingError
+
+    def read(args):
+        raise WebReadingError("blocked_target", "do-not-include-origin")
+
+    events = await run(Model(LLMProviderError("offline")), [Tool("read_content", "", read)])
+    assert "公开地址" in events[-1].text and "do-not-include-origin" not in events[-1].text
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["只在 GitHub 深度搜索「Python」，不要跨平台", "只在 GitHub 深度搜索「跨平台」"],
+)
+async def test_negated_or_quoted_cross_platform_is_not_a_source_requirement(question):
+    other = "https://github.com/org/b"
+    answer = f"[甲]({A}) 和 [乙]({other})"
+    events = await run(
+        Model(LLMResponse(content=answer), LLMResponse(content=answer)),
+        [
+            Tool(
+                "search_platform_content",
+                "",
+                lambda _: json.dumps({"items": [{"url": A}, {"url": other}]}),
+            ),
+            Tool("read_content", "", lambda a: document(a["url"])),
+        ],
+        question,
+    )
+    assert events[-1].text == answer
+
+
+async def test_no_reopen_if_provider_emits_calls_during_citation_repair():
+    reads = []
+    model = Model(LLMResponse(content="no citations"), call("read_content", url=A))
+
+    def read(args):
+        reads.append(args["url"])
+        return document(args["url"])
+
+    events = await run(model, [Tool("read_content", "", read)])
+    assert reads == [A, B]
+    assert "引用未通过核对" in events[-1].text and "no citations" not in events[-1].text

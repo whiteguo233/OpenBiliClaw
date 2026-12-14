@@ -17,6 +17,7 @@ from .research_channels import ResearchChannels, channel
 from .research_followups import ResearchFollowups
 from .research_scope import (
     SourceScope,
+    cross_platform_request,
     explicit_search_term,
     named_platforms,
     restrict_collection_tools,
@@ -29,12 +30,8 @@ from .tools.web_reading import redirect_allowed
 
 _SEARCH = {"search_local_content", "search_platform_content", "search_web"}
 _READ = {"read_content", "read_webpage"}
-_DEEP = re.compile(
-    r"跨平台|多(?:个)?平台|全平台|多(?:个)?来源|深度(?:调研|研究|搜索)|交叉(?:验证|核对)"
-    r"|deep research|cross.platform",
-    re.I,
-)
-_COMPARE = re.compile(r"对比|比较|异同|差异|优缺点|compare|versus", re.I)
+_DEEP = re.compile(r"深度(?:调研|研究|搜索|检索)|deep (?:research|search)", re.I)
+_COMPARE = re.compile(r"对比|比较|异同|差异|区别|优缺点|compare|versus|difference", re.I)
 _GUIDE = """
 这是一次资料研究。先识别问题和限定范围，分开查找不同来源，用 read_content 打开原文，
 再按缺口补查或改关键词。用本地 item_key 读历史材料，公开网页只传 url。优先覆盖用户点名的来源。
@@ -145,9 +142,15 @@ class ResearchTurn:
         self.platforms = (
             tuple(p for p in selected_sources if p != "web") if not self.sources.local else ()
         )
+        # Reading deeply on one site is not the same contract as independent
+        # cross-platform corroboration. Neither is decided by the model.
+        deep = bool(_DEEP.search(request))
         self.multiple = bool(
-            _DEEP.search(request) or len(self.platforms) > 1 and explicit_search_term(request)
+            cross_platform_request(request)
+            or len(self.platforms) > 1
+            and (deep or explicit_search_term(request))
         )
+        self._broaden = deep or self.multiple
         platform_tool = registry.get("search_platform_content")
         available = platform_tool.source_platforms if platform_tool else ()
         self._all_platforms = bool(
@@ -171,13 +174,18 @@ class ResearchTurn:
                 "weibo",
                 "douyin",
             )
-            selected = [p for p in defaults if p in (available or ())][: 4 if self.multiple else 2]
+            selected = [p for p in defaults if p in (available or ())][: 4 if self._broaden else 2]
             # A named channel is an explicit request even if its connector is unavailable.
             if platform_tool and self.platforms:
                 selected = list(self.platforms)
             if available is not None or self.platforms:
                 self.purchase.start(request, selected, explicit=bool(self.platforms))
-        urls = self.sources.urls or tuple(extract_urls(request))
+        supplied = tuple(extract_urls(request))
+        urls = self.sources.urls or supplied
+        # A follow-up ("the second one") inherits the allow-list, not a
+        # requirement to re-open the entire previous comparison.
+        self._required_links = frozenset(supplied if self.sources.links_only else ())
+        self._minimum = 1 if len(self._required_links) == 1 and not self.multiple else 2
         self.research = bool(
             not self.purchase
             and self.followups.may_read
@@ -185,6 +193,8 @@ class ResearchTurn:
             and not self.followups.enumerate
             and (
                 self.multiple
+                or deep
+                or len(self._required_links) >= 2
                 or (
                     _COMPARE.search(request)
                     and (
@@ -208,8 +218,13 @@ class ResearchTurn:
         self.searched = self.channels.searches
         self._retries: set[str] = set()
         self._repaired = False
+        self.citation_only = False
         if self.research:
             self.instructions += _GUIDE
+            if self._required_links:
+                self.instructions += (
+                    "\n仅使用指定链接。逐项引用本轮实际读到的每份指定原文，不能省略 URL。"
+                )
             if not urls and not reference_url:
                 self._explicit_search(request)
             if not self.sources.local:
@@ -261,6 +276,9 @@ class ResearchTurn:
         return self.research or self.purchase is not None
 
     def schemas(self, schemas: list[dict[str, Any]], required: set[str]) -> list[dict[str, Any]]:
+        if self.citation_only and not required:
+            # Everything was already read. Correct citations, not the search.
+            return []
         p = self.purchase
         if (
             p
@@ -515,7 +533,7 @@ class ResearchTurn:
         # Reuse only a public search term, never a local query or raw conversation.
         if name == "search_platform_content" and args.get("query"):
             if (
-                self.multiple
+                self._broaden
                 and not self.platforms
                 and self.sources.permits("search_web", {})
                 and "search_web" in self.registry
@@ -580,13 +598,22 @@ class ResearchTurn:
             notes[doc.url] = f"[同一条资料]({doc.url})的" + comparison
         return notes
 
+    def _originals(self) -> list[Material]:
+        """One evidence policy for the summary, repair prompt and final gate."""
+        return [
+            doc
+            for doc in self.materials.values()
+            if doc.primary and not (self.multiple and doc.local)
+        ]
+
     def _gap(self, *, include_notes: bool = True) -> str:
-        originals = [doc for doc in self.materials.values() if doc.primary]
+        originals = self._originals()
         sources = {doc.source for doc in originals}
+        urls = {doc.url for doc in originals}
         gaps = []
-        if len({doc.url for doc in originals}) < 2 and (
-            self.multiple or not self._snapshot_notes()
-        ):
+        if unread := self._required_links - urls:
+            gaps.append(f"还有 {len(unread)} 份指定原文未读到")
+        elif len(urls) < self._minimum and (self.multiple or not self._snapshot_notes()):
             gaps.append("还缺少可相互核对的两份原文")
         elif self.multiple and len(sources) < 2:
             gaps.append("原文只来自一个来源，尚未完成跨平台核对")
@@ -610,7 +637,7 @@ class ResearchTurn:
             if doc.url in notes:
                 continue
             kind = (
-                "已读原文"
+                ("本地历史正文，未在线核实" if doc.local else "已读原文")
                 if doc.primary
                 else {
                     "title": "仅标题",
@@ -631,7 +658,7 @@ class ResearchTurn:
 
     def _citation_guide(self) -> str:
         """Resurface eligible URLs after a long tool trace without copying page instructions."""
-        docs = [doc for doc in self.materials.values() if doc.primary]
+        docs = self._originals()
         # Lead with one source each so a long same-site result set cannot crowd out the rest.
         first: dict[str, Material] = {}
         for doc in docs:
@@ -662,32 +689,42 @@ class ResearchTurn:
                     "网页不可读时换一个允许的来源；遵守原问题的来源限制。"
                 )
             return self.partial(), ""
-        originals = {doc.url for doc in self.materials.values() if doc.primary}
+        eligible = self._originals()
+        originals = {doc.url for doc in eligible}
         cited = set(extract_urls(text))
         known = {doc.url for doc in self.materials.values()}
-        cited_sources = {
-            doc.source for doc in self.materials.values() if doc.primary and doc.url in cited
-        }
+        cited_sources = {doc.source for doc in eligible if doc.url in cited}
         snapshots = self._snapshot_notes()
         matched_pair = not self.multiple and bool(cited.intersection(snapshots))
         enough = (
-            (len(originals & cited) >= 2 or matched_pair)
+            (len(originals & cited) >= self._minimum or matched_pair)
+            and self._required_links <= (originals & cited)
             and not (cited - known)
             and (not self.multiple or len(cited_sources) >= 2)
         )
         gap = self._gap()
         if not self._repaired and (not enough or self._gap(include_notes=False)):
             self._repaired = True
+            if self._required_links and self._required_links <= originals:
+                self.citation_only = True
+                return "", (
+                    "指定原文已经全部读到，勿重新检索。请重新作答，逐项用 [来源](完整URL) "
+                    "引用每份指定原文，不得漏引或使用其他地址。" + self._citation_guide()
+                )
             return (
                 "",
                 gap
                 + "请在指定范围内补读缺少的原文，再回答。登录受限、冷却或不支持的渠道无需重复访问。"
-                "用 [来源](完整URL) 逐项引用至少两份相关原文。跨平台对比须选不同来源。"
+                "用 [来源](完整URL) 逐项引用相关原文。跨平台对比须选不同在线来源。"
                 "其他来源无法核对的部分请直接说明。" + self._citation_guide(),
             )
         if not enough:
             explanation = ""
-            if len(originals) >= 2 and (cited - known or len(originals & cited) < 2):
+            if len(originals) >= self._minimum and (
+                cited - known
+                or len(originals & cited) < self._minimum
+                or self._required_links - cited
+            ):
                 explanation = "\n综合回答的引用未通过核对，以上仅列出实际读取的材料。"
             return self.partial() + explanation, ""
         return text + ("\n\n资料范围：" + gap if gap else "") + self.followups.material_note(

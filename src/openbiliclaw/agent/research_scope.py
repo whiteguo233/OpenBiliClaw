@@ -93,7 +93,8 @@ _OFFLINE = re.compile(
 )
 _ONLY = re.compile(
     r"(?<!不)(?<!不要)(?<!别)(?:(?:只|仅)(?:能|允许)?(?:限于?|使用|参考|根据|搜索|在|看|用|查|搜|从)|"
-    r"\bonly (?:use|on|from|search)\b)\s*(?:在|从)?",
+    r"(?:只|仅)(?:对比|比较|核对|分析|阅读|打开)|"
+    r"\bonly (?:use|on|from|search|compare|read)\b)\s*(?:在|从)?",
     re.I,
 )
 _LINKS = re.compile(
@@ -135,6 +136,23 @@ def explicit_search_term(request: str) -> str:
     ):
         return ""
     return (matches[0][1] or bare).strip()
+
+
+def cross_platform_request(text: str) -> bool:
+    """Keep explicit negative instructions and search literals out of evidence policy."""
+    direction = _SEARCH_TERM.sub(" ", text)
+    direction = re.sub(
+        r"(?:不要|不用|无需|不必|禁止|别)\s*(?:再)?(?:跨平台|跨站|多平台|全平台|交叉(?:验证|核对))",
+        "",
+        direction,
+    )
+    return bool(
+        re.search(
+            r"跨平台|跨站|多(?:个)?平台|全平台|多(?:个)?来源|交叉(?:验证|核对)|cross.platform",
+            direction,
+            re.I,
+        )
+    )
 
 
 def named_platforms(text: str) -> tuple[str, ...]:

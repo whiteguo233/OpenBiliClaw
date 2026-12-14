@@ -48,6 +48,8 @@ _REASONS = {
     "upstream_unavailable": "站点服务暂不可用",
     "invalid_response": "返回内容无法解析",
     "connection_failed": "网络连接失败",
+    "blocked_target": "未通过公开地址校验，未读取网页",
+    "unresolved_host": "域名解析失败",
     "unconfirmed": "搜索页未返回可核验的内容",
     "public_page_unavailable": "公开话题页暂不可用",
 }

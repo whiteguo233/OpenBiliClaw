@@ -993,3 +993,75 @@ def test_caption_track_survives_durable_api_replay_without_a_second_read(
     }
     assert dialogue.agent_calls == [{"turn_id": "track-retry"}]
     fetch.assert_awaited_once_with("Y-rmzh0PI3c")
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_two_link_brief_requires_citations_in_stream_and_durable_replay(
+    tmp_path: Path, recovers: bool
+) -> None:
+    """Live Qwen omitted both citations with 区别 rather than 对比 in this prompt."""
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    a = "https://docs.python.org/3/library/argparse.html"
+    b = "https://docs.python.org/3/library/getopt.html"
+    question = (
+        "只用以下两个公开链接，分别说 Python argparse 和 getopt 的主要用途及一个具体区别。"
+        f"分别引用两个原始 URL。{a} {b}"
+    )
+    reads: list[str] = []
+    hops: list[dict[str, Any]] = []
+    draft = "无出处的比较草稿"
+    answer = f"[argparse]({a}) 定义参数，[getopt]({b}) 解析选项。"
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            hops.append(kwargs)
+            return LLMResponse(content=answer if recovers and len(hops) == 2 else draft)
+
+    def read(args: dict[str, str]) -> str:
+        reads.append(args["url"])
+        return json.dumps(
+            {"url": args["url"], "material": "web_text", "content": "synthetic source"}
+        )
+
+    model = Model()
+    registry = ToolRegistry([Tool("read_content", "", read)])
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+        session="desktop",
+    )
+    app = create_app(
+        memory_manager=object(),
+        database=_database(tmp_path),
+        soul_engine=object(),
+        dialogue=dialogue,
+    )
+    app.state.runtime_context.agent_loop = AgentLoop(model, registry, max_steps=8)
+    app.state.runtime_context.agent_tool_registry = registry
+    payload = {
+        "turn_id": "two-link-qa",
+        "message": question,
+        "streaming": True,
+        "session": "desktop",
+    }
+    with TestClient(app) as client:
+        assert client.post("/api/chat/turns", json=payload).status_code == 200
+        first = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+        saved = client.get("/api/chat/turns/two-link-qa").json()
+        retry = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+    assert reads == [a, b] and len(hops) == 2 and not hops[-1]["tools"]
+    assert saved["status"] == "completed" and saved["reply"] == first[-1][1]["reply"]
+    assert first == retry and first[-1][0] == "done"
+    assert a in saved["reply"] and b in saved["reply"]
+    assert draft not in json.dumps(first, ensure_ascii=False)
+    assert draft not in json.dumps(saved, ensure_ascii=False)
+    if recovers:
+        assert saved["reply"] == answer
+    else:
+        assert "引用未通过核对" in saved["reply"]
