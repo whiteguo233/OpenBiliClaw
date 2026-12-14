@@ -764,3 +764,105 @@ async def test_no_reopen_if_provider_emits_calls_during_citation_repair():
     events = await run(model, [Tool("read_content", "", read)])
     assert reads == [A, B]
     assert "引用未通过核对" in events[-1].text and "no citations" not in events[-1].text
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [
+        "排除 GitHub",
+        "不要搜 GitHub",
+        "不要搜索 GitHub",
+        "别在 GitHub 搜",
+        "不要再去 GitHub 搜索",
+        "除了 GitHub 以外",
+        "不要阅读 GitHub",
+        "do not search GitHub",
+        "do not search on GitHub",
+        "do not read GitHub",
+        "don't browse GitHub",
+    ],
+)
+def test_all_except_one_platform_plans_only_allowed_registered_sources(restriction):
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    tools = ToolRegistry(
+        [
+            Tool(
+                "search_platform_content",
+                "",
+                lambda _: "",
+                source_platforms=("github", "reddit", "v2ex", "web"),
+            ),
+            Tool("search_web", "", lambda _: ""),
+            Tool("read_content", "", lambda _: ""),
+        ]
+    )
+    request = "全平台搜索「Python」，" + restriction
+    state = ResearchTurn(request, tools)
+    assert state.next_batch(3) == [
+        ("search_platform_content", {"query": "Python", "platform": p, "limit": 3})
+        for p in ("reddit", "v2ex")
+    ]
+    assert state.next_action() is None
+    for scope in [state.sources, source_scope("继续查第二条", [request])]:
+        assert not scope.local and scope.permits("search_platform_content", {"platform": "v2ex"})
+        assert scope.allows_url(B)
+        assert not scope.allows_url(A)
+        assert not scope.allows_url("https://api.github.com/repos/org/a")
+        assert not scope.permits("search_web", {})
+        assert not scope.permits("search_platform_content", {"platform": "gh"})
+        assert not scope.permits("search_platform_content", {"platform": "web"})
+        assert not scope.permits("read_webpage", {"url": A})
+        assert not scope.permits("read_content", {"url": A})
+
+
+def test_platform_exclusions_do_not_expand_scope_or_interpret_quoted_search_text():
+    assert not source_scope("全平台搜索「排除 GitHub」").restricted
+    assert not source_scope("除了 GitHub，还要搜 V2EX").restricted
+    assert not source_scope("不用排除 GitHub").restricted
+    assert not source_scope("排除 GitHub", ["只在 GitHub 和 V2EX 搜索「Python」"]).allows_url(
+        "https://www.reddit.com/"
+    )
+    assert source_scope("全平台搜索「Python」，排除 GitHub，不要联网").local == "collected"
+    assert source_scope("offline only, do not search GitHub").local == "collected"
+    assert source_scope("do not search the web").local == "collected"
+    assert not source_scope("可以联网再查其他来源了", ["排除 GitHub"]).restricted
+    for scope in [
+        source_scope("只在 GitHub 和 V2EX 搜索「Python」，排除 GitHub"),
+        source_scope("继续核对，排除 GitHub", ["只在 GitHub 和 V2EX 搜索「Python」"]),
+        source_scope(f"只用以下两个链接：{A} 和 {B}，不访问 GitHub"),
+    ]:
+        assert scope.allows_url(B)
+        assert not scope.allows_url(A)
+        assert not scope.allows_url("https://www.reddit.com/r/python/")
+    both = source_scope("跨平台搜公开信息，排除 GitHub、B站和 X")
+    assert both.allows_url(B)
+    for alias in ("github", "bilibili", "twitter"):
+        assert not both.permits("search_platform_content", {"platform": alias})
+    assert not both.allows_url("https://b23.tv/short")
+    assert not both.allows_url("https://x.com/a/status/123")
+
+
+def test_exclusion_in_literal_is_not_a_scope_and_conflicts_never_expand():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    tools = ToolRegistry(
+        [
+            Tool(
+                "search_platform_content", "", lambda _: "", source_platforms=("github", "reddit")
+            ),
+            Tool("search_web", "", lambda _: ""),
+            Tool("read_content", "", lambda _: ""),
+        ]
+    )
+    state = ResearchTurn("全平台搜索「排除 GitHub」", tools)
+    plan = state.next_batch(3)
+    assert [a.get("platform") for n, a in plan] == ["github", "reddit", None]
+    assert all(a["query"] == "排除 GitHub" for n, a in plan)
+    for prompt in [
+        "全平台搜索「Python」，只在 GitHub，排除 GitHub",
+        "全平台搜索「Python」，排除 GitHub 和 Reddit",
+    ]:
+        state = ResearchTurn(prompt, tools)
+        assert not state.next_batch(3)
+        assert not state.sources.permits("search_web", {})

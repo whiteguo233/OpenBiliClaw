@@ -995,15 +995,50 @@ def test_caption_track_survives_durable_api_replay_without_a_second_read(
     fetch.assert_awaited_once_with("Y-rmzh0PI3c")
 
 
+def _durable_research(
+    tmp_path: Path, question: str, model: Any, registry: Any
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]]:
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+        session="desktop",
+    )
+    app = create_app(
+        memory_manager=object(),
+        database=_database(tmp_path),
+        soul_engine=object(),
+        dialogue=dialogue,
+    )
+    app.state.runtime_context.agent_loop = AgentLoop(model, registry, max_steps=12)
+    app.state.runtime_context.agent_tool_registry = registry
+    payload = {
+        "turn_id": "research-qa",
+        "message": question,
+        "streaming": True,
+        "session": "desktop",
+    }
+    with TestClient(app) as client:
+        assert client.post("/api/chat/turns", json=payload).status_code == 200
+        first = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+        saved = client.get("/api/chat/turns/research-qa").json()
+        retry = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+    assert saved["status"] == "completed" and saved["reply"] == first[-1][1]["reply"]
+    assert first == retry and first[-1][0] == "done"
+    return first, saved
+
+
 @pytest.mark.parametrize("recovers", [False, True])
 def test_two_link_brief_requires_citations_in_stream_and_durable_replay(
     tmp_path: Path, recovers: bool
 ) -> None:
     """Live Qwen omitted both citations with 区别 rather than 对比 in this prompt."""
-    from openbiliclaw.agent.loop import AgentLoop
     from openbiliclaw.agent.tools import Tool, ToolRegistry
     from openbiliclaw.llm.base import LLMResponse
-    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
 
     a = "https://docs.python.org/3/library/argparse.html"
     b = "https://docs.python.org/3/library/getopt.html"
@@ -1029,35 +1064,8 @@ def test_two_link_brief_requires_citations_in_stream_and_durable_replay(
 
     model = Model()
     registry = ToolRegistry([Tool("read_content", "", read)])
-    dialogue = SocraticDialogue(
-        llm=None,
-        soul_engine=object(),
-        llm_service=model,
-        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
-        session="desktop",
-    )
-    app = create_app(
-        memory_manager=object(),
-        database=_database(tmp_path),
-        soul_engine=object(),
-        dialogue=dialogue,
-    )
-    app.state.runtime_context.agent_loop = AgentLoop(model, registry, max_steps=8)
-    app.state.runtime_context.agent_tool_registry = registry
-    payload = {
-        "turn_id": "two-link-qa",
-        "message": question,
-        "streaming": True,
-        "session": "desktop",
-    }
-    with TestClient(app) as client:
-        assert client.post("/api/chat/turns", json=payload).status_code == 200
-        first = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
-        saved = client.get("/api/chat/turns/two-link-qa").json()
-        retry = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+    first, saved = _durable_research(tmp_path, question, model, registry)
     assert reads == [a, b] and len(hops) == 2 and not hops[-1]["tools"]
-    assert saved["status"] == "completed" and saved["reply"] == first[-1][1]["reply"]
-    assert first == retry and first[-1][0] == "done"
     assert a in saved["reply"] and b in saved["reply"]
     assert draft not in json.dumps(first, ensure_ascii=False)
     assert draft not in json.dumps(saved, ensure_ascii=False)
@@ -1065,3 +1073,59 @@ def test_two_link_brief_requires_citations_in_stream_and_durable_replay(
         assert saved["reply"] == answer
     else:
         assert "引用未通过核对" in saved["reply"]
+
+
+def test_platform_exclusion_survives_plan_model_calls_and_durable_replay(tmp_path: Path) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.agent.tools.web_reading import redirect_allowed
+    from openbiliclaw.llm.base import LLMResponse
+
+    denied = "https://github.com/org/a"
+    sources = {"reddit": "https://www.reddit.com/r/python/", "v2ex": "https://www.v2ex.com/t/123"}
+    searched = []
+    reads = []
+    reply = f"[甲]({sources['reddit']}) 与 [乙]({sources['v2ex']}) 有各自的用法。"
+
+    def search(args: dict[str, str]) -> str:
+        searched.append((args["platform"], args["query"]))
+        url = sources.get(args["platform"], denied)
+        return json.dumps({"items": [{"url": denied}, {"url": url}]})
+
+    def read(args: dict[str, str]) -> str:
+        reads.append(args["url"])
+        allowed = redirect_allowed.get()
+        assert allowed and not allowed(denied) and allowed(args["url"])
+        return json.dumps({"url": args["url"], "material": "body", "content": "synthetic body"})
+
+    class Model:
+        calls = iter(
+            [
+                ("search_platform_content", {"platform": "gh", "query": "Python"}),
+                ("read_content", {"url": denied}),
+                ("read_webpage", {"url": denied}),
+                ("search_web", {"query": "Python"}),
+            ]
+        )
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            if request := next(self.calls, None):
+                name, args = request
+                return LLMResponse(tool_calls=[{"id": name, "name": name, "arguments": args}])
+            return LLMResponse(content=reply)
+
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=("github", *sources)),
+            Tool("read_content", "", read),
+            Tool("read_webpage", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("unrestricted web query")),
+        ]
+    )
+    first, saved = _durable_research(
+        tmp_path, "全平台搜索「Python」，排除 GitHub", Model(), registry
+    )
+    assert searched == [("reddit", "Python"), ("v2ex", "Python")]
+    assert sorted(reads) == sorted(sources.values())
+    assert len([e for kind, e in first if kind == "tool_result" and not e["ok"]]) == 4
+    assert reply in saved["reply"] and denied not in saved["reply"]
+    assert redirect_allowed.get() is None

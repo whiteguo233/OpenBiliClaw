@@ -21,7 +21,9 @@ from .research_scope import (
     explicit_search_term,
     named_platforms,
     restrict_collection_tools,
+    search_directions,
     source_scope,
+    split_platform_exclusions,
 )
 from .tool_text import explicit_tool_requests
 from .tools.product_offers import transaction_page
@@ -134,34 +136,46 @@ class ResearchTurn:
                 self.instructions += "\n仅查在线来源，不得使用历史收录。"
             elif self.sources.restricted:
                 self.instructions += "\n只能用指定的来源，禁止全网搜索或引用其他来源。"
+        scoped, _ = split_platform_exclusions(request)
+        direction = search_directions(scoped)
+        if self.sources.excluded:
+            self.instructions += "\n排除平台：" + "、".join(sorted(self.sources.excluded))
+            self.instructions += "。请仅使用其余允许的平台，不使用通用网页搜索。"
+            registry = registry.subset(set(registry.names) - {"search_web"})
         self.registry = registry
         self.followups = ResearchFollowups(
-            request, self.sources.local, set(registry.names), reference_url
+            scoped, self.sources.local, set(registry.names), reference_url
         )
-        selected_sources = self.sources.platforms or named_platforms(request)
+        selected_sources = self.sources.platforms or named_platforms(direction)
         self.platforms = (
-            tuple(p for p in selected_sources if p != "web") if not self.sources.local else ()
+            tuple(p for p in selected_sources if p != "web" and p not in self.sources.excluded)
+            if not self.sources.local
+            else ()
         )
         # Reading deeply on one site is not the same contract as independent
         # cross-platform corroboration. Neither is decided by the model.
-        deep = bool(_DEEP.search(request))
+        deep = bool(_DEEP.search(direction))
         self.multiple = bool(
-            cross_platform_request(request)
+            cross_platform_request(direction)
             or len(self.platforms) > 1
-            and (deep or explicit_search_term(request))
+            and (deep or explicit_search_term(scoped))
         )
         self._broaden = deep or self.multiple
         platform_tool = registry.get("search_platform_content")
         available = platform_tool.source_platforms if platform_tool else ()
         self._all_platforms = bool(
             not self.purchase
-            and self.sources.permits("search_web", {})
+            and (self.sources.permits("search_web", {}) or self.sources.remaining_platforms)
             and not self.platforms
-            and not re.search(r"(?:禁止|不要|别|不用|无需|除了|排除)", request)
-            and re.search(r"全平台\s*(?:搜索|检索|搜一下)", request)
+            and not re.search(r"(?:禁止|不要|别|不用|无需|除了|排除)", direction)
+            and re.search(r"全平台\s*(?:搜索|检索|搜一下)", direction)
         )
         if self._all_platforms:
-            self.platforms = tuple(p for p in available or () if p != "web")
+            self.platforms = tuple(
+                p
+                for p in available or ()
+                if p != "web" and self.sources.permits("search_platform_content", {"platform": p})
+            )
         self.channels = ResearchChannels(self.platforms)
         if self.purchase and self.followups.may_read:
             defaults = (
@@ -180,8 +194,14 @@ class ResearchTurn:
                 selected = list(self.platforms)
             if available is not None or self.platforms:
                 self.purchase.start(request, selected, explicit=bool(self.platforms))
-        supplied = tuple(extract_urls(request))
+        supplied = tuple(
+            url
+            for url in extract_urls(scoped)
+            if not self.sources.excluded or self.sources.allows_url(url)
+        )
         urls = self.sources.urls or supplied
+        if self.sources.excluded:
+            urls = tuple(url for url in urls if self.sources.allows_url(url))
         # A follow-up ("the second one") inherits the allow-list, not a
         # requirement to re-open the entire previous comparison.
         self._required_links = frozenset(supplied if self.sources.links_only else ())
@@ -196,7 +216,7 @@ class ResearchTurn:
                 or deep
                 or len(self._required_links) >= 2
                 or (
-                    _COMPARE.search(request)
+                    _COMPARE.search(direction)
                     and (
                         len(urls) > 1
                         or self.platforms
@@ -226,14 +246,16 @@ class ResearchTurn:
                     "\n仅使用指定链接。逐项引用本轮实际读到的每份指定原文，不能省略 URL。"
                 )
             if not urls and not reference_url:
-                self._explicit_search(request)
+                self._explicit_search(scoped)
             if not self.sources.local:
                 for url in urls[:6]:
                     self.followups.pending.append(("read_content", {"url": url}))
 
     def _explicit_search(self, request: str) -> None:
         """Run one explicit query against the named sources, even if a source fails."""
-        if re.search(r"(?:不要|禁止|别|不用|无需)(?:再)?(?:搜|查|检索)", request):
+        if re.search(
+            r"(?:不要|禁止|别|不用|无需)(?:再)?(?:搜|查|检索)", search_directions(request)
+        ):
             return
         query = explicit_search_term(request)
         if not query:
@@ -620,6 +642,10 @@ class ResearchTurn:
         missing = [p for p in self.platforms if p not in sources and self.channels.needs_read(p)]
         if missing:
             gaps.append("未读到这些平台的原文：" + "、".join(missing))
+        if include_notes and self.sources.excluded:
+            gaps.append(
+                "已排除 " + "、".join(sorted(self.sources.excluded)) + "，未使用通用网页搜索"
+            )
         if include_notes and (notes := self.channels.notes()):
             gaps.append("检索范围与限制：" + notes)
         return "。".join(gaps) + ("。" if gaps else "")

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 from openbiliclaw.sources.link_ingest import extract_urls
 from openbiliclaw.sources.platforms import (
+    CANONICAL_SOURCE_FAMILIES,
     SOURCE_FAMILY_RULES,
     infer_source_platform_from_url,
     normalize_source_platform,
@@ -138,11 +139,20 @@ def explicit_search_term(request: str) -> str:
     return (matches[0][1] or bare).strip()
 
 
+def search_directions(text: str) -> str:
+    """Keep a search verb but not the supplied literal when identifying intent."""
+
+    def verb(match: re.Match[str]) -> str:
+        return text[match.start() : match.start(1 if match[1] else 2)]
+
+    return _SEARCH_TERM.sub(verb, text)
+
+
 def cross_platform_request(text: str) -> bool:
     """Keep explicit negative instructions and search literals out of evidence policy."""
     direction = _SEARCH_TERM.sub(" ", text)
     direction = re.sub(
-        r"(?:不要|不用|无需|不必|禁止|别)\s*(?:再)?(?:跨平台|跨站|多平台|全平台|交叉(?:验证|核对))",
+        r"(?:不要|不用|无需|不必|禁止|别)\s*(?:再)?(?:跨(?:多(?:个)?)?平台|跨站|多(?:个)?(?:平台|来源)|全平台|交叉(?:验证|核对))",
         "",
         direction,
     )
@@ -155,19 +165,75 @@ def cross_platform_request(text: str) -> bool:
     )
 
 
-def named_platforms(text: str) -> tuple[str, ...]:
-    """Return supported source names in the order the user requested them."""
-    # Searching for GitHub on Bilibili must not add GitHub as a destination.
-    text = _SEARCH_TERM.sub(" ", text)
-    found = []
+def _platform_pattern() -> re.Pattern[str]:
+    patterns = []
     for rule in SOURCE_FAMILY_RULES:
         aliases = [re.escape(alias) for alias in rule.platform_aliases if len(alias) > 2]
         pattern = r"(?<![A-Za-z0-9])(?:" + "|".join(aliases) + r")(?![A-Za-z0-9])"
         if rule.family in _PLATFORM_NAMES:
             pattern += "|" + _PLATFORM_NAMES[rule.family]
-        if aliases and (match := re.search(pattern, text, re.I)):
-            found.append((match.start(), rule.family))
-    return tuple(name for _, name in sorted(found))
+        if aliases:
+            patterns.append(f"(?P<{rule.family}>{pattern})")
+    return re.compile("|".join(patterns), re.I)
+
+
+_PLATFORM = _platform_pattern()
+_EXCLUDE = re.compile(
+    r"(?<!不)(?<!不要)(?<!不用)(?<!无需)(?<!别)(?:排除掉?|(?P<except_for>(?<!排)除了?)|"
+    r"不(?:搜(?:索)?|查|看|访问|读|检索|使用)|"
+    r"(?:不要|不用|不必|禁止|别|无需)(?:再)?(?:去|在|从)?"
+    r"(?:搜索|搜|查|检索|使用|参考|访问|打开|阅读|看|读|用)?|"
+    r"\b(?:exclude|excluding|except|skip|(?:do not|don't) "
+    r"(?:search|browse|use|read|visit|open)(?: on)?)\b)"
+    r"\s*[:：]?\s*",
+    re.I,
+)
+_SEPARATOR = re.compile(r"\s*(?:[、，,/&]|和|或|与|以及|\b(?:and|or)\b)\s*", re.I)
+
+
+def split_platform_exclusions(text: str) -> tuple[str, frozenset[str]]:
+    """Only consume explicit site lists, not negated keywords or general offline rules."""
+    if not _EXCLUDE.search(text):
+        return text, frozenset()
+    # Ignore directives inside a chosen literal, but keep bare site names after
+    # negative verbs (e.g. 不要搜索 GitHub) visible to the exclusion parser.
+    literals = [m.span(1) for m in _SEARCH_TERM.finditer(text) if m[1]]
+    excluded: set[str] = set()
+    parts = []
+    end = 0
+    for marker in _EXCLUDE.finditer(text):
+        if marker.start() < end or any(a <= marker.start() < b for a, b in literals):
+            continue
+        sites = []
+        pos = stop = marker.end()
+        while match := _PLATFORM.match(text, pos):
+            if not match.lastgroup or match.lastgroup == "web":
+                break
+            sites.append(match.lastgroup)
+            stop = match.end()
+            if not (sep := _SEPARATOR.match(text, stop)):
+                break
+            pos = sep.end()
+        if not sites:
+            continue
+        # “除了甲，还要乙” is additive, unlike “除了甲以外”.
+        if marker["except_for"]:
+            suffix = re.match(r"\s*(?:以外|之外|外|$)", text[stop:])
+            if not suffix:
+                continue
+            stop += suffix.end()
+        parts.append(text[end : marker.start()].rstrip("，。；、！？"))
+        excluded.update(sites)
+        end = stop
+    parts.append(text[end:])
+    return " ".join(parts), frozenset(excluded)
+
+
+def named_platforms(text: str) -> tuple[str, ...]:
+    """Return supported source names in the order the user requested them."""
+    # Searching for GitHub on Bilibili must not add GitHub as a destination.
+    matches = _PLATFORM.finditer(_SEARCH_TERM.sub(" ", text))
+    return tuple(dict.fromkeys(m.lastgroup for m in matches if m.lastgroup))
 
 
 @dataclass(frozen=True)
@@ -180,25 +246,48 @@ class SourceScope:
     domains: tuple[str, ...] = ()
     links_only: bool = False
     online_only: bool = False
+    excluded: frozenset[str] = frozenset()
+
+    @property
+    def remaining_platforms(self) -> bool:
+        """Excluding a site never expands an explicit positive scope."""
+        return bool(
+            self.excluded and not (self.local or self.platforms or self.links_only or self.domains)
+        )
+
+    def _permits_platform(self, platform: str) -> bool:
+        if platform in self.excluded:
+            return False
+        if self.remaining_platforms:
+            return platform in CANONICAL_SOURCE_FAMILIES and platform != "web"
+        return platform in self.platforms
 
     @property
     def restricted(self) -> bool:
         return bool(
-            self.local or self.platforms or self.domains or self.links_only or self.online_only
+            self.local
+            or self.platforms
+            or self.domains
+            or self.links_only
+            or self.online_only
+            or self.excluded
         )
 
     def allows_url(self, url: str) -> bool:
-        if self.online_only or not self.restricted:
+        if not self.restricted or (self.online_only and not self.excluded):
             return True
         try:
             parsed = urlsplit(url)
             host = parsed.hostname or ""
+            platform = infer_source_platform_from_url(url)
+            if platform in self.excluded:
+                return False
             return bool(
                 parsed.scheme in {"http", "https"}
                 and host
                 and (
                     url in self.urls
-                    or infer_source_platform_from_url(url) in self.platforms
+                    or self._permits_platform(platform)
                     or any(host == d or host.endswith("." + d) for d in self.domains)
                 )
             )
@@ -212,10 +301,16 @@ class SourceScope:
         if self.local:
             # The per-turn registry binds both handlers to the selected local scope.
             return name in {"read_content", "search_local_content"}
-        if self.online_only and name in {"search_web", "search_platform_content"}:
+        # Generic web search cannot enforce site exclusions. Use only known
+        # platform adapters and check URLs again before reads and redirects.
+        if (
+            self.online_only
+            and not self.excluded
+            and name in {"search_web", "search_platform_content"}
+        ):
             return True
         if name == "search_platform_content":
-            return normalize_source_platform(args.get("platform")) in self.platforms
+            return self._permits_platform(normalize_source_platform(args.get("platform")))
         if name in {"read_content", "read_webpage"}:
             return not ("scope" in args or args.get("item_key")) and self.allows_url(
                 str(args.get("url") or "")
@@ -225,7 +320,11 @@ class SourceScope:
 
 def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceScope:
     """A new choice replaces a previous one. Only referential turns inherit restrictions."""
-    for text in (request, *reversed(tuple(prior_user_turns))):
+    excluded: frozenset[str] = frozenset()
+    for original in (request, *reversed(tuple(prior_user_turns))):
+        scoped, negative = split_platform_exclusions(original)
+        text = search_directions(scoped)
+        excluded |= negative
         if local := collection_scope(text):
             return SourceScope(local=local)
         if _OFFLINE.search(text):
@@ -233,13 +332,16 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
         if match := _ONLY.search(text):
             clause = re.split(r"[，。；！？?!;\n]", text[match.end() :], maxsplit=1)[0]
             if _LINKS.search(clause):
-                return SourceScope(urls=tuple(extract_urls(text)), links_only=True)
+                return SourceScope(
+                    urls=tuple(extract_urls(scoped)), links_only=True, excluded=excluded
+                )
             platforms = named_platforms(clause)
             domains = tuple(domain for name, domain in _STORES.items() if name in clause)
             if platforms or domains:
-                return SourceScope(platforms=platforms, domains=domains)
+                return SourceScope(platforms=platforms, domains=domains, excluded=excluded)
         if _ONLINE.search(text):
-            return SourceScope(online_only=True)
-        if _EXPAND.search(text) or not _FOLLOWUP.search(text):
+            return SourceScope(online_only=True, excluded=excluded)
+        narrowing = negative and not text.strip(" ，。；、！？.?!,;\t\n")
+        if _EXPAND.search(text) or not (_FOLLOWUP.search(text) or narrowing):
             break
-    return SourceScope()
+    return SourceScope(excluded=excluded)
