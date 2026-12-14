@@ -53,6 +53,7 @@ _REASONS = {
     "unresolved_host": "域名解析失败",
     "unconfirmed": "搜索页未返回可核验的内容",
     "public_page_unavailable": "公开话题页暂不可用",
+    "not_found": "未找到可公开读取的原文",
 }
 
 

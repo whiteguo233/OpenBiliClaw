@@ -39,6 +39,28 @@ _FIRST = re.compile(
 )
 
 
+_ONE_QUOTED_SENTENCE = re.compile(
+    r"(?:逐字|原样|原樣)?(?:引用|摘录|摘錄|摘抄)(?:原文)?\s*(?:一|1)\s*句"
+    r"|\bquote (?:one|a single) sentence\b",
+    re.I,
+)
+
+
+def _first_quoted_sentence(passage: str) -> str:
+    """Select a complete sentence without joining different lines or altering text."""
+    code_block = False
+    for line in passage.splitlines():
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            code_block = not code_block
+        if code_block or not line or line.startswith(("#", "~~~", "```")):
+            continue
+        line = re.sub(r"^(?:[-*+] |[0-9]+[.)] )", "", line)
+        if match := re.match(r".+?(?:[。！？]|[.!?](?=\s|$))", line):
+            return match[0]
+    return ""
+
+
 _RESUME = re.compile(r"(?:请|帮我)?(?:继续转写|接着转写|完整转写|转写整集)[吧。！! ]*")
 
 
@@ -82,12 +104,14 @@ def previous_item_url(request: str, previous_reply: str) -> str:
         if retry:
             return retry[1]
     if not re.search(
-        r"^第[一二三四五六七八九十0-9]+[条項项个款]|刚才|剛才|上[面次条條]|前面|清[单單]|你(?:说|說|列|给|給)的|previous|above",
+        r"^\s*(?:(?:请|麻烦)?(?:接着|接著|继续|再|帮我|请)?(?:核对|核對|查看|阅读|打开|重读)?\s*)"
+        r"第\s*[一二三四五六七八九十0-9]+\s*[条條項项个個款篇份]|"
+        r"刚才|剛才|上[面次条條]|前面|清[单單]|你(?:说|說|列|给|給)的|previous|above",
         request,
         re.I,
     ):
         return ""
-    ordinal = re.search(r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[条條项項个個款]", request)
+    ordinal = re.search(r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[条條项項个個款篇份]", request)
     if not ordinal:
         return ""
     token = ordinal[1]
@@ -116,7 +140,7 @@ class ResearchFollowups:
             and not _SKIP_ALL.search(request)
         )
         skip_read = re.search(
-            r"(?:别|別|不(?:要|必|用|需要))(?:逐条|逐个|再|直接)?(?:打开|阅读|讀|读|核对)"
+            r"(?:(?<![分特])[别別]|不(?:要|必|用|需要))(?:逐条|逐个|再|直接)?(?:打开|阅读|讀|读|核对)"
             r"|(?:do not|don't) (?:open|read)",
             request,
             re.I,
@@ -162,6 +186,7 @@ class ResearchFollowups:
         ) and not re.search(
             r"翻译|翻譯|分析|比较|比較|为什么|為什麼|translate|analy[sz]e|compare", request, re.I
         )
+        self._one_quoted_sentence = self.verbatim and bool(_ONE_QUOTED_SENTENCE.search(request))
         self.caption_request = bool(
             self.reference_url
             and re.search(r"字幕|转写|转录|转文字|transcri(?:be|pt)", request, re.I)
@@ -253,6 +278,12 @@ class ResearchFollowups:
                 and isinstance(data.get("content"), str)
             ):
                 passage = data["content"].strip()
+                if self._one_quoted_sentence and not self.caption_request:
+                    passage = _first_quoted_sentence(passage)
+                    if not passage:
+                        self.quote_reply = (
+                            f"已读取原文，但在当前片段没找到完整的一句。[原链接]({url})"
+                        )
                 if passage:
                     quoted = "\n".join("> " + line for line in passage.splitlines())
                     label = data.get("provenance") or data.get("material_label") or "原文"

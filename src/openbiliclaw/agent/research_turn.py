@@ -35,6 +35,12 @@ _SEARCH = {"search_local_content", "search_platform_content", "search_web"}
 _READ = {"read_content", "read_webpage"}
 _DEEP = re.compile(r"深度(?:调研|研究|搜索|检索)|deep (?:research|search)", re.I)
 _COMPARE = re.compile(r"对比|比较|异同|差异|区别|优缺点|compare|versus|difference", re.I)
+_ORIGINAL_REQUEST = re.compile(
+    r"(?:实际|真正|确实|已)?(?:读过|读到|已读|看过|看完|核实过)的?(?:原文|正文)"
+    r"|(?:打开|阅读|核对|核实)(?:每份|每篇|一份|一篇|一下)?(?:原文|正文)"
+    r"|\b(?:open|read|verify) (?:the |each )?(?:original|full) (?:text|source|article)\b",
+    re.I,
+)
 _OTHER_PAGES_ONLY = re.compile(
     r"(?:^|(?<=[，。；！？,;!?\s]))(?:除此[之以]外\s*[，,]?\s*请?不要(?:打开|阅读)(?:任何|其他)?"
     r"|不要(?:打开|阅读)(?:任何)?其他)(?:网页|链接|页面)(?=[。；，、！？,;!?.\s]|$)"
@@ -269,7 +275,17 @@ class ResearchTurn:
             if self._required_links
             else set()
         )
-        self._minimum = 1 if len(self._required_links) == 1 and not self.multiple else 2
+        wants_original = bool(
+            _ORIGINAL_REQUEST.search(direction)
+            and not (self.followups.open_each or self.followups.open_first)
+        )
+        direct_evidence = wants_original and not deep and not _COMPARE.search(direction)
+        self._minimum = (
+            1
+            if not self.multiple
+            and (len(self._required_links) == 1 or (not self._required_links and direct_evidence))
+            else 2
+        )
         self.research = bool(
             not self.purchase
             and self.followups.may_read
@@ -278,7 +294,8 @@ class ResearchTurn:
             and (
                 self.multiple
                 or deep
-                or len(self._required_links) >= 2
+                or wants_original
+                or bool(self._required_links)
                 or (
                     _COMPARE.search(direction)
                     and (
@@ -367,7 +384,7 @@ class ResearchTurn:
         return self.research or self.purchase is not None
 
     @property
-    def empty_fixed_plan(self) -> bool:
+    def incomplete_fixed_plan(self) -> bool:
         """After scheduled work drains, never ask a model to invent missing originals."""
         if not self.research or not self._required_links or self.followups.caption_request:
             return False
@@ -375,7 +392,8 @@ class ResearchTurn:
         # evidence. More than six supplied links may leave valid work to do.
         completed = {url for url, scope, offset in self.attempted if not scope and not offset}
         completed.update(url for _, url in self.channels.read_failures)
-        return self._required_links <= completed and not self._originals()
+        originals = {doc.url for doc in self._originals()}
+        return self._required_links <= completed and not self._required_links <= originals
 
     @property
     def synthesis_only(self) -> bool:
@@ -867,7 +885,9 @@ class ResearchTurn:
         if unread := self._required_links - urls:
             gaps.append(f"还有 {len(unread)} 份指定原文未读到")
         elif len(urls) < self._minimum and (self.multiple or not self._snapshot_notes()):
-            gaps.append("还缺少可相互核对的两份原文")
+            gaps.append(
+                "还未读到可核验的原文" if self._minimum == 1 else "还缺少可相互核对的两份原文"
+            )
         elif self.multiple and len(sources) < 2:
             gaps.append("原文只来自一个来源，尚未完成跨平台核对")
         missing = [p for p in self.platforms if p not in sources and self.channels.needs_read(p)]
@@ -928,6 +948,16 @@ class ResearchTurn:
                     lines.append(f"  > 原文摘录（仅数值匹配）：`{line}`")
             elif preview := doc.preview():
                 lines.append(f"  > {preview}")
+        if self._required_links:
+            originals = {doc.url for doc in self._originals()}
+            failures = {url: reason for (_, url), reason in self.channels.read_failures.items()}
+            for i, url in enumerate(self.sources.urls, start=1):
+                if i > 6:
+                    break
+                if url not in self._required_links or url in originals:
+                    continue
+                reason = failures.get(url, "未取得可核验的正文")
+                lines.append(f"第 {i} 个指定链接：{reason}。")
         return "\n".join(filter(None, lines))
 
     def citation_guide(self) -> str:

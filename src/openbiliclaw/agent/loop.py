@@ -327,7 +327,7 @@ class AgentLoop:
                 ]
                 text = ""
                 reasoning = ""
-            elif not required_tools and research.empty_fixed_plan:
+            elif not required_tools and research.incomplete_fixed_plan:
                 yield AgentEvent(type="final", step=step, text=research.partial())
                 return
             else:

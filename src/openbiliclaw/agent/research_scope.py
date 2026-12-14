@@ -38,9 +38,10 @@ _EXPAND = re.compile(
     re.I,
 )
 _FOLLOWUP = re.compile(
-    r"刚才|剛才|上[一面述]|第[\d一二三四五六七八九十]+[个条项個條項款]"
+    r"刚才|剛才|上[一面述]|第[\d一二三四五六七八九十]+[个条项個條項款篇份]"
     r"|^那(?:么|款|再|价格)|^(?:请)?再(?:查|搜|看|比较|试)|^(?:请)?重(?:试|新打开|新读)|^其中|这[些几个条]|那[些几个条]"
-    r"|^继续|^只[看要]|the (first|second|third)|^continue",
+    r"|^(?:请)?(?:继续|接着|接著)|^原文(?:是|怎么|怎麼|呢|如何|在哪里|在哪裡)"
+    r"|^只[看要]|the (first|second|third)|^continue",
     re.I,
 )
 
@@ -87,15 +88,15 @@ _ONLINE = re.compile(
     re.I,
 )
 _OFFLINE = re.compile(
-    r"(?:别|不要|不必|不用|无需|禁止)(?:去|再)?(?:上网|联网|查网)|"
+    r"(?:别|不要|不必|不用|无需|禁止)(?:再)?(?:去)?(?:上网|联网|查网)|"
     r"(?:只|仅)(?:限|使用|参考|看|查|用|搜|在|从)(?:我(?:的)?)?本地|"
     r"\boffline only\b|only (?:use|search) local|do not (?:search|browse)(?! (?:local|cached))",
     re.I,
 )
 _ONLY = re.compile(
     r"(?<!不)(?<!不要)(?<!别)(?:(?:只|仅)(?:能|允许)?(?:限于?|使用|参考|根据|搜索|在|看|用|查|搜|从)|"
-    r"(?:只|仅)(?:对比|比较|核对|分析|阅读|打开)|"
-    r"\bonly (?:use|on|from|search|compare|read)\b)\s*(?:在|从)?",
+    r"(?:只|仅)(?:对比|比较|核对|分析|阅读|打开|读|讀)|"
+    r"\bonly (?:use|on|from|search|compare|read|open)\b)\s*(?:在|从)?",
     re.I,
 )
 _LINKS = re.compile(
@@ -187,7 +188,7 @@ _PLATFORM = _platform_pattern()
 _EXCLUDE = re.compile(
     r"(?<!不)(?<!不要)(?<!不用)(?<!无需)(?<!别)(?:排除掉?|(?P<except_for>(?<!排)除了?)|"
     r"不(?:搜(?:索)?|查|看|访问|读|检索|使用)|"
-    r"(?:不要|不用|不必|禁止|别|无需)(?:再)?(?:去|在|从)?"
+    r"(?:不要|不用|不必|禁止|(?<![分特])[别別]|无需)(?:再)?(?:去|在|从)?"
     r"(?:搜索|搜|查|检索|使用|参考|访问|打开|阅读|看|读|用)?|"
     r"\b(?:exclude|excluding|except|skip|(?:do not|don't) "
     r"(?:search|browse|use|read|visit|open)(?: on)?)\b)"
@@ -195,6 +196,34 @@ _EXCLUDE = re.compile(
     re.I,
 )
 _SEPARATOR = re.compile(r"\s*(?:[、，,/&]|和|或|与|以及|\b(?:and|or)\b)\s*", re.I)
+_SITE_QUOTE = re.compile(r"""["'“”「」『』]""")
+_SITE_PREFIX = re.compile(r"^(?:(?:公开的?|官方的?|以下|下列)\s*[:：]?\s*)+")
+_SITE_TRAILER = re.compile(r"\s*(?:网站|平台|站点|(?:sites?|platforms?)\b)", re.I)
+
+
+def _selected_sites(clause: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Read the named source list, not site names in the subsequent request."""
+    text = _SITE_PREFIX.sub("", _SITE_QUOTE.sub("", clause).lstrip())
+    sites: dict[str, None] = {}
+    domains: dict[str, None] = {}
+    pos = 0
+    while True:
+        match = _PLATFORM.match(text, pos)
+        stores = next((site for site in _STORES if text.startswith(site, pos)), "")
+        if match and match.lastgroup:
+            sites[match.lastgroup] = None
+            pos = match.end()
+        elif stores:
+            domains[_STORES[stores]] = None
+            pos += len(stores)
+        else:
+            break
+        if trailer := _SITE_TRAILER.match(text, pos):
+            pos = trailer.end()
+        if not (separator := _SEPARATOR.match(text, pos)):
+            break
+        pos = separator.end()
+    return tuple(sites), tuple(domains)
 
 
 def split_platform_exclusions(text: str) -> tuple[str, frozenset[str]]:
@@ -357,8 +386,11 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
                 bound = SourceScope(platforms=sites)
                 urls = tuple(url for url in extract_urls(scoped) if bound.allows_url(url))
                 return SourceScope(urls=urls, links_only=True, excluded=excluded)
-            platforms = named_platforms(clause)
-            domains = tuple(domain for name, domain in _STORES.items() if name in clause)
+            platforms, domains = _selected_sites(clause)
+            # Keep recognized natural forms that put a qualifier before the list.
+            if not (platforms or domains):
+                platforms = named_platforms(clause)
+                domains = tuple(domain for name, domain in _STORES.items() if name in clause)
             if platforms or domains:
                 return SourceScope(platforms=platforms, domains=domains, excluded=excluded)
         if _ONLINE.search(text):

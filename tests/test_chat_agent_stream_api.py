@@ -1252,7 +1252,8 @@ def test_fixed_link_reads_exhaust_retries_before_deciding_on_inference(
         assert "2 份指定原文未读到" in reply and "模型比较" not in reply
         assert ("网络连接失败" if recovery == "none" else "仅元数据") in reply
     elif recovery == "one":
-        assert hops and hops[0] == 4 and "1 份指定原文未读到" in reply
+        assert hops == [] and "1 份指定原文未读到" in reply
+        assert a in reply and "模型比较" not in reply and "第 2 个指定链接" in reply
     else:
         assert hops == [4] and "模型比较" in reply
 

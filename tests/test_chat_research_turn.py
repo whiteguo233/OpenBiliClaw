@@ -1238,3 +1238,153 @@ async def test_other_repo_can_continue_for_an_explicit_comparison_or_missing_tar
         f"只查 GitHub 和 V2EX，搜索「process」，跨平台{detail}。",
     )
     assert reads == [(first, 0), (B, 0), (second, 0), (second, 5)]
+
+
+@pytest.mark.parametrize(
+    ("question", "sites"),
+    [
+        ("只在 GitHub 搜索 V2EX 的项目", ("github",)),
+        ("只用 V2EX 解释 GitHub 上的项目", ("v2ex",)),
+        ("只在 GitHub 上聊一下 V2EX 的项目", ("github",)),
+        ("只查公开的 GitHub 资料来核实 V2EX 说法", ("github",)),
+        ("只在 GitHub 搜索 pytest 和 V2EX 的案例", ("github",)),
+        ("只在 GitHub 和 V2EX 分别查 Python", ("github", "v2ex")),
+        ("只用“知乎”查 B站 项目", ("zhihu",)),
+        ("only use GitHub and V2EX to compare Reddit projects", ("github", "v2ex")),
+    ],
+)
+def test_site_selection_does_not_treat_subject_as_another_destination(question, sites):
+    assert source_scope(question).platforms == sites
+
+
+@pytest.mark.parametrize("verb", ["分别核对", "分别打开", "特別核对"])
+async def test_individually_is_not_a_negation_on_fixed_link_reads(verb):
+    opened = []
+
+    def read(args):
+        opened.append(args["url"])
+        return document(args["url"])
+
+    answer = f"比较 [甲]({A}) 和 [乙]({B})"
+    events = await run(
+        Model(LLMResponse(content=answer)),
+        [Tool("read_content", "", read)],
+        f"只用下面两个链接，{verb}原文：{A} 和 {B}",
+    )
+    assert opened == [A, B]
+    assert events[-1].text == answer
+
+
+@pytest.mark.parametrize("followup", ["第二篇呢？", "原文是怎么写的？", "继续。"])
+def test_scope_survives_two_natural_continuations(followup):
+    scope = source_scope(followup, [REQUEST, "接着说详细点"])
+    assert scope.links_only and scope.allows_url(A) and scope.allows_url(B)
+    assert not scope.allows_url("https://github.com/org/other")
+
+
+def test_second_reference_can_be_reopened_by_natural_followup():
+    prior = f"1. [甲]({A})\n2. [乙]({B})"
+    assert previous_item_url("接着核对第二条原文，逐字引用一句。", prior) == B
+    assert previous_item_url("请打开第二篇", prior) == B
+    assert previous_item_url("介绍第二条铁路", prior) == ""
+
+
+async def test_single_fixed_link_is_read_without_waiting_for_model_tool_selection():
+    question = f"只读这个链接，说明用途并引用原文。{A}"
+    answer = f"根据[原文]({A})，这是示例材料。"
+    seen = []
+
+    def read(args):
+        seen.append(args["url"])
+        return document(args["url"])
+
+    events = await run(
+        Model(LLMResponse(content=answer)), [Tool("read_content", "", read)], question
+    )
+    assert seen == [A]
+    assert events[-1].text == answer
+
+
+def test_combined_offline_modifier_never_inherits_public_scope():
+    scope = source_scope("不用再去联网，仅用本地资料", [REQUEST])
+    assert scope.local == "collected" and not scope.permits("search_web", {})
+
+
+async def test_fixed_link_partial_failure_returns_primary_excerpt_without_model():
+    from openbiliclaw.agent.tools.web_reading import WebReadingError
+
+    proof = "This repository is a minimal example of the source workflow."
+    opened = []
+
+    def read(args):
+        opened.append(args["url"])
+        if args["url"] == B:
+            raise WebReadingError("public_page_unavailable", "provider error detail")
+        return json.dumps({"url": A, "content": proof, "material": "readme"})
+
+    events = await run(Model(), [Tool("read_content", "", read)])
+    assert opened == [A, B]
+    answer = events[-1].text
+    assert A in answer and proof in answer and "第 2 个指定链接" in answer
+    assert "未能完成可靠对比" in answer and "provider error detail" not in answer
+
+
+@pytest.mark.parametrize("kind", ["readme", "metadata"])
+async def test_requested_original_is_required_even_without_deep_search_keyword(kind):
+    searched = []
+    opened = []
+    candidate = f"已核实项目用途。[原文]({A})"
+
+    def search(args):
+        searched.append(args["platform"])
+        return json.dumps({"items": [{"url": A}]})
+
+    def read(args):
+        opened.append(args["url"])
+        return document(A, kind)
+
+    events = await run(
+        Model(LLMResponse(content=candidate), LLMResponse(content=candidate)),
+        [Tool("search_platform_content", "", search), Tool("read_content", "", read)],
+        "只查 GitHub 和 V2EX，排除 V2EX，搜索「project」，只需给出一个实际读过的原文链接和用途。",
+    )
+    assert searched == ["github"] and opened == [A]
+    if kind == "readme":
+        assert candidate in events[-1].text
+    else:
+        assert candidate not in events[-1].text and "还未读到可核验的原文" in events[-1].text
+
+
+@pytest.mark.parametrize("proof", ["This is the first complete sentence.", "It works.", "可以。"])
+async def test_followup_quotes_only_one_complete_sentence_from_second_source(proof):
+    another = "This later sentence must not be returned."
+    registry = ToolRegistry(
+        [
+            Tool(
+                "read_content",
+                "",
+                lambda a: json.dumps(
+                    {
+                        "url": a["url"],
+                        "material": "readme",
+                        "content": f"## Heading!\n{proof} {another}",
+                    }
+                ),
+            )
+        ]
+    )
+    model = Model()
+    q = "接着核对第二条原文，逐字引用一句。"
+    second = previous_item_url(q, f"1. [甲]({A})\n2. [乙]({B})")
+    events = [
+        e
+        async for e in AgentLoop(model, registry).run(
+            system_instruction="",
+            user_message=q,
+            reference_url=second,
+            sources=source_scope(q, [REQUEST]),
+        )
+    ]
+    assert second == B and events[-1].type == "final"
+    assert proof in events[-1].text and B in events[-1].text
+    assert not any(part in events[-1].text for part in (A, "Heading!", another))
