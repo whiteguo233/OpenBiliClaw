@@ -1192,3 +1192,53 @@ def test_research_reads_later_evidence_once_before_synthesis_and_replay(
         assert "需二次确认" in saved["reply"] and "翻页组合键" in saved["reply"]
     else:
         assert "200" in saved["reply"] and "无法核实" in saved["reply"]
+
+
+@pytest.mark.parametrize("recovery", ["none", "metadata", "one", "both"])
+def test_fixed_link_reads_exhaust_retries_before_deciding_on_inference(
+    tmp_path: Path, recovery: str
+) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a, b = "https://example.org/a", "https://example.org/b"
+    question = f"只用下面两个公开链接，分别说明区别并引用原文。{a} {b}"
+    reads: list[str] = []
+    hops = []
+
+    class OfflineError(Exception):
+        retryable = True
+        code = "network_error"
+
+    def read(args: dict[str, Any]) -> str:
+        url = args["url"]
+        reads.append(url)
+        if reads.count(url) == 1 or recovery == "none" or (recovery == "one" and url == b):
+            raise OfflineError("internal detail")
+        kind = "metadata" if recovery == "metadata" else "body"
+        return json.dumps({"url": url, "material": kind, "content": "test evidence"})
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            hops.append(len(reads))
+            return LLMResponse(content=f"模型比较 [A]({a}) [B]({b})")
+
+    registry = ToolRegistry(
+        [
+            Tool("read_content", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("no expansion")),
+        ]
+    )
+    first, saved = _durable_research(tmp_path, question, Model(), registry)
+    assert reads == [a, b, a, b]
+    assert len([e for k, e in first if k == "tool_result"]) == 4
+    reply = saved["reply"]
+    assert "internal detail" not in reply
+    if recovery in {"none", "metadata"}:
+        assert hops == []
+        assert "2 份指定原文未读到" in reply and "模型比较" not in reply
+        assert ("网络连接失败" if recovery == "none" else "仅元数据") in reply
+    elif recovery == "one":
+        assert hops and hops[0] == 4 and "1 份指定原文未读到" in reply
+    else:
+        assert hops == [4] and "模型比较" in reply

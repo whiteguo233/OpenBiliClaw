@@ -997,3 +997,29 @@ async def test_public_html_only_pages_a_complete_cached_snapshot(monkeypatch, cl
     fetch.assert_awaited_once()
     assert len(state.attempted) == (1 if clipped else 2)
     assert ("未读完" in state.partial()) is clipped
+
+
+async def test_empty_fixed_plan_does_not_cancel_an_explicitly_required_tool():
+    read = AsyncMock(return_value=document(A, "metadata"))
+    events = await run(
+        Model(call("read_webpage", url=A)),
+        [
+            Tool("read_content", "", lambda a: document(a["url"], "metadata")),
+            Tool("read_webpage", "", read),
+        ],
+        "请调用 read_webpage。" + REQUEST,
+    )
+    read.assert_awaited_once_with({"url": A})
+    assert "2 份指定原文未读到" in events[-1].text
+
+
+async def test_empty_first_six_does_not_strand_remaining_allowed_link():
+    urls = [f"https://example.org/{i}" for i in range(7)]
+    read = AsyncMock(side_effect=lambda a: document(a["url"], "metadata"))
+    events = await run(
+        Model(call("read_content", url=urls[-1])),
+        [Tool("read_content", "", read)],
+        "只用以下链接，深度研究：" + " ".join(urls),
+    )
+    assert [entry.args[0]["url"] for entry in read.await_args_list] == urls
+    assert "7 份指定原文未读到" in events[-1].text

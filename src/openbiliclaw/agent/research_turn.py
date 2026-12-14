@@ -323,6 +323,17 @@ class ResearchTurn:
         return self.research or self.purchase is not None
 
     @property
+    def empty_fixed_plan(self) -> bool:
+        """After scheduled work drains, never ask a model to invent missing originals."""
+        if not self.research or not self._required_links or self.followups.caption_request:
+            return False
+        # A read can succeed with only metadata. Count it as attempted, not
+        # evidence. More than six supplied links may leave valid work to do.
+        completed = {url for url, scope, offset in self.attempted if not scope and not offset}
+        completed.update(url for _, url in self.channels.read_failures)
+        return self._required_links <= completed and not self._originals()
+
+    @property
     def synthesis_only(self) -> bool:
         """After scheduled reads, do not repeat a completed fixed-source plan."""
         return self.citation_only or bool(
