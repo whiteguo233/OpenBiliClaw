@@ -311,3 +311,58 @@ async def test_http_search_failures_report_status_without_request_details(status
     result = await t.dispatch(name, args)
     assert not result.ok and result.reason == reason
     assert "private-text" not in result.content
+
+
+async def test_v2ex_reuses_only_successful_identical_bounded_search_within_turn():
+    import httpx
+
+    search = AsyncMock(side_effect=[httpx.ConnectError("offline"), [], [], [], []])
+    backend = SimpleNamespace(platform="v2ex", search=search)
+    tools = build_agent_tool_registry(AgentToolContext(research_backends=(backend,)))
+    question = "只查 V2EX，深度搜索「示例」"
+    turn = ResearchTurn(question, tools)
+    name, args = turn.next_action()
+
+    async def run(state, params):
+        result = await state.dispatch(name, params)
+        state.observe(name, params, result)
+        return result
+
+    failure = await run(turn, args)
+    assert not failure.ok and failure.reason == "network_error"
+    good = await run(turn, args)
+    assert good.ok and "最新和热门" in good.content
+    duplicate = await run(turn, dict(reversed(list(args.items()))))
+    assert duplicate.ok and good.content == duplicate.content
+    assert "复用本轮结果" in turn.channels.summary(name, args)
+    assert search.await_count == 2
+    assert (await run(turn, dict(args, extra=True))).error == "invalid_arguments"
+    assert (await run(turn, dict(args, limit=1))).ok
+    assert (await run(turn, dict(args, query="其他"))).ok
+    assert search.await_count == 4
+    assert (await run(ResearchTurn(question, tools), args)).ok
+    assert search.await_count == 5
+    excluded = ResearchTurn("只查 GitHub 和 V2EX，排除 V2EX，深度搜索「示例」", tools)
+    assert (await excluded.dispatch(name, args)).error == "source_scope"
+    assert search.await_count == 5
+
+
+async def test_cached_v2ex_result_never_overrides_a_later_cooldown():
+    from openbiliclaw.discovery.inspiration_provider import PlatformSearchOutcome
+
+    search = AsyncMock(
+        side_effect=[
+            PlatformSearchOutcome(degraded=True),
+            [],
+            ResearchSourceError("wait", "rate_limited"),
+        ]
+    )
+    backend = SimpleNamespace(platform="v2ex", search=search)
+    tools = build_agent_tool_registry(AgentToolContext(research_backends=(backend,)))
+    state = ResearchTurn("只查 V2EX，深度搜索「示例」", tools)
+    name, args = state.next_action()
+    for params in [args, args, dict(args, query="其他")]:
+        state.observe(name, params, await state.dispatch(name, params))
+    blocked = await state.dispatch(name, args)
+    assert not blocked.ok and blocked.reason == "rate_limited"
+    assert search.await_count == 3

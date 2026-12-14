@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -87,6 +88,7 @@ class _Search:
     last_issue: str = ""
     blocked: str = ""
     connection_issue: bool = False
+    reused: bool = False
 
 
 class ResearchChannels:
@@ -96,6 +98,7 @@ class ResearchChannels:
         self.searches: dict[str, _Search] = {}
         self.read_failures: dict[tuple[str, str], str] = {}
         self.read_stopped: set[str] = set()
+        self._v2ex_results: dict[str, ToolResult] = {}
         self._pending: dict[str, deque[dict[str, Any]]] = {}
         self._title_only: set[str] = set()
         self._seen: set[tuple[str, str]] = set()
@@ -110,6 +113,7 @@ class ResearchChannels:
         source = channel(name, args)
         if name.startswith("search_"):
             state = self.searches.setdefault(source, _Search())
+            state.reused = result.reason == "turn_cache"
             state.connection_issue = not result.ok and result.reason in {
                 "timeout",
                 "network_error",
@@ -123,6 +127,17 @@ class ResearchChannels:
                 state.issue = state.last_issue = issue_label(result.reason)
                 return
             rows = page.get("items", page.get("results"))
+            # V2EX searches the latest/hot feeds. Repeating identical tool
+            # arguments in this turn cannot extend that bounded scope.
+            if (
+                source == "v2ex"
+                and page.get("coverage")
+                and isinstance(rows, list)
+                and not page.get("degraded")
+                and not state.reused
+                and len(self._v2ex_results) < 4
+            ):
+                self._v2ex_results[json.dumps(args, sort_keys=True)] = result
             if page.get("coverage"):
                 state.coverage = {
                     "v2ex": "只查了最新和热门主题",
@@ -161,8 +176,8 @@ class ResearchChannels:
         else:
             self.read_failures[key] = _REASONS.get(result.reason, "部分链接未能读取原文")
 
-    def blocked_search(self, name: str, args: dict[str, Any]) -> ToolResult | None:
-        """Account or site restrictions require a later turn, not a new query."""
+    def prior_search(self, name: str, args: dict[str, Any]) -> ToolResult | None:
+        """After scope checks, honor existing restrictions before reusing a result."""
         from .tools.registry import ToolResult
 
         if name != "search_platform_content":
@@ -170,6 +185,10 @@ class ResearchChannels:
         source = channel(name, args)
         state = self.searches.get(source)
         if not state or not state.blocked or source == "平台":
+            if source == "v2ex" and (
+                prior := self._v2ex_results.get(json.dumps(args, sort_keys=True))
+            ):
+                return replace(prior, reason="turn_cache")
             return None
         return ToolResult(
             ok=False,
@@ -187,6 +206,8 @@ class ResearchChannels:
         if state is None:
             return ""
         status = state.last_issue or f"本批 {state.last_count} 条"
+        if state.reused:
+            status = "复用本轮结果，" + status
         if name == "search_local_content" and args.get("platform"):
             platform = normalize_source_platform(args["platform"])
             status = f"{platform} 历史收录，{status}"

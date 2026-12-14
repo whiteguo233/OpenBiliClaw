@@ -500,8 +500,8 @@ class ResearchTurn:
             return ToolResult(
                 ok=False, content="本轮限定了资料来源，此请求未执行。", error="source_scope"
             )
-        if blocked := self.channels.blocked_search(name, args):
-            return blocked
+        if prior := self.channels.prior_search(name, args):
+            return prior
         # A model may page beyond the first auto-read or open another archived
         # hit by URL. Resolve its platform from the local row, not model arguments.
         archive = archived_platforms.set(

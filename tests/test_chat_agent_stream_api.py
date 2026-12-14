@@ -1351,3 +1351,45 @@ def test_discovery_reads_exact_repo_before_background_docs_and_replays_without_n
     assert reads == [(topic, 0), (target, 0), (other, 0), (target, 1500)]
     assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
     assert "方向键翻页" in saved["reply"] and target in saved["reply"] and topic in saved["reply"]
+
+
+def test_repeated_v2ex_search_uses_one_bounded_feed_pair_in_durable_turn(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.discovery.inspiration_provider import V2EXPlatformSearchBackend
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.sources.v2ex_client import V2EXClient
+
+    feeds = SimpleNamespace(
+        get_latest=AsyncMock(return_value=SimpleNamespace(data=[])),
+        get_hot=AsyncMock(return_value=SimpleNamespace(data=[])),
+    )
+    feeds.search_topics = V2EXClient.search_topics.__get__(feeds)
+    tools = build_agent_tool_registry(
+        AgentToolContext(research_backends=(V2EXPlatformSearchBackend(feeds),))
+    )
+
+    class Model:
+        repeated = False
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            if not self.repeated:
+                self.repeated = True
+                return LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "again",
+                            "name": "search_platform_content",
+                            "arguments": {"query": "pi-coderef", "limit": 3, "platform": "v2ex"},
+                        }
+                    ]
+                )
+            return LLMResponse(content="本批无命中")
+
+    first, saved = _durable_research(tmp_path, "只查 V2EX，深度搜索「pi-coderef」", Model(), tools)
+    feeds.get_latest.assert_awaited_once()
+    feeds.get_hot.assert_awaited_once()
+    one, two = [e for kind, e in first if kind == "tool_result"]
+    assert one["text"] == two["text"] and "复用本轮结果" in two["summary"]
+    assert "最新和热门" in saved["reply"] and "本批未找到匹配" in saved["reply"]
