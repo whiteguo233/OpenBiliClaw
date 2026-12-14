@@ -35,6 +35,12 @@ _SEARCH = {"search_local_content", "search_platform_content", "search_web"}
 _READ = {"read_content", "read_webpage"}
 _DEEP = re.compile(r"深度(?:调研|研究|搜索|检索)|deep (?:research|search)", re.I)
 _COMPARE = re.compile(r"对比|比较|异同|差异|区别|优缺点|compare|versus|difference", re.I)
+_OTHER_PAGES_ONLY = re.compile(
+    r"(?:^|(?<=[，。；！？,;!?\s]))(?:除此[之以]外\s*[，,]?\s*请?不要(?:打开|阅读)(?:任何|其他)?"
+    r"|不要(?:打开|阅读)(?:任何)?其他)(?:网页|链接|页面)(?=[。；，、！？,;!?.\s]|$)"
+)
+_REPOSITORY = re.compile(r"https://github\.com/([a-z0-9-]+/[a-z0-9_.-]+)/?", re.I | re.ASCII)
+_REPO_TERM = re.compile(r"(?:[a-z0-9-]+/)?[a-z0-9_][a-z0-9_.-]*", re.I | re.ASCII)
 _PAGE_CHARS = 3000
 _MAX_CONTINUATIONS = 4
 _MAX_PER_DOCUMENT = 2
@@ -182,8 +188,13 @@ class ResearchTurn:
             self.instructions += "。请仅使用其余允许的平台，不使用通用网页搜索。"
             registry = registry.subset(set(registry.names) - {"search_web"})
         self.registry = registry
+        # “Do not open any OTHER page” reinforces an existing exact allow-list.
+        # Only remove that modifier for scheduling, never from the user's prompt.
+        scheduling = scoped
+        if self.sources.links_only and self.sources.urls:
+            scheduling = _OTHER_PAGES_ONLY.sub("", scoped)
         self.followups = ResearchFollowups(
-            scoped, self.sources.local, set(registry.names), reference_url
+            scheduling, self.sources.local, set(registry.names), reference_url
         )
         selected_sources = self.sources.platforms or named_platforms(direction)
         self.platforms = (
@@ -199,6 +210,14 @@ class ResearchTurn:
             or len(self.platforms) > 1
             and (deep or explicit_search_term(scoped))
         )
+        self._focus_repo = self.multiple and not re.search(
+            r"(?:两个|多个|两份|不同|各个)\s*(?:仓库|项目|实现)|(?:repos|repositories|projects)\b",
+            direction,
+            re.I,
+        )
+        self._repo_background: dict[str, str] = {}
+        self._repo_spare: tuple[str, list[str]] | None = None
+        self._repo_spare_used = False
         self._broaden = deep or self.multiple
         platform_tool = registry.get("search_platform_content")
         available = platform_tool.source_platforms if platform_tool else ()
@@ -406,6 +425,8 @@ class ResearchTurn:
                 "read_content", read
             ):
                 return "read_content", read
+        if remaining > 1 and (extra := self._next_repository()):
+            return "read_content", extra
         # Only after ordinary online reads, at most one local lookup per blocked platform.
         for platform, done in self._archive_sources.items():
             if not done:
@@ -652,7 +673,14 @@ class ResearchTurn:
         elif prior and (not doc.primary or (prior.primary and prior.offset <= offset)):
             return
         self.materials[key] = doc
-        if self.research and doc.primary and cursor is not None and not doc.offset:
+        focus = self.materials.get((self._repo_background.get(url, ""), False))
+        if (
+            self.research
+            and doc.primary
+            and cursor is not None
+            and not doc.offset
+            and not (focus and focus.primary)
+        ):
             self._pages.append((url, cursor))
 
     def caption_attachment(self, name: str, args: dict[str, Any]) -> dict[str, object] | None:
@@ -686,6 +714,54 @@ class ResearchTurn:
                 follow.quote_reply += "\n\n字幕超出本轮附件上限，目前仅可保存展示的片段。"
         return attachment
 
+    def _offer_repositories(self, query: str, urls: list[str]) -> None:
+        """Rank the actual repository path, not title/snippet mentions or popularity."""
+        term = query.strip().casefold()
+        if not _REPO_TERM.fullmatch(term):
+            term = ""
+        paths = {url: match[1].casefold() for url in urls if (match := _REPOSITORY.fullmatch(url))}
+        exact = {url for url, path in paths.items() if term in (path, path.split("/")[1])}
+        ordered = sorted(dict.fromkeys(urls), key=lambda u: u not in exact)
+        if len(exact) == 1 and self._focus_repo:
+            # Retain the initial sibling read; do not exhaust the continuation
+            # budget on it when the named repository itself is available.
+            self._repo_background.update(dict.fromkeys(paths.keys() - exact, ordered[0]))
+        if (
+            not self._repo_spare_used
+            and not self._repo_spare
+            and len(ordered) >= 3
+            and all(u in paths for u in ordered[:3])
+        ):
+            self._repo_spare = (term, ordered[:3])
+        for url in ordered:
+            self.channels.offer("github", {"url": url})
+
+    def _next_repository(self) -> dict[str, Any] | None:
+        """After ordinary reads, at most one replacement within the shared budget."""
+        if not self._repo_spare:
+            return None
+        term, hits = self._repo_spare
+        self._repo_spare = None
+        self._repo_spare_used = True
+        docs = [self.materials.get((u, False)) for u in hits[:2]]
+        missing = any(not doc or not doc.primary for doc in docs)
+        # A literal miss is only a signal to inspect an existing hit, not
+        # proof of irrelevance or permission to send another query.
+        no_signal = term and not any(
+            doc and (term in urlsplit(doc.url).path.casefold() or term in doc.excerpt.casefold())
+            for doc in docs
+        )
+        spare = {"url": hits[2]}
+        if (
+            not (missing or no_signal)
+            or "github" in self.channels.read_stopped
+            or self._read_key(spare) in self.attempted
+            or not self.sources.permits("read_content", spare)
+        ):
+            return None
+        self.channels.offer("github", spare)
+        return self.channels.take()
+
     def _extend(self, name: str, args: dict[str, Any], page: dict[str, Any]) -> None:
         # Reuse only a public search term, never a local query or raw conversation.
         if name == "search_platform_content" and args.get("query"):
@@ -707,6 +783,8 @@ class ResearchTurn:
         rows = page.get("items", page.get("results"))
         if not isinstance(rows, list) or self.followups.open_each or self.followups.open_first:
             return
+        source = channel(name, args)
+        repositories: list[str] = []
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -719,7 +797,13 @@ class ResearchTurn:
             if self._read_key(read) not in self.attempted and self.sources.permits(
                 "read_content", read
             ):
-                self.channels.offer(channel(name, args), read)
+                if source == "github" and name == "search_platform_content":
+                    if isinstance(read["url"], str):
+                        repositories.append(read["url"])
+                else:
+                    self.channels.offer(source, read)
+        if repositories:
+            self._offer_repositories(str(args.get("query", "")), repositories)
 
     @property
     def can_salvage(self) -> bool:

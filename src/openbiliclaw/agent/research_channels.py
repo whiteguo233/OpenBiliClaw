@@ -95,6 +95,7 @@ class ResearchChannels:
     def __init__(self, requested: tuple[str, ...]) -> None:
         self.searches: dict[str, _Search] = {}
         self.read_failures: dict[tuple[str, str], str] = {}
+        self.read_stopped: set[str] = set()
         self._pending: dict[str, deque[dict[str, Any]]] = {}
         self._title_only: set[str] = set()
         self._seen: set[tuple[str, str]] = set()
@@ -152,6 +153,8 @@ class ResearchChannels:
             if state.hits and not state.last_count and not page.get("degraded"):
                 state.issue = ""
             return
+        if not result.ok and result.reason in _STOP:
+            self.read_stopped.add(source)
         key = (source, str(args.get("item_key") or args.get("url") or ""))
         if result.ok and str(page.get("content") or "").strip():
             self.read_failures.pop(key, None)

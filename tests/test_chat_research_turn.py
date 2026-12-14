@@ -1119,3 +1119,122 @@ def test_fixed_link_qualifier_neither_loosens_exclusions_nor_hijacks_keyword_sea
         assert not site.links_only and site.permits(
             "search_platform_content", {"platform": "github"}
         )
+
+
+@pytest.mark.parametrize("term", ["Sample-Tool", "NEEDLE/SAMPLE-tool"])
+async def test_repo_priority_matches_name_or_owner_path_not_title_or_substring(term):
+    exact = "https://github.com/needle/sample-tool"
+    prefix = "https://github.com/org/sample-toolkit"
+    title_only = "https://github.com/org/list"
+    seen = []
+
+    def search(args):
+        return json.dumps(
+            {"items": [{"url": u, "title": term} for u in (prefix, title_only, exact)]}
+        )
+
+    def read(args):
+        seen.append(args["url"])
+        return document(args["url"])
+
+    await run(
+        Model(LLMResponse(content=f"说明 [A]({exact}) [B]({prefix})")),
+        [Tool("search_platform_content", "", search), Tool("read_content", "", read)],
+        f"只查 GitHub 深度搜索「{term}」，比较用途。",
+    )
+    assert seen == [exact, prefix]
+
+
+@pytest.mark.parametrize(
+    "problem", ["unreadable", "unrelated", "metadata", "healthy", "rate_limited", "tight"]
+)
+async def test_github_spare_read_is_one_existing_hit_only_after_a_gap(problem):
+    from openbiliclaw.agent.tools.research_tools import ResearchSourceError
+
+    urls = [f"https://github.com/org/tool{i}" for i in range(4)]
+    queries = []
+    seen = []
+
+    def search(args):
+        queries.append(args["query"])
+        return json.dumps({"items": [{"url": u} for u in [urls[0], *urls]]})
+
+    def read(args):
+        url = args["url"]
+        seen.append(url)
+        if url == urls[0] and problem in {"unreadable", "tight", "rate_limited"}:
+            reason = "rate_limited" if problem == "rate_limited" else "unavailable"
+            raise ResearchSourceError("cannot read", reason)
+        kind = "metadata" if problem == "metadata" and url == urls[0] else "readme"
+        content = "unrelated" if problem == "unrelated" else "needle-package"
+        return json.dumps({"url": url, "material": kind, "content": content})
+
+    draft = LLMResponse(content="信息不足")
+    await run(
+        Model(draft, draft),
+        [Tool("search_platform_content", "", search), Tool("read_content", "", read)],
+        "只查 GitHub，深度搜索「needle-package」，比较用途。私有说明：不要发送本句。",
+        limit=4 if problem == "tight" else 12,
+    )
+    assert queries == ["needle-package"]
+    assert seen == urls[: 3 if problem in {"unreadable", "unrelated", "metadata"} else 2]
+
+
+@pytest.mark.parametrize(
+    "guard", ["除此之外不要打开任何网页", "除此以外，请不要打开任何链接", "不要打开其他网页"]
+)
+async def test_only_other_pages_guard_preserves_fixed_plan_and_no_model(guard):
+    read = AsyncMock(side_effect=ValueError("unreadable"))
+    events = await run(Model(), [Tool("read_content", "", read)], f"{REQUEST}。{guard}。")
+    assert [r.args[0]["url"] for r in read.await_args_list] == [A, B]
+    assert "2 份指定原文未读到" in events[-1].text
+
+
+@pytest.mark.parametrize(
+    "guard", ["不要打开任何网页", "不要打开网页", "不要打开其他网页。不要阅读", "不要联网"]
+)
+def test_other_pages_exception_does_not_override_blanket_read_prohibition(guard):
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    tools = ToolRegistry([Tool("read_content", "", lambda _: "")])
+    turn = ResearchTurn(f"{REQUEST}。{guard}。", tools)
+    assert turn.next_action() is None
+
+
+@pytest.mark.parametrize("compare_repos,missing_target", [(True, False), (False, True)])
+async def test_other_repo_can_continue_for_an_explicit_comparison_or_missing_target(
+    compare_repos, missing_target
+):
+    from openbiliclaw.sources.research_documents import Document, remember
+
+    first, second = "https://github.com/acme/process", "https://github.com/org/other"
+    reads = []
+
+    def search(args):
+        hits = [second, first] if args["platform"] == "github" else [B]
+        return json.dumps({"items": [{"url": u} for u in hits]})
+
+    def read(args):
+        url, start = args["url"], args.get("offset", 0)
+        reads.append((url, start))
+        if url == first and missing_target:
+            raise ValueError("not found")
+        if url != second:
+            return document(url)
+        remember(url, Document("Sibling", "firstlater", "readme"))
+        return json.dumps(
+            {
+                "url": url,
+                "material": "readme",
+                "content": "later" if start else "first",
+                "next_offset": None if start else 5,
+            }
+        )
+
+    detail = "比较两个仓库" if compare_repos else "介绍用途"
+    await run(
+        Model(LLMResponse(content=f"资料 [仓库]({second}) [讨论]({B})")),
+        [Tool("search_platform_content", "", search), Tool("read_content", "", read)],
+        f"只查 GitHub 和 V2EX，搜索「process」，跨平台{detail}。",
+    )
+    assert reads == [(first, 0), (B, 0), (second, 0), (second, 5)]

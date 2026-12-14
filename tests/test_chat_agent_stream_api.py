@@ -1285,3 +1285,69 @@ def test_named_fixed_links_without_spaces_stop_after_two_failed_reads_and_replay
     assert calls == [] and "2 份指定原文未读到" in saved["reply"]
     assert [e["arguments"]["url"] for kind, e in first if kind == "tool_call"] == [a, b]
     assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
+
+
+def test_discovery_reads_exact_repo_before_background_docs_and_replays_without_new_queries(
+    tmp_path: Path,
+) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.sources.research_documents import Document, remember
+
+    target = "https://github.com/examplecode/pi-coderef"
+    other = "https://github.com/Gracker/SmartPerfetto"
+    list_url = "https://github.com/shaftoe/awesome-pi-coding-agent"
+    topic = "https://www.v2ex.com/t/1260844"
+    question = (
+        "只查 V2EX 和 GitHub，搜索「pi-coderef」，跨平台对比它的用途和 Mac 全屏翻页方式，"
+        "分别引用两个原始 URL。读不到就明确说明。"
+    )
+    queries = []
+    reads = []
+    documents = {
+        target: "Introduction. " * 245 + "Full screen: use arrow keys.",
+        other: "Performance analysis. " * 255,
+        list_url: "An index of tools.",
+        topic: "插入文件引用；全屏用方向键翻页。",
+    }
+
+    def search(args: dict[str, Any]) -> str:
+        queries.append((args["platform"], args["query"]))
+        hits = [other, list_url, target] if args["platform"] == "github" else [topic]
+        return json.dumps({"items": [{"url": u, "title": "pi-coderef"} for u in hits]})
+
+    def read(args: dict[str, Any]) -> str:
+        url, start = args["url"], args.get("offset", 0)
+        reads.append((url, start))
+        body = documents[url]
+        kind = "body" if url == topic else "readme"
+        remember(url, Document("Document", body, kind))
+        end = start + args.get("chars", 1500)
+        return json.dumps(
+            {
+                "url": url,
+                "material": kind,
+                "content": body[start:end],
+                "next_offset": end if end < len(body) else None,
+            }
+        )
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            pages = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
+            if not any("arrow keys" in p.get("content", "") for p in pages):
+                return LLMResponse(content="未找到操作说明")
+            return LLMResponse(content=f"全屏用方向键翻页 [说明]({target}) [讨论]({topic})")
+
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=("github", "v2ex")),
+            Tool("read_content", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("no query expansion")),
+        ]
+    )
+    first, saved = _durable_research(tmp_path, question, Model(), registry)
+    assert sorted(queries) == [("github", "pi-coderef"), ("v2ex", "pi-coderef")]
+    assert reads == [(topic, 0), (target, 0), (other, 0), (target, 1500)]
+    assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
+    assert "方向键翻页" in saved["reply"] and target in saved["reply"] and topic in saved["reply"]
