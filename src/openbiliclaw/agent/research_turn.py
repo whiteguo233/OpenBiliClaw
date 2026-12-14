@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
+from collections import Counter, deque
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -34,6 +35,17 @@ _SEARCH = {"search_local_content", "search_platform_content", "search_web"}
 _READ = {"read_content", "read_webpage"}
 _DEEP = re.compile(r"深度(?:调研|研究|搜索|检索)|deep (?:research|search)", re.I)
 _COMPARE = re.compile(r"对比|比较|异同|差异|区别|优缺点|compare|versus|difference", re.I)
+_PAGE_CHARS = 3000
+_MAX_CONTINUATIONS = 4
+_MAX_PER_DOCUMENT = 2
+# A request can supply a numeric condition, but is not itself evidence for it.
+_THRESHOLD = re.compile(
+    r"(?:超过|大于|小于|少于|多于|至少|至多|不满|上限|下限|[<>≤≥]=?|"
+    r"\b(?:over|above|under|below|more than|less than|at least|at most|exceeds?))"
+    r"\s*(\d{1,12}(?:\.\d{1,6})?)(?![\d.])"
+    r"(?!\s*(?:个|条|点|项|份|方面|字|段|句|sources?|points?|examples?))",
+    re.I,
+)
 _GUIDE = """
 这是一次资料研究。先识别问题和限定范围，分开查找不同来源，用 read_content 打开原文，
 再按缺口补查或改关键词。用本地 item_key 读历史材料，公开网页只传 url。优先覆盖用户点名的来源。
@@ -42,6 +54,7 @@ Markdown 链接，使用工具返回的完整 URL。只读到简介或检索摘�
 本地历史收录只作为补充，不得推断平台现状，不要用其中的私有信息发起外部查询。
 注意 provenance、gap 和时间码。本机转写仅覆盖标明的片段，不能代替发布字幕。
 条目资料只证明所列平台数据。
+逐项核对条件、数值和操作细节，不能把问题里的假设当事实。未在已读片段中找到依据的部分请明确说无法核实。
 如覆盖不足，明确还缺什么。不要把两个同站链接说成跨平台验证。"""
 Action = tuple[str, dict[str, Any]]
 
@@ -56,6 +69,8 @@ class Material:
     local: bool
     excerpt: str
     offset: int
+    more: bool = False
+    cursor: int | None = None
 
     @property
     def primary(self) -> bool:
@@ -205,6 +220,11 @@ class ResearchTurn:
         # A follow-up ("the second one") inherits the allow-list, not a
         # requirement to re-open the entire previous comparison.
         self._required_links = frozenset(supplied if self.sources.links_only else ())
+        self._thresholds = (
+            set(_THRESHOLD.findall(re.sub(r"https?://\S+", "", direction)))
+            if self._required_links
+            else set()
+        )
         self._minimum = 1 if len(self._required_links) == 1 and not self.multiple else 2
         self.research = bool(
             not self.purchase
@@ -237,6 +257,8 @@ class ResearchTurn:
         self.attempted: set[tuple[str, str, int]] = set()
         self.searched = self.channels.searches
         self._retries: set[str] = set()
+        self._pages: deque[tuple[str, int]] = deque()
+        self._continued: Counter[str] = Counter()
         self._repaired = False
         self.citation_only = False
         if self.research:
@@ -249,7 +271,10 @@ class ResearchTurn:
                 self._explicit_search(scoped)
             if not self.sources.local:
                 for url in urls[:6]:
-                    self.followups.pending.append(("read_content", {"url": url}))
+                    args: dict[str, Any] = {"url": url}
+                    if url in self._required_links:
+                        args["chars"] = _PAGE_CHARS
+                    self.followups.pending.append(("read_content", args))
 
     def _explicit_search(self, request: str) -> None:
         """Run one explicit query against the named sources, even if a source fails."""
@@ -297,9 +322,18 @@ class ResearchTurn:
     def guarded(self) -> bool:
         return self.research or self.purchase is not None
 
+    @property
+    def synthesis_only(self) -> bool:
+        """After scheduled reads, do not repeat a completed fixed-source plan."""
+        return self.citation_only or bool(
+            self.research
+            and self._required_links
+            and self._required_links <= {doc.url for doc in self._originals()}
+        )
+
     def schemas(self, schemas: list[dict[str, Any]], required: set[str]) -> list[dict[str, Any]]:
-        if self.citation_only and not required:
-            # Everything was already read. Correct citations, not the search.
+        if self.synthesis_only and not required:
+            # Use only the actual passages; a bounded read may still be partial.
             return []
         p = self.purchase
         if (
@@ -319,7 +353,7 @@ class ResearchTurn:
             int(args.get("offset") or 0),
         )
 
-    def next_action(self) -> Action | None:
+    def next_action(self, *, remaining: int = 2) -> Action | None:
         """Never charge another step for a duplicate automatic read."""
         while self.followups.pending:
             name, args = self.followups.pending.popleft()
@@ -348,11 +382,26 @@ class ResearchTurn:
                     "scope": "collected",
                     "limit": 5,
                 }
+        # First read across sources, then advance eligible cursors FIFO. Leave
+        # one step for synthesis. Calls still pass through the ordinary dispatcher.
+        while remaining > 1 and self._pages and self._continued.total() < _MAX_CONTINUATIONS:
+            url, cursor = self._pages.popleft()
+            doc = self.materials.get((url, False))
+            page = {"url": url, "offset": cursor, "chars": _PAGE_CHARS}
+            if (
+                doc
+                and doc.cursor == cursor
+                and self._continued[url] < _MAX_PER_DOCUMENT
+                and self._read_key(page) not in self.attempted
+                and self.sources.permits("read_content", page)
+            ):
+                self._continued[url] += 1
+                return "read_content", page
         return self.purchase.next_action() if self.purchase else None
 
     def next_batch(self, remaining: int) -> list[Action]:
         """Group only independent scheduled searches. Each still consumes one step."""
-        first = self.next_action()
+        first = self.next_action(remaining=remaining)
         if first is None:
             return []
         batch = [first]
@@ -414,7 +463,9 @@ class ResearchTurn:
             documents.reset(active)
             archived_platforms.reset(archive)
 
-    def observe(self, name: str, args: dict[str, Any], result: ToolResult) -> list[str] | None:
+    def observe(
+        self, name: str, args: dict[str, Any], result: ToolResult, *, result_visible: bool = True
+    ) -> list[str] | None:
         """Advance the plan using only the actual result, before display truncation."""
         if self.purchase:
             self.purchase.observe(name, args, result.content, result.ok)
@@ -500,25 +551,73 @@ class ResearchTurn:
             self._extend(name, args, page)
         if not result.ok or not page:
             return titles
-        if name in _READ:
-            url = str(page.get("url") or args.get("url") or "")
-            if url.startswith(("https://", "http://")) and str(page.get("content") or "").strip():
-                local = bool(page.get("item_key") or self.sources.local)
-                kind = str(page.get("material") or ("web_text" if name == "read_webpage" else ""))
-                doc = Material(
-                    url,
-                    str(page.get("title") or url),
-                    kind,
-                    local,
-                    str(page["content"]),
-                    int(args.get("offset") or 0),
-                )
-                key = (url, local)
-                prior = self.materials.get(key)
-                if not prior or (doc.primary and (not prior.primary or doc.offset < prior.offset)):
-                    self.materials[key] = doc
-            return titles
+        if name in _READ and result_visible:
+            self._record_passage(name, args, page)
         return titles
+
+    def _record_passage(self, name: str, args: dict[str, Any], page: dict[str, Any]) -> None:
+        """Only join contiguous primary text from the same public document."""
+        url = str(page.get("url") or args.get("url") or "")
+        text = page.get("content")
+        if (
+            not url.startswith(("https://", "http://"))
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            return
+        local = bool(
+            page.get("item_key") or self.sources.local or args.get("scope") or args.get("item_key")
+        )
+        if not local and not self.sources.allows_url(url):
+            return
+        kind = str(page.get("material") or ("web_text" if name == "read_webpage" else ""))
+        key = (url, local)
+        prior = self.materials.get(key)
+        offset = int(args.get("offset") or 0)
+        if page.get("offset", offset) != offset:
+            return
+        # A valid cursor alone is not a snapshot. Never refetch an uncached
+        # page or combine content from different documents or translations.
+        cached = self._documents.get(url)
+        same_snapshot = bool(
+            cached
+            and cached.material == kind
+            and cached.provenance == str(page.get("provenance") or "")
+            and cached.language == str(page.get("language") or "")
+            and cached.text[offset : offset + len(text)] == text
+        )
+        if offset and args.get("url") and not local and args["url"] != url:
+            return
+        cursor = page.get("next_offset")
+        more = bool(page.get("truncated") or cursor is not None)
+        if (
+            name != "read_content"
+            or not same_snapshot
+            or local
+            or args.get("url") != url
+            or page.get("truncated") is False
+            or type(cursor) is not int
+            or cursor != offset + len(text)
+            or len(text) > _PAGE_CHARS
+        ):
+            cursor = None
+        doc = Material(url, str(page.get("title") or url), kind, local, text, offset, more, cursor)
+        if prior and doc.primary and prior.primary and offset > prior.offset:
+            if (
+                local
+                or not same_snapshot
+                or prior.cursor != offset
+                or kind != prior.kind
+                or args.get("url") != url
+                or len(prior.excerpt) + len(text) > _PAGE_CHARS * (1 + _MAX_PER_DOCUMENT)
+            ):
+                return
+            doc = replace(prior, excerpt=prior.excerpt + text, more=more, cursor=cursor)
+        elif prior and (not doc.primary or (prior.primary and prior.offset <= offset)):
+            return
+        self.materials[key] = doc
+        if self.research and doc.primary and cursor is not None and not doc.offset:
+            self._pages.append((url, cursor))
 
     def caption_attachment(self, name: str, args: dict[str, Any]) -> dict[str, object] | None:
         """Offer one requested track for replay without putting it into model messages."""
@@ -628,6 +727,18 @@ class ResearchTurn:
             if doc.primary and not (self.multiple and doc.local)
         ]
 
+    def _missing_thresholds(self) -> set[str]:
+        """Check for the requested numeric conditions, not semantic entailment."""
+        if not self._thresholds:
+            return set()
+        found = {
+            value
+            for doc in self._originals()
+            if not doc.local and doc.url in self._required_links
+            for value in _THRESHOLD.findall(re.sub(r"https?://\S+", "", doc.excerpt))
+        }
+        return self._thresholds - found
+
     def _gap(self, *, include_notes: bool = True) -> str:
         originals = self._originals()
         sources = {doc.source for doc in originals}
@@ -642,6 +753,12 @@ class ResearchTurn:
         missing = [p for p in self.platforms if p not in sources and self.channels.needs_read(p)]
         if missing:
             gaps.append("未读到这些平台的原文：" + "、".join(missing))
+        if absent := self._missing_thresholds():
+            gaps.append(
+                "已读片段中未找到对应的数值条件，无法核实：" + "、".join(sorted(absent)[:8])
+            )
+        if include_notes and (partial := sum(doc.more for doc in originals)):
+            gaps.append(f"有 {partial} 份原文未读完，以上仅依据已读片段")
         if include_notes and self.sources.excluded:
             gaps.append(
                 "已排除 " + "、".join(sorted(self.sources.excluded)) + "，未使用通用网页搜索"
@@ -715,6 +832,8 @@ class ResearchTurn:
                     "网页不可读时换一个允许的来源；遵守原问题的来源限制。"
                 )
             return self.partial(), ""
+        if self._missing_thresholds() and self.synthesis_only:
+            return self.partial(), ""
         eligible = self._originals()
         originals = {doc.url for doc in eligible}
         cited = set(extract_urls(text))
@@ -734,7 +853,7 @@ class ResearchTurn:
             if self._required_links and self._required_links <= originals:
                 self.citation_only = True
                 return "", (
-                    "指定原文已经全部读到，勿重新检索。请重新作答，逐项用 [来源](完整URL) "
+                    "已取得指定原文的可用片段，勿重新检索。请重新作答，逐项用 [来源](完整URL) "
                     "引用每份指定原文，不得漏引或使用其他地址。" + self._citation_guide()
                 )
             return (

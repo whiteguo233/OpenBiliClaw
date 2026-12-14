@@ -9,14 +9,14 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from openbiliclaw.sources.platforms import normalize_source_platform
-from openbiliclaw.sources.research_documents import open_document, remember
+from openbiliclaw.sources.research_documents import Document, documents, open_document, remember
 from openbiliclaw.storage.content_research import find_content
 
 from ..research_channels import issue_label
 from .common import clamp_int, require_component, short
 from .registry import Tool, archived_platforms
 from .research_readers import read_work
-from .web_reading import fetch_public_webpage, fetch_subtitle_track
+from .web_reading import MAX_CONTENT_CHARS, fetch_public_webpage, fetch_subtitle_track
 
 if TYPE_CHECKING:
     from .context import AgentToolContext
@@ -275,6 +275,8 @@ def _passage(result: dict[str, Any], text: str, offset: int, more: bool, budget:
         "web_text": "网页正文",
     }
     result["material_label"] = labels.get(result.get("material", ""), "")
+    if offset:
+        result["offset"] = offset
     while True:
         result.update(
             content=text, next_offset=offset + len(text) if more else None, truncated=more
@@ -341,7 +343,12 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     doc = await open_document(url)
     if doc is None:
         doc = await read_work(ctx, url, parsed, fetch_subtitle_track)
+        if doc is None:
+            original = await _platform_document(ctx, parsed.hostname or "", parsed.path)
+            if original:
+                doc = Document(*original)
         if doc:
+            # A cursor belongs to this snapshot, not to a freshly fetched version.
             remember(url, doc)
     if doc:
         return _passage(
@@ -358,17 +365,18 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             offset + chars < len(doc.text),
             _budget(ctx),
         )
-    original = await _platform_document(ctx, parsed.hostname or "", parsed.path)
-    if original:
-        title, text, material = original
-        return _passage(
-            {"url": url, "title": short(title, 140), "material": material},
-            text[offset : offset + chars],
-            offset,
-            offset + chars < len(text),
-            _budget(ctx),
-        )
-    page = await fetch_public_webpage(url, chars, offset=offset)
+    # The web reader already downloads a bounded body. Retain a complete
+    # plain document for this turn only, never a clipped or redirected page.
+    cacheable = not offset and documents.get() is not None
+    page = await fetch_public_webpage(url, MAX_CONTENT_CHARS if cacheable else chars, offset=offset)
+    if (
+        cacheable
+        and page["url"] == url
+        and not page["truncated"]
+        and not page.get("offers")
+        and not page.get("product_links")
+    ):
+        remember(url, Document(page["title"], page["content"], "web_text"))
     return _passage(
         {
             "url": page["url"],

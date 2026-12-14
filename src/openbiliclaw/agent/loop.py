@@ -357,9 +357,9 @@ class AgentLoop:
                 text = (response.content or "").strip()
                 reasoning = response.reasoning_content or ""
                 calls = self._normalize_tool_calls(response)
-                if calls and research.citation_only and not required_tools:
+                if calls and research.synthesis_only and not required_tools:
                     # A provider may emit calls despite receiving no tools. A
-                    # citation repair never grants another read or another hop.
+                    # fixed-source synthesis never grants another read.
                     calls, text = [], ""
             if not calls:
                 if research.guarded:
@@ -533,10 +533,12 @@ class AgentLoop:
                         result = await research.dispatch(call.name, call.arguments)
                     finally:
                         tool_user_message.reset(message_token)
-                ordered_titles = research.observe(call.name, call.arguments, result)
+                content, truncated = self._truncate_result(result.content)
+                ordered_titles = research.observe(
+                    call.name, call.arguments, result, result_visible=not truncated
+                )
                 only_reads = only_reads and result.ok
                 read_results.append(hashlib.sha256(result.content.encode()).hexdigest())
-                content, truncated = self._truncate_result(result.content)
                 if not result.ok:
                     logger.info(
                         "Agent loop tool failure (%s): %s -> %s",

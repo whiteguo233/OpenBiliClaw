@@ -866,3 +866,134 @@ def test_exclusion_in_literal_is_not_a_scope_and_conflicts_never_expand():
         state = ResearchTurn(prompt, tools)
         assert not state.next_batch(3)
         assert not state.sources.permits("search_web", {})
+
+
+@pytest.mark.parametrize("limit,expected", [(4, [A]), (12, [A, B, A, B])])
+async def test_cursor_budget_is_fair_reserves_synthesis_and_keeps_evidence_local(limit, expected):
+    from openbiliclaw.sources.research_documents import Document, remember
+
+    seen = []
+
+    def read(args):
+        remember(args["url"], Document("缓存的原文", "abcde" * 10, "body"))
+        offset = args.get("offset", 0)
+        seen.append((args["url"], offset))
+        return json.dumps(
+            {
+                "url": args["url"],
+                "content": "abcde",
+                "material": "body",
+                "truncated": True,
+                "next_offset": offset + 5,
+            }
+        )
+
+    reply = f"可确认的部分 [甲]({A}) [乙]({B})"
+    events = await run(
+        Model(LLMResponse(content=reply)), [Tool("read_content", "", read)], limit=limit
+    )
+    assert seen == [(A, 0), (B, 0)] + [(url, 5 + 5 * (i // 2)) for i, url in enumerate(expected)]
+    assert events[-1].text.startswith(reply)
+    assert "未读完" in events[-1].text
+
+
+@pytest.mark.parametrize("cursor", [0, -1, 4, 10000000, "5", True, None])
+async def test_invalid_or_noncontiguous_cursor_never_schedules_a_read(cursor):
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools.registry import ToolResult
+
+    registry = ToolRegistry([Tool("read_content", "", lambda _: "")])
+    from openbiliclaw.sources.research_documents import Document
+
+    state = ResearchTurn("只用这个链接深度研究：" + A, registry)
+    state._documents[A] = Document("原文", "abcde12345", "body")
+    name, args = state.next_action()
+    page = {
+        "url": A,
+        "content": "abcde",
+        "material": "body",
+        "truncated": True,
+        "next_offset": cursor,
+    }
+    state.observe(name, args, ToolResult(True, json.dumps(page)))
+    assert not state.next_action()
+    assert "未读完" in state.partial()
+
+
+async def test_native_pages_keep_per_turn_cache_and_one_contiguous_document():
+    from types import SimpleNamespace
+
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.sources.research_documents import documents
+
+    fetch = AsyncMock(side_effect=["x" * 6200 + "end", "new revision"])
+    tools = build_agent_tool_registry(
+        AgentToolContext(research_github=SimpleNamespace(get_public_readme=fetch))
+    )
+    for turn, expected in enumerate(["x" * 6200 + "end", "new revision"], 1):
+        state = ResearchTurn("只用这个链接深度研究：" + A, tools)
+        while action := state.next_action():
+            name, args = action
+            state.observe(name, args, await state.dispatch(name, args))
+        assert list(state.materials) == [(A, False)]
+        assert state.materials[(A, False)].excerpt == expected
+        assert fetch.await_count == turn and documents.get() is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"offset": 6},
+        {"url": "https://example.org/another"},
+        {"material": "subtitles"},
+        {"provenance": "另一个来源"},
+        {"language": "fr"},
+        {"content": "changed"},
+    ],
+)
+def test_continuation_cannot_replace_the_original_or_cross_scope(change):
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools.registry import ToolResult
+    from openbiliclaw.sources.research_documents import Document
+
+    registry = ToolRegistry([Tool("read_content", "", lambda _: "")])
+    state = ResearchTurn("只用这个链接深度研究：" + A, registry)
+    state._documents[A] = Document("原文", "abcde12345", "body", provenance="来源", language="zh")
+    name, args = state.next_action()
+    page = {
+        "url": A,
+        "content": "abcde",
+        "provenance": "来源",
+        "language": "zh",
+        "material": "body",
+        "next_offset": 5,
+    }
+    state.observe(name, args, ToolResult(True, json.dumps(page)))
+    name, args = state.next_action()
+    second = {**page, "content": "12345", "offset": 5, "next_offset": None, **change}
+    state.observe(name, args, ToolResult(True, json.dumps(second)))
+    assert not state.next_action()
+    assert list(state.materials) == [(A, False)]
+    assert state.materials[(A, False)].excerpt == "abcde" and "未读完" in state.partial()
+
+
+@pytest.mark.parametrize("clipped", [False, True])
+async def test_public_html_only_pages_a_complete_cached_snapshot(monkeypatch, clipped):
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+
+    url = "https://example.org/page"
+    fetch = AsyncMock(
+        return_value={"url": url, "title": "页面", "content": "example" * 800, "truncated": clipped}
+    )
+    monkeypatch.setattr("openbiliclaw.agent.tools.research_tools.fetch_public_webpage", fetch)
+    state = ResearchTurn(
+        "只用这个链接深度研究：" + url, build_agent_tool_registry(AgentToolContext())
+    )
+    while action := state.next_action():
+        name, args = action
+        state.observe(name, args, await state.dispatch(name, args))
+    fetch.assert_awaited_once()
+    assert len(state.attempted) == (1 if clipped else 2)
+    assert ("未读完" in state.partial()) is clipped

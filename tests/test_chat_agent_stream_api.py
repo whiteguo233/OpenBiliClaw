@@ -1129,3 +1129,66 @@ def test_platform_exclusion_survives_plan_model_calls_and_durable_replay(tmp_pat
     assert len([e for kind, e in first if kind == "tool_result" and not e["ok"]]) == 4
     assert reply in saved["reply"] and denied not in saved["reply"]
     assert redirect_allowed.get() is None
+
+
+@pytest.mark.parametrize("in_readme", [True, False])
+def test_research_reads_later_evidence_once_before_synthesis_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_readme: bool
+) -> None:
+    """Real readers with synthetic upstream bodies; only the second README page has the rule."""
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.llm.base import LLMResponse
+
+    topic = "https://www.v2ex.com/t/1260844"
+    repo = "https://github.com/examplecode/pi-coderef"
+    request = (
+        "只用下面两个公开链接，分别引用这两个原始 URL。说明 pi-coderef 插入的是什么、"
+        f"选中超过 200 行怎么办，以及 Mac 全屏怎么翻页。不要安装或运行。{topic} {repo}"
+    )
+    post = "插入的是带路径和行号的引用，不是源码。" + "说明。" * 550
+    later = "Selections over 200 lines require a second confirmation."
+    guide = "Introduction. " * 260 + (later if in_readme else "") + "\nMac 全屏请使用翻页组合键。"
+    get_topic = AsyncMock(return_value={"title": "说明", "content": post})
+    get_readme = AsyncMock(return_value=guide)
+    ctx = AgentToolContext(
+        research_v2ex=SimpleNamespace(get_topic=get_topic),
+        research_github=SimpleNamespace(get_public_readme=get_readme),
+    )
+    monkeypatch.setattr(
+        "openbiliclaw.agent.tools.research_tools.fetch_public_webpage",
+        lambda *a, **kw: pytest.fail("must not fall back to a separate website"),
+    )
+    seen = []
+    false_claim = "自动调整显示范围"
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            seen.append(kwargs["tools"])
+            pages = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
+            body = "".join(page["content"] for page in pages if page["url"] == repo)
+            rule = "需二次确认" if later in body else false_claim
+            return LLMResponse(
+                content=(
+                    f"[帖子]({topic}) 插入路径和行号引用，超过 200 行{rule}，"
+                    f"Mac 全屏用翻页组合键。[说明]({repo})"
+                )
+            )
+
+    first, saved = _durable_research(tmp_path, request, Model(), build_agent_tool_registry(ctx))
+    get_topic.assert_awaited_once_with("1260844")
+    get_readme.assert_awaited_once_with("examplecode", "pi-coderef")
+    assert false_claim not in json.dumps([first, saved], ensure_ascii=False)
+    assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
+    pages = [json.loads(e["text"]) for kind, e in first if kind == "tool_result" and e["ok"]]
+    assert [p["url"] for p in pages] == [topic, repo, repo]
+    assert pages[1]["next_offset"] == pages[2]["offset"] == len(pages[1]["content"]) == 3000
+    assert pages[2]["next_offset"] is None and pages[2]["material"] == "readme"
+    assert pages[1]["content"] + pages[2]["content"] == guide
+    assert topic in saved["reply"] and repo in saved["reply"]
+    if in_readme:
+        assert seen == [[]]
+        assert "需二次确认" in saved["reply"] and "翻页组合键" in saved["reply"]
+    else:
+        assert "200" in saved["reply"] and "无法核实" in saved["reply"]
