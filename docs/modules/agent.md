@@ -119,7 +119,7 @@ agent/
 
 `AgentLoop.run(fixed_synthesis_instruction=...)` 允许对话层提供不包含工具目录的系统提示。仅在指定链接进入无工具综合或漏引纠正时使用；另行要求的工具尚未执行时仍用常规提示。研究范围、引用约束、每页工具记录和模型预算不变。
 
-`ResearchTurn.citation_guide()` 在限定链接、关闭工具的首次综合及漏引纠正时，只为指定集合内本轮已读的在线原文提供 Markdown 引用格式，最多 12 项、每条地址至多 400 字符，排除不适合原样插入的地址。标题和正文不会复制进清单。模板只给模型，不写入回复或工具记录，不代替 `finish()` 的原文与引用检查。
+`ResearchTurn.citation_guide()` 在限定链接、关闭工具的首次综合及漏引纠正时，只为指定集合内本轮已读的在线原文提供 Markdown 引用格式，最多 12 项、每条地址至多 400 字符，排除不适合原样插入的地址。标题和正文不会复制进清单。模板只给模型，不写入回复或工具记录，不代替 `finish()` 的原文与引用检查。平台受限后补查的历史快照和标题仍不能进入原文引用清单。
 
 `ResearchTurn.caption_attachment` 在单条视频索取字幕的成功阅读事件中附加一次 `CaptionTrack`。`sources.captions.Cue` 保留原始起止时间。`Document.track` 供回合内取用，附件独立于发给模型的分页文字。详见[回放字段](api.md)与[文件校验](../verification/2026-12-12-chat-tracks.md)。
 

@@ -282,7 +282,7 @@ async def test_archive_followup_stays_unverified_for_any_hit_or_offset(library, 
         if kind == "title":
             assert "标题" in row["provenance"]
     assert not any(doc.primary for doc in t.materials.values())
-    assert t._citation_guide() == ""
+    assert t.citation_guide() == ""
 
 
 @pytest.mark.parametrize(
