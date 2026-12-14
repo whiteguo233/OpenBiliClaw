@@ -3,23 +3,19 @@
 One file under ``<data_dir>/fish/``: ``ledger.jsonl``. Every attempt — even a
 ``skip`` — appends one line, so "nothing happened" is always inspectable.
 
-There is deliberately **no state file**. Quota counters, level and "already
-answered" bookkeeping are all derived from the ledger, because the fish must
-not grow a second memory system next to the soul engine. When a reply is
-actually published it is recorded as an ordinary recommendation-feedback
-event, and the *existing* memory evolution takes it from there.
-
-JSONL is deliberate: the ledger is inspection-first (users and support both
-read it by hand), it must never fail a run because of a schema change, and a
-lab feature does not deserve a migration in the 17k-line database module.
+Each write is reserved in the ledger before dispatch. The single-writer
+engine holds an OS lock through acknowledgement. An interrupted or ambiguous
+write stays reserved, never earns XP, and cannot be silently replayed.
+The owner's feedback and profile are not involved.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from .config import fish_home
@@ -72,6 +68,10 @@ class FishStats:
     # ``today_published``: the notification has its own daily cap and does not
     # consume the reply quota, but it is a public comment all the same.
     today_notified: int = 0
+    # Reservations are intentionally not reported as successful deliveries.
+    today_reserved: int = 0
+    today_notice_reserved: int = 0
+    uncertain_total: int = 0
     last_run_at: str = ""
     last_published_at: datetime | None = None
     # Trailing run of ``failed`` ledger rows. The engine refuses new publisher
@@ -88,6 +88,9 @@ class FishLedgerView:
     stats: FishStats
     answered: frozenset[str]
     per_video_total: dict[str, int]
+    uncertain_videos: frozenset[str] = frozenset()
+    healthy: bool = True
+    recent: tuple[dict[str, Any], ...] = ()
 
 
 class FishStore:
@@ -105,15 +108,24 @@ class FishStore:
     def ledger_path(self) -> Path:
         return self._ledger_path
 
-    def append(self, record: dict[str, Any]) -> None:
-        """Append one ledger record. Never raises into the run loop."""
+    @property
+    def run_lock(self) -> Path:
+        """One lock per data directory, including across reloads/processes."""
+        return self._home / "run.lock"
+
+    def append(self, record: dict[str, Any]) -> bool:
+        """Return success only after flushing a complete record to disk."""
         try:
             self._home.mkdir(parents=True, exist_ok=True)
-            with open(self._ledger_path, "a", encoding="utf-8") as handle:
-                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True))
-                handle.write("\n")
-        except OSError as exc:
-            logger.warning("Blue Fish ledger append failed: %s", exc)
+            line = json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            with self._ledger_path.open("a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return True
+        except (OSError, ValueError, TypeError, RecursionError):
+            logger.warning("Blue Fish ledger append failed")
+            return False
 
     def append_report(self, record: dict[str, Any], *, when: datetime) -> None:
         """Append one human-readable line to ``out/<day>.md``.
@@ -135,7 +147,7 @@ class FishStore:
                     handle.write(f"# 大肥鱼日报 {day}\n\n")
                 handle.write(line)
                 handle.write("\n")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             logger.warning("Blue Fish report write failed: %s", exc)
 
     def report_path(self, day: date) -> Path:
@@ -151,34 +163,91 @@ class FishStore:
             return ""
         try:
             text = path.read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             logger.warning("Blue Fish report unreadable: %s", exc)
             return ""
         return text[-max_chars:] if len(text) > max_chars else text
 
-    def read(self, *, limit: int | None = None) -> list[dict[str, Any]]:
-        """Read ledger records, oldest first, skipping corrupt lines."""
-        if not self._ledger_path.exists():
-            return []
+    def _scan(self) -> tuple[list[dict[str, Any]], bool]:
+        """Fold a write-ahead record and its outcome into one logical action.
+
+        Keep valid rows visible for diagnosis, but never let a damaged ledger
+        look like a fresh quota. A crash before the terminal row is equivalent
+        to losing the response after dispatch.
+        """
         rows: list[dict[str, Any]] = []
+        pending: dict[str, int] = {}
+        healthy = True
         try:
-            with open(self._ledger_path, encoding="utf-8") as handle:
+            with self._ledger_path.open("rb") as handle:
                 for line in handle:
-                    line = line.strip()
-                    if not line:
+                    if not line.strip():
                         continue
                     try:
-                        item = json.loads(line)
-                    except json.JSONDecodeError:
+                        item = json.loads(line.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        healthy = False
                         continue
-                    if isinstance(item, dict):
+                    if not isinstance(item, dict) or not line.endswith(b"\n"):
+                        healthy = False
+                        continue
+                    status = str(item.get("status") or "")
+                    if status not in {
+                        "sending",
+                        "published",
+                        "notified",
+                        "uncertain",
+                        "preview",
+                        "failed",
+                        "skipped",
+                    }:
+                        healthy = False
+                        continue
+                    if status in {"sending", "published", "notified", "uncertain"}:
+                        stamp = _parse_dt(item.get("ts"))
+                        if (
+                            stamp is None
+                            or not item.get("bvid")
+                            or item.get("day") != stamp.date().isoformat()
+                        ):
+                            healthy = False
+                    attempt = str(item.get("attempt_id") or "")
+                    if status == "sending":
+                        if not attempt or attempt in pending:
+                            healthy = False
+                            continue
+                        pending[attempt] = len(rows)
+                        rows.append(
+                            {
+                                **item,
+                                "status": "uncertain",
+                                "error": "未收到最终回执，已保留名额，不自动重发。",
+                            }
+                        )
+                    elif attempt:
+                        index = pending.pop(attempt, None)
+                        if index is None or status not in {
+                            "published",
+                            "notified",
+                            "failed",
+                            "uncertain",
+                        }:
+                            healthy = False
+                            continue
+                        rows[index] = item
+                    else:
                         rows.append(item)
-        except OSError as exc:
-            logger.warning("Blue Fish ledger unreadable: %s", exc)
-            return []
-        if limit is not None and limit > 0:
-            return rows[-limit:]
-        return rows
+        except FileNotFoundError:
+            return [], True
+        except OSError:
+            logger.warning("Blue Fish ledger unreadable")
+            healthy = False
+        return rows, healthy
+
+    def read(self, *, limit: int | None = None) -> list[dict[str, Any]]:
+        """Read logical actions, oldest first; corrupt rows halt future writes."""
+        rows, _ = self._scan()
+        return rows[-limit:] if limit is not None and limit > 0 else rows
 
     def recent(self, *, limit: int = 20) -> list[dict[str, Any]]:
         """Return the newest ``limit`` records, newest first."""
@@ -188,9 +257,16 @@ class FishStore:
 
     def view(self, today: date) -> FishLedgerView:
         """Scan the ledger once and derive every per-run check from it."""
-        rows = self.read()
+        rows, healthy = self._scan()
         published = [row for row in rows if str(row.get("status") or "") == "published"]
         notified = [row for row in rows if str(row.get("status") or "") == "notified"]
+        uncertain = [row for row in rows if row.get("status") == "uncertain"]
+        uncertain_videos = frozenset(
+            str(row["bvid"])
+            for row in rows
+            if row.get("bvid")
+            and (row.get("status") == "uncertain" or row.get("uncertain_delivery"))
+        )
         today_key = today.isoformat()
 
         answered: set[str] = set()
@@ -198,7 +274,9 @@ class FishStore:
         published_today = 0
         notified_today = 0
         last_published_at: datetime | None = None
-        for row in published:
+        reserved = 0
+        notice_reserved = 0
+        for row in [*published, *(row for row in uncertain if row.get("mode") != "notify")]:
             bvid = str(row.get("bvid") or "")
             rpid = str(row.get("target_rpid") or "")
             if bvid and rpid:
@@ -206,11 +284,14 @@ class FishStore:
             if bvid:
                 per_video_total[bvid] = per_video_total.get(bvid, 0) + 1
             if str(row.get("day") or "") == today_key:
-                published_today += 1
+                if row["status"] == "uncertain":
+                    reserved += 1
+                else:
+                    published_today += 1
             parsed = _parse_dt(row.get("ts"))
-            if parsed is not None:
+            if parsed is not None and (last_published_at is None or parsed > last_published_at):
                 last_published_at = parsed
-        for row in notified:
+        for row in [*notified, *(row for row in uncertain if row.get("mode") == "notify")]:
             bvid = str(row.get("bvid") or "")
             delivery = str(row.get("delivery") or "comment")
             if bvid and "comment" in delivery:
@@ -220,7 +301,10 @@ class FishStore:
                 # block the next reply under the same video.
                 per_video_total[bvid] = per_video_total.get(bvid, 0) + 1
             if str(row.get("day") or "") == today_key:
-                notified_today += 1
+                if row["status"] == "uncertain":
+                    notice_reserved += 1
+                else:
+                    notified_today += 1
             parsed = _parse_dt(row.get("ts"))
             if parsed is not None and (last_published_at is None or parsed > last_published_at):
                 # The min-interval gate is about public acts, not about replies
@@ -243,9 +327,9 @@ class FishStore:
         last_failure_at: datetime | None = None
         for row in reversed(rows):
             status = str(row.get("status") or "")
-            if status == "published":
+            if status in {"published", "notified"}:
                 break
-            if status != "failed":
+            if status not in {"failed", "uncertain"} or row.get("dry_run"):
                 continue
             failure_streak += 1
             if last_failure_at is None:
@@ -258,6 +342,10 @@ class FishStore:
                 published_total=len(published),
                 today_published=published_today,
                 today_notified=notified_today,
+                today_reserved=reserved,
+                today_notice_reserved=notice_reserved,
+                uncertain_total=len(uncertain)
+                + sum(bool(row.get("uncertain_delivery")) for row in notified),
                 last_run_at=last_run_at,
                 last_published_at=last_published_at,
                 failure_streak=failure_streak,
@@ -265,6 +353,9 @@ class FishStore:
             ),
             answered=frozenset(answered),
             per_video_total=per_video_total,
+            healthy=healthy,
+            recent=tuple(reversed(rows[-20:])),
+            uncertain_videos=uncertain_videos,
         )
 
 
@@ -272,6 +363,7 @@ def _parse_dt(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     except ValueError:
         return None

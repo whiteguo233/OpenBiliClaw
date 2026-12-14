@@ -55,7 +55,9 @@ def usable_comments(
             continue
         if int(item.like_count or 0) < config.min_comment_likes:
             continue
-        if fish_mid and int(item.mid or 0) == fish_mid:
+        # Only the documented author ID can rule out a self-reply.
+        # A nickname or an old snapshot without the ID cannot do that.
+        if fish_mid and (int(item.mid or 0) <= 0 or int(item.mid or 0) == fish_mid):
             continue
         if bvid and f"{bvid}:{rpid}" in answered:
             continue

@@ -1,5 +1,13 @@
 # 内容发现引擎
 
+## 蓝鱼实验室（待发布）
+
+| 已实现功能 | 接口与行为 |
+|---|---|
+| 评论计划 | `CommentThreadStrategy.discover()` 记录作者 mid，跳过未确认视频；无效 BV 号也计入解析请求上限。动作层在当前合格池内复核快照，作者未知或为鱼自身则跳过。 |
+
+详见[蓝鱼实验室](fish.md)。
+
 公开 Web 的 `SourceFamilyRule.routed_by_network_mode=True` 表示 HTTP 发现消费 `[network]`；`requires_overseas_network=False` 保留，因为来源可能位于任何地区。Ego 仍使用宿主的网络设置，不能把后端模式当作它的出口开关。
 
 ## Provider 结构统一（2026-11-06，应用待发布）

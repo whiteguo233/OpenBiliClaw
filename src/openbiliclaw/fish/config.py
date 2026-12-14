@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -158,7 +159,7 @@ def _as_int(value: object) -> int | None:
     if isinstance(value, int):
         return value
     if isinstance(value, float):
-        return int(value)
+        return int(value) if math.isfinite(value) else None
     if isinstance(value, str):
         try:
             return int(value.strip())
@@ -200,7 +201,7 @@ def _coerce_bool(value: object, *, default: bool) -> bool:
             return True
         if normalized in {"0", "false", "no", "off"}:
             return False
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and value in (0, 1):
         return bool(value)
     return default
 
@@ -433,6 +434,14 @@ def parse_fish_config(raw: object) -> tuple[FishConfig, list[str]]:
             warnings=warnings,
         ),
     )
+    # A malformed channel must not turn a private notice into a public
+    # comment. A broken time window must not silently permit all-day writes.
+    if not config.dry_run and any(
+        warning.startswith(("active_hours ", "notify_channel ", "blocked_words 不是"))
+        for warning in warnings
+    ):
+        config.dry_run = True
+        warnings.append("时段、通知通道或屏蔽词无效，已切回只预览")
     return config, warnings
 
 
@@ -444,7 +453,7 @@ def load_fish_config(data_dir: Path) -> FishConfig:
     try:
         with open(path, encoding="utf-8") as handle:
             raw = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         logger.warning("Blue Fish config unreadable (%s) — using defaults", exc)
         return FishConfig()
     config, warnings = parse_fish_config(raw)
@@ -455,14 +464,28 @@ def load_fish_config(data_dir: Path) -> FishConfig:
 
 def save_fish_config(data_dir: Path, config: FishConfig) -> FishConfig:
     """Persist a clamped copy of ``config`` and return the effective value."""
-    normalized, warnings = parse_fish_config(config.to_public_dict())
+    result, _ = patch_fish_config(data_dir, config.to_public_dict())
+    return result
+
+
+def patch_fish_config(data_dir: Path, patch: dict[str, Any]) -> tuple[FishConfig, list[str]]:
+    """Apply partial edits under the same lock as atomic persistence."""
+    from openbiliclaw.memory.json_state import update_json_state
+
+    warnings: list[str] = []
+
+    def merge(current: FishConfig) -> FishConfig:
+        parsed, issues = parse_fish_config({**current.to_public_dict(), **patch})
+        warnings.extend(issues)
+        return parsed
+
+    normalized = update_json_state(
+        fish_config_path(data_dir),
+        default_factory=FishConfig,
+        normalize=lambda raw: parse_fish_config(raw)[0],
+        serialize=lambda value: value.to_public_dict(),
+        mutate=merge,
+    )
     for warning in warnings:
         logger.warning("Blue Fish config: %s", warning)
-    path = fish_config_path(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(normalized.to_public_dict(), handle, ensure_ascii=False, indent=2)
-        handle.write("\n")
-    tmp.replace(path)
-    return normalized
+    return normalized, warnings

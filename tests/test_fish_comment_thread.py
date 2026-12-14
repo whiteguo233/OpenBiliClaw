@@ -357,3 +357,15 @@ async def test_an_already_answered_comment_is_not_planned_again(tmp_path) -> Non
     plan = plans.take_fresh(now=NOW)
     assert plan is not None
     assert [comment.rpid for comment in plan.comments] == [1002]
+
+
+async def test_unresolved_mentioned_ids_also_spend_the_lookup_budget(tmp_path) -> None:
+    strategy, client, plans, _ = _build(
+        tmp_path,
+        comments={SEED.bvid: [_comment(1, f"{MENTIONED} {OTHER_MENTION}")]},
+        infos={},
+        max_mentions=1,
+    )
+    assert await strategy.discover(profile=None, limit=10) == []
+    assert client.info_calls == [MENTIONED]
+    assert plans.take_fresh(now=NOW).comments[0].mid == 501

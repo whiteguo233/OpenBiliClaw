@@ -5,7 +5,7 @@ Runs the *real* stack — FastAPI app, runtime context, comment-thread discovery
 route, candidate pipeline, engine, `BilibiliAPIClient` over HTTP, SQLite,
 ledger, plans and the daily report — against a local stub that answers the
 handful of B站 endpoints the fish touches, plus an OpenAI-compatible stub for
-the single model call.
+one model call per turn. No live provider or account is used.
 
 What it proves, in order:
 
@@ -108,6 +108,7 @@ def _replies() -> dict[str, Any]:
             "replies": [
                 {
                     "rpid": 1001,
+                    "mid": 501,
                     "oid": 1001,
                     "root": 1001,
                     "parent": 0,
@@ -118,6 +119,7 @@ def _replies() -> dict[str, Any]:
                 },
                 {
                     "rpid": 1002,
+                    "mid": 502,
                     "oid": 1001,
                     "root": 1002,
                     "parent": 0,
@@ -237,6 +239,10 @@ async def _run(port: int, data_dir: Path) -> int:
 
     app = create_app()
     ctx = app.state.runtime_context
+    # This isolated app never starts a refill scheduler. Model the healthy
+    # inventory of a running service; actual empty-inventory preview
+    # admission is tested separately in test_fish_reliability.py.
+    ctx.llm_concurrency_gate.update_inventory(available=20, target=20)
     ctx.database.cache_content(
         SEED,
         title=TITLE,
@@ -325,6 +331,14 @@ async def _run(port: int, data_dir: Path) -> int:
         "/api/fish/config",
         json={"notify_channel": "both", "notify_daily_limit": 2},
     )
+    blocked = (await client.post("/api/fish/run", json={"dry_run": False})).json()
+    _expect(
+        blocked.get("status") == "notice_blocked" and len(state.comments) == 1,
+        "a public notice cannot exceed the existing per-video cap",
+        failures,
+    )
+    # Deliberately allow a second comment only in this local HTTP stub.
+    await client.put("/api/fish/config", json={"per_video_limit": 2})
     run = (await client.post("/api/fish/run", json={"dry_run": False})).json()
     status = (await client.get("/api/fish/status")).json()
     deliveries = [row.get("delivery") for row in status["recent"]]

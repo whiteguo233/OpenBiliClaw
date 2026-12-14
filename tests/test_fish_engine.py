@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
-from openbiliclaw.bilibili.api import CommentInfo, NavInfo
+from openbiliclaw.bilibili.api import BilibiliAPIError, CommentInfo, NavInfo
 from openbiliclaw.fish.account import FishAccount
 from openbiliclaw.fish.config import FishConfig, save_fish_config
 from openbiliclaw.fish.engine import BlueFishEngine, FishCandidate
@@ -22,7 +22,7 @@ RECOMMENDATION_ID = 7
 class _FakeLLM:
     def __init__(self, content: str, notice: str | None = None) -> None:
         self.content = content
-        self.notice = notice
+        self.notice = "一条测试视频的空镜，忍不住多看了两遍。" if notice is None else notice
         self.calls: list[dict[str, Any]] = []
 
     async def complete_structured_task(self, **kwargs: Any) -> Any:
@@ -502,7 +502,8 @@ async def test_comment_fetch_failure_is_recorded_as_failed(tmp_path) -> None:
     assert result.status == "comment_fetch_failed"
     record = store.read()[-1]
     assert record["status"] == "failed"
-    assert "reply api down" in record["error"]
+    assert "拉不到评论" in record["error"]
+    assert "reply api down" not in record["error"]  # no raw upstream text
 
 
 async def test_three_consecutive_failures_pause_scheduled_runs(tmp_path) -> None:
@@ -611,6 +612,7 @@ def _plan(
         comments=(
             PlannedComment(
                 rpid=rpid,
+                mid=501,
                 uname="小白",
                 message="这个转场我反复看了三遍",
                 like_count=42,
@@ -627,6 +629,7 @@ async def test_a_discovery_plan_reuses_the_fetched_comment_snapshot(tmp_path) ->
         tmp_path,
         config=FishConfig(enabled=True, dry_run=False),
         plan_store=plans,
+        candidates=[_candidate(bvid="BV1plan411c7")],
     )
 
     result = await engine.run_once(trigger="schedule", manual=False)
@@ -645,6 +648,7 @@ async def test_a_consumed_plan_is_not_replayed(tmp_path) -> None:
     engine, client, _llm, _store = _build(
         tmp_path,
         config=FishConfig(enabled=True, dry_run=True),
+        candidates=[_candidate(), _candidate(bvid="BV1plan411c7")],
         plan_store=plans,
     )
 
@@ -701,6 +705,7 @@ async def test_the_ledger_records_which_path_produced_the_action(tmp_path) -> No
     engine, _client, _llm, store = _build(
         tmp_path,
         config=FishConfig(enabled=True, dry_run=True),
+        candidates=[_candidate(), _candidate(bvid="BV1plan411c7")],
         plan_store=plans,
     )
 
@@ -786,7 +791,7 @@ async def test_owner_notice_uses_the_configured_nickname(tmp_path) -> None:
     assert client.posts[0]["message"].startswith("@老白 ")
 
 
-async def test_owner_notice_falls_through_without_a_nickname(tmp_path) -> None:
+async def test_owner_notice_never_becomes_a_reply_without_a_nickname(tmp_path) -> None:
     engine, client, _llm, _store = _build(
         tmp_path,
         config=FishConfig(enabled=True, dry_run=False, notify_owner=True),
@@ -795,9 +800,8 @@ async def test_owner_notice_falls_through_without_a_nickname(tmp_path) -> None:
 
     result = await engine.run_once(trigger="schedule", manual=False)
 
-    # No nickname = nothing to mention; the pass falls back to the reply flow.
-    assert result.status == "published"
-    assert client.posts[0]["root"] == 1001
+    assert result.status == "notice_blocked"
+    assert client.posts == []
 
 
 async def test_owner_notice_dry_run_only_records(tmp_path) -> None:
@@ -821,7 +825,7 @@ class _NotifyFailingClient(_FakeClient):
     async def post_comment(self, bvid: str, *, message: str, root=None, parent=None):
         if root is None and parent is None:
             self.posts.append({"bvid": bvid, "message": message, "root": root, "parent": parent})
-            raise RuntimeError("评论区已关闭")
+            raise BilibiliAPIError("评论区已关闭", code=12002)
         return await super().post_comment(bvid, message=message, root=root, parent=parent)
 
 
@@ -918,7 +922,7 @@ async def test_a_failed_dm_after_the_comment_is_still_a_notification(tmp_path) -
     account = FishAccount(tmp_path, client_factory=lambda _cookie: _FakeNavClient(mid=222))
     account.save_cookie(FISH_COOKIE)
     client = _FakeClient(list(COMMENTS))
-    client.message_error = RuntimeError("对方设置了不接收陌生人私信")
+    client.message_error = BilibiliAPIError("对方设置了不接收陌生人私信", code=-403)
     engine = BlueFishEngine(
         data_dir=tmp_path,
         account=account,
@@ -939,7 +943,7 @@ async def test_a_failed_dm_after_the_comment_is_still_a_notification(tmp_path) -
     assert "私信没发出去" in row["error"]
 
 
-async def test_a_dm_only_notice_without_the_owner_mid_falls_back_to_reply(tmp_path) -> None:
+async def test_unknown_owner_mid_never_turns_a_private_notice_into_a_public_reply(tmp_path) -> None:
     engine, client, _llm, _store = _build(
         tmp_path,
         config=FishConfig(
@@ -954,8 +958,9 @@ async def test_a_dm_only_notice_without_the_owner_mid_falls_back_to_reply(tmp_pa
 
     result = await engine.run_once(trigger="schedule", manual=False)
 
-    assert result.status == "published"
+    assert result.status == "identity_unknown"
     assert client.messages == []
+    assert client.posts == []
 
 
 async def test_a_dm_only_failure_surfaces_without_publishing(tmp_path) -> None:
@@ -966,7 +971,7 @@ async def test_a_dm_only_failure_surfaces_without_publishing(tmp_path) -> None:
     account = FishAccount(tmp_path, client_factory=lambda _cookie: _FakeNavClient(mid=222))
     account.save_cookie(FISH_COOKIE)
     client = _FakeClient(list(COMMENTS))
-    client.message_error = RuntimeError("风控拦截")
+    client.message_error = BilibiliAPIError("风控拦截", code=-412)
     engine = BlueFishEngine(
         data_dir=tmp_path,
         account=account,
@@ -986,7 +991,7 @@ async def test_a_dm_only_failure_surfaces_without_publishing(tmp_path) -> None:
     # public reply instead would be a different act.
     rows = FishStore(tmp_path).read()
     assert rows[0]["status"] == "failed"
-    assert "风控拦截" in rows[0]["error"]
+    assert "-412" in rows[0]["error"]
     assert client.messages == []
     assert client.posts == []
     assert result.status == "notify_failed"
@@ -1220,13 +1225,14 @@ async def test_the_owner_notice_uses_the_model_line(tmp_path) -> None:
     assert "不是回复网友" in str(llm.calls[0]["system_instruction"])
 
 
-async def test_the_owner_notice_falls_back_to_the_template_without_the_model(tmp_path) -> None:
-    engine, client, _llm, _store = _build(
+async def test_no_template_is_sent_when_the_notice_model_output_is_invalid(tmp_path) -> None:
+    engine, client, _llm, store = _build(
         tmp_path,
         config=FishConfig(enabled=True, dry_run=False, notify_owner=True),
+        notice="",
     )
 
     result = await engine.run_once(trigger="schedule", manual=False)
-
-    assert result.status == "notified"
-    assert client.posts[0]["message"].startswith("@主人 推荐你看看这条：《一条测试视频》")
+    assert result.status == "invalid_decision"
+    assert client.posts == []
+    assert store.read()[-1]["status"] == "failed"

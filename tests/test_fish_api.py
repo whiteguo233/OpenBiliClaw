@@ -197,7 +197,7 @@ async def test_fish_publish_never_touches_the_owners_profile(tmp_path, monkeypat
         return None
 
     async def _ask_model(
-        self: BlueFishEngine, messages: list[dict[str, str]], *, config: object
+        self: BlueFishEngine, messages: list[dict[str, str]], *, config: object, preview: bool
     ) -> tuple[str, int, str, str]:
         return "reply", 1001, "那个空镜确实值得倒回去看", "有具体细节"
 
@@ -211,6 +211,7 @@ async def test_fish_publish_never_touches_the_owners_profile(tmp_path, monkeypat
 
     app = create_app()
     ctx = app.state.runtime_context
+    ctx.llm_concurrency_gate.update_inventory(available=20, target=20)
     recommendation_id = ctx.database.insert_recommendation(
         "BV1xx411c7mD",
         confidence=0.9,
@@ -222,7 +223,9 @@ async def test_fish_publish_never_touches_the_owners_profile(tmp_path, monkeypat
         transport=httpx.ASGITransport(app=app),
         base_url="http://127.0.0.1:8420",
     )
-    enabled = await client.put("/api/fish/config", json={"enabled": True, "dry_run": False})
+    enabled = await client.put(
+        "/api/fish/config", json={"enabled": True, "dry_run": False, "owner_mid": 111}
+    )
     assert enabled.status_code == 200
 
     response = await client.post("/api/fish/run", json={"dry_run": False})
@@ -284,7 +287,9 @@ def _patch_qr(
             "qrcode_key": qrcode_key,
         }
 
-    async def _status(self, *, main_mid: int = 0, main_cookie: str = ""):  # type: ignore[no-untyped-def]
+    async def _status(
+        self, *, main_mid: int = 0, main_cookie: str = "", candidate_cookie: str | None = None
+    ):  # type: ignore[no-untyped-def]
         return FishAccountStatus(
             has_cookie=True,
             authenticated=True,
@@ -376,3 +381,44 @@ async def test_qr_login_accepts_response_cookies(client, tmp_path, monkeypatch) 
     response = await client.get("/api/fish/account/qrcode/poll", params={"qrcode_key": "key-1"})
     assert response.json()["status"] == "logged_in", response.json()
     assert "fish-session" in (tmp_path / "data/fish/bilibili_cookie.json").read_text()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [{}, {"dry_run": "false"}, {"dry_run": 0}, {"dry_run": None}, {"trigger": "schedule"}],
+)
+async def test_missing_or_untyped_permission_is_always_a_manual_preview(
+    client, monkeypatch, payload
+):
+    from openbiliclaw.fish.engine import BlueFishEngine, FishRunResult
+
+    async def inspect_args(self, **kwargs):
+        assert kwargs == {"trigger": "manual", "dry_run": True}
+        return FishRunResult(True, "preview", "ok")
+
+    monkeypatch.setattr(BlueFishEngine, "run_once", inspect_args)
+    await client.put("/api/fish/config", json={"enabled": True, "dry_run": False})
+    assert (await client.post("/api/fish/run", json=payload)).json()["status"] == "preview"
+
+
+async def test_a_rejected_account_change_keeps_the_previous_session(client, tmp_path, monkeypatch):
+    from openbiliclaw.fish.account import FishAccount
+
+    account = FishAccount(tmp_path / "data")
+    account.save_cookie("SESSION=isolated-fake")
+    _patch_qr(monkeypatch, isolate=False, message="wrong account")
+    rejected = await client.post("/api/fish/account", json={"cookie": "SESSION=fake-owner"})
+    assert not rejected.json()["ok"]
+    assert account.load_cookie() == "SESSION=isolated-fake"
+    rejected = await client.get("/api/fish/account/qrcode/poll", params={"qrcode_key": "key-1"})
+    assert not rejected.json()["ok"]
+    assert account.load_cookie() == "SESSION=isolated-fake"
+    await client.delete("/api/fish/account")
+    assert account.load_cookie() == ""
+
+
+async def test_bad_settings_disable_writes_and_do_not_erase_other_updates(client):
+    await client.put("/api/fish/config", json={"enabled": True, "dry_run": False, "daily_limit": 2})
+    result = (await client.put("/api/fish/config", json={"blocked_words": 5})).json()
+    assert result["config"]["dry_run"] and result["warnings"]
+    assert result["config"]["daily_limit"] == 2

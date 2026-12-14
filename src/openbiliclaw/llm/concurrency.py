@@ -391,7 +391,11 @@ class RefillAdmissionSemaphore:
             self._waiting_refill -= 1
 
 
+# User-initiated, read-only fish previews must not wait on an empty
+# recommendation inventory. They retain the total and daily budget checks.
+_FISH_PREVIEW_CALLERS = {"fish.preview_reply", "fish.preview_notice"}
 _INTERACTIVE_CALLERS = {
+    *_FISH_PREVIEW_CALLERS,
     # Configuration probes are control-plane requests initiated by a user.
     # They must stay usable while the canonical recommendation pool is empty;
     # otherwise the recovery action for a broken init waits on the very pool
@@ -973,7 +977,7 @@ class LLMConcurrencyGate:
             # ``stop`` is the only mode that refuses user-initiated calls:
             # ``pause`` parks automation but keeps chat/settings alive, which
             # is the whole point of not killing the process (issue #353).
-            if self._daily_budget_on_exceed == "stop":
+            if self._daily_budget_on_exceed == "stop" or caller.strip() in _FISH_PREVIEW_CALLERS:
                 reservation = self._reserve_daily_budget(caller=caller)
                 try:
                     yield

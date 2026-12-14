@@ -59,6 +59,8 @@
 
   let loaded = false;
   let busy = false;
+  let savedConfig = null;
+  let savedForm = "";
 
   function escapeHtml(value) {
     return String(value == null ? "" : value)
@@ -176,11 +178,33 @@
     }
   }
 
+  function rememberConfig(config) {
+    savedConfig = config || null;
+    fillConfig(config);
+    savedForm = JSON.stringify(collectConfig());
+  }
+
+  async function refreshStatus() {
+    try {
+      renderStatus(await api("/api/fish/status"));
+    } catch {
+      // The action already finished. Keep its result and preserve draft edits.
+      if (el.statusLine) el.statusLine.textContent = "运行结果已返回，状态刷新失败。";
+    }
+  }
+
   function renderStatus(payload) {
     const account = payload?.account || {};
     const state = payload?.state || {};
     const config = payload?.config || {};
     const parts = [];
+    if (state.ledger_healthy === false) parts.push("运行账本不可用，已禁止发送");
+    if (state.waiting_for_inventory === true && config.enabled && config.dry_run === false) {
+      parts.push("后台等推荐池补充，手动预览仍可用");
+    }
+    if (state.uncertain_total > 0) {
+      parts.push(`有 ${state.uncertain_total} 条发送结果未确认，不自动重发`);
+    }
     if (!config.enabled) {
       parts.push("实验室未启用");
     } else if (account.authenticated && account.isolated) {
@@ -241,12 +265,9 @@
         api("/api/fish/config"),
         api("/api/fish/status"),
       ]);
-      fillConfig(configPayload.config);
+      rememberConfig(configPayload.config);
       renderStatus(statusPayload);
       loaded = true;
-      if (el.runResult) {
-        el.runResult.textContent = "";
-      }
     } catch (error) {
       if (el.statusLine) {
         el.statusLine.textContent = `读取失败：${error.message}`;
@@ -282,7 +303,7 @@
           method: "PUT",
           body: JSON.stringify(collectConfig()),
         });
-        fillConfig(payload.config);
+        rememberConfig(payload.config);
         if (el.runResult) {
           el.runResult.textContent = "设置已保存。";
         }
@@ -387,35 +408,48 @@
     });
   });
 
-  function bindRun(button, dryRun, label) {
+  function bindRun(button, dryRun) {
     button?.addEventListener("click", () => {
       void withBusy(button, "运行中…", async () => {
-        if (el.runResult) {
-          el.runResult.textContent = "正在跑一轮…";
+        const show = (message) => {
+          if (el.runResult) el.runResult.textContent = message;
+        };
+        if (!savedConfig) {
+          show("请先等设置加载完成。");
+          return;
         }
+        const dirty = savedForm !== JSON.stringify(collectConfig());
+        if (!dryRun) {
+          if (dirty || !savedConfig.enabled || savedConfig.dry_run !== false) {
+            show("请先保存已启用且关闭只预览的设置，再发一轮。");
+            return;
+          }
+          if (!window.confirm("现在运行一轮可能使用大肥鱼小号对外发送评论或私信，确定继续？")) {
+            show("已取消，未发送。");
+            return;
+          }
+        }
+        const draftNotice = dirty ? "（使用已保存设置，未保存修改保留）" : "";
+        show(`正在跑一轮…${draftNotice}`);
         try {
           const payload = await api("/api/fish/run", {
             method: "POST",
             body: JSON.stringify({ dry_run: dryRun, trigger: "manual" }),
           });
-          if (el.runResult) {
-            el.runResult.textContent = payload.message || String(payload.status || label);
-          }
-          await loadAll();
+          const detail = payload.message || String(payload.status || "本轮没有返回结果");
+          const reply = dryRun && payload.status === "preview" ? String(payload.reply || "") : "";
+          show(`${detail}${draftNotice}${reply ? ` · 预览：${reply}` : ""}`);
+          await refreshStatus();
         } catch (error) {
-          if (el.runResult) {
-            el.runResult.textContent = `运行失败：${error.message}`;
-          }
+          show(`运行失败：${error.message}`);
         }
       });
     });
   }
 
-  bindRun(el.preview, true, "预览完成");
-  bindRun(el.run, false, "已发送");
+  bindRun(el.preview, true);
+  bindRun(el.run, false);
 
-  // Lazy: the settings page ships with every desktop page load, so do not
-  // spend two requests until the user actually opens this tab.
   document.getElementById("settingsTabFish")?.addEventListener("click", () => {
     if (!loaded) {
       void loadAll();

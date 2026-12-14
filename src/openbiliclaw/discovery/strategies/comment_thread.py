@@ -151,6 +151,8 @@ class CommentThreadStrategy(DiscoveryStrategy):
             return []
         target = max(1, int(limit))
         view = self._ledger_view()
+        if view is not None and not view.healthy:
+            return []
         # Ask for more seeds than one pass visits so answered videos can be
         # filtered out without starving the pass.
         try:
@@ -208,7 +210,7 @@ class CommentThreadStrategy(DiscoveryStrategy):
                 if usable:
                     plan = self._plan(seed, usable, source=self.name)
             for bvid in self._mentioned(comments, seed=seed.bvid):
-                if len(discovered) >= cap:
+                if len(seen) >= cap:
                     break
                 if bvid in seen:
                     continue
@@ -216,7 +218,7 @@ class CommentThreadStrategy(DiscoveryStrategy):
                 item = await self._content(client, bvid)
                 if item is not None:
                     discovered.append(item)
-            if plan is not None and len(discovered) >= cap:
+            if plan is not None and len(seen) >= cap:
                 break
 
         if plan is not None:
@@ -250,7 +252,8 @@ class CommentThreadStrategy(DiscoveryStrategy):
                 continue
             seen.add(seed.bvid)
             if view is not None and (
-                view.per_video_total.get(seed.bvid, 0) >= config.per_video_limit
+                seed.bvid in view.uncertain_videos
+                or view.per_video_total.get(seed.bvid, 0) >= config.per_video_limit
             ):
                 continue
             out.append(seed)
@@ -338,6 +341,7 @@ class CommentThreadStrategy(DiscoveryStrategy):
         planned = tuple(
             PlannedComment(
                 rpid=int(item.rpid),
+                mid=int(item.mid or 0),
                 uname=str(item.uname or ""),
                 message=str(item.message or "").strip(),
                 like_count=int(item.like_count or 0),
