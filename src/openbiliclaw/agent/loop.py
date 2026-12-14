@@ -259,6 +259,7 @@ class AgentLoop:
         sources: SourceScope | None = None,
         reference_url: str = "",
         purchase_context: str = "",
+        fixed_synthesis_instruction: str = "",
         history: list[dict[str, str]] | None = None,
         tools: ToolRegistry | None = None,
         approval_context: Mapping[str, str] | None = None,
@@ -273,6 +274,9 @@ class AgentLoop:
         ``user_message`` includes reference data or locale instructions.
         Output policy must not mistake those additions for a user request
         to display literal tool JSON. Direct callers can omit it.
+
+        ``fixed_synthesis_instruction`` optionally replaces the dialogue layer
+        only for a tool-free fixed-link synthesis. Research rules still apply.
 
         M7 approval gate: when an ``approval_gate`` is wired, hard_write
         tool calls are NOT executed. Each one is submitted to the gate,
@@ -328,6 +332,16 @@ class AgentLoop:
                 return
             else:
                 available = research.schemas(tool_schemas, required_tools)
+                hop_messages = messages
+                if fixed_synthesis_instruction and research.synthesis_only and not required_tools:
+                    # Keep every tool page, history entry and citation repair intact.
+                    hop_messages = [
+                        {
+                            "role": "system",
+                            "content": fixed_synthesis_instruction + research.instructions,
+                        },
+                        *messages[1:],
+                    ]
                 try:
                     # Once there is something to return, bound a stalled synthesis.
                     # Cancellation from the caller must still propagate normally.
@@ -337,7 +351,7 @@ class AgentLoop:
                         else None
                     ):
                         async for delta_event in self._stream_hop(
-                            messages,
+                            hop_messages,
                             available,
                             step=step,
                             terminal=terminal,
