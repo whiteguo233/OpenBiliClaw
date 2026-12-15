@@ -393,14 +393,7 @@
   },
   {
     "file": "src/openbiliclaw/fish/engine.py",
-    "function": "_ask_model",
-    "call": "self._llm.complete_structured_task",
-    "family": "structured",
-    "route": "LLMService -> configured instance chain; free adapter -> SDK"
-  },
-  {
-    "file": "src/openbiliclaw/fish/engine.py",
-    "function": "_notice_line",
+    "function": "_model_object",
     "call": "self._llm.complete_structured_task",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"

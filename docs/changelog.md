@@ -15,6 +15,7 @@
 - 待发布修复：image-service 不再把 8421 当硬性要求。端口被其它本地监听器占用时，子进程在 `preferred..preferred+15` 内顺延绑定，并把实际端口原子写入 handoff 文件；`openbiliclaw start` 与桌面打包入口都按发布端口拼 `OPENBILICLAW_IMAGE_SERVICE_URL`（读不到时打印告警后才会退回配置端口）。修复 Windows 上一台机器 8421 被 PowerShell 控制面稳定占用后，封面图长期 404、而 `logs/child-image-service.log` 只有 2392 条 bind traceback 的静默失败。父侧接线收敛到 `image_service_port.py`，两个启动入口共用，结构守卫测试防止再次写死。
 - 待发布修复：`OPENBILICLAW_IMAGE_SERVICE_PORT` 与 `..._PORT_FILE` 同时存在时不再让 `load_config()` 抛 `TypeError`。通用 `OPENBILICLAW_SECTION_KEY` 覆盖会把两者都拆成 `image/service/port[/file]`，先写入字符串、再往字符串里下钻，导致该进程之后每一次配置加载都失败（用户自己设过图片服务端口时，子进程 spawn 全部报错）。图片服务接线这四个变量改为整组跳过覆盖扫描；同时把「变量名撞上标量字段」从抛异常改成忽略覆盖。
 
+- 验收：模型调用清单同步到主线实际路由；保存文档校验对齐本地优先、自动同步默认关闭和七平台现状，不修改运行逻辑。
 - 「聊一聊」核对指定链接时，不再把“另一条只作背景，不要打开”误当成全面禁读；对引用错配、否定反转和版本、数值条件不符的回答提示证据缺口。[验证范围](verification/2026-12-14-chat-depth.md#指定结论与原文归属)
 - 「聊一聊」同轮重复检索 V2EX 时复用相同参数的成功结果，减少重复访问最新和热门列表。
 - 「聊一聊」从 GitHub 搜索结果优先读同名仓库，首批有缺口时限量递补。已限定链接时，“除此之外不要打开任何网页”不再误停指定原文的读取。

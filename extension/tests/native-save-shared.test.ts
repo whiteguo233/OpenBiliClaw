@@ -346,16 +346,14 @@ test("native save docs identify seven executors and current Zhihu target semanti
   assert.doesNotMatch(savedSyncModule, /扩展 executor 尚未实现/);
 });
 
-test("README prose reports all six extension platforms and current Zhihu global favorite", () => {
+test("README documents local-first saving and the default-off seven-platform sync", () => {
   const readme = readFileSync(resolve("../README.md"), "utf8");
   const readmeEn = readFileSync(resolve("../README_EN.md"), "utf8");
-  assert.match(readme, /Reddit\/X、YouTube、小红书、抖音与知乎原生保存 executor 已 6\/6 接入.*fixture.*知乎.*全局.*知乎收藏/);
-  assert.doesNotMatch(readme, /扩展只负责同步 x\.com cookie \+ 捕获互动/);
-  assert.match(readmeEn, /Reddit\/X, YouTube, Xiaohongshu, Douyin, and Zhihu native-save executors are wired 6\/6.*fixture-tested.*Zhihu.*global.*知乎收藏/i);
-  assert.doesNotMatch(readmeEn, /extension only syncs the x\.com cookie and captures engagement/i);
+  const savedSync = readFileSync(resolve("../docs/modules/saved-sync.md"), "utf8");
 
-  const coreFeatures = readme.match(/## ✨ 核心特性([\s\S]*?)\n## /)?.[1] ?? "";
-  const keyFeatures = readmeEn.match(/## ✨ Key Features([\s\S]*?)\n## /)?.[1] ?? "";
-  assert.match(coreFeatures, /2026-07-14.*七平台.*synced\/already_synced/);
-  assert.match(keyFeatures, /2026-07-14.*seven platforms.*synced\/already_synced/i);
+  assert.match(readme, /本地优先收藏[^\n]*先落本地 SQLite[^\n]*自动同步默认关闭[^\n]*7 个平台/);
+  assert.match(readmeEn, /Local-First Saves[^\n]*SQLite first[^\n]*auto-sync is off by default[^\n]*Bilibili \+ 6 platforms/);
+  assert.match(savedSync, /知乎.*知乎收藏.*(?:不再|不).*命名/s);
+  assert.doesNotMatch(readme, /扩展只负责同步 x\.com cookie \+ 捕获互动/);
+  assert.doesNotMatch(readmeEn, /extension only syncs the x\.com cookie and captures engagement/i);
 });
