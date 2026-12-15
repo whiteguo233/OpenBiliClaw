@@ -43,6 +43,17 @@
 
 追加回归基线 `010b7146`。模拟上游最新与热门列表和模型，保留原生搜索、API、SSE、SQLite 和重放。模型重复同一组检索参数时，两份列表从各访问两次降为各一次，第二次结果明示复用。没有把本批零命中解释成全站无资料。另验失败或降级后可重试、参数变更与跨轮重新请求、平台排除和后续限流优先。
 
+## 指定结论与原文归属
+
+追加回归基线 `54aad97e`。原先即使两个 URL 都合法，把一份材料支持的说法安到另一份上、将“不支持”写成“支持”、把不同版本合并为同一结论，仍可原样输出。另有“B 仅作背景，不要打开”被拆成两个指令，第二条误禁 A，造成零次读取后仍回答的情况。
+
+- `test_source_policy_applies_before_ingest_and_at_tool_dispatch` 同时验证只读 A、B 不作为来源和明确禁止所有网页三类动作，不用真实禁读地址。
+- `test_fixed_claim_checked_before_delivery_and_durable_replay` 用受控原文和模型草稿覆盖前置/后置引用、跨来源、否定、版本、操作、阈值、逐字引用和薄资料；通过真实 API、对话层、读工具调度、SSE、SQLite 和同 ID 重放。每例只综合一次，重放不重复执行。系统检查调用与输出，不将其视为真实模型准确率。
+- `test_fixed_public_readme_vs_manual_evidence` 的两个片段取自 FastAPI [README](https://github.com/fastapi/fastapi/blob/96e1f9f35bb940b5ad94d107c924403e29ff1553/README.md) 和 [手册](https://github.com/fastapi/fastapi/blob/96e1f9f35bb940b5ad94d107c924403e29ff1553/docs/en/docs/deployment/manually.md)。仅使用 README 不应声称它明确写了 ASGI；手册可支持此项；两份同时读到时，不可交换结论或编造原句。测试使用冻结片段而非实时网络，且特意让标题含 ASGI。
+- `test_explicit_link_cannot_use_archived_body_to_support_live_claim` 确认同 URL 的历史副本不替代指定链接的在线原文。
+
+适用范围：当轮明确限定的链接。判断依据是已读文字中的技术标识、部分否定/操作/版本表述、明确逐字引用和数字约束。并非开放域语义判定器，不保证覆盖所有同义改写、图像、复杂表格、多句指代或独立来源真实性。未在已读片段中找到某项，不等于完整文档或现实中不存在。
+
 ## 复跑
 
 从已装好开发依赖的项目根目录执行：

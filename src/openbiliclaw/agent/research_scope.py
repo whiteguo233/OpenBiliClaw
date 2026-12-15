@@ -297,7 +297,7 @@ _READ_DENIAL = re.compile(
     re.I,
 )
 _BACKGROUND = re.compile(
-    r"不(?:作(?:为)?|是)\s*(?:资料)?来源|仅(?:作|供)背景|"
+    r"不(?:作(?:为)?|是)\s*(?:资料)?来源|(?:仅|只)(?:作|作为|供|是|用作)背景|"
     r"\b(?:background only|not a source)\b",
     re.I,
 )
@@ -329,7 +329,7 @@ _DECLARED_LINK_COUNT = re.compile(
     r"|\b(?P<en>one|two|three|four|five|six)\b",
     re.I,
 )
-_URL_SLOT = re.compile(r"\ue000(\d+)\ue001")
+_URL_SLOT = re.compile(r"\ue000([0-9]{1,7})\ue001")
 
 
 def _ordinal_index(match: re.Match[str]) -> int:
@@ -357,7 +357,7 @@ def _ordinal_index(match: re.Match[str]) -> int:
 def _link_read_limits(text: str) -> tuple[bool, frozenset[str], tuple[str, ...] | None]:
     """Return a blanket ban, individually denied URLs, and any ordinal allow-list."""
     urls = extract_urls(text)
-    masked = text
+    masked = _URL_SLOT.sub(" ", text)
     for i, url in sorted(enumerate(urls), key=lambda item: -len(item[1])):
         masked = masked.replace(url, f"\ue000{i}\ue001")
     denied: set[str] = set()
@@ -368,6 +368,15 @@ def _link_read_limits(text: str) -> tuple[bool, frozenset[str], tuple[str, ...] 
             n = _ordinal_index(index)
             selected = (urls[n],) if n < len(urls) else ()
     masked = re.sub(r"(除此[之以]外)\s*[,，]\s*", r"\1 ", masked)
+    # "B 仅作背景，不要打开" names B, not a new ban on every supplied URL.
+    # Join only an adjacent *bare* imperative; an explicit blanket ban still wins.
+    masked = re.sub(
+        rf"({_URL_SLOT.pattern}\s*(?:{_BACKGROUND.pattern}))\s*[,，]\s*"
+        rf"(?=(?:{_READ_DENIAL.pattern})\s*(?:[。；！？.;!?\n]|$))",
+        r"\1 ",
+        masked,
+        flags=re.I,
+    )
     for clause in re.split(r"[，。；！？,;!?\n]|\.(?=\s|$)", masked):
         ban = _READ_DENIAL.search(clause)
         if not ban and not _BACKGROUND.search(clause):

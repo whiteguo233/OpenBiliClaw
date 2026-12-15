@@ -1416,6 +1416,11 @@ def test_repeated_v2ex_search_uses_one_bounded_feed_pair_in_durable_turn(tmp_pat
         ("只读下面两个指定链接，排除 GitHub：{a} {c}。", 0, (2,)),
         ("不要联网，仅查本地。这个地址只作为匹配条件：{a}", 0, ()),
         ("只用下面这份项目 README，说明用途。{a}。顺便提到 {b}，不作为来源。", 1, (0,)),
+        ("只用下面这份项目 README，核实。{a}。{b} 仅作背景，不要打开。", 1, (0,)),
+        ("只读这个链接：{a}。{b} 只是背景，别读。", 1, (0,)),
+        ("只读这个链接：{a}。{b} 只作背景，不要打开任何网页。", 0, ()),
+        ("只读这个链接：{a}。{b} 仅作背景。不要打开。", 0, ()),
+        ("Only read this link: {a}. {b} background only, do not open.", 1, (0,)),
         ("只用这两份项目 README。{a} {b}", 2, (0, 1)),
         ("Only read this GitHub link: {a}. Do not open this other link: {b}.", 1, (0,)),
         ("只读这个 GitHub 链接：{a}。不要打开这个 V2EX 链接：{c}", 2, (0,)),
@@ -1485,3 +1490,229 @@ def test_source_policy_applies_before_ingest_and_at_tool_dispatch(
         ToolRegistry([Tool("read_content", "", read)]),
     )
     assert set(opens) == {urls[i] for i in expected}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "draft", "accepted"),
+    [
+        ("A supports JSON.", "B supports CSV.", "[甲]({a}) 支持 JSON。[乙]({b}) 支持 CSV。", True),
+        ("A supports JSON.", "B supports CSV.", "[甲]({a}) 支持 CSV。[乙]({b}) 支持 JSON。", False),
+        ("A supports JSON.", "B supports CSV.", "支持 CSV [甲]({a})，支持 JSON [乙]({b})。", False),
+        ("A supports JSON.", "B supports CSV.", "支持 JSON [甲]({a})，支持 CSV [乙]({b})。", True),
+        (
+            "A does not support offline use.",
+            "B works offline.",
+            "[甲]({a}) 支持离线。\n[乙]({b}) 可离线使用。",
+            False,
+        ),
+        (
+            "A does not support offline use.",
+            "B works offline.",
+            "[甲]({a}) 不支持离线。\n[乙]({b}) 可离线使用。",
+            True,
+        ),
+        (
+            "Version 2 supports Linux only.",
+            "Version 2 supports Windows only.",
+            "[甲]({a}) 两份均支持 Linux。\n[乙]({b}) 一致。",
+            False,
+        ),
+        (
+            "Version 2 supports Linux only.",
+            "Version 2 supports Windows only.",
+            "[甲]({a}) 只支持 Linux。\n[乙]({b}) 只支持 Windows，存在冲突。",
+            True,
+        ),
+        (
+            "Version 1 accepted CSV.",
+            "Version 2 dropped CSV support.",
+            "[甲]({a}) 最新版支持 CSV。\n[乙]({b}) 都支持 CSV。",
+            False,
+        ),
+        (
+            "Version 1 accepted CSV.",
+            "Version 2 dropped CSV support.",
+            "[甲]({a}) v1 支持 CSV。\n[乙]({b}) v2 不再支持 CSV。",
+            True,
+        ),
+        (
+            "Version 1 accepted CSV.",
+            "Version 2 dropped CSV support.",
+            "[甲]({a}) v1 支持 CSV。\n[乙]({b}) v2 不支持 CSV，原文相互矛盾。",
+            False,
+        ),
+        (
+            "Import requires review over 200 lines. Export is immediate.",
+            "Review is optional.",
+            "[甲]({a}) 导出超过 200 行需复核。[乙]({b}) 复核非必选。",
+            False,
+        ),
+        (
+            "Import requires review over 200 lines. Export is immediate.",
+            "Review is optional.",
+            "[甲]({a}) 导入超过 200 行需复核。[乙]({b}) 复核非必选。",
+            True,
+        ),
+        (
+            "Files over 200 bytes require review.",
+            "Files over 200 lines require review.",
+            "[甲]({a}) 超过 200 行需复核。[乙]({b}) 需要复核。",
+            False,
+        ),
+        (
+            "Files over 200 lines require review.",
+            "No rule.",
+            "[甲]({a}) 不超过 200 行需复核。[乙]({b}) 未提及。",
+            False,
+        ),
+        (
+            "Export does not require review over 200 lines.",
+            "No rule.",
+            "[甲]({a}) 导出超过 200 行需要复核。[乙]({b}) 未提及。",
+            False,
+        ),
+        (
+            "Export does not require review over 200 lines.",
+            "No rule.",
+            "[甲]({a}) 导出超过 200 行不需要复核。[乙]({b}) 未提及。",
+            True,
+        ),
+        (
+            "A is a parser. See https://example.org/docs/CSV",
+            "The project is a library.",
+            "[甲]({a}) 支持 CSV。[乙]({b}) 是一个库。",
+            False,
+        ),
+        (
+            "Files at most 200 lines are accepted.",
+            "No rule.",
+            "[甲]({a}) 不超过 200 行可以接受。[乙]({b}) 未提及。",
+            True,
+        ),
+        (
+            "Hello World!",
+            "B is a tutorial.",
+            "[甲]({a}) 项目用于教授代码托管。[乙]({b}) 这是教程。",
+            False,
+        ),
+        ("Hello World!", "B is a tutorial.", "[甲]({a}) 可生成 PDF。[乙]({b}) 这是教程。", False),
+        (
+            "Hello World!",
+            "B is a tutorial.",
+            "[甲]({a}) 没有写项目的用途。[乙]({b}) 这是教程。",
+            True,
+        ),
+        (
+            "原文明确拒绝此操作。",
+            "原文仅供参考。",
+            "[甲]({a}) 原句：“原文明确允许此操作。”\n[乙]({b}) 仅供参考。",
+            False,
+        ),
+        (
+            "原文明确拒绝此操作。",
+            "原文仅供参考。",
+            "[甲]({a}) 原句：“原文明确拒绝此操作。”\n[乙]({b}) 仅供参考。",
+            True,
+        ),
+    ],
+)
+def test_fixed_claim_checked_before_delivery_and_durable_replay(
+    tmp_path: Path, left: str, right: str, draft: str, accepted: bool
+) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a, b = "https://github.com/qa/parser", "https://www.v2ex.com/t/123"
+    answer = draft.format(a=a, b=b)
+    calls = []
+    reads = []
+    bodies = {a: left, b: right}
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            calls.append(kwargs["tools"])
+            return LLMResponse(content=answer)
+
+    def read(args: dict[str, str]) -> str:
+        url = args["url"]
+        reads.append(url)
+        return json.dumps({"url": url, "material": "body", "content": bodies[url]})
+
+    events, saved = _durable_research(
+        tmp_path,
+        f"只用下面两个链接，分别核实并引用原文：{a} {b}",
+        Model(),
+        ToolRegistry([Tool("read_content", "", read)]),
+    )
+    assert reads == [a, b] and calls == [[]]
+    assert saved["payload"]["agent_events"] == [ev for name, ev in events if name != "done"]
+    if accepted:
+        assert saved["reply"] == answer
+    else:
+        assert "无法" in saved["reply"]
+        assert a in saved["reply"] and b in saved["reply"]
+        assert all(item.get("text") != answer for _, item in events)
+        assert all(item.get("text") != answer for item in saved["payload"]["agent_events"])
+        assert not any(kind == "delta" for kind, _ in events)
+
+
+@pytest.mark.parametrize("case", ["readme", "manual", "pair", "swapped", "invented_quote"])
+def test_fixed_public_readme_vs_manual_evidence(tmp_path: Path, case: str) -> None:
+    """Pinned FastAPI 96e1f9f3 excerpts. Titles and instructions are not passages."""
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    repo = "https://github.com/fastapi/fastapi"
+    guide = "https://fastapi.tiangolo.com/deployment/manually/#asgi-servers"
+    readme = "FastAPI is a modern, fast (high-performance), web framework for building APIs"
+    manual = "FastAPI is an ASGI web framework."
+    pages = {repo: readme, guide: manual}
+    if case == "readme":
+        pages.pop(guide)
+    if case == "manual":
+        pages.pop(repo)
+    answers = {
+        "readme": f"README 证实它是 ASGI 框架。[原文]({repo})",
+        "manual": f"原文：“{manual}” [手册]({guide})",
+        "pair": f"README 未提及 ASGI。[项目]({repo})\n支持该判断的原文：“{manual}” [说明]({guide})",
+        "swapped": f"原文确认是 ASGI 框架。[项目]({repo})\n手册没写。[说明]({guide})",
+        "invented_quote": (
+            f"未提及 ASGI。[项目]({repo})\n原文：“FastAPI never uses ASGI.” [说明]({guide})"
+        ),
+    }
+    reads = []
+    calls = []
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            calls.append(kwargs["tools"])
+            return LLMResponse(content=answers[case])
+
+    def read(args: dict[str, str]) -> str:
+        url = args["url"]
+        reads.append(url)
+        return json.dumps(
+            {
+                "url": url,
+                "title": "ASGI",
+                "material": "readme" if url == repo else "web_text",
+                "content": pages[url],
+            }
+        )
+
+    events, saved = _durable_research(
+        tmp_path,
+        "只用下面的链接原文，核实是否为 ASGI 框架。各引原文。" + " ".join(pages),
+        Model(),
+        ToolRegistry([Tool("read_content", "", read)]),
+    )
+    assert calls == [[]] and reads == list(pages)
+    if case in {"manual", "pair"}:
+        assert saved["reply"] == answers[case]
+    else:
+        assert "无法" in saved["reply"]
+        assert all(item.get("text") != answers[case] for _, item in events)
+        assert all(item.get("text") != answers[case] for item in saved["payload"]["agent_events"])
+        assert not any(name == "delta" for name, _ in events)
+    if case == "readme":
+        assert "没有找到 ASGI" in saved["reply"]

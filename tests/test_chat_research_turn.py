@@ -1433,3 +1433,20 @@ async def test_blanket_read_ban_is_kept_when_a_role_only_has_other_tools():
     )
     assert all(not e.ok for e in events if e.type == "tool_result")
     assert events[-1].text == "没有读取网页。"
+
+
+def test_explicit_link_cannot_use_archived_body_to_support_live_claim():
+    from openbiliclaw.agent.research_turn import Material, ResearchTurn
+
+    turn = ResearchTurn(
+        f"只用这个公开链接核实是否支持 CSV。{A}",
+        ToolRegistry([Tool("read_content", "", lambda _: "")]),
+    )
+    turn.materials[A, True] = Material(A, "cached", "body", True, "Supports CSV.", 0)
+    answer = f"[仓库]({A}) 支持 CSV。"
+    assert not turn.synthesis_only
+    assert A not in turn.citation_guide()
+    _, repair = turn.finish(answer)
+    assert repair
+    fallback, _ = turn.finish(answer)
+    assert answer not in fallback and "未在线核实" in fallback

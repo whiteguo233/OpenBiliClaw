@@ -15,6 +15,7 @@ from openbiliclaw.sources.research_documents import Document, documents
 
 from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
 from .research_channels import ResearchChannels, channel, issue_label
+from .research_claims import claim_gap, conditions
 from .research_followups import ResearchFollowups
 from .research_scope import (
     SourceScope,
@@ -51,45 +52,6 @@ _REPO_TERM = re.compile(r"(?:[a-z0-9-]+/)?[a-z0-9_][a-z0-9_.-]*", re.I | re.ASCI
 _PAGE_CHARS = 3000
 _MAX_CONTINUATIONS = 4
 _MAX_PER_DOCUMENT = 2
-# A request can supply a numeric condition, but is not itself evidence for it.
-_THRESHOLD = re.compile(
-    r"(?P<op>超过|大于|小于|少于|多于|至少|至多|不满|上限|下限|>=|<=|[<>≤≥]|"
-    r"\b(?:over|above|under|below|more than|less than|at least|at most|exceeds?))"
-    r"\s*(?P<value>\d{1,12}(?:\.\d{1,6})?)(?![\d.])"
-    r"(?!\s*(?:个|条|点|项|份|方面|字(?!节)|段|句|sources?|points?|examples?))"
-    r"(?:\s*(?P<unit>行|字节|页|秒|分钟|毫秒|小时|%|"
-    r"(?:lines?|bytes?|pages?|seconds?|minutes?|milliseconds?|hours?)\b))?",
-    re.I,
-)
-_THRESHOLD_OPS = {
-    ">": ("超过", "大于", "多于", "over", "above", "more than", "exceed", "exceeds"),
-    "<": ("小于", "少于", "不满", "under", "below", "less than"),
-    ">=": ("≥", "至少", "下限", "at least"),
-    "<=": ("≤", "至多", "上限", "at most"),
-}
-_THRESHOLD_UNITS = {
-    "line": "行",
-    "byte": "字节",
-    "page": "页",
-    "second": "秒",
-    "minute": "分钟",
-    "millisecond": "毫秒",
-    "hour": "小时",
-}
-
-
-def _conditions(text: str) -> set[tuple[str, str, str]]:
-    """Recognize comparable numeric literals, not whether a claim is supported."""
-    found = set()
-    for match in _THRESHOLD.finditer(re.sub(r"https?://\S+", "", text)):
-        op, value, unit = match["op"].casefold(), match["value"], (match["unit"] or "").casefold()
-        op = next((key for key, aliases in _THRESHOLD_OPS.items() if op in aliases), op)
-        if "." in value:
-            value = value.rstrip("0").rstrip(".")
-        found.add((op, value, _THRESHOLD_UNITS.get(unit.rstrip("s"), unit)))
-    return found
-
-
 _GUIDE = """
 这是一次资料研究。先识别问题和限定范围，分开查找不同来源，用 read_content 打开原文，
 再按缺口补查或改关键词。用本地 item_key 读历史材料，公开网页只传 url。优先覆盖用户点名的来源。
@@ -159,7 +121,7 @@ class Material:
                 or re.search(r"[<>{}\x60\[\]]|://|www\.", line, re.I)
             ):
                 continue
-            matches = requested.intersection(value for _, value, _ in _conditions(line))
+            matches = requested.intersection(value for _, value, _ in conditions(line))
             if matches and not seen.intersection(matches):
                 seen.update(matches)
                 quotes.append(line)
@@ -312,7 +274,8 @@ class ResearchTurn:
         # A follow-up ("the second one") inherits the allow-list, not a
         # requirement to re-open the entire previous comparison.
         self._required_links = frozenset(supplied if self.sources.links_only else ())
-        self._thresholds = _conditions(direction) if self._required_links else set()
+        self._direction = direction
+        self._thresholds = conditions(direction) if self._required_links else set()
         wants_original = bool(
             _ORIGINAL_REQUEST.search(direction)
             and not (self.followups.open_each or self.followups.open_first)
@@ -906,7 +869,8 @@ class ResearchTurn:
         return [
             doc
             for doc in self.materials.values()
-            if doc.primary and not (self.multiple and doc.local)
+            if doc.primary
+            and not (doc.local and (self.multiple or doc.url in self._required_links))
         ]
 
     def _missing_thresholds(self) -> set[str]:
@@ -917,7 +881,7 @@ class ResearchTurn:
             (op, value, unit)
             for doc in self._originals()
             if not doc.local and doc.url in self._required_links
-            for op, value, unit in _conditions(doc.excerpt)
+            for op, value, unit in conditions(doc.excerpt)
         }
         return {
             value
@@ -956,14 +920,14 @@ class ResearchTurn:
             gaps.append("检索范围与限制：" + notes)
         return "。".join(gaps) + ("。" if gaps else "")
 
-    def partial(self, *, synthesis_failed: bool = False) -> str:
+    def partial(self, *, synthesis_failed: bool = False, explanation: str = "") -> str:
         if self.purchase:
             answer = self.purchase.partial()
             if restrictions := self.channels.notes():
                 answer += "\n\n检索范围与限制：" + restrictions + "。"
             return answer
         notes = self._snapshot_notes()
-        lines = [*notes.values()] if notes else ["本轮未能完成可靠对比。"]
+        lines = [*notes.values()] if notes else [explanation or "本轮未能完成可靠对比。"]
         lines.append(self._gap())
         quoted: set[str] = set()
         for doc in list(self.materials.values())[: max(8, len(self.platforms) + 2)]:
@@ -991,7 +955,7 @@ class ResearchTurn:
                 synthesis_failed
                 and self._thresholds
                 and doc.url in self._required_links
-                and (matched := self._thresholds & _conditions(doc.excerpt))
+                and (matched := self._thresholds & conditions(doc.excerpt))
             ):
                 for line in doc.threshold_quotes({value for _, value, _ in matched}, quoted):
                     lines.append(f"  > 原文摘录（仅数值匹配）：`{line}`")
@@ -1039,6 +1003,7 @@ class ResearchTurn:
             return (
                 "\n请直接回答原问题。把以下每个 Markdown 引用原样复制至少一次，"
                 "紧跟在对应原文支持的结论后。若该原文没有依据，说明缺口并标注对应引用。"
+                "一行一个来源，区分版本、否定、操作对象和单位；有冲突则分列，勿合并为共识。"
                 "链接仅作引用，不能代替正文证据，不要使用指定链接以外的地址。\n" + "\n".join(lines)
             )
         return (
@@ -1097,6 +1062,15 @@ class ResearchTurn:
             ):
                 explanation = "\n综合回答的引用未通过核对，以上仅列出实际读取的材料。"
             return self.partial() + explanation, ""
+        if self._required_links:
+            # Never use titles, the request, local snapshots or unread continuation bytes.
+            passages = {
+                doc.url: doc.excerpt
+                for doc in eligible
+                if not doc.local and doc.url in self._required_links
+            }
+            if reason := claim_gap(text, passages, self._direction):
+                return self.partial(explanation=reason), ""
         return text + ("\n\n资料范围：" + gap if gap else "") + self.followups.material_note(
             text
         ), ""
