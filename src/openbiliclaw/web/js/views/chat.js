@@ -1366,6 +1366,7 @@ function render() {
     if (
       !isCardTurn(turn) &&
       !isQuestionTurn(turn) &&
+      !agentRunHasContent(agentRun) &&
       !turn.response &&
       (turn.status === "pending" || turn.status === "processing")
     ) {
@@ -1727,7 +1728,7 @@ async function handleSend() {
     reply_to_turn_id: replyToTurnId,
   });
   userScrolledUp = false;
-  setDialogueStatus("阿B 正在整理这句话…", "info");
+  setDialogueStatus();
   render();
 
   try {

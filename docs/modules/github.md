@@ -1,5 +1,7 @@
 # GitHub 来源
 
+聊天工具 `read_content(url)` 读取仓库主页时，通过 `GitHubClient.get_public_readme(owner, repo)` 匿名请求公开 README。返回原仓库链接和可翻页的 README 文本。用户明确查某个项目的官方源码时，GitHub 按项目名检索并核对仓库名；搜索排名本身不能证明官方身份。
+
 > GitHub 是 OpenBiliClaw 的只读正式内容来源。首版内容单元为公开 repository：通过 GitHub 官方 REST API 完成画像初始化、关键词发现、候选评估和三端推荐，不读取浏览器 Cookie，也不执行 star、watch、follow 或任何仓库写操作。
 
 本文描述实现契约，不代表真实验收已经全部通过；自动化、真站 E2E 与阻塞项以

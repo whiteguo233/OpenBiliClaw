@@ -18,6 +18,7 @@ from openbiliclaw.sources.x_client import (
     XAuthError,
     XBlockedError,
     XClient,
+    XEndpointUnavailableError,
     XMissingCookieError,
     XRateLimitError,
 )
@@ -238,6 +239,8 @@ async def test_xclient_likes_maps_auth_error(monkeypatch: pytest.MonkeyPatch) ->
     [
         (401, XAuthError),
         (403, XBlockedError),
+        (404, XEndpointUnavailableError),
+        (410, XEndpointUnavailableError),
         (429, XRateLimitError),
     ],
 )

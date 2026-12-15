@@ -28,7 +28,8 @@ Design contract (see ``docs/plans/2026-06-08-x-twitter-source-plan.md`` Task 6):
   onto a small hierarchy so Task 10's source-health machine can branch cleanly:
   missing cookie → :class:`XMissingCookieError` (``missing_cookie``); 401 →
   :class:`XAuthError` (``expired_cookie``); 403 → :class:`XBlockedError`
-  (``blocked``); 429 → :class:`XRateLimitError` (``rate_limited``).
+  (``blocked``); 404/410 → :class:`XEndpointUnavailableError`; 429 →
+  :class:`XRateLimitError` (``rate_limited``).
 """
 
 from __future__ import annotations
@@ -93,6 +94,10 @@ class XAuthError(XClientError):
 
 class XBlockedError(XClientError):
     """Request blocked (HTTP 403) — account/region/endpoint forbidden."""
+
+
+class XEndpointUnavailableError(XClientError):
+    """The requested resource or endpoint is no longer available (HTTP 404/410)."""
 
 
 class XRateLimitError(XClientError):
@@ -338,6 +343,8 @@ def _map_exception(exc: Exception) -> XClientError:
             return XAuthError(str(exc))
         if status == 403:
             return XBlockedError(str(exc))
+        if status in (404, 410):
+            return XEndpointUnavailableError("X resource unavailable")
         if status == 429:
             return XRateLimitError(str(exc))
         return XClientError(str(exc))

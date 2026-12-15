@@ -52,6 +52,9 @@ tools:
 
 BUILTIN_TOOL_WHITELISTS: dict[str, set[str]] = {
     "taste-companion": {
+        "search_local_content",
+        "search_platform_content",
+        "read_content",
         "search_web",
         "read_webpage",
         "delete_memory",

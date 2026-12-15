@@ -143,9 +143,13 @@
         (match, label, href) => {
           const safeHref = safeMarkdownHref(href);
           if (!safeHref) return match;
+          let host = "";
+          try { host = new URL(href).hostname; } catch { return match; }
+          const source = label === href ? "" : ` data-citation-host="${escapeHtmlRaw(host)}"`;
+
           return markdownSlot(
             slots,
-            `<a href="${safeHref}" target="_blank" rel="noopener noreferrer">${renderMarkdownInline(label, false)}</a>`,
+            `<a href="${safeHref}" target="_blank" rel="noopener noreferrer" title="${safeHref}"${source}>${renderMarkdownInline(label, false)}</a>`,
           );
         },
       );
@@ -158,7 +162,7 @@
           if (!href) return match;
           return markdownSlot(
             slots,
-            `<a href="${safeMarkdownHref(href)}" target="_blank" rel="noopener noreferrer">${escapeHtmlRaw(href)}</a>`,
+            `<a href="${safeMarkdownHref(href)}" target="_blank" rel="noopener noreferrer" title="${safeMarkdownHref(href)}">${escapeHtmlRaw(href)}</a>`,
           ) + match.slice(href.length);
         },
       );

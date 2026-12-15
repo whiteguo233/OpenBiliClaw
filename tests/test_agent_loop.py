@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+import pytest
+
 from openbiliclaw.agent.loop import (
     DEFAULT_AGENT_LOOP_MAX_STEPS,
     AgentEvent,
@@ -276,14 +278,15 @@ class TestAgentLoopToolFailures:
         # The truncated text, not the full one, is fed back to the model.
         assert llm.calls[1]["messages"][-1]["content"] == result_event.text
 
-    async def test_per_run_tool_subset(self) -> None:
+    @pytest.mark.parametrize("message", ["你好", "只用我的收藏"])
+    async def test_per_run_tool_subset(self, message: str) -> None:
         registry = _registry_with(_echo_tool("a"), _echo_tool("b"))
         llm = FakeAgentLLM([LLMResponse(content="好")])
         loop = AgentLoop(llm, registry)
         await _collect(
             loop,
             system_instruction="s",
-            user_message="u",
+            user_message=message,
             tools=registry.subset(["a"]),
         )
         schema_names = [entry["function"]["name"] for entry in llm.calls[0]["tools"]]

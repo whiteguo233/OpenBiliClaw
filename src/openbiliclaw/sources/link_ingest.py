@@ -67,7 +67,8 @@ _RELATION_TITLE_CHARS = 24
 # 必须先跟随重定向拿落地 URL,再二次识别平台。
 _SHORT_LINK_HOSTS = frozenset({"b23.tv", "xhslink.com"})
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'「」『』（）()【】\[\],;]+")
+# 中文句读可直接连接下一句话或网址；不要解码或改写 URL 内的百分号转义。
+_URL_RE = re.compile(r"https?://[^\s<>\"'「」『』（）()【】\[\],;。；，、！？：“”‘’]+")
 # 合法 BV 号:BV + 10 位Base58 字符。av 号落地页(如 b23.tv 老链接展开成
 # /video/av170001/)不匹配,回退到 HTML 元数据抓取,而不是把 av 号喂给 /view API。
 _BVID_RE = re.compile(r"BV[0-9A-Za-z]{10}")

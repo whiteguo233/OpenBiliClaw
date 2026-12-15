@@ -100,6 +100,7 @@ TikTok 加入七平台扩展保存矩阵（`docs/modules/saved-sync.md`）：本
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
+| 聊天原链接 | ✅ | 访客检索标明话题范围。验证公开作品页的作者及视频 ID 后只返回简介，不能作为字幕或实测。 |
 | Web API 后端 client | ✅ | `TiktokWebClient` + `TiktokWebIdentity`：访客身份 bootstrap / msToken 生命周期 / gate 检测与单次重 bootstrap / 传输重试；覆盖 feed / user detail / post list / challenge detail + list / search（预留）；阻塞 IO 全部跑 executor；secUid 与 challenge id 进程内缓存 |
 | 请求签名（vendored） | ✅ | `sources/tiktok_sign.py`（Evil0ctal/Douyin_TikTok_Download_API, Apache-2.0，纯 stdlib，仅 ruff 适配性微调）产出 X-Dynosaur / X-Gnarly；行为测试固定输出结构与 msToken 透传契约，算法正确性由上游保证 |
 | `tiktok_feed` discovery | ✅ | 匿名 For-You 推荐流，无配置依赖；LLM 评估路径与 tag/user 策略一致；高曝光面，`daily_feed_budget` 默认 3（1 单位 = 1 次拉取） |
@@ -126,6 +127,8 @@ TikTok 加入七平台扩展保存矩阵（`docs/modules/saved-sync.md`）：本
 | 依赖 | ✅ | `curl-cffi>=0.15` 进入默认依赖（Chrome TLS 指纹；与 yt-dlp 可选依赖同包，版本天然兼容） |
 
 ## 公开 API
+
+`agent.tools.tiktok_reading.tiktok_document(path)` 只解析固定站点的公开作品路径，按应用网络设置请求，忽略查询参数，不转发登录信息或跟随跳转。页面限 2 MiB、15 秒。未取得匹配的简介时报告缺口。
 
 ```python
 from openbiliclaw.sources.tiktok import (

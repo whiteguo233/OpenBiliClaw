@@ -232,6 +232,25 @@ class BangumiClient:
             raise BangumiAPIError("unauthorized", "Bangumi /v0/me requires a personal access token")
         return await self._request_json("GET", "/v0/me")
 
+    async def get_subject(self, subject_id: int) -> dict[str, Any]:
+        """Read the catalog description for an exact subject identity."""
+        if subject_id < 1:
+            raise ValueError("无效的 Bangumi 条目编号")
+        return await self._request_json("GET", f"/v0/subjects/{subject_id}")
+
+    async def get_subject_episodes(self, subject_id: int) -> list[dict[str, Any]]:
+        """Return up to 25 main episodes for a specific public catalog entry."""
+        if subject_id < 1:
+            raise ValueError("无效的 Bangumi 条目编号")
+        page = await self._request_json(
+            "GET", "/v0/episodes", params={"subject_id": subject_id, "type": 0, "limit": 25}
+        )
+        return [
+            row
+            for row in page.get("data") or []
+            if isinstance(row, dict) and row.get("subject_id", subject_id) == subject_id
+        ][:25]
+
     async def get_user(self, username: str) -> dict[str, Any]:
         """Fetch one user's public profile (``GET /v0/users/{username}``).
 

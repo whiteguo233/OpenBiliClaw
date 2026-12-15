@@ -1,0 +1,461 @@
+[
+  {
+    "case": "预算与原文",
+    "question": "我现在想买一台显示器，价位一千到两千元，能从全平台搜集信息，比较后告诉我最推荐哪款、为什么吗？",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "search_platform_content",
+        "query": "显示器 评测",
+        "platform": "bilibili",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "step": 2,
+        "tool": "search_platform_content",
+        "query": "显示器 评测",
+        "platform": "v2ex",
+        "ok": false,
+        "reason": "v2ex 搜索超时，未取得完整结果"
+      },
+      {
+        "step": 3,
+        "tool": "search_web",
+        "query": "显示器 1000-2000元 价格 官网商城 加入购物车",
+        "ok": true,
+        "hits": 5
+      },
+      {
+        "step": 4,
+        "tool": "read_content",
+        "site": "www.bilibili.com",
+        "ok": true,
+        "material": "title",
+        "length": 37,
+        "more": false
+      },
+      {
+        "step": 5,
+        "tool": "search_web",
+        "query": "site:www.dell.com/zh-cn/shop/monitors/apd/ 显示器 1000-2000元 加入购物车 现价 ¥ 产品详情",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "step": 6,
+        "tool": "search_web",
+        "query": "site:item.lenovo.com.cn 显示器 1000-2000元 加入购物车 现价 ¥ 产品详情",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "step": 7,
+        "tool": "read_content",
+        "site": "www.ktcplay.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 298,
+        "more": false
+      },
+      {
+        "step": 8,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "网页超过读取大小上限，请提供更精简的页面。"
+      },
+      {
+        "step": 9,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "无法连接这个网页，请检查链接或稍后再试。"
+      },
+      {
+        "step": 10,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 966,
+        "more": false,
+        "offers": [
+          {
+            "product": "Dell Pro P 24 英寸计算机显示器 - P2426H",
+            "price": "1209.00",
+            "currency": "CNY"
+          }
+        ]
+      },
+      {
+        "step": 11,
+        "tool": "search_web",
+        "query": "P2426H independent review 测试 使用体验",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "step": 12,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 1051,
+        "more": false,
+        "offers": [
+          {
+            "product": "Dell S 27 英寸 4K 计算机显示器 - S2725QS",
+            "price": "1899.00",
+            "currency": "CNY"
+          }
+        ]
+      },
+      {
+        "step": 13,
+        "tool": "search_web",
+        "query": "S2725QS independent review 测试 使用体验",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "step": 14,
+        "tool": "read_content",
+        "site": "item.lenovo.com.cn",
+        "ok": true,
+        "material": "web_text",
+        "length": 2800,
+        "more": true
+      },
+      {
+        "step": 15,
+        "tool": "read_content",
+        "site": "item.lenovo.com.cn",
+        "ok": true,
+        "material": "web_text",
+        "length": 2800,
+        "more": true
+      },
+      {
+        "step": 16,
+        "tool": "read_content",
+        "site": "www.dailymotion.com",
+        "ok": false,
+        "reason": "读取网页超时，请稍后再试。"
+      },
+      {
+        "step": 17,
+        "tool": "read_content",
+        "site": "www.alza.cz",
+        "ok": false,
+        "reason": "网站要求登录或拒绝公开读取，未尝试绕过限制。"
+      },
+      {
+        "step": 18,
+        "tool": "read_content",
+        "site": "www.rtings.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 969,
+        "more": false
+      },
+      {
+        "step": 19,
+        "tool": "read_content",
+        "site": "www.wired.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 2800,
+        "more": true
+      }
+    ],
+    "reply": "如果优先省钱，已核价的候选中 **Dell Pro P 24 英寸计算机显示器 - P2426H** 标价最低，比 **Dell S 27 英寸 4K 计算机显示器 - S2725QS** 少 **690.00 CNY**。\n\n- [Dell Pro P 24 英寸计算机显示器 - P2426H](https://www.dell.com/zh-cn/shop/monitors/apd/dell-pro-p-24-%E6%98%BE%E7%A4%BA%E5%99%A8-p2426h/p2426h/-) **1209.00 CNY**。商品页规格 “1920 x 1080 120 Hz”\n\n- [Dell S 27 英寸 4K 计算机显示器 - S2725QS](https://www.dell.com/zh-cn/shop/monitors/apd/dell-s-27-4k-%E6%98%BE%E7%A4%BA%E5%99%A8-s2725qs/s2725qs_monitor/-) **1899.00 CNY**。商品页规格 “3840 x 2160（120 Hz）”\n\n以上按商品页标价比较，尚未核对每款的独立实测，不能据此判断综合体验。\n\n有请求未成功：v2ex、原文。\n模型服务未完成后续核对。"
+  },
+  {
+    "case": "多平台教程",
+    "question": "请在本地历史资料、GitHub 和 B站搜索「FastAPI」，跨平台比较哪些资料适合初学者，读原文并附来源。",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "search_local_content",
+        "query": "FastAPI",
+        "ok": true,
+        "hits": 0
+      },
+      {
+        "step": 2,
+        "tool": "search_platform_content",
+        "query": "FastAPI",
+        "platform": "github",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "step": 3,
+        "tool": "search_platform_content",
+        "query": "FastAPI",
+        "platform": "bilibili",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "step": 4,
+        "tool": "read_content",
+        "site": "github.com",
+        "ok": true,
+        "material": "readme",
+        "length": 1500,
+        "more": true
+      },
+      {
+        "step": 5,
+        "tool": "read_content",
+        "site": "github.com",
+        "ok": true,
+        "material": "readme",
+        "length": 1500,
+        "more": true
+      },
+      {
+        "step": 6,
+        "tool": "read_content",
+        "site": "www.bilibili.com",
+        "ok": true,
+        "material": "description",
+        "length": 411,
+        "more": false
+      },
+      {
+        "step": 7,
+        "tool": "read_content",
+        "site": "www.bilibili.com",
+        "ok": true,
+        "material": "description",
+        "length": 124,
+        "more": false
+      }
+    ],
+    "reply": "本轮未能完成可靠对比。\n原文只来自一个来源，尚未完成跨平台核对。未读到这些平台的原文：bilibili。\n- [fastapi/fastapi](https://github.com/fastapi/fastapi)（github，已读原文）\n- [windson/fastapi](https://github.com/windson/fastapi)（github，已读原文）\n- [黑马程序员PythonWeb开发：FastAPI从入门到实战视频教程，涵盖路由、依赖注入、Pydantic、异步编程、ORM、项目拆分、模型训练、部署、接口测试](https://www.bilibili.com/video/BV1zV2QBtE39)（bilibili，仅标题、简介或元数据）\n- [2027版 一天学会 FastAPI Python web开发 视频教程(无废话版)](https://www.bilibili.com/video/BV1hj756zEED)（bilibili，仅标题、简介或元数据）\n模型服务未完成后续核对。"
+  },
+  {
+    "case": "历史原文核对",
+    "question": "请在本地历史资料和 GitHub 搜索「FastAPI」，对比两处原文并给出引用。",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "search_local_content",
+        "query": "FastAPI",
+        "ok": true,
+        "hits": 1
+      },
+      {
+        "step": 2,
+        "tool": "search_platform_content",
+        "query": "FastAPI",
+        "platform": "github",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "step": 3,
+        "tool": "read_content",
+        "scope": "collected",
+        "ok": true,
+        "material": "body",
+        "length": 1500,
+        "more": false
+      },
+      {
+        "step": 4,
+        "tool": "read_content",
+        "site": "github.com",
+        "ok": true,
+        "material": "readme",
+        "length": 1500,
+        "more": true
+      },
+      {
+        "step": 5,
+        "tool": "read_content",
+        "site": "github.com",
+        "ok": true,
+        "material": "readme",
+        "length": 1500,
+        "more": true
+      }
+    ],
+    "reply": "[同一条资料](https://github.com/fastapi/fastapi)的本地与在线材料从第 1 个字符起，已核对的 1500 个字符一致。未比较其余部分。\n- [windson/fastapi](https://github.com/windson/fastapi)（github，已读原文）\n模型服务未完成后续核对。"
+  },
+  {
+    "case": "原文核对",
+    "question": "只用这个链接，打开后逐字引用一段原文。https://fastapi.tiangolo.com/",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "read_content",
+        "site": "fastapi.tiangolo.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 1500,
+        "more": true
+      }
+    ]
+  },
+  {
+    "case": "恢复第二款",
+    "question": "请再试一次，逐字引用刚才那一页的规格。",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "读取网页超时，请稍后再试。"
+      },
+      {
+        "step": 2,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "读取网页超时，请稍后再试。"
+      }
+    ],
+    "reply": "未能读取这条引用的原文，无法逐字核对。[原链接](https://www.dell.com/zh-cn/shop/monitors/apd/dell-s-27-4k-%E6%98%BE%E7%A4%BA%E5%99%A8-s2725qs/s2725qs_monitor/-)"
+  },
+  {
+    "case": "选购核价",
+    "question": "我现在想买一台显示器，价位一千到两千元，能从全平台搜集信息，比较后告诉我最推荐哪款、为什么吗？",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "search_platform_content",
+        "query": "显示器 评测",
+        "platform": "bilibili",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "step": 2,
+        "tool": "search_platform_content",
+        "query": "显示器 评测",
+        "platform": "v2ex",
+        "ok": false,
+        "reason": "v2ex 搜索超时，未取得完整结果"
+      },
+      {
+        "step": 3,
+        "tool": "search_web",
+        "query": "显示器 1000-2000元 价格 官网商城 加入购物车",
+        "ok": true,
+        "hits": 5
+      },
+      {
+        "step": 4,
+        "tool": "read_content",
+        "site": "www.bilibili.com",
+        "ok": true,
+        "material": "title",
+        "length": 37,
+        "more": false
+      },
+      {
+        "step": 5,
+        "tool": "search_web",
+        "query": "site:www.dell.com/zh-cn/shop/monitors/apd/ 显示器 1000-2000元 加入购物车 现价 ¥ 产品详情",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "step": 6,
+        "tool": "search_web",
+        "query": "site:item.lenovo.com.cn 显示器 1000-2000元 加入购物车 现价 ¥ 产品详情",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "step": 7,
+        "tool": "read_content",
+        "site": "www.ktcplay.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 298,
+        "more": false
+      },
+      {
+        "step": 8,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "读取网页超时，请稍后再试。"
+      },
+      {
+        "step": 9,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "读取网页超时，请稍后再试。"
+      },
+      {
+        "step": 10,
+        "tool": "read_content",
+        "site": "www.dell.com",
+        "ok": false,
+        "reason": "读取网页超时，请稍后再试。"
+      },
+      {
+        "step": 11,
+        "tool": "read_content",
+        "site": "item.lenovo.com.cn",
+        "ok": true,
+        "material": "web_text",
+        "length": 2800,
+        "more": true
+      },
+      {
+        "step": 12,
+        "tool": "read_content",
+        "site": "item.lenovo.com.cn",
+        "ok": true,
+        "material": "web_text",
+        "length": 2800,
+        "more": true
+      }
+    ]
+  },
+  {
+    "case": "参考文档对比",
+    "question": "只用以下两个链接，读原文对比 Flask 和 FastAPI 的适用场景，附上两个引用。https://flask.palletsprojects.com/en/stable/ 和 https://fastapi.tiangolo.com/",
+    "status": "completed",
+    "stream_matches_reload": true,
+    "calls": [
+      {
+        "step": 1,
+        "tool": "read_content",
+        "site": "flask.palletsprojects.com",
+        "ok": false,
+        "reason": "无法连接这个网页，请检查链接或稍后再试。"
+      },
+      {
+        "step": 2,
+        "tool": "read_content",
+        "site": "fastapi.tiangolo.com",
+        "ok": true,
+        "material": "web_text",
+        "length": 1500,
+        "more": true
+      }
+    ]
+  }
+]

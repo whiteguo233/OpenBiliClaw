@@ -1308,6 +1308,7 @@ V2EX 是匿名公开 discovery 源，支持官方匿名 JSON API / Feed，以及
 
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
+| `chat_use_network` | bool | `false` | 设为 `true` 时，聊一聊的 V2EX 搜索和主题阅读遵循 `[network]`，只使用匿名接口。默认仍直连。通过 `load_config`、`save_config` 持久化。 |
 | `enabled` | bool | `false` | 是否让 V2EX 参与候选池配比和后台 discovery；默认关闭 |
 | `incremental_enabled` | bool | `false` | 是否允许 V2EX 参与扩展在线周期回拉（`bootstrap_profile`）。默认关闭；需同时开启 `[scheduler].source_incremental_enabled` 才会生效。开启后插件可能短暂打开前台标签页抓取账号数据 |
 | `username` | string | `""` | 可选公开用户名；用于公开 discovery / bootstrap 的身份候选，不等于登录凭据 |

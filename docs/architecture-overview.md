@@ -168,7 +168,7 @@ durable turn → 固定时间/payload → 确认入口（待聊列表/卡片） 
 桌面首屏：推荐 hydration │ runtime hydration │ health/profile/activity/config 次级 hydration（三分支独立）
 桌面后台恢复（已有卡片）：跳过可能补池的推荐 GET │ 只同步 runtime / 库存状态
 
-海外请求：设置页 `[network].mode` → 系统代理（默认）/ 直连 / 自定义代理 → LLM、YouTube、X/Reddit CLI、Bangumi、GitHub 来源、更新与项目统计；国内平台（含 V2EX）保持独立直连
+海外请求：设置页 `[network].mode` → 系统代理（默认）/ 直连 / 自定义代理 → LLM、YouTube、X/Reddit CLI、Bangumi、GitHub 来源、更新与项目统计；国内平台默认独立直连。开启 `sources.v2ex.chat_use_network` 时，聊天会为 V2EX 单独创建遵循网络设置的匿名读连接，带令牌的连接保持直连
 手动抖音发现：CLI discover → daemon 同款 producer → 统一关键词终态 → 插件 search/hot/feed → 待评估池
 ```
 

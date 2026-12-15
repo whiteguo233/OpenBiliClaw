@@ -1,0 +1,472 @@
+[
+  {
+    "case": "yt",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "read_content",
+        "source": "www.youtube.com",
+        "ok": true,
+        "material": "subtitles",
+        "chars": 1121,
+        "provenance": "YouTube 发布字幕",
+        "language": "zh-CN"
+      }
+    ]
+  },
+  {
+    "case": "yt2",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "read_content",
+        "source": "youtu.be",
+        "ok": true,
+        "material": "subtitles",
+        "chars": 1500,
+        "provenance": "YouTube 发布字幕",
+        "language": "en"
+      }
+    ]
+  },
+  {
+    "case": "bili",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "read_content",
+        "source": "www.bilibili.com",
+        "ok": true,
+        "material": "transcript",
+        "chars": 290,
+        "provenance": "本机 Whisper 转写开头约 50 秒",
+        "language": "zh"
+      }
+    ]
+  },
+  {
+    "case": "stats",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "read_content",
+        "source": "www.bilibili.com",
+        "ok": true,
+        "material": "catalog",
+        "chars": 258,
+        "provenance": "B 站作品数据"
+      }
+    ]
+  },
+  {
+    "case": "bgm",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "read_content",
+        "source": "bgm.tv",
+        "ok": true,
+        "material": "catalog",
+        "chars": 1500,
+        "provenance": "Bangumi 条目数据"
+      }
+    ]
+  },
+  {
+    "case": "weibo",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "search_platform_content",
+        "source": "weibo",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 249,
+        "provenance": "平台展开的原帖正文"
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 152,
+        "provenance": "平台展开的原帖正文"
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 40,
+        "provenance": "平台原帖字段"
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "weibo",
+        "ok": true,
+        "hits": 5
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 236,
+        "provenance": "平台展开的原帖正文"
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 271,
+        "provenance": "平台展开的原帖正文"
+      }
+    ]
+  },
+  {
+    "case": "ext",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "search_platform_content",
+        "source": "zhihu",
+        "ok": false
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "twitter",
+        "ok": false
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "twitter",
+        "ok": false
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "xiaohongshu",
+        "ok": false
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "douyin",
+        "ok": false
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "linuxdo",
+        "ok": false
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "instagram",
+        "ok": false
+      }
+    ]
+  },
+  {
+    "case": "ig",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "search_platform_content",
+        "source": "instagram",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "read_content",
+        "source": "www.instagram.com",
+        "ok": true,
+        "material": "excerpt",
+        "chars": 201,
+        "provenance": "平台返回片段"
+      },
+      {
+        "tool": "read_content",
+        "source": "www.instagram.com",
+        "ok": true,
+        "material": "excerpt",
+        "chars": 1032,
+        "provenance": "平台返回片段"
+      },
+      {
+        "tool": "read_content",
+        "source": "www.instagram.com",
+        "ok": true,
+        "material": "excerpt",
+        "chars": 1056,
+        "provenance": "平台返回片段"
+      }
+    ]
+  },
+  {
+    "case": "mix",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "search_platform_content",
+        "source": "bilibili",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "bilibili",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "bilibili",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "youtube",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 85,
+        "provenance": "平台原帖字段"
+      },
+      {
+        "tool": "read_content",
+        "source": "bgm.tv",
+        "ok": true,
+        "material": "catalog",
+        "chars": 303,
+        "provenance": "Bangumi 条目数据"
+      },
+      {
+        "tool": "read_content",
+        "source": "www.bilibili.com",
+        "ok": true,
+        "material": "description",
+        "chars": 57
+      },
+      {
+        "tool": "read_content",
+        "source": "www.youtube.com",
+        "ok": true,
+        "material": "metadata",
+        "chars": 71
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 81,
+        "provenance": "平台原帖字段"
+      },
+      {
+        "tool": "read_content",
+        "source": "bgm.tv",
+        "ok": true,
+        "material": "catalog",
+        "chars": 1500,
+        "provenance": "Bangumi 条目数据"
+      }
+    ]
+  },
+  {
+    "case": "purchase",
+    "status": "completed",
+    "replayed_final_matches": true,
+    "calls": [
+      {
+        "tool": "search_platform_content",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_platform_content",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 5
+      },
+      {
+        "tool": "read_content",
+        "source": "weibo.com",
+        "ok": true,
+        "material": "body",
+        "chars": 993,
+        "provenance": "平台展开的原帖正文"
+      },
+      {
+        "tool": "read_content",
+        "source": "www.bilibili.com",
+        "ok": true,
+        "material": "catalog",
+        "chars": 54,
+        "provenance": "B 站作品数据"
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "tool": "read_content",
+        "source": "www.dell.com",
+        "ok": false
+      },
+      {
+        "tool": "read_content",
+        "source": "compare.fenxianglife.com",
+        "ok": true,
+        "material": "web_text",
+        "chars": 2800
+      },
+      {
+        "tool": "read_content",
+        "source": "www.dell.com",
+        "ok": true,
+        "material": "web_text",
+        "chars": 1051
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "tool": "read_content",
+        "source": "www.dell.com",
+        "ok": true,
+        "material": "web_text",
+        "chars": 1007
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 4
+      },
+      {
+        "tool": "read_content",
+        "source": "item.lenovo.com.cn",
+        "ok": true,
+        "material": "web_text",
+        "chars": 2800
+      },
+      {
+        "tool": "read_content",
+        "source": "item.lenovo.com.cn",
+        "ok": true,
+        "material": "web_text",
+        "chars": 2800
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "search_web",
+        "source": "web",
+        "ok": true,
+        "hits": 3
+      },
+      {
+        "tool": "read_content",
+        "source": "www.rtings.com",
+        "ok": true,
+        "material": "web_text",
+        "chars": 969
+      },
+      {
+        "tool": "read_content",
+        "source": "www.wired.com",
+        "ok": false
+      },
+      {
+        "tool": "read_content",
+        "source": "www.pc-webzine.com",
+        "ok": true,
+        "material": "web_text",
+        "chars": 752
+      },
+      {
+        "tool": "read_content",
+        "source": "www.testberichte.de",
+        "ok": false
+      },
+      {
+        "tool": "read_content",
+        "source": "item.jd.com",
+        "ok": true,
+        "material": "web_text",
+        "chars": 1
+      },
+      {
+        "tool": "read_content",
+        "source": "www.taobao.com",
+        "ok": false
+      }
+    ]
+  }
+]

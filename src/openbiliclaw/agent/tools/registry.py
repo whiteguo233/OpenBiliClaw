@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 # Set only around one dispatch, never supplied through model arguments. Context
 # isolation keeps simultaneous chat turns from borrowing each other's scope.
 tool_user_message: ContextVar[str] = ContextVar("tool_user_message", default="")
+archived_platforms: ContextVar[frozenset[str]] = ContextVar(
+    "archived_platforms", default=frozenset()
+)
 
 PermissionLevel = Literal["read", "soft_write", "hard_write"]
 
@@ -55,6 +58,10 @@ class Tool:
     permission_level: PermissionLevel = "read"
     impact_hint: str = ""
     approval_summary: Callable[[dict[str, Any]], str] | None = None
+    # Actual registered search capabilities, independent of translated tool text.
+    source_platforms: tuple[str, ...] | None = None
+    # These sources share a browser worker and must not race to claim its tab.
+    extension_platforms: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -70,6 +77,9 @@ class ToolResult:
     ok: bool
     content: str
     error: str = ""
+    retryable: bool = False
+    # Optional adapter reason, independent of the generic dispatch error.
+    reason: str = ""
 
 
 def validate_tool_arguments(schema: dict[str, Any], arguments: Any) -> list[str]:
@@ -234,7 +244,13 @@ class ToolRegistry:
                 value = await value
         except Exception as exc:
             logger.exception("Tool dispatch error: %s", tool.name)
-            return ToolResult(ok=False, content=f"工具执行出错: {exc}", error="handler_error")
+            return ToolResult(
+                ok=False,
+                content=f"工具执行出错: {exc}",
+                error="handler_error",
+                retryable=getattr(exc, "retryable", False) is True,
+                reason=str(getattr(exc, "code", "")),
+            )
         return ToolResult(ok=True, content=str(value))
 
     def dispatch_sync(self, name: str, arguments: Any = None) -> ToolResult:
@@ -251,7 +267,12 @@ class ToolRegistry:
             value = tool.handler(args)
         except Exception as exc:
             logger.exception("Tool dispatch error: %s", tool.name)
-            return ToolResult(ok=False, content=f"工具执行出错: {exc}", error="handler_error")
+            return ToolResult(
+                ok=False,
+                content=f"工具执行出错: {exc}",
+                error="handler_error",
+                retryable=getattr(exc, "retryable", False) is True,
+            )
         if inspect.isawaitable(value):
             if inspect.iscoroutine(value):
                 value.close()

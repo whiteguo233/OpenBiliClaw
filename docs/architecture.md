@@ -258,6 +258,17 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
   chat agent loop (「聊一聊」) → POST /api/chat/agent/stream → API-owned durable producer
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
+                   → SourceScope (before link ingestion and tool execution)
+                     → ResearchTurn → local collections / live platform connections / public web
+                       → ResearchChannels → batches of ≤3 independent searches, one extension job per batch
+                         → round-robin reads → turn-local documents by exact URL
+                           → native posts / timed captions / catalog / optional resumable local speech
+                           → classified channel failure + explicit query + permitted scope
+                             → same-platform archive: body > description; unverified even on follow-up
+                           → bounded excerpts and provenance → citations or explicit gaps
+                       → compare cited documents by source → repair once or return evidence and gaps
+                       → purchase decisions → per-model specs + independent review + current offer → budget comparison
+                     → shared tool events → source excerpts + optional caption track → TXT/SRT on desktop / mobile / popup
                  → public web search / URL reader; note CAS writes / approval-gated deletes
                  → raw user intent + ToolTextGuard(delta/final) + explicit named-call evidence
                  → missing evidence / protocol-only reply → one corrective attempt

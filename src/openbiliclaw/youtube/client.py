@@ -694,6 +694,23 @@ def normalize_yt_video(
 # ---------------------------------------------------------------------------
 
 
+async def get_public_video_metadata(video_id: str) -> tuple[str, str]:
+    """Read the canonical title and author from YouTube's public oEmbed endpoint."""
+    from openbiliclaw.network import outbound_httpx_kwargs
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise ValueError("YouTube 视频 ID 无效")
+    params = {"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"}
+    async with httpx.AsyncClient(timeout=12, **outbound_httpx_kwargs()) as client:
+        response = await client.get("https://www.youtube.com/oembed", params=params)
+        response.raise_for_status()
+        data = response.json()
+    title = str(data.get("title") or "").strip()
+    if not title:
+        raise ValueError("YouTube 未返回视频标题")
+    return title, str(data.get("author_name") or "").strip()
+
+
 @dataclass
 class YtScraperClient:
     """Async YouTube discovery client backed by scrapetube + InnerTube API."""

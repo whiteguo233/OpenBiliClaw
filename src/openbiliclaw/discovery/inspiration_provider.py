@@ -1103,6 +1103,20 @@ class PlatformSourceInspirationProvider:
         return selected
 
 
+async def search_platform_backend(
+    backend: PlatformSearchBackend,
+    query: str,
+    *,
+    limit: int,
+) -> PlatformSearchOutcome:
+    """Run one explicitly targeted, cooldown-aware search for a chat task."""
+    if _backend_cooldown_remaining(backend) > 0:
+        return PlatformSearchOutcome(
+            degraded=True, scope_complete=False, terminal_evidence="cooldown"
+        )
+    return await _call_platform_backend_search(backend, query, limit=limit, pages=1)
+
+
 async def _call_platform_backend_search(
     backend: PlatformSearchBackend,
     query: str,
@@ -1170,7 +1184,9 @@ class BilibiliPlatformSearchBackend:
                 title = _clean_title(row.get("title"))
                 url = _first_text(row.get("arcurl"), row.get("url"), row.get("uri"))
                 bvid = _first_text(row.get("bvid"))
-                if not url and bvid:
+                if re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid) or (not url and bvid):
+                    # The search API commonly returns an av-style arcurl alongside the BV ID.
+                    # Preserve the platform identity usable by /view and subtitle lookups.
                     url = f"https://www.bilibili.com/video/{bvid}"
                 if not title or not url:
                     continue
@@ -1266,41 +1282,88 @@ class RedditPlatformSearchBackend:
     async def search(self, query: str, *, limit: int, pages: int = 1) -> list[ExaPreviewItem]:
         from openbiliclaw.sources.reddit_tasks import (
             CommandRunner,
+            RedditCommandError,
             build_reddit_command,
+            local_reddit_credential_status,
             run_reddit_command,
         )
 
         count = max(1, int(limit))
         args = build_reddit_command(self._backend, mode="search", query=query, limit=count)
+        # rdt would otherwise try to refresh a missing or stale session from a browser.
+        if args[0] == "rdt" and self._runner is None:
+            status = await asyncio.to_thread(local_reddit_credential_status)
+            if status.state != "ready":
+                raise RedditCommandError("login_required")
         rows = await asyncio.to_thread(
             run_reddit_command,
             args,
             runner=cast("CommandRunner | None", self._runner),
             timeout=max(self._timeout_seconds, float(count) * 3.0),
         )
-        previews: list[ExaPreviewItem] = []
-        for row in rows or []:
-            if not isinstance(row, dict):
-                continue
-            title = _clean_title(row.get("title") or row.get("body"))
-            url = _first_text(row.get("url"), row.get("permalink"))
-            if url.startswith("/"):
-                url = f"https://www.reddit.com{url}"
-            if not title or not url:
-                continue
-            subreddit = _first_text(row.get("subreddit"))
-            if subreddit and not subreddit.startswith("r/"):
-                subreddit = f"r/{subreddit}"
-            highlights = _clean_highlights(
-                [
-                    _clean_title(row.get("selftext")),
-                    _clean_title(row.get("body")),
-                    subreddit,
-                    _first_text(row.get("author")),
-                ]
+        return reddit_search_previews(rows, limit=count)
+
+
+def _reddit_post_url(row: dict[str, Any]) -> str:
+    """Only attach a post or comment to its own Reddit permalink, never its outbound link."""
+    from openbiliclaw.sources.reddit_tasks import reddit_bootstrap_item_key
+
+    for field in ("permalink", "url"):
+        raw = str(row.get(field) or "").strip()
+        if short := re.fullmatch(r"https?://redd\.it/([a-z0-9]+)/?(?:[?#].*)?", raw, re.I):
+            raw = f"/comments/{short[1]}/"
+        match = re.fullmatch(
+            r"(?:https?://(?:(?:www|old|new)\.)?reddit\.com)?"
+            r"(/(?:(?:r|user)/[\w-]+/)?comments/([a-z0-9]+)(?:/[\w%.-]+(?:/([a-z0-9]+))?)?/?)"
+            r"(?:[?#].*)?",
+            raw,
+            re.I,
+        )
+        if not match:
+            continue
+        path, post_id, comment_id = match.groups()
+        parent = str(row.get("link_id") or "").lower().removeprefix("t3_")
+        if comment_id and parent and parent != post_id.lower():
+            continue
+        expected = "t1_" + comment_id if comment_id else "t3_" + post_id
+        if reddit_bootstrap_item_key({**row, "url": path}).lower() == expected.lower():
+            return "https://www.reddit.com" + path
+        return ""
+    # Some command results contain only an outbound link and a stable post ID.
+    # Never use a comment ID to construct a link to a post.
+    key = reddit_bootstrap_item_key({**row, "url": "", "link": "", "permalink": ""})
+    if re.fullmatch("t3_[a-z0-9]+", key, re.I) and not row.get("permalink"):
+        return f"https://www.reddit.com/comments/{key[3:]}/"
+    return ""
+
+
+def reddit_search_previews(rows: list[dict[str, Any]], *, limit: int) -> list[ExaPreviewItem]:
+    """Share native Reddit text across command and browser search for the current turn."""
+    from openbiliclaw.sources.research_documents import remember_post
+
+    previews: list[ExaPreviewItem] = []
+    for row in rows:
+        url = _reddit_post_url(row)
+        native = row.get("selftext") or row.get("body")
+        text = native or row.get("text") or row.get("content")
+        body = text.strip() if isinstance(text, str) else ""
+        if body.lower() in {"[removed]", "[deleted]"}:
+            body = ""
+        title = _clean_title(row.get("title") or body[:80])
+        if not title or not url:
+            continue
+        if body:
+            remember_post(
+                "reddit", url, title, body, complete=bool(native) and not row.get("truncated")
             )
-            previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
-        return _dedupe_previews(previews, limit=count)
+        subreddit = _first_text(row.get("subreddit"))
+        if subreddit and not subreddit.startswith("r/"):
+            subreddit = f"r/{subreddit}"
+        highlights = _clean_highlights(
+            [_clean_title(body), subreddit, _first_text(row.get("author"))]
+        )
+        previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
+    return _dedupe_previews(previews, limit=limit)
 
 
 class DouyinPlatformSearchBackend:
@@ -1357,10 +1420,15 @@ class TiktokPlatformSearchBackend:
     def cooldown_remaining(self) -> float:
         return _backend_cooldown_remaining(self._client)
 
+    @property
+    def search_surface(self) -> str:
+        """Guest searches cover a hashtag, not the full keyword index."""
+        return "keyword" if getattr(self._client, "search_available", False) else "hashtag"
+
     async def search(self, query: str, *, limit: int, pages: int = 1) -> list[ExaPreviewItem]:
         count = max(1, int(limit))
         rows: list[Any] | None
-        if bool(getattr(self._client, "search_available", False)):
+        if self.search_surface == "keyword":
             search = getattr(self._client, "search_videos", None)
             if not callable(search):
                 return []
@@ -1516,6 +1584,9 @@ class WeiboPlatformSearchBackend:
         rows = getattr(page, "rows", getattr(page, "data", page))
         if not isinstance(rows, list):
             return []
+        from functools import partial
+
+        from openbiliclaw.sources.research_documents import remember_post
         from openbiliclaw.sources.weibo import weibo_post_to_content
 
         previews: list[ExaPreviewItem] = []
@@ -1525,6 +1596,20 @@ class WeiboPlatformSearchBackend:
             content = weibo_post_to_content(row, strategy="weibo-search")
             if content is None or not content.content_url:
                 continue
+            expand = getattr(self._client, "get_long_text", None)
+            remember_post(
+                "weibo",
+                content.content_url,
+                content.title,
+                content.body_text,
+                complete=row.get("isLongText") is False
+                and not row.get("truncated")
+                and len(content.body_text) < 8000
+                and "展开全文" not in content.body_text,
+                expand=partial(expand, content.content_id)
+                if row.get("isLongText") is True and callable(expand)
+                else None,
+            )
             previews.append(
                 ExaPreviewItem(
                     title=_clean_title(content.title),
@@ -1818,6 +1903,17 @@ def _x_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
             url = f"https://x.com/i/web/status/{tweet_id}"
     if not title or not url:
         return None
+    from openbiliclaw.sources.research_documents import remember_post
+
+    if tweet_id and re.search(r"/status/" + re.escape(tweet_id) + r"(?:[/?#]|$)", url):
+        remember_post(
+            "twitter",
+            url,
+            title,
+            article_text or _first_text(row.get("full_text"), raw_text),
+            complete=not row.get("truncated")
+            and (bool(article_text or row.get("full_text")) or row.get("truncated") is False),
+        )
     return ExaPreviewItem(
         title=_clean_title(title),
         url=url,

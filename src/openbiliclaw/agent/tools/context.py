@@ -14,7 +14,7 @@ full v1 tool list, and handlers degrade individually to a machine-readable
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .bilibili_tools import build_bilibili_tools
 from .config_tools import build_config_tools
@@ -23,9 +23,13 @@ from .memory_tools import build_memory_tools
 from .profile_tools import build_profile_tools
 from .recommendation_tools import build_recommendation_tools
 from .registry import ToolRegistry
+from .research_tools import build_research_tools
 from .source_tools import build_source_tool_registry
 from .web_reading import build_web_reading_tools
 from .web_search_tools import build_web_search_tools
+
+if TYPE_CHECKING:
+    from openbiliclaw.discovery.inspiration_provider import PlatformSearchBackend
 
 
 @dataclass
@@ -52,6 +56,11 @@ class AgentToolContext:
     config_persist_hook: Any = None
     config_reload_hook: Any = None
     config_update_hook: Any = None
+    research_backends: tuple[PlatformSearchBackend, ...] = ()
+    research_bilibili: Any = None
+    research_github: Any = None
+    research_bangumi: Any = None
+    research_v2ex: Any = None
 
 
 def build_agent_tool_registry(ctx: AgentToolContext) -> ToolRegistry:
@@ -83,6 +92,7 @@ def build_agent_tool_registry(ctx: AgentToolContext) -> ToolRegistry:
         build_feedback_tools,
         build_config_tools,
         build_web_search_tools,
+        build_research_tools,
         build_web_reading_tools,
     ):
         for tool in builder(ctx):

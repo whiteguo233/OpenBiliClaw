@@ -1877,6 +1877,7 @@ class V2EXSourceConfig(SourceDatePreferenceConfig):
     username: str = ""
     access_token: str = ""
     token_env: str = "OPENBILICLAW_V2EX_TOKEN"
+    chat_use_network: bool = False
     source_modes: tuple[str, ...] = ("search", "node", "tab", "hot", "latest")
     tab_modes: tuple[str, ...] = ("tech", "creative", "qna")
     node_allowlist: tuple[str, ...] = ()
@@ -3174,6 +3175,7 @@ def _build_config(
                 )
                 if value and len(value) <= 128
             ),
+            chat_use_network=v2ex_raw.get("chat_use_network") is True,
             daily_search_budget=max(0, int(v2ex_raw.get("daily_search_budget", 120))),
             daily_node_budget=max(0, int(v2ex_raw.get("daily_node_budget", 180))),
             daily_tab_budget=max(0, int(v2ex_raw.get("daily_tab_budget", 80))),
@@ -7467,6 +7469,7 @@ def _render_config_toml(
             f"daily_tab_budget = {config.sources.v2ex.daily_tab_budget}",
             f"daily_hot_budget = {config.sources.v2ex.daily_hot_budget}",
             f"daily_latest_budget = {config.sources.v2ex.daily_latest_budget}",
+            f"chat_use_network = {str(config.sources.v2ex.chat_use_network).lower()}",
             f"request_interval_seconds = {config.sources.v2ex.request_interval_seconds}",
             f"min_interval_minutes = {config.sources.v2ex.min_interval_minutes}",
             f"detail_fetch_limit = {config.sources.v2ex.detail_fetch_limit}",

@@ -1,5 +1,7 @@
 # YouTube 模块
 
+聊天打开 watch、短链、Shorts、live 或 embed 链接时先取可用字幕，没有可读字幕时用 oEmbed 取得标题和作者，注明缺口。
+
 ## 概述
 
 YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBiliClaw 画像链路，并在 discovery 阶段把 YouTube 视频作为候选供给。当前有四类入口：
@@ -11,8 +13,11 @@ YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBili
 
 ## 已实现功能
 
+聊天阅读支持带时间点的发布字幕和自动字幕，优先中文和英文，保留语言与来源。
+
 | 功能 | 状态 | 说明 |
 |------|------|------|
+| 聊天字幕 | ✅ | 保留所取轨的原始毫秒时间和文本，支持单链接索取后在聊天中保存 TXT 和 SRT。 |
 | YouTube bootstrap 队列 | ✅ | `YtTaskQueue` 管理 `yt_tasks` 表，支持 pending / in_progress / completed / failed 状态、每日预算、过期 pending 清理、stale `in_progress` 租约回收（issue #178）和近期任务复用 |
 | 扩展任务回写 | ✅ | 后端 `/api/sources/yt/task-result` 接收 `partial` / `ok` / `empty` / `failed`，单任务内合并去重，并通过 `source_bootstrap_state.json` 跳过跨任务旧条目 |
 | YouTube bootstrap 选择器兼容 | ✅ | 扩展 `yt/task-executor.ts` 同时兼容 Polymer 旧卡片与 Lit 新卡片（`yt-video-card-renderer` / `yt-lockup-view-model` / `ytd-reel-item-renderer` 等），用 `queryIncludingShadow()` 递归读取 open shadow root 内的标题 / 链接 / 频道 / 封面，并优先匹配当前 `yt-lockup-view-model` 的 light DOM 类名（`a.ytLockupMetadataViewModelTitle` / `yt-content-metadata-view-model span.ytAttributedStringHost` / `yt-thumbnail-view-model img`），避免新版布局拉取 0 条或产生空标题信号（issue #173） |
@@ -29,6 +34,8 @@ YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBili
 | 原生保存与持久状态确认 | ✅ | favorite 精确使用 `OpenBiliClaw`，watch-later 只使用 renderer id 为 `WL` 的平台列表。legacy checkbox renderer 与新版 `toggleable-list-item-view-model` 都受支持；新版真实状态和点击点读取内层 `button[role=menuitem][aria-pressed]`，不会误点仅作 presentation 的外层组件。mutation 后页面未及时显示 selected 时，runner 会在终止旧 document sender 后重载同一视频；只有不同 `document_instance_id` 的新页面通过 READY，才执行 `verification_only` exact-row 检查。复核不创建 playlist、不点击 row，正面 membership 证据返回 `already_synced`，其它结果保留 `native_confirmation_not_observed`。任务 tab 从首次导航起禁止普通行为采集。 |
 
 ## 公开 API
+
+`get_public_captions(video_id)` 使用既有 yt-dlp 及海外网络策略。只从校验过的视频 ID 构造公开 watch 请求，最多尝试三条原语言 JSON3 字幕，每条上限 2 MiB。忽略空轨、自动翻译和非字幕链接。无可用轨时返回 None。返回的 `Document.track` 包含字幕和时间信息，未提供的结束时间保持为空。只取字幕数据，不传账户 Cookie、下载媒体或公开签名地址。
 
 ```python
 from openbiliclaw.sources.yt_tasks import YtTaskQueue, yt_bootstrap_items_to_events

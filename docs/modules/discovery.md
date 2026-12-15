@@ -8,6 +8,15 @@
 
 详见[蓝鱼实验室](fish.md)。
 
+## 聊天内容研究（PR #150）
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 原帖字段 | 聊天搜索微博与 X 时通过 `remember_post` 保留同站原帖字段。登录后的扩展可保留 Reddit 原帖，知乎、Linux.do、小红书、抖音与 Instagram 仅按实际字段显示片段。搜索结果的展示摘要仍限长。常规发现任务没有聊天回合缓存。 |
+| Reddit 搜索 | `RedditPlatformSearchBackend.search` 与扩展共用 `reddit_search_previews`；优先匹配帖子或评论身份的原站永久链接，不把站外链接当正文出处。`rdt` 先检查本地凭据，`run_reddit_command` 能解析 JSON 后的翻页提示，异常响应不当作空列表。 |
+| X 关键词搜索 | `XClient` 对 404 / 410 抛出 `XEndpointUnavailableError`；聊天显示搜索接口不可用，与 401、403、429 及无匹配分开。 |
+| 聊天定向平台搜索 | `search_platform_backend(backend, query, limit=…)` 对单个现有适配器执行有界搜索，复用平台冷却与可用的完成证据。 |
+
 公开 Web 的 `SourceFamilyRule.routed_by_network_mode=True` 表示 HTTP 发现消费 `[network]`；`requires_overseas_network=False` 保留，因为来源可能位于任何地区。Ego 仍使用宿主的网络设置，不能把后端模式当作它的出口开关。
 
 ## Provider 结构统一（2026-11-06，应用待发布）
@@ -829,6 +838,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 | 本轮修复 | 行为 |
 |---|---|
+| TikTok 话题边界 | 聊天检索可识别访客话题结果，避免将空话题推断为全站零命中。 |
 | 通用网页稳定身份 | LLM 简称 ID 不用于通用网页去重；有有效链接时使用规范化完整 URL。 |
 
 | 任务 | 状态 | 说明 |
@@ -930,6 +940,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 推荐预热只在安全成功条件下写完成状态，便于下一轮重试失败的 source / sprite / embedding。
 
 ## 公开 API
+
+`TiktokPlatformSearchBackend.search_surface` 说明实际搜索面，返回 `keyword` 或 `hashtag`。聊天工具据此标注检索覆盖。
 
 `sources.platforms.SourceFamilyRule` 的 `routed_by_network_mode` 表示后端 HTTP 是否消费统一网络模式；`requires_overseas_network` 单独声明地域要求。公开 Web 前者为 true、后者为 false，不能据此将所有动态站点标为海外，也不能改变 Ego 宿主的网络设置。
 

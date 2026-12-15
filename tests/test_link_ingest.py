@@ -338,3 +338,11 @@ def test_render_relation_hint_multiple_links() -> None:
 
 def test_render_prompt_block_empty_for_no_links() -> None:
     assert render_prompt_block([]) == ""
+
+
+def test_extract_urls_breaks_on_adjacent_chinese_prose_but_not_encoded_punctuation() -> None:
+    a = "https://github.com/octocat/Hello-World"
+    b = "https://example.org/中文/abc%2Fdef?name=%E3%80%82%EF%BC%8C&q=1%26b%3D2#frag"
+    assert extract_urls(f"{a}。然后说明用途，{b}；最后比较") == [a, b]
+    assert extract_urls(f"{a}、{b}！{a}？说明区别") == [a, b]
+    assert extract_urls(f"[甲]({a})：[乙]({b})。") == [a, b]

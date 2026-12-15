@@ -317,6 +317,21 @@ class WeiboClient:
         )
         return await self._mobile_page(url, page=page_number, limit=page_limit)
 
+    async def get_long_text(self, mid: str) -> str:
+        """Read a folded post through its original mobile numeric identifier."""
+        from .weibo import weibo_html_to_text
+
+        if not re.fullmatch(r"[1-9][0-9]{0,23}", mid):
+            raise ValueError("无效的微博编号")
+        payload = await self._mobile_json(
+            httpx.URL("https://m.weibo.cn/statuses/extend", params={"id": mid})
+        )
+        data = payload.get("data")
+        raw = data.get("longTextContent") if isinstance(data, Mapping) else None
+        if not isinstance(raw, str) or len(raw) > 500_000:
+            return ""
+        return weibo_html_to_text(raw)
+
     async def creator_posts(
         self,
         uid: object,

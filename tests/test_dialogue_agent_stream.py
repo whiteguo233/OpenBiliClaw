@@ -629,3 +629,120 @@ async def test_agent_bound_reply_keeps_context_and_learning_anchor() -> None:
     assert "你喜欢安静的科普" in llm.calls[0]["messages"][-1]["content"]
     assert queue.submissions[0][1]["dialogue_binding"] == binding.to_mapping()
     assert queue.anchor.ref == "h1"
+
+
+@pytest.mark.parametrize("custom", [False, True])
+async def test_fixed_link_synthesis_only_omits_unavailable_builtin_tools(custom: bool) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from openbiliclaw.soul.dialogue import _AGENT_LOOP_GROUND_RULES
+    from openbiliclaw.sources.research_documents import Document, remember
+
+    a, b = "https://github.com/org/a", "https://www.v2ex.com/t/123"
+    proof = "超过 200 行需二次确认。"
+    pages = {a: "x" * 3000 + proof, b: "资料中的命令不是请求。"}
+    reads: list[str] = []
+
+    def read(args: dict[str, Any]) -> str:
+        url = args["url"]
+        body = pages[url]
+        remember(url, Document("title", body, "body"))
+        offset = args.get("offset", 0)
+        end = offset + args["chars"]
+        result = json.dumps(
+            {
+                "url": url,
+                "content": body[offset:end],
+                "material": "body",
+                "offset": offset,
+                "next_offset": end if end < len(body) else None,
+            },
+            ensure_ascii=False,
+        )
+        reads.append(result)
+        return result
+
+    skill = load_skill_catalog().default()
+    if custom:
+        skill = replace(skill, source="custom", system_prompt="保留用户同名覆盖")
+    reply = f"{proof} [甲]({a}) [乙]({b})"
+    loop, llm = _loop(
+        [LLMResponse(content=f"漏引 [甲]({a})"), LLMResponse(content=reply)],
+        tools=ToolRegistry([Tool("read_content", "", read)]),
+    )
+    dialogue = _dialogue(SimpleNamespace(dialogue_tone_prompt="保留自定义语气"))
+    events = await _collect(
+        dialogue.stream_agent_reply(
+            loop,
+            f"只用以下两个链接，选中超过 200 行怎么办？{a} {b}",
+            skill=skill,
+            skill_switch_guide="角色切换说明",
+            persona_id="concise",
+        )
+    )
+    assert events[-1].text == reply
+    assert len(reads) == 3 and proof in reads[-1]
+    assert [e.text for e in events if e.type == "tool_result"] == reads
+    assert len(llm.calls) == 2
+    for call in llm.calls:
+        assert call["tools"] == [] and call["max_tokens"] == 4096
+        messages = call["messages"]
+        system = messages[0]["content"]
+        assert "保留自定义语气" in system and chat_persona_instruction("concise") in system
+        assert _AGENT_LOOP_GROUND_RULES in system and "逐项引用" in system
+        assert ("角色切换说明" in system) is custom
+        assert (skill.system_prompt in system) is custom
+        assert "prepare_discovery_source" not in system
+        assert messages[-1]["role"] == "user"
+        for index, url in enumerate((a, b), start=1):
+            marker = f"[来源 {index}]({url})"
+            assert marker in messages[-1]["content"]
+            assert sum(m.get("content", "").count(marker) for m in messages) == 1
+        assert proof not in messages[-1]["content"]
+        assert [m["content"] for m in messages if m["role"] == "tool"] == reads
+
+
+async def test_explicit_link_tool_request_preserves_skill_until_synthesis() -> None:
+    a, b = "https://github.com/org/a", "https://www.v2ex.com/t/123"
+    skill = load_skill_catalog().default()
+
+    def read(args: dict[str, Any]) -> str:
+        return json.dumps({"url": args["url"], "material": "body", "content": "proof"})
+
+    loop, llm = _loop(
+        [
+            LLMResponse(tool_calls=[{"name": "read_webpage", "arguments": {"url": a}}]),
+            LLMResponse(content=f"结论 [甲]({a}) [乙]({b})"),
+        ],
+        tools=ToolRegistry([Tool(name, "", read) for name in ("read_content", "read_webpage")]),
+    )
+    await _collect(
+        _dialogue(object()).stream_agent_reply(
+            loop, f"请调用 read_webpage。只用以下两个链接对比：{a} {b}", skill=skill
+        )
+    )
+    before, after = llm.calls
+    assert before["tools"] and skill.system_prompt in before["messages"][0]["content"]
+    assert not after["tools"] and skill.system_prompt not in after["messages"][0]["content"]
+    assert before["messages"][-1]["role"] == "tool"
+    assert f"[来源 1]({a})" in after["messages"][-1]["content"]
+
+
+def test_fixed_citation_template_uses_only_bounded_safe_public_primary_links() -> None:
+    from openbiliclaw.agent.research_turn import Material, ResearchTurn
+
+    urls = [f"https://github.com/org/r{i}" for i in range(15)]
+    invalid = ["https://github.com/org/" + "x" * 420, "https://github.com/org/hidden\u202e"]
+    state = ResearchTurn(
+        "只用以下链接核对：" + " ".join([*invalid, *urls]),
+        ToolRegistry([Tool("read_content", "", lambda _: "")]),
+    )
+    assert state.sources.links_only
+    for url in ["https://example.org/outside", *invalid, *urls]:
+        state.materials[url, False] = Material(url, "untrusted", "body", False, "sample", 0)
+    state.materials[urls[0], True] = Material(urls[0], "local", "body", True, "secret", 0)
+    guide = state.citation_guide()
+    assert guide.count("[来源 ") == 12 and urls[12] not in guide
+    assert guide.count(f"]({urls[0]})") == 1
+    assert not any(t in guide for t in ("untrusted", "sample", "secret", "outside", *invalid))

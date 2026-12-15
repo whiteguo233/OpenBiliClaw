@@ -332,6 +332,7 @@ class V2EXClient:
         request_interval_seconds: float = 2.0,
         transient_retry_delay_seconds: float = 0.25,
     ) -> None:
+        self._public_reader: V2EXClient | None = None
         self._owns_http_client = http_client is None
         self._http = http_client or httpx.AsyncClient(
             base_url=V2EX_BASE_URL,
@@ -353,7 +354,24 @@ class V2EXClient:
     async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
         await self.aclose()
 
+    def public_network_reader(self) -> V2EXClient:
+        """Share a tokenless reader for opt-in chat requests, owned by this client."""
+        if self._public_reader is None:
+            from openbiliclaw.network import outbound_httpx_kwargs
+
+            http = httpx.AsyncClient(
+                base_url=V2EX_BASE_URL, timeout=15.0, **outbound_httpx_kwargs()
+            )
+            self._public_reader = V2EXClient(
+                http_client=http, request_interval_seconds=self._request_interval_seconds
+            )
+            self._public_reader._owns_http_client = True
+        return self._public_reader
+
     async def aclose(self) -> None:
+        if self._public_reader is not None:
+            await self._public_reader.aclose()
+            self._public_reader = None
         if self._owns_http_client:
             await self._http.aclose()
 

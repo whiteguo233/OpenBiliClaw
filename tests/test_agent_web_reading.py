@@ -250,6 +250,21 @@ async def test_redirect_count_is_bounded(network: dict[str, Any]) -> None:
     assert len(network["requests"]) == 4
 
 
+async def test_full_store_and_review_markup_still_yields_a_small_excerpt(
+    network: dict[str, Any],
+) -> None:
+    body = (
+        b"<html><head><title>Display review</title><script>"
+        + b" " * 1_800_000
+        + b"</script></head><body><svg><title>icon-name</title></svg>"
+        + b"<main>In our test, the text was sharp.</main></body></html>"
+    )
+    network["handler"] = lambda _: response(body, headers={"Content-Type": "text/html"})
+    page = await web.fetch_public_webpage("https://public.example/review")
+    assert page["title"] == "Display review"
+    assert page["content"] == "In our test, the text was sharp."
+
+
 async def test_html_extracts_main_text_and_marks_instructions_as_untrusted(
     network: dict[str, Any],
 ) -> None:
@@ -422,3 +437,41 @@ async def test_deep_html_is_rejected_before_unbounded_parser_work(network: dict[
     with pytest.raises(web.WebReadingError) as failure:
         await web.fetch_public_webpage("https://public.example/")
     assert failure.value.code == "complex_page"
+
+
+async def test_subtitle_tracks_only_return_real_cue_text_and_web_pages_can_continue(network):
+    network["handler"] = lambda _r: response(
+        b'{"body":[{"from":0,"to":1,"content":"first cue"},{"content":"second cue"}]}',
+        headers={"Content-Type": "application/json"},
+    )
+    assert (
+        await web.fetch_subtitle_text("https://sub.example/track")
+        == "[00:00] first cue\nsecond cue"
+    )
+    with pytest.raises(web.WebReadingError, match="HTML"):
+        await web.fetch_public_webpage("https://sub.example/track")
+    network["handler"] = lambda _r: response(b"abcdef")
+    page = await web.fetch_public_webpage("https://text.example/doc", offset=3)
+    assert page["content"] == "def" and not page["truncated"]
+
+
+async def test_source_limit_stops_redirect_before_the_next_request(network: dict[str, Any]) -> None:
+    network["handler"] = lambda _: response(
+        status=302, headers={"Location": "https://other.example/page"}
+    )
+    token = web.redirect_allowed.set(lambda url: url == "https://public.example/")
+    try:
+        with pytest.raises(web.WebReadingError, match="跳转目标"):
+            await web.fetch_public_webpage("https://public.example/")
+        assert len(network["requests"]) == 1
+    finally:
+        web.redirect_allowed.reset(token)
+
+
+async def test_dot_placeholder_storefront_is_not_a_read_document(network):
+    network["handler"] = lambda _r: response(
+        b"<html><body>.</body></html>", headers={"Content-Type": "text/html"}
+    )
+    with pytest.raises(web.WebReadingError) as failure:
+        await web.fetch_public_webpage("https://store.example/item")
+    assert failure.value.code == "empty_page"

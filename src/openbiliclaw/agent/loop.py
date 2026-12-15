@@ -15,14 +15,17 @@ intercepted into pending approvals instead of being executed.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from openbiliclaw.llm.base import LLMResponseError
+from openbiliclaw.llm.base import LLMProviderError, LLMResponseError
+from openbiliclaw.llm.service import LLMServiceError
 
+from .research_turn import ResearchTurn
 from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_text
 from .tools.registry import tool_user_message, validate_tool_arguments
 
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
     from openbiliclaw.config import Config
     from openbiliclaw.llm.base import LLMResponse, LLMStreamChunk
 
+    from .research_scope import SourceScope
     from .tools import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -151,6 +155,7 @@ class AgentEvent:
     truncated: bool = False
     approval_id: str = ""
     impact: str = ""
+    caption_track: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for SSE / JSON transport (M2 wires this into /api/chat)."""
@@ -170,6 +175,8 @@ class AgentEvent:
         if self.type == "tool_result":
             data["ok"] = self.ok
             data["truncated"] = self.truncated
+            if self.caption_track:
+                data["caption_track"] = self.caption_track
         return data
 
 
@@ -179,6 +186,16 @@ class _NormalizedToolCall:
     name: str
     arguments: dict[str, Any]
     arguments_raw: str
+
+
+def _call_event(call: _NormalizedToolCall, step: int) -> AgentEvent:
+    return AgentEvent(
+        type="tool_call",
+        step=step,
+        tool_name=call.name,
+        arguments=call.arguments,
+        summary=_summarize_tool_call(call.name, call.arguments),
+    )
 
 
 class AgentLoop:
@@ -238,6 +255,11 @@ class AgentLoop:
         system_instruction: str,
         user_message: str,
         original_user_message: str | None = None,
+        saved_scope: str = "",
+        sources: SourceScope | None = None,
+        reference_url: str = "",
+        purchase_context: str = "",
+        fixed_synthesis_instruction: str = "",
         history: list[dict[str, str]] | None = None,
         tools: ToolRegistry | None = None,
         approval_context: Mapping[str, str] | None = None,
@@ -253,6 +275,9 @@ class AgentLoop:
         Output policy must not mistake those additions for a user request
         to display literal tool JSON. Direct callers can omit it.
 
+        ``fixed_synthesis_instruction`` optionally replaces the dialogue layer
+        only for a tool-free fixed-link synthesis. Research rules still apply.
+
         M7 approval gate: when an ``approval_gate`` is wired, hard_write
         tool calls are NOT executed. Each one is submitted to the gate,
         streamed as an ``approval_request`` event, and answered to the
@@ -263,12 +288,25 @@ class AgentLoop:
         behavior is preserved.
         """
         registry = tools if tools is not None else self._tools
+        raw_request = user_message if original_user_message is None else original_user_message
+        research = ResearchTurn(
+            raw_request,
+            registry,
+            sources=sources,
+            saved_scope=saved_scope,
+            reference_url=reference_url,
+            purchase_context=purchase_context,
+        )
+        registry = research.registry
+        system_instruction += research.instructions
         tool_schemas = registry.llm_schemas()
         approval_context = dict(approval_context or {})
         tool_names = {str(schema["function"]["name"]) for schema in tool_schemas}
-        raw_request = user_message if original_user_message is None else original_user_message
         preserve_tool_text = preserves_tool_text(raw_request)
         required_tools = explicit_tool_requests(raw_request, tool_names)
+        followups = research.followups
+        if followups.enumerate:
+            required_tools.add("search_local_content")
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_instruction},
             *(dict(item) for item in (history or [])),
@@ -281,21 +319,81 @@ class AgentLoop:
         while step < self._max_steps:
             step += 1
             terminal: list[LLMResponse] = []
-            async for delta_event in self._stream_hop(
-                messages,
-                tool_schemas,
-                step=step,
-                terminal=terminal,
-                tool_names=tool_names,
-                preserve_tool_text=preserve_tool_text,
-                required_tools=required_tools,
-            ):
-                yield delta_event
-            response = terminal[0]
-            text = (response.content or "").strip()
-            calls = self._normalize_tool_calls(response)
+            scheduled = research.next_batch(self._max_steps - step + 1)
+            if scheduled:
+                calls = [
+                    _NormalizedToolCall(f"research_{step + i}", name, arguments, "")
+                    for i, (name, arguments) in enumerate(scheduled)
+                ]
+                text = ""
+                reasoning = ""
+            elif not required_tools and research.incomplete_fixed_plan:
+                yield AgentEvent(type="final", step=step, text=research.partial())
+                return
+            else:
+                available = research.schemas(tool_schemas, required_tools)
+                hop_messages = messages
+                fixed = research.synthesis_only and not required_tools
+                if fixed and fixed_synthesis_instruction:
+                    # Keep every tool page, history entry and citation repair intact.
+                    hop_messages = [
+                        {
+                            "role": "system",
+                            "content": fixed_synthesis_instruction + research.instructions,
+                        },
+                        *messages[1:],
+                    ]
+                # Only the model sees the template. A repair already carries it.
+                if fixed and not research.citation_only and (guide := research.citation_guide()):
+                    hop_messages = [*hop_messages, {"role": "user", "content": guide}]
+                try:
+                    # Once there is something to return, bound a stalled synthesis.
+                    # Cancellation from the caller must still propagate normally.
+                    async with asyncio.timeout(
+                        research.synthesis_timeout
+                        if research.can_salvage and not required_tools
+                        else None
+                    ):
+                        async for delta_event in self._stream_hop(
+                            hop_messages,
+                            available,
+                            step=step,
+                            terminal=terminal,
+                            tool_names=tool_names,
+                            preserve_tool_text=preserve_tool_text,
+                            required_tools=required_tools,
+                        ):
+                            if not research.guarded or delta_event.type != "delta":
+                                yield delta_event
+                except (LLMProviderError, LLMServiceError, TimeoutError):
+                    if not research.can_salvage or required_tools:
+                        raise
+                    yield AgentEvent(
+                        type="final",
+                        step=step,
+                        text=research.partial(synthesis_failed=True) + "\n模型服务未完成后续核对。",
+                    )
+                    return
+                response = terminal[0]
+                text = (response.content or "").strip()
+                reasoning = response.reasoning_content or ""
+                calls = self._normalize_tool_calls(response)
+                if calls and research.synthesis_only and not required_tools:
+                    # A provider may emit calls despite receiving no tools. A
+                    # fixed-source synthesis never grants another read.
+                    calls, text = [], ""
             if not calls:
-                yield AgentEvent(type="final", step=step, text=text)
+                if research.guarded:
+                    checked_reply, correction = research.finish(text)
+                    if correction:
+                        messages.append({"role": "user", "content": correction})
+                        continue
+                    yield AgentEvent(type="final", step=step, text=checked_reply)
+                    return
+                note = followups.material_note(text)
+                if note:
+                    yield AgentEvent(type="delta", step=step, text=note)
+                yield AgentEvent(type="final", step=step, text=text + note)
                 return
             plan = json.dumps(
                 [[call.name, call.arguments] for call in calls], sort_keys=True, ensure_ascii=False
@@ -309,7 +407,10 @@ class AgentLoop:
                     raise LLMResponseError(
                         "Repeated reads left explicitly requested tools uncalled."
                     )
-                logger.warning("Agent stopped repeated reads (model=%s)", response.model)
+                if research.guarded:
+                    yield AgentEvent(type="final", step=step, text=research.partial())
+                    return
+                logger.warning("Agent stopped repeated reads")
                 yield AgentEvent(
                     type="thinking", step=step, text="读取结果没有变化，正在汇总已有信息。"
                 )
@@ -326,25 +427,40 @@ class AgentLoop:
                 answer = terminal[0]
                 if answer.tool_calls or not answer.content.strip():
                     raise LLMResponseError("Model failed to summarize after repeated reads.")
-                yield AgentEvent(type="final", step=step, text=answer.content.strip())
+                note = followups.material_note(answer.content)
+                if note:
+                    yield AgentEvent(type="delta", step=step, text=note)
+                yield AgentEvent(type="final", step=step, text=answer.content.strip() + note)
                 return
             # Assistant text accompanying tool calls is intermediate
             # reasoning, not the reply — surface it as a thinking step.
-            if text:
+            if text and not research.guarded:
                 yield AgentEvent(type="thinking", step=step, text=text)
 
-            messages.append(self._assistant_message(text, calls, response.reasoning_content))
+            messages.append(self._assistant_message(text, calls, reasoning))
             only_reads = True
             read_results: list[str] = []
-            for call in calls:
-                summary = _summarize_tool_call(call.name, call.arguments)
-                yield AgentEvent(
-                    type="tool_call",
-                    step=step,
-                    tool_name=call.name,
-                    arguments=call.arguments,
-                    summary=summary,
-                )
+            # Only independent automatic read-only searches can run together.
+            # Use distinct step IDs so live and replayed events pair with the
+            # right channel even when several calls have the same tool name.
+            parallel = len(scheduled) > 1
+            if parallel:
+                for i, call in enumerate(calls):
+                    yield _call_event(call, step + i)
+                message_token = tool_user_message.set(raw_request)
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        pending = [
+                            group.create_task(research.dispatch(c.name, c.arguments)) for c in calls
+                        ]
+                finally:
+                    tool_user_message.reset(message_token)
+            for i, call in enumerate(calls):
+                if parallel:
+                    if i:
+                        step += 1
+                else:
+                    yield _call_event(call, step)
                 tool = registry.get(call.name)
                 if tool is not None:
                     # An attempt (including a validation error or an approval
@@ -373,6 +489,7 @@ class AgentLoop:
                         )
                         continue
                     content = ""
+                    summary = _summarize_tool_call(call.name, call.arguments)
                     try:
                         if tool.approval_summary is not None:
                             resolved_summary = tool.approval_summary(dict(call.arguments))
@@ -429,15 +546,20 @@ class AgentLoop:
                         }
                     )
                     continue
-                message_token = tool_user_message.set(user_message)
-                try:
-                    result = await registry.dispatch(call.name, call.arguments)
-                finally:
-                    tool_user_message.reset(message_token)
-
+                if parallel:
+                    result = pending[i].result()
+                else:
+                    message_token = tool_user_message.set(raw_request)
+                    try:
+                        result = await research.dispatch(call.name, call.arguments)
+                    finally:
+                        tool_user_message.reset(message_token)
+                content, truncated = self._truncate_result(result.content)
+                ordered_titles = research.observe(
+                    call.name, call.arguments, result, result_visible=not truncated
+                )
                 only_reads = only_reads and result.ok
                 read_results.append(hashlib.sha256(result.content.encode()).hexdigest())
-                content, truncated = self._truncate_result(result.content)
                 if not result.ok:
                     logger.info(
                         "Agent loop tool failure (%s): %s -> %s",
@@ -451,8 +573,20 @@ class AgentLoop:
                     tool_name=call.name,
                     text=content,
                     ok=result.ok,
+                    summary=research.channels.summary(call.name, call.arguments),
+                    caption_track=research.caption_attachment(call.name, call.arguments)
+                    if result.ok and not truncated
+                    else None,
                     truncated=truncated,
                 )
+                if ordered_titles:
+                    # The exact cursor page remains available in the trace. Give the
+                    # model the real cross-page order for its final selection.
+                    page = json.loads(result.content)
+                    page["titles_in_requested_order"] = ordered_titles
+                    ordered_page = json.dumps(page, ensure_ascii=False, separators=(",", ":"))
+                    if len(ordered_page) <= self._tool_result_max_chars:
+                        content = ordered_page
                 messages.append(
                     {
                         "role": "tool",
@@ -460,6 +594,9 @@ class AgentLoop:
                         "content": content,
                     }
                 )
+            if not required_tools and (answer_text := research.early_answer()):
+                yield AgentEvent(type="final", step=step, text=answer_text)
+                return
             read_round = (plan, tuple(read_results)) if only_reads else None
             repeated_read_plan = (
                 plan if read_round is not None and read_round == previous_read_round else None
@@ -471,9 +608,15 @@ class AgentLoop:
             step=self._max_steps,
             text=f"已达到本次任务的步数上限（{self._max_steps} 跳）。",
         )
-        messages.append({"role": "user", "content": _STEP_LIMIT_WRAP_UP_INSTRUCTION})
+        wrap_instruction = _STEP_LIMIT_WRAP_UP_INSTRUCTION
+        if followups.pending:
+            wrap_instruction += "还有材料未读完，须明确报告当前是部分结果。"
+        messages.append({"role": "user", "content": wrap_instruction})
         if required_tools:
             raise LLMResponseError("Step limit left explicitly requested tools uncalled.")
+        if research.guarded:
+            yield AgentEvent(type="final", step=self._max_steps, text=research.partial())
+            return
         try:
             terminal = []
             async for delta_event in self._stream_hop(
@@ -495,7 +638,10 @@ class AgentLoop:
                 "上面的每一步工具调用和结果都在对话里，"
                 "还没完成的部分建议你告诉我继续，我会接着做。"
             )
-        yield AgentEvent(type="final", step=self._max_steps, text=wrap_up_text)
+        note = followups.material_note(wrap_up_text)
+        if note:
+            yield AgentEvent(type="delta", step=self._max_steps, text=note)
+        yield AgentEvent(type="final", step=self._max_steps, text=wrap_up_text + note)
 
     async def _complete(
         self,
@@ -673,6 +819,22 @@ class AgentLoop:
 
 def _summarize_tool_call(name: str, arguments: dict[str, Any], *, max_chars: int = 120) -> str:
     """One-line human summary of a tool call for the collapsed step view."""
+    if name == "search_local_content":
+        labels = {"favorite": "收藏", "watch_later": "稍后再看"}
+        label = labels.get(str(arguments.get("scope", "")), "本地资料")
+        verb = "继续查找" if arguments.get("after") else "查找"
+        query = f" · {arguments['query']}" if arguments.get("query") else ""
+        return f"{verb}{label}{query}"[:max_chars]
+    if name == "search_platform_content":
+        return f"搜索 {arguments.get('platform', '')} · {arguments.get('query', '')}"[:max_chars]
+    if name == "read_content":
+        from urllib.parse import urlsplit
+
+        try:
+            source = urlsplit(str(arguments.get("url", ""))).hostname
+        except ValueError:
+            source = ""
+        return f"阅读原文 · {source or arguments.get('item_key') or '本地资料'}"[:max_chars]
     if name == "probe_web_source":
         return f"探测网站 {arguments.get('url', '')}"[:max_chars]
     if name == "create_source" and arguments.get("source_type", "web") == "web":
