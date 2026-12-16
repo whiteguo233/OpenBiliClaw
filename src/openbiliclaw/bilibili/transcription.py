@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from openbiliclaw.proc import no_window_kwargs
 from openbiliclaw.sources.captions import CaptionTrack, Cue
 from openbiliclaw.sources.research_documents import Document
 
@@ -93,6 +94,7 @@ async def _run(*args: str) -> bool:
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
+        **no_window_kwargs(),
     )
     try:
         await process.wait()
