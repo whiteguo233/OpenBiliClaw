@@ -222,12 +222,13 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 The CLI MiniMax preset and `agent_bootstrap.py --llm-preset minimax` default to
 `MiniMax-M3.1-Flash` at `https://api.minimax.io/v1`. The current text suggestions
 include `MiniMax-M4`, Flash and `MiniMax-M3` when the direct endpoint advertises them.
-M4 uses adaptive reasoning on the official global and China endpoints.
+M4 uses adaptive reasoning on the official global and China endpoints. M4's
+international list prices per million tokens are $0.80 input, $0.05 cached
+input and $3.10 output.
 Direct MiniMax model discovery hides historical text suggestions but leaves
 non-text models intact. OpenRouter discovery prioritizes the advertised
-`minimax/minimax-m3.1-flash` route and `minimax/minimax-m3`; it does not invent
-an unadvertised free variant. (Live catalog check, 2026-10-23: OpenRouter lists
-the paid Flash route only.)
+`minimax/minimax-m4`, `minimax/minimax-m3.1-flash` and `minimax/minimax-m3`
+routes; it does not invent an unadvertised free variant.
 
 Flash has a 1,000,000-token context and 524,288-token maximum output. Its direct
 list prices per million tokens are $0.15 input, $0.015 cached input, and $0.60
@@ -244,7 +245,10 @@ default or use `low`, `medium`, `high`, `xhigh`, or `max`; `none`, `off`, and
 disabled. Tool call IDs, arguments and reasoning history, plus remote and inline
 image content parts, pass through the existing OpenAI-compatible transport.
 `LLMResponse.reasoning_content` carries that thinking text so the agent loop can
-replay it in assistant history; it is never displayed to users.
+replay it in assistant history; it is never displayed to users. For M4 and Flash,
+OpenRouter's structured `reasoning_details` take priority over the text aliases
+`reasoning_content` and `reasoning`. Keep the blocks in wire order on streamed
+and regular tool turns, without flattening signatures or emitting them as content.
 The default remains Chat Completions. Explicit `api_flavor = "responses"` uses
 native `/v1/responses` and its `reasoning.effort` field; this adapter's existing
 Responses tool-calling limitation still applies (the service uses prompt simulation).

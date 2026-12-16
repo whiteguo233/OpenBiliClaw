@@ -493,3 +493,72 @@ async def test_openrouter_discovery_surfaces_whichever_flash_route_is_advertised
         "minimax/minimax-m3",
         "other/model",
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content", "reasoning_details"])
+async def test_openrouter_m4_tool_history_survives_gateway_fields(wire, field, stream):
+    make, requests = wire
+    model = "minimax/minimax-m4"
+    args = {"gateway": True, "model": model, "base_url": "https://openrouter.ai/api/v1"}
+    call = {
+        "id": "call-1",
+        "type": "function",
+        "function": {"name": "weather", "arguments": "{}"},
+    }
+
+    def part(value):
+        if field == "reasoning_details":
+            return {
+                "reasoning": "duplicate",
+                field: [{"type": "reasoning.text", "text": value, "index": 0, "signature": "sig"}],
+            }
+        return {field: value}
+
+    base = {"id": "chat-1", "created": 1, "model": model}
+    messages = [{"role": "user", "content": "Weather?"}]
+    if stream:
+        events = [
+            {**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": d}]}
+            for d in [
+                {"role": "assistant", **part("part-")},
+                {**part("2"), "tool_calls": [{"index": 0, **call}]},
+            ]
+        ]
+        reply = "".join("data: " + json.dumps(event) + "\n\n" for event in events)
+        provider = make(**args, reply=reply + "data: [DONE]\n\n")
+        chunks = [c async for c in provider.stream_complete_with_tools(messages, tools=[])]
+        assert all(not c.delta for c in chunks)
+        response = chunks[-1].response
+    else:
+        message = {"role": "assistant", **part("part-2"), "tool_calls": [call]}
+        provider = make(
+            **args,
+            reply={
+                **base,
+                "object": "chat.completion",
+                "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
+            },
+        )
+        response = await provider.complete_with_tools(messages, tools=[])
+
+    assert not response.content
+    assistant = AgentLoop._assistant_message(
+        response.content,
+        AgentLoop._normalize_tool_calls(response),
+        response.reasoning_content,
+        response.reasoning_details,
+    )
+    await make(**args).complete_with_tools(
+        [*messages, assistant, {"role": "tool", "tool_call_id": "call-1", "content": "sunny"}],
+        tools=[],
+    )
+    history = json.loads(requests[-1].content)["messages"][1]
+    assert history["tool_calls"] == [call]
+    if field == "reasoning_details":
+        pieces = ["part-", "2"] if stream else ["part-2"]
+        assert history[field] == [part(value)[field][0] for value in pieces]
+        assert "reasoning_content" not in history
+    else:
+        assert history.get("reasoning_content") == "part-2"
+        assert "reasoning_details" not in history
