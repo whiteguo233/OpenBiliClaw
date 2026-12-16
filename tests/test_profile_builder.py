@@ -653,7 +653,7 @@ class TestHistorySamplingIsRepresentative:
             "event_type": event_type,
             "view_at": 1_700_000_000 + day * 86_400,
             "duration": 1000,
-            "progress": int(1000 * ratio),
+            "watch_seconds": int(1000 * ratio),
             "metadata": {},
         }
 
@@ -723,6 +723,14 @@ class TestHistorySamplingIsRepresentative:
 
         assert _history_timestamp({"fav_time": 1_700_000_000}) == 1_700_000_000
         assert _history_timestamp({"metadata": {"fav_time": 1_700_000_000}}) == 1_700_000_000
+
+    def test_history_position_does_not_change_sampling_weight(self) -> None:
+        from openbiliclaw.soul.profile_builder import _history_weight
+
+        row = {"progress": 3057, "duration": 3259}
+        assert _history_weight(row) == 1.0
+        assert _history_weight({**row, "watch_seconds": 60}) == 0.3
+        assert _history_weight({**row, "metadata": {"watch_seconds": 3000}}) == 2.0
 
     def test_finished_watches_outrank_bounces(self) -> None:
         from openbiliclaw.soul.profile_builder import _history_weight

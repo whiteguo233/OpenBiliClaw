@@ -293,6 +293,27 @@ def test_preference_prompt_explains_cross_platform_signal_strength() -> None:
     assert "signal_strength 只描述这一次动作的强度" in system_prompt
 
 
+def test_compact_event_corrects_imported_position_before_dropping_snapshot_markers() -> None:
+    analyzer = PreferenceAnalyzer(registry=ContextOverflowOnceStructuredService())
+    compact = analyzer._compact_event_for_prompt(
+        {
+            "event_type": "view",
+            "metadata": {
+                "source_platform": "bilibili",
+                "snapshot": True,
+                "view_at": 123,
+                "watch_seconds": 3057,
+                "video_duration_seconds": 3259,
+            },
+            "inferred_satisfaction": "positive",
+            "satisfaction_reason": "finished_watch",
+        }
+    )
+    assert compact["metadata"] == {"source_platform": "bilibili", "video_duration_seconds": 3259}
+    assert compact["inferred_satisfaction"] == "unknown"
+    assert compact["satisfaction_reason"] == "fallback"
+
+
 def test_compact_event_for_prompt_preserves_signal_strength() -> None:
     analyzer = PreferenceAnalyzer(registry=ContextOverflowOnceStructuredService())
 

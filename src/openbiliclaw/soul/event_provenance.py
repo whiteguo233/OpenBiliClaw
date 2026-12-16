@@ -33,7 +33,7 @@ import json
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from openbiliclaw.sources.event_format import parse_event_timestamp
+from openbiliclaw.sources.event_format import normalize_history_view, parse_event_timestamp
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -205,6 +205,11 @@ def apply_event_provenance(
         else:
             metadata.setdefault(TIME_QUALITY_METADATA_KEY, TIME_QUALITY_INGEST)
         row["metadata"] = metadata or None
+        row = normalize_history_view(row)
+        # Preserve the resume position in the ledger, but don't let a seek
+        # turn into an inferred watch duration in a preference or awareness prompt.
+        if (row.get("event_type") or row.get("type")) == "view" and row["metadata"]:
+            row["metadata"].pop("playback_position_seconds", None)
         projected.append(row)
     return projected
 

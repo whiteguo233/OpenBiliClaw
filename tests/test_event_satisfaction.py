@@ -269,12 +269,15 @@ def test_finished_history_view_is_positive() -> None:
     assert (category, reason) == ("positive", "finished_watch")
 
 
-def test_raw_history_field_names_are_understood() -> None:
-    """B 站原始历史行用 progress / duration，不是 watch_seconds。"""
-    category, reason = classify_event_satisfaction(
-        {"event_type": "view", "metadata": {"progress": 280, "duration": 300}}
-    )
-    assert (category, reason) == ("positive", "finished_watch")
+def test_seeking_near_the_end_is_not_a_finished_watch() -> None:
+    position = {"progress": 3057, "duration": 3259}
+    for row in (position, {"metadata": position}):
+        event = {"event_type": "view", **row}
+        assert classify_event_satisfaction(event) == ("unknown", "fallback")
+        event["watch_seconds"] = 60
+        assert classify_event_satisfaction(event) == ("unknown", "fallback")
+        event["watch_seconds"] = 3000
+        assert classify_event_satisfaction(event) == ("positive", "finished_watch")
 
 
 def test_bounced_history_view_stays_unknown_not_negative() -> None:

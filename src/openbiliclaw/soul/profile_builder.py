@@ -19,6 +19,7 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
+from openbiliclaw.sources.event_format import normalize_history_view
 
 from .profile import SoulProfile, awareness_note_from_dict, insight_hypothesis_from_dict
 from .tone import build_tone_profile
@@ -211,6 +212,7 @@ def _history_timestamp(item: dict[str, Any]) -> float:
 
 def _history_weight(item: dict[str, Any]) -> float:
     """How representative this row is of the user, not how recent it is."""
+    item = normalize_history_view(item)
     raw_metadata = item.get("metadata")
     metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     event_type = str(item.get("event_type", "") or "").strip().lower()
@@ -230,9 +232,7 @@ def _history_weight(item: dict[str, Any]) -> float:
         return 0.0
 
     duration = _number(item.get("duration"), metadata.get("video_duration_seconds"))
-    watched = _number(
-        item.get("progress"), item.get("watch_seconds"), metadata.get("watch_seconds")
-    )
+    watched = _number(item.get("watch_seconds"), metadata.get("watch_seconds"))
     if duration <= 0 or watched <= 0:
         return 1.0  # unknown completion — treat as an ordinary view
     ratio = watched / duration

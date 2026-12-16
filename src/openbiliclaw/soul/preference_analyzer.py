@@ -25,6 +25,7 @@ from openbiliclaw.soul.event_filters import filter_events_by_satisfaction
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
 from openbiliclaw.soul.meta_usage import is_dialogue_source, looks_like_product_ops_topic
 from openbiliclaw.soul.taxonomy import SupportsEmbed, resolve_category
+from openbiliclaw.sources.event_format import normalize_history_view
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable
@@ -549,6 +550,8 @@ class PreferenceAnalyzer:
         return any(marker in text for marker in markers)
 
     def _compact_event_for_prompt(self, event: dict[str, object]) -> dict[str, object]:
+        # Correct imported rows before the compact allowlist drops their provenance.
+        event = normalize_history_view(event)
         compact: dict[str, object] = {}
         for key in (
             "event_type",
