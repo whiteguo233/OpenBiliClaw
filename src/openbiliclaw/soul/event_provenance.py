@@ -84,6 +84,16 @@ def event_metadata(event: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def normalize_ledger_view(event: dict[str, Any]) -> dict[str, Any]:
+    """Read a history view before sampling or dropping fields for a prompt retry."""
+    if (event.get("event_type") or event.get("type")) != "view":
+        return event
+    if isinstance(event.get("metadata"), str):
+        # SQLite returns JSON; legacy snapshot markers must survive until normalization.
+        event = {**event, "metadata": event_metadata(event)}
+    return normalize_history_view(event)
+
+
 def event_type_of(event: Mapping[str, Any]) -> str:
     """Return the canonical lowercase event type (``event_type`` or legacy ``type``)."""
     return str(event.get("event_type") or event.get("type") or "").strip().lower()
