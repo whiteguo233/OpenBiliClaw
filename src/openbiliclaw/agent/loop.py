@@ -319,6 +319,7 @@ class AgentLoop:
         while step < self._max_steps:
             step += 1
             terminal: list[LLMResponse] = []
+            reasoning_details: list[dict[str, Any]] | None = None
             scheduled = research.next_batch(self._max_steps - step + 1)
             if scheduled:
                 calls = [
@@ -377,6 +378,7 @@ class AgentLoop:
                 response = terminal[0]
                 text = (response.content or "").strip()
                 reasoning = response.reasoning_content or ""
+                reasoning_details = response.reasoning_details
                 calls = self._normalize_tool_calls(response)
                 if calls and research.synthesis_only and not required_tools:
                     # A provider may emit calls despite receiving no tools. A
@@ -437,7 +439,7 @@ class AgentLoop:
             if text and not research.guarded:
                 yield AgentEvent(type="thinking", step=step, text=text)
 
-            messages.append(self._assistant_message(text, calls, reasoning))
+            messages.append(self._assistant_message(text, calls, reasoning, reasoning_details))
             only_reads = True
             read_results: list[str] = []
             # Only independent automatic read-only searches can run together.
@@ -792,9 +794,11 @@ class AgentLoop:
         text: str,
         calls: list[_NormalizedToolCall],
         reasoning_content: str = "",
+        reasoning_details: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return {
             **({"reasoning_content": reasoning_content} if reasoning_content else {}),
+            **({"reasoning_details": reasoning_details} if reasoning_details else {}),
             "role": "assistant",
             "content": text,
             "tool_calls": [
