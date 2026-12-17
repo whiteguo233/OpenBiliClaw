@@ -463,6 +463,7 @@ async def test_init_cognition_context_leaves_preference_and_feeds_profile_build(
         progress_callback: object | None = None,
         llm_concurrency: int | None = None,
         ground_init_awareness: bool = False,
+        archive_historical_interests: bool = False,
     ) -> dict[str, object]:
         assert ground_init_awareness
         del events, existing_preference, event_chunk_size, progress_callback, llm_concurrency
@@ -6405,13 +6406,18 @@ async def test_init_profile_awareness_requires_recent_source_events(
         ticks.append((done, total))
 
     await engine.analyze_events(
-        events, event_chunk_size=event_chunk_size, progress_callback=_progress
+        events,
+        event_chunk_size=event_chunk_size,
+        progress_callback=_progress,
+        archive_historical_interests=True,
     )
     drafted = memory.get_layer("awareness").data["notes"]
     assert [(note["observation"], note["date"]) for note in drafted] == [
         ("recent view", actual_date)
     ]
-    assert "old favorite" in str(memory.get_layer("preference").data["interests"])
+    pref = memory.get_layer("preference").data
+    assert [row["name"] for row in pref["interests"]] == ["recent view"]
+    assert "old favorite" in {row["name"] for row in pref["archived_interests"]}
     estimated = engine.preference_analysis_batch_count(events, event_chunk_size=event_chunk_size)
     assert ticks[-1] == (estimated, estimated)
     profile = await engine.build_initial_profile([])

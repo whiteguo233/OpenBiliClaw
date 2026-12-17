@@ -11300,6 +11300,7 @@ async def run_guided_init(
                         event_chunk_size=DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
                         progress_callback=_stage2_progress,
                         llm_concurrency=llm_concurrency,
+                        archive_historical_interests=True,
                     ),
                     label="分析偏好（分片批处理）",
                     eta_seconds=180,

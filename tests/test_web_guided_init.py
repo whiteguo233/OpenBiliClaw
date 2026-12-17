@@ -671,7 +671,13 @@ class _StubEngine:
         return max(1, (len(events) + event_chunk_size - 1) // event_chunk_size)
 
     async def analyze_events(
-        self, events, *, event_chunk_size=0, progress_callback=None, llm_concurrency=None
+        self,
+        events,
+        *,
+        event_chunk_size=0,
+        progress_callback=None,
+        llm_concurrency=None,
+        archive_historical_interests=False,
     ):
         self.received_callback = progress_callback
         if progress_callback is not None:
@@ -895,7 +901,13 @@ async def test_run_guided_init_bounds_hung_preference_analysis(monkeypatch) -> N
             self.cancelled = False
 
         async def analyze_events(
-            self, events, *, event_chunk_size=0, progress_callback=None, llm_concurrency=None
+            self,
+            events,
+            *,
+            event_chunk_size=0,
+            progress_callback=None,
+            llm_concurrency=None,
+            archive_historical_interests=False,
         ):
             try:
                 await asyncio.Event().wait()
@@ -1272,7 +1284,13 @@ async def test_run_guided_init_idle_analysis_reports_connectivity_message(monkey
             self.cancelled = False
 
         async def analyze_events(
-            self, events, *, event_chunk_size=0, progress_callback=None, llm_concurrency=None
+            self,
+            events,
+            *,
+            event_chunk_size=0,
+            progress_callback=None,
+            llm_concurrency=None,
+            archive_historical_interests=False,
         ):
             try:
                 await asyncio.Event().wait()
@@ -1316,7 +1334,13 @@ async def test_run_guided_init_slow_analysis_completes_past_old_fixed_budget(mon
 
     class _SlowProgressingEngine(_StubEngine):
         async def analyze_events(
-            self, events, *, event_chunk_size=0, progress_callback=None, llm_concurrency=None
+            self,
+            events,
+            *,
+            event_chunk_size=0,
+            progress_callback=None,
+            llm_concurrency=None,
+            archive_historical_interests=False,
         ):
             self.received_callback = progress_callback
             for i in range(1, 7):

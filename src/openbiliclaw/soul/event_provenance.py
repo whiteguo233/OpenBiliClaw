@@ -30,7 +30,7 @@ everything else is inferred from the presence of a real timestamp.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.sources.event_format import normalize_history_view, parse_event_timestamp
@@ -143,6 +143,28 @@ def _epoch_to_iso(value: float) -> str:
 def event_source_time(event: Mapping[str, Any]) -> datetime | None:
     """Read raw interaction time, not ingest or content publication time."""
     return parse_event_timestamp(event_metadata(event)) or parse_event_timestamp(dict(event))
+
+
+_INIT_RECENT_EVIDENCE_WINDOW = timedelta(days=90)
+
+
+def recent_init_evidence_time(event: Mapping[str, Any], reference: datetime) -> datetime | None:
+    metadata = event_metadata(event)
+    if metadata.get(TIME_QUALITY_METADATA_KEY) not in (None, "", TIME_QUALITY_SOURCE):
+        return None
+    # Guided init marks even a single Bilibili watch/favourite as
+    # imported. An independently dated individual action is evidence at
+    # its original time; a creator list or aggregate inventory is not.
+    if is_snapshot_event(event) and (
+        SNAPSHOT_TOTAL_METADATA_KEY in metadata
+        or event_type_of(event)
+        not in {"view", "history", "favorite", "like", "bookmark", "save", "collect"}
+    ):
+        return None
+    when = event_source_time(event)
+    if when is None or not reference - _INIT_RECENT_EVIDENCE_WINDOW <= when <= reference:
+        return None
+    return when.astimezone(UTC)
 
 
 def _event_epoch(event: Mapping[str, Any]) -> float:

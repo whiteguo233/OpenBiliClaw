@@ -9,6 +9,7 @@ import pytest
 from openbiliclaw.llm.base import LLMProviderError, LLMResponse
 from openbiliclaw.llm.prompts import build_preference_analysis_prompt
 from openbiliclaw.llm.service import LLMServiceError
+from openbiliclaw.soul.event_provenance import recent_init_evidence_time
 from openbiliclaw.soul.preference_analyzer import (
     DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
     MAX_CONCURRENT_PREFERENCE_CHUNKS,
@@ -2196,13 +2197,97 @@ def test_init_recent_awareness_uses_utc_event_boundary_not_ingest_clock() -> Non
 
     reference = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
     event = {"metadata": {"view_at": "2026-09-18T08:00:00+08:00"}}
-    assert PreferenceAnalyzer._recent_awareness_time(event, reference) == reference - timedelta(
-        days=90
-    )
+    assert recent_init_evidence_time(event, reference) == reference - timedelta(days=90)
     event = {
         "created_at": reference.isoformat(),
         "metadata": {"view_at": "2026-09-18T07:59:59+08:00"},
     }
-    assert PreferenceAnalyzer._recent_awareness_time(event, reference) is None
+    assert recent_init_evidence_time(event, reference) is None
     mislabeled = {"metadata": {"timestamp": reference.isoformat(), "time_quality": "ingest"}}
-    assert PreferenceAnalyzer._recent_awareness_time(mislabeled, reference) is None
+    assert recent_init_evidence_time(mislabeled, reference) is None
+
+
+@pytest.mark.asyncio
+async def test_init_historical_chunks_do_not_compete_with_live_interest() -> None:
+    from datetime import UTC
+
+    def item(name: str, weight: float) -> dict[str, object]:
+        return {"name": name, "category": "topic", "weight": weight}
+
+    recent = {
+        "interests": [item("Now", 0.55), item("Recurring", 0.45)],
+        "favorite_up_users": ["new creator"],
+        "disliked_topics": ["recent dislike"],
+        "speculative_interests": [item("new hunch", 0.5)],
+    }
+    old = {
+        "interests": [item("Old-only", 0.99), item("Recurring", 0.99)],
+        "favorite_up_users": ["old creator"],
+        "disliked_topics": ["old dislike"],
+        "speculative_interests": [item("old hunch", 0.99)],
+    }
+    service = SequenceStructuredService([recent, old, old, old])
+    analyzer = PreferenceAnalyzer(service)
+    stamp = datetime.now(UTC)
+    events = [
+        {"event_type": "view", "title": "recent", "metadata": {"view_at": stamp.isoformat()}},
+        *[
+            {
+                "event_type": "favorite",
+                "title": f"old {i}",
+                "metadata": {"fav_time": int((stamp - timedelta(days=1100)).timestamp())},
+            }
+            for i in range(3)
+        ],
+    ]
+    result = await analyzer.analyze_events(
+        events=events,
+        existing_preference={},
+        event_chunk_size=1,
+        ground_init_awareness=True,
+        archive_historical_interests=True,
+    )
+    assert [row["name"] for row in result["interests"]] == ["Now", "Recurring"]
+    assert result["interests"][1]["weight"] == pytest.approx(0.45)
+    assert result["favorite_up_users"] == ["new creator"]
+    assert result["disliked_topics"] == ["recent dislike"]
+    assert [row["name"] for row in result["speculative_interests"]] == ["new hunch"]
+    assert len(result["archived_interests"]) == 1
+    archive = result["archived_interests"][0]
+    assert archive["name"] == "Old-only" and archive["weight"] == 0
+    assert not archive.get("last_seen")
+    control = SequenceStructuredService([recent, old, old, old])
+    baseline = await PreferenceAnalyzer(control).analyze_events(
+        events=events, existing_preference={}, event_chunk_size=1, ground_init_awareness=False
+    )
+    baseline_weights = {row["name"]: row["weight"] for row in baseline["interests"]}
+    assert baseline_weights["Old-only"] > baseline_weights["Now"]
+    assert "old creator" in baseline["favorite_up_users"]
+    assert service.calls == control.calls
+
+    rerun = SequenceStructuredService([{"interests": [item("Old-only", 0.4)]}])
+    revived = await PreferenceAnalyzer(rerun).analyze_events(
+        events=events[:1],
+        existing_preference=result,
+        ground_init_awareness=True,
+        archive_historical_interests=True,
+    )
+    assert revived["archived_interests"] == []
+    assert next(row for row in revived["interests"] if row["name"] == "Old-only")[
+        "weight"
+    ] == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_init_undated_single_batch_becomes_background_not_a_fresh_interest() -> None:
+    service = SequenceStructuredService(
+        [{"interests": [{"name": "Old", "category": "topic", "weight": 0.99}]}]
+    )
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[{"event_type": "favorite", "title": "undated"}],
+        existing_preference={},
+        ground_init_awareness=True,
+        archive_historical_interests=True,
+    )
+    assert result["interests"] == []
+    assert [row["name"] for row in result["archived_interests"]] == ["Old"]

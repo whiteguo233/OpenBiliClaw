@@ -571,3 +571,30 @@ async def test_related_chain_preserves_raw_llm_score_on_admitted_content() -> No
 
     assert [item.bvid for item in results] == ["BV1GOOD"]
     assert results[0].relevance_score == 0.72
+
+
+def test_old_imported_favorites_do_not_seed_first_related_chain() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.discovery.strategies.related_chain import RelatedChainStrategy
+
+    now = datetime.now(UTC)
+    memory = FakeMemoryManager(
+        events=[
+            {
+                **_event("BVOLD", event_type="favorite", title="陈年收藏"),
+                "metadata": {"snapshot": True, "fav_time": (now - timedelta(days=365)).timestamp()},
+            },
+            {
+                **_event("BVNEW", event_type="favorite", title="近期收藏"),
+                "metadata": {"snapshot": True, "fav_time": (now - timedelta(days=5)).timestamp()},
+            },
+            _event("BVLIVE", event_type="favorite", title="实际收藏"),
+        ]
+    )
+    strategy = RelatedChainStrategy(
+        bilibili_client=FakeRelatedClient({}),
+        llm_service=FakeLLMService([]),
+        memory_manager=memory,
+    )
+    assert [bvid for bvid, _ in strategy._event_seed_bvids_with_title()] == ["BVNEW", "BVLIVE"]

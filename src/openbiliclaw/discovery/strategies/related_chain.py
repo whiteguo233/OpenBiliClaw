@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from openbiliclaw.discovery.engine import (
@@ -28,6 +29,7 @@ from openbiliclaw.discovery.strategies._utils import (
     to_int,
 )
 from openbiliclaw.published_time import normalize_published_time
+from openbiliclaw.soul.event_provenance import is_snapshot_event, recent_init_evidence_time
 
 if TYPE_CHECKING:
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
@@ -320,12 +322,21 @@ class RelatedChainStrategy(DiscoveryStrategy):
         # Diversify seeds: pick from different titles/topics to avoid echo chamber
         seed_pairs: list[tuple[str, str]] = []
         seen_title_prefixes: set[str] = set()
+        reference = datetime.now(UTC)
         ranked_events = sorted(
             enumerate(events),
             key=lambda pair: (-self._event_seed_priority(pair[1]), pair[0]),
         )
         for _, event in ranked_events:
             if self._event_seed_priority(event) < 0:
+                continue
+            if (
+                str(event.get("event_type", "")).strip().lower() == "favorite"
+                and is_snapshot_event(event)
+                and recent_init_evidence_time(event, reference) is None
+            ):
+                # Imported old favorites must not bypass the historical
+                # profile gate and seed the first related-chain expansion.
                 continue
             bvid = self._extract_bvid_from_event(event)
             if not bvid:

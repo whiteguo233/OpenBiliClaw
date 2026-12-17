@@ -696,6 +696,7 @@ class SoulEngine:
         event_chunk_size: int = 0,
         progress_callback: Callable[[int, int], Awaitable[None]] | None = None,
         llm_concurrency: int | None = None,
+        archive_historical_interests: bool = False,
     ) -> None:
         """Analyze new behavioral events and update all memory layers.
 
@@ -725,6 +726,7 @@ class SoulEngine:
             progress_callback=progress_callback,
             llm_concurrency=llm_concurrency,
             ground_init_awareness=True,
+            archive_historical_interests=archive_historical_interests,
         )
         init_cognition = updated_preference.pop(INIT_COGNITION_CONTEXT_KEY, None)
         self._init_cognition_context = init_cognition if isinstance(init_cognition, dict) else {}
