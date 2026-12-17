@@ -204,6 +204,18 @@ class FollowingUser:
     uname: str
     sign: str = ""
     mtime: int = 0
+    # Upstream omits the marker in some response shapes. Unknown is not false.
+    special: bool | None = None
+
+
+def _following_special(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip() in ("0", "1"):
+        return value.strip() == "1"
+    return None
 
 
 @dataclass
@@ -1608,6 +1620,7 @@ class BilibiliAPIClient:
                 # Never substitute the fetch time here: one sync covering 500
                 # follows would stamp them all with a single moment again.
                 mtime=max(0, _int_value(user.get("mtime"))),
+                special=_following_special(user.get("special")),
             )
             for user in users
         ]

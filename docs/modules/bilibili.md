@@ -1,5 +1,9 @@
 # B 站接入层
 
+## 关注列表来源元数据
+
+现有分页关注接口返回的明确特别关注标记（0/1）会保存在首次初始化或增量新增关注的事件中（`metadata.bilibili_special_follow`）；缺失或不可识别时保持未知。不改现有分页预算、排序、偏好权重或模型输入，不能保证包含预算之外的特别关注，也不会回填旧事件或把设为特别关注当作一次新关注。
+
 ## 聊天内容研究（PR #150）
 
 | 已实现能力 | 公开接口与行为 |
@@ -221,7 +225,7 @@ BILI_EXTENSION_E2E=1 .venv/bin/pytest tests/test_bili_extension_browser_e2e.py -
 | `VideoInfo` | 视频详情（标题、UP主、播放/点赞/收藏数等） |
 | `FavoriteFolder` | 收藏夹元数据（media_id, title, media_count） |
 | `FavoriteFolderWithItems` | 收藏夹 + 内容列表 + truncated 标记 |
-| `FollowingUser` | 关注用户（mid, uname, sign, mtime）；`mtime` 是 `/x/relation/followings` 返回的关注时间（epoch 秒），缺省为 0 表示上游没给——不拿抓取时刻顶替，否则一次同步会把整份关注列表写成同一秒 |
+| `FollowingUser` | 关注用户（mid, uname, sign, mtime, special）；`mtime` 是 `/x/relation/followings` 返回的关注时间（epoch 秒），缺省为 0 表示上游没给——不拿抓取时刻顶替，否则一次同步会把整份关注列表写成同一秒；special 是三态布尔字段，缺失为 None |
 | `CommentInfo` | 评论（mid, uname, message, like_count；`rpid` / `root` / `parent` 用于楼中楼回复，默认 0） |
 | `AuthStatus` | 认证状态（has_cookie, authenticated, username 等；`network_error=True` 表示校验死在传输层——代理 / 风控 / 超时——而非 Cookie 失效） |
 | `BilibiliAuthExpiredError` | 任意 `_get_json()` endpoint 返回 `-101` 时的专项异常，仍继承 `BilibiliAPIError` |

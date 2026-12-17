@@ -1884,6 +1884,9 @@ class AccountSyncService:
             # in 2019" from "this row was written during today's import"; the
             # ledger's ``created_at`` cannot, because a first sync commits the
             # whole page in the same second.
+            special = getattr(user, "special", None)
+            if isinstance(special, bool):
+                metadata["bilibili_special_follow"] = special
             mtime = self._to_int(getattr(user, "mtime", 0))
             if mtime > 0:
                 metadata["mtime"] = mtime

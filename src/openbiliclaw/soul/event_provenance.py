@@ -184,6 +184,9 @@ def apply_event_provenance(
     for event in events:
         row = dict(event)
         metadata = dict(event_metadata(event))
+        # Preserve source truth in the ledger without introducing a new
+        # recommendation preference or weight through the model prompt.
+        metadata.pop("bilibili_special_follow", None)
         row.pop("created_at", None)
         source_epoch = _event_epoch(event)
         if source_epoch > 0:

@@ -798,11 +798,24 @@ async def test_get_following_parses_users() -> None:
                     "code": 0,
                     "data": {
                         "list": [
-                            {"mid": 1, "uname": "alice", "sign": "doc lover", "mtime": 1584271945},
-                            {"mid": 2, "uname": "bob", "sign": "tech", "mtime": 1746098997},
+                            {
+                                "mid": 1,
+                                "uname": "alice",
+                                "sign": "doc lover",
+                                "mtime": 1584271945,
+                                "special": 1,
+                            },
+                            {
+                                "mid": 2,
+                                "uname": "bob",
+                                "sign": "tech",
+                                "mtime": 1746098997,
+                                "special": "0",
+                            },
                             # Upstream occasionally omits mtime; it must not be
                             # invented (0 = unknown, never the fetch moment).
                             {"mid": 3, "uname": "carol", "sign": ""},
+                            {"mid": 4, "uname": "dave", "special": "unknown"},
                         ]
                     },
                 }
@@ -813,9 +826,10 @@ async def test_get_following_parses_users() -> None:
     users = await client.get_following(page=1, page_size=2)
 
     assert users == [
-        FollowingUser(mid=1, uname="alice", sign="doc lover", mtime=1584271945),
-        FollowingUser(mid=2, uname="bob", sign="tech", mtime=1746098997),
+        FollowingUser(mid=1, uname="alice", sign="doc lover", mtime=1584271945, special=True),
+        FollowingUser(mid=2, uname="bob", sign="tech", mtime=1746098997, special=False),
         FollowingUser(mid=3, uname="carol", sign="", mtime=0),
+        FollowingUser(mid=4, uname="dave"),
     ]
 
 

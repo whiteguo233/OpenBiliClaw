@@ -6020,6 +6020,9 @@ def _build_bilibili_init_events(
             # though the follows happened across years.
             "snapshot": True,
         }
+        special = user.get("special")
+        if isinstance(special, bool):
+            follow_metadata["bilibili_special_follow"] = special
         mtime = user.get("mtime")
         if isinstance(mtime, int) and mtime > 0:
             follow_metadata["mtime"] = mtime
@@ -9604,16 +9607,18 @@ async def _fetch_bilibili_init_data(
             for user in page_users:
                 if len(follows) >= follow_limit:
                     break
-                follows.append(
-                    {
-                        "name": getattr(user, "uname", str(user)),
-                        "sign": getattr(user, "sign", ""),
-                        # Real follow moment (epoch seconds). Guided init used
-                        # to keep only name + signature, so the whole following
-                        # list arrived undated and read as one day of activity.
-                        "mtime": int(getattr(user, "mtime", 0) or 0),
-                    }
-                )
+                follow = {
+                    "name": getattr(user, "uname", str(user)),
+                    "sign": getattr(user, "sign", ""),
+                    # Real follow moment (epoch seconds). Guided init used
+                    # to keep only name + signature, so the whole following
+                    # list arrived undated and read as one day of activity.
+                    "mtime": int(getattr(user, "mtime", 0) or 0),
+                }
+                special = getattr(user, "special", None)
+                if isinstance(special, bool):
+                    follow["special"] = special
+                follows.append(follow)
             if len(page_users) < page_size:
                 break
             page += 1
