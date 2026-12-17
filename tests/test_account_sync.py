@@ -2123,9 +2123,9 @@ async def test_account_sync_following_paginates_until_short_page() -> None:
     memory = _FakeMemoryManager()
     client = _PaginatedClient(
         following_pages=[
-            _following_page(range(1, 101)),  # full page (100)
-            _following_page(range(101, 201)),  # full page (100)
-            _following_page(range(201, 231)),  # short page (30) -> stop
+            _following_page(range(1, 51)),  # full page (50)
+            _following_page(range(51, 101)),  # full page (50)
+            _following_page(range(101, 131)),  # short page (30) -> stop
         ],
     )
     service = AccountSyncService(
@@ -2136,10 +2136,41 @@ async def test_account_sync_following_paginates_until_short_page() -> None:
 
     result = await service.sync_now()
 
-    assert client.following_calls == [(1, 100), (2, 100), (3, 100)]
+    assert client.following_calls == [(1, 50), (2, 50), (3, 50)]
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
-    assert len(follow_events) == 230
-    assert result["new_event_count"] == 230
+    assert len(follow_events) == 130
+    assert result["new_event_count"] == 130
+
+
+@pytest.mark.asyncio
+async def test_account_sync_following_keeps_paging_when_upstream_serves_fifty() -> None:
+    """``/x/relation/followings`` never returns more than 50 rows per page.
+
+    Requesting 100 made every first page look short, so sync stopped at the
+    newest 50 follows on a real 1416-follow account.
+    """
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    @dataclass
+    class _FiftyCapClient(_PaginatedClient):
+        async def get_following(self, *, page: int = 1, page_size: int = 50) -> list[FollowingUser]:
+            return (await super().get_following(page=page, page_size=page_size))[:50]
+
+    memory = _FakeMemoryManager()
+    client = _FiftyCapClient(
+        following_pages=[_following_page(range(i * 50 + 1, i * 50 + 51)) for i in range(3)]
+        + [_following_page(range(151, 171))],
+    )
+    service = AccountSyncService(
+        memory_manager=memory,
+        bilibili_client=client,
+        soul_engine=_FakeSoulEngine(),
+    )
+
+    await service.sync_now()
+
+    assert [page for page, _ in client.following_calls] == [1, 2, 3, 4]
+    assert len([e for e in memory.events if e["event_type"] == "follow"]) == 170
 
 
 @dataclass
@@ -2231,7 +2262,7 @@ async def test_account_sync_following_stops_at_max_pages() -> None:
 
     memory = _FakeMemoryManager()
     client = _PaginatedClient(
-        following_pages=[_following_page(range(i * 100 + 1, i * 100 + 101)) for i in range(8)],
+        following_pages=[_following_page(range(i * 50 + 1, i * 50 + 51)) for i in range(12)],
     )
     service = AccountSyncService(
         memory_manager=memory,
@@ -2241,7 +2272,7 @@ async def test_account_sync_following_stops_at_max_pages() -> None:
 
     await service.sync_now()
 
-    assert [page for page, _ in client.following_calls] == [1, 2, 3, 4, 5]
+    assert [page for page, _ in client.following_calls] == list(range(1, 11))
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
     assert len(follow_events) == 500
 
@@ -2260,7 +2291,7 @@ async def test_account_sync_following_single_short_page_makes_one_call() -> None
 
     await service.sync_now()
 
-    assert client.following_calls == [(1, 100)]
+    assert client.following_calls == [(1, 50)]
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
     assert len(follow_events) == 3
 
@@ -2269,16 +2300,16 @@ async def test_account_sync_following_single_short_page_makes_one_call() -> None
 async def test_account_sync_following_dedups_across_paginated_union() -> None:
     from openbiliclaw.runtime.account_sync import AccountSyncService
 
-    # State already saw mids 1..100 (a prior page-1). New sync pulls two pages;
-    # only the genuinely-new mids (101..130) become follow events.
+    # State already saw mids 1..50 (a prior page-1). New sync pulls two pages;
+    # only the genuinely-new mids (51..80) become follow events.
     base_state = _FakeMemoryManager().state
     memory = _FakeMemoryManager(
-        {**base_state, "following_mids": [str(mid) for mid in range(1, 101)]}
+        {**base_state, "following_mids": [str(mid) for mid in range(1, 51)]}
     )
     client = _PaginatedClient(
         following_pages=[
-            _following_page(range(1, 101)),  # all already seen
-            _following_page(range(101, 131)),  # short page, all new
+            _following_page(range(1, 51)),  # all already seen
+            _following_page(range(51, 81)),  # short page, all new
         ],
     )
     service = AccountSyncService(
@@ -2289,9 +2320,9 @@ async def test_account_sync_following_dedups_across_paginated_union() -> None:
 
     await service.sync_now()
 
-    assert client.following_calls == [(1, 100), (2, 100)]
+    assert client.following_calls == [(1, 50), (2, 50)]
     follow_mids = {e["metadata"]["up_mid"] for e in memory.events if e["event_type"] == "follow"}
-    assert follow_mids == set(range(101, 131))
+    assert follow_mids == set(range(51, 81))
 
 
 @pytest.mark.asyncio
@@ -2302,7 +2333,7 @@ async def test_account_sync_following_partial_page_failure_still_imports() -> No
     memory = _FakeMemoryManager()
     client = _PaginatedClient(
         following_pages=[
-            _following_page(range(1, 101)),  # full page -> continue
+            _following_page(range(1, 51)),  # full page -> continue
             [],  # unused; page 2 raises before returning
         ],
         fail_following_page=2,
@@ -2318,8 +2349,8 @@ async def test_account_sync_following_partial_page_failure_still_imports() -> No
 
     # Page 1's follows are still imported despite page 2 failing.
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
-    assert len(follow_events) == 100
-    assert result["new_event_count"] == 100
+    assert len(follow_events) == 50
+    assert result["new_event_count"] == 50
     # The error is recorded, auth-expired precedence intact, timestamp stamped.
     assert memory.state["last_sync_error_kind"] == "auth_expired"
     assert "logged out" in str(memory.state["last_sync_error"])

@@ -215,8 +215,12 @@ class AccountSyncService:
     # bounds the worst case (~1 + 500/20 requests), so depth costs nothing.
     max_items_per_folder: int = 500
     max_total_items: int = 500
-    following_page_size: int = 100
-    following_max_pages: int = 5
+    # /x/relation/followings serves at most 50 rows per page whatever ``ps``
+    # asks for (verified on a 1416-follow account). At 100 the first page
+    # always read as short and sync stopped at 50 follows; 50 x 10 keeps the
+    # intended 500-follow budget.
+    following_page_size: int = 50
+    following_max_pages: int = 10
     check_interval_seconds: int = 300
     llm_work_allowed: Callable[[], bool] | None = None
     database: SupportsRecentEventUrls | None = None
@@ -434,8 +438,8 @@ class AccountSyncService:
                 issues,
             )
 
-        # Following is paginated (page_size=100, hard cap following_max_pages)
-        # so follows past position 100 finally sync. On a mid-loop page failure
+        # Following is paginated (page_size=50, hard cap following_max_pages)
+        # so follows past the first page sync. On a mid-loop page failure
         # the pages fetched so far are still ingested; the ``following_mids``
         # set-diff makes the next sync re-cover anything missed.
         following_owner = getattr(self.bilibili_client, "following_owner_mid", "")

@@ -139,7 +139,7 @@ async def test_follow_source_marker_survives_partial_account_sync_without_weight
     )
     memory = _FakeMemoryManager()
     await _service(bilibili_client=client, memory_manager=memory).sync_now()
-    assert client.following_calls == [(1, 100), (2, 100)]
+    assert client.following_calls == [(1, 50), (2, 50)]
     follows = [event for event in memory.events if event["event_type"] == "follow"]
     metadata = [event["metadata"] for event in follows]
     assert any(item.get("bilibili_special_follow") is True for item in metadata)
@@ -206,7 +206,7 @@ async def test_same_mid_marker_change_or_omission_is_not_a_new_follow(initial: b
     ]
     result = await service.sync_now()
     assert result["new_event_count"] == 1
-    assert client.following_calls == [(1, 100), (2, 100)] * 3
+    assert client.following_calls == [(1, 50), (2, 50)] * 3
     tracked_events = [event for event in memory.events if event["title"] == "tracked"]
     assert len(tracked_events) == 1
     assert tracked_events[0]["metadata"]["bilibili_special_follow"] is initial
