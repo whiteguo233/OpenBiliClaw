@@ -24,6 +24,46 @@ from openbiliclaw.soul.event_provenance import (
 )
 
 
+def test_imported_playback_position_does_not_supply_completion_evidence() -> None:
+    from openbiliclaw.cli import _history_item_to_event
+    from openbiliclaw.soul.profile_builder import _history_weight
+    from openbiliclaw.sources.event_format import classify_event_satisfaction
+
+    event = _history_item_to_event(
+        {"history": {"bvid": "BV1"}, "progress": 3057, "duration": 3259, "view_at": 123}
+    )
+    assert classify_event_satisfaction(event) == ("unknown", "fallback")
+    assert _history_weight(event) == 1.0
+    metadata = {**event["metadata"], "watch_seconds": 3057}
+    metadata.pop("playback_position_seconds", None)
+    legacy = {
+        **event,
+        "metadata": metadata,
+        "inferred_satisfaction": "positive",
+        "satisfaction_reason": "finished_watch",
+    }
+    assert _history_weight(legacy) == 1.0
+    assert classify_event_satisfaction(legacy) == ("unknown", "fallback")
+    assert "playback_position_seconds" not in apply_event_provenance([event])[0]["metadata"]
+    assert event["metadata"]["playback_position_seconds"] == 3057
+    for raw in (metadata, json.dumps(metadata)):
+        projected = apply_event_provenance([{**legacy, "metadata": raw}])[0]
+        assert "playback_position_seconds" not in projected["metadata"]
+        assert "watch_seconds" not in projected["metadata"]
+        assert projected["inferred_satisfaction"] == "unknown"
+        assert projected["satisfaction_reason"] == "fallback"
+    assert metadata["watch_seconds"] == 3057
+    assert legacy["satisfaction_reason"] == "finished_watch"
+
+    measured = {**legacy, "metadata": {**metadata, "dwell_source": "video_page_exit"}}
+    assert apply_event_provenance([measured])[0]["metadata"]["watch_seconds"] == 3057
+    assert _history_weight(measured) == 2.0
+
+    other = {**legacy, "source_platform": "youtube"}
+    assert apply_event_provenance([other])[0]["metadata"]["watch_seconds"] == 3057
+    assert classify_event_satisfaction(other) == ("positive", "finished_watch")
+
+
 def _follow(name: str, *, mtime: int = 0, snapshot: bool = True) -> dict[str, object]:
     metadata: dict[str, object] = {"up_name": name, "source": "account_sync"}
     if mtime:

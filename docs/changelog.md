@@ -4,10 +4,18 @@
 
 ## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
+- **对话结算（待发布）**：明确 HTTP 提交返回的结算任务类型，兼容 MyPy 2.5；暂停、等待超时与后台任务保留行为不变。
+
+- **Windows 本机转写（待发布）**：启动 FFmpeg 和 Whisper 时不再弹出命令行窗口。
+
+- **B 站历史导入（待发布）**：修复拖到片尾就被当作完播的问题。仅有播放位置的记录按普通浏览抽样，偏好分析（含压缩重试）与觉察也不再把旧快照中的进度当成观看时长。见 [#370](https://github.com/whiteguo233/OpenBiliClaw/issues/370)。
+
 - **蓝鱼实验室（待发布）**：手动预览无需等待补池，单次请求不能越过已保存的只预览设置。账号和计划在发送前复核，跨进程互斥，发送先记账、丢回执不重发。修正通知误转公开回复和面板刷新丢结果。[行为与验证范围](modules/fish.md)
 
 
 - 新增（issue #366）：OpenCode Go 订阅网关 provider（`provider_type="opencode_go"`）。OpenCode Go 对 chat 请求强制要求稳定 `x-opencode-session` 头（缺失直接 HTTP 400），并希望客户端用自己的 User-Agent；`OpenCodeGoProvider` 在 OpenAI 兼容 adapter 上自动补两者，session id 由 endpoint + model 确定性派生、进程重启不变，默认端点 `https://opencode.ai/inference/go/openai/v1`、默认模型 `kimi-k3`。桌面 Web、扩展 popup、首次运行向导、CLI 与 agent bootstrap 均提供该选项（移动 Web 没有 provider 选择器，按已配置的实例链继承）；不发送 `reasoning_effort`，不接入模型发现（Go 的模型目录不在 OpenAI 兼容 base_url 下），embedding / decision 仍走独立配置。
+
+- MiniMax 直连与 OpenRouter 在服务端提供时列出 M4；工具调用后保留推理历史，包括流式返回的结构化块，不作为正文展示。
 
 - 文档：README 中英文、项目主页与 GitHub About 统一改为「全网内容推荐 Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。README 首屏先讲定位，DSH 公告、国内源和交流群挪到「快速开始」之后；README 与主页新增选型问答（主页带 FAQPage 结构化数据），新增 `docs/llms.txt`，修正主页残留的旧定位文案、旧版本号与 sitemap 日期。主页默认显示中文、英文版改用 `?lang=en`（hreflang 与 sitemap 同步），不再按浏览器语言自动切换，避免搜索引擎只收录英文；主页新增对比表与两条问答，安装区改为和 README 一致的四步；`docs/faq.md` 里过时的 macOS「未公证」说明已更正。主页 15 张平台卡片改成普通用户能看懂的说法：每张只讲能看到什么、要不要登录，技术细节留在模块文档。社交预览图（`docs/images/social-preview-{zh,en}.png`）换成新定位标题加真实推荐页截图。
 - 文档：`AGENTS.md` 新增「Agent skills」配置段（本地 markdown issue tracker、triage 标签、domain 文档约定），细节在 `docs/agents/`；`CLAUDE.md` 指回该段。

@@ -1818,16 +1818,13 @@ def _history_item_to_event(item: dict[str, Any]) -> dict[str, Any]:
         metadata["timestamp"] = view_at_seconds
     if bvid:
         metadata["content_id"] = bvid
-    # Watch metrics decide how ``classify_event_satisfaction`` reads this row.
-    # Without them every video the user ever watched lands in the ledger as
-    # "unknown satisfaction" — a 100%-watched video and a 3-second bounce look
-    # identical to everything downstream of init.
+    # Seeking changes the playhead without adding any viewing time.
     for source_field, target in (
-        ("progress", "watch_seconds"),
+        ("progress", "playback_position_seconds"),
         ("duration", "video_duration_seconds"),
     ):
         value = item.get(source_field)
-        if isinstance(value, (int, float)) and value > 0:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             metadata[target] = float(value)
     tag = str(item.get("tag_name", "") or "").strip()
     if tag:
@@ -2330,7 +2327,7 @@ _OPENAI_COMPAT_PRESETS: tuple[tuple[str, dict[str, str]], ...] = (
             "base_url": "https://api.minimax.io/v1",
             "default_model": "MiniMax-M3.1-Flash",
             "hint": (
-                "MiniMax-M3.1-Flash (默认 / 最新 / 1M ctx / 自适应推理) / MiniMax-M3。"
+                "MiniMax-M3.1-Flash (默认) / MiniMax-M4 (1M ctx / 自适应推理) / MiniMax-M3。"
                 "旧模型与自定义 ID 仍可用"
             ),
             "domain_alt": (

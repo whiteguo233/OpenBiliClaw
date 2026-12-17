@@ -6,7 +6,7 @@
 | --- | --- |
 | 分集字幕 | `fetch_subtitle_track(url)` 读取原始起止时间和文字。`fetch_subtitle_text(url)` 保留文字接口。 |
 | 本机转写 | `transcribe_preview(bvid, cid, title, *, extended=False, start=0)` 仅在用户明确要求单个视频链接的字幕、转写或讲解且字幕不可读时尝试。预览最多 3 MiB、60 秒、45 秒超时。明确要求完整或接续时从开头最多取 128 MiB，从指定秒起解码最多 30 分钟，10 分钟超时。只有从头读完且覆盖已知时长才标整集，续写文件保留原视频时间。 |
-| 媒体边界 | 只读匿名可播分集，限 HTTPS bilivideo.com 子域，至多两次跳转且逐跳校验。FFmpeg 只处理临时本地文件，Whisper tiny 使用已有模型。每进程一次一项，任务退出时清理。超时、缺组件、静音或起点超出可用媒体可能无结果，保留分集数据与缺口。 |
+| 媒体边界 | 只读匿名可播分集，限 HTTPS bilivideo.com 子域，至多两次跳转且逐跳校验。FFmpeg 只处理临时本地文件，Whisper tiny 使用已有模型；Windows 后台任务不弹出命令行窗口。每进程一次一项，任务退出时清理。超时、缺组件、静音或起点超出可用媒体可能无结果，保留分集数据与缺口。 |
 | 聊天阅读视频分集 | `get_subtitle_tracks(bvid, cid)` 取得该分集的字幕轨；播放器与研究阅读复用同一入口，播放器明确要求登录时抛出 `SubtitleLoginRequiredError`。按分集优先尝试中文、同语种人工轨，最多依次尝试三轨。不可读时保留播放、点赞、收藏、评论等整部作品统计、分集时长及简介。 |
 
 扫码登录修复（2026-10-23）：`poll_qrcode()` 保留成功码 `0`，仅成功时返回本次响应的白名单 Cookie（内部字段 `cookie`，不返回前端）。主账号和大肥鱼扫码接口优先使用响应 Cookie，兼容旧 URL 参数回退；大肥鱼仍执行独立账号校验。网页、插件与移动端共用后端逻辑，CLI 登录路径未变。无配置、依赖或安装流程变更。
@@ -49,6 +49,7 @@
 | 扩展搜索兜底任务桥 | ✅ | `BilibiliExtensionSearchProducer` 在 `search_cooldown_remaining()>0` 或 `search_dom_fallback_remaining()>0`、扩展 presence 在线、B 站池子低于 quota 时入队 `bili_tasks(type="search")`；扩展后台打开 `search.bilibili.com/all?keyword=...`，content script 抓渲染后的搜索卡片并 POST `/api/sources/bili/task-result`，后端写入 `discovery_candidates`，后续仍由统一 evaluator 判断是否入池 |
 | 近期供给 lane | ✅ | API 与扩展搜索都在既有请求/关键词预算内把每轮第 1 个 query 标为 `order="pubdate"`，最多取 5 条；它仍使用 `source_strategy="search"` / `bili-extension-search` 与同一 admission 规则，只用 `discovery_lane="recent"`、`source_context` 和 raw payload 保留可回放的检索来源。 |
 | 弹幕 fetch outcome | ✅ | `get_danmaku_texts_result()` 区分 `success`（可为空）、`no_data` 与 `transient_failure`；HTTP、XML、限速和网络异常保留原因并交给上层重试。HTTP 200 但根元素不是 B 站 `<i>`（包括 HTML challenge）不会伪装成成功空结果。`get_danmaku_texts()` 继续提供只返回文本列表的兼容包装 |
+| 初始化观看历史 | ✅ | 保留视频时长和播放位置。单凭跳转到片尾无法确认完播。 |
 | 账户侧同步来源 | ✅ | 已支持 history / favorites / following 三类长期信号，供后台低频同步使用；favorites 会按收藏夹分页补齐到预算上限；同步事件会带 `metadata.signal_strength` 供偏好分析区分证据强弱 |
 | 原生收藏 / 稍后再看写入 | ✅ | `BilibiliAPIClient` 新增认证 form POST、exact-title 收藏夹复用/创建、视频收藏和稍后再看写入；`BilibiliNativeSaveAdapter` 将 B 站 application code 归一化为 saved-sync 状态，并已由 `RuntimeContext` 注册到平台中立 `/api/saved/*`。UI 仍属后续任务；默认关闭自动同步，旧 B 站保存端点仍只写本地。 |
 | 分区 id 与视频标签 | ✅ | `get_video_info()` 从同一 `/x/web-interface/view` 响应补填 `tid` / `tid_v2`（零额外请求）；新增 `get_video_tags(bvid)` 走 `/x/tag/archive/tags` 取标签名（匿名可用，响应远轻于 `/x/web-interface/view/detail`）。**实测（2026-09-11，8 个分区各 1 个样本）**：`/view` 响应**不含 `tag` 数组**，`tname` / `tname_v2` **恒为空字符串** —— 因此该路径下 `VideoInfo.tags` 保持 `None`，标签名只能由 `get_video_tags()` 显式获取。 |
@@ -114,7 +115,7 @@ except BilibiliAuthExpiredError:
     # Cookie 已过期或未登录；重新登录 B 站，或保持浏览器扩展在线自动同步新 Cookie
     raise
 
-# 观看历史（cursor-based 分页）
+# 观看历史（cursor-based 分页）。progress 是最后播放位置（秒），跳转也会改变它。
 history = await client.get_user_history(max_items=200)
 all_history = await client.get_user_history(max_items=0)  # 拉取全部可用历史
 

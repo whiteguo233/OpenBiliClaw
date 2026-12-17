@@ -293,6 +293,27 @@ def test_preference_prompt_explains_cross_platform_signal_strength() -> None:
     assert "signal_strength 只描述这一次动作的强度" in system_prompt
 
 
+def test_compact_event_corrects_imported_position_before_dropping_snapshot_markers() -> None:
+    analyzer = PreferenceAnalyzer(registry=ContextOverflowOnceStructuredService())
+    compact = analyzer._compact_event_for_prompt(
+        {
+            "event_type": "view",
+            "metadata": {
+                "source_platform": "bilibili",
+                "snapshot": True,
+                "view_at": 123,
+                "watch_seconds": 3057,
+                "video_duration_seconds": 3259,
+            },
+            "inferred_satisfaction": "positive",
+            "satisfaction_reason": "finished_watch",
+        }
+    )
+    assert compact["metadata"] == {"source_platform": "bilibili", "video_duration_seconds": 3259}
+    assert compact["inferred_satisfaction"] == "unknown"
+    assert compact["satisfaction_reason"] == "fallback"
+
+
 def test_compact_event_for_prompt_preserves_signal_strength() -> None:
     analyzer = PreferenceAnalyzer(registry=ContextOverflowOnceStructuredService())
 
@@ -2126,3 +2147,45 @@ class TestInitCognitionCandidatesSpreadAcrossChunks:
         insight_eras = {str(i["hypothesis"])[:2] for i in merged["insights"]}
 
         assert "早期" in insight_eras, f"最早期必须进入洞察草稿，实际只有 {sorted(insight_eras)}"
+
+
+@pytest.mark.asyncio
+async def test_ledger_history_does_not_regain_false_finish_on_compact_retry(tmp_path) -> None:
+    """SQLite returns JSON metadata, not the dict used by a fresh init."""
+    from openbiliclaw.storage.database import Database
+
+    db = Database(tmp_path / "old-history.db")
+    db.initialize()
+    try:
+        db.insert_event(
+            "view",
+            title="测试视频",
+            context="FORBIDDEN_CONTEXT",
+            metadata={
+                "source_platform": "bilibili",
+                "snapshot": True,
+                "view_at": 1700000000,
+                "watch_seconds": 3057,
+                "video_duration_seconds": 3259,
+            },
+        )
+        # Emulate an existing import whose satisfaction was stored before the fix.
+        db.conn.execute(
+            "UPDATE events SET inferred_satisfaction='positive', "
+            "satisfaction_reason='finished_watch'"
+        )
+        rows = db.query_events()
+        assert isinstance(rows[0]["metadata"], str)
+        service = RejectingContextStructuredService()
+        await PreferenceAnalyzer(service, max_prompt_chars=0).analyze_events(
+            events=rows, existing_preference={}, event_chunk_size=1
+        )
+        assert len(service.calls) == 2
+        for prompt in service.calls:
+            assert "测试视频" in prompt
+            assert "3057" not in prompt
+            assert "finished_watch" not in prompt
+            assert '"inferred_satisfaction": "unknown"' in prompt
+        assert db.query_events() == rows
+    finally:
+        db.close()

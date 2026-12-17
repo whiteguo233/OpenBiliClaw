@@ -5031,7 +5031,7 @@ def create_app(
         work. A longer queue head returns the established processing contract.
         """
         queue = _dialogue_settlement_queue()
-        job = queue.submit(kind, payload, completion=True)
+        job: DialogueJob | None = queue.submit(kind, payload, completion=True)
         if job is None or job.completion is None:
             raise HTTPException(status_code=503, detail="Dialogue settlement queue is paused.")
         try:

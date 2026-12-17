@@ -58,7 +58,7 @@ platform-scoped operations do not have to infer ownership from free-form JSON.
 """
 
 # [INPUT]: 各平台 producer 的行为字段与 canonical source registry
-# [OUTPUT]: build_event()、来源/满意度/上下文规范化函数
+# [OUTPUT]: build_event()、来源/播放位置/满意度/上下文规范化函数
 # [POS]: 事件层的统一语义边界，被 API、CLI、任务导入与 MemoryManager 共同消费
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -354,18 +354,10 @@ _QUICK_EXIT_MAX_SECONDS = 5
 # neutral.
 _CONTENT_DWELL_POSITIVE_MIN_SECONDS = 30
 
-# `view` rows (Bilibili history, account sync) report where the user stopped, so
-# completion is real evidence of interest — but a *low* completion is not
-# evidence of dislike: autoplay, misclicks, trailers and rewatches with reset
-# progress all look identical to a bounce. So this rule is positive-only; a
-# short watch stays `unknown` rather than becoming a negative exemplar.
-#
-# Calibrated 2026-07-27 on a real 500-row history (461 rows carried completion):
-# median completion 0.071, 32% under five seconds. >= 0.8 marks 7% (30 rows) as
-# deliberate finishes; 0.7 would mark 11% and 0.5 fully 19%, which is too loose
-# against that median. 0.8 also matches ProfileBuilder._history_weight's
-# existing "finished" bound, so the codebase keeps one definition of 看完了.
-# Recalibrate if the source of watch_seconds changes.
+# Only measured watch time supports a positive completion signal. The last
+# playback position can follow a seek. A short watch is ambiguous (autoplay,
+# misclicks, trailers), so it stays unknown. Keep the 80% threshold in sync
+# with ProfileBuilder._history_weight for measured views.
 _FINISHED_WATCH_MIN_RATIO = 0.8
 
 # Explicit engagement event types (no dwell needed to read intent).
@@ -450,7 +442,7 @@ def classify_event_satisfaction(event: dict[str, Any]) -> tuple[SatisfactionCate
         return _classify_click_dwell(event, metadata)
 
     if event_type == "view":
-        return _classify_view_completion(event, metadata)
+        return _classify_view_completion(normalize_history_view(event))
 
     if event_type in _PASSIVE_BROWSE_EVENT_TYPES:
         return ("neutral", "passive_browse")
@@ -495,9 +487,34 @@ def _classify_click_dwell(
     return ("neutral", "shallow_view")
 
 
+def normalize_history_view(event: dict[str, Any]) -> dict[str, Any]:
+    """Correct the old Bilibili history import shape without rewriting the ledger."""
+    metadata = event.get("metadata")
+    if not (
+        (event.get("event_type") or event.get("type")) == "view"
+        and isinstance(metadata, dict)
+        and (event.get("source_platform") or metadata.get("source_platform")) == SOURCE_BILIBILI
+        and metadata.get("snapshot") is True
+        and "view_at" in metadata
+        and "watch_seconds" in metadata
+        and "playback_position_seconds" not in metadata
+        and not metadata.get("dwell_source")
+        and "page_dwell_seconds" not in metadata
+    ):
+        return event
+
+    # Before the field split, init copied the playhead into watch_seconds
+    # and storage could persist a derived finished_watch alongside it.
+    metrics = dict(metadata)
+    metrics["playback_position_seconds"] = metrics.pop("watch_seconds")
+    corrected = {**event, "metadata": metrics}
+    if event.get("satisfaction_reason") == "finished_watch":
+        corrected.update(inferred_satisfaction="unknown", satisfaction_reason="fallback")
+    return corrected
+
+
 def _classify_view_completion(
     event: dict[str, Any],
-    metadata: dict[str, Any],
 ) -> tuple[SatisfactionCategory, str]:
     """Positive-only rule for history views: finishing something is evidence.
 
@@ -506,10 +523,8 @@ def _classify_view_completion(
     was before this rule existed. See ``_FINISHED_WATCH_MIN_RATIO`` for why a
     low completion is deliberately not treated as a negative signal.
     """
+    metadata = event.get("metadata") or {}
     watch_seconds = _read_dwell_field(event, metadata, "watch_seconds")
-    if watch_seconds is None:
-        # Raw Bilibili history rows call it ``progress``.
-        watch_seconds = _read_dwell_field(event, metadata, "progress")
     duration = _read_dwell_field(event, metadata, "video_duration_seconds")
     if duration is None:
         duration = _read_dwell_field(event, metadata, "duration")
