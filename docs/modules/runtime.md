@@ -809,6 +809,8 @@ producer **只 fetch，不写 `content_cache`、不同步调用 evaluator**。�
 真实站点请求由扩展在 `linux.do` task tab 以 `GET` + `credentials: include` 发起。生产 payload 的单请求超时默认且最多 30 秒；discovery 默认且最多 5 页，bootstrap 按每页 20 条和 limit 自动扩页（300 条为 15 页）且最多 15 页，输入列表最多 5 个、每分支最多 300 条、单响应最多 2 MiB，request interval 限 `0..30` 秒。content executor 的 120 秒 / 50 页 / 20 输入只是第二层绝对防御，合法后端任务不会触达。错误只回传 code/status/path；领取后的非法 payload 会立即终结为 `failed / invalid_task_payload`，不占满长 lease。bootstrap 部分 scope 失败时保留已采事件并终结为 `degraded`，不记为完整运行也不进入 6 小时复用；discovery 分页或多输入中途失败也保留已有 topic 并以 `degraded` 进入候选管线，零有效 item 才是 `failed`。`_t` 的布尔心跳和本 producer 正交，公开 discovery 不要求登录。详见 [Linux.do 来源文档](linuxdo.md)。
 ### V2EXDiscoveryProducer
 
+知乎、Reddit、GitHub、Bangumi 与 V2EX 一样在分支取得可信候选后立即提交；较慢分支失败或被取消不撤销已入池候选。需求补货的 B 站扩展兜底与主刷新仍在同一 B 站通道顺序执行，不必等其它生产器结束。补货波次继续 singleflight，已入池候选独立唤醒评估器。
+
 ```python
 from openbiliclaw.runtime.v2ex_producer import V2EXDiscoveryProducer
 

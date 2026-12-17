@@ -30,7 +30,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -295,7 +295,7 @@ from openbiliclaw.storage.database import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 
     from openbiliclaw.api.source_auth.contract import SourceAuthContract
     from openbiliclaw.api.source_auth.write import CredentialWriteOutcome
@@ -19923,7 +19923,7 @@ def create_app(
         _v2ex_snapshot_store = V2EXFavoriteSnapshotStore(ctx.database)
 
     @app.get("/api/sources/reddit/next-task")
-    def reddit_next_task(response: Any = None) -> Any:
+    def reddit_next_task(response: Any = None, discovery_lease: bool = False) -> Any:
         """Return the oldest pending Reddit task, or 204 if none."""
         from starlette.responses import Response
 
@@ -19935,7 +19935,9 @@ def create_app(
 
         if _reddit_task_queue is None:
             return Response(status_code=204)
-        task = _reddit_task_queue.next_pending(only_ids=_init_owned_ids_filter())
+        task = _reddit_task_queue.next_pending(
+            only_ids=_init_owned_ids_filter(), discovery_lease=discovery_lease
+        )
         if task is None:
             return Response(status_code=204)
 
@@ -19946,7 +19948,18 @@ def create_app(
             "id": task["id"],
             "type": task["type"],
             **payload,
+            **({"claim_token": task["claim_token"]} if task.get("claim_token") else {}),
         }
+
+    @contextmanager
+    def _map_discovery_claim_conflict() -> Iterator[None]:
+        """Keep a legacy result racing a newer lease at the HTTP conflict boundary."""
+        try:
+            yield
+        except PermissionError as exc:
+            if str(exc) != "task_claim_conflict":
+                raise
+            raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
 
     @app.post("/api/sources/reddit/task-result")
     async def reddit_task_result(payload: dict[str, Any]) -> dict[str, Any]:
@@ -19979,6 +19992,26 @@ def create_app(
             raise HTTPException(status_code=409, detail="task_result_conflict")
         task = _require_legacy_task(legacy_queue, task_id)
         task_type = str(task.get("type", "")).strip()
+        claim_token = str(payload.get("claim_token") or "")
+        if task_type != "bootstrap_events" and (task.get("claim_token") or claim_token):
+            if not claim_token:
+                raise HTTPException(status_code=409, detail="task_claim_conflict")
+            if status not in {"ok", "empty", "failed"}:
+                raise HTTPException(status_code=422, detail="invalid_task_status")
+            canonical: dict[str, Any] = {"items": items, "status": status}
+            if scope_counts is not None:
+                canonical["scope_counts"] = scope_counts
+            if debug is not None:
+                canonical["debug"] = debug
+            if status == "failed":
+                canonical["error"] = str(payload.get("error") or "")
+            try:
+                accepted = legacy_queue.finish_discovery_claim(
+                    task_id, claim_token, status, canonical
+                )
+            except (PermissionError, KeyError) as exc:
+                raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
+            return {"ok": True, "ignored": not accepted}
         if str(task.get("status", "")).strip() in {"completed", "failed"}:
             return {"ok": True, "ignored": True}
 
@@ -19996,6 +20029,7 @@ def create_app(
             staged_terminal_status,
         )
 
+        expected_legacy_claim = "" if task_type != "bootstrap_events" else None
         canonical_result = parse_task_result(task.get("result_json"))
         staged_status = staged_terminal_status(canonical_result)
         if staged_status or status in {"partial", "ok", "empty"}:
@@ -20005,21 +20039,25 @@ def create_app(
                 # changed retry fields are intentionally ignored.
                 canonical_result = parse_task_result(task.get("result_json"))
             elif is_final:
-                canonical_result = legacy_queue.stage_final_result(
-                    task_id,
-                    terminal_status=status,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                )
+                with _map_discovery_claim_conflict():
+                    canonical_result = legacy_queue.stage_final_result(
+                        task_id,
+                        terminal_status=status,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                    )
             else:
-                legacy_queue.merge_result(
-                    task_id,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                    complete=False,
-                )
+                with _map_discovery_claim_conflict():
+                    legacy_queue.merge_result(
+                        task_id,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                        complete=False,
+                    )
                 canonical_task = legacy_queue.get(task_id) or {}
                 canonical_result = parse_task_result(canonical_task.get("result_json"))
 
@@ -20055,13 +20093,18 @@ def create_app(
                 )
                 _mark_source_bootstrap_keys("reddit", accepted_keys)
             if is_final:
-                legacy_queue.complete_staged_result(task_id)
+                with _map_discovery_claim_conflict():
+                    legacy_queue.complete_staged_result(
+                        task_id, expected_claim_token=expected_legacy_claim
+                    )
         else:
-            legacy_queue.fail(
-                task_id,
-                error=str(payload.get("error", "") or ""),
-                debug=debug,
-            )
+            with _map_discovery_claim_conflict():
+                legacy_queue.fail(
+                    task_id,
+                    error=str(payload.get("error", "") or ""),
+                    debug=debug,
+                    expected_claim_token=expected_legacy_claim,
+                )
 
         return {"ok": True}
 
@@ -20364,7 +20407,7 @@ def create_app(
         return await _kick_source_task("v2ex")
 
     @app.get("/api/sources/zhihu/next-task")
-    def zhihu_next_task(response: Any = None) -> Any:
+    def zhihu_next_task(response: Any = None, discovery_lease: bool = False) -> Any:
         """Return the oldest pending Zhihu task, or 204 if none."""
         from starlette.responses import Response
 
@@ -20384,7 +20427,9 @@ def create_app(
 
         if _zhihu_task_queue is None:
             return Response(status_code=204)
-        task = _zhihu_task_queue.next_pending(only_ids=_init_owned_ids_filter())
+        task = _zhihu_task_queue.next_pending(
+            only_ids=_init_owned_ids_filter(), discovery_lease=discovery_lease
+        )
         if task is None:
             return Response(status_code=204)
 
@@ -20395,6 +20440,7 @@ def create_app(
             "id": task["id"],
             "type": task["type"],
             **payload,
+            **({"claim_token": task["claim_token"]} if task.get("claim_token") else {}),
         }
 
     @app.post("/api/sources/zhihu/task-result")
@@ -20428,6 +20474,26 @@ def create_app(
             raise HTTPException(status_code=409, detail="task_result_conflict")
         task = _require_legacy_task(legacy_queue, task_id)
         task_type = str(task.get("type", "")).strip() if task else ""
+        claim_token = str(payload.get("claim_token") or "")
+        if task_type != "bootstrap_events" and (task.get("claim_token") or claim_token):
+            if not claim_token:
+                raise HTTPException(status_code=409, detail="task_claim_conflict")
+            if status not in {"ok", "empty", "failed"}:
+                raise HTTPException(status_code=422, detail="invalid_task_status")
+            canonical: dict[str, Any] = {"items": items, "status": status}
+            if scope_counts is not None:
+                canonical["scope_counts"] = scope_counts
+            if debug is not None:
+                canonical["debug"] = debug
+            if status == "failed":
+                canonical["error"] = str(payload.get("error") or "")
+            try:
+                accepted = legacy_queue.finish_discovery_claim(
+                    task_id, claim_token, status, canonical
+                )
+            except (PermissionError, KeyError) as exc:
+                raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
+            return {"ok": True, "ignored": not accepted}
         if str(task.get("status", "")).strip() in {"completed", "failed"}:
             return {"ok": True, "ignored": True}
         task_payload: dict[str, Any] = {}
@@ -20444,6 +20510,7 @@ def create_app(
             staged_terminal_status,
         )
 
+        expected_legacy_claim = "" if task_type != "bootstrap_events" else None
         canonical_result = parse_task_result(task.get("result_json"))
         staged_status = staged_terminal_status(canonical_result)
 
@@ -20452,21 +20519,25 @@ def create_app(
             if staged_status:
                 canonical_result = parse_task_result(task.get("result_json"))
             elif is_final:
-                canonical_result = legacy_queue.stage_final_result(
-                    task_id,
-                    terminal_status=status,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                )
+                with _map_discovery_claim_conflict():
+                    canonical_result = legacy_queue.stage_final_result(
+                        task_id,
+                        terminal_status=status,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                    )
             else:
-                legacy_queue.merge_result(
-                    task_id,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                    complete=False,
-                )
+                with _map_discovery_claim_conflict():
+                    legacy_queue.merge_result(
+                        task_id,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                        complete=False,
+                    )
                 canonical_task = legacy_queue.get(task_id) or {}
                 canonical_result = parse_task_result(canonical_task.get("result_json"))
             canonical_items = [
@@ -20498,9 +20569,18 @@ def create_app(
                 )
                 _mark_source_bootstrap_keys("zhihu", accepted_keys)
             if is_final:
-                legacy_queue.complete_staged_result(task_id)
+                with _map_discovery_claim_conflict():
+                    legacy_queue.complete_staged_result(
+                        task_id, expected_claim_token=expected_legacy_claim
+                    )
         else:
-            legacy_queue.fail(task_id, error=str(payload.get("error", "") or ""), debug=debug)
+            with _map_discovery_claim_conflict():
+                legacy_queue.fail(
+                    task_id,
+                    error=str(payload.get("error", "") or ""),
+                    debug=debug,
+                    expected_claim_token=expected_legacy_claim,
+                )
 
         return {"ok": True}
 

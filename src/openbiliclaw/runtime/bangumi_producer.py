@@ -108,9 +108,53 @@ class BangumiDiscoveryProducer:
             return self._skip("mode_disabled")
         allocations = _allocate(requested_limit, modes)
         all_items: list[DiscoveredContent] = []
+        seen: set[str] = set()
         mode_results: dict[str, str] = {}
-        successful_runs: dict[str, tuple[int, str, str]] = {}
         errors: list[str] = []
+        successful = False
+        enqueued = 0
+
+        def handoff(mode: str, items: list[DiscoveredContent], reason: str, code: str) -> bool:
+            nonlocal enqueued, successful
+            unique = _dedupe_items(items)
+            selected: list[DiscoveredContent] = []
+            for item in unique:
+                if len(all_items) + len(selected) >= requested_limit:
+                    break
+                key = item.item_key or f"bangumi:{item.content_id or item.bvid}"
+                if key not in seen:
+                    selected.append(item)
+                    seen.add(key)
+            all_items.extend(selected)
+            retained = len(selected)
+            if self.candidate_pipeline is not None and selected:
+                try:
+                    retained = min(
+                        len(selected),
+                        max(
+                            0,
+                            int(
+                                self.candidate_pipeline.enqueue_candidates(
+                                    selected, source_context=BANGUMI_SOURCE_STRATEGIES[mode]
+                                )
+                            ),
+                        ),
+                    )
+                except Exception:
+                    logger.exception("bangumi candidate handoff failed: mode=%s", mode)
+                    retained = 0
+                    code = "candidate_enqueue_error"
+                    reason = "error"
+                    errors.append(code)
+                    mode_results[mode] = code
+                else:
+                    enqueued += retained
+            successful = True
+            self._record_run(
+                mode, units=retained, discovered=len(unique), reason=reason, error_code=code
+            )
+            return code != "candidate_enqueue_error"
+
         for mode in modes:
             branch_limit = min(
                 allocations[mode], self.remaining_budget(mode, per_run_budget=allocations[mode])
@@ -125,16 +169,16 @@ class BangumiDiscoveryProducer:
                     items = await self._run_browse(mode, branch_limit)
             except _PartialSearchError as partial:
                 partial_error = partial.error
-                unique_items = _dedupe_items(partial.items)
-                all_items.extend(unique_items)
                 mode_results[mode] = partial_error.code
                 errors.append(partial_error.code)
-                successful_runs[mode] = (len(unique_items), "partial", partial_error.code)
+                allow_next = handoff(mode, partial.items, "partial", partial_error.code)
                 if partial_error.code == "rate_limited":
                     self._set_cooldown(partial_error.retry_after_seconds or 300)
                     break
                 if partial_error.code == "unauthorized":
                     self._degrade_access_token()
+                if not allow_next:
+                    break
                 continue
             except BangumiAPIError as exc:
                 mode_results[mode] = exc.code
@@ -153,45 +197,20 @@ class BangumiDiscoveryProducer:
                 errors.append("error")
                 self._record_run(mode, units=0, discovered=0, reason="error", error_code="error")
                 continue
-            unique_items = _dedupe_items(items)
-            all_items.extend(unique_items)
-            reason = "ok" if unique_items else "empty"
+            reason = "ok" if items else "empty"
             mode_results[mode] = reason
-            successful_runs[mode] = (len(unique_items), reason, "")
+            if not handoff(mode, items, reason, ""):
+                break
 
-        # A token-bearing request that completed without a 401/403 proves the
-        # token still works — clear any stale rejection marker so the account
-        # re-arms. Only trust this when the client is still authenticated (a
-        # degraded/anonymous cycle proves nothing about the token).
         if (
             "unauthorized" not in errors
-            and successful_runs
+            and successful
             and bool(getattr(self.client, "has_access_token", False))
         ):
             self._clear_token_rejection()
 
-        items = _dedupe_items(all_items)[:requested_limit]
-        enqueued = 0
+        items = all_items
         source_counts = Counter(item.source_strategy for item in items)
-        for mode, (discovered, run_reason, error_code) in successful_runs.items():
-            self._record_run(
-                mode,
-                units=source_counts.get(BANGUMI_SOURCE_STRATEGIES[mode], 0),
-                discovered=discovered,
-                reason=run_reason,
-                error_code=error_code,
-            )
-        if self.candidate_pipeline is not None and items:
-            for strategy in BANGUMI_SOURCE_STRATEGIES.values():
-                grouped = [item for item in items if item.source_strategy == strategy]
-                if grouped:
-                    enqueued += int(
-                        self.candidate_pipeline.enqueue_candidates(
-                            grouped,
-                            source_context=strategy,
-                        )
-                    )
-
         if not items and errors:
             reason = "error"
         elif errors:

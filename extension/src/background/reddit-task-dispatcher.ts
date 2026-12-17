@@ -11,6 +11,7 @@ import { ASSET_PREFIX } from "../shared/asset-prefix.ts";
 import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "../shared/native-save.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
 import { createTaskTab } from "./task-tab.ts";
+import { createDiscoveryReceipt } from "./discovery-task-receipt.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const POLL_ALARM_NAME = "openbiliclaw-reddit-task-poll";
@@ -22,6 +23,8 @@ const CONTENT_SCRIPT_READY_TIMEOUT_MS = 8_000;
 
 export interface RedditLegacyTask {
   id: string;
+  claim_token?: string;
+  receiptUrl?: string;
   type: RedditTaskType;
   keywords?: string[];
   max_items_per_keyword?: number;
@@ -84,29 +87,41 @@ let taskInFlight = false;
 let taskTabId: number | null = null;
 let taskTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let messageRetryTimeoutId: ReturnType<typeof setTimeout> | null = null;
-let currentTask: RedditTask | null = null;
+let currentTask: RedditLegacyTask | null = null;
 
 async function fetchNextTask(): Promise<RedditTask | null> {
   try {
-    const resp = await authenticatedFetch(await apiUrl("/sources/reddit/next-task"));
+    const requestUrl = await apiUrl("/sources/reddit/next-task?discovery_lease=true");
+    const resp = await authenticatedFetch(requestUrl);
     if (resp.status === 204) return null;
     if (!resp.ok) return null;
     const payload: unknown = await resp.json();
-    return isValidRedditTask(payload) ? payload : null;
+    if (!isValidRedditTask(payload)) return null;
+    if (payload.type === "native_save") return payload;
+    return {
+      ...payload,
+      claim_token: typeof payload.claim_token === "string" ? payload.claim_token : undefined,
+      receiptUrl: requestUrl.replace(/next-task\?discovery_lease=true$/, "task-result"),
+    };
   } catch {
     return null;
   }
 }
 
-async function postTaskResult(result: RedditTaskResult): Promise<void> {
+const receipt = createDiscoveryReceipt("reddit");
+let transferInFlight = false;
+
+async function finishTask(result: RedditTaskResult): Promise<void> {
+  const task = currentTask;
+  if (!task || result.task_id !== task.id || transferInFlight) return;
+  transferInFlight = true;
+  let delivered = false;
   try {
-    await authenticatedFetch(await apiUrl("/sources/reddit/task-result"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(result),
-    });
-  } catch {
-    // Backend transient unavailability should not crash the service worker.
+    delivered = await receipt.deliver({ ...result }, task.claim_token, task.receiptUrl);
+  } finally {
+    transferInFlight = false;
+    if (currentTask === task) cleanupTask();
+    if (!delivered) schedulePoll();
   }
 }
 
@@ -142,19 +157,19 @@ function cleanupTask(): void {
   currentTask = null;
   taskInFlight = false;
   releaseDispatcherMutex("reddit");
+  if (pendingWake) schedulePoll(0);
 }
 
 function armTaskTimeout(task: RedditTask): void {
   if (task.type === "native_save") return;
   taskTimeoutId = setTimeout(async () => {
-    await postTaskResult({
+    await finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
       scope_counts: {},
       error: "task_timeout",
     });
-    cleanupTask();
   }, computeRedditTaskTimeoutMs(task));
 }
 
@@ -231,7 +246,7 @@ function sendExecuteMessage(task: RedditTask, startedAt: number = Date.now()): v
       scheduleExecuteMessageRetry(task, startedAt);
       return;
     }
-    void postTaskResult({
+    void finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
@@ -242,7 +257,7 @@ function sendExecuteMessage(task: RedditTask, startedAt: number = Date.now()): v
   });
 }
 
-export async function executeTask(task: RedditTask): Promise<void> {
+export async function executeTask(task: RedditTask, mutexAlreadyHeld = false): Promise<void> {
   if (task.type === "native_save") {
     if (taskInFlight) return;
     taskInFlight = true;
@@ -254,7 +269,7 @@ export async function executeTask(task: RedditTask): Promise<void> {
     return;
   }
   if (taskInFlight) return;
-  if (!tryAcquireDispatcherMutex("reddit")) return;
+  if (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("reddit")) return;
   taskInFlight = true;
   currentTask = task;
 
@@ -265,27 +280,25 @@ export async function executeTask(task: RedditTask): Promise<void> {
       active: shouldOpenRedditTaskActive(task),
     });
   } catch {
-    await postTaskResult({
+    await finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
       scope_counts: {},
       error: "tab_create_failed",
     });
-    cleanupTask();
     return;
   }
 
   taskTabId = tab.id ?? null;
   if (taskTabId === null) {
-    await postTaskResult({
+    await finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
       scope_counts: {},
       error: "tab_id_unknown",
     });
-    cleanupTask();
     return;
   }
 
@@ -293,18 +306,72 @@ export async function executeTask(task: RedditTask): Promise<void> {
   onTabReady(taskTabId, () => sendExecuteMessage(task), 12_000);
 }
 
-export async function handleRedditTaskResult(result: RedditTaskResult): Promise<void> {
-  if (!currentTask || result.task_id !== currentTask.id) return;
-  await postTaskResult(result);
-  cleanupTask();
+export async function handleRedditTaskResult(
+  result: RedditTaskResult,
+  senderTabId?: number | null,
+): Promise<void> {
+  if (senderTabId !== undefined && (senderTabId === null || senderTabId !== taskTabId)) return;
+  await finishTask(result);
+}
+
+let pendingWake = false;
+let pollInFlight = false;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryCount = 0;
+
+function schedulePoll(delay?: number): void {
+  if (retryTimer !== null) {
+    if (delay !== 0) return;
+    clearTimeout(retryTimer);
+  }
+  const seconds = Math.min(30, 2 ** Math.min(5, retryCount++));
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void pollNextTask().catch(() => schedulePoll());
+  }, delay ?? seconds * 1000);
 }
 
 async function pollNextTask(): Promise<void> {
-  await ensureNativeSaveTaskRecovery();
-  if (taskInFlight) return;
-  const task = await fetchNextTask();
-  if (!task) return;
-  await executeTask(task);
+  pendingWake = true;
+  if (pollInFlight || taskInFlight || transferInFlight) return;
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  pollInFlight = true;
+  pendingWake = false;
+  let acquired = false;
+  let transferred = false;
+  try {
+    await ensureNativeSaveTaskRecovery();
+    if (!await receipt.flush()) {
+      schedulePoll();
+      return;
+    }
+    if (!tryAcquireDispatcherMutex("reddit")) {
+      schedulePoll();
+      return;
+    }
+    acquired = true;
+    const task = await fetchNextTask();
+    if (!task) {
+      retryCount = 0;
+      return;
+    }
+    retryCount = 0;
+    if (task.type === "native_save") {
+      releaseDispatcherMutex("reddit");
+      acquired = false;
+      await executeTask(task);
+      return;
+    }
+    transferred = true;
+    await executeTask(task, true);
+  } finally {
+    if (acquired && !transferred) releaseDispatcherMutex("reddit");
+    pollInFlight = false;
+    if (pendingWake && !taskInFlight && retryTimer === null) schedulePoll(0);
+  }
 }
 
 export function startRedditTaskPolling(): void {

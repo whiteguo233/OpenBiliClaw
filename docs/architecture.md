@@ -315,6 +315,9 @@ background refresh → maintenance DB worker / isolated connection
 candidate raw-empty → quota-aware supply wave → under-share platform producers + Bili refresh
                     → inserted/enqueued progress → reset, or 30/60/120/300/600s backoff
 
+Zhihu / Reddit → shared browser slot → leased read-only result / ACK → per-branch pending_eval
+V2EX / GitHub / Bangumi / Weibo → per-branch pending_eval before slower sibling branches
+
 manual `discover --source douyin` → same Douyin producer as daemon
                                  → unified keyword lifecycle → plugin search/hot/feed
                                  → discovery_candidates(pending_eval)

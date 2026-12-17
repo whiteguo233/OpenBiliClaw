@@ -1,5 +1,7 @@
 # 后端 API
 
+知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展回执如果恰在落库前被新租约接手，数据库拒绝变更并同样返回 409。 如果旧扩展已经暂存首个终态、但在提交状态前中断，新扩展重领后使用新 token 原子完成该终态，保留旧的 canonical 内容。旧扩展、个人行为导入和 native save 保留既有契约。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |

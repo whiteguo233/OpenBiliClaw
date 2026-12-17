@@ -815,6 +815,8 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ + 各自 producer│ │ bounded task/result│  │ HTTP/浏览器 │    │
 │  └──────────────┘  └──────────────────┘  └─────────────┘    │
 │  ┌──────────────────────────────────────────────────────┐   │
+│  │ 知乎 / Reddit：共享执行槽 → 只读发现租约 / 回执 → 分支级待评估 │ │
+│  │ V2EX / GitHub / Bangumi / 微博：各分支完成后立即提交候选     │ │
 │  │ Web 抽取 → 完整 URL 身份 → 去重；原生平台 ID 保留           │ │
 │  │ GitHub/Instagram init → 所选 producer → 评估/文案 → 可用库存 │ │
 │  │ sources.platforms：十五来源 alias / strategy / URL host      │ │

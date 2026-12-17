@@ -27,33 +27,7 @@
 // .js→.ts paths. See dispatcher-mutex.ts for the rationale and
 // the canonical Single-File reference (kept as documentation, not
 // an actual import target).
-const _MUTEX_STALE_MS = 6 * 60 * 1000;
-function tryAcquireDispatcherMutex(label: string): boolean {
-  const g = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (g.__OBC_DISPATCHER_MUTEX_HOLDER__) {
-    if (Date.now() - (g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ ?? 0) > _MUTEX_STALE_MS) {
-      g.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    } else {
-      return false;
-    }
-  }
-  g.__OBC_DISPATCHER_MUTEX_HOLDER__ = label;
-  g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
-  return true;
-}
-function releaseDispatcherMutex(label: string): void {
-  const g = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (g.__OBC_DISPATCHER_MUTEX_HOLDER__ === label) {
-    g.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = undefined;
-  }
-}
+import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
 
 import { apiUrl } from "../shared/backend-endpoint.ts";
 import { authenticatedFetch } from "../shared/auth.ts";

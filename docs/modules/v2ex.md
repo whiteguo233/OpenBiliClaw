@@ -9,6 +9,7 @@ V2EX 已接入公开 discovery、可选 PAT、浏览器只读 bootstrap 和 guid
 - 公开取数使用匿名 JSON API、JSON Feed 和 RSS/XML Feed；
 - 可选 PAT 使用 Bearer 认证访问 API 2.0，并可通过 `/member` 做 live probe；
 - `search`、`node`、`tab`、`hot`、`latest` 五个分支统一转换为 `DiscoveredContent`，进入共享 `discovery_candidates` / evaluator / admission；
+- 每个分支完成归一化和增强即提交首批候选，不等待后续分支。优先选择尚未在候选池或内容缓存出现的 Topic，最终去重、准入和通知仍由共享管线负责。整轮同一 Node 最多 3 条、同一作者最多 2 条、所有降权 Node 合计最多 2 条；按尚未完成的分支数预留名额，例如两个分支竞争同一 Node 时先分 2 + 1，未使用的名额在收尾时按分支轮转回补；
 - 桌面 Web、移动 Web 推荐卡和插件 popup 推荐卡都识别 `v2ex:<topic_id>` 与无封面文字卡；
 - 扩展任务支持 `public_topics`、`public_replies`、`favorite_topics`、`favorite_nodes` 四个只读 scope，结果通过 staged task-result 进入统一事件入口；
 - Reply 按 Topic 聚合后生成 `discussion_reply`，不作为独立推荐项；初始化事件会投影到 `v2ex_node_affinity`，Node producer 可用真实 Node 偏好补充召回；
@@ -169,7 +170,7 @@ openbiliclaw init --yes-v2ex
 | `V2EXPage` | 统一的分页 / Feed 行容器 |
 | `V2EXAPIError` | `unauthorized`、`rate_limited`、`not_found`、`schema_changed` 等稳定错误 |
 | `v2ex_topic_to_content()` | 将 Topic 行映射到 `DiscoveredContent` |
-| `V2EXDiscoveryProducer` | 按来源开关、分支预算、节流和来源份额生产候选 |
+| `V2EXDiscoveryProducer` | 按来源开关、分支预算、节流和来源份额逐分支提交候选，整轮共享多样性上限 |
 | `V2EXTaskQueue` | 领取、合并、暂存和完成浏览器 bootstrap 任务 |
 | `V2EXFavoriteSnapshotStore` | 比较完整收藏快照并维护 crash-safe retraction / restore outbox |
 | `V2EXIdentityResolution` / `resolve_v2ex_identity_state()` | 无网络解析身份阶梯、冲突和私有 bootstrap 能力 |

@@ -98,9 +98,14 @@ class ZhihuDiscoveryProducer:
 
         requested_limit = max(1, int(limit or self.max_items_per_keyword))
         source_modes = _normalize_sources(self.sources)
+        valid_strategies = set(_ordered_strategies(source_modes))
         claimed: list[Any] = []
         keyword_ids: dict[str, int] = {}
         all_items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        source_counts: dict[str, int] = {}
+        branch_errors: dict[str, str] = {}
+        enqueued = 0
         enqueued_task_count = 0
         skipped_reasons: list[str] = []
         coordinator = self.keyword_fetch
@@ -166,42 +171,60 @@ class ZhihuDiscoveryProducer:
             enqueued_task_count += 1
             await self._kick_dispatcher()
             result = await self._wait_for_task(task_id)
-            items = [item for item in result.get("items", []) if isinstance(item, dict)]
-            all_items.extend(items)
+            outcome = str(result.get("_task_status", "completed"))
+            if outcome != "completed":
+                branch_errors[source] = str(result.get("error") or outcome)
+                if source == "search" and coordinator is not None:
+                    for item in claimed:
+                        coordinator.rollback(item)
+                continue
+            rows = [item for item in result.get("items", []) if isinstance(item, dict)]
+            all_items.extend(rows)
+            grouped: dict[str, list[Any]] = {}
+            for item in zhihu_discovery_items_to_contents(rows, source_keyword_ids=keyword_ids):
+                key = item.content_id or item.bvid
+                if key in seen or item.source_strategy not in valid_strategies:
+                    continue
+                seen.add(key)
+                grouped.setdefault(item.source_strategy, []).append(item)
+            try:
+                for strategy, batch in grouped.items():
+                    source_counts[strategy] = source_counts.get(strategy, 0) + len(batch)
+                    if self.candidate_pipeline is not None:
+                        enqueued += int(
+                            self.candidate_pipeline.enqueue_candidates(
+                                batch, source_context=strategy
+                            )
+                        )
+            except Exception:
+                logger.exception("zhihu candidate handoff failed: source=%s", source)
+                branch_errors[source] = "candidate_enqueue_error"
+                if source == "search" and coordinator is not None:
+                    for item in claimed:
+                        coordinator.rollback(item)
+                continue
 
             if source == "search" and coordinator is not None and claimed:
-                self._mark_search_keywords(coordinator, claimed, items)
+                self._mark_search_keywords(coordinator, claimed, rows)
 
         self._stamp_run(enqueued_task_count)
         if enqueued_task_count == 0:
             return self._skip(skipped_reasons[0] if skipped_reasons else "no_sources")
-
-        contents = zhihu_discovery_items_to_contents(all_items, source_keyword_ids=keyword_ids)
-        if not contents:
+        discovered = sum(source_counts.values())
+        if branch_errors:
+            reason = "partial" if discovered else next(iter(branch_errors.values()))
+        else:
+            reason = "ok" if discovered else "empty"
+        if reason == "empty":
             return {"discovered": 0, "reason": "empty"}
-
-        source_counts: dict[str, int] = {}
-        for content in contents:
-            source_counts[content.source_strategy] = (
-                source_counts.get(content.source_strategy, 0) + 1
-            )
         result_payload: dict[str, object] = {
-            "discovered": len(contents),
+            "discovered": discovered,
             "source_counts": source_counts,
-            "reason": "ok",
+            "reason": reason,
         }
+        if branch_errors:
+            result_payload["branch_errors"] = branch_errors
         if self.candidate_pipeline is not None:
-            enqueued = 0
-            for strategy in _ordered_strategies(source_modes):
-                grouped = [item for item in contents if item.source_strategy == strategy]
-                if not grouped:
-                    continue
-                enqueued += int(
-                    self.candidate_pipeline.enqueue_candidates(
-                        grouped,
-                        source_context=strategy,
-                    )
-                )
             result_payload["enqueued"] = enqueued
             if enqueued > 0 and not self.candidate_evaluation_owned_by_coordinator:
                 drain_result = await self.candidate_pipeline.drain_pending(
@@ -309,16 +332,18 @@ class ZhihuDiscoveryProducer:
             if status in {"completed", "failed"}:
                 break
             if asyncio.get_running_loop().time() >= deadline:
-                return {}
+                return {"_task_status": "timeout", "error": "extension_result_timeout"}
             await asyncio.sleep(max(0.01, float(self.poll_interval_seconds)))
 
-        if not task or str(task.get("status", "")) != "completed":
-            return {}
         try:
-            parsed = json.loads(str(task.get("result_json") or "{}"))
+            parsed = json.loads(str((task or {}).get("result_json") or "{}"))
         except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
+            return {"_task_status": "failed", "error": "invalid_task_result"}
+        if not isinstance(parsed, dict):
+            return {"_task_status": "failed", "error": "invalid_task_result"}
+        if status == "failed":
+            return {"_task_status": "failed", "error": str(parsed.get("error") or "failed")[:120]}
+        return {**parsed, "_task_status": "completed"}
 
     async def _kick_dispatcher(self) -> None:
         kick = self.kick or kick_zhihu_task_dispatcher

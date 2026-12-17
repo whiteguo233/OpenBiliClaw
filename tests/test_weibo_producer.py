@@ -869,3 +869,66 @@ def test_source_status_is_local_and_reports_latest_mode_runs(db: Database) -> No
         "detail": "微博使用匿名访客会话读取公开内容，无需账号登录。",
         "modes": {"search": {"reason": "ok", "error_code": ""}},
     }
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_search_handoff_precedes_creator_and_survives_interruption(
+    db: Database, cancelled: bool
+) -> None:
+    import asyncio
+    from contextlib import closing
+
+    from openbiliclaw.discovery.candidate_pipeline import DiscoveryCandidatePipeline
+
+    creator_started = asyncio.Event()
+    finish_creator = asyncio.Event()
+
+    class SlowCreator(_Client):
+        async def creator_posts(self, uid: str, *, page: int = 1, limit: int = 10) -> object:
+            assert uid == "11"
+            creator_started.set()
+            await finish_creator.wait()
+            return [_post("creator-qa", 11, "作者的新帖")]
+
+    producer = WeiboDiscoveryProducer(
+        database=db,
+        soul_engine=_Soul(),
+        client=SlowCreator(search_results={"机甲": [_post("read-qa", 11, "机甲素材")]}),
+        enabled=True,
+        source_modes=("search", "creator"),
+        keyword_fetch=_Keywords([ClaimedKeyword(id=7, keyword="机甲")]),
+        candidate_pipeline=DiscoveryCandidatePipeline(database=db, discovery_engine=None),
+        candidate_evaluation_owned_by_coordinator=True,
+    )
+
+    def received() -> list[tuple[str, str]]:
+        with closing(db.open_connection()) as reader:
+            return [
+                tuple(row)
+                for row in reader.execute(
+                    "SELECT source_strategy, status FROM discovery_candidates ORDER BY id"
+                ).fetchall()
+            ]
+
+    task = asyncio.create_task(producer.produce_if_due(limit=6))
+    try:
+        await asyncio.wait_for(creator_started.wait(), 2)
+        assert received() == [("weibo-search", "pending_eval")]
+        assert producer.consumed_today("search") == 1
+        if cancelled:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert received() == [("weibo-search", "pending_eval")]
+        else:
+            finish_creator.set()
+            result = await asyncio.wait_for(task, 2)
+            assert result["enqueued"] == 2
+            assert received() == [
+                ("weibo-search", "pending_eval"),
+                ("weibo-creator", "pending_eval"),
+            ]
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

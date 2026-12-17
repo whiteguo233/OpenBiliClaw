@@ -441,6 +441,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  & Probe Dialogue │   Memory Store    │  & Jev/LLM Eval   │ & Warm Reasons    │
 ├───────────────────┴───────────────────┴───────────────────┴───────────────────┤
 │  Blue Fish (opt-in): isolated previews · durable intents · no blind retries   │
+│  Zhihu / Reddit: browser slot → read-only lease / ACK → pending evaluation   │
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │

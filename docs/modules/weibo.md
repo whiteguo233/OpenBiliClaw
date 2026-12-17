@@ -48,6 +48,8 @@ Guided init (explicit 微博 opt-in)
 
 三个分支最终都只产出真实微博正文，分别标记为 `weibo-search`、`weibo-hot`、`weibo-creator`。producer 将它们按 strategy 分组调用 `DiscoveryCandidatePipeline.enqueue_candidates()`；API daemon 下评估由唯一的 `CandidateEvalCoordinator` 认领，手动 CLI 路径可立即 drain。微博 producer 不写自己的阈值；普通候选统一由 `discovery/admission.py` 的全局 policy floor（默认 `0.60`）裁决。
 
+已完成的微博分支逐批向共享候选池提交并记账，不等待后续作者支线；保留整轮去重和上限。作者支线仍依赖之前抓到的原始内容作为种子，搜索先入池不改变这个顺序。
+
 个人 bootstrap 由 `weibo_tasks` 持久化队列承载。扩展任务页先读取 `/api/config`，确认当前会话已登录并能解析 uid，再通过微博移动 H5 的同源只读接口读取收藏（`/api/container/getIndex?containerid=230259`）、关注（`/api/friendships/friends`）和 `@我的` / 评论（`/message/mentionsAt`、`/message/mentionsCmt`）；旧接口只作为兼容性候选，不会把 404 当成空数据。扩展只回传去 HTML 后的正文、作者、URL、时间和计数。API 在 staged final 前按 `weibo:<scope>:<item_id>` 去重，绑定首个确认账号，随后把收藏映射为 `favorite`、关注映射为 `follow`、mentions 映射为 `comment`，供本次画像分析和事件账本使用。账号切换必须先清理/重置旧 bootstrap 状态，不能把两个账号的事件混在一个画像里。
 
 ### search

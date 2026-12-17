@@ -125,6 +125,9 @@ class RedditDiscoveryProducer:
             return self._skip("budget_exhausted")
         all_items: list[dict[str, Any]] = []
         source_counts: Counter[str] = Counter()
+        published: set[tuple[str, str]] = set()
+        branch_errors: dict[str, str] = {}
+        enqueued = 0
         skipped_reasons: list[str] = []
         keyword_ids: dict[str, int] = {}
         claimed_keywords: list[Any] = []
@@ -196,11 +199,14 @@ class RedditDiscoveryProducer:
                         reason="ok",
                     )
                     source_remaining -= units_used
-                    source_counts[strategy] += len(contents)
                     all_items.extend(rows)
+                    accepted, retained = self._publish_branch(contents, strategy, published)
+                    source_counts[strategy] += accepted
+                    enqueued += retained
             except Exception as exc:
                 logger.warning("reddit producer strategy failed: source=%s error=%s", source, exc)
                 skipped_reasons.append("error")
+                branch_errors[source] = "error"
                 if source == "search" and claimed_keywords and self.keyword_fetch is not None:
                     self.keyword_fetch.mark_failed(claimed_keywords)
 
@@ -209,38 +215,12 @@ class RedditDiscoveryProducer:
             reason = skipped_reasons[0] if skipped_reasons else "empty"
             return {"discovered": 0, "reason": reason}
 
-        contents = []
-        for source in source_modes:
-            strategy = REDDIT_SOURCE_STRATEGIES[source]
-            rows = [row for row in all_items if row.get("source_strategy") == strategy]
-            contents.extend(
-                reddit_items_to_contents(rows, strategy=strategy, source_keyword_ids=keyword_ids)
-            )
-        if not contents:
-            return {"discovered": 0, "reason": "empty"}
-        if claimed_keywords and self.keyword_fetch is not None:
+        discovered = sum(source_counts.values())
+        if not discovered:
+            return {"discovered": 0, "reason": next(iter(branch_errors.values()), "empty")}
+        if claimed_keywords and self.keyword_fetch is not None and "search" not in branch_errors:
             self.keyword_fetch.mark_used(claimed_keywords)
-
-        payload: dict[str, object] = {
-            "discovered": len(contents),
-            "source_counts": dict(source_counts),
-            "reason": "ok",
-            "backend": backend,
-        }
-        if self.candidate_pipeline is not None:
-            enqueued = 0
-            for strategy in _ordered_strategies(source_modes):
-                grouped = [item for item in contents if item.source_strategy == strategy]
-                if not grouped:
-                    continue
-                enqueued += int(
-                    self.candidate_pipeline.enqueue_candidates(
-                        grouped,
-                        source_context=strategy,
-                    )
-                )
-            payload["enqueued"] = enqueued
-        return payload
+        return self._progress_result(discovered, source_counts, branch_errors, backend, enqueued)
 
     async def _produce_with_extension(self, *, limit: int | None = None) -> dict[str, object]:
         if self.task_queue is None:
@@ -266,6 +246,9 @@ class RedditDiscoveryProducer:
 
         all_items: list[dict[str, Any]] = []
         source_counts: Counter[str] = Counter()
+        published: set[tuple[str, str]] = set()
+        branch_errors: dict[str, str] = {}
+        enqueued = 0
         skipped_reasons: list[str] = []
         keyword_ids: dict[str, int] = {}
         claimed_keywords: list[Any] = []
@@ -325,9 +308,12 @@ class RedditDiscoveryProducer:
                 result = await self._wait_for_task(task_id)
                 task_status = str(result.get("_task_status", "completed"))
                 if task_status != "completed":
-                    skipped_reasons.append(str(result.get("error") or task_status or "failed"))
-                    if source == "search" and claimed_keywords and self.keyword_fetch is not None:
-                        self.keyword_fetch.mark_failed(claimed_keywords)
+                    code = str(result.get("error") or task_status or "failed")
+                    branch_errors[source] = code
+                    skipped_reasons.append(code)
+                    if source == "search" and self.keyword_fetch is not None:
+                        for item in claimed_keywords:
+                            self.keyword_fetch.rollback(item)
                     continue
 
                 rows = [item for item in result.get("items", []) if isinstance(item, dict)]
@@ -351,11 +337,14 @@ class RedditDiscoveryProducer:
                     discovered=len(contents),
                     reason="ok",
                 )
-                source_counts[strategy] += len(contents)
                 all_items.extend(rows)
+                accepted, retained = self._publish_branch(contents, strategy, published)
+                source_counts[strategy] += accepted
+                enqueued += retained
             except Exception as exc:
                 logger.warning("reddit extension strategy failed: source=%s error=%s", source, exc)
                 skipped_reasons.append("error")
+                branch_errors[source] = "error"
                 if source == "search" and claimed_keywords and self.keyword_fetch is not None:
                     self.keyword_fetch.mark_failed(claimed_keywords)
 
@@ -365,38 +354,54 @@ class RedditDiscoveryProducer:
         if not all_items:
             return {"discovered": 0, "reason": skipped_reasons[0] if skipped_reasons else "empty"}
 
-        contents = []
-        for source in source_modes:
-            strategy = REDDIT_SOURCE_STRATEGIES[source]
-            rows = [row for row in all_items if row.get("source_strategy") == strategy]
-            contents.extend(
-                reddit_items_to_contents(rows, strategy=strategy, source_keyword_ids=keyword_ids)
-            )
-        if not contents:
-            return {"discovered": 0, "reason": "empty"}
-        if claimed_keywords and self.keyword_fetch is not None:
+        discovered = sum(source_counts.values())
+        if not discovered:
+            return {"discovered": 0, "reason": next(iter(branch_errors.values()), "empty")}
+        if claimed_keywords and self.keyword_fetch is not None and "search" not in branch_errors:
             self.keyword_fetch.mark_used(claimed_keywords)
+        return self._progress_result(
+            discovered, source_counts, branch_errors, "extension", enqueued
+        )
 
-        payload_out: dict[str, object] = {
-            "discovered": len(contents),
-            "source_counts": dict(source_counts),
-            "reason": "ok",
-            "backend": "extension",
+    def _publish_branch(
+        self, contents: list[Any], strategy: str, published: set[tuple[str, str]]
+    ) -> tuple[int, int]:
+        batch = []
+        fresh: set[tuple[str, str]] = set()
+        for item in contents:
+            key = (strategy, item.content_id or item.bvid)
+            if key not in published and key not in fresh:
+                batch.append(item)
+                fresh.add(key)
+        retained = 0
+        if batch and self.candidate_pipeline is not None:
+            retained = int(
+                self.candidate_pipeline.enqueue_candidates(batch, source_context=strategy)
+            )
+        published.update(fresh)
+        return len(batch), retained
+
+    def _progress_result(
+        self,
+        discovered: int,
+        source_counts: Counter[str],
+        branch_errors: dict[str, str],
+        backend: str,
+        enqueued: int,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "discovered": discovered,
+            "source_counts": {
+                strategy: count for strategy, count in source_counts.items() if count
+            },
+            "reason": "partial" if branch_errors else "ok",
+            "backend": backend,
         }
         if self.candidate_pipeline is not None:
-            enqueued = 0
-            for strategy in _ordered_strategies(source_modes):
-                grouped = [item for item in contents if item.source_strategy == strategy]
-                if not grouped:
-                    continue
-                enqueued += int(
-                    self.candidate_pipeline.enqueue_candidates(
-                        grouped,
-                        source_context=strategy,
-                    )
-                )
-            payload_out["enqueued"] = enqueued
-        return payload_out
+            payload["enqueued"] = enqueued
+        if branch_errors:
+            payload["branch_errors"] = branch_errors
+        return payload
 
     def _inputs_for_source(
         self,
@@ -521,10 +526,13 @@ class RedditDiscoveryProducer:
             if status in {"completed", "failed"}:
                 break
             if asyncio.get_running_loop().time() >= deadline:
-                fail = getattr(self.task_queue, "fail", None)
-                if callable(fail):
-                    with suppress(Exception):
-                        fail(task_id, error="extension_result_timeout")
+                # A producer wait deadline does not revoke an active browser
+                # lease, or its delayed, fenced result would be silently lost.
+                if status != "in_progress":
+                    fail = getattr(self.task_queue, "fail", None)
+                    if callable(fail):
+                        with suppress(Exception):
+                            fail(task_id, error="extension_result_timeout")
                 return {"_task_status": "timeout", "error": "extension_result_timeout"}
             await asyncio.sleep(max(0.01, float(self.poll_interval_seconds)))
 

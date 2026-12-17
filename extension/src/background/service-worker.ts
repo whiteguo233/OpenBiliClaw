@@ -820,7 +820,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.action === "ZHIHU_TASK_RESULT") {
-    void handleZhihuTaskResult(message.data as ZhihuTaskResult)
+    void handleZhihuTaskResult(message.data as ZhihuTaskResult, sender.tab?.id ?? null)
       .then(() => {
         sendResponse({ ok: true });
       })
@@ -840,7 +840,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message.action === "REDDIT_TASK_RESULT") {
-    void handleRedditTaskResult(message.data as RedditTaskResult)
+    void handleRedditTaskResult(message.data as RedditTaskResult, sender.tab?.id ?? null)
       .then(() => {
         sendResponse({ ok: true });
       })

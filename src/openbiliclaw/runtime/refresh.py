@@ -2058,17 +2058,44 @@ class ContinuousRefreshController:
 
         async with self._candidate_supply_lock:
             await self.request_replenishment(reason=reason)
-            producer_results = await self._run_deficit_producers_once()
+
+            # Keep the two Bilibili paths ordered for the shared quota, but
+            # don't make that lane wait for a slow or unclaimed peer task.
+            async def bili_lane() -> tuple[dict[str, object], dict[str, object] | Exception]:
+                try:
+                    raw = await self._tick_bilibili_producer()
+                    fallback = (
+                        dict(raw)
+                        if isinstance(raw, Mapping)
+                        else {"source_family": "bilibili", "reason": "no_result"}
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Bilibili fallback candidate supply failed", exc_info=True)
+                    fallback = {"source_family": "bilibili", "reason": "error", "error": str(exc)}
+                try:
+                    return fallback, await self.refresh_if_needed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return fallback, exc
+
+            # TaskGroup owns cancellation; no detached/duplicate wave on a
+            # failed or cancelled supply job. Each platform retains its lock.
+            async with asyncio.TaskGroup() as group:
+                peers = group.create_task(self._run_deficit_producers_once(include_bilibili=False))
+                bili = group.create_task(bili_lane())
+            producer_results = peers.result()
+            fallback_result, refresh_or_error = bili.result()
+            producer_results["bilibili"] = fallback_result
             producer_progress = sum(
                 _producer_supply_progress_count(result) for result in producer_results.values()
             )
-            try:
-                refresh_result = await self.refresh_if_needed()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
+            if isinstance(refresh_or_error, Exception):
+                exc = refresh_or_error
                 if producer_progress <= 0:
-                    raise
+                    raise exc
                 logger.warning(
                     "candidate supply Bilibili refresh failed after other sources "
                     "made progress: %s",
@@ -2080,6 +2107,9 @@ class ContinuousRefreshController:
                     "reason": "refresh_failed_after_producer_progress",
                     "refresh_error": str(exc),
                 }
+
+            else:
+                refresh_result = refresh_or_error
 
             raw_refresh_progress = refresh_result.get("supply_inserted_count", 0)
             if isinstance(raw_refresh_progress, int | float | str):
@@ -2097,7 +2127,9 @@ class ContinuousRefreshController:
                 "supply_productive": supply_progress > 0,
             }
 
-    async def _run_deficit_producers_once(self) -> dict[str, dict[str, object]]:
+    async def _run_deficit_producers_once(
+        self, *, include_bilibili: bool = True
+    ) -> dict[str, dict[str, object]]:
         """Wake all platform producers once and retain per-source diagnostics."""
 
         tickers = {
@@ -2117,6 +2149,8 @@ class ContinuousRefreshController:
             "instagram": self._tick_instagram_producer,
             "github": self._tick_github_producer,
         }
+        if not include_bilibili:
+            tickers.pop("bilibili")
         raw_results = await asyncio.gather(
             *(ticker() for ticker in tickers.values()),
             return_exceptions=True,

@@ -178,119 +178,129 @@ class WeiboDiscoveryProducer:
 
         allocations = _allocate(requested_limit, modes)
         all_items: list[DiscoveredContent] = []
+        admitted: list[DiscoveredContent] = []
+        seen: set[str] = set()
         mode_results: dict[str, str] = {}
-        run_records: dict[str, tuple[int, str, str]] = {}
         errors: list[str] = []
-        search_claims: dict[int, Any] = {}
+        completed_modes = 0
+        enqueued = 0
+        productive_supply = 0
+        enqueue_error_code = ""
+
+        def publish(
+            mode: str,
+            fetched_items: list[DiscoveredContent],
+            claims: tuple[Any, ...],
+            reason: str,
+            code: str,
+        ) -> bool:
+            nonlocal enqueued, productive_supply, completed_modes, enqueue_error_code
+            unique = _dedupe_items(fetched_items)
+            all_items.extend(unique)
+            selected: list[DiscoveredContent] = []
+            for item in unique:
+                if len(admitted) + len(selected) >= requested_limit:
+                    break
+                key = item.item_key or f"weibo:{item.content_id or item.bvid}"
+                if key not in seen:
+                    seen.add(key)
+                    selected.append(item)
+            admitted.extend(selected)
+            outcome = self._enqueue_retained(selected)
+            enqueued += outcome.enqueued
+            productive_supply += sum(outcome.retained_counts.values())
+            retained = outcome.retained_counts.get(WEIBO_SOURCE_STRATEGIES[mode], 0)
+            self._finalize_search_claims(
+                {int(item.id): item for item in claims}, outcome.retained_keyword_ids
+            )
+            completed_modes += 1
+            if outcome.error is not None:
+                enqueue_error_code = "candidate_enqueue_error"
+                errors.append(enqueue_error_code)
+                code = enqueue_error_code
+                reason = "partial" if retained else "error"
+                mode_results[mode] = enqueue_error_code
+                logger.warning(
+                    "weibo producer candidate handoff failed: error_type=%s",
+                    type(outcome.error).__name__,
+                )
+            self.record_strategy_run(
+                mode,
+                units_used=retained,
+                discovered=len(unique),
+                reason=reason,
+                error_code=code,
+            )
+            return outcome.error is None
 
         # The fixed source order is load-bearing: creator consumes author ids
         # from search/hot posts fetched earlier in this same cycle.
-        for mode in modes:
-            allocation = int(allocations.get(mode, 0))
-            if allocation <= 0:
-                mode_results[mode] = "not_allocated"
-                continue
-            branch_limit = min(
-                allocation,
-                self.remaining_budget(mode, per_run_budget=allocation),
-            )
-            if branch_limit <= 0:
-                mode_results[mode] = "budget_exhausted"
-                continue
-
-            try:
-                if mode == "search":
-                    fetched = await self._run_search(profile, branch_limit)
-                elif mode == "hot":
-                    fetched = await self._run_hot(branch_limit)
-                else:
-                    fetched = await self._run_creator(all_items, branch_limit)
-            except _PartialModeError as partial:
-                code = _error_code(partial.error)
-                items = _dedupe_items(partial.items)
-                all_items.extend(items)
-                search_claims.update((int(item.id), item) for item in partial.search_claims)
-                mode_results[mode] = code
-                errors.append(code)
-                run_records[mode] = (len(items), "partial", code)
-                if self._persist_error_cooldown(partial.error):
-                    break
-                continue
-            except Exception as exc:
-                code = _error_code(exc)
-                logger.warning(
-                    "weibo producer branch failed: mode=%s code=%s",
-                    mode,
-                    code,
-                )
-                mode_results[mode] = code
-                errors.append(code)
-                self.record_strategy_run(
-                    mode,
-                    units_used=0,
-                    discovered=0,
-                    reason="error",
-                    error_code=code,
-                )
-                if self._persist_error_cooldown(exc):
-                    break
-                continue
-
-            if not fetched.attempted:
-                mode_results[mode] = fetched.skip_reason or f"no_{mode}_seeds"
-                continue
-            items = _dedupe_items(fetched.items)
-            all_items.extend(items)
-            search_claims.update((int(item.id), item) for item in fetched.search_claims)
-            reason = "ok" if items else "empty"
-            mode_results[mode] = reason
-            run_records[mode] = (len(items), reason, "")
-
-        items = _dedupe_items(all_items)[:requested_limit]
-        source_counts = Counter(item.source_strategy for item in items)
-
-        enqueue_outcome = self._enqueue_retained(items)
-        enqueued = enqueue_outcome.enqueued
-        retained_counts = enqueue_outcome.retained_counts
-        retained_keyword_ids = enqueue_outcome.retained_keyword_ids
-        self._finalize_search_claims(search_claims, retained_keyword_ids)
-
-        enqueue_error_code = ""
-        if enqueue_outcome.error is not None:
-            enqueue_error_code = "candidate_enqueue_error"
-            errors.append(enqueue_error_code)
-            logger.warning(
-                "weibo producer candidate handoff stopped after partial success: error_type=%s",
-                type(enqueue_outcome.error).__name__,
-            )
-            for mode, (discovered, _previous_reason, _previous_error) in tuple(run_records.items()):
-                strategy = WEIBO_SOURCE_STRATEGIES[mode]
-                if retained_counts.get(strategy, 0) >= source_counts.get(strategy, 0):
+        try:
+            for mode in modes:
+                allocation = int(allocations.get(mode, 0))
+                if allocation <= 0:
+                    mode_results[mode] = "not_allocated"
                     continue
-                accepted = retained_counts.get(strategy, 0)
-                run_records[mode] = (
-                    discovered,
-                    "partial" if accepted > 0 else "error",
-                    enqueue_error_code,
+                branch_limit = min(
+                    allocation,
+                    self.remaining_budget(mode, per_run_budget=allocation),
                 )
-                mode_results[mode] = enqueue_error_code
+                if branch_limit <= 0:
+                    mode_results[mode] = "budget_exhausted"
+                    continue
 
-        for mode, (discovered, run_reason, error_code) in run_records.items():
-            self.record_strategy_run(
-                mode,
-                units_used=retained_counts.get(WEIBO_SOURCE_STRATEGIES[mode], 0),
-                discovered=discovered,
-                reason=run_reason,
-                error_code=error_code,
-            )
-        productive_supply = sum(retained_counts.values())
-        self._stamp_run(productive_supply)
+                try:
+                    if mode == "search":
+                        fetched = await self._run_search(profile, branch_limit)
+                    elif mode == "hot":
+                        fetched = await self._run_hot(branch_limit)
+                    else:
+                        fetched = await self._run_creator(all_items, branch_limit)
+                except _PartialModeError as partial:
+                    code = _error_code(partial.error)
+                    mode_results[mode] = code
+                    errors.append(code)
+                    published = publish(mode, partial.items, partial.search_claims, "partial", code)
+                    if self._persist_error_cooldown(partial.error) or not published:
+                        break
+                    continue
+                except Exception as exc:
+                    code = _error_code(exc)
+                    logger.warning(
+                        "weibo producer branch failed: mode=%s code=%s",
+                        mode,
+                        code,
+                    )
+                    mode_results[mode] = code
+                    errors.append(code)
+                    self.record_strategy_run(
+                        mode,
+                        units_used=0,
+                        discovered=0,
+                        reason="error",
+                        error_code=code,
+                    )
+                    if self._persist_error_cooldown(exc):
+                        break
+                    continue
 
+                if not fetched.attempted:
+                    mode_results[mode] = fetched.skip_reason or f"no_{mode}_seeds"
+                    continue
+                reason = "ok" if fetched.items else "empty"
+                mode_results[mode] = reason
+                if not publish(mode, fetched.items, fetched.search_claims, reason, ""):
+                    break
+        finally:
+            self._stamp_run(productive_supply)
+
+        items = admitted
+        source_counts = Counter(item.source_strategy for item in items)
         reason = _overall_reason(items, errors, mode_results)
         if enqueue_error_code and enqueued <= 0:
             reason = "error"
         hot_rejected = any(value == "upstream_rejected" for value in mode_results.values())
-        ran = bool(run_records or errors or hot_rejected)
+        ran = bool(completed_modes or errors or hot_rejected)
         made_progress = productive_supply > 0
         if made_progress:
             self._clear_outcome_backoff()

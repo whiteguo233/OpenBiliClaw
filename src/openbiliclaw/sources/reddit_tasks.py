@@ -624,6 +624,9 @@ class RedditTaskQueue:
         if "claimed_at" not in columns:
             self._db.conn.execute("ALTER TABLE reddit_tasks ADD COLUMN claimed_at TIMESTAMP")
         self._db.conn.commit()
+        if "claim_token" not in columns:
+            self._db.conn.execute("ALTER TABLE reddit_tasks ADD COLUMN claim_token TEXT DEFAULT ''")
+            self._db.conn.commit()
 
     def enqueue_with_id(
         self,
@@ -673,7 +676,9 @@ class RedditTaskQueue:
             count += 1
         return count
 
-    def next_pending(self, only_ids: set[str] | None = None) -> dict[str, Any] | None:
+    def next_pending(
+        self, only_ids: set[str] | None = None, *, discovery_lease: bool = False
+    ) -> dict[str, Any] | None:
         stale_before = (datetime.now(UTC) - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
         # Staged results are logically terminal, but remain reclaimable until
         # durable event/state projections and the final status flip succeed.
@@ -697,9 +702,14 @@ class RedditTaskQueue:
                 return None
             task_id = str(row["id"])
             conn.execute(
-                "UPDATE reddit_tasks SET status = 'in_progress', claimed_at = CURRENT_TIMESTAMP "
-                "WHERE id = ?",
-                (task_id,),
+                "UPDATE reddit_tasks SET status = 'in_progress', "
+                "claimed_at = CURRENT_TIMESTAMP, claim_token = ? WHERE id = ?",
+                (
+                    uuid.uuid4().hex
+                    if discovery_lease and row["type"] != "bootstrap_events"
+                    else "",
+                    task_id,
+                ),
             )
             claimed = conn.execute("SELECT * FROM reddit_tasks WHERE id = ?", (task_id,)).fetchone()
             conn.commit()
@@ -783,6 +793,23 @@ class RedditTaskQueue:
         ).fetchone()
         return dict(row) if row else None
 
+    def finish_discovery_claim(
+        self, task_id: str, claim_token: str, status: str, result: dict[str, Any]
+    ) -> bool:
+        """Commit a read-only discovery receipt atomically under its claim token."""
+        from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
+
+        mutated, _ = mutate_unstaged_result(
+            self._db,
+            table="reddit_tasks",
+            task_id=task_id,
+            mutate=lambda _current: result,
+            terminal_status="failed" if status == "failed" else "completed",
+            expected_claim_token=claim_token,
+            finish_staged=True,
+        )
+        return mutated
+
     def merge_result(
         self,
         task_id: str,
@@ -791,6 +818,7 @@ class RedditTaskQueue:
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
         complete: bool = False,
+        expected_claim_token: str | None = None,
     ) -> list[dict[str, Any]]:
         from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
 
@@ -812,6 +840,7 @@ class RedditTaskQueue:
             task_id=task_id,
             mutate=mutate,
             terminal_status="completed" if complete else None,
+            expected_claim_token=expected_claim_token,
         )
         return added if mutated else []
 
@@ -823,6 +852,7 @@ class RedditTaskQueue:
         items: list[dict[str, Any]] | None = None,
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> dict[str, Any]:
         """Stage the immutable canonical result before downstream projection."""
         from openbiliclaw.sources.task_result_protocol import stage_terminal_result
@@ -841,14 +871,22 @@ class RedditTaskQueue:
             table="reddit_tasks",
             task_id=task_id,
             terminal_status=terminal_status,
+            expected_claim_token=expected_claim_token,
             merge=merge,
         )
 
-    def complete_staged_result(self, task_id: str) -> bool:
+    def complete_staged_result(
+        self, task_id: str, *, expected_claim_token: str | None = None
+    ) -> bool:
         """Mark a staged canonical result complete without replacing it."""
         from openbiliclaw.sources.task_result_protocol import complete_staged_result
 
-        return complete_staged_result(self._db, table="reddit_tasks", task_id=task_id)
+        return complete_staged_result(
+            self._db,
+            table="reddit_tasks",
+            task_id=task_id,
+            expected_claim_token=expected_claim_token,
+        )
 
     def fail(
         self,
@@ -856,6 +894,7 @@ class RedditTaskQueue:
         *,
         error: str = "",
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> bool:
         result_payload: dict[str, Any] = {"error": error}
         if debug is not None:
@@ -868,6 +907,7 @@ class RedditTaskQueue:
             task_id=task_id,
             mutate=lambda _current: result_payload,
             terminal_status="failed",
+            expected_claim_token=expected_claim_token,
         )
         return mutated
 
