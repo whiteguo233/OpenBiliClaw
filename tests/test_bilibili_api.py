@@ -16,6 +16,7 @@ from openbiliclaw.bilibili.api import (
     FavoriteFolder,
     FavoriteFolderWithItems,
     FollowingUser,
+    merge_special_following,
 )
 
 
@@ -830,6 +831,61 @@ async def test_get_following_parses_users() -> None:
         FollowingUser(mid=2, uname="bob", sign="tech", mtime=1746098997, special=False),
         FollowingUser(mid=3, uname="carol", sign="", mtime=0),
         FollowingUser(mid=4, uname="dave"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_get_special_following_reads_the_bare_array_group() -> None:
+    """``/x/relation/tag`` returns ``data`` as an array whose ``special`` is always 0."""
+    client = BilibiliAPIClient(cookie="SESSDATA=abc")
+    fake_http = RouteAsyncClient(
+        {
+            "/x/relation/tag": [
+                {
+                    "code": 0,
+                    "data": [
+                        {"mid": 7, "uname": "核心UP", "sign": "s", "special": 0},
+                        {"mid": 0, "uname": "坏数据"},
+                    ],
+                }
+            ],
+        }
+    )
+    client._client = fake_http
+
+    users = await client.get_special_following()
+
+    assert users == [FollowingUser(mid=7, uname="核心UP", sign="s", special=True)]
+    _url, params, _headers = fake_http.calls[0]
+    assert params is not None and params["tagid"] == -10
+
+
+@pytest.mark.asyncio
+async def test_get_special_following_treats_missing_group_as_empty() -> None:
+    client = BilibiliAPIClient(cookie="SESSDATA=abc")
+    client._client = RouteAsyncClient(
+        {"/x/relation/tag": [{"code": 22104, "message": "该分组不存在"}]}
+    )
+
+    assert await client.get_special_following() == []
+
+
+def test_merge_special_following_marks_present_and_appends_missing() -> None:
+    following = [
+        FollowingUser(mid=1, uname="新关注", mtime=1_790_000_000),
+        FollowingUser(mid=2, uname="老特别关注", mtime=1_500_000_000, special=False),
+    ]
+    special = [
+        FollowingUser(mid=2, uname="老特别关注", special=True),
+        FollowingUser(mid=3, uname="超出上限的特别关注", special=True),
+    ]
+
+    merged = merge_special_following(following, special)
+
+    assert [(user.mid, user.special, user.mtime) for user in merged] == [
+        (1, None, 1_790_000_000),
+        (2, True, 1_500_000_000),
+        (3, True, 0),
     ]
 
 

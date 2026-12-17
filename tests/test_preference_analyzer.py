@@ -2291,3 +2291,16 @@ async def test_init_undated_single_batch_becomes_background_not_a_fresh_interest
     )
     assert result["interests"] == []
     assert [row["name"] for row in result["archived_interests"]] == ["Old"]
+
+
+def test_favorite_up_users_put_the_latest_batch_first() -> None:
+    """Issue #369: related_chain seeds from the head; alphabetical let names win."""
+    analyzer = PreferenceAnalyzer(FakeStructuredService())
+
+    merged = analyzer.merge_preferences(
+        {"favorite_up_users": ["阿里巴巴", "Bob", "张三"]},
+        {"favorite_up_users": ["张三", "最新UP"]},
+        now=datetime(2026, 12, 1),
+    )
+
+    assert merged["favorite_up_users"] == ["张三", "最新UP", "阿里巴巴", "Bob"]

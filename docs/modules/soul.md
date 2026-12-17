@@ -663,7 +663,7 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
   - `first_seen` 保留最早值
   - `last_seen` 更新到现在
   - `weight` 取旧值和新值的较大者
-- `favorite_up_users` 走旧 ∪ 新集合并集累积，不会丢历史值（修正了此前「本批一旦提到任意创作者就整体替换历史列表」的 bug）
+- `favorite_up_users` 走旧 ∪ 新集合并集累积，不会丢历史值（修正了此前「本批一旦提到任意创作者就整体替换历史列表」的 bug）；顺序为本批在前、历史在后（去重保序），不再按名字字母排序——`related_chain` 取列表第一位做种子、记忆摘要取前 5 位，字母序会让名字排在前面的创作者长期占位（issue #369）
 - `disliked_topics` 走**近因有序并集**：本轮避雷项排在前，与历史去重后再截到 `_DISLIKED_TOPICS_STORE_CAP`（128）。每轮被重新标记的雷点会冒到前面，长期不再出现的雷点滑出尾部衰减掉。下游 prompt 上限（discovery + 推荐摘要）与存储上限同为 128，存进来的避雷项全部进 LLM 画像输入，不再有任何截断（近因并集修复前的存量条目仍是字典序，任何小于存储上限的截断都会按码点而非相关性丢雷点）
 - `style/context` 先继承默认值，再叠加旧状态，再叠加新状态
 

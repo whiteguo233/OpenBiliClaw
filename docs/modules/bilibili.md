@@ -2,7 +2,7 @@
 
 ## 关注列表来源元数据
 
-现有分页关注接口返回的明确特别关注标记（0/1）会保存在首次初始化或增量新增关注的事件中（`metadata.bilibili_special_follow`）；缺失或不可识别时保持未知。不改现有分页预算、排序、偏好权重或模型输入，不能保证包含预算之外的特别关注，也不会回填旧事件或把设为特别关注当作一次新关注。
+现有分页关注接口返回的明确特别关注标记（0/1）会保存在首次初始化或增量新增关注的事件中（`metadata.bilibili_special_follow`）；缺失或不可识别时保持未知。分页拉完后再读「特别关注」分组（`get_special_following`，`/x/relation/tag?tagid=-10`）并用 `merge_special_following` 并入：已在列表中的标记为特别关注，超出分页预算的早年特别关注追加到末尾（该接口不给关注时间，`mtime=0`，账号同步按存量 `snapshot` 写入，不当作今天的新关注）。分组读取失败只告警，不影响普通关注列表（issue #369）。不改现有分页预算、偏好权重或模型输入，也不会回填旧事件或把设为特别关注当作一次新关注。
 
 ## 聊天内容研究（PR #150）
 
@@ -147,6 +147,9 @@ await client.add_video_to_watch_later("BV1xx411c7mD")
 
 # 关注（mtime = 关注时间，epoch 秒；0 = 上游未返回）
 following = await client.get_following(page=1, page_size=50)  # list[FollowingUser]
+# 特别关注分组（/x/relation/tag?tagid=-10），并入按时间截断的关注列表
+special = await client.get_special_following()  # list[FollowingUser]，special=True、mtime=0
+following = merge_special_following(following, special)
 
 # 视频
 video = await client.get_video_info("BV1xx411c7mD")  # VideoInfo
@@ -226,6 +229,8 @@ BILI_EXTENSION_E2E=1 .venv/bin/pytest tests/test_bili_extension_browser_e2e.py -
 | `FavoriteFolder` | 收藏夹元数据（media_id, title, media_count） |
 | `FavoriteFolderWithItems` | 收藏夹 + 内容列表 + truncated 标记 |
 | `FollowingUser` | 关注用户（mid, uname, sign, mtime, special）；`mtime` 是 `/x/relation/followings` 返回的关注时间（epoch 秒），缺省为 0 表示上游没给——不拿抓取时刻顶替，否则一次同步会把整份关注列表写成同一秒；special 是三态布尔字段，缺失为 None |
+| `get_special_following(max_pages=5)` | 读取「特别关注」分组（`/x/relation/tag?tagid=-10`）。该接口 `data` 直接是数组、`special` 恒为 0、不带 `mtime`，因此成员一律标 `special=True` 且时间留空；错误码 `22104`（分组不存在）视为空列表 |
+| `merge_special_following(following, special)` | 把特别关注并入关注列表：已在列表里的标 `special=True` 并保留原 `mtime`，不在列表里的（关注数超过拉取上限时，多年前加入特别关注的 UP）追加到末尾；不在分组里的不改写为 `False`。init 与账号同步共用（issue #369） |
 | `CommentInfo` | 评论（mid, uname, message, like_count；`rpid` / `root` / `parent` 用于楼中楼回复，默认 0） |
 | `AuthStatus` | 认证状态（has_cookie, authenticated, username 等；`network_error=True` 表示校验死在传输层——代理 / 风控 / 超时——而非 Cookie 失效） |
 | `BilibiliAuthExpiredError` | 任意 `_get_json()` endpoint 返回 `-101` 时的专项异常，仍继承 `BilibiliAPIError` |

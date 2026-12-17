@@ -1442,7 +1442,9 @@ class PreferenceAnalyzer:
         # only mention a subset of UP users, so replacing with this batch's
         # list (the previous behaviour) silently dropped previously
         # confirmed creators whenever the batch named any creator at all.
-        favorite_up_users = sorted(set(old_up) | set(new_up))
+        # Recency-ordered, not alphabetical: related_chain seeds from the head
+        # of this list, and sorting by name let whoever sorts first win.
+        favorite_up_users = list(dict.fromkeys([*new_up, *old_up]))
         # Recency-ordered union: this round's avoid-topics go first so the
         # most-recently-reinforced survive the downstream top-N cut, and a
         # topic re-flagged each round keeps bubbling to the front. The old

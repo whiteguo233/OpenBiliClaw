@@ -2142,6 +2142,89 @@ async def test_account_sync_following_paginates_until_short_page() -> None:
     assert result["new_event_count"] == 230
 
 
+@dataclass
+class _SpecialGroupClient(_PaginatedClient):
+    special: list[FollowingUser] = field(default_factory=list)
+    special_exc: Exception | None = None
+
+    async def get_special_following(self) -> list[FollowingUser]:
+        if self.special_exc is not None:
+            raise self.special_exc
+        return list(self.special)
+
+
+@pytest.mark.asyncio
+async def test_account_sync_adds_special_follows_beyond_the_page_cap() -> None:
+    """Issue #369: an old 特别关注 outside the newest-first page cap must still sync."""
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    memory = _FakeMemoryManager()
+    client = _SpecialGroupClient(
+        following_pages=[_following_page([1, 2])],
+        special=[
+            FollowingUser(mid=2, uname="up-2", special=True),
+            FollowingUser(mid=999, uname="多年前的特别关注", special=True),
+        ],
+    )
+    service = AccountSyncService(
+        memory_manager=memory,
+        bilibili_client=client,
+        soul_engine=_FakeSoulEngine(),
+    )
+
+    await service.sync_now()
+
+    follows = {
+        e["metadata"]["up_mid"]: e["metadata"] for e in memory.events if e["event_type"] == "follow"
+    }
+    assert set(follows) == {1, 2, 999}
+    assert "bilibili_special_follow" not in follows[1]
+    assert follows[2]["bilibili_special_follow"] is True
+    assert follows[999]["bilibili_special_follow"] is True
+
+
+def test_undated_special_follow_is_inventory_not_a_new_follow() -> None:
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    service = AccountSyncService(
+        memory_manager=_FakeMemoryManager(),
+        bilibili_client=_SpecialGroupClient(following_pages=[]),
+        soul_engine=_FakeSoulEngine(),
+    )
+
+    group_only, dated, plain = service._following_events(
+        [
+            FollowingUser(mid=9, uname="老特别关注", special=True),
+            FollowingUser(mid=8, uname="新特别关注", mtime=1_790_000_000, special=True),
+            FollowingUser(mid=7, uname="普通关注"),
+        ]
+    )
+
+    assert group_only["metadata"]["snapshot"] is True
+    assert "snapshot" not in dated["metadata"]
+    assert "snapshot" not in plain["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_account_sync_keeps_following_when_special_group_fails() -> None:
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    memory = _FakeMemoryManager()
+    client = _SpecialGroupClient(
+        following_pages=[_following_page([1, 2])],
+        special_exc=RuntimeError("group boom"),
+    )
+    service = AccountSyncService(
+        memory_manager=memory,
+        bilibili_client=client,
+        soul_engine=_FakeSoulEngine(),
+    )
+
+    await service.sync_now()
+
+    assert len([e for e in memory.events if e["event_type"] == "follow"]) == 2
+
+
 @pytest.mark.asyncio
 async def test_account_sync_following_stops_at_max_pages() -> None:
     from openbiliclaw.runtime.account_sync import AccountSyncService
@@ -2668,3 +2751,27 @@ def test_special_follow_conflicting_duplicate_does_not_change_state() -> None:
         observed_at=now + timedelta(seconds=1),
     )
     assert state == expected
+
+
+@pytest.mark.asyncio
+async def test_special_follows_beyond_the_page_cap_reach_the_account_record(tmp_path) -> None:
+    """Issue #369: related_chain seeds from this record; capped pages missed old ones."""
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    class Client(_SpecialGroupClient):
+        following_owner_mid = "100"
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    client = Client(
+        following_pages=[[FollowingUser(11, "recent", special=False)]],
+        special=[FollowingUser(999, "多年前的特别关注", special=True)],
+    )
+
+    await AccountSyncService(memory, client, _FakeSoulEngine()).sync_now()
+
+    rows = memory.load_account_sync_state()["bilibili_special_follow_by_account"]["100"]
+    assert rows["11"]["special"] is False
+    assert rows["999"]["special"] is True
+    assert rows["999"]["name"] == "多年前的特别关注"

@@ -9596,36 +9596,58 @@ async def _fetch_bilibili_init_data(
     except Exception as exc:
         console.print(f"  [yellow]收藏夹拉取失败: {exc}[/yellow]")
 
-    follows: list[dict[str, Any]] = []
+    following_users: list[Any] = []
     try:
         page = 1
         page_size = 50
-        while len(follows) < follow_limit:
+        while len(following_users) < follow_limit:
             page_users = await client.get_following(page=page, page_size=page_size)
             if not page_users:
                 break
-            for user in page_users:
-                if len(follows) >= follow_limit:
-                    break
-                follow = {
-                    "name": getattr(user, "uname", str(user)),
-                    "sign": getattr(user, "sign", ""),
-                    # Real follow moment (epoch seconds). Guided init used
-                    # to keep only name + signature, so the whole following
-                    # list arrived undated and read as one day of activity.
-                    "mtime": int(getattr(user, "mtime", 0) or 0),
-                }
-                special = getattr(user, "special", None)
-                if isinstance(special, bool):
-                    follow["special"] = special
-                follows.append(follow)
+            following_users.extend(page_users[: follow_limit - len(following_users)])
             if len(page_users) < page_size:
                 break
             page += 1
     except Exception as exc:
         console.print(f"  [yellow]关注列表拉取失败: {exc}[/yellow]")
 
+    if follow_limit > 0:
+        following_users = await _with_bilibili_special_following(client, following_users)
+    follows: list[dict[str, Any]] = []
+    for user in following_users:
+        follow = {
+            "name": getattr(user, "uname", str(user)),
+            "sign": getattr(user, "sign", ""),
+            # Real follow moment (epoch seconds). Guided init used
+            # to keep only name + signature, so the whole following
+            # list arrived undated and read as one day of activity.
+            "mtime": int(getattr(user, "mtime", 0) or 0),
+        }
+        special = getattr(user, "special", None)
+        if isinstance(special, bool):
+            follow["special"] = special
+        follows.append(follow)
+
     return hist, favs, follows
+
+
+async def _with_bilibili_special_following(client: Any, following: list[Any]) -> list[Any]:
+    """Add the 特别关注 group to a capped following list (issue #369).
+
+    Best-effort: the capped list is still a usable import if the group cannot
+    be read, so a failure is reported and the list is returned unchanged.
+    """
+    from openbiliclaw.bilibili.api import merge_special_following
+
+    fetch = getattr(client, "get_special_following", None)
+    if fetch is None:
+        return following
+    try:
+        special = list(await fetch())
+    except Exception as exc:
+        console.print(f"  [yellow]特别关注分组拉取失败（不影响关注列表）: {exc}[/yellow]")
+        return following
+    return merge_special_following(following, special) if special else following
 
 
 async def _fetch_x_init_data(

@@ -18,6 +18,7 @@ from openbiliclaw.bilibili.api import (
     BilibiliAPIError,
     BilibiliAuthExpiredError,
     favorite_item_is_dead,
+    merge_special_following,
 )
 from openbiliclaw.llm.base import (
     classify_llm_failure_kind,
@@ -1823,6 +1824,9 @@ class AccountSyncService:
         page fetch raising, returns the users collected so far plus the
         exception so the caller can ingest the partial import *and* record the
         error (auth-expired precedence preserved upstream).
+
+        The 特别关注 group is then merged in, so a special follow older than the
+        page cap is still synced (issue #369).
         """
         collected: list[Any] = []
         page = 1
@@ -1840,7 +1844,23 @@ class AccountSyncService:
             if len(page_users) < self.following_page_size:
                 break
             page += 1
-        return collected, None
+        return await self._with_special_following(collected), None
+
+    async def _with_special_following(self, following: list[Any]) -> list[Any]:
+        """Merge the 特别关注 group into ``following``; best-effort.
+
+        A failure is logged and leaves the regular list untouched: the group is
+        a supplement, and an expired session already fails the main fetch.
+        """
+        fetch = getattr(self.bilibili_client, "get_special_following", None)
+        if fetch is None:
+            return following
+        try:
+            special = list(await fetch())
+        except Exception as exc:
+            logger.warning("bilibili special-follow group fetch failed: %s", exc)
+            return following
+        return merge_special_following(following, special) if special else following
 
     @staticmethod
     def _reconcile_special_follows(
@@ -1947,7 +1967,9 @@ class AccountSyncService:
             if mtime > 0:
                 metadata["mtime"] = mtime
                 metadata["timestamp"] = mtime
-            if snapshot:
+            # The 特别关注 group carries no follow time; a member first seen
+            # there on a later sync is existing inventory, not a follow made today.
+            if snapshot or (special is True and mtime <= 0):
                 metadata["snapshot"] = True
             events.append(
                 {

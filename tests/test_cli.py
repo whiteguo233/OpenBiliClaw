@@ -10262,6 +10262,53 @@ class TestInitSignalsAreDeduplicable:
 
         assert "timestamp" not in events[0]["metadata"]
 
+    @pytest.mark.asyncio
+    async def test_init_fetch_adds_special_follows_beyond_follow_limit(self) -> None:
+        """Issue #369: a capped newest-first list misses old 特别关注 creators."""
+        from openbiliclaw.bilibili.api import FollowingUser
+        from openbiliclaw.cli import _fetch_bilibili_init_data
+
+        class _Client:
+            async def get_user_history(self, max_items: int = 100) -> list[dict[str, object]]:
+                return []
+
+            async def get_following(self, *, page: int = 1, page_size: int = 50):
+                return [FollowingUser(mid=i, uname=f"up-{i}", mtime=1_790_000_000) for i in (1, 2)]
+
+            async def get_special_following(self) -> list[FollowingUser]:
+                return [FollowingUser(mid=9, uname="老特别关注", special=True)]
+
+        _hist, _favs, follows = await _fetch_bilibili_init_data(
+            _Client(), favorite_limit=0, follow_limit=2
+        )
+
+        assert [(f["name"], f.get("special")) for f in follows] == [
+            ("up-1", None),
+            ("up-2", None),
+            ("老特别关注", True),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_init_fetch_keeps_following_when_special_group_fails(self) -> None:
+        from openbiliclaw.bilibili.api import FollowingUser
+        from openbiliclaw.cli import _fetch_bilibili_init_data
+
+        class _Client:
+            async def get_user_history(self, max_items: int = 100) -> list[dict[str, object]]:
+                return []
+
+            async def get_following(self, *, page: int = 1, page_size: int = 50):
+                return [FollowingUser(mid=1, uname="up-1")]
+
+            async def get_special_following(self) -> list[FollowingUser]:
+                raise RuntimeError("group boom")
+
+        _hist, _favs, follows = await _fetch_bilibili_init_data(
+            _Client(), favorite_limit=0, follow_limit=5
+        )
+
+        assert [f["name"] for f in follows] == ["up-1"]
+
     def test_follow_time_window_renders_the_real_span(self) -> None:
         from openbiliclaw.cli import _follow_time_window
 

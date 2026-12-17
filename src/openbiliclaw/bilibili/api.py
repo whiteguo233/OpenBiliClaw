@@ -13,7 +13,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Literal, cast
 from urllib.parse import quote, urlencode, urlparse
 from xml.etree import ElementTree
@@ -216,6 +216,33 @@ def _following_special(value: object) -> bool | None:
     if isinstance(value, str) and value.strip() in ("0", "1"):
         return value.strip() == "1"
     return None
+
+
+def merge_special_following(
+    following: list[FollowingUser],
+    special: list[FollowingUser],
+) -> list[FollowingUser]:
+    """Mark special follows in ``following`` and append the ones it missed.
+
+    The following list is fetched newest first under a size cap, so a creator
+    put in 特别关注 years ago falls outside it on large accounts. Members found
+    only through the special group are appended (their follow time is unknown
+    there, so ``mtime`` stays 0); members already present keep their entry and
+    gain ``special=True``. Absence from the group is not written as ``False``.
+    """
+    special_mids = {user.mid for user in special if user.mid > 0}
+    merged = [
+        replace(user, special=True)
+        if user.mid in special_mids and user.special is not True
+        else user
+        for user in following
+    ]
+    present = {user.mid for user in merged}
+    for user in special:
+        if user.mid > 0 and user.mid not in present:
+            merged.append(replace(user, special=True))
+            present.add(user.mid)
+    return merged
 
 
 @dataclass
@@ -1637,6 +1664,46 @@ class BilibiliAPIClient:
             )
             for user in users
         ]
+
+    async def get_special_following(self, *, max_pages: int = 5) -> list[FollowingUser]:
+        """Get the authenticated user's 特别关注 group (``tagid=-10``).
+
+        Unlike ``/x/relation/followings``, this endpoint returns ``data`` as a
+        bare array, always reports ``special=0`` and carries no ``mtime``; every
+        member is marked special here and left undated. Error ``22104`` means
+        the account has no such group yet and reads as an empty list.
+        """
+        page_size = 50
+        members: list[FollowingUser] = []
+        for page in range(1, max(1, max_pages) + 1):
+            try:
+                data: Any = await self._get_json(
+                    "/x/relation/tag",
+                    params={"tagid": -10, "pn": page, "ps": page_size},
+                )
+            except BilibiliAPIError as exc:
+                if exc.code == 22104:
+                    return members
+                raise
+            if isinstance(data, list):
+                users = data
+            elif isinstance(data, dict):
+                users = _json_list(data.get("list"))
+            else:
+                users = []
+            members.extend(
+                FollowingUser(
+                    mid=_int_value(user.get("mid")),
+                    uname=str(user.get("uname", "")),
+                    sign=str(user.get("sign", "")),
+                    special=True,
+                )
+                for user in users
+                if isinstance(user, dict) and _int_value(user.get("mid")) > 0
+            )
+            if len(users) < page_size:
+                break
+        return members
 
     async def get_user_card(self, mid: int) -> dict[str, Any]:
         """Get an UP's public card plus the current user's follow state.
