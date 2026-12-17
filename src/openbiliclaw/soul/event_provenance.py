@@ -198,6 +198,8 @@ def apply_event_provenance(
     (``interaction_time`` / ``watched_at`` / ``view_at`` …) is promoted into
     ``metadata.timestamp``, so the prompt's "timestamp is the moment" contract
     holds for every source instead of silently treating those rows as undated.
+    An epoch ``timestamp`` (seconds or milliseconds) is rendered as ISO text: a
+    bare ``1611968119`` gives the model no sense of how many years ago it was.
     Rows with no interaction time are labelled ``time_quality="ingest"`` so the
     prompt rule "no timestamp means time unknown" has something to bind to.
     """
@@ -211,7 +213,8 @@ def apply_event_provenance(
         row.pop("created_at", None)
         source_epoch = _event_epoch(event)
         if source_epoch > 0:
-            if not metadata.get(TIMESTAMP_METADATA_KEY):
+            current = metadata.get(TIMESTAMP_METADATA_KEY)
+            if not current or (isinstance(current, int | float) and not isinstance(current, bool)):
                 # Promote the private key so the prompt sees one canonical time
                 # field regardless of which producer wrote the row.
                 metadata[TIMESTAMP_METADATA_KEY] = _epoch_to_iso(source_epoch)

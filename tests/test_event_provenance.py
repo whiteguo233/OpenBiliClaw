@@ -103,9 +103,30 @@ def test_source_timestamp_survives_and_is_marked_source() -> None:
 
     [projected] = apply_event_provenance([row])
 
-    assert projected["metadata"]["timestamp"] == 1_785_532_358
+    # Same moment, rendered as a date the model can place relative to today.
+    assert projected["metadata"]["timestamp"] == "2026-07-31T21:12:38+00:00"
     assert projected["metadata"]["time_quality"] == TIME_QUALITY_SOURCE
     assert "created_at" not in projected
+
+
+def test_epoch_millisecond_timestamp_is_rendered_as_iso_text() -> None:
+    row = {"event_type": "like", "title": "某视频", "metadata": {"timestamp": 1_785_532_358_000}}
+
+    [projected] = apply_event_provenance([row])
+
+    assert projected["metadata"]["timestamp"] == "2026-07-31T21:12:38+00:00"
+
+
+def test_iso_timestamp_text_is_left_untouched() -> None:
+    row = {
+        "event_type": "like",
+        "title": "某视频",
+        "metadata": {"timestamp": "2026-07-31T21:12:38Z"},
+    }
+
+    [projected] = apply_event_provenance([row])
+
+    assert projected["metadata"]["timestamp"] == "2026-07-31T21:12:38Z"
 
 
 def test_json_string_metadata_from_database_reads_is_parsed() -> None:
