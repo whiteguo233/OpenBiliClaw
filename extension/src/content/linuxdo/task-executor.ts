@@ -647,6 +647,11 @@ async function fetchLinuxdoJson(
       }
       throw new LinuxdoHttpError(0, "linuxdo_network_error", safePath);
     }
+    // A confirmed browser verification response is not a search result.
+    // Do not read or export the challenge document.
+    if (response.headers.get("cf-mitigated")?.trim().toLowerCase() === "challenge") {
+      throw new LinuxdoHttpError(response.status, "linuxdo_verification_required", safePath);
+    }
     const declaredLength = Number(response.headers.get("content-length"));
     if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
       throw new LinuxdoHttpError(response.status, "linuxdo_response_too_large", safePath);

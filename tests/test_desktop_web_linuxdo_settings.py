@@ -108,3 +108,11 @@ def test_linuxdo_saved_sync_uses_the_public_platform_label() -> None:
     saved = (ROOT / "src/openbiliclaw/web/js/views/saved.js").read_text(encoding="utf-8")
 
     assert 'linuxdo: "Linux.do"' in saved
+
+
+def test_linuxdo_empty_view_prefers_verified_source_issue_over_generic_empty_text() -> None:
+    js = (ROOT / "src/openbiliclaw/web/desktop/assets/js/app.js").read_text(encoding="utf-8")
+    assert 'activePlatform === "linuxdo" && !(activePlatformCount > 0)' in js
+    assert "runtime?.linuxdo_discovery_issue" in js
+    assert "? escapeHtml(linuxdoIssue)" in js
+    assert "请在扩展所在浏览器打开 Linux.do，按站点提示完成验证后重试" in js

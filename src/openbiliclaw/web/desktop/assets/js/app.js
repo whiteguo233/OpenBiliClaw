@@ -5321,6 +5321,13 @@ ${cardFeedbackBarHtml()}`;
             ? runtime.manual_refresh_message || "内容发现未完成，请检查来源连接后重试内容发现。"
             : runtime.discovery_failure_message
           : "";
+        const linuxdoIssue = activePlatform === "linuxdo" && !(activePlatformCount > 0)
+          ? ({
+            verification_required: "Linux.do 要求浏览器验证。请在扩展所在浏览器打开 Linux.do，按站点提示完成验证后重试。",
+            blocked: "Linux.do 请求被站点拦截。请在扩展所在浏览器确认站点可访问后重试。",
+            login_required: "Linux.do 需要登录。请在扩展所在浏览器登录后重试。",
+          })[runtime?.linuxdo_discovery_issue] || ""
+          : "";
         const platformMessage = activePlatform && !loadFailed
           ? activePlatformCount === null
             ? `${escapeHtml(platformName(activePlatform))}还没有装入推荐，可以点「加载更多推荐」试试。`
@@ -5330,6 +5337,8 @@ ${cardFeedbackBarHtml()}`;
           : "";
         const message = state.query.trim()
           ? `没有找到包含“${escapeHtml(state.query.trim())}”的推荐。`
+          : linuxdoIssue
+            ? escapeHtml(linuxdoIssue)
           : discoveryFailure
             ? escapeHtml(discoveryFailure)
           : platformMessage
@@ -9359,6 +9368,7 @@ ${cardFeedbackBarHtml()}`;
           : [],
         manual_refresh_state: manualRefreshState || "idle",
         manual_refresh_message: String(merged.manual_refresh_message || ""),
+        linuxdo_discovery_issue: String(merged.linuxdo_discovery_issue || ""),
         discovery_failure_message: Number(merged.pool_available_count) > 0 ? "" : String(merged.discovery_failure_message || ""),
         runtime_event_type: incomingType || String(merged.runtime_event_type || ""),
         last_account_sync_at: String(merged.last_account_sync_at ?? ""),
@@ -12525,6 +12535,9 @@ ${cardFeedbackBarHtml()}`;
         clearDesktopRuntimeRecovery();
       }
       applyRuntimeStatus({ ...event, live_summary: event.message || event.live_summary || event.type });
+      if (event.type === "linuxdo.discovery_status" && activePlatformSlug() === "linuxdo") {
+        renderVideos();
+      }
       // Credential sync changes the backend-owned source contract. Refresh it
       // immediately so the dashboard warning does not retain the pre-login
       // snapshot until settings is opened or the fallback poll runs.

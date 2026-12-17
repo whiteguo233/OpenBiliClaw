@@ -29,6 +29,7 @@ from openbiliclaw.runtime.image_cache import (
     select_prefetch_targets,
 )
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_BILIBILI as _KW_PLATFORM_BILIBILI
+from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
 from openbiliclaw.runtime.presence import (
     PresenceTracker,
     background_llm_work_allowed,
@@ -492,6 +493,7 @@ class ContinuousRefreshController:
     _refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _manual_refresh_state: str = "idle"
     _manual_refresh_message: str = ""
+    _linuxdo_discovery_issue: str = ""
     _manual_refresh_started_at: str = ""
     _manual_refresh_finished_at: str = ""
     _pending_replenishment_reasons: set[str] = field(default_factory=set, init=False)
@@ -854,6 +856,7 @@ class ContinuousRefreshController:
             "recent_pool_topics": self._list_state_value(state, "recent_pool_topics"),
             "manual_refresh_state": self._manual_refresh_state,
             "manual_refresh_message": self._manual_refresh_message,
+            "linuxdo_discovery_issue": self._linuxdo_discovery_issue,
             "discovery_failure_message": self._initial_discovery_failure_message(
                 pool_counts=pool_counts
             ),
@@ -2938,6 +2941,8 @@ class ContinuousRefreshController:
             )
             if _call_accepts_limit(produce_fn):
                 kwargs: dict[str, object] = {"limit": limit}
+                if isinstance(producer, LinuxdoDiscoveryProducer):
+                    kwargs["on_site_status"] = self._observe_linuxdo_site
                 if force:
                     kwargs["force"] = True
                 if defer_evaluation:
@@ -3026,10 +3031,29 @@ class ContinuousRefreshController:
     async def _tick_linuxdo_producer(self) -> dict[str, object]:
         """Invoke Linux.do discovery when its source-family quota has a deficit."""
 
-        return await self._tick_platform_producer(
+        result = await self._tick_platform_producer(
             source_family="linuxdo",
             producer=self.linuxdo_producer,
         )
+        reason = result.get("reason")
+        if reason in ("disabled", "not_configured"):
+            await self._observe_linuxdo_site("")
+        elif not isinstance(self.linuxdo_producer, LinuxdoDiscoveryProducer):
+            # Legacy producers expose an aggregate outcome only.
+            if reason in ("verification_required", "blocked", "login_required"):
+                await self._observe_linuxdo_site(str(reason))
+            elif reason in ("ok", "empty") and result.get("response_observed") is True:
+                await self._observe_linuxdo_site("")
+        return result
+
+    async def _observe_linuxdo_site(self, issue: str) -> None:
+        if issue == self._linuxdo_discovery_issue:
+            return
+        self._linuxdo_discovery_issue = issue
+        with suppress(Exception):
+            await self._publish_event(
+                {"type": "linuxdo.discovery_status", "linuxdo_discovery_issue": issue}
+            )
 
     async def _tick_v2ex_producer(self) -> dict[str, object]:
         """Invoke V2EX discovery when its source-family quota has a deficit."""

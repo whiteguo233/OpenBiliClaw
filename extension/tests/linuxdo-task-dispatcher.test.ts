@@ -247,6 +247,8 @@ test("polling never claims a Linux.do row while another source owns the task-tab
     assert.deepEqual(chromeMock.fetchCalls, []);
     assert.deepEqual(chromeMock.createdTabs, []);
   } finally {
+    releaseDispatcherMutex("reddit");
+    resetLinuxdoTaskRuntimeForTest();
     chromeMock.restore();
   }
 });
@@ -641,5 +643,112 @@ test("backend claim rejection stops exact-final retries and releases the runner"
   } finally {
     resetLinuxdoTaskRuntimeForTest();
     chromeMock.restore();
+  }
+});
+
+test("one wake while final POST awaits ACK runs exactly once after cleanup", async () => {
+  const mock = installChromeMock();
+  resetLinuxdoTaskRuntimeForTest();
+  const ack = Promise.withResolvers<Response>();
+  const posted = Promise.withResolvers<void>();
+  let polls = 0;
+  mock.fetchImpl = async (input) => {
+    if (String(input).endsWith("/task-result")) {
+      posted.resolve();
+      return ack.promise;
+    }
+    polls++;
+    return Response.json({ id: "second", claim_token: CLAIM_TOKEN, type: "feed" });
+  };
+  try {
+    await executeLinuxdoTask({ id: "first", claim_token: CLAIM_TOKEN, type: "hot" });
+    await flush();
+    const first = handleLinuxdoTaskResult({
+      task_id: "first", claim_token: CLAIM_TOKEN, status: "ok", items: [], scope_counts: {},
+    });
+    await posted.promise;
+    await Promise.all([pollLinuxdoTaskNow(), pollLinuxdoTaskNow()]);
+    assert.equal(polls, 0);
+    ack.resolve(Response.json({ ok: true }));
+    await first;
+    await flush();
+    await flush();
+    assert.equal(polls, 1);
+    assert.equal(mock.createdTabs.length, 2);
+    assert.equal(mock.removedTabs.length, 1);
+    const runner = mock.sessionStorage.openbiliclaw_linuxdo_task_runner as { task: LinuxdoTask };
+    assert.equal(runner.task.id, "second");
+  } finally {
+    resetLinuxdoTaskRuntimeForTest();
+    mock.restore();
+  }
+});
+
+test("a brief peer mutex collision coalesces wakes and never steals a running tab", async () => {
+  const mock = installChromeMock();
+  resetLinuxdoTaskRuntimeForTest();
+  const state = globalThis as typeof globalThis & {
+    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
+    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
+  };
+  let polls = 0;
+  mock.fetchImpl = async () => {
+    polls++;
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await ensureLinuxdoTaskRecovery();
+    state.__OBC_DISPATCHER_MUTEX_HOLDER__ = "reddit";
+    state.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
+    await Promise.all([pollLinuxdoTaskNow(), pollLinuxdoTaskNow()]);
+    assert.equal(polls, 0);
+    releaseDispatcherMutex("reddit");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(polls, 1);
+    assert.equal(mock.createdTabs.length, 0);
+  } finally {
+    resetLinuxdoTaskRuntimeForTest();
+    mock.restore();
+  }
+});
+
+test("a duplicate late terminal ACK cannot tear down a newly claimed runner", async () => {
+  const mock = installChromeMock();
+  resetLinuxdoTaskRuntimeForTest();
+  const late = Promise.withResolvers<Response>();
+  const posted = Promise.withResolvers<void>();
+  let posts = 0;
+  mock.fetchImpl = async (input) => {
+    if (!String(input).endsWith("/task-result")) {
+      return Response.json({ id: "new", claim_token: CLAIM_TOKEN, type: "feed" });
+    }
+    if (++posts === 1) {
+      posted.resolve();
+      return late.promise;
+    }
+    return Response.json({ ok: true });
+  };
+  try {
+    await executeLinuxdoTask({ id: "old", claim_token: CLAIM_TOKEN, type: "hot" });
+    await flush();
+    const result = {
+      task_id: "old", claim_token: CLAIM_TOKEN, status: "empty" as const, items: [], scope_counts: {},
+    };
+    const first = handleLinuxdoTaskResult(result);
+    await posted.promise;
+    await pollLinuxdoTaskNow();
+    await handleLinuxdoTaskResult(result);
+    await flush();
+    await flush();
+    assert.equal(mock.createdTabs.length, 2);
+    late.resolve(Response.json({ ok: true }));
+    await first;
+    await flush();
+    assert.equal(mock.removedTabs.length, 1);
+    const runner = mock.sessionStorage.openbiliclaw_linuxdo_task_runner as { task: LinuxdoTask };
+    assert.equal(runner.task.id, "new");
+  } finally {
+    resetLinuxdoTaskRuntimeForTest();
+    mock.restore();
   }
 });

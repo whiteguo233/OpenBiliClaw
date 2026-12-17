@@ -16833,7 +16833,12 @@ def _run_linuxdo_discovery(*, limit: int) -> None:
         "login_required": ("warning", "Linux.do 需要登录", "请在扩展所在浏览器登录后重试。"),
         "rate_limited": ("warning", "Linux.do 正在限流", "请等待冷却后重试。"),
         "timeout": ("warning", "Linux.do 扩展任务超时", "任务未在合法执行窗口内完成。"),
-        "blocked": ("warning", "Linux.do 请求被拦截", "请在真实浏览器中确认站点可访问。"),
+        "blocked": ("warning", "Linux.do 请求被拦截", "请在扩展所在浏览器确认站点可访问。"),
+        "verification_required": (
+            "warning",
+            "Linux.do 要求浏览器验证",
+            "请在扩展所在浏览器打开 Linux.do，按站点提示完成验证后重试。",
+        ),
         "failed": (
             "warning",
             "Linux.do discovery 执行失败",

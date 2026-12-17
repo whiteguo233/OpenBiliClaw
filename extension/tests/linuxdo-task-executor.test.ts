@@ -933,3 +933,34 @@ test("executor aborts a stalled request with a structured timeout", async () => 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("explicit browser verification is not an empty result or a retry", async () => {
+  const originalFetch = globalThis.fetch;
+  for (const status of [200, 403]) {
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      const response = new Response("not exposed", {
+        status,
+        headers: { "content-type": "text/html", "cf-mitigated": "challenge" },
+      });
+      response.text = async () => assert.fail("challenge body was read");
+      return response;
+    }) as typeof fetch;
+    try {
+      const result = await executeLinuxdoTask({
+        task_id: `verification-${status}`,
+        type: "search",
+        keywords: ["first", "second"],
+        request_interval_seconds: 0,
+      });
+      assert.equal(result.status, "failed");
+      assert.equal(result.error, "linuxdo_verification_required");
+      assert.equal(result.response_observed, false);
+      assert.deepEqual(result.items, []);
+      assert.equal(requests, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});

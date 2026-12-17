@@ -24,7 +24,9 @@ flowchart LR
     Tab -->|same-origin, credentials: include, GET only| JSON[Linux.do JSON endpoints]
     JSON --> Normalize[bounded topic normalization]
     Normalize -->|no cookie or raw response| Result[POST /api/sources/linuxdo/task-result]
-    Result -->|discovery| Pending[(discovery_candidates / pending_eval)]
+    Result -->|discovery terminal| Producer
+    Producer -->|reserved round-robin share| Pending[(discovery_candidates / pending_eval)]
+    Producer -->|observed site outcome| Status[linuxdo.discovery_status]
     Result -->|bootstrap| Events[(durable events)]
     Events --> Profile[ProfileUpdatePipeline]
     Pending --> Eval[shared evaluator / admission]
@@ -72,6 +74,12 @@ flowchart LR
 ```
 
 后端以 `topic_id` 为首选稳定身份，并兼容从 `content_id` 或 Linux.do topic URL 恢复 ID；canonical `content_id` 始终为 `topic:<id>`，`content_type` 始终为 `post`。`tags` 保持数组，`category` 是独立标量；上游实际提供时，`views` / `like_count` / `reply_count` 进入统一 engagement 字段，缺失时不伪造。真实 `/search.json` 和 `/topics/similar_to.json` 可能省略主题 OP、浏览量与主题总赞，匹配 post 的作者、点赞和时间又不能代表主题字段。正式 producer 因此给 search / related 下发全局 `max_items`，executor 只对最终保留的 topic ID 请求 `/t/<id>.json`，补齐主题作者、浏览、总赞和回复；详情失败会返回 degraded，绝不回退到回复字段或假 `0`。候选只写 `discovery_candidates`，由共享 evaluator 与来源配额决定是否入推荐池。
+
+### 按分支保存与验证恢复
+
+- 每个分支返回后，`produce_if_due` 按轮换顺序为未结束的分支预留轮次，把已确定的候选立即写入 `discovery_candidates`。例如总限额 5、顺序 hot → feed，hot 有 4 条时先写 3 条；feed 空、超时或本轮被正常取消时释放空位，再补第 4 条。同一 topic 不改归属，日额度按每个任务实际新增数累计，不重复扣减。进程硬退出只能保证已提交的份额。
+- 可选的 `on_site_status(issue)` 将每个分支的站点证据交给刷新控制器。只有观察到完整 scope 的正常 JSON（含有证据的空页）才清掉旧验证提示。未领取、限流和格式错误不证明恢复；新验证要求会重新提示并终止本轮。任务超时仍单独记为失败或降级。
+- 后端可能先保存终态并发出下一次唤醒，扩展才收到上次 ACK。扩展将忙时唤醒合并，释放任务及互斥锁后补查一次。若锁暂被其他平台占用，仅在 250、1000、4000 ms 后依次有限重试，长期占用仍依赖 alarm；不抢锁、不跳过人工验证。
 
 ## 三种 bootstrap scope
 
@@ -159,6 +167,8 @@ Linux.do 的 legacy `auth_required` 恒为 `false`，但 `auth.capabilities` 明
 设置页的“测试连接”会通过 runtime-stream 请求扩展重新上报布尔登录状态。这是浏览器心跳证据，不等同于后端持有或验证 Cookie；真正执行个人 bootstrap 时仍以 `/session/current.json` 的正面身份为准。
 
 ## 验证状态与已知限制
+
+本次恢复修复已用本机 HTTP、WebSocket、SQLite 与 TypeScript dispatcher/executor 验证：注入未领取与 ACK 延迟，并在不重载进程时连续跑两轮。Chrome API 与站点响应使用替身；`pending_eval` 不代表已通过模型评估。实站验收使用同一 Chrome 配置；如站点要求验证，由用户在浏览器按提示完成。关闭扩展调试窗口且不重载扩展，检查连续两轮领取、完成及推荐库存；Windows 不作为本轮上线门槛。
 
 2026-08-09 已用本机实际加载的 Chrome unpacked extension 和真实已登录 Linux.do 会话完成只读 E2E；2026-08-10 又对当前 worktree 做了隔离后端热加载复验：
 

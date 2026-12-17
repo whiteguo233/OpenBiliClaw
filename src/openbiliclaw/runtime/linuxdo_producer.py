@@ -16,7 +16,7 @@ import logging
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib import error, request
 
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_LINUXDO
@@ -34,6 +34,9 @@ from openbiliclaw.sources.linuxdo_tasks import (
     recent_linuxdo_creator_urls,
     recent_linuxdo_related_urls,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,7 @@ _TRANSIENT_RESULT_MARKERS = (
     "unavailable",
     "offline",
     "challenge",
+    "verification_required",
     "access_blocked",
     "response_too_large",
     "invalid_response",
@@ -65,6 +69,48 @@ _TRANSIENT_RESULT_MARKERS = (
     "login_required",
     "not_logged_in",
 )
+
+
+@dataclass
+class _CycleProjection:
+    """Reserve future round-robin turns, but durably enqueue known winners now."""
+
+    order: tuple[str, ...]
+    limit: int
+    task_queue: Any
+    pipeline: Any
+    rows: dict[str, list[Any]] = field(default_factory=dict)
+    task_ids: dict[str, str] = field(default_factory=dict)
+    owners: dict[str, str] = field(default_factory=dict)
+    charged: dict[str, int] = field(default_factory=dict)
+
+    def project(self, pending: tuple[str, ...] = ()) -> list[Any]:
+        # An outstanding source may still use every one of its turns. When it
+        # completes, times out or is skipped, redistribute only the spare slots.
+        retained = _round_robin_contents(
+            self.rows, self.order, self.limit, pending=pending, owners=self.owners
+        )
+        for source, task_id in self.task_ids.items():
+            strategy = LINUXDO_SOURCE_STRATEGIES[source]
+            fresh = [
+                item
+                for item in retained
+                if item.source_strategy == strategy and item.content_id not in self.owners
+            ]
+            if not fresh and source in self.charged:
+                continue
+            inserted = len(fresh)
+            if fresh and self.pipeline is not None:
+                inserted = int(self.pipeline.enqueue_candidates(fresh, source_context=strategy))
+            # Even a durable duplicate has consumed this cycle's selection,
+            # but only actual inserts count against this task's daily budget.
+            self.owners.update((item.content_id, source) for item in fresh)
+            self.charged[source] = self.charged.get(source, 0) + inserted
+            recorder = getattr(self.task_queue, "record_retained", None)
+            if callable(recorder):
+                with suppress(Exception):
+                    recorder(task_id, self.charged[source])
+        return retained
 
 
 @dataclass
@@ -95,7 +141,12 @@ class LinuxdoDiscoveryProducer:
     _last_run_at: datetime | None = field(default=None, init=False)
     _last_skip_reason: str = field(default="", init=False)
 
-    async def produce_if_due(self, *, limit: int | None = None) -> dict[str, object]:
+    async def produce_if_due(
+        self,
+        *,
+        limit: int | None = None,
+        on_site_status: Callable[[str], Awaitable[None]] | None = None,
+    ) -> dict[str, object]:
         """Run one discovery cycle when enabled, due and under pool quota."""
         if not self.enabled:
             return self._skip("disabled")
@@ -116,9 +167,12 @@ class LinuxdoDiscoveryProducer:
         source_modes = _normalize_sources(self.sources)
         coordinator = self.keyword_fetch
         all_items: list[dict[str, Any]] = []
-        branch_items: dict[str, list[dict[str, Any]]] = {}
-        branch_task_ids: dict[str, str] = {}
-        branch_budget_caps: dict[str, int | None] = {}
+        projection = _CycleProjection(
+            _rotated_source_order(source_modes, self._retention_cursor()),
+            requested_limit,
+            self.task_queue,
+            self.candidate_pipeline,
+        )
         keyword_ids: dict[str, int] = {}
         branch_errors: list[dict[str, str]] = []
         search_claimed: list[Any] = []
@@ -128,116 +182,138 @@ class LinuxdoDiscoveryProducer:
         executed_task_count = 0
         skipped_reasons: list[str] = []
 
-        for source in source_modes:
-            payload: dict[str, object] = {}
-            claimed: list[Any] = []
-            daily_budget = self._daily_budget_for(source)
-            remaining_budget = self._remaining_budget(source, daily_budget)
-            if remaining_budget == 0:
-                skipped_reasons.append("budget_exhausted")
-                continue
-            branch_budget_caps[source] = remaining_budget
+        interrupted: asyncio.CancelledError | None = None
+        try:
+            for index, source in enumerate(source_modes):
+                payload: dict[str, object] = {}
+                claimed: list[Any] = []
+                daily_budget = self._daily_budget_for(source)
+                remaining_budget = self._remaining_budget(source, daily_budget)
+                if remaining_budget == 0:
+                    skipped_reasons.append("budget_exhausted")
+                    continue
 
-            if source == "search":
-                seed_limit = max(1, int(self.max_seed_count))
-                if coordinator is not None and bool(
-                    getattr(coordinator, "should_claim", lambda: False)()
-                ):
-                    claimed = list(coordinator.claim(PLATFORM_LINUXDO, seed_limit))[:seed_limit]
-                    keywords = [
-                        str(item.keyword).strip() for item in claimed if str(item.keyword).strip()
-                    ]
-                    keyword_ids.update(
-                        {str(item.keyword).strip(): int(item.id) for item in claimed}
+                if source == "search":
+                    seed_limit = max(1, int(self.max_seed_count))
+                    if coordinator is not None and bool(
+                        getattr(coordinator, "should_claim", lambda: False)()
+                    ):
+                        claimed = list(coordinator.claim(PLATFORM_LINUXDO, seed_limit))[:seed_limit]
+                        keywords = [
+                            str(item.keyword).strip()
+                            for item in claimed
+                            if str(item.keyword).strip()
+                        ]
+                        keyword_ids.update(
+                            {str(item.keyword).strip(): int(item.id) for item in claimed}
+                        )
+                    else:
+                        keywords = _fallback_profile_keywords(profile, seed_limit)
+                    if not keywords:
+                        skipped_reasons.append("no_keywords")
+                        continue
+                    payload = {
+                        "keywords": keywords,
+                        "max_items_per_keyword": requested_limit,
+                        "max_items": requested_limit,
+                        "hydrate_topic_details": True,
+                    }
+                    if keyword_ids:
+                        payload["source_keyword_ids"] = {
+                            keyword: keyword_ids[keyword]
+                            for keyword in keywords
+                            if keyword in keyword_ids
+                        }
+                elif source in {"hot", "feed"}:
+                    payload = {"max_items": requested_limit}
+                elif source == "creator":
+                    creator_urls = await self._load_seed_values(self.creator_seed_loader)
+                    if not creator_urls:
+                        creator_urls = _same_run_creator_urls(all_items)
+                    if not creator_urls:
+                        skipped_reasons.append("no_creator_seeds")
+                        continue
+                    payload = {
+                        "creator_urls": creator_urls[: max(1, int(self.max_seed_count))],
+                        "max_items_per_creator": requested_limit,
+                    }
+                elif source == "related":
+                    related_urls = await self._load_seed_values(self.related_seed_loader)
+                    if not related_urls:
+                        related_urls = _same_run_related_urls(all_items)
+                    if not related_urls:
+                        skipped_reasons.append("no_related_seeds")
+                        continue
+                    payload = {
+                        "related_urls": related_urls[: max(1, int(self.max_seed_count))],
+                        "max_items_per_seed": requested_limit,
+                        "max_items": requested_limit,
+                        "hydrate_topic_details": True,
+                    }
+
+                if source in {"search", "hot", "feed", "creator"}:
+                    payload["cursor_contract"] = "page-offset-v1"
+                    payload["start_cursors"] = self._start_cursors(source, payload)
+
+                task_id = self._enqueue_task(source, payload, daily_budget=daily_budget)
+                if task_id is None:
+                    if source == "search" and coordinator is not None:
+                        self._rollback_claims(coordinator, claimed)
+                    skipped_reasons.append("budget_exhausted")
+                    continue
+
+                enqueued_task_count += 1
+                if source == "search":
+                    search_claimed = claimed
+                    # Interruption before a terminal result is not an empty search.
+                    search_task_result = {"_task_status": "timeout"}
+                await self._kick_dispatcher()
+                task_result = await self._wait_for_task(task_id)
+                if str(task_result.get("_last_status", "")).strip() == "in_progress" or str(
+                    task_result.get("_task_status", "")
+                ).strip() in {"completed", "failed"}:
+                    executed_task_count += 1
+                terminal_status = _task_terminal_status(task_result)
+                if terminal_status in {"failed", "degraded", "timeout"}:
+                    branch_errors.append(
+                        {
+                            "source": source,
+                            "status": terminal_status,
+                            "error": _task_result_error_summary(task_result),
+                        }
                     )
-                else:
-                    keywords = _fallback_profile_keywords(profile, seed_limit)
-                if not keywords:
-                    skipped_reasons.append("no_keywords")
-                    continue
-                payload = {
-                    "keywords": keywords,
-                    "max_items_per_keyword": requested_limit,
-                    "max_items": requested_limit,
-                    "hydrate_topic_details": True,
-                }
-                if keyword_ids:
-                    payload["source_keyword_ids"] = {
-                        keyword: keyword_ids[keyword]
-                        for keyword in keywords
-                        if keyword in keyword_ids
-                    }
-            elif source in {"hot", "feed"}:
-                payload = {"max_items": requested_limit}
-            elif source == "creator":
-                creator_urls = await self._load_seed_values(self.creator_seed_loader)
-                if not creator_urls:
-                    creator_urls = _same_run_creator_urls(all_items)
-                if not creator_urls:
-                    skipped_reasons.append("no_creator_seeds")
-                    continue
-                payload = {
-                    "creator_urls": creator_urls[: max(1, int(self.max_seed_count))],
-                    "max_items_per_creator": requested_limit,
-                }
-            elif source == "related":
-                related_urls = await self._load_seed_values(self.related_seed_loader)
-                if not related_urls:
-                    related_urls = _same_run_related_urls(all_items)
-                if not related_urls:
-                    skipped_reasons.append("no_related_seeds")
-                    continue
-                payload = {
-                    "related_urls": related_urls[: max(1, int(self.max_seed_count))],
-                    "max_items_per_seed": requested_limit,
-                    "max_items": requested_limit,
-                    "hydrate_topic_details": True,
-                }
-
-            if source in {"search", "hot", "feed", "creator"}:
-                payload["cursor_contract"] = "page-offset-v1"
-                payload["start_cursors"] = self._start_cursors(source, payload)
-
-            task_id = self._enqueue_task(source, payload, daily_budget=daily_budget)
-            if task_id is None:
-                if source == "search" and coordinator is not None:
-                    self._rollback_claims(coordinator, claimed)
-                skipped_reasons.append("budget_exhausted")
-                continue
-
-            enqueued_task_count += 1
-            branch_task_ids[source] = task_id
-            await self._kick_dispatcher()
-            task_result = await self._wait_for_task(task_id)
-            if str(task_result.get("_last_status", "")).strip() == "in_progress" or str(
-                task_result.get("_task_status", "")
-            ).strip() in {"completed", "failed"}:
-                executed_task_count += 1
-            terminal_status = _task_terminal_status(task_result)
-            if terminal_status in {"ok", "empty"}:
-                self._commit_page_cursors(source, payload, task_result)
-            if terminal_status in {"failed", "degraded", "timeout"}:
-                branch_errors.append(
-                    {
-                        "source": source,
-                        "status": terminal_status,
-                        "error": _task_result_error_summary(task_result),
-                    }
+                raw_items = task_result.get("items")
+                items = (
+                    [item for item in raw_items if isinstance(item, dict)]
+                    if isinstance(raw_items, list)
+                    else []
                 )
-            raw_items = task_result.get("items")
-            items = (
-                [item for item in raw_items if isinstance(item, dict)]
-                if isinstance(raw_items, list)
-                else []
-            )
-            all_items.extend(items)
-            branch_items[source] = items
-            if source == "search" and coordinator is not None and claimed:
-                search_claimed = list(claimed)
-                search_task_result = task_result
-                search_raw_items = items
+                all_items.extend(items)
+                rows = linuxdo_discovery_items_to_contents(items, source_keyword_ids=keyword_ids)
+                projection.rows[source] = (
+                    rows if remaining_budget is None else rows[:remaining_budget]
+                )
+                projection.task_ids[source] = task_id
+                projection.project(source_modes[index + 1 :])
+                if terminal_status in {"ok", "empty"}:
+                    self._commit_page_cursors(source, payload, task_result)
+                if source == "search" and coordinator is not None and claimed:
+                    search_task_result = task_result
+                    search_raw_items = items
+                observation = _site_observation(source, task_result, terminal_status)
+                if observation is not None and on_site_status is not None:
+                    await on_site_status(observation)
+                if observation == "verification_required":
+                    # No additional requests in this cycle while the site is
+                    # asking for manual verification. Preserve already-read rows.
+                    break
 
-        if enqueued_task_count == 0:
+        except asyncio.CancelledError as exc:
+            # The coordinator may stop while another task is pending. Finish
+            # projecting already completed branches without awaiting new I/O.
+            interrupted = exc
+
+        if interrupted is None and enqueued_task_count == 0:
             return self._skip(_aggregate_skip_reason(skipped_reasons))
 
         # A completed extension cycle must advance cadence even when every
@@ -245,25 +321,7 @@ class LinuxdoDiscoveryProducer:
         # loop immediately enqueues the same browser work again.
         if executed_task_count > 0:
             self._stamp_run(executed_task_count)
-        branch_contents: dict[str, list[Any]] = {}
-        for source in source_modes:
-            normalized = linuxdo_discovery_items_to_contents(
-                branch_items.get(source, []),
-                source_keyword_ids=keyword_ids,
-            )
-            cap = branch_budget_caps.get(source)
-            branch_contents[source] = normalized if cap is None else normalized[:cap]
-        retention_order = _rotated_source_order(source_modes, self._retention_cursor())
-        contents = _round_robin_contents(
-            branch_contents,
-            retention_order,
-            requested_limit,
-        )
-        retained_by_source: dict[str, int] = {}
-        for content in contents:
-            source = _strategy_source(content.source_strategy)
-            if source:
-                retained_by_source[source] = retained_by_source.get(source, 0) + 1
+        contents = projection.project()
         if contents:
             last_source = _strategy_source(contents[-1].source_strategy)
             setter = getattr(self.task_queue, "set_discovery_cursor", None)
@@ -288,8 +346,9 @@ class LinuxdoDiscoveryProducer:
                 search_raw_items,
                 search_task_result,
             )
+        if interrupted is not None:
+            raise interrupted
         if not contents:
-            self._record_retained_counts(branch_task_ids, {})
             if branch_errors:
                 return {
                     "discovered": 0,
@@ -310,49 +369,16 @@ class LinuxdoDiscoveryProducer:
         }
         if branch_errors:
             result_payload["branch_errors"] = branch_errors
-        charged_by_source = dict(retained_by_source)
         if self.candidate_pipeline is not None:
-            enqueued = 0
-            charged_by_source = {source: 0 for source in branch_task_ids}
-            for strategy in _ordered_strategies(source_modes):
-                grouped = [item for item in contents if item.source_strategy == strategy]
-                if not grouped:
-                    continue
-                inserted = int(
-                    self.candidate_pipeline.enqueue_candidates(
-                        grouped,
-                        source_context=strategy,
-                    )
-                )
-                enqueued += inserted
-                source = _strategy_source(strategy)
-                if source:
-                    charged_by_source[source] = charged_by_source.get(source, 0) + inserted
+            enqueued = sum(projection.charged.values())
             result_payload["enqueued"] = enqueued
-            self._record_retained_counts(branch_task_ids, charged_by_source)
             if enqueued > 0 and not self.candidate_evaluation_owned_by_coordinator:
                 drain_result = await self.candidate_pipeline.drain_pending(
                     profile=profile,
                     batch_size=requested_limit,
                 )
                 result_payload.update(drain_result)
-        else:
-            self._record_retained_counts(branch_task_ids, charged_by_source)
         return result_payload
-
-    def _record_retained_counts(
-        self,
-        task_ids: dict[str, str],
-        counts: dict[str, int],
-    ) -> None:
-        """Charge per-mode budgets only for candidates that survived final admission."""
-
-        recorder = getattr(self.task_queue, "record_retained", None)
-        if not callable(recorder):
-            return
-        for source, task_id in task_ids.items():
-            with suppress(Exception):
-                recorder(task_id, max(0, int(counts.get(source, 0))))
 
     def _enqueue_task(
         self,
@@ -701,6 +727,8 @@ def _task_terminal_status(result: dict[str, Any]) -> str:
 
 def _aggregate_branch_failure_reason(errors: list[dict[str, str]]) -> str:
     text = " ".join(f"{row.get('status', '')} {row.get('error', '')}" for row in errors).lower()
+    if "verification_required" in text:
+        return "verification_required"
     if "login_required" in text or "not_logged_in" in text:
         return "login_required"
     if "429" in text or "rate_limit" in text or "rate limit" in text:
@@ -758,14 +786,6 @@ def _normalize_sources(value: Any) -> tuple[str, ...]:
     return tuple(source for source in LINUXDO_SOURCE_ORDER if source in selected)
 
 
-def _ordered_strategies(sources: tuple[str, ...]) -> list[str]:
-    return [
-        LINUXDO_SOURCE_STRATEGIES[source]
-        for source in sources
-        if source in LINUXDO_SOURCE_STRATEGIES
-    ]
-
-
 def _cursor_inputs(source: str, payload: dict[str, object]) -> tuple[str, ...]:
     if source in {"hot", "feed"}:
         return ("default",)
@@ -796,30 +816,56 @@ def _round_robin_contents(
     branches: dict[str, list[Any]],
     sources: tuple[str, ...],
     limit: int,
+    *,
+    pending: tuple[str, ...],
+    owners: dict[str, str],
 ) -> list[Any]:
-    """Fairly retain candidates across branches with stable global dedupe."""
+    """Reserve one slot per outstanding source per pass; never reassign a durable topic."""
     retained: list[Any] = []
     seen: set[str] = set()
-    offsets = {source: 0 for source in sources}
-    while len(retained) < max(0, int(limit)):
-        progressed = False
+    streams = {source: iter(branches.get(source, [])) for source in sources}
+    remaining = limit
+    while remaining:
+        before = remaining
         for source in sources:
-            rows = branches.get(source, [])
-            while offsets[source] < len(rows):
-                candidate = rows[offsets[source]]
-                offsets[source] += 1
-                content_id = str(getattr(candidate, "content_id", "") or "").strip()
-                if not content_id or content_id in seen:
+            if not remaining:
+                break
+            if source in pending:
+                remaining -= 1
+                continue
+            for candidate in streams[source]:
+                key = candidate.content_id
+                if not key or key in seen or owners.get(key, source) != source:
                     continue
-                seen.add(content_id)
+                seen.add(key)
                 retained.append(candidate)
-                progressed = True
+                remaining -= 1
                 break
-            if len(retained) >= max(0, int(limit)):
-                break
-        if not progressed:
+        if before == remaining:
             break
     return retained
+
+
+def _site_observation(source: str, result: dict[str, Any], terminal: str) -> str | None:
+    """A queue timeout is not evidence about the site; a validated page is."""
+    if terminal in {"failed", "degraded"}:
+        issue = _aggregate_branch_failure_reason(
+            [{"status": terminal, "error": _task_result_error_summary(result)}]
+        )
+        if issue in {"verification_required", "blocked", "login_required"}:
+            return issue
+    if (
+        terminal in {"ok", "empty"}
+        and result.get("_task_status") == "completed"
+        and result.get("response_observed") is True
+        and isinstance(result.get("complete_scopes"), list)
+        and f"linuxdo_{source}" in result["complete_scopes"]
+        # The canonical merger omits "items" for a verified empty page.
+        and isinstance(result.get("items", []), list)
+        and bool(result.get("items")) == (terminal == "ok")
+    ):
+        return ""
+    return None
 
 
 def _aggregate_skip_reason(reasons: list[str]) -> str:
