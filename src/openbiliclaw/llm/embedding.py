@@ -1185,6 +1185,8 @@ class EmbeddingService:
         # cost. Default 2 keeps single-CPU bge-m3 healthy while still
         # using both cores for inference + tokenization.
         self._provider_semaphore = asyncio.Semaphore(max_concurrent_provider_calls)
+        # Coalesce identical final text in this service/model namespace only.
+        self._text_key_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self.multimodal_enabled = bool(multimodal_enabled)
         self.supports_image_embedding = self._detect_image_embedding_support()
 
@@ -1380,41 +1382,49 @@ class EmbeddingService:
 
     async def embed(self, text: str) -> list[float]:
         """Get embedding for text. Checks L1 → L2 → API."""
-        key = text.strip().lower()[:200]
+        return await self._embed_text_key(text.strip().lower()[:200])
+
+    async def _embed_text_key(self, key: str) -> list[float]:
         if not key:
             return []
-
-        # L1 / L2 cache lookup (also covers warming-side hits).
-        cached = self.lookup_cached(text)
+        cached = self._lookup_cache_key(key)
         if cached:
             return cached
         if self._embedding_breaker_open():
             return []
 
-        # L3: API call (throttled — see __init__ semaphore comment)
-        async with self._provider_semaphore:
-            try:
-                vector = await self._provider.embed(key, model=self._model)
-            except Exception:
-                self._register_embedding_failure()
-                return []
-
-        # Never cache an empty vector. Empty means the provider failed
-        # transparently (e.g. swallowed timeout) and returned ``[]``;
-        # caching that pins the text to "no embedding" forever even
-        # after the upstream issue is fixed. v0.3.31 had ~170 keys
-        # poisoned this way before this guard existed — top user
-        # interests like 游戏攻略 / 洛克王国 / 金铲铲之战 were affected
-        # and the cascade silently zero'd every embedding-derived
-        # similarity signal for the most relevant content. Treat empty as a
-        # breaker failure so repeated dead-end responses also cool down.
-        if not vector:
-            self._register_embedding_failure()
-            return []
-
-        self._register_embedding_success()
-        self._store_vector(key, vector)
-        return vector
+        prior = self._text_key_locks.get(key)
+        lock, waiters = prior if prior is not None else (asyncio.Lock(), 0)
+        self._text_key_locks[key] = (lock, waiters + 1)
+        try:
+            async with lock:
+                cached = self._lookup_cache_key(key)
+                if cached:
+                    return cached
+                async with self._provider_semaphore:
+                    # A warmer can fill the cache while this request waits.
+                    # Do not recheck the breaker: this caller was already
+                    # admitted, just as before per-key coalescing.
+                    cached = self._lookup_cache_key(key)
+                    if cached:
+                        return cached
+                    try:
+                        vector = await self._provider.embed(key, model=self._model)
+                    except Exception:
+                        self._register_embedding_failure()
+                        return []
+                    if not vector:
+                        self._register_embedding_failure()
+                        return []
+                    self._register_embedding_success()
+                    self._store_vector(key, vector)
+                    return vector
+        finally:
+            _, remaining = self._text_key_locks[key]
+            if remaining == 1:
+                del self._text_key_locks[key]
+            else:
+                self._text_key_locks[key] = (lock, remaining - 1)
 
     def lookup_cached_document(self, text: str) -> list[float]:
         """Look up a full document key without the normal 200-char cap.
@@ -1433,26 +1443,7 @@ class EmbeddingService:
         both the provider request and cache key.  Empty provider results are
         never cached, so a transient failure remains retryable.
         """
-        key = text.strip().lower()
-        if not key:
-            return []
-        cached = self.lookup_cached_document(text)
-        if cached:
-            return cached
-        if self._embedding_breaker_open():
-            return []
-        async with self._provider_semaphore:
-            try:
-                vector = await self._provider.embed(key, model=self._model)
-            except Exception:
-                self._register_embedding_failure()
-                return []
-        if not vector:
-            self._register_embedding_failure()
-            return []
-        self._register_embedding_success()
-        self._store_vector(key, vector)
-        return vector
+        return await self._embed_text_key(text.strip().lower())
 
     async def embed_image(
         self,
