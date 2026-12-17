@@ -2580,3 +2580,91 @@ async def test_paused_tick_without_auth_expired_does_not_probe() -> None:
 
     assert result["reason"] == "llm_paused"
     assert client.nav_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_special_follow_sync_keeps_state_when_pages_are_partial_or_unknown(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    class Client(_PaginatedClient):
+        following_owner_mid = "100"
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    soul = _FakeSoulEngine()
+    client = Client(
+        following_pages=[
+            [FollowingUser(11, "first", special=True)],
+            [FollowingUser(12, "second", special=True)],
+        ]
+    )
+    clock = datetime(2026, 12, 18, tzinfo=UTC)
+
+    class TimedService(AccountSyncService):
+        def _now(self):
+            return clock
+
+    service = TimedService(memory, client, soul, following_page_size=1)
+    await service.sync_now()
+    first = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert set(first["100"]) == {"11", "12"}
+    assert first["100"]["11"]["special"] is True
+    event_calls = len(soul.calls)
+
+    clock += timedelta(minutes=1)
+    client.following_pages = [[FollowingUser(11, "first", special=None)]]
+    client.fail_following_page = 2
+    assert (await service.sync_now())["new_event_count"] == 0
+    assert memory.load_account_sync_state()["bilibili_special_follow_by_account"] == first
+    assert len(soul.calls) == event_calls
+
+    clock += timedelta(minutes=1)
+    client.following_pages = [[FollowingUser(11, "first-new", special=False)]]
+    assert (await service.sync_now())["new_event_count"] == 0
+    second = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert second["100"]["11"]["special"] is False
+    assert second["100"]["11"]["name"] == "first-new"
+    assert second["100"]["12"] == first["100"]["12"]
+    assert len(soul.calls) == event_calls
+
+    clock -= timedelta(minutes=1)
+    client.following_pages = [[FollowingUser(11, "old name", special=True)]]
+    assert (await service.sync_now())["new_event_count"] == 0
+    assert memory.load_account_sync_state()["bilibili_special_follow_by_account"] == second
+
+    clock += timedelta(minutes=3)
+    assert (await service.sync_now())["new_event_count"] == 0
+    third = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert third["100"]["11"]["special"] is True
+    assert third["100"]["12"] == first["100"]["12"]
+
+    clock += timedelta(minutes=1)
+    client.following_owner_mid = "200"
+    assert (await service.sync_now())["new_event_count"] == 0
+    accounts = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert accounts["100"] == third["100"]
+    assert accounts["200"]["11"]["special"] is True
+    assert len(soul.calls) == event_calls
+
+
+def test_special_follow_conflicting_duplicate_does_not_change_state() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    now = datetime.now(UTC)
+    state: dict[str, object] = {}
+    AccountSyncService._reconcile_special_follows(
+        state, "100", [FollowingUser(11, "name", special=True)], observed_at=now
+    )
+    expected = state.copy()
+    AccountSyncService._reconcile_special_follows(
+        state,
+        "100",
+        [FollowingUser(11, "same", special=False), FollowingUser(11, "same", special=True)],
+        observed_at=now + timedelta(seconds=1),
+    )
+    assert state == expected

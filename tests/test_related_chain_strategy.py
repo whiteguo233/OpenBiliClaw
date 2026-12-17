@@ -598,3 +598,45 @@ def test_old_imported_favorites_do_not_seed_first_related_chain() -> None:
         memory_manager=memory,
     )
     assert [bvid for bvid, _ in strategy._event_seed_bvids_with_title()] == ["BVNEW", "BVLIVE"]
+
+
+@pytest.mark.asyncio
+async def test_special_creator_replaces_fallback_inside_budget_and_matches_owner_mid() -> None:
+    from openbiliclaw.discovery.strategies.related_chain import RelatedChainStrategy
+
+    class OwnerClient(FakeRelatedClient):
+        following_owner_mid = "100"
+
+    class OwnerMemory(FakeMemoryManager):
+        def load_account_sync_state(self) -> dict[str, object]:
+            return {
+                "bilibili_special_follow_by_account": {
+                    "100": {
+                        "10": {"name": "取消", "special": False},
+                        "11": {"name": "特别关注", "special": True},
+                    },
+                    "200": {"1": {"name": "另一个账号", "special": True}},
+                },
+            }
+
+    client = OwnerClient(
+        {},
+        search_results_by_query={
+            "特别关注": [
+                {"mid": "999", "bvid": "BVSAMENAME"},
+                {"mid": 11, "bvid": "BVMATCH"},
+                {"mid": 11, "bvid": "BVSECONDMATCH"},
+            ]
+        },
+    )
+    strategy = RelatedChainStrategy(
+        bilibili_client=client,
+        llm_service=FakeLLMService([]),
+        memory_manager=OwnerMemory(events=[]),
+        concurrency=DiscoveryConcurrencyController(search_budget_total=3),
+    )
+    assert await strategy._preference_seed_bvids(_build_profile()) == ["BVMATCH"]
+    assert client.search_calls == ["特别关注"]
+    client.following_owner_mid = ""
+    await strategy._preference_seed_bvids(_build_profile())
+    assert client.search_calls == ["特别关注", "纪录片"]

@@ -1533,3 +1533,20 @@ async def test_qr_poll_preserves_codes_and_only_returns_confirmed_cookies(code, 
         assert result["cookie"] == ("SESSDATA=fake-session" if code == 0 else "")
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_following_does_not_collect_for_a_mismatching_account() -> None:
+    from openbiliclaw.bilibili.api import BilibiliAuthExpiredError
+
+    client = BilibiliAPIClient(cookie="SESSDATA=abc; DedeUserID=41")
+    client._client = RouteAsyncClient(
+        {
+            "/x/web-interface/nav": [
+                {"code": 0, "data": {"isLogin": True, "uname": "alice", "mid": 42}}
+            ]
+        }
+    )
+    with pytest.raises(BilibiliAuthExpiredError):
+        await client.get_following()
+    assert len(client._client.calls) == 1

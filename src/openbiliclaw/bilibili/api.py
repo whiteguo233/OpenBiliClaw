@@ -1598,6 +1598,16 @@ class BilibiliAPIClient:
                 remaining_total -= len(limited_items)
         return aggregated
 
+    @property
+    def following_owner_mid(self) -> str:
+        """Cookie account hint; a following request also confirms it via nav."""
+        value = _cookie_value(self._cookie, "DedeUserID")
+        if not _cookie_value(self._cookie, "SESSDATA") or not (
+            value.isascii() and value.isdecimal() and 1 <= len(value) <= 20
+        ):
+            return ""
+        return str(int(value)) if int(value) > 0 else ""
+
     async def get_following(
         self,
         *,
@@ -1605,7 +1615,10 @@ class BilibiliAPIClient:
         page_size: int = 50,
     ) -> list[FollowingUser]:
         """Get the authenticated user's following list."""
+        owner_mid = self.following_owner_mid
         nav = await self.get_nav_info()
+        if owner_mid and (not nav.is_login or str(nav.mid) != owner_mid):
+            raise BilibiliAuthExpiredError("Bilibili following account identity changed")
         data = await self._get_json(
             "/x/relation/followings",
             params={"vmid": nav.mid, "pn": page, "ps": page_size},

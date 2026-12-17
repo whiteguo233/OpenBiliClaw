@@ -437,7 +437,18 @@ class AccountSyncService:
         # so follows past position 100 finally sync. On a mid-loop page failure
         # the pages fetched so far are still ingested; the ``following_mids``
         # set-diff makes the next sync re-cover anything missed.
+        following_owner = getattr(self.bilibili_client, "following_owner_mid", "")
+        observed_at = self._now()
         following, following_error = await self._collect_following()
+        if (
+            isinstance(following_owner, str)
+            and following_owner
+            and following_owner == getattr(self.bilibili_client, "following_owner_mid", "")
+            and not isinstance(following_error, BilibiliAuthExpiredError)
+        ):
+            self._reconcile_special_follows(
+                state, following_owner, following, observed_at=observed_at
+            )
         current_signature = self._following_signature(following)
         previous_signature = str(state.get("following_signature", ""))
         previous_mids = self._following_mids_from_state(state)
@@ -1830,6 +1841,51 @@ class AccountSyncService:
                 break
             page += 1
         return collected, None
+
+    @staticmethod
+    def _reconcile_special_follows(
+        state: dict[str, object],
+        owner_mid: str,
+        following: list[Any],
+        *,
+        observed_at: datetime,
+    ) -> None:
+        """Update explicit rows only, including pages preceding a fetch error."""
+        raw_accounts = state.get("bilibili_special_follow_by_account")
+        accounts = dict(raw_accounts) if isinstance(raw_accounts, dict) else {}
+        raw_rows = accounts.get(owner_mid)
+        rows = dict(raw_rows) if isinstance(raw_rows, dict) else {}
+        # Page movement may duplicate a MID. Contradictory rows in the same
+        # snapshot are not authoritative and must not toggle the stored state.
+        observed: dict[str, tuple[bool, str]] = {}
+        conflicts: set[str] = set()
+        for user in following:
+            mid = getattr(user, "mid", None)
+            special = getattr(user, "special", None)
+            if type(mid) is not int or mid <= 0 or not isinstance(special, bool):
+                continue
+            key = str(mid)
+            previous = observed.get(key)
+            if previous is not None and previous[0] != special:
+                conflicts.add(key)
+            name = str(getattr(user, "uname", "") or "").strip()[:100]
+            observed[key] = (special, name or (previous[1] if previous else ""))
+
+        stamp = int(observed_at.timestamp() * 1_000_000)
+        for mid, (special, name) in observed.items():
+            if mid in conflicts:
+                continue
+            row = rows.get(mid)
+            if isinstance(row, dict):
+                previous_stamp = row.get("observed_at_us")
+                if type(previous_stamp) is int and previous_stamp >= stamp:
+                    continue
+                if not name and isinstance(row.get("name"), str):
+                    name = row["name"]
+            rows[mid] = {"special": special, "name": name, "observed_at_us": stamp}
+        if rows:
+            accounts[owner_mid] = rows
+            state["bilibili_special_follow_by_account"] = accounts
 
     def _following_signature(self, following: list[Any]) -> str:
         return ",".join(self._following_mids(following))

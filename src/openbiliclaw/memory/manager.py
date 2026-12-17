@@ -441,6 +441,7 @@ class MemoryManager:
             "last_following_sync_at": "",
             "following_signature": "",
             "following_mids": [],
+            "bilibili_special_follow_by_account": {},
             "last_account_sync_at": "",
             "last_sync_error": "",
             "last_sync_error_kind": "",
@@ -464,6 +465,11 @@ class MemoryManager:
             "last_following_sync_at": str(loaded.get("last_following_sync_at", "")),
             "following_signature": str(loaded.get("following_signature", "")),
             "following_mids": self._as_str_list(loaded.get("following_mids", [])),
+            "bilibili_special_follow_by_account": (
+                loaded["bilibili_special_follow_by_account"]
+                if isinstance(loaded.get("bilibili_special_follow_by_account"), dict)
+                else {}
+            ),
             "last_account_sync_at": str(loaded.get("last_account_sync_at", "")),
             "last_sync_error": str(loaded.get("last_sync_error", "")),
             # Drives the UI's "re-login needed" branch. Missing from this
@@ -488,6 +494,11 @@ class MemoryManager:
             "last_following_sync_at": str(state.get("last_following_sync_at", "")),
             "following_signature": str(state.get("following_signature", "")),
             "following_mids": self._as_str_list(state.get("following_mids", [])),
+            "bilibili_special_follow_by_account": (
+                state["bilibili_special_follow_by_account"]
+                if isinstance(state.get("bilibili_special_follow_by_account"), dict)
+                else {}
+            ),
             "last_account_sync_at": str(state.get("last_account_sync_at", "")),
             "last_sync_error": str(state.get("last_sync_error", "")),
             "last_sync_error_kind": str(state.get("last_sync_error_kind", "")),

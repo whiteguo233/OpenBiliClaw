@@ -387,6 +387,33 @@ class RelatedChainStrategy(DiscoveryStrategy):
             return parsed if isinstance(parsed, dict) else {}
         return metadata if isinstance(metadata, dict) else {}
 
+    def _special_creator_seed(self) -> tuple[str, str] | None:
+        owner_mid = getattr(self.bilibili_client, "following_owner_mid", "")
+        load_state = getattr(self.memory_manager, "load_account_sync_state", None)
+        if not owner_mid or not callable(load_state):
+            return None
+        try:
+            state = load_state()
+        except (OSError, ValueError):
+            return None
+        accounts = state.get("bilibili_special_follow_by_account")
+        rows = accounts.get(owner_mid) if isinstance(accounts, dict) else None
+        if not isinstance(rows, dict):
+            return None
+        for mid, row in sorted(rows.items()):
+            if (
+                not isinstance(mid, str)
+                or not mid.isascii()
+                or not mid.isdecimal()
+                or not isinstance(row, dict)
+                or row.get("special") is not True
+            ):
+                continue
+            name = row.get("name")
+            if isinstance(name, str) and name.strip():
+                return mid, name.strip()
+        return None
+
     async def _preference_seed_bvids(self, profile: SoulProfile) -> list[str]:
         cooldown_remaining = search_cooldown_remaining(self.bilibili_client)
         if cooldown_remaining > 0:
@@ -397,17 +424,23 @@ class RelatedChainStrategy(DiscoveryStrategy):
             )
             return []
 
-        queries: list[str] = []
-        queries.extend(
-            interest_item.name.strip()
+        queries: list[tuple[str, str | None]] = [
+            (interest_item.name.strip(), None)
             for interest_item in profile.preferences.interests[:2]
             if interest_item.name.strip()
-        )
-        queries.extend(
-            up_name.strip()
-            for up_name in profile.preferences.favorite_up_users[:1]
-            if up_name.strip()
-        )
+        ]
+        special = self._special_creator_seed()
+        if special is not None:
+            mid, name = special
+            # Replace the ordinary creator slot; put it first so even a
+            # one-query budget can use it. No added search or score boost.
+            queries.insert(0, (name, mid))
+        else:
+            queries.extend(
+                (up_name.strip(), None)
+                for up_name in profile.preferences.favorite_up_users[:1]
+                if up_name.strip()
+            )
 
         # Respect per-strategy search budget.
         if self.concurrency is not None:
@@ -416,13 +449,17 @@ class RelatedChainStrategy(DiscoveryStrategy):
 
         seeds: list[str] = []
         seen: set[str] = set()
-        for query in queries:
+        for query, expected_mid in queries:
             try:
                 items = await self.bilibili_client.search(query, page=1, page_size=2)
             except Exception:
                 logger.exception("Preference seed search failed: %s", query)
                 continue
             for item in items:
+                # Usernames are not unique or immutable. Search can seed this
+                # creator only when the result identifies the same account.
+                if expected_mid is not None and str(item.get("mid", "")) != expected_mid:
+                    continue
                 bvid = str(item.get("bvid", "")).strip()
                 if not bvid or bvid in seen:
                     continue
@@ -430,6 +467,8 @@ class RelatedChainStrategy(DiscoveryStrategy):
                 seeds.append(bvid)
                 if len(seeds) >= self.max_seeds:
                     return seeds
+                if expected_mid is not None:
+                    break
         return seeds
 
     @staticmethod
