@@ -324,12 +324,15 @@ def _coerce_event_time(raw: object) -> datetime | None:
     return None
 
 
-def _epoch_to_datetime(value: float) -> datetime:
+def _epoch_to_datetime(value: float) -> datetime | None:
     """Convert an epoch value to UTC, treating large magnitudes as milliseconds."""
     # Values above ~1e11 are milliseconds (year 5138 in seconds), so any real
     # ms epoch (~1.7e12 today) divides cleanly while second epochs pass through.
     seconds = value / 1000.0 if abs(value) >= 1e11 else value
-    return datetime.fromtimestamp(seconds, UTC)
+    try:
+        return datetime.fromtimestamp(seconds, UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 SatisfactionCategory = Literal["positive", "neutral", "negative", "unknown"]

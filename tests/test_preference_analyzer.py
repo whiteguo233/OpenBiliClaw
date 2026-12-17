@@ -2189,3 +2189,20 @@ async def test_ledger_history_does_not_regain_false_finish_on_compact_retry(tmp_
         assert db.query_events() == rows
     finally:
         db.close()
+
+
+def test_init_recent_awareness_uses_utc_event_boundary_not_ingest_clock() -> None:
+    from datetime import UTC
+
+    reference = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+    event = {"metadata": {"view_at": "2026-09-18T08:00:00+08:00"}}
+    assert PreferenceAnalyzer._recent_awareness_time(event, reference) == reference - timedelta(
+        days=90
+    )
+    event = {
+        "created_at": reference.isoformat(),
+        "metadata": {"view_at": "2026-09-18T07:59:59+08:00"},
+    }
+    assert PreferenceAnalyzer._recent_awareness_time(event, reference) is None
+    mislabeled = {"metadata": {"timestamp": reference.isoformat(), "time_quality": "ingest"}}
+    assert PreferenceAnalyzer._recent_awareness_time(mislabeled, reference) is None

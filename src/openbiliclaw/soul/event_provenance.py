@@ -109,20 +109,7 @@ def event_source_platform(event: Mapping[str, Any]) -> str:
 
 def has_source_time(event: Mapping[str, Any]) -> bool:
     """Whether the row carries the moment the user actually acted."""
-    if parse_event_timestamp(event_metadata(event)) is not None:
-        return True
-    # A few older producers wrote the epoch top-level instead of in metadata.
-    for key in ("timestamp", "occurred_at", "view_at", "fav_time", "mtime"):
-        raw = event.get(key)
-        if isinstance(raw, bool) or not isinstance(raw, int | float | str):
-            continue
-        try:
-            seconds = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if seconds > 0:
-            return True
-    return False
+    return event_source_time(event) is not None
 
 
 def is_snapshot_event(event: Mapping[str, Any]) -> bool:
@@ -153,23 +140,16 @@ def _epoch_to_iso(value: float) -> str:
     return datetime.fromtimestamp(seconds, UTC).isoformat()
 
 
+def event_source_time(event: Mapping[str, Any]) -> datetime | None:
+    """Read raw interaction time, not ingest or content publication time."""
+    when = parse_event_timestamp(event_metadata(event)) or parse_event_timestamp(dict(event))
+    return when.astimezone(UTC) if when is not None else None
+
+
 def _event_epoch(event: Mapping[str, Any]) -> float:
     """Return the event's real epoch seconds, or 0.0 when unknown."""
-    metadata = event_metadata(event)
-    parsed = parse_event_timestamp(metadata)
-    if parsed is not None:
-        return parsed.timestamp()
-    for key in ("timestamp", "occurred_at", "view_at", "fav_time", "mtime"):
-        raw = event.get(key)
-        if isinstance(raw, bool) or not isinstance(raw, int | float | str):
-            continue
-        try:
-            seconds = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if seconds > 0:
-            return seconds / 1000.0 if abs(seconds) >= 1e11 else seconds
-    return 0.0
+    when = event_source_time(event)
+    return when.timestamp() if when is not None else 0.0
 
 
 def _creator_name(event: Mapping[str, Any]) -> str:

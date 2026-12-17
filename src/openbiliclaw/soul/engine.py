@@ -686,7 +686,7 @@ class SoulEngine:
     ) -> int:
         """Return actual prompt-sized batches for guided initialization budgets."""
         return self._preference_analyzer.planned_batch_count(
-            events, event_chunk_size=event_chunk_size
+            events, event_chunk_size=event_chunk_size, ground_init_awareness=True
         )
 
     async def analyze_events(
@@ -724,6 +724,7 @@ class SoulEngine:
             event_chunk_size=event_chunk_size,
             progress_callback=progress_callback,
             llm_concurrency=llm_concurrency,
+            ground_init_awareness=True,
         )
         init_cognition = updated_preference.pop(INIT_COGNITION_CONTEXT_KEY, None)
         self._init_cognition_context = init_cognition if isinstance(init_cognition, dict) else {}
