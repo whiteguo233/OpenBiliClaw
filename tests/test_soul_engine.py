@@ -6384,6 +6384,11 @@ async def test_init_profile_awareness_requires_recent_source_events(
             "metadata": {"pubtime": now.timestamp(), "timestamp": "1e300"},
         },
         {
+            "event_type": "favorite",
+            "title": "unrepresentable source date",
+            "metadata": {"fav_time": "0001-01-01T00:00:00+14:00"},
+        },
+        {
             "event_type": "view",
             "title": "future invalid",
             "metadata": {"timestamp": (now + timedelta(days=2)).isoformat()},

@@ -9,6 +9,8 @@ contract so future regressions don't silently re-fragment it.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from openbiliclaw.cli import _history_item_to_event
 from openbiliclaw.sources.event_format import (
     COMMENT_TEXT_MAX_CHARS,
@@ -20,6 +22,7 @@ from openbiliclaw.sources.event_format import (
     default_signal_strength_for_event,
     format_event_context,
     normalize_comment_kind,
+    parse_event_timestamp,
     sanitize_comment_text,
 )
 from openbiliclaw.sources.xhs_tasks import xhs_bootstrap_notes_to_events
@@ -589,3 +592,18 @@ def test_build_event_comment_kind_out_of_range_cleared() -> None:
         metadata={"comment_kind": "bullet", "comment_text": "hi"},
     )
     assert event["metadata"]["comment_kind"] == ""
+
+
+def test_parse_event_time_normalizes_valid_offsets_and_discards_out_of_range_values() -> None:
+    expected = datetime(2026, 5, 2, 0, 30, tzinfo=UTC)
+    parsed = parse_event_timestamp({"timestamp": "2026-05-02T08:30:00+08:00"})
+    assert parsed == expected
+    assert parsed.tzinfo is UTC
+    assert parse_event_timestamp({"timestamp": "0001-01-01T00:00:00+14:00"}) is None
+    assert parse_event_timestamp({"timestamp": "9999-12-31T23:59:59-12:00"}) is None
+    assert (
+        parse_event_timestamp(
+            {"timestamp": "0001-01-01T00:00:00+14:00", "fav_time": "2026-05-02T00:30:00Z"}
+        )
+        == expected
+    )

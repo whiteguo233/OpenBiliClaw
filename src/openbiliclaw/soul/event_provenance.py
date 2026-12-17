@@ -142,8 +142,7 @@ def _epoch_to_iso(value: float) -> str:
 
 def event_source_time(event: Mapping[str, Any]) -> datetime | None:
     """Read raw interaction time, not ingest or content publication time."""
-    when = parse_event_timestamp(event_metadata(event)) or parse_event_timestamp(dict(event))
-    return when.astimezone(UTC) if when is not None else None
+    return parse_event_timestamp(event_metadata(event)) or parse_event_timestamp(dict(event))
 
 
 def _event_epoch(event: Mapping[str, Any]) -> float:

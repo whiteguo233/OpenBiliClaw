@@ -318,9 +318,9 @@ def _coerce_event_time(raw: object) -> datetime | None:
             return _epoch_to_datetime(seconds)
         try:
             parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-        except ValueError:
+            return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        except (OverflowError, ValueError):
             return None
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
     return None
 
 
