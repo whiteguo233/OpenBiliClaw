@@ -1,7 +1,7 @@
 """FastAPI app for the browser-extension backend."""
 
 # [INPUT]: 配置、MemoryManager、Database 与来源事件规范化器
-# [OUTPUT]: 共用 API 路由、精确惊喜队列与消费后补位事件；发布 runtime-stream 在线心跳
+# [OUTPUT]: 共用 API 路由、B 站扫码登录、精确惊喜队列与消费后补位事件；发布 runtime-stream 在线心跳
 # [POS]: API 组合根，负责请求边界与事件入口，不在此复制来源解析规则
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -48,6 +48,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from pydantic import BeforeValidator
 from starlette.background import BackgroundTask
 
 from openbiliclaw.agent.persona import CHAT_PERSONAS, PERSONA_EXAMPLE_PROMPT, resolve_chat_persona
@@ -2210,6 +2211,16 @@ def _mask_proxy_userinfo(url: str) -> str:
 def _is_masked_proxy_echo(value: str) -> bool:
     """Whether a submitted proxy value is a masked GET echo (contains ``***``)."""
     return "***" in value
+
+
+def _validate_bilibili_qrcode_key(value: object) -> str:
+    # FastAPI's default validation errors echo the submitted value, including secrets.
+    if not isinstance(value, str) or len(value) > 256 or not value.strip():
+        raise HTTPException(status_code=422, detail="Invalid qrcode_key")
+    return value.strip()
+
+
+_BilibiliQRCodeKey = Annotated[str, BeforeValidator(_validate_bilibili_qrcode_key)]
 
 
 # Simple in-memory TTL cache for Bilibili related-videos. The upstream B站
@@ -8220,9 +8231,12 @@ def create_app(
             return "; ".join(f"{key}={value}" for key, value in pairs.items())
         return ""
 
-    @app.post("/api/bilibili/auth/qrcode")
-    async def bilibili_qrcode_create() -> dict[str, Any]:
-        """Create a Bilibili web QR login session for the mobile app."""
+    @app.post("/api/bilibili/auth/qrcode", response_model=None)
+    async def bilibili_qrcode_create(request: Request) -> dict[str, Any] | JSONResponse:
+        """Create a Bilibili web QR login session."""
+        denied = _bilibili_credential_gate(request)
+        if denied is not None:
+            return denied
         from openbiliclaw.bilibili.api import BilibiliAPIClient
         from openbiliclaw.config import load_config
 
@@ -8243,9 +8257,26 @@ def create_app(
         finally:
             await client.close()
 
-    @app.get("/api/bilibili/auth/qrcode/poll")
-    async def bilibili_qrcode_poll(qrcode_key: str = Query(...)) -> dict[str, Any]:
-        """Poll a Bilibili web QR login session."""
+    @app.get("/api/bilibili/auth/qrcode/poll", response_model=None)
+    async def bilibili_qrcode_poll(
+        request: Request, qrcode_key: Annotated[_BilibiliQRCodeKey, Query()]
+    ) -> dict[str, Any] | JSONResponse:
+        """Poll a Bilibili web QR login session for existing mobile clients."""
+        return await _poll_bilibili_qrcode(request, qrcode_key)
+
+    @app.post("/api/bilibili/auth/qrcode/poll", response_model=None)
+    async def bilibili_qrcode_poll_post(
+        request: Request, qrcode_key: Annotated[_BilibiliQRCodeKey, Body(embed=True)]
+    ) -> dict[str, Any] | JSONResponse:
+        """Poll a QR login session without putting the key in the request URL."""
+        return await _poll_bilibili_qrcode(request, qrcode_key)
+
+    async def _poll_bilibili_qrcode(
+        request: Request, qrcode_key: str
+    ) -> dict[str, Any] | JSONResponse:
+        denied = _bilibili_credential_gate(request)
+        if denied is not None:
+            return denied
         from openbiliclaw.bilibili.api import BilibiliAPIClient
         from openbiliclaw.config import load_config
 
@@ -8272,7 +8303,8 @@ def create_app(
                     value=cookie_header,
                     source="mobile_qrcode",
                 )
-                if result.accepted:
+                # A network failure can leave a cookie stored but unverified.
+                if result.accepted and result.authenticated:
                     status = "logged_in"
                     user = {
                         "mid": result.user_id or 0,

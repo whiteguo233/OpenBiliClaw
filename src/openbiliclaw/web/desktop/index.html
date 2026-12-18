@@ -542,15 +542,23 @@
               <div class="source-card-body" id="sourceCardBody-bilibili">
                 <section class="source-seg">
                   <h4>接入方式</h4>
-                  <p class="seg-note">Cookie 方式可直接粘贴；二维码方式会拉起 agent-browser 完成扫码。留空保存不会覆盖现有 cookie。</p>
                   <div class="source-cred-box">
                     <div class="source-cred-line"><span class="source-credential-ro-tag">脱敏</span><span class="source-credential-summary">加载中…</span></div>
                     <textarea class="source-credential-value" rows="2" readonly autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
                   </div>
                   <div class="inline-row">
-                    <label class="settings-field"><span>B 站认证</span><select id="biliAuth"><option value="cookie">Cookie</option><option value="qrcode">二维码</option><option value="none">无</option></select></label>
+                    <label class="settings-field"><span>B 站认证</span><select id="biliAuth" disabled><option value="cookie">Cookie</option><option value="qrcode">二维码</option><option value="none">无</option></select></label>
                   </div>
-                  <label class="settings-field full"><span>B 站 Cookie</span><textarea id="biliCookie" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="保留空值表示不覆盖现有 cookie"></textarea></label>
+                  <div id="biliQrPanel" class="settings-field full" hidden>
+                    <p class="seg-note">用哔哩哔哩 App 扫码。确认后，登录凭据会立即保存到当前后端，无需保存其他设置。</p>
+                    <div class="settings-probe-row">
+                      <button type="button" class="pill-btn primary" id="biliQrLoginBtn">扫码登录 B 站</button>
+                      <button type="button" class="pill-btn" id="biliQrCancelBtn" hidden>取消扫码</button>
+                      <span class="seg-note" id="biliQrStatus" role="status"></span>
+                    </div>
+                    <div id="biliQrCode"></div>
+                  </div>
+                  <label class="settings-field full" id="biliCookieField"><span>B 站 Cookie</span><textarea id="biliCookie" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="保留空值表示不覆盖现有 cookie"></textarea></label>
                 </section>
                 <section class="source-seg">
                   <h4>发布日期偏好</h4>

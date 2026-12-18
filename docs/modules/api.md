@@ -2,6 +2,15 @@
 
 知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展回执如果恰在落库前被新租约接手，数据库拒绝变更并同样返回 409。 如果旧扩展已经暂存首个终态、但在提交状态前中断，新扩展重领后使用新 token 原子完成该终态，保留旧的 canonical 内容。旧扩展、个人行为导入和 native save 保留既有契约。
 
+## B 站主账号扫码登录（待发布）
+
+| 接口 | 行为 |
+| --- | --- |
+| `POST /api/bilibili/auth/qrcode` | 创建登录会话，返回 `qrcode_url`、`qrcode_key` 和 `expires_in`（秒）。 |
+| `POST /api/bilibili/auth/qrcode/poll` | 桌面 Web 以 JSON 请求体 `{"qrcode_key":"…"}` 查询状态，避免密钥出现在后端访问日志的 URL 中。保留移动端使用的 GET 查询参数形式。 |
+
+创建和轮询都要求可信本机或通过认证。`pending` 表示等待扫码，`scanned` 表示等待手机确认，`expired` 表示已过期。手机确认后沿用统一的凭据写入流程，只有验证通过才返回 `logged_in`。缺少凭据、校验失败或网络异常导致凭据尚未验证时返回 `confirmed`，不向前端返回 Cookie。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |
