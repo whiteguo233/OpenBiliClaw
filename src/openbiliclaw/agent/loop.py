@@ -617,7 +617,9 @@ class AgentLoop:
                     tool_name=call.name,
                     text=content,
                     ok=result.ok,
-                    summary=research.channels.summary(call.name, call.arguments),
+                    summary="未执行 · 超出本轮范围"
+                    if result.error == "source_scope"
+                    else research.channels.summary(call.name, call.arguments),
                     caption_track=research.caption_attachment(call.name, call.arguments)
                     if result.ok and not truncated
                     else None,

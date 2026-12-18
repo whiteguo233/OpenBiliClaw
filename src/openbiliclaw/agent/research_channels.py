@@ -111,6 +111,10 @@ class ResearchChannels:
     def observe(
         self, name: str, args: dict[str, Any], result: ToolResult, page: dict[str, Any]
     ) -> None:
+        # An action denied by the turn policy never reached the upstream.
+        # It must not overwrite an earlier real result or imply a site failure.
+        if result.error == "source_scope":
+            return
         source = channel(name, args)
         if name.startswith("search_"):
             state = self.searches.setdefault(source, _Search())
