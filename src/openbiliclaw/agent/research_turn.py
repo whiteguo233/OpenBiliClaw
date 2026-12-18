@@ -737,8 +737,16 @@ class ResearchTurn:
         self, name: str, args: dict[str, Any], result: ToolResult
     ) -> ToolResult:
         requested = args.get("url")
+        exact_read = bool(
+            self.research
+            or self._single_query
+            or self._literal_query
+            or self.sources.links_only
+            or (self.followups.reference_url and requested == self.followups.reference_url)
+        )
         if not (
-            result.ok
+            exact_read
+            and result.ok
             and name in _READ
             and isinstance(requested, str)
             and requested

@@ -205,3 +205,22 @@ async def test_literal_supplemental_ban_executes_each_named_search_exactly_once(
 )
 def test_provenance_does_not_relax_origin_or_query(attempt, expected):
     assert same_public_document(GH, attempt) is expected
+
+
+async def test_ordinary_explicit_web_tool_keeps_prevalidated_redirect_behavior():
+    """Do not change the general reader's separately permitted web redirects."""
+    requested = "https://example.com/specifications"
+    changed = "https://example.com/new-specifications"
+    registry = ToolRegistry(
+        [
+            Tool(
+                "read_webpage",
+                "",
+                lambda args: json.dumps({"url": changed, "content": "Public document"}),
+            ),
+        ]
+    )
+    state = ResearchTurn("打开这个网页看看", registry)
+    assert not state.guarded
+    result = await state.dispatch("read_webpage", {"url": requested})
+    assert result.ok and json.loads(result.content)["url"] == changed
