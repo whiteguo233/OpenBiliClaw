@@ -1869,3 +1869,28 @@ async def test_blanket_offline_never_infers_online_absence_from_local_empty():
     assert "不存在" not in events[-1].text and "没有找到" not in events[-1].text
     never.assert_not_awaited()
     assert ResearchTurn(query, ToolRegistry(tools)).sources.local == "collected"
+
+
+@pytest.mark.parametrize(
+    "claim,original,unsupported",
+    [
+        (
+            "Click 创建简单命令行应用程序的HTTP路由。",
+            "Click creates command line interfaces.",
+            True,
+        ),
+        ("Click 是一个Web应用框架。", "Click creates command line interfaces.", True),
+        ("该项目提供 HTTP 路由。", "This package does not provide HTTP routing.", True),
+        ("该项目不提供 HTTP 路由。", "This package does not provide HTTP routing.", False),
+        ("该项目提供 HTTP 路由。", "This package provides HTTP routing.", False),
+        ("该项目是 Web 应用框架。", "This is a web application framework.", False),
+        ("Click 用于创建命令行界面。", "Click creates command line interfaces.", False),
+    ],
+)
+def test_specific_web_capability_has_literal_support_and_polarity(claim, original, unsupported):
+    from openbiliclaw.agent.research_claims import claim_gap
+
+    assert bool(claim_gap(f"{claim}[原文]({A})", {A: original})) is unsupported
+    if unsupported:
+        other = "This is a Web application framework and provides HTTP routing."
+        assert claim_gap(f"{claim}[原文]({A})", {A: original, B: other})

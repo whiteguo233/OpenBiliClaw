@@ -118,6 +118,13 @@ _NO_REQUIRE = re.compile(
 )
 _OFFLINE = re.compile(r"离线|\boffline\b", re.I)
 
+_HTTP_ROUTING = re.compile(r"(?<![a-z0-9_])https?\s*(?:路由|routes?\b|routers?\b|routing\b)", re.I)
+_WEB_FRAMEWORK = re.compile(
+    r"(?<![a-z0-9_])(?:web|https?)\s*(?:(?:application|应用|服務|服务|开发|應用)\s*)?(?:框架|frameworks?\b)"
+    r"|网页(?:应用|开发)?框架",
+    re.I,
+)
+
 
 def _attributed(text: str, urls: tuple[str, ...]) -> Iterator[tuple[str, tuple[str, ...]]]:
     """Bind inline references by position, never by source number or model-given label."""
@@ -157,6 +164,15 @@ def _matches(claim: str, sentences: list[str]) -> bool:
     if versions:
         sentences = [s for s in sentences if versions.intersection(_VERSION.findall(s))]
         if not sentences:
+            return False
+    # HTTP in a link is not evidence of HTTP product functionality. Require
+    # the specific translated capability in the cited passage, with its polarity.
+    for capability in (_HTTP_ROUTING, _WEB_FRAMEWORK):
+        if capability.search(claim) and not any(
+            capability.search(sentence)
+            and bool(_NEGATIVE.search(sentence)) == bool(_NEGATIVE.search(claim))
+            for sentence in sentences
+        ):
             return False
     identifiers = set(_IDENTIFIER.findall(claim) + _NAMED_OBJECT.findall(claim))
     identifiers -= {"URL", "README", "HTTP", "HTTPS"}
