@@ -556,6 +556,7 @@
                       <button type="button" class="pill-btn" id="biliQrCancelBtn" hidden>取消扫码</button>
                       <span class="seg-note" id="biliQrStatus" role="status"></span>
                     </div>
+                    <p class="seg-note" id="biliQrDataNotice" hidden>已有的兴趣画像、历史记录和收藏会保留。换用其他账号后，两个账号的行为可能共同影响推荐。</p>
                     <div id="biliQrCode"></div>
                   </div>
                   <label class="settings-field full" id="biliCookieField"><span>B 站 Cookie</span><textarea id="biliCookie" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="保留空值表示不覆盖现有 cookie"></textarea></label>
@@ -1939,6 +1940,19 @@
       <form id="webRecipeStandaloneForm" hidden></form>
       <form id="webProbeStandaloneForm" hidden></form>
       </section>
+
+      <dialog id="biliQrConfirm" class="bili-qr-confirm" aria-labelledby="biliQrTitle" aria-describedby="biliQrAccount biliQrWarning">
+        <h3 id="biliQrTitle">重新登录 B 站？</h3>
+        <p id="biliQrAccount"><span>当前登录账号</span> <strong data-i18n-skip></strong></p>
+        <div id="biliQrWarning">
+          <p>在手机上确认登录后，新的登录凭据会替换当前凭据。</p>
+          <p>已有的兴趣画像、历史记录和收藏会保留。换用其他账号后，两个账号的行为可能共同影响推荐。</p>
+        </div>
+        <form method="dialog" class="drawer-actions">
+          <button type="submit" class="pill-btn" value="cancel" autofocus>取消</button>
+          <button type="submit" class="pill-btn primary" value="continue">继续扫码</button>
+        </form>
+      </dialog>
 
       <div class="llm-instance-dialog" id="llmInstanceDialog" role="dialog" aria-modal="true" aria-labelledby="llmInstanceDialogTitle" hidden>
         <div class="llm-instance-dialog-backdrop" data-close-llm-instance-dialog></div>

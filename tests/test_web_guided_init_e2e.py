@@ -1562,7 +1562,9 @@ def test_web_e2e_init_rejection_details_are_bounded_plain_text(
     assert start.is_enabled()
 
 
-def _open_bilibili_settings(page: Any, base_url: str, scan_url: str) -> list[Any]:
+def _open_bilibili_settings(
+    page: Any, base_url: str, scan_url: str, *, status: str = "anonymous"
+) -> list[Any]:
     requests: list[Any] = []
     qr = {
         "ok": True,
@@ -1574,6 +1576,11 @@ def _open_bilibili_settings(page: Any, base_url: str, scan_url: str) -> list[Any
     page.clock.install()
     page.on("request", lambda request: requests.append(request))
     page.route("https://**", lambda route: route.abort())
+    user = {"name": "Alice"} if status == "logged_in" else None
+    page.route(
+        "**/api/bilibili/auth/status",
+        lambda route: route.fulfill(json={"ok": True, "status": status, "user": user}),
+    )
     page.route("**/api/bilibili/auth/qrcode", lambda route: route.fulfill(json=qr))
     page.goto(f"{base_url}/web/")
     page.locator("#settingsBtn").click()
@@ -1609,6 +1616,7 @@ def test_desktop_web_bilibili_qr_login(
 
     login.click()
     page.locator("#biliQrCode svg").wait_for()
+    assert page.locator("#biliQrDataNotice").is_hidden()
     assert cancel.is_visible() and save.is_disabled()
     page.clock.fast_forward(5000)
     page.locator("#biliQrStatus", has_text="已扫码").wait_for()
@@ -1623,6 +1631,33 @@ def test_desktop_web_bilibili_qr_login(
     assert [(req.method, req.url, req.post_data_json) for req in polls] == [
         ("POST", f"{start.url}/poll", {"qrcode_key": "testkey"})
     ] * 2
+    assert stub.config_puts == []
+
+
+@pytest.mark.parametrize("status", ["logged_in", "expired"])
+def test_desktop_web_bilibili_qr_relogin_notice(
+    guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any, status: str
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    scan_url = "https://account.bilibili.com/h5/account-h5/auth/scan-web"
+    requests = _open_bilibili_settings(page, base_url, scan_url, status=status)
+    page.locator("#biliAuth").select_option("qrcode")
+    login = page.locator("#biliQrLoginBtn")
+    login.click()
+    dialog = page.locator("#biliQrConfirm")
+    if status == "logged_in":
+        dialog.wait_for()
+        assert "Alice" in dialog.inner_text()
+        dialog.locator('[value="cancel"]').click()
+        page.locator("#biliQrLoginBtn:enabled").wait_for()
+        assert not any("/auth/qrcode" in req.url for req in requests)
+        login.click()
+        dialog.locator('[value="continue"]').click()
+    page.locator("#biliQrCode svg").wait_for()
+    assert dialog.is_hidden()
+    assert page.locator("#biliQrDataNotice").is_visible() == (status == "expired")
+    assert sum(req.url.endswith("/auth/qrcode") for req in requests) == 1
     assert stub.config_puts == []
 
 

@@ -42,6 +42,7 @@
       sources: "/sources",
       webProbe: "/sources/web/probe",
       sourceCredentials: "/sources/credentials",
+      biliAuthStatus: "/bilibili/auth/status",
       biliQr: "/bilibili/auth/qrcode",
       configProbe: "/config/probe-service",
       configModelDiscovery: "/config/discover-models",
@@ -13061,12 +13062,30 @@ ${cardFeedbackBarHtml()}`;
       if (method !== "qrcode") stopBiliQrLogin();
     }
 
+    function confirmBiliQrLogin(user) {
+      const dialog = $("#biliQrConfirm");
+      const account = $("#biliQrAccount strong");
+      account.textContent = user?.name || (user?.mid ? `UID ${user.mid}` : "");
+      $("#biliQrAccount").hidden = !account.textContent;
+      // Escape must never reuse a previous confirmation.
+      dialog.returnValue = "cancel";
+      dialog.showModal();
+      return new Promise(resolve => {
+        dialog.addEventListener("close", () => {
+          account.textContent = "";
+          resolve(dialog.returnValue === "continue");
+        }, { once: true });
+      });
+    }
+
     function stopBiliQrLogin(message = "") {
       if (state.biliQrSession) {
         state.biliQrSession.abort();
         state.biliQrSession = null;
         renderSettingsDirty();
       }
+      if ($("#biliQrConfirm").open) $("#biliQrConfirm").close("cancel");
+      $("#biliQrDataNotice").hidden = true;
       $("#biliQrCode").replaceChildren();
       $("#biliQrCancelBtn").hidden = true;
       $("#biliQrStatus").textContent = message;
@@ -13080,7 +13099,7 @@ ${cardFeedbackBarHtml()}`;
       const code = $("#biliQrCode");
       renderSettingsDirty();
       $("#biliQrCancelBtn").hidden = false;
-      status.textContent = "正在生成二维码…";
+      status.textContent = "正在检查 B 站登录状态…";
 
       // Keep the key on the backend that issued it, out of URLs and access logs.
       const baseUrl = getApiBase();
@@ -13089,6 +13108,19 @@ ${cardFeedbackBarHtml()}`;
         ...options,
       });
       try {
+        const current = await requestJson(ENDPOINTS.biliAuthStatus, {
+          baseUrl, cache: "no-store", signal: AbortSignal.any([session.signal, AbortSignal.timeout(10000)]),
+        });
+        if (session.signal.aborted) return;
+        if (current?.status === "logged_in") {
+          const confirmed = await confirmBiliQrLogin(current.user);
+          if (session.signal.aborted) return;
+          if (!confirmed) return stopBiliQrLogin();
+        } else {
+          // The status endpoint also reports an unreachable Bilibili account as expired.
+          $("#biliQrDataNotice").hidden = current?.status === "anonymous";
+        }
+        status.textContent = "正在生成二维码…";
         const qr = await post(ENDPOINTS.biliQr);
         if (session.signal.aborted) return;
         const url = new URL(qr.qrcode_url);

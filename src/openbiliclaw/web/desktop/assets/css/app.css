@@ -1495,6 +1495,11 @@
     .source-card[data-source-off="true"] .src-detail { opacity: 0.62; }
     .source-card-body { display: none; border-top: 1px solid var(--border); padding: var(--space-4); gap: var(--space-5); }
     .source-card[data-open="1"] .source-card-body { display: grid; }
+    .bili-qr-confirm { width: min(420px, calc(100% - 32px)); margin: auto; padding: var(--space-5); color: var(--fg); background: var(--surface); border: 1px solid var(--border-soft); border-radius: var(--radius-lg); box-shadow: var(--auth-shadow); }
+    .bili-qr-confirm::backdrop { background: var(--auth-overlay); }
+    .bili-qr-confirm h3 { margin: 0; }
+    .bili-qr-confirm p { margin: var(--space-3) 0 0; line-height: 1.6; overflow-wrap: anywhere; }
+    .bili-qr-confirm .drawer-actions { justify-content: flex-end; margin: var(--space-5) 0 0; }
     .source-seg { display: grid; gap: var(--space-2); }
     .source-seg > h4 { margin: 0; font-size: 12px; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; }
     .source-seg .seg-note { margin: 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.5; }
