@@ -1,5 +1,11 @@
 # TikTok 来源验收报告
 
+## 2026-12-18 Firefox 本机传输复验（#295）
+
+White 上在全新 Firefox 152.0.1 临时 profile 中安装仓库生成的 Firefox 包，连接隔离的 loopback FastAPI，未打开 TikTok 页面。基线 `38bc5e3a` 的 popup GET/PUT 正常，但 `ws://127.0.0.1` 实际向明文端口起 TLS 握手，后台实时连接未建立。Firefox MV3 [默认升级明文连接](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Content_Security_Policy#upgrade_insecure_network_requests_in_manifest_v3)；修复只在 Firefox 的扩展页允许默认回环后端上的明文连接（`127.0.0.1` / `localhost`），不改站点权限或后端鉴权。
+
+`127.0.0.1` 与 `localhost` 两轮中，修复包的后台实时连接均成功；实际 `POST /api/sources/tiktok/kick` 唤醒扩展，扩展再经 HTTP 领取，空队列如实返回 `204`（两次均在 0.2 秒内）。额外的明文地址被浏览器的 `connect-src` 阻断。实测 popup 启用/保存/刷新/停用，只改隔离设置，全局和逐源增量开关保持关闭。本次证据仅覆盖安装版的本机连接、设置与任务唤醒，不替代有真实登录的 Firefox 采集验收。先前收藏持久化失败仍暂缓；真实非空账号画像、真实跨轮增量仍待有有效样本后验证。未使用用户账号、付费模型或生产设置，未提交商店。
+
 ## 2026-10-21 默认站点权限增量
 
 插件默认声明 TikTok / Instagram 站点权限；Instagram 设置保存不再单独申请或撤销访问。来源启用、登录、任务权限检查及既有全量验收限制保留。此增量仅完成代码、构建和打包验证，未操作已安装扩展或提交商店；详见[权限专项验收](testing/2026-10-21-default-source-permissions.md)。
