@@ -1630,3 +1630,64 @@ async def test_requested_readme_does_not_quote_metadata_or_guess():
     ]
     assert "未取得这条引用的 README" in events[-1].text
     assert "有原文内容" not in events[-1].text
+
+
+_CLICK_README = "https://github.com/pallets/click"
+_PYTEST_README = "https://github.com/pytest-dev/pytest"
+_PROSE_RESEARCH_ANSWER = (
+    f"Click 是一个用于创建命令行界面的 Python 包。 [{_CLICK_README}]({_CLICK_README})\n\n"
+    f"pytest 框架能支持复杂功能测试。 [{_PYTEST_README}]({_PYTEST_README})"
+)
+
+
+async def test_ordinal_in_two_ordinary_research_paragraphs_reads_only_second_github_source():
+    reference = previous_item_url(_ORDINAL_QUOTE, _PROSE_RESEARCH_ANSWER)
+    assert reference == _PYTEST_README
+    scope = source_scope(
+        _ORDINAL_QUOTE,
+        [f"只用下面两个链接做深度研究：{_CLICK_README} 和 {_PYTEST_README}"],
+    )
+    reads = []
+
+    def read(args):
+        reads.append(args["url"])
+        return json.dumps(
+            {
+                "url": args["url"],
+                "material": "readme",
+                "content": "The pytest framework supports functional testing. Next sentence.",
+            }
+        )
+
+    events = [
+        event
+        async for event in AgentLoop(Model(), ToolRegistry([Tool("read_content", "", read)])).run(
+            system_instruction="",
+            user_message=_ORDINAL_QUOTE,
+            reference_url=reference,
+            sources=scope,
+        )
+    ]
+    assert reads == [_PYTEST_README]
+    assert "The pytest framework supports functional testing." in events[-1].text
+    assert _PYTEST_README in events[-1].text and _CLICK_README not in events[-1].text
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        f"这是一个裸网址 {_PYTEST_README}",
+        f"只有代码示例 `[pytest]({_PYTEST_README})`",
+        f"```markdown\npytest 支持测试。 [pytest]({_PYTEST_README})\n```",
+        f"> pytest 支持测试。 [pytest]({_PYTEST_README})",
+        f"<!-- pytest 支持测试。 [pytest]({_PYTEST_README}) -->",
+        f"这两个链接放在同一段。 [pytest]({_PYTEST_README}) [Click]({_CLICK_README})",
+        f"重复同一个来源。 [Click]({_CLICK_README})",
+        f"- [pytest]({_PYTEST_README})",
+        f"网址文字和目标不一致。 [{_CLICK_README}]({_PYTEST_README})",
+        f"[pytest]({_PYTEST_README})",
+    ],
+)
+def test_ordinal_prose_does_not_guess_from_ambiguous_or_nonprose_links(second):
+    first = _PROSE_RESEARCH_ANSWER.partition("\n\n")[0]
+    assert not previous_item_url(_ORDINAL_QUOTE, f"{first}\n\n{second}")

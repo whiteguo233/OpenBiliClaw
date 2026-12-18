@@ -134,8 +134,35 @@ def resume_transcription(
     return "完整转写 " + links[0]
 
 
+_PROSE_LINK = re.compile(r"(?<![!\\])\[[^\[\]\n]+\]\((https?://[^\s()<>`]+)\)")
+_LIST_ROW = re.compile(r"(?m)^ {0,3}(?:[-+*] |\d+[.、)]\s)")
+
+
+def _cited_prose_url(reply: str, number: int) -> str:
+    """Resolve only unambiguous prose paragraphs with one Markdown citation target each."""
+    if _LIST_ROW.search(reply):
+        return ""
+    reply = re.sub(r"<!--.*?(?:-->|\Z)", "", reply, flags=re.S)
+    ordered: list[str] = []
+    for paragraph in re.split(r"\n[ \t]*\n", reply):
+        body = "\n".join(
+            row for row in paragraph.splitlines() if not row.lstrip().startswith((">", "#"))
+        ).strip()
+        urls = set(extract_urls(body))
+        if not urls:
+            continue  # e.g. a heading or a conclusion with no separate source
+        links = set(_PROSE_LINK.findall(body))
+        if len(links) != 1 or links != urls:
+            return ""
+        url = next(iter(links))
+        if url in ordered or not any(char.isalpha() for char in _PROSE_LINK.sub("", body)):
+            return ""  # repeat or detached citation: no reliable item boundary
+        ordered.append(url)
+    return ordered[number - 1] if 1 <= number <= len(ordered) else ""
+
+
 def previous_item_url(request: str, previous_reply: str) -> str:
-    """Resolve an ordinal against the most recent answer's numbered or bulleted citations."""
+    """Resolve an ordinal against displayed items or unambiguous cited prose."""
     if re.search(r"^(?:请)?(?:再试|重试|重新打开|重新读)", request) and not extract_urls(request):
         retry = re.fullmatch(
             r"未能读取这条引用的原文，无法逐字核对。\[原链接\]\((https?://[^\s]+)\)",
@@ -165,6 +192,14 @@ def previous_item_url(request: str, previous_reply: str) -> str:
     else:
         # Our price comparisons and partial answers use source-linked bullets.
         rows = re.findall(r"(?m)^[-*] +(\[[^\n]*?\]\(https?://[^\n]+)", previous_reply)
+        if literal_ordinal:
+            if not rows:
+                return _cited_prose_url(previous_reply, number)
+            if any(
+                _PROSE_LINK.search(line) and not line.lstrip().startswith(("-", "*", ">", "#"))
+                for line in previous_reply.splitlines()
+            ):
+                return ""  # incomparable ordinal schemes mixed in one reply
         if not 1 <= number <= len(rows) or re.search(r"(?m)^\d+[.、)]\s", previous_reply):
             return ""
         entry = rows[number - 1]
