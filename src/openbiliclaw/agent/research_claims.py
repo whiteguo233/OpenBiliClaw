@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 from openbiliclaw.sources.link_ingest import extract_urls
 
+from .research_markdown import without_markdown_code
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -118,12 +120,55 @@ _NO_REQUIRE = re.compile(
 )
 _OFFLINE = re.compile(r"离线|\boffline\b", re.I)
 
-_HTTP_ROUTING = re.compile(r"(?<![a-z0-9_])https?\s*(?:路由|routes?\b|routers?\b|routing\b)", re.I)
-_WEB_FRAMEWORK = re.compile(
-    r"(?<![a-z0-9_])(?:web|https?)\s*(?:(?:application|应用|服務|服务|开发|應用)\s*)?(?:框架|frameworks?\b)"
-    r"|网页(?:应用|开发)?框架",
+_HTTP_ROUTING = re.compile(
+    r"(?<![a-z0-9_])https?\s*(?:路由|routes?\b|routers?\b|routing\b)"
+    r"|路由\s*https?\s*请求|\b(?:rout(?:e|es|ed|ing))\s+https?\s+requests?\b",
     re.I,
 )
+_WEB_FRAMEWORK = re.compile(
+    r"(?<![a-z0-9_])(?:web|https?)\s*(?:(?:application|应用|服務|服务|开发|應用)\s*)?(?:框架|frameworks?\b)"
+    r"|(?:网页|網頁|网络|網路|网站)(?:应用|應用)?(?:开发|開發)?框架",
+    re.I,
+)
+_USE_CASE_TERM = r"(?:(?:使用|应用|應用)场景|適用場景|适用场景|用例|use cases?)"
+_USE_CASE_DENIAL = re.compile(
+    r"(?:原文|正文|帖子|文章|作者|README)(?:中|里|裡)?\s*(?:并|並)?"
+    r"(?:未|没有|沒|未曾)(?:明确|明確|具体|具體)?"
+    r"(?:列出|给出|給出|提供|提到|提及|说明|說明|包含)"
+    r"\s*(?:作者)?(?:明确|明確|具体|具體)?(?:的)?\s*" + _USE_CASE_TERM,
+    re.I,
+)
+_USE_CASE_HEADING = re.compile(
+    r"^\s*(?:#{1,6}\s+|[-*+]\s+)?(?:\*\*)?"
+    r"(?:" + _USE_CASE_TERM + r"|适合(?:的)?场景|適合(?:的)?場景|场景示例|場景示例)"
+    r"(?:\*\*)?\s*(?:[：:]\s*(?P<example>.*))?$",
+    re.I,
+)
+_USE_CASE_PLACEHOLDER = re.compile(
+    r"^(?:暂无|暫無|没有|沒有|未(?:列出|给出|提供)|无[。.!！]?$|待补充|稍后补充|"
+    r"none\b|n/a\b|no (?:examples?|use cases?)\b|not yet\b|tbd\b)",
+    re.I,
+)
+_USE_CASE_BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)、]\s+)(.+)$")
+
+
+def _explicit_use_case(body: str) -> bool:
+    """Only count a substantive example following a visible, explicit body label."""
+    lines = without_markdown_code(body, inline=False).splitlines()
+    for index, line in enumerate(lines):
+        label = _USE_CASE_HEADING.fullmatch(line)
+        if label is None:
+            continue
+        example = (label["example"] or "").strip()
+        if not example:
+            next_line = next((row for row in lines[index + 1 :] if row.strip()), "")
+            item = _USE_CASE_BULLET.fullmatch(next_line)
+            if item is None:
+                continue
+            example = item[1].strip()
+        if not _USE_CASE_PLACEHOLDER.match(example) and sum(c.isalpha() for c in example) >= 8:
+            return True
+    return False
 
 
 def _attributed(text: str, urls: tuple[str, ...]) -> Iterator[tuple[str, tuple[str, ...]]]:
@@ -223,7 +268,19 @@ def claim_gap(text: str, passages: dict[str, str], question: str = "") -> str:
             ):
                 return "所引原文无法核实标成逐字引用的内容。"
         for claim in _BOUNDARY.split(block):
-            if not claim.strip() or _UNCERTAIN.search(claim) or claim.strip().endswith("?"):
+            if claim.strip().endswith("?"):
+                continue
+            # An unequivocal claim that the single cited article never listed a
+            # use case is incompatible with a concrete labelled example there.
+            # Keep ordinary uncertainty and unlabelled mentions inconclusive.
+            targets = set(cited)
+            if (
+                len(targets) == 1
+                and _USE_CASE_DENIAL.search(claim)
+                and _explicit_use_case(passages.get(next(iter(targets)), ""))
+            ):
+                return "所引原文明确列出了使用场景，不能据此说原文未列出。"
+            if not claim.strip() or _UNCERTAIN.search(claim):
                 continue
             consensus = bool(_CONSENSUS.search(claim))
             scope = urls if consensus else cited
