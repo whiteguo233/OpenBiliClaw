@@ -1693,6 +1693,84 @@ def test_desktop_web_bilibili_qr_cancel_or_switch_skips_hidden_cookie(
     assert "cookie" not in saved["bilibili"]
 
 
+@pytest.mark.parametrize(
+    ("result", "copy"),
+    [
+        ("pending", "已停止扫码，本次未保存登录凭据。"),
+        ("not_saved", "手机已确认，但本次未保存登录凭据，请重试。"),
+        ("saved_unverified", "B 站登录凭据已保存，但暂时无法验证，请检查接入状态。"),
+        ("logged_in", "B 站登录已保存。"),
+        (None, "无法确认是否已保存 B 站登录，请先检查接入状态。"),
+        ("ambiguous", "无法确认是否已保存 B 站登录，请先检查接入状态。"),
+    ],
+)
+def test_desktop_web_bilibili_qr_stop_while_poll_in_flight(
+    guided_init_server: tuple[str, GuidedInitStub],
+    chromium_page: Any,
+    result: str | None,
+    copy: str,
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    requests = _open_bilibili_settings(page, base_url, "https://passport.bilibili.com/scan")
+    polls: list[Any] = []
+    page.route("**/api/bilibili/auth/qrcode/poll", lambda route: polls.append(route))
+    page.locator("#biliAuth").select_option("qrcode")
+    login = page.locator("#biliQrLoginBtn")
+    login.click()
+    page.locator("#biliQrCode svg").wait_for()
+    with page.expect_request("**/api/bilibili/auth/qrcode/poll"):
+        page.clock.fast_forward(3000)
+    cancel = page.locator("#biliQrCancelBtn")
+    cancel.click()
+    page.locator("#biliQrStatus", has_text="正在等待最后一次查询结果").wait_for()
+    assert page.locator("#biliQrCode svg").count() == 0
+    assert login.is_disabled() and page.locator("#settingsSaveBtn").is_disabled()
+    assert len(polls) == 1
+    poll = polls[0]
+    if result is None:
+        poll.abort()
+    elif result == "ambiguous":
+        poll.fulfill(json={"ok": False, "status": "logged_in"})
+    else:
+        poll.fulfill(json={"ok": True, "status": result})
+    page.locator("#biliQrStatus", has_text=copy).wait_for()
+    assert login.is_enabled() and cancel.is_hidden()
+    page.clock.fast_forward(10000)
+    assert sum(req.url.endswith("/qrcode/poll") for req in requests) == 1
+    assert stub.config_puts == []
+
+
+def test_desktop_web_bilibili_qr_switch_during_poll_keeps_cookie_draft(
+    guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    requests = _open_bilibili_settings(page, base_url, "https://passport.bilibili.com/scan")
+    polls: list[Any] = []
+    page.route("**/api/bilibili/auth/qrcode/poll", lambda route: polls.append(route))
+    auth = page.locator("#biliAuth")
+    auth.select_option("qrcode")
+    page.locator("#biliQrLoginBtn").click()
+    page.locator("#biliQrCode svg").wait_for()
+    with page.expect_request("**/api/bilibili/auth/qrcode/poll"):
+        page.clock.fast_forward(3000)
+    auth.select_option("cookie")
+    cookie = page.locator("#biliCookie")
+    cookie.fill("SESSDATA=synthetic-manual-draft")
+    assert page.locator("#settingsSaveBtn").is_disabled()
+    assert len(polls) == 1
+    polls[0].fulfill(json={"ok": True, "status": "saved_unverified"})
+    page.locator("#settingsSaveBtn:enabled").wait_for()
+    assert cookie.input_value() == "SESSDATA=synthetic-manual-draft"
+    auth.select_option("qrcode")
+    page.locator("#biliQrStatus", has_text="已保存，但暂时无法验证").wait_for()
+    assert page.locator("#biliQrCode svg").count() == 0
+    page.clock.fast_forward(10000)
+    assert sum(req.url.endswith("/qrcode/poll") for req in requests) == 1
+    assert stub.config_puts == []
+
+
 def test_desktop_web_bilibili_qr_rejects_foreign_url(
     guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any
 ) -> None:

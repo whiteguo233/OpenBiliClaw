@@ -7,9 +7,10 @@
 | 接口 | 行为 |
 | --- | --- |
 | `POST /api/bilibili/auth/qrcode` | 创建登录会话，返回 `qrcode_url`、`qrcode_key` 和 `expires_in`（秒）。 |
-| `POST /api/bilibili/auth/qrcode/poll` | 桌面 Web 以 JSON 请求体 `{"qrcode_key":"…"}` 查询状态，避免密钥出现在后端访问日志的 URL 中。保留移动端使用的 GET 查询参数形式。 |
+| `POST /api/bilibili/auth/qrcode/poll` | 桌面 Web 以 JSON 请求体 `{"qrcode_key":"…"}` 查询状态，避免密钥出现在后端访问日志的 URL 中。 |
+| `GET /api/bilibili/auth/qrcode/poll` | 接受 `qrcode_key` 或原生移动端旧参数 `key`（二选一）。旧参数仅在登录已保存并验证后返回移动端识别的 `confirmed`；手机确认后未保存或未验证时，使用旧客户端的终止状态 `expired` 停止轮询，`outcome` 和 `message` 保留具体结果。GET 也适用变更请求的 CSRF 检查，移动端已有对应请求头。 |
 
-创建和轮询都要求可信本机或通过认证。`pending` 表示等待扫码，`scanned` 表示等待手机确认，`expired` 表示已过期。手机确认后沿用统一的凭据写入流程，只有验证通过才返回 `logged_in`。缺少凭据、校验失败或网络异常导致凭据尚未验证时返回 `confirmed`，不向前端返回 Cookie。
+创建和轮询都要求可信本机或通过认证。`pending` 表示等待扫码，`scanned` 表示等待手机确认，`expired` 表示已过期。手机确认后沿用统一的凭据写入流程：`not_saved` 表示没有获得有效凭据且没有保存；`saved_unverified` 表示凭据已保存但因网络问题未能验证；`logged_in` 表示已保存且验证通过。浏览器停止请求不构成服务端撤销；若请求中断而没有回执，应先检查接入状态。不向前端返回 Cookie。
 
 ## 蓝鱼实验室（待发布）
 

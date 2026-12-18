@@ -60,6 +60,8 @@ _CSRF_GET_EXACT = frozenset(
         "/api/sources/instagram/next-task",
         "/api/sources/tiktok/next-task",
         "/api/recommendations",
+        # A confirmed QR attempt can save Bilibili credentials.
+        "/api/bilibili/auth/qrcode/poll",
     }
 )
 _CSRF_GET_PREFIXES = ("/api/chat/turns/",)  # GET /api/chat/turns/{id} resumes a pending turn

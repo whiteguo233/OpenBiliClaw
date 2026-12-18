@@ -8259,20 +8259,29 @@ def create_app(
 
     @app.get("/api/bilibili/auth/qrcode/poll", response_model=None)
     async def bilibili_qrcode_poll(
-        request: Request, qrcode_key: Annotated[_BilibiliQRCodeKey, Query()]
+        request: Request,
+        qrcode_key: Annotated[str | None, Query()] = None,
+        key: Annotated[str | None, Query()] = None,
     ) -> dict[str, Any] | JSONResponse:
-        """Poll a Bilibili web QR login session for existing mobile clients."""
-        return await _poll_bilibili_qrcode(request, qrcode_key)
+        """Poll for existing clients, including the native app's legacy key alias."""
+        if (qrcode_key is None) == (key is None):
+            raise HTTPException(status_code=422, detail="Supply exactly one QR key")
+        return await _poll_bilibili_qrcode(
+            request,
+            _validate_bilibili_qrcode_key(qrcode_key if key is None else key),
+            source="mobile_qrcode",
+            legacy_mobile=key is not None,
+        )
 
     @app.post("/api/bilibili/auth/qrcode/poll", response_model=None)
     async def bilibili_qrcode_poll_post(
         request: Request, qrcode_key: Annotated[_BilibiliQRCodeKey, Body(embed=True)]
     ) -> dict[str, Any] | JSONResponse:
         """Poll a QR login session without putting the key in the request URL."""
-        return await _poll_bilibili_qrcode(request, qrcode_key)
+        return await _poll_bilibili_qrcode(request, qrcode_key, source="desktop_qrcode")
 
     async def _poll_bilibili_qrcode(
-        request: Request, qrcode_key: str
+        request: Request, qrcode_key: str, *, source: str, legacy_mobile: bool = False
     ) -> dict[str, Any] | JSONResponse:
         denied = _bilibili_credential_gate(request)
         if denied is not None:
@@ -8292,7 +8301,10 @@ def create_app(
 
         status = str(data.get("status", "pending"))
         user = None
+        message = str(data.get("message", "") or "")
         if status == "confirmed":
+            status = "not_saved"
+            message = "Bilibili sign-in was confirmed but no credential was saved."
             cookie_header = str(data.get("cookie") or "") or _qr_cookie_header(
                 str(data.get("url", "") or "")
             )
@@ -8301,22 +8313,37 @@ def create_app(
                     "bilibili",
                     kind="cookie",
                     value=cookie_header,
-                    source="mobile_qrcode",
+                    source=source,
                 )
-                # A network failure can leave a cookie stored but unverified.
+                # Accepted also covers the already-stored (unchanged) credential.
                 if result.accepted and result.authenticated:
                     status = "logged_in"
+                    message = ""
                     user = {
                         "mid": result.user_id or 0,
                         "name": result.username or "",
                         "face": "",
                         "vip": False,
                     }
+                elif result.accepted and result.unverified:
+                    status = "saved_unverified"
+                    message = "Bilibili credential was saved but could not be verified."
+        outcome: dict[str, str] = {}
+        if legacy_mobile:
+            # The existing native timer stops only on confirmed or expired.
+            # Once the phone confirms, this QR attempt is over even when
+            # saving/verification fails. Keep the precise outcome and message.
+            if status == "logged_in":
+                status = "confirmed"
+            elif status in {"not_saved", "saved_unverified"}:
+                outcome = {"outcome": status}
+                status = "expired"
         return {
             "ok": True,
             "status": status,
             "user": user,
-            "message": str(data.get("message", "") or ""),
+            "message": message,
+            **outcome,
         }
 
     @app.get("/api/bilibili/auth/status")

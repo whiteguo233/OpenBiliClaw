@@ -13091,9 +13091,15 @@ ${cardFeedbackBarHtml()}`;
       });
     }
 
-    function stopBiliQrLogin(message = "") {
-      if (state.biliQrSession) {
-        state.biliQrSession.abort();
+    function stopBiliQrLogin(message) {
+      const session = state.biliQrSession;
+      if (session?.polling) {
+        // The backend may already have saved credentials. Let the current
+        // request report its outcome, but never dispatch another poll.
+        session.stopping = true;
+        message = "已停止扫码，正在等待最后一次查询结果…";
+      } else if (session) {
+        session.controller.abort();
         state.biliQrSession = null;
         renderSettingsDirty();
       }
@@ -13101,12 +13107,14 @@ ${cardFeedbackBarHtml()}`;
       $("#biliQrDataNotice").hidden = true;
       $("#biliQrCode").replaceChildren();
       $("#biliQrCancelBtn").hidden = true;
-      $("#biliQrStatus").textContent = message;
+      if (message !== undefined) $("#biliQrStatus").textContent = message;
+      else if (session && !session.polling) $("#biliQrStatus").textContent = "";
     }
 
     async function startBiliQrLogin() {
-      if ($("#biliQrLoginBtn").disabled || getInput("biliAuth") !== "qrcode") return;
-      const session = new AbortController();
+      if (state.biliQrSession || $("#biliQrLoginBtn").disabled || getInput("biliAuth") !== "qrcode") return;
+      const controller = new AbortController();
+      const session = { controller, polling: false, stopping: false };
       state.biliQrSession = session;
       const status = $("#biliQrStatus");
       const code = $("#biliQrCode");
@@ -13117,17 +13125,17 @@ ${cardFeedbackBarHtml()}`;
       // Keep the key on the backend that issued it, out of URLs and access logs.
       const baseUrl = getApiBase();
       const post = (path, options = {}) => requestJsonStrict(path, {
-        baseUrl, method: "POST", signal: AbortSignal.any([session.signal, AbortSignal.timeout(30000)]),
+        baseUrl, method: "POST", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
         ...options,
       });
       try {
         const current = await requestJson(ENDPOINTS.biliAuthStatus, {
-          baseUrl, cache: "no-store", signal: AbortSignal.any([session.signal, AbortSignal.timeout(10000)]),
+          baseUrl, cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
         });
-        if (session.signal.aborted) return;
+        if (controller.signal.aborted) return;
         if (current?.status === "logged_in") {
           const confirmed = await confirmBiliQrLogin(current.user);
-          if (session.signal.aborted) return;
+          if (controller.signal.aborted) return;
           if (!confirmed) return stopBiliQrLogin();
         } else {
           // The status endpoint also reports an unreachable Bilibili account as expired.
@@ -13135,7 +13143,7 @@ ${cardFeedbackBarHtml()}`;
         }
         status.textContent = "正在生成二维码…";
         const qr = await post(ENDPOINTS.biliQr);
-        if (session.signal.aborted) return;
+        if (controller.signal.aborted) return;
         const url = new URL(qr.qrcode_url);
         const origins = ["https://account.bilibili.com", "https://passport.bilibili.com"];
         if (!qr.ok || !qr.qrcode_key || !origins.includes(url.origin) || url.username || url.password ||
@@ -13148,40 +13156,62 @@ ${cardFeedbackBarHtml()}`;
         const expiresAt = Date.now() + qr.expires_in * 1000;
         while (Date.now() < expiresAt) {
           await new Promise(resolve => window.setTimeout(resolve, 2500));
-          if (session.signal.aborted) return;
+          if (controller.signal.aborted) return;
           if (Date.now() >= expiresAt) break;
+          session.polling = true;
           const result = await post(`${ENDPOINTS.biliQr}/poll`, {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ qrcode_key: qr.qrcode_key }),
           });
-          if (session.signal.aborted) return;
-          if (result.status === "expired") break;
-          if (result.status === "pending") continue;
-          if (result.status === "scanned") {
+          session.polling = false;
+          if (controller.signal.aborted) return;
+          const outcome = result?.ok === true ? result.status : null;
+          if (session.stopping && ["pending", "scanned", "expired"].includes(outcome)) {
+            return stopBiliQrLogin("已停止扫码，本次未保存登录凭据。");
+          }
+          if (outcome === "expired") break;
+          if (outcome === "pending") continue;
+          if (outcome === "scanned") {
             status.textContent = "已扫码，请在手机上确认登录。";
             continue;
           }
-          if (result.status === "logged_in") {
-            setCookieOverrideInput("biliCookie", true, " B 站");
-            settingsDirtyFields.delete("biliCookie");
-            stopBiliQrLogin("B 站登录已保存。");
+          if (outcome === "logged_in" || outcome === "saved_unverified") {
+            if (!settingsDirtyFields.has("biliCookie")) {
+              setCookieOverrideInput("biliCookie", true, " B 站");
+            }
+            stopBiliQrLogin(outcome === "logged_in"
+              ? "B 站登录已保存。"
+              : "B 站登录凭据已保存，但暂时无法验证，请检查接入状态。");
+          } else if (outcome === "not_saved") {
+            stopBiliQrLogin("手机已确认，但本次未保存登录凭据，请重试。");
           } else {
-            stopBiliQrLogin("未能验证 B 站登录，请检查接入状态后重试。");
+            stopBiliQrLogin("无法确认是否已保存 B 站登录，请先检查接入状态。");
           }
-          void renderSourceCredentials(["bilibili"]);
-          void renderSourcesStatus();
-          void refreshInitStatus();
+          refreshBiliQrCredentialStatus();
           return;
         }
         stopBiliQrLogin("二维码已过期，请重新扫码。");
       } catch {
-        if (!session.signal.aborted) stopBiliQrLogin("扫码登录失败，请稍后重试。");
+        if (controller.signal.aborted) return;
+        if (session.polling) {
+          session.polling = false;
+          stopBiliQrLogin("无法确认是否已保存 B 站登录，请先检查接入状态。");
+          refreshBiliQrCredentialStatus();
+        } else {
+          stopBiliQrLogin("扫码登录失败，请稍后重试。");
+        }
       }
+    }
+
+    function refreshBiliQrCredentialStatus() {
+      void renderSourceCredentials(["bilibili"]);
+      void renderSourcesStatus();
+      void refreshInitStatus();
     }
 
     safeBind("#biliAuth", "change", syncBiliAuthFields);
     safeBind("#biliQrLoginBtn", "click", startBiliQrLogin);
-    safeBind("#biliQrCancelBtn", "click", () => stopBiliQrLogin("已取消扫码。"));
+    safeBind("#biliQrCancelBtn", "click", () => stopBiliQrLogin("已停止扫码。"));
     window.addEventListener("pagehide", () => stopBiliQrLogin());
 
     function syncBilibiliDateFields() {
