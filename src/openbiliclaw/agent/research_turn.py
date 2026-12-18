@@ -215,13 +215,15 @@ class ResearchTurn:
         # “Do not open any OTHER page” reinforces an existing exact allow-list.
         # Only remove that modifier for scheduling, never from the user's prompt.
         literal_query = explicit_search_term(scoped)
-        selected = tuple(p for p in self.sources.platforms if p not in self.sources.excluded)
+        selected_platforms = tuple(
+            p for p in self.sources.platforms if p not in self.sources.excluded
+        )
         self._literal_query = self.sources.literal_search
         self._literal_initial = bool(self._literal_query and literal_query == self._literal_query)
         self._literal_hits: set[str] = set()
         if self._literal_query and reference_url and self.sources.allows_url(reference_url):
             self._literal_hits.add(reference_url)
-        self._single_platform = selected[0] if len(selected) == 1 else ""
+        self._single_platform = selected_platforms[0] if len(selected_platforms) == 1 else ""
         single_github = bool(literal_query and self._single_platform == "github")
         explicit_single = bool(
             literal_query and self._single_platform and _SINGLE_ORIGINAL.search(direction)
@@ -417,7 +419,7 @@ class ResearchTurn:
                 "\n每个指定平台仅查一次用户指定的原词。不可补搜、换关键词、查其他平台或用本地历史。"
             )
             if self._literal_initial and "search_platform_content" in self.registry:
-                for platform in selected:
+                for platform in selected_platforms:
                     self.followups.pending.append(
                         (
                             "search_platform_content",
@@ -861,12 +863,12 @@ class ResearchTurn:
             rows = page.get("items", page.get("results"))
             if isinstance(rows, list):
                 self._literal_hits.update(
-                    url
+                    hit_url
                     for row in rows
                     if isinstance(row, dict)
-                    and isinstance(url := row.get("url"), str)
-                    and self.sources.allows_url(url)
-                    and infer_source_platform_from_url(url) == args.get("platform")
+                    and isinstance(hit_url := row.get("url"), str)
+                    and self.sources.allows_url(hit_url)
+                    and infer_source_platform_from_url(hit_url) == args.get("platform")
                 )
         if self._single_query and result.error != "source_scope":
             if name == "search_platform_content":
