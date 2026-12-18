@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from openbiliclaw.llm.base import LLMProviderError, LLMResponseError
 from openbiliclaw.llm.service import LLMServiceError
 
+from .research_followups import ordinal_sentence_request
 from .research_turn import ResearchTurn
 from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_text
 from .tools.registry import tool_user_message, validate_tool_arguments
@@ -301,6 +302,19 @@ class AgentLoop:
             reference_url=reference_url,
             purchase_context=purchase_context,
         )
+        if ordinal_sentence_request(raw_request) and (
+            not research.followups.reference_url or not research.sources.allows_url(reference_url)
+        ):
+            yield AgentEvent(
+                type="final",
+                text=(
+                    "无法确定你指的是哪一份原文。请贴出那一项的链接，我会只核对那一份。"
+                    if not reference_url
+                    else "当前来源范围不允许打开这条原文，我没有读取其他来源。"
+                ),
+                research_incomplete=True,
+            )
+            return
         registry = research.registry
         system_instruction += research.instructions
         tool_schemas = registry.llm_schemas()

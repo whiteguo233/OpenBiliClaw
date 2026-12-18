@@ -624,3 +624,26 @@ def test_tiktok_public_caption_requires_an_exact_work_and_author(handle, identif
     else:
         with pytest.raises(WebReadingError):
             _caption(markup, handle, identifier)
+
+
+@pytest.mark.parametrize(
+    ("name", "scope", "expected"),
+    [
+        ("收藏", "favorite", ["github:0", "github:1", "github:2"]),
+        ("稍后再看", "watch_later", ["github:3"]),
+    ],
+)
+async def test_shorthand_search_keeps_sqlite_list_membership(library, name, scope, expected):
+    from openbiliclaw.agent.research_scope import restrict_collection_tools, source_scope
+
+    registry = build_agent_tool_registry(AgentToolContext(database=library))
+    prompt = f"做深度研究，只搜本地{name}中「剪辑」的资料，禁止联网。"
+    selected = source_scope(prompt)
+    scoped = restrict_collection_tools(registry, selected.local)
+    result = await call(scoped, "search_local_content", scope="collected", query="剪辑")
+    assert result["scope"] == scope
+    assert [item["item_key"] for item in result["items"]] == expected
+    denied = await scoped.dispatch(
+        "read_content", {"item_key": "bilibili:BV1234567890", "scope": "collected"}
+    )
+    assert not denied.ok

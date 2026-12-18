@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.sources.link_ingest import extract_urls
 
+from .research_markdown import without_markdown_code
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -39,6 +41,13 @@ _FIRST = re.compile(
 )
 
 
+_ORDINAL = r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[条條项項个個款篇份]"
+_ORDINAL_SENTENCE = re.compile(
+    r"^\s*(?:请)?(?:只|仅)?逐字(?:引用|摘录|摘錄|摘抄)\s*"
+    + _ORDINAL
+    + r"[^，,。！？；;\n]{0,32}?(?:一|1)\s*句",
+    re.I,
+)
 _ONE_QUOTED_SENTENCE = re.compile(
     r"(?:逐字|原样|原樣)?(?:引用|摘录|摘錄|摘抄)(?:原文)?\s*(?:一|1)\s*句"
     r"|\bquote (?:one|a single) sentence\b",
@@ -46,18 +55,49 @@ _ONE_QUOTED_SENTENCE = re.compile(
 )
 
 
+def ordinal_sentence_request(request: str) -> bool:
+    """Identify a literal single-sentence request pointing only to an earlier item."""
+    return bool(_ORDINAL_SENTENCE.search(request)) and not extract_urls(request)
+
+
 def _first_quoted_sentence(passage: str) -> str:
-    """Select a complete sentence without joining different lines or altering text."""
-    code_block = False
-    for line in passage.splitlines():
-        line = line.strip()
-        if line.startswith(("```", "~~~")):
-            code_block = not code_block
-        if code_block or not line or line.startswith(("#", "~~~", "```")):
+    """Select one original prose sentence from a single contiguous paragraph."""
+    rst_indent: int | None = None
+    paragraph: list[str] = []
+    lines = without_markdown_code(passage, inline=False).splitlines()
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
+            paragraph.clear()
             continue
-        line = re.sub(r"^(?:[-*+] |[0-9]+[.)] )", "", line)
-        if match := re.match(r".+?(?:[。！？]|[.!?](?=\s|$))", line):
-            return match[0]
+        indent = len(raw) - len(raw.lstrip())
+        if rst_indent is not None:
+            if indent > rst_indent:
+                continue
+            rst_indent = None
+        if line == ".." or line.startswith(".. "):
+            rst_indent = indent
+            paragraph.clear()
+            continue
+        underline = i + 1 < len(lines) and re.fullmatch(r"([=~^*-])\1{2,}", lines[i + 1].strip())
+        if (
+            underline
+            or line.startswith(("#", ":", "|", "<", "[![", "[^"))
+            or not any(char.isalpha() for char in line)
+            or re.match(r"https?://", line, re.I)
+        ):
+            paragraph.clear()
+            continue
+        item = re.match(r"^(?:[-*+] |[0-9]+[.)] )", line)
+        if item:
+            paragraph.clear()
+            raw = line[item.end() :]
+        paragraph.append(raw)
+        prose = "\n".join(paragraph).lstrip()
+        if match := re.search(r"[。！？]|[.!?](?=\s|$)", prose):
+            sentence = prose[: match.end()]
+            if any(char.isalpha() for char in sentence):
+                return sentence
     return ""
 
 
@@ -103,7 +143,8 @@ def previous_item_url(request: str, previous_reply: str) -> str:
         )
         if retry:
             return retry[1]
-    if not re.search(
+    literal_ordinal = ordinal_sentence_request(request)
+    if not literal_ordinal and not re.search(
         r"^\s*(?:(?:请|麻烦)?(?:接着|接著|继续|再|帮我|请)?(?:核对|核對|查看|阅读|打开|重读)?\s*)"
         r"第\s*[一二三四五六七八九十0-9]+\s*[条條項项个個款篇份]|"
         r"刚才|剛才|上[面次条條]|前面|清[单單]|你(?:说|說|列|给|給)的|previous|above",
@@ -111,11 +152,13 @@ def previous_item_url(request: str, previous_reply: str) -> str:
         re.I,
     ):
         return ""
-    ordinal = re.search(r"第\s*(\d{1,2}|[一二三四五六七八九十])\s*[条條项項个個款篇份]", request)
+    ordinal = re.search(_ORDINAL, request)
     if not ordinal:
         return ""
     token = ordinal[1]
     number = int(token) if token.isdecimal() else "一二三四五六七八九十".index(token) + 1
+    if literal_ordinal:
+        previous_reply = without_markdown_code(previous_reply)
     item = re.search(rf"(?ms)^\s*{number}[.、)]\s*(.*?)(?=^\s*\d+[.、)]\s|\Z)", previous_reply)
     if item:
         entry = item[1]
@@ -125,6 +168,9 @@ def previous_item_url(request: str, previous_reply: str) -> str:
         if not 1 <= number <= len(rows) or re.search(r"(?m)^\d+[.、)]\s", previous_reply):
             return ""
         entry = rows[number - 1]
+    if literal_ordinal:
+        urls = extract_urls(entry)
+        return urls[0] if len(urls) == 1 else ""
     link = re.search(r"https?://[^\s)<>\]，。；]+", entry)
     return link[0].rstrip(".,;") if link else ""
 
@@ -186,7 +232,12 @@ class ResearchFollowups:
         ) and not re.search(
             r"翻译|翻譯|分析|比较|比較|为什么|為什麼|translate|analy[sz]e|compare", request, re.I
         )
-        self._one_quoted_sentence = self.verbatim and bool(_ONE_QUOTED_SENTENCE.search(request))
+        self._one_quoted_sentence = self.verbatim and (
+            ordinal_sentence_request(request) or bool(_ONE_QUOTED_SENTENCE.search(request))
+        )
+        self._readme_quote = self._one_quoted_sentence and bool(
+            ordinal_sentence_request(request) and re.search(r"\bREADME\b", request, re.I)
+        )
         self.caption_request = bool(
             self.reference_url
             and re.search(r"字幕|转写|转录|转文字|transcri(?:be|pt)", request, re.I)
@@ -207,7 +258,11 @@ class ResearchFollowups:
         self._read_titles: dict[str, str] = {}
         self._local_excerpts: dict[str, str] = {}
         if self.reference_url:
-            self.pending.append(("read_content", {"url": self.reference_url}))
+            read_args: dict[str, Any] = {"url": self.reference_url}
+            if self._one_quoted_sentence:
+                # A README can begin with a long badge or directive preamble.
+                read_args["chars"] = 3000
+            self.pending.append(("read_content", read_args))
 
     def material_note(self, answer: str) -> str:
         """Restore a requested source or evidence level using only the actual reads."""
@@ -271,6 +326,13 @@ class ResearchFollowups:
             ):
                 gap = data.get("gap") or "未取得可读字幕"
                 self.quote_reply = f"{gap}。[原链接]({url})"
+                return None
+            if (
+                self._readme_quote
+                and url == self.reference_url
+                and data.get("material") != "readme"
+            ):
+                self.quote_reply = f"未取得这条引用的 README，无法逐字摘录。[原链接]({url})"
                 return None
             if (
                 (self.verbatim or self.caption_request)

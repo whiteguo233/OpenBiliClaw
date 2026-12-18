@@ -17,6 +17,7 @@ from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
 from .research_channels import ResearchChannels, channel, issue_label
 from .research_claims import claim_gap, conditions
 from .research_followups import ResearchFollowups
+from .research_markdown import unwrap_guided_citations, without_markdown_code
 from .research_scope import (
     SourceScope,
     allowed_read_directions,
@@ -1003,7 +1004,7 @@ class ResearchTurn:
         if fixed:
             return (
                 "\n请直接回答原问题。把以下每个 Markdown 引用原样复制至少一次，"
-                "紧跟在对应原文支持的结论后。若该原文没有依据，说明缺口并标注对应引用。"
+                "在普通正文中使用可点击链接，不要把引用放入代码块或行内代码。紧跟在对应原文支持的结论后。若该原文没有依据，说明缺口并标注对应引用。"
                 "一行一个来源，区分版本、否定、操作对象和单位；有冲突则分列，勿合并为共识。"
                 "链接仅作引用，不能代替正文证据，不要使用指定链接以外的地址。\n" + "\n".join(lines)
             )
@@ -1027,7 +1028,10 @@ class ResearchTurn:
             return self.partial(), ""
         eligible = self._originals()
         originals = {doc.url for doc in eligible}
-        cited = set(extract_urls(text))
+        if self._required_links:
+            text = unwrap_guided_citations(text, originals & self._required_links)
+        prose = without_markdown_code(text)
+        cited = set(extract_urls(prose))
         known = {doc.url for doc in self.materials.values()}
         cited_sources = {doc.source for doc in eligible if doc.url in cited}
         snapshots = self._snapshot_notes()
@@ -1070,7 +1074,7 @@ class ResearchTurn:
                 for doc in eligible
                 if not doc.local and doc.url in self._required_links
             }
-            if reason := claim_gap(text, passages, self._direction):
+            if reason := claim_gap(prose, passages, self._direction):
                 return self.partial(explanation=reason), ""
         return text + ("\n\n资料范围：" + gap if gap else "") + self.followups.material_note(
             text

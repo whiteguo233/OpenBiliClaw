@@ -24,7 +24,7 @@ from .tools.registry import ToolRegistry
 # Common explicit source selections. Ordinary mentions ("我收藏过…最近有什么新的？")
 # leave all tools available. Only the user's own turns can select/release a scope.
 _COLLECTION = re.compile(
-    r"(?:(?:只(?:能|允许|許)?|仅|僅)(?:用|使用|参考|參考|从|從|在|看|查|搜索|搜尋|读|讀|检索)"
+    r"(?:(?:只(?:能|允许|許)?|仅|僅)(?:用|使用|参考|參考|从|從|在|看|查|搜(?:索|尋)?|读|讀|检索)"
     r"|仅限|僅限|限定(?:于|於)?)(?:在|从|從)?"
     r"(?:我(?:之前|以前)?(?:的)?|本地)?(收藏|稍[后後]再看)"
     r"|(?:列出|列举|列舉|找出|整理)(?:我(?:的)?)?(收藏|稍[后後]再看)(?:夹|夾)?[里裡中内內]的?(?:全部|所有|每[个個条條])"

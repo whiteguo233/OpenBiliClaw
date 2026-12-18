@@ -1474,3 +1474,159 @@ def test_no_supplemental_search_does_not_override_an_explicit_offline_rule():
     assert source_scope(f"{REQUEST}。不要上网补搜，也不要联网。").local == "collected"
     assert source_scope("只查 GitHub。不要上网补搜。").local == "collected"
     assert source_scope(f"{REQUEST}。不要上网补搜。不要打开任何网页。").no_web
+
+
+_ORDINAL_QUOTE = "只逐字摘录第二份 README 中一句介绍该项目原文，并引用链接；不要新增来源。"
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [f"1. [甲]({A})\n2. [乙]({B})", f"- [甲]({A})\n  > 甲的原文\n- [乙]({B})\n  > 乙的原文"],
+)
+async def test_natural_ordinal_quotes_prose_not_rst_or_code_and_keeps_fixed_scope(prior):
+    opened = []
+    sentence = "The pytest framework makes it easy to write small,\nreadable tests."
+    content = (
+        ".. image:: https://example.com/badge.svg\n"
+        "   :target: https://example.com\n"
+        "   Fake badge description.\n\n"
+        "===\n"
+        "~~~rst\nNot source prose.\n```\nStill code.\n~~~\n"
+        "...\n"
+        ":alt: Another directive.\n"
+        "pytest\n======\n"
+        f"{sentence} This sentence must not appear."
+    )
+
+    def read(args):
+        opened.append(args["url"])
+        return json.dumps({"url": args["url"], "material": "readme", "content": content})
+
+    registry = ToolRegistry([Tool("read_content", "", read)])
+    scope = source_scope(_ORDINAL_QUOTE, [REQUEST])
+    assert scope.links_only and scope.urls == (A, B)
+    reference = previous_item_url(_ORDINAL_QUOTE, prior)
+    events = [
+        e
+        async for e in AgentLoop(Model(), registry).run(
+            system_instruction="",
+            user_message=_ORDINAL_QUOTE,
+            sources=scope,
+            reference_url=reference,
+        )
+    ]
+    answer = events[-1].text
+    assert reference == B and opened == [B]
+    assert "\n".join("> " + line for line in sentence.splitlines()) in answer
+    assert f"[原链接]({B})" in answer
+    assert not any(
+        word in answer for word in (A, "badge", "Still code", "Another directive", "must not")
+    )
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [
+        f"- [甲]({A})",
+        f"1. [甲]({A})\n2. [乙]({B}) 和 [甲]({A})",
+        f"1. [甲]({A})\n```markdown\n2. [乙]({B})\n```",
+    ],
+)
+async def test_missing_or_ambiguous_ordinal_asks_for_url_without_tools_or_model(prior):
+    reference = previous_item_url(_ORDINAL_QUOTE, prior)
+    assert not reference
+    events = await run(
+        Model(),
+        [Tool("read_content", "", lambda _: pytest.fail("unresolved read"))],
+        _ORDINAL_QUOTE,
+    )
+    assert len(events) == 1 and events[0].research_incomplete
+    assert "请贴出那一项的链接" in events[0].text
+
+
+@pytest.mark.parametrize("scope", ("favorite", "watch_later"))
+def test_search_shorthand_does_not_widen_saved_list_or_enable_online(scope):
+    name = {"favorite": "收藏", "watch_later": "稍后再看"}[scope]
+    prompt = (
+        f"做深度研究，只搜本地{name}中 obc-qa-nonexistent 的相关资料，禁止联网；没找到就说没找到。"
+    )
+    selected = source_scope(prompt)
+    assert selected.local == scope
+    assert not selected.permits("search_web", {"query": "obc-qa-nonexistent"})
+    assert not selected.permits("search_platform_content", {"platform": "github"})
+
+
+async def test_fixed_answer_unwraps_only_exact_guided_citations_without_touching_code():
+    cite = f"- [来源 1]({A})"
+    original_code = "```python\nprint('Keep this code intact.')\n```"
+    raw = f"已读取原文。\n\n{original_code}\n\n```markdown\n{cite}\n```"
+    reads = []
+
+    def read(args):
+        reads.append(args["url"])
+        return document(A, "readme")
+
+    events = await run(
+        Model(LLMResponse(content=raw)),
+        [Tool("read_content", "", read)],
+        f"做深度研究，只用以下指定链接：{A}",
+    )
+    assert reads == [A]
+    assert cite in events[-1].text and "```markdown" not in events[-1].text
+    assert original_code in events[-1].text
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "这不是普通链接。\n```python\nurl = '[来源 1]({url})'\n```",
+        "这不是普通链接。 `[来源 1]({url})`",
+        "这不是普通链接。\n```markdown\n表述示例：\n- [来源 1]({url})\n```",
+        "这不是普通链接。\n```markdown\n- [来源 1]({url})\n- [来源 2](https://example.com)\n```",
+    ],
+)
+async def test_code_only_citations_are_rejected_after_one_bounded_correction(template):
+    raw = template.format(url=A)
+    reads = []
+
+    def read(args):
+        reads.append(args["url"])
+        return document(A, "readme")
+
+    events = await run(
+        Model(LLMResponse(content=raw), LLMResponse(content=raw)),
+        [Tool("read_content", "", read)],
+        f"做深度研究，只用以下指定链接：{A}",
+    )
+    assert reads == [A]
+    assert "这不是普通链接。" not in events[-1].text
+    assert "引用未通过核对" in events[-1].text and A in events[-1].text
+
+
+@pytest.mark.parametrize("restriction", ["禁止联网", "排除 V2EX"])
+async def test_natural_ordinal_does_not_override_excluded_prior_link(restriction):
+    q = _ORDINAL_QUOTE + restriction
+    ref = previous_item_url(q, f"1. [甲]({A})\n2. [乙]({B})")
+    scope = source_scope(q, [REQUEST])
+    assert ref == B and not scope.allows_url(ref)
+    registry = ToolRegistry([Tool("read_content", "", lambda _: pytest.fail("excluded read"))])
+    events = [
+        e
+        async for e in AgentLoop(Model(), registry).run(
+            system_instruction="", user_message=q, sources=scope, reference_url=ref
+        )
+    ]
+    assert len(events) == 1 and events[0].research_incomplete
+    assert "没有读取其他来源" in events[0].text
+
+
+async def test_requested_readme_does_not_quote_metadata_or_guess():
+    registry = ToolRegistry([Tool("read_content", "", lambda a: document(a["url"], "description"))])
+    events = [
+        e
+        async for e in AgentLoop(Model(), registry).run(
+            system_instruction="", user_message=_ORDINAL_QUOTE, reference_url=B
+        )
+    ]
+    assert "未取得这条引用的 README" in events[-1].text
+    assert "有原文内容" not in events[-1].text
