@@ -2,6 +2,16 @@
 
 知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展回执如果恰在落库前被新租约接手，数据库拒绝变更并同样返回 409。 如果旧扩展已经暂存首个终态、但在提交状态前中断，新扩展重领后使用新 token 原子完成该终态，保留旧的 canonical 内容。旧扩展、个人行为导入和 native save 保留既有契约。
 
+## B 站主账号扫码登录（待发布）
+
+| 接口 | 行为 |
+| --- | --- |
+| `POST /api/bilibili/auth/qrcode` | 创建登录会话，返回 `qrcode_url`、`qrcode_key` 和 `expires_in`（秒）。 |
+| `POST /api/bilibili/auth/qrcode/poll` | 桌面 Web 以 JSON 请求体 `{"qrcode_key":"…"}` 查询状态，避免密钥出现在后端访问日志的 URL 中。 |
+| `GET /api/bilibili/auth/qrcode/poll` | 接受 `qrcode_key` 或原生移动端旧参数 `key`（二选一）。旧参数仅在登录已保存并验证后返回移动端识别的 `confirmed`；手机确认后未保存或未验证时，使用旧客户端的终止状态 `expired` 停止轮询，`outcome` 和 `message` 保留具体结果。GET 也适用变更请求的 CSRF 检查，移动端已有对应请求头。 |
+
+创建和轮询都要求可信本机或通过认证。`pending` 表示等待扫码，`scanned` 表示等待手机确认，`expired` 表示已过期。手机确认后沿用统一的凭据写入流程：`not_saved` 表示没有获得有效凭据且没有保存；`saved_unverified` 表示凭据已保存但因网络问题未能验证；`logged_in` 表示已保存且验证通过。浏览器停止请求不构成服务端撤销；若请求中断而没有回执，应先检查接入状态。不向前端返回 Cookie。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |
