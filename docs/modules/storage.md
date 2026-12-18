@@ -980,3 +980,9 @@ db.suppress_low_confidence_recommendations()
 | 已实现能力 | 公共接口与边界 |
 | --- | --- |
 | storage | 新增 `storage.metadata_repair.repair_metadata(database, apply=False, backup=None)` 及 `python -m openbiliclaw.storage.metadata_repair`。默认只读预览；apply 必须提供不存在的备份路径，使用 SQLite backup 获取一致副本，然后条件更新空字段。仅同平台同内容 ID 可互补作者、绝对日期、正文、描述、标签；冲突不择一，历史相对日期不复制，评分/状态/行为不改，也不发网络/模型请求。 |
+
+### 本地画像重算预检
+
+`Database.read_profile_rebuild_events(path, limit=...)` 通过只读 SQLite 连接复用
+`query_events` 的排序与失活账号过滤，不创建或迁移数据库、不修改任何事件。
+此入口供 CLI 预检和执行前范围复核；模型费用仍通过独立的用量账本记录。

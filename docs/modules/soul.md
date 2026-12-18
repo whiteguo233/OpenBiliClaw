@@ -626,7 +626,7 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 
 日常行为事件先由 `MemoryManager.propagate_event()` 写入 SQLite 事件层。它当前只负责**落事实**，不会自动一路向上刷新五层。
 
-初始化建档或手动 `rebuild-profile` 这类批量重建路径，才会由 `SoulEngine.analyze_events(events)` 直接触发偏好分析：
+引导初始化由 `SoulEngine.analyze_events(events)` 直接触发批量偏好分析：
 
 1. 读取当前 `preference` 层。
 2. 调用 `PreferenceAnalyzer.analyze_events()`。
@@ -651,6 +651,14 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 - `exploration_openness`
 - `disliked_topics`
 - `favorite_up_users`
+
+独立的 CLI `rebuild-profile --apply` 使用 `SoulEngine.stage_local_profile_rebuild(...)`：
+复用引导的分批分析、近期证据规则和旧行为归档规则，随后计算画像，不提前落库，不改写
+觉察、洞察、对话或用户修正。存量偏好保留原有标签权重与状态，只补充不冲突的新标签；
+没有可靠逐标签归因时，不自动降权或归档旧同名活跃兴趣，也不自动激活旧归档项。
+综合完成后，CLI 在现有数据目录运行锁内备份并发布两层和有效画像镜像。`profile_analysis_rules.json` 独立于画像结构版本，记录引导初始化或全范围本地重算所用
+的分析算法，有限来源重算仅记范围回执。元数据参与本地重算的恢复边界；正常增量同步、
+账本与用户修正不依赖该文件。CLI 查看与预检可提示旧规则，但默认不执行重算。
 
 #### 偏好层合并规则
 

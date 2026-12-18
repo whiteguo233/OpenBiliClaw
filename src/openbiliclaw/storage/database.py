@@ -26,6 +26,7 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -6107,6 +6108,19 @@ class Database:
         params.append(limit)
         cursor = self.conn.execute(sql, params)
         return [dict(row) for row in cursor.fetchall()]
+
+    @classmethod
+    def read_profile_rebuild_events(cls, db_path: Path, *, limit: int) -> list[dict[str, Any]]:
+        """Read active local evidence without creating or migrating a database."""
+        if not db_path.is_file():
+            return []
+        with closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        ) as connection:
+            connection.row_factory = sqlite3.Row
+            database = cls(db_path)
+            database._conn = connection
+            return database.query_events(limit=limit)
 
     def recent_event_urls(
         self,

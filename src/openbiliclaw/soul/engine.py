@@ -443,6 +443,7 @@ class SoulEngine:
         dialogue_tone_prompt: str = "",
         output_language: str = "",
         database: Any | None = None,
+        run_startup_maintenance: bool = True,
     ) -> None:
         self._llm = llm
         self._memory = memory
@@ -588,6 +589,7 @@ class SoulEngine:
         # and expose a deterministic wait hook for tests / shutdown.
         self._background_edit_tasks: set[asyncio.Task[Any]] = set()
         self._init_cognition_context: dict[str, object] = {}
+        self._pending_guided_rules_events: int | None = None
         # Phase 0 audit ledger. Best-effort observer over profile write points;
         # a ledger failure is logged at WARNING and never blocks a write. Resolve
         # the database from the explicit arg or the memory manager's handle.
@@ -598,7 +600,7 @@ class SoulEngine:
         # (P1 retired). Idempotent (marker + content-hash dedup) and best-effort —
         # a failure never blocks engine construction. Runs before the first
         # pipeline save so the raw deep-buffer keys are still on disk to read.
-        if data_dir is not None:
+        if run_startup_maintenance and data_dir is not None:
             try:
                 migrate_pipeline_deep_buffers(data_dir, memory, self._ledger)
             except Exception:
@@ -649,10 +651,11 @@ class SoulEngine:
         # session — reconcile it to ``applied_unverified`` (never resubmit;
         # prefer under- to double-counting). Fresh replays created later in THIS
         # session are consumed by ``replay_held_updates`` instead. Best-effort.
-        try:
-            self._confusion_manager.recover_replaying()
-        except Exception:
-            logger.debug("held-replay crash recovery failed", exc_info=True)
+        if run_startup_maintenance:
+            try:
+                self._confusion_manager.recover_replaying()
+            except Exception:
+                logger.debug("held-replay crash recovery failed", exc_info=True)
 
     def set_embedding_service(self, embedding_service: Any) -> None:
         """Attach or update the embedding service after construction.
@@ -717,6 +720,7 @@ class SoulEngine:
             len(events),
             event_chunk_size,
         )
+        self._pending_guided_rules_events = None
         t0 = _time.monotonic()
         preference_layer = self._memory.get_layer("preference")
         updated_preference = await self._preference_analyzer.analyze_events(
@@ -748,11 +752,60 @@ class SoulEngine:
             preference_layer.data.update(updated_preference)
             preference_layer.save()
             _entry.after = dict(updated_preference)
+        if archive_historical_interests:
+            self._pending_guided_rules_events = len(events)
         logger.info(
             "analyze_events done: events=%d elapsed=%.1fs",
             len(events),
             _time.monotonic() - t0,
         )
+
+    async def stage_local_profile_rebuild(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        event_chunk_size: int,
+        no_analyze: bool,
+        analysis_timeout: float | None = None,
+        profile_timeout: float | None = None,
+    ) -> tuple[dict[str, Any], OnionProfile]:
+        """Compute both derived layers without writing either or changing cognition records."""
+        from .local_profile_rebuild import preserve_existing_preference
+
+        existing = dict(self._memory.get_layer("preference").data)
+        preference = existing
+        if not no_analyze:
+            analyzed = await asyncio.wait_for(
+                self._preference_analyzer.analyze_events(
+                    events=events,
+                    existing_preference=existing,
+                    event_chunk_size=event_chunk_size,
+                    ground_init_awareness=True,
+                    archive_historical_interests=True,
+                ),
+                timeout=analysis_timeout,
+            )
+            analyzed.pop(INIT_COGNITION_CONTEXT_KEY, None)
+            preference = preserve_existing_preference(existing, analyzed)
+        legacy = await asyncio.wait_for(
+            self._profile_builder.build(
+                history=events,
+                preference=preference,
+                awareness_notes=[
+                    awareness_note_to_dict(item) for item in self._load_awareness_notes()
+                ],
+                active_insights=[
+                    insight_hypothesis_to_dict(item) for item in self._load_insights()
+                ],
+            ),
+            timeout=profile_timeout,
+        )
+        profile = OnionProfile.from_legacy(legacy)
+        profile.populate_from_flat_preference(preference)
+        created_at = self._memory.get_layer("soul").data.get("created_at")
+        if isinstance(created_at, str) and created_at:
+            profile.created_at = created_at
+        return preference, profile
 
     async def build_initial_profile(self, history: list[dict[str, Any]]) -> OnionProfile:
         """Build an initial soul profile from historical data.
@@ -809,6 +862,19 @@ class SoulEngine:
             soul_layer.save()
             _entry.after = dict(soul_layer.data)
         self._memory.sync_profile_files(profile)
+        if self._pending_guided_rules_events is not None:
+            from .local_profile_rebuild import write_guided_analysis_rules
+
+            try:
+                data_dir = getattr(self._memory, "_data_dir", None)
+                if isinstance(data_dir, Path):
+                    write_guided_analysis_rules(data_dir, events=self._pending_guided_rules_events)
+            except (ValueError, OSError) as exc:
+                logger.warning(
+                    "Guided profile was saved; analysis rules receipt not written: %s", exc
+                )
+            finally:
+                self._pending_guided_rules_events = None
         self._init_cognition_context = {}
         logger.info(
             "build_initial_profile done: total_elapsed=%.1fs",
