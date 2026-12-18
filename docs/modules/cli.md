@@ -53,12 +53,18 @@ openbiliclaw rebuild-profile --source instagram --limit 5000 --apply
 预检打印选中数、来源分布、已知动作日期、未知时间条数与模型调用粗估。请求可能因 prompt
 大小或错误恢复拆分，实际费用取决于配置模型和用量，不能从该粗估推出免费或上限。
 `--no-analyze` 保留偏好文件，仅重新综合画像。没有事件则非零退出；执行时仍检查模型配置。
+`--stage-timeout 秒数` 可限制单个模型阶段等待时间，超时不会发布画像。
 
-这是 CLI 的离线维护路径，暂不新增桌面 Web、移动 Web 或插件入口。会在
-`memory/profile_rebuild_backups/before-*/` 保留旧文件，普通写入错误或 Ctrl-C 尝试自动恢复。
-若系统强制终止进程而来不及回滚，保持后端关闭，按该次备份的 `manifest.json`
-恢复原有文件，并删除仅这次新建的同名文件（`absent_before` 列表）。
-验证时使用隔离的 `OPENBILICLAW_PROJECT_ROOT`。
+这是 CLI 的离线维护路径，暂不新增桌面 Web、移动 Web 或插件入口。旧画像初次缺少
+分析规则版本、或版本低于当前应用时，`profile` 和预检会说明变更原因；可以按原样继续用，
+不会自动调用模型或改写。退出后端后可运行 `rebuild-profile --skip-upgrade` 跳过本版提示；
+只记录忽略状态，不修改画像规则版本。较新应用写入的规则版本不能用旧应用执行重算。限来源重算只记
+范围回执，不把其它来源标记为已重算；`--no-analyze` 不改变规则版本。
+
+会在 `memory/profile_rebuild_backups/before-*/` 保留旧文件。普通写入错误或 Ctrl-C
+会自动回滚；进程被强制结束时，下次启动后端会在打开实时运行组件前按恢复记录校验并回滚。
+如发现第三方新改动或备份缺损，暂停恢复而不是覆盖改动，请核对指定备份的
+`manifest.json`。验证时使用隔离的 `OPENBILICLAW_PROJECT_ROOT`。
 
 ```bash
 openbiliclaw [--log-level DEBUG|INFO|WARNING|ERROR] <命令>

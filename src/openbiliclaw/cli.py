@@ -7354,6 +7354,7 @@ def logs_prune(
 def _acquire_server_migration_guard() -> Any:
     """Exclusively apply a staged import before any server-side DB access."""
     from openbiliclaw.config import _project_root, load_config
+    from openbiliclaw.soul.local_profile_rebuild import recover_pending_profile_rebuild
     from openbiliclaw.storage.migration import (
         acquire_migration_runtime_guard,
         apply_pending_migration,
@@ -7374,6 +7375,8 @@ def _acquire_server_migration_guard() -> Any:
         )
         raise typer.Exit(code=1)
     try:
+        if recover_pending_profile_rebuild(current_data_dir):
+            console.print("已恢复上次中断的本地画像重算。")
         result = apply_pending_migration(
             project_root=project_root,
             locked_data_dir=current_data_dir,
@@ -7387,6 +7390,11 @@ def _acquire_server_migration_guard() -> Any:
             )
             guard.release()
             raise typer.Exit(code=1)
+        if (
+            runtime_data_dir.resolve() != current_data_dir.resolve()
+            and recover_pending_profile_rebuild(runtime_data_dir)
+        ):
+            console.print("已恢复上次中断的本地画像重算。")
     except Exception:
         guard.release()
         raise
@@ -13027,6 +13035,17 @@ def rebuild_profile(
         "--apply",
         help="明确授权调用当前配置的模型并写入新画像；默认只预检。",
     ),
+    skip_upgrade: bool = typer.Option(
+        False,
+        "--skip-upgrade",
+        help="保留旧画像，不再提示当前规则版本；不查事件或调用模型。",
+    ),
+    stage_timeout: float | None = typer.Option(
+        None,
+        "--stage-timeout",
+        min=1.0,
+        help="每个模型阶段的最长等待秒数；不传则沿用初始化的分阶段预算。",
+    ),
 ) -> None:
     """预检或用已有本地行为事件重新生成灵魂画像，不重新抓取平台数据。"""
     from collections import Counter
@@ -13042,15 +13061,39 @@ def rebuild_profile(
     )
     from openbiliclaw.soul.local_profile_rebuild import (
         capture_profile_files,
+        dismiss_profile_rules_notice,
+        has_pending_profile_rebuild,
         profile_json_bytes,
         publish_profile_rebuild,
     )
     from openbiliclaw.soul.overrides import apply_overrides
     from openbiliclaw.soul.profile_renderer import render_profile_markdown
+    from openbiliclaw.soul.profile_rules import (
+        CURRENT_ANALYSIS_RULES_VERSION,
+        RULES_FILENAME,
+        analysis_rules_notice,
+        load_analysis_rules,
+        updated_analysis_rules,
+    )
     from openbiliclaw.storage.database import Database
     from openbiliclaw.storage.migration import acquire_migration_runtime_guard
 
     data_dir = load_config().data_path
+    if skip_upgrade:
+        if apply:
+            raise typer.BadParameter("--skip-upgrade 不能与 --apply 一起使用。")
+        guard = acquire_migration_runtime_guard(_project_root(), data_dir)
+        if guard is None:
+            _print_status_panel("error", "数据目录正在使用", "退出 OpenBiliClaw 后端后可跳过提示。")
+            raise typer.Exit(code=1)
+        with guard:
+            try:
+                dismiss_profile_rules_notice(data_dir)
+            except (ValueError, OSError, RuntimeError) as exc:
+                _print_status_panel("error", "无法跳过画像提示", _plain_terminal_text(exc))
+                raise typer.Exit(code=1) from exc
+        console.print("  已跳过当前规则升级提示；保留原画像，未调用模型。")
+        return
     db_path = data_dir / "openbiliclaw.db"
     source = source.strip().lower()
 
@@ -13065,13 +13108,27 @@ def rebuild_profile(
 
     _print_page_title("重新生成灵魂画像", "rebuild-profile")
     try:
+        if has_pending_profile_rebuild(data_dir):
+            _print_status_panel("warning", "上次重算尚未恢复", "请先启动后端自动恢复，然后再预检。")
+            raise typer.Exit(code=1)
         events = read_events()
+    except typer.Exit:
+        raise
     except Exception as exc:
         _print_status_panel("error", "无法读取本地事件", _plain_terminal_text(exc))
         raise typer.Exit(code=1) from exc
     if not events:
         console.print("[yellow]没有找到事件。请确认本地已有行为数据及指定来源。[/yellow]")
         raise typer.Exit(code=1)
+
+    try:
+        if (data_dir / "memory" / "soul.json").is_file():
+            console.print(
+                _plain_terminal_text(analysis_rules_notice(data_dir, include_current=True))
+            )
+    except (ValueError, OSError) as exc:
+        _print_status_panel("error", "无法读取画像规则", _plain_terminal_text(exc))
+        raise typer.Exit(code=1) from exc
 
     console.print(f"  在最近 {limit} 条本地有效事件中选中 [green]{len(events)}[/green] 条：")
     platform_counts = Counter(
@@ -13127,9 +13184,19 @@ def rebuild_profile(
             _print_status_panel("error", "预检范围已变化", "请重新预检，本次未调用模型。")
             raise typer.Exit(code=1)
         try:
+            if has_pending_profile_rebuild(data_dir):
+                raise RuntimeError("存在未恢复的画像重算，请先启动后端恢复。")
+            before = capture_profile_files(data_dir)
+            rules = load_analysis_rules(data_dir)
+            if rules.get("analysis_rules_version", 0) > CURRENT_ANALYSIS_RULES_VERSION:
+                raise RuntimeError("当前应用版本比画像规则旧，不允许降级改写。")
             memory = _build_memory_manager()
             soul_engine = _build_soul_engine(run_startup_maintenance=False)
-            before = capture_profile_files(data_dir)
+            analysis_timeout = stage_timeout or _profile_analysis_timeout_seconds(
+                event_count=len(events),
+                requested=None,
+                concurrency=_profile_analysis_concurrency(soul_engine),
+            )
             with suppress(Exception):
                 init_start_usage_id = _get_runtime_database().max_llm_usage_id()
             preference, profile = asyncio.run(
@@ -13138,6 +13205,8 @@ def rebuild_profile(
                         events,
                         event_chunk_size=DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
                         no_analyze=no_analyze,
+                        analysis_timeout=analysis_timeout,
+                        profile_timeout=stage_timeout or _INIT_PROFILE_BUILD_TIMEOUT_SECONDS,
                     ),
                     label="重算偏好与画像（两阶段成功后才写入）",
                     eta_seconds=250,
@@ -13149,6 +13218,9 @@ def rebuild_profile(
             payloads: dict[str, bytes] = {}
             if not no_analyze:
                 payloads["preference.json"] = profile_json_bytes(preference)
+                payloads[RULES_FILENAME] = profile_json_bytes(
+                    updated_analysis_rules(rules, mode="local", events=len(events), source=source)
+                )
             payloads.update(
                 {
                     "soul.json": profile_json_bytes(soul_data),
@@ -13160,7 +13232,8 @@ def rebuild_profile(
                 raise RuntimeError("重算期间本地证据范围已变化，本次未写入。请重新预检。")
             backup = publish_profile_rebuild(data_dir, before, payloads)
         except Exception as exc:
-            _print_status_panel("error", "重算未完成", _plain_terminal_text(exc))
+            detail = "模型阶段超过等待时间，未写入画像。" if isinstance(exc, TimeoutError) else exc
+            _print_status_panel("error", "重算未完成", _plain_terminal_text(detail))
             raise typer.Exit(code=1) from exc
 
     _print_status_panel("success", "完成", "灵魂画像已重新生成；请重新启动后端。")
@@ -15639,6 +15712,16 @@ def profile() -> None:
         raise typer.Exit(code=1) from exc
 
     _print_page_title("用户画像概览", "当前稳定画像")
+
+    from openbiliclaw.config import load_config
+    from openbiliclaw.soul.profile_rules import analysis_rules_notice
+
+    try:
+        notice = analysis_rules_notice(load_config().data_path, include_current=False)
+    except (ValueError, OSError):
+        notice = "画像规则元数据无法读取；当前画像仍可使用，不会自动重算。"
+    if notice:
+        console.print(_plain_terminal_text(notice))
 
     # -- 人格描述 ------------------------------------------------------------
     # Split by Chinese sentence terminators so Rich wraps at sentence boundaries

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,12 @@ import pytest
 from openbiliclaw.config import Config, LLMInstanceConfig, save_config
 from openbiliclaw.soul import local_profile_rebuild
 from openbiliclaw.soul.overrides import ProfileOverrides, TextPin
+from openbiliclaw.soul.profile_rules import (
+    RULES_FILENAME,
+    analysis_rules_notice,
+    load_analysis_rules,
+    updated_analysis_rules,
+)
 from openbiliclaw.storage.database import Database
 from openbiliclaw.storage.migration import acquire_migration_runtime_guard
 
@@ -26,7 +33,9 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def model_fixture(*, fail_build: bool = False) -> Iterator[tuple[str, list[str]]]:
+def model_fixture(
+    *, fail_build: bool = False, profile_delay: float = 0.0
+) -> Iterator[tuple[str, list[str]]]:
     calls: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -47,6 +56,8 @@ def model_fixture(*, fail_build: bool = False) -> Iterator[tuple[str, list[str]]
                 data = {"interests": [{"name": "New recent", "category": "topic", "weight": 0.8}]}
             else:
                 calls.append("profile")
+                if profile_delay:
+                    time.sleep(profile_delay)
                 data = (
                     []
                     if fail_build
@@ -72,7 +83,10 @@ def model_fixture(*, fail_build: bool = False) -> Iterator[tuple[str, list[str]]
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except BrokenPipeError:
+                return  # The explicit stage deadline cancelled the HTTP call.
 
         def log_message(self, *args: object) -> None:
             return
@@ -197,11 +211,18 @@ def test_preview_then_apply_safe_local_rebuild(tmp_path: Path, existing: bool) -
         assert "未调用模型或改写画像" in preview.stdout
         assert calls == []
         assert local_profile_rebuild.capture_profile_files(data) == snapshots
+        if existing:
+            assert "旧画像未记录版本" in preview.stdout
 
         result = cli(tmp_path, "--source", "bilibili", "--apply")
         assert result.returncode == 0, result.stdout + result.stderr
         assert sorted(calls) == ["old preference", "profile", "recent preference"]
         memory = data / "memory"
+        # A filtered replay records what ran, without pretending to
+        # re-analyze the rest of the user's sources.
+        receipt = load_analysis_rules(data)
+        assert receipt["last_scoped_rebuild"]["source"] == "bilibili"
+        assert "analysis_rules_version" not in receipt
         preference = json.loads((memory / "preference.json").read_text())
         assert "Archived addition" not in {i["name"] for i in preference["interests"]}
         assert any(i["name"] == "New recent" for i in preference["interests"])
@@ -258,6 +279,7 @@ def test_no_analyze_keeps_preference_bytes_and_only_calls_profile(tmp_path: Path
         assert calls == ["profile"]
         assert after["preference.json"] == before["preference.json"]
         assert after["soul.json"] != before["soul.json"]
+        assert after[RULES_FILENAME] == before[RULES_FILENAME]
 
 
 def test_publish_refuses_a_stale_base_without_touching_newer_profile(tmp_path: Path) -> None:
@@ -297,3 +319,153 @@ def test_publish_rolls_back_if_interrupted_between_derived_files(
             tmp_path, before, {"preference.json": b"new", "soul.json": b"new"}
         )
     assert local_profile_rebuild.capture_profile_files(tmp_path) == before
+
+
+def test_rules_version_is_separate_and_future_is_not_overwritten(tmp_path: Path) -> None:
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    assert "旧画像未记录版本" in analysis_rules_notice(tmp_path, include_current=False)
+    assert "继续用旧画像" in analysis_rules_notice(tmp_path, include_current=False)
+    local_profile_rebuild.write_guided_analysis_rules(tmp_path, events=9)
+    rules = load_analysis_rules(tmp_path)
+    assert rules["analysis_rules_version"] == 1
+    assert rules["last_full_build"]["mode"] == "guided"
+    assert analysis_rules_notice(tmp_path, include_current=False) == ""
+    assert "当前" in analysis_rules_notice(tmp_path, include_current=True)
+    (memory / RULES_FILENAME).write_text('{"analysis_rules_version": 4}', encoding="utf-8")
+    with pytest.raises(ValueError, match="降级"):
+        updated_analysis_rules(load_analysis_rules(tmp_path), mode="local", events=2)
+    assert "高于本应用" in analysis_rules_notice(tmp_path, include_current=False)
+
+
+def test_abrupt_process_exit_recovers_on_next_guarded_startup(tmp_path: Path) -> None:
+    data = setup_project(tmp_path, "http://127.0.0.1:8/v1")
+    before = local_profile_rebuild.capture_profile_files(data)
+    src = Path(__file__).resolve().parents[1] / "src"
+    env = {
+        **os.environ,
+        "OPENBILICLAW_PROJECT_ROOT": str(tmp_path),
+        "PYTHONPATH": str(src),
+    }
+    interrupted = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+from pathlib import Path
+from openbiliclaw.config import load_config
+from openbiliclaw.soul import local_profile_rebuild as rebuild
+original = rebuild._replace_file
+def abruptly_exit(path: Path, payload: bytes):
+    original(path, payload)
+    if path.name == "soul.json" and payload == b"new":
+        os._exit(71)
+rebuild._replace_file = abruptly_exit
+data = load_config().data_path
+rebuild.publish_profile_rebuild(
+    data, rebuild.capture_profile_files(data), {"preference.json": b"new", "soul.json": b"new"}
+)
+""",
+        ],
+        env=env,
+        timeout=25,
+    )
+    assert interrupted.returncode == 71
+    assert local_profile_rebuild.has_pending_profile_rebuild(data)
+    preview = cli(tmp_path, "--source", "bilibili")
+    assert preview.returncode == 1
+    assert "上次重算尚未恢复" in preview.stdout
+    assert (data / "memory" / "soul.json").read_bytes() == b"new"
+    # Recovery runs under the same guard called by openbiliclaw start, prior
+    # to opening the server database or building model clients.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from openbiliclaw.cli import _acquire_server_migration_guard; "
+            "_acquire_server_migration_guard().release()",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "已恢复" in result.stdout
+    assert local_profile_rebuild.capture_profile_files(data) == before
+    assert not local_profile_rebuild.has_pending_profile_rebuild(data)
+
+
+def test_recovery_conflict_does_not_overwrite_newer_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    path = memory / "soul.json"
+    path.write_bytes(b"first")
+    before = local_profile_rebuild.capture_profile_files(tmp_path)
+    replace = local_profile_rebuild._replace_file
+
+    def conflicted(path_to_write: Path, content: bytes) -> None:
+        replace(path_to_write, content)
+        if path_to_write == path and content == b"rebuild":
+            path.write_bytes(b"other writer")
+            raise OSError("write interrupted")
+
+    monkeypatch.setattr(local_profile_rebuild, "_replace_file", conflicted)
+    with pytest.raises(RuntimeError, match="外部修改"):
+        local_profile_rebuild.publish_profile_rebuild(tmp_path, before, {"soul.json": b"rebuild"})
+    assert path.read_bytes() == b"other writer"
+    assert local_profile_rebuild.has_pending_profile_rebuild(tmp_path)
+
+
+def test_dismiss_current_rule_notice_keeps_old_version_and_never_calls_model(
+    tmp_path: Path,
+) -> None:
+    with model_fixture() as (url, calls):
+        data = setup_project(tmp_path, url)
+        before = local_profile_rebuild.capture_profile_files(data)
+        result = cli(tmp_path, "--skip-upgrade")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "跳过" in result.stdout
+        assert calls == []
+        after = local_profile_rebuild.capture_profile_files(data)
+        assert {k: v for k, v in after.items() if k != RULES_FILENAME} == {
+            k: v for k, v in before.items() if k != RULES_FILENAME
+        }
+        assert load_analysis_rules(data) == {"dismissed_upgrade_version": 1}
+        assert not analysis_rules_notice(data, include_current=False)
+        # Manual preflight still explains which rule version would be used.
+        assert "旧画像未记录版本" in analysis_rules_notice(data, include_current=True)
+
+
+def test_stage_deadline_cancels_actual_loopback_request_before_publish(tmp_path: Path) -> None:
+    with model_fixture(profile_delay=3.0) as (url, calls):
+        data = setup_project(tmp_path, url)
+        before = local_profile_rebuild.capture_profile_files(data)
+        result = cli(
+            tmp_path, "--source", "bilibili", "--apply", "--no-analyze", "--stage-timeout", "1"
+        )
+        assert result.returncode == 1
+        assert "模型阶段超过等待时间" in result.stdout
+        assert calls == ["profile"]
+        assert local_profile_rebuild.capture_profile_files(data) == before
+        assert not local_profile_rebuild.has_pending_profile_rebuild(data)
+
+
+def test_full_rebuild_stamps_rules_only_after_success(tmp_path: Path) -> None:
+    with model_fixture() as (url, calls):
+        data = setup_project(tmp_path, url)
+        result = cli(tmp_path, "--apply")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert sorted(calls) == ["old preference", "profile", "recent preference"]
+        rules = load_analysis_rules(data)
+        assert rules["analysis_rules_version"] == 1
+        assert rules["last_full_build"] == {
+            "version": 1,
+            "mode": "local",
+            "events": 3,
+            "source": "",
+        }
+        assert not analysis_rules_notice(data, include_current=False)
