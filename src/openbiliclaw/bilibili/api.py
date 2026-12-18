@@ -391,6 +391,10 @@ class BilibiliAPIClient:
         self._min_request_interval = min_request_interval
         self._proxy = proxy or None
         self._last_request_at = 0.0
+        self._special_group_refresh_at = 0.0
+        self._special_group_cookie = cookie
+        self._special_group_expiry = 0.0
+        self._special_group: tuple[tuple[str, str], ...] = ()
         self._cached_wbi_keys: tuple[str, str] | None = None
         self._wbi_keys_fetched_at: float = 0.0
         self._favorite_folder_locks: dict[str, asyncio.Lock] = {}
@@ -1637,6 +1641,79 @@ class BilibiliAPIClient:
             )
             for user in users
         ]
+
+    def special_follow_group_candidates(self) -> tuple[tuple[str, str], ...]:
+        """Recent group-only hints for this exact client session, never durable follows."""
+        if (
+            self._special_group_cookie != self._cookie
+            or time.monotonic() >= self._special_group_expiry
+        ):
+            return ()
+        return self._special_group
+
+    _SPECIAL_GROUP_TIMEOUT_SECONDS: ClassVar[float] = 6.0
+
+    async def refresh_special_follow_group(self, *, owner_mid: str) -> None:
+        """Read one bounded private group snapshot; absence never changes account state.
+
+        The group is a best-effort supplement, not a verified complete inventory:
+        publish positive hints only after reaching a well-formed short page and
+        confirming the owner at both ends. Do not reuse an old group on errors.
+        """
+        cookie = self._cookie
+        if not owner_mid or self.following_owner_mid != owner_mid:
+            return
+        now = time.monotonic()
+        if self._special_group_cookie == cookie and now < self._special_group_refresh_at:
+            return
+        self._special_group_cookie = cookie
+        self._special_group = ()
+        self._special_group_expiry = 0.0
+        self._special_group_refresh_at = now + 15 * 60
+        try:
+            async with asyncio.timeout(self._SPECIAL_GROUP_TIMEOUT_SECONDS):
+                nav = await self.get_nav_info()
+                if not nav.is_login or str(nav.mid) != owner_mid or self._cookie != cookie:
+                    return
+                members: dict[str, str] = {}
+                for page in range(1, 6):
+                    payload: object = await self._get_json(
+                        "/x/relation/tag", params={"tagid": -10, "pn": page, "ps": 50}
+                    )
+                    if self._cookie != cookie:
+                        return
+                    raw = payload.get("list") if isinstance(payload, dict) else payload
+                    if not isinstance(raw, list) or len(raw) > 50:
+                        return
+                    for item in raw:
+                        if not isinstance(item, dict):
+                            return
+                        mid = item.get("mid")
+                        name = item.get("uname")
+                        if (
+                            type(mid) is not int
+                            or mid <= 0
+                            or not isinstance(name, str)
+                            or not name.strip()
+                        ):
+                            return
+                        key = str(mid)
+                        if key in members:
+                            return
+                        members[key] = name.strip()[:100]
+                    if len(raw) < 50:
+                        break
+                else:
+                    return
+                nav = await self.get_nav_info()
+                if not nav.is_login or str(nav.mid) != owner_mid or self._cookie != cookie:
+                    return
+        except (BilibiliAPIError, TimeoutError, ValueError, TypeError, AttributeError):
+            # Includes unavailable group, malformed responses and upstream
+            # throttling; do not retry or turn the result into an unfollow.
+            return
+        self._special_group = tuple(sorted(members.items(), key=lambda row: int(row[0])))
+        self._special_group_expiry = time.monotonic() + 20 * 60
 
     async def get_user_card(self, mid: int) -> dict[str, Any]:
         """Get an UP's public card plus the current user's follow state.

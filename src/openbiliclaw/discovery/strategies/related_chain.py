@@ -29,7 +29,11 @@ from openbiliclaw.discovery.strategies._utils import (
     to_int,
 )
 from openbiliclaw.published_time import normalize_published_time
-from openbiliclaw.soul.event_provenance import is_snapshot_event, recent_init_evidence_time
+from openbiliclaw.soul.event_provenance import (
+    event_source_platform,
+    is_snapshot_event,
+    recent_init_evidence_time,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
@@ -65,6 +69,8 @@ class RelatedChainStrategy(DiscoveryStrategy):
     # exploration happen.
     max_eval_candidates_per_round: int = 40
     last_intermediates: dict[str, object] = field(default_factory=dict)
+    _special_seed_cursor: int = field(default=0, init=False)
+    _special_seed_owner: str = field(default="", init=False)
 
     @property
     def name(self) -> str:
@@ -387,19 +393,26 @@ class RelatedChainStrategy(DiscoveryStrategy):
             return parsed if isinstance(parsed, dict) else {}
         return metadata if isinstance(metadata, dict) else {}
 
-    def _special_creator_seed(self) -> tuple[str, str] | None:
+    async def _special_creator_seed(self) -> tuple[str, str] | None:
         owner_mid = getattr(self.bilibili_client, "following_owner_mid", "")
         load_state = getattr(self.memory_manager, "load_account_sync_state", None)
         if not owner_mid or not callable(load_state):
             return None
+        refresh_group = getattr(self.bilibili_client, "refresh_special_follow_group", None)
+        if callable(refresh_group):
+            await refresh_group(owner_mid=owner_mid)
+        if owner_mid != getattr(self.bilibili_client, "following_owner_mid", ""):
+            return None
+        # Re-read after the await: an ordinary sync might have just observed
+        # an explicit false for a group member while the request was in flight.
         try:
             state = load_state()
         except (OSError, ValueError):
             return None
         accounts = state.get("bilibili_special_follow_by_account")
         rows = accounts.get(owner_mid) if isinstance(accounts, dict) else None
-        if not isinstance(rows, dict):
-            return None
+        rows = rows if isinstance(rows, dict) else {}
+        ordinary: list[tuple[str, str]] = []
         for mid, row in sorted(rows.items()):
             if (
                 not isinstance(mid, str)
@@ -411,8 +424,49 @@ class RelatedChainStrategy(DiscoveryStrategy):
                 continue
             name = row.get("name")
             if isinstance(name, str) and name.strip():
-                return mid, name.strip()
-        return None
+                ordinary.append((mid, name.strip()))
+
+        group_hints = getattr(self.bilibili_client, "special_follow_group_candidates", None)
+        # A direct observation (including false) wins over group evidence.
+        group = (
+            [(mid, name) for mid, name in group_hints() if mid not in rows]
+            if callable(group_hints)
+            else []
+        )
+        if not group:
+            return ordinary[0] if ordinary else None
+        if self._special_seed_owner != owner_mid:
+            self._special_seed_owner = owner_mid
+            self._special_seed_cursor = 0
+        # Reserve at most one ordinary slot in this rotation, so one direct
+        # match cannot starve all group-only matches even with a one-query cap.
+        merged = [*ordinary[:1], *group]
+        index = self._special_seed_cursor % len(merged)
+        self._special_seed_cursor = (index + 1) % len(merged)
+        return merged[index]
+
+    def _ordinary_creator_seed(self, profile: SoulProfile) -> str | None:
+        """Prefer recent corroborated Bilibili activity within the existing slot."""
+        known = [name.strip() for name in profile.preferences.favorite_up_users if name.strip()]
+        if not known:
+            return None
+        if len(known) == 1:
+            return known[0]
+        reference = datetime.now(UTC)
+        scores: dict[str, datetime] = {}
+        for event in self.memory_manager.query_events(
+            event_types=["favorite", "like", "coin", "share", "view"], limit=50
+        ):
+            if event_source_platform(event) != "bilibili" or self._event_seed_priority(event) < 60:
+                continue
+            when = recent_init_evidence_time(event, reference)
+            metadata = self._event_metadata(event)
+            name = str(metadata.get("up_name") or metadata.get("author") or "").strip()
+            if when is not None and name in known and (name not in scores or when > scores[name]):
+                scores[name] = when
+        return max(
+            (name for name in known if name in scores), key=scores.__getitem__, default=known[0]
+        )
 
     async def _preference_seed_bvids(self, profile: SoulProfile) -> list[str]:
         cooldown_remaining = search_cooldown_remaining(self.bilibili_client)
@@ -429,18 +483,18 @@ class RelatedChainStrategy(DiscoveryStrategy):
             for interest_item in profile.preferences.interests[:2]
             if interest_item.name.strip()
         ]
-        special = self._special_creator_seed()
+        if self.concurrency is not None and self.concurrency.search_budget_per_strategy <= 0:
+            return []
+        special = await self._special_creator_seed()
         if special is not None:
             mid, name = special
             # Replace the ordinary creator slot; put it first so even a
             # one-query budget can use it. No added search or score boost.
             queries.insert(0, (name, mid))
         else:
-            queries.extend(
-                (up_name.strip(), None)
-                for up_name in profile.preferences.favorite_up_users[:1]
-                if up_name.strip()
-            )
+            creator = self._ordinary_creator_seed(profile)
+            if creator:
+                queries.append((creator, None))
 
         # Respect per-strategy search budget.
         if self.concurrency is not None:

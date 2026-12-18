@@ -913,7 +913,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | v0.3.69 抖音 runtime search 防重复 | ✅ | discovery engine 注册同名 strategy 时替换旧实例，避免 `douyin_direct` 在长期后台运行中累积成多个同名策略并重复创建 search 任务；扩展 search 任务单关键词 timeout 放宽到 180s，覆盖首页打开、DOM 触发、页面响应和 DOM 解析耗时 |
 | v0.3.x discovery 画像上下文补齐 | ✅ | `build_profile_summary()` 会把 `disliked_topics`、认知风格、价值观、内在驱动力、当前阶段、life stage、MBTI、来源平台分布、近期觉察、当前洞察、质量敏感度和兴趣来源时间一起带入 discovery profile summary，让 search / trending / explore / YouTube query 生成和 batch 内容评估都能看到更完整的画像上下文 |
 | v0.3.x 画像 / 评估输入上限放宽 | ✅ | 画像摘要扁平兴趣 tag 上限 10 → 30 → 64 → 256（一级域 8 → 128），且兴趣域 / 兴趣 tag 一律按 weight 降序排序后再截断（域 tag 先于 specifics 填充，保证每个高权重域至少有 tag 级曝光）；`disliked_topics` 8 → 16 → 64 → 128（与存储上限对齐，避雷项不再截断）；batch 评估 payload 的 `description` 截断 200 → 400 字符；负例锚定上限 8 → 16（见 soul 模块）。64 上限与计划中的 12h LLM 画像整理任务配套（整理卡 64 边界做去重合并） |
-| v0.3.x 画像输出移除 UP 主维度 | ✅ | `build_profile_summary()` 不再输出 `favorite_up_users`，`build_search_queries_prompt` 同步删除配套的「favorite_up_users 仅供背景参考」规则——避免模型从创作者名反推内容兴趣。`RelatedChainStrategy` 仍直接读 `preferences.favorite_up_users[:1]` 作种子，`/api/profile-summary` 用户视图不受影响 |
+| v0.3.x 画像输出移除 UP 主维度 | ✅ | `build_profile_summary()` 不再输出 `favorite_up_users`，`build_search_queries_prompt` 同步删除配套的「favorite_up_users 仅供背景参考」规则——避免模型从创作者名反推内容兴趣。`RelatedChainStrategy` 仍可从 `preferences.favorite_up_users` 中选一个种子，`/api/profile-summary` 用户视图不受影响 |
 | v0.3.123 统一 profile prompt 输入 + 移除人格素描 | ✅ | `build_profile_summary()` 成为各来源唯一的结构化画像输入：发现（search / trending / explore / 内容评估）与推荐（评估 / 文案 / 理由）共用同一份字段；不再输出 `personality_portrait` 那段总结性叙事（结构化字段已承载同样信号，且 prose 里的比喻会带偏 query / 文案生成）。人格素描仍照常生成并在画像页展示，只是不再进任何 LLM prompt。新增可选 `interests=` 形参，供推荐侧传入 embedding 选出的内容相关兴趣 |
 | v0.3.123 X/小红书/抖音关键词生成并入统一画像 + 字段上限 30 | ✅ | X (`strategies/x.py`)、小红书 (`sources/xhs_keyword_gen.py`)、抖音 (`strategies/douyin_direct.py`) 的搜索关键词生成统一改为吃完整 `build_profile_summary`（与 B站 / YouTube 关键词生成一致、带 `disliked_topics` 避雷）。X / 小红书取消原 top-15 兴趣元组截断；抖音从确定性取兴趣名升级为 LLM 生成（即设计里 deferred 的 `dy_explore`），**无 llm_service / 调用失败 / 空返回**时回退确定性兴趣名、`seed_keywords` 仍最优先。各自保留平台风格静态 system prompt。**内容评估**环节所有平台共用 `build_profile_summary`。同时 `build_profile_summary` 中 `cognitive_style` / `values` / `motivational_drivers` / `deep_needs` 等原 `[:5]` → `[:30]`、`recent_awareness` / `active_insights` 窗口 `[-5:]` → `[-30:]`、每域 specifics（`_SPECIFICS_PER_DOMAIN`）`5` → `30` |
 | profile-views Wave B：序列化器迁至 soul | ✅ | `build_profile_summary` / `compact_content_prompt_profile_summary` / `build_query_generation_profile_summary` 三个画像序列化器已从 `discovery/strategies/_utils.py` 原样迁入 `soul/profile_views.py`（机械搬家、零行为变化，字节对拍见 `tests/test_profile_views.py`）。`_utils` 现为**向后兼容 re-export 层**：所有历史 `from openbiliclaw.discovery.strategies._utils import ...` 路径（含 `_CONTENT_PROMPT_*` 常量、`normalize_match_text`、`cached_embedding_lookup` 依赖的 `_coerce_query_embedding_vector`）保持不断。新增携带画像的 prompt 应直接从 `soul/profile_views.py` import，不再经 `_utils` |
@@ -1482,6 +1482,8 @@ items = await strategy.discover(profile, limit=20)
 
 ### RelatedChainStrategy
 
+仍只有一个创作者搜索槽：同账号普通关注里的明确标记优先于分组证据；普通特别关注与可用的分组补充成员在此槽轮换，搜索结果按 MID 校验。同账号的临时分组提示不作为关注事件写入，缺席不推断取消。没有特别关注候选时，仅在该槽按近期、可验证的 B 站动作时间选择已在画像名单中的创作者；找不到证据维持原顺序。不改画像、摘要、模型输入、搜索预算或推荐权重。
+
 ```python
 from openbiliclaw.discovery.strategies.strategies import RelatedChainStrategy
 
@@ -1634,7 +1636,7 @@ Discovery 的起点是一个 `SoulProfile`（或 `OnionProfile` 转换而来的�
 |------|-------------|------|
 | **SearchStrategy** | query 生成通过 `build_query_generation_profile_summary()` 消费稳定画像摘要：核心特质 / 认知风格 / 价值观 / 动机 / deep needs 各前 8，`interest_domains[:16]`，从最多 128 个候选中按权重 + cached embedding 多样性选出的 `interests[:64]`，多样性去重后的 `disliked_topics[:64]`，style、探索开放度和 MBTI。近期觉察、active insights、时间戳、source provenance 和 session context 不进入 query prompt；内容评估仍走 eval profile。 | 生成搜索词、计算兴趣锚定分，并避开长期雷点 |
 | **TrendingStrategy** | 同上（通过 `build_profile_summary()`） | 评估排行榜内容相关性；排行榜分区选择为本地轮转 |
-| **RelatedChainStrategy** | `interests[:2]`, `favorite_up_users[:1]` + 全画像用于评估 | 生成偏好种子、评估相关链内容 |
+| **RelatedChainStrategy** | `interests[:2]`、一个创作者种子 + 全画像用于评估 | 生成偏好种子、评估相关链内容 |
 | **ExploreStrategy** | 同 Search + **`exploration_openness`**（关键） | 生成跨域方向、计算探索 bonus |
 
 **协议约定**：
