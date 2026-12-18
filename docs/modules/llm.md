@@ -1022,3 +1022,5 @@ SDK 保留原同模型有界重试、输入预算、签名/额度/凭据校验�
 | 已实现能力 | 公共接口与边界 |
 | --- | --- |
 | llm | `SponsoredRelayProvider` 继承现有完整任务、工具模拟、模型互备、embedding 校验，以 HTTPS 发送固定任务。公开构造 `SponsoredRelayProvider(url, device_path, **kwargs)`；短期 Token 仅在内存，设备签名绑定方法/路径/正文/时间/nonce/Token。`SponsoredProviderPool` 新增 `worker_count=3`、`shared_queue=False`；本地仍为 1+2，服务端默认 12 个共享 worker，单设备最多 3 路。中继失败不退回本机共享 Key；使用自有渠道仍需显式开启。 |
+
+提前关闭原生工具调用流时，注册器和路由层级向下关闭生产者及 HTTP 响应，结算已取得的用量，再释放提供方并发槽。停止等待不保证第三方立即停止其服务端算力。

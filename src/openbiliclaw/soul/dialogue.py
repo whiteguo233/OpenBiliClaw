@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -659,24 +660,27 @@ class SocraticDialogue:
                     context["reference_url"] = reference_url
                 if buying:
                     context["purchase_context"] = buying
-                async for event in agent_loop.run(
-                    system_instruction=system_for(skill, skill_switch_guide),
-                    user_message=localized_user_message,
-                    original_user_message=research_request,
-                    saved_scope=sources.local,
-                    **context,
-                    history=prompt_history,
-                    tools=tools,
-                    approval_context={
-                        "session": session.strip() or self._session,
-                        "session_id": session_id.strip(),
-                        "turn_id": turn_id,
-                    },
-                ):
-                    if event.type == "final":
-                        reply = event.text
-                        research_incomplete = getattr(event, "research_incomplete", False)
-                    yield event
+                async with aclosing(
+                    agent_loop.run(
+                        system_instruction=system_for(skill, skill_switch_guide),
+                        user_message=localized_user_message,
+                        original_user_message=research_request,
+                        saved_scope=sources.local,
+                        **context,
+                        history=prompt_history,
+                        tools=tools,
+                        approval_context={
+                            "session": session.strip() or self._session,
+                            "session_id": session_id.strip(),
+                            "turn_id": turn_id,
+                        },
+                    )
+                ) as events:
+                    async for event in events:
+                        if event.type == "final":
+                            reply = event.text
+                            research_incomplete = getattr(event, "research_incomplete", False)
+                        yield event
                 if not reply.strip():
                     from openbiliclaw.llm.service import LLMResponseContentError
 

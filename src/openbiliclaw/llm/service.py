@@ -1638,7 +1638,7 @@ class LLMService:
         max_tokens: int = 4096,
         reasoning_effort: str | None = None,
         bypass_semaphore: bool = False,
-    ) -> AsyncIterator[LLMStreamChunk]:
+    ) -> AsyncGenerator[LLMStreamChunk, None]:
         """Streaming variant of :meth:`complete_with_native_tools`.
 
         Native-FC routes stream content deltas live and deliver the

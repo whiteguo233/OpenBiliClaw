@@ -31,7 +31,7 @@ from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_tex
 from .tools.registry import tool_user_message, validate_tool_arguments
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+    from collections.abc import AsyncGenerator, Mapping
 
     from openbiliclaw.config import Config
     from openbiliclaw.llm.base import LLMResponse, LLMStreamChunk
@@ -267,7 +267,7 @@ class AgentLoop:
         history: list[dict[str, str]] | None = None,
         tools: ToolRegistry | None = None,
         approval_context: Mapping[str, str] | None = None,
-    ) -> AsyncIterator[AgentEvent]:
+    ) -> AsyncGenerator[AgentEvent, None]:
         """Run the loop, yielding one event per observable step.
 
         ``tools`` optionally overrides the registry for this run (e.g. a

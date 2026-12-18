@@ -1559,3 +1559,5 @@ tone = build_tone_profile(
 ### 免费归并的调用边界
 
 `ProfileConsolidator.run()` 的公开参数不变，报告中的 `llm_batches` 与实际小批数一致。`_judge()` 对免费路由使用8簇上限（11月5日16簇实测78/125秒后的暂定值），其它provider保持32；`_validate_cluster_ops()`兼容仅含members列表的批量keep，不把无效merge自动改写成keep。固定合并契约仍经LLMService总gate，Rust端思考预算的更新需要新SDK。
+
+普通聊天中的 `research_incomplete` 研究回复可保存和重放，但不提交给偏好学习队列；成功回复和其他对话流程保持原来的行为。

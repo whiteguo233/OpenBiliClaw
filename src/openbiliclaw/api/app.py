@@ -30,7 +30,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -13005,31 +13005,36 @@ def create_app(
                             _contextual_chat_message(turn) if turn is not None else message
                         )
                         binding_kwargs = _agent_turn_binding_kwargs(turn, stream_fn)
-                        async for event in stream_fn(
-                            agent_loop,
-                            chat_message,
-                            session=turn.session if turn else (payload.session.strip() or "popup"),
-                            scope=turn.scope if turn is not None else "chat",
-                            turn_id=turn_id,
-                            session_id=effective_session_id,
-                            skill=skill_definition,
-                            tools=_skill_tool_subset(skill_definition, skill_catalog),
-                            skill_switch_guide=(
-                                skill_catalog.render_switch_guide(skill_definition.name)
-                                if skill_definition is not None
-                                else ""
-                            ),
-                            **binding_kwargs,
-                            **_agent_persona_kwargs(persona_id, stream_fn),
-                        ):
-                            data = event.to_dict()
-                            # Persist semantic events incrementally for recovery;
-                            # token deltas are live-only, replay uses final/thinking.
-                            if turn_id:
-                                _checkpoint_agent_event(turn_id, event)
-                            if event.type == "final":
-                                final_reply = event.text
-                            yield sse(event.type, data)
+                        async with aclosing(
+                            stream_fn(
+                                agent_loop,
+                                chat_message,
+                                session=turn.session
+                                if turn
+                                else (payload.session.strip() or "popup"),
+                                scope=turn.scope if turn is not None else "chat",
+                                turn_id=turn_id,
+                                session_id=effective_session_id,
+                                skill=skill_definition,
+                                tools=_skill_tool_subset(skill_definition, skill_catalog),
+                                skill_switch_guide=(
+                                    skill_catalog.render_switch_guide(skill_definition.name)
+                                    if skill_definition is not None
+                                    else ""
+                                ),
+                                **binding_kwargs,
+                                **_agent_persona_kwargs(persona_id, stream_fn),
+                            )
+                        ) as stream:
+                            async for event in stream:
+                                data = event.to_dict()
+                                # Persist semantic events incrementally for recovery;
+                                # token deltas are live-only, replay uses final/thinking.
+                                if turn_id:
+                                    _checkpoint_agent_event(turn_id, event)
+                                if event.type == "final":
+                                    final_reply = event.text
+                                yield sse(event.type, data)
                         if not final_reply.strip():
                             from openbiliclaw.llm.service import LLMResponseContentError
 
