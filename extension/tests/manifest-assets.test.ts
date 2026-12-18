@@ -111,6 +111,35 @@ test("Firefox manifest declares required data collection categories", () => {
   );
 });
 
+test("Firefox runtime connections permit only loopback plaintext origins", () => {
+  const manifest = JSON.parse(
+    readFileSync(join(process.cwd(), "manifest.firefox.json"), "utf8"),
+  ) as { content_security_policy?: { extension_pages?: string } };
+  const directives = Object.fromEntries(
+    (manifest.content_security_policy?.extension_pages ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => {
+        const [name, ...sources] = part.split(/\s+/);
+        return [name, sources] as const;
+      }),
+  );
+
+  assert.deepEqual(directives["script-src"], ["'self'"]);
+  assert.deepEqual(directives["object-src"], ["'none'"]);
+  assert.equal(Object.hasOwn(directives, "upgrade-insecure-requests"), false);
+  assert.deepEqual(new Set(directives["connect-src"]), new Set([
+    "'self'",
+    "https:",
+    "wss:",
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+    "ws://127.0.0.1:*",
+    "ws://localhost:*",
+  ]));
+});
+
 test("Firefox manifest uses the project-owned AMO Gecko ID", () => {
   const root = process.cwd();
   const manifest = JSON.parse(
