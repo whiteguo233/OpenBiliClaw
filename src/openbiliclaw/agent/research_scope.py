@@ -435,6 +435,7 @@ class SourceScope:
     excluded: frozenset[str] = frozenset()
     denied_urls: frozenset[str] = frozenset()
     no_web: bool = False
+    literal_search: str = ""
 
     @property
     def remaining_platforms(self) -> bool:
@@ -566,14 +567,20 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
             if not (platforms or domains):
                 platforms = named_platforms(clause)
                 domains = tuple(domain for name, domain in _STORES.items() if name in clause)
-            bounded_github = bool(
-                platforms == ("github",)
-                and not domains
-                and GITHUB_REPOSITORY_TERM.fullmatch(explicit_search_term(scoped))
-            )
-            if (platforms or domains) and (not offline or bounded_github):
+            literal = explicit_search_term(scoped) if offline and not domains else ""
+            # Literal supplemental-only plans can use supported public search
+            # adapters, never a generic Web/source extension or a local archive.
+            if literal and not all(
+                p in CANONICAL_SOURCE_FAMILIES and p != "web" for p in platforms
+            ):
+                literal = ""
+            if (platforms or domains) and (not offline or literal):
                 return SourceScope(
-                    platforms=platforms, domains=domains, excluded=excluded, denied_urls=denied
+                    platforms=platforms,
+                    domains=domains,
+                    excluded=excluded,
+                    denied_urls=denied,
+                    literal_search=literal,
                 )
         if offline:
             return SourceScope(local="collected")

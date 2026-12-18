@@ -1,0 +1,207 @@
+"""Research boundary regressions for public literal lookups and provenance."""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from openbiliclaw.agent.loop import AgentLoop
+from openbiliclaw.agent.research_scope import source_scope
+from openbiliclaw.agent.research_turn import ResearchTurn
+from openbiliclaw.agent.tools.registry import Tool, ToolRegistry
+from openbiliclaw.agent.tools.web_reading import same_public_document
+from openbiliclaw.api.app import create_app
+from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+from openbiliclaw.storage.database import Database
+
+V2EX = "https://www.v2ex.com/t/1260844"
+OTHER_V2EX = "https://www.v2ex.com/t/1243988"
+GH = "https://github.com/pallets/click"
+OTHER_GH = "https://github.com/pallets/click-docs"
+V2EX_PROMPT = (
+    "另一个问题。只在 V2EX 搜索「pi coding agent」，只读最相关的一篇真实帖子正文。"
+    "我只要一份原文，写出帖子里一个作者提到的用途，附原链接。"
+)
+GITHUB_PROMPT = "只在 GitHub 搜索「pallets/click」；只允许读一份 README，说明用途并引用原文。"
+
+
+class _Model:
+    def __init__(self, *responses: str):
+        self.responses = iter(responses)
+        self.calls = 0
+
+    async def complete_with_native_tools(self, *, tools, **kwargs):
+        self.calls += 1
+        assert not tools
+        return LLMResponse(content=next(self.responses))
+
+
+def _app(tmp_path, registry, model):
+    db = Database(tmp_path / "research.sqlite")
+    db.initialize()
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+        session="desktop",
+    )
+    app = create_app(memory_manager=object(), database=db, soul_engine=object(), dialogue=dialogue)
+    app.state.runtime_context.agent_loop = AgentLoop(model, registry)
+    app.state.runtime_context.agent_tool_registry = registry
+    return app, db
+
+
+def _drive(app, prompt):
+    turn = {
+        "session": "desktop",
+        "turn_id": "public-scope-test",
+        "message": prompt,
+        "streaming": True,
+    }
+    with TestClient(app) as client:
+        assert client.post("/api/chat/turns", json=turn).status_code == 200
+        first = client.post("/api/chat/agent/stream", json=turn)
+        record = client.get("/api/chat/turns/public-scope-test").json()
+        again = client.post("/api/chat/agent/stream", json=turn)
+        assert first.status_code == again.status_code == 200 and first.text == again.text
+        assert record["status"] == "completed"
+        return record, first.text
+
+
+@pytest.mark.parametrize("material", ["body", "description", "search_preview", "title"])
+def test_real_app_v2ex_single_original_is_not_preview(tmp_path, material):
+    search = AsyncMock(
+        return_value=json.dumps(
+            {
+                "items": [{"url": V2EX}, {"url": OTHER_V2EX}],
+                "coverage": "feed",
+                "scope_complete": False,
+            }
+        )
+    )
+    read = AsyncMock(
+        return_value=json.dumps(
+            {
+                "url": V2EX,
+                "title": "一份帖子",
+                "material": material,
+                "content": "适合的场景：让 agent 重构一些函数并生成测试。",
+            }
+        )
+    )
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=("v2ex",)),
+            Tool("read_content", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("unrequested web search")),
+        ]
+    )
+    answer = f"作者提到可以让 agent 重构函数。[帖子原文]({V2EX})"
+    model = _Model(answer)
+    app, db = _app(tmp_path, registry, model)
+    try:
+        record, _ = _drive(app, V2EX_PROMPT)
+        assert search.await_args.args[0]["query"] == "pi coding agent"
+        search.assert_awaited_once()
+        read.assert_awaited_once()
+        assert read.await_args.args[0]["url"] == V2EX
+        assert OTHER_V2EX not in record["reply"]
+        if material == "body":
+            assert answer in record["reply"] and model.calls == 1
+        else:
+            assert "没有读到可核验的原文正文" in record["reply"]
+            assert "重构函数" not in record["reply"] and model.calls == 0
+    finally:
+        db.close()
+
+
+def test_actual_durable_stream_never_publishes_mismatched_read_evidence(tmp_path):
+    search = AsyncMock(return_value=json.dumps({"items": [{"url": GH}]}))
+    read = AsyncMock(
+        return_value=json.dumps(
+            {
+                "url": OTHER_GH,
+                "title": "错误仓库",
+                "material": "readme",
+                "content": "不应持久化",
+            }
+        )
+    )
+    registry = ToolRegistry(
+        [Tool("search_platform_content", "", search), Tool("read_content", "", read)]
+    )
+    model = _Model()
+    app, db = _app(tmp_path, registry, model)
+    try:
+        row, sse = _drive(app, GITHUB_PROMPT)
+        assert "没有读到可核验" in row["reply"]
+        assert all(value not in sse and value not in str(row) for value in (OTHER_GH, "不应持久化"))
+        read_event = next(
+            e
+            for e in row["payload"]["agent_events"]
+            if e["type"] == "tool_result" and e["tool_name"] == "read_content"
+        )
+        assert not read_event["ok"] and model.calls == 0
+        read.assert_awaited_once()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "site,platforms",
+    [
+        ("V2EX", ("v2ex",)),
+        ("GitHub", ("github",)),
+        ("GitHub 和 V2EX", ("github", "v2ex")),
+    ],
+)
+async def test_literal_supplemental_ban_executes_each_named_search_exactly_once(site, platforms):
+    query = "pi coding agent"
+    prompt = f"只在 {site} 搜索「{query}」，不要上网补搜或换关键词。"
+    assert source_scope(prompt).literal_search == query
+    assert source_scope(prompt + "不要联网。").local == "collected"
+    assert source_scope(f"搜索「{query}」，不要上网补搜。").local == "collected"
+    search = AsyncMock(return_value=json.dumps({"items": [], "scope_complete": False}))
+    forbidden = AsyncMock(side_effect=AssertionError("outside explicit scope"))
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=platforms),
+            Tool("search_local_content", "", forbidden),
+            Tool("search_web", "", forbidden),
+            Tool("read_content", "", forbidden),
+        ]
+    )
+    state = ResearchTurn(prompt, registry)
+    dispatch = state.next_batch(10)
+    assert [(name, args["platform"], args["query"]) for name, args in dispatch] == [
+        ("search_platform_content", p, query) for p in platforms
+    ]
+    for name, args in dispatch:
+        result = await state.dispatch(name, args)
+        state.observe(name, args, result)
+        assert result.ok
+        assert not (await state.dispatch(name, args)).ok
+        assert not (await state.dispatch(name, {**args, "query": "other"})).ok
+    assert not (await state.dispatch("read_content", {"url": V2EX})).ok
+    assert not (await state.dispatch("search_web", {"query": query})).ok
+    assert not (await state.dispatch("search_local_content", {"query": query})).ok
+    assert search.await_count == len(platforms)
+    forbidden.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "attempt,expected",
+    [
+        ("https://GITHUB.com/Pallets/Click/#readme", True),
+        ("https://github.com/pallets/click-docs", False),
+        ("https://other.example/pallets/click", False),
+        ("https://github.com/pallets/click?ref=other", False),
+        ("https://someone@github.com/pallets/click", False),
+        ("http://github.com/pallets/click", False),
+    ],
+)
+def test_provenance_does_not_relax_origin_or_query(attempt, expected):
+    assert same_public_document(GH, attempt) is expected

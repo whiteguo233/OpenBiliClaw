@@ -90,6 +90,29 @@ def _parse_public_url(raw_url: str) -> httpx.URL:
     return url
 
 
+def same_public_document(requested: str, returned: str) -> bool:
+    """Compare public document identity without making network requests."""
+    try:
+        left, right = _parse_public_url(requested), _parse_public_url(returned)
+    except WebReadingError:
+        return False
+    if left == right:
+        return True
+    # The native GitHub repository lookup is case-insensitive and matches an
+    # optional trailing slash. Do not apply that rule to web paths/query strings.
+    repo = re.compile(rb"/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/?")
+    return bool(
+        left.host == right.host == "github.com"
+        and left.scheme == right.scheme
+        and left.port == right.port
+        and not left.query
+        and not right.query
+        and repo.fullmatch(left.raw_path)
+        and repo.fullmatch(right.raw_path)
+        and left.raw_path.lower().rstrip(b"/") == right.raw_path.lower().rstrip(b"/")
+    )
+
+
 def _public_ip(value: str) -> str:
     try:
         address = ipaddress.ip_address(value)
