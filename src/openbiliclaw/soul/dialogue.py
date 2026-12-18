@@ -607,6 +607,7 @@ class SocraticDialogue:
                     prompt_user_message, str(getattr(service, "output_language", "") or "")
                 )
                 reply = ""
+                research_incomplete = False
                 from openbiliclaw.agent.purchase_research import purchase_request
                 from openbiliclaw.agent.research_followups import (
                     previous_item_url,
@@ -674,6 +675,7 @@ class SocraticDialogue:
                 ):
                     if event.type == "final":
                         reply = event.text
+                        research_incomplete = getattr(event, "research_incomplete", False)
                     yield event
                 if not reply.strip():
                     from openbiliclaw.llm.service import LLMResponseContentError
@@ -691,6 +693,10 @@ class SocraticDialogue:
                     timestamp=self._local_now().isoformat(),
                 )
             )
+            # A degraded research receipt is durable user-visible evidence, not
+            # model-reviewed material for background taste learning.
+            if scope == "chat" and research_incomplete:
+                return
             payload: dict[str, object] = {
                 "user_message": user_message,
                 "assistant_reply": reply,

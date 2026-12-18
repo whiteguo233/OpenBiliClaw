@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
     from .base import LLMResponse, LLMStreamChunk
     from .sponsored_provider import SponsoredProvider
@@ -179,7 +179,7 @@ async def stream_project_completion(
     fallback: Callable[[], AsyncIterator[LLMStreamChunk]],
     provider: Any = None,
     **kwargs: Any,
-) -> AsyncIterator[LLMStreamChunk]:
+) -> AsyncGenerator[LLMStreamChunk, None]:
     """Respect the main stream contract; fall back only before any emitted content."""
     emitted = False
     if not _BYPASS.get() and (provider is not None or sponsored_enabled()):

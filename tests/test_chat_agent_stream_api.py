@@ -1716,3 +1716,77 @@ def test_fixed_public_readme_vs_manual_evidence(tmp_path: Path, case: str) -> No
         assert not any(name == "delta" for name, _ in events)
     if case == "readme":
         assert "没有找到 ASGI" in saved["reply"]
+
+
+def test_research_timeout_then_followup_in_same_session_skips_failure_learning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure receipt is replayable but never competes with the next turn as learning."""
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    repo = "https://github.com/pallets/click"
+    readme = AsyncMock(
+        return_value="Click is a Python package for building command line interfaces."
+    )
+    registry = build_agent_tool_registry(
+        AgentToolContext(research_github=SimpleNamespace(get_public_readme=readme))
+    )
+
+    class Model:
+        calls = 0
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            assert kwargs["tools"] == []
+            if self.calls == 1:
+                raise TimeoutError
+            return LLMResponse(content=f"Click 用来构建 Python 命令行界面。[README]({repo})")
+
+    model = Model()
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+        session="desktop",
+    )
+    learned = []
+    monkeypatch.setattr(
+        dialogue, "_queue_dialogue_learning", lambda payload, **_: learned.append(payload)
+    )
+    app = create_app(
+        memory_manager=object(),
+        database=_database(tmp_path),
+        soul_engine=object(),
+        dialogue=dialogue,
+    )
+    app.state.runtime_context.agent_loop = AgentLoop(model, registry, max_steps=10)
+    app.state.runtime_context.agent_tool_registry = registry
+
+    with TestClient(app) as client:
+        for i in (1, 2):
+            body = {
+                "turn_id": f"consecutive-research-{i}",
+                "message": f"只用以下指定链接，做深度研究；说明 Click 有什么用途并引用原文。{repo}",
+                "streaming": True,
+                "session": "desktop",
+            }
+            assert client.post("/api/chat/turns", json=body).status_code == 200
+            saved_sse = _parse_sse(client.post("/api/chat/agent/stream", json=body).text)
+            saved = client.get(f"/api/chat/turns/{body['turn_id']}").json()
+            assert saved["status"] == "completed" and repo in saved["reply"]
+            assert saved_sse == _parse_sse(client.post("/api/chat/agent/stream", json=body).text)
+            final = next(e for kind, e in saved_sse if kind == "final")
+            assert final.get("research_incomplete", False) is (i == 1)
+            if i == 1:
+                assert "模型服务未完成" in saved["reply"]
+                assert not learned
+            else:
+                assert "构建 Python 命令行界面" in saved["reply"]
+                assert len(learned) == 1
+        assert model.calls == readme.await_count == 2

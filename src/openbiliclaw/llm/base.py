@@ -11,6 +11,7 @@ import logging
 import re
 import time
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -19,6 +20,20 @@ from openbiliclaw.diagnostics_alerts import record_diagnostics_alert
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
+
+
+@asynccontextmanager
+async def _closing_stream(
+    stream: AsyncIterator[LLMStreamChunk],
+) -> AsyncIterator[AsyncIterator[LLMStreamChunk]]:
+    """Propagate early closure through registry wrappers to the HTTP provider."""
+    try:
+        yield stream
+    finally:
+        close = getattr(stream, "aclose", None)
+        if callable(close):
+            await close()
+
 
 logger = logging.getLogger(__name__)
 
@@ -1450,15 +1465,18 @@ class LLMRegistry:
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         """Stream a native function-calling completion over the fallback chain."""
-        async for chunk in self.stream_with_tools_chain(
-            self._fallback_order(),
-            messages,
-            tools,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            reasoning_effort=reasoning_effort,
-        ):
-            yield chunk
+        async with _closing_stream(
+            self.stream_with_tools_chain(
+                self._fallback_order(),
+                messages,
+                tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                reasoning_effort=reasoning_effort,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def stream_with_tools_chain(
         self,
@@ -1489,12 +1507,15 @@ class LLMRegistry:
                 reasoning_effort=reasoning_effort,
             )
 
-        async for chunk in self._stream_chain(
-            instance_ids,
-            stream_fn=_stream,
-            require_tool_support=True,
-        ):
-            yield chunk
+        async with _closing_stream(
+            self._stream_chain(
+                instance_ids,
+                stream_fn=_stream,
+                require_tool_support=True,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def stream_provider_with_tools(
         self,
@@ -1528,35 +1549,40 @@ class LLMRegistry:
 
         provider = self.get(target)
         try:
-            async for chunk in provider.stream_complete_with_tools(
-                messages,
-                tools,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                reasoning_effort=reasoning_effort,
-                model=model,
-            ):
-                provider_type = self._provider_types.get(target, "")
-                requested_model = str(model or "").strip()
-                configured_model = (
-                    requested_model
-                    or str(
-                        getattr(provider, "model", None) or getattr(provider, "_model", "") or ""
-                    ).strip()
+            async with _closing_stream(
+                provider.stream_complete_with_tools(
+                    messages,
+                    tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                    model=model,
                 )
-                if chunk.response is not None:
-                    chunk.response.instance_id = target
-                    if not chunk.response.provider:
-                        chunk.response.provider = provider_type
-                    if not chunk.response.model:
-                        chunk.response.model = chunk.model or configured_model
-                if not chunk.provider:
-                    chunk.provider = provider_type
-                if not chunk.model:
-                    chunk.model = configured_model
-                if not chunk.instance_id:
-                    chunk.instance_id = target
-                yield chunk
+            ) as stream:
+                async for chunk in stream:
+                    provider_type = self._provider_types.get(target, "")
+                    requested_model = str(model or "").strip()
+                    configured_model = (
+                        requested_model
+                        or str(
+                            getattr(provider, "model", None)
+                            or getattr(provider, "_model", "")
+                            or ""
+                        ).strip()
+                    )
+                    if chunk.response is not None:
+                        chunk.response.instance_id = target
+                        if not chunk.response.provider:
+                            chunk.response.provider = provider_type
+                        if not chunk.response.model:
+                            chunk.response.model = chunk.model or configured_model
+                    if not chunk.provider:
+                        chunk.provider = provider_type
+                    if not chunk.model:
+                        chunk.model = configured_model
+                    if not chunk.instance_id:
+                        chunk.instance_id = target
+                    yield chunk
         except LLMRateLimitError:
             self._mark_rate_limited(target)
             logger.warning("Provider %s rate-limited exact routed call.", target)
@@ -1614,22 +1640,23 @@ class LLMRegistry:
                 configured_model = str(
                     getattr(provider, "model", None) or getattr(provider, "_model", "") or ""
                 )
-                async for chunk in stream_fn(provider):
-                    if chunk.delta:
-                        emitted_delta = True
-                    if chunk.response is not None:
-                        chunk.response.instance_id = provider_name
-                        if not chunk.response.provider:
-                            chunk.response.provider = provider_type
-                        if not chunk.response.model:
-                            chunk.response.model = str(chunk.model or "") or configured_model
-                    if not chunk.provider:
-                        chunk.provider = provider_type
-                    if not chunk.model:
-                        chunk.model = configured_model
-                    if not chunk.instance_id:
-                        chunk.instance_id = provider_name
-                    yield chunk
+                async with _closing_stream(stream_fn(provider)) as stream:
+                    async for chunk in stream:
+                        if chunk.delta:
+                            emitted_delta = True
+                        if chunk.response is not None:
+                            chunk.response.instance_id = provider_name
+                            if not chunk.response.provider:
+                                chunk.response.provider = provider_type
+                            if not chunk.response.model:
+                                chunk.response.model = str(chunk.model or "") or configured_model
+                        if not chunk.provider:
+                            chunk.provider = provider_type
+                        if not chunk.model:
+                            chunk.model = configured_model
+                        if not chunk.instance_id:
+                            chunk.instance_id = provider_name
+                        yield chunk
             except LLMRateLimitError as exc:
                 if emitted_delta:
                     # Partial content already reached the caller; retrying

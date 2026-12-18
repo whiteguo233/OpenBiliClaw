@@ -19,6 +19,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
@@ -30,7 +31,7 @@ from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_tex
 from .tools.registry import tool_user_message, validate_tool_arguments
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
     from openbiliclaw.config import Config
     from openbiliclaw.llm.base import LLMResponse, LLMStreamChunk
@@ -105,7 +106,7 @@ class SupportsNativeToolCompletion(Protocol):
         max_tokens: int = 4096,
         reasoning_effort: str | None = None,
         bypass_semaphore: bool = False,
-    ) -> AsyncIterator[LLMStreamChunk]: ...
+    ) -> AsyncGenerator[LLMStreamChunk, None]: ...
 
 
 class SupportsApprovalGate(Protocol):
@@ -156,6 +157,7 @@ class AgentEvent:
     approval_id: str = ""
     impact: str = ""
     caption_track: dict[str, object] | None = None
+    research_incomplete: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for SSE / JSON transport (M2 wires this into /api/chat)."""
@@ -172,6 +174,8 @@ class AgentEvent:
             data["approval_id"] = self.approval_id
         if self.impact:
             data["impact"] = self.impact
+        if self.research_incomplete:
+            data["research_incomplete"] = True
         if self.type == "tool_result":
             data["ok"] = self.ok
             data["truncated"] = self.truncated
@@ -313,6 +317,7 @@ class AgentLoop:
             {"role": "user", "content": user_message},
         ]
 
+        research_deadline = asyncio.get_running_loop().time() + research.turn_model_deadline
         step = 0
         previous_read_round: tuple[str, tuple[str, ...]] | None = None
         repeated_read_plan: str | None = None
@@ -329,7 +334,9 @@ class AgentLoop:
                 text = ""
                 reasoning = ""
             elif not required_tools and research.incomplete_fixed_plan:
-                yield AgentEvent(type="final", step=step, text=research.partial())
+                yield AgentEvent(
+                    type="final", step=step, text=research.partial(), research_incomplete=True
+                )
                 return
             else:
                 available = research.schemas(tool_schemas, required_tools)
@@ -348,31 +355,47 @@ class AgentLoop:
                 if fixed and not research.citation_only and (guide := research.citation_guide()):
                     hop_messages = [*hop_messages, {"role": "user", "content": guide}]
                 try:
-                    # Once there is something to return, bound a stalled synthesis.
-                    # Cancellation from the caller must still propagate normally.
-                    async with asyncio.timeout(
-                        research.synthesis_timeout
-                        if research.can_salvage and not required_tools
+                    # Bound provider admission too; a busy/never-serving model
+                    # can stall before any source or token has been obtained.
+                    timeout = (
+                        min(
+                            research.synthesis_timeout,
+                            research_deadline - asyncio.get_running_loop().time(),
+                        )
+                        if research.guarded and not required_tools
                         else None
+                    )
+                    if timeout is not None and timeout <= 0:
+                        raise TimeoutError
+                    async with (
+                        asyncio.timeout(timeout),
+                        aclosing(
+                            self._stream_hop(
+                                hop_messages,
+                                available,
+                                step=step,
+                                terminal=terminal,
+                                tool_names=tool_names,
+                                preserve_tool_text=preserve_tool_text,
+                                required_tools=required_tools,
+                            )
+                        ) as hop,
                     ):
-                        async for delta_event in self._stream_hop(
-                            hop_messages,
-                            available,
-                            step=step,
-                            terminal=terminal,
-                            tool_names=tool_names,
-                            preserve_tool_text=preserve_tool_text,
-                            required_tools=required_tools,
-                        ):
+                        async for delta_event in hop:
                             if not research.guarded or delta_event.type != "delta":
                                 yield delta_event
-                except (LLMProviderError, LLMServiceError, TimeoutError):
-                    if not research.can_salvage or required_tools:
+                except (LLMProviderError, LLMServiceError, TimeoutError) as exc:
+                    if (
+                        required_tools
+                        or not research.guarded
+                        or (not research.can_salvage and not isinstance(exc, TimeoutError))
+                    ):
                         raise
                     yield AgentEvent(
                         type="final",
                         step=step,
                         text=research.partial(synthesis_failed=True) + "\n模型服务未完成后续核对。",
+                        research_incomplete=True,
                     )
                     return
                 response = terminal[0]
@@ -410,7 +433,9 @@ class AgentLoop:
                         "Repeated reads left explicitly requested tools uncalled."
                     )
                 if research.guarded:
-                    yield AgentEvent(type="final", step=step, text=research.partial())
+                    yield AgentEvent(
+                        type="final", step=step, text=research.partial(), research_incomplete=True
+                    )
                     return
                 logger.warning("Agent stopped repeated reads")
                 yield AgentEvent(
@@ -617,7 +642,12 @@ class AgentLoop:
         if required_tools:
             raise LLMResponseError("Step limit left explicitly requested tools uncalled.")
         if research.guarded:
-            yield AgentEvent(type="final", step=self._max_steps, text=research.partial())
+            yield AgentEvent(
+                type="final",
+                step=self._max_steps,
+                text=research.partial(),
+                research_incomplete=True,
+            )
             return
         try:
             terminal = []
@@ -669,7 +699,7 @@ class AgentLoop:
         tool_names: set[str],
         preserve_tool_text: bool,
         required_tools: set[str] | None = None,
-    ) -> AsyncIterator[AgentEvent]:
+    ) -> AsyncGenerator[AgentEvent, None]:
         """Run one loop hop, yielding ``delta`` events as content streams in.
 
         The aggregated response is deposited into ``terminal`` (one item);
@@ -696,24 +726,27 @@ class AgentLoop:
             if not callable(stream_fn):
                 response = await self._complete(attempt_messages, attempt_tools)
             else:
-                async for chunk in stream_fn(
-                    messages=attempt_messages,
-                    tools=attempt_tools,
-                    caller=self._caller,
-                    temperature=self._temperature,
-                    max_tokens=self._max_tokens,
-                    bypass_semaphore=self._bypass_semaphore,
-                ):
-                    if chunk.delta:
-                        text = display.feed(chunk.delta)
-                        if text:
-                            if needs_tool_evidence:
-                                deferred_deltas.append(text)
-                            else:
-                                emitted_text = emitted_text or bool(text.strip())
-                                yield AgentEvent(type="delta", step=step, text=text)
-                    if chunk.response is not None:
-                        response = chunk.response
+                async with aclosing(
+                    stream_fn(
+                        messages=attempt_messages,
+                        tools=attempt_tools,
+                        caller=self._caller,
+                        temperature=self._temperature,
+                        max_tokens=self._max_tokens,
+                        bypass_semaphore=self._bypass_semaphore,
+                    )
+                ) as stream:
+                    async for chunk in stream:
+                        if chunk.delta:
+                            text = display.feed(chunk.delta)
+                            if text:
+                                if needs_tool_evidence:
+                                    deferred_deltas.append(text)
+                                else:
+                                    emitted_text = emitted_text or bool(text.strip())
+                                    yield AgentEvent(type="delta", step=step, text=text)
+                        if chunk.response is not None:
+                            response = chunk.response
                 tail = display.finish()
                 if tail:
                     if needs_tool_evidence:

@@ -1753,7 +1753,7 @@ class LLMService:
                 model=model,
             )
 
-        async def _route_stream() -> AsyncIterator[LLMStreamChunk]:
+        async def _route_stream() -> AsyncGenerator[LLMStreamChunk, None]:
             from .sponsored_adapter import stream_in_sponsored_call
             from .sponsored_router import stream_project_completion
 
@@ -1764,17 +1764,20 @@ class LLMService:
                     async for chunk in stream:
                         yield chunk
                 return
-            async for chunk in stream_project_completion(
-                cast("Any", messages),
-                provider=self.sponsored_provider,
-                fallback=_route_user_stream,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                caller=caller,
-                tools=tools,
-                reasoning_effort=reasoning_effort,
-            ):
-                yield chunk
+            async with aclosing(
+                stream_project_completion(
+                    cast("Any", messages),
+                    provider=self.sponsored_provider,
+                    fallback=_route_user_stream,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    caller=caller,
+                    tools=tools,
+                    reasoning_effort=reasoning_effort,
+                )
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
 
         terminal: LLMResponse | None = None
         delta_text = ""
@@ -1786,16 +1789,17 @@ class LLMService:
                 bypass_background=(bypass_semaphore or _BACKGROUND_ADMISSION_BYPASS.get()),
             ):
                 try:
-                    async for chunk in _route_stream():
-                        if chunk.provider:
-                            stream_provider = chunk.provider
-                        if chunk.model:
-                            stream_model = chunk.model
-                        if chunk.delta:
-                            delta_text += chunk.delta
-                        if chunk.response is not None:
-                            terminal = chunk.response
-                        yield chunk
+                    async with aclosing(_route_stream()) as stream:
+                        async for chunk in stream:
+                            if chunk.provider:
+                                stream_provider = chunk.provider
+                            if chunk.model:
+                                stream_model = chunk.model
+                            if chunk.delta:
+                                delta_text += chunk.delta
+                            if chunk.response is not None:
+                                terminal = chunk.response
+                            yield chunk
                 finally:
                     if terminal is not None and (terminal.content.strip() or terminal.tool_calls):
                         if not terminal.provider:

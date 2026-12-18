@@ -143,6 +143,7 @@ class ResearchTurn:
     # Live local synthesis stalled for over ten minutes. Keep the successful
     # tool results available after a bounded wait for each follow-up completion.
     synthesis_timeout = 90.0
+    turn_model_deadline = 120.0
 
     def __init__(
         self,

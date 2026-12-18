@@ -367,3 +367,97 @@ class TestAgentLoopConfig:
     def test_max_steps_floor(self) -> None:
         loop = AgentLoop(FakeAgentLLM([]), _registry_with(), max_steps=0)
         assert loop.max_steps == 1
+
+
+async def test_deep_research_deadline_includes_queued_provider_and_releases_hop(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.llm.base import LLMStreamChunk
+
+    monkeypatch.setattr(ResearchTurn, "synthesis_timeout", 0.03)
+    slot = asyncio.Semaphore(0)
+    closed = asyncio.Event()
+    attempts = 0
+
+    class Model:
+        async def stream_complete_with_native_tools(self, **_kwargs: Any):
+            nonlocal attempts
+            attempts += 1
+            try:
+                async with slot:
+                    yield LLMStreamChunk(response=LLMResponse(content="second turn available"))
+            finally:
+                closed.set()
+
+    loop = AgentLoop(Model(), _registry_with(_echo_tool("read_content")))  # type: ignore[arg-type]
+    first = await asyncio.wait_for(
+        _collect(loop, system_instruction="", user_message="做深度研究，解释 Python 参数解析"),
+        timeout=0.25,
+    )
+    assert first[-1].research_incomplete
+    assert "模型服务未完成" in first[-1].text
+    assert "已读原文" not in first[-1].text
+    assert closed.is_set() and attempts == 1
+    slot.release()
+    second = await _collect(loop, system_instruction="", user_message="你好")
+    assert not second[-1].research_incomplete
+    assert second[-1].text == "second turn available"
+
+
+async def test_abort_native_hop_closes_provider_http_body_and_slot() -> None:
+    import asyncio
+    from contextlib import aclosing
+
+    import httpx
+
+    from openbiliclaw.llm.base import LLMStreamChunk
+
+    closed = asyncio.Event()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"partial"
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=Body()))
+
+    class Provider(LLMProvider):
+        name = "test-openai"
+        supports_tool_calling = True
+
+        async def complete(self, *_args: Any, **_kwargs: Any) -> LLMResponse:
+            raise AssertionError("must not switch to nonstreaming")
+
+        async def stream_complete_with_tools(self, *_args: Any, **_kwargs: Any):
+            async with (
+                httpx.AsyncClient(transport=transport) as client,
+                client.stream("GET", "https://example.test/model") as response,
+            ):
+                async for part in response.aiter_bytes():
+                    yield LLMStreamChunk(delta=part.decode())
+
+    registry = LLMRegistry()
+    registry.register(Provider(), name="test-openai", provider_type="openai")
+    registry.configure_chain(["test-openai"])
+    service = LLMService(registry=registry, memory=object(), concurrency=1)
+    loop = AgentLoop(service, ToolRegistry())
+    async with aclosing(
+        loop._stream_hop(
+            [{"role": "user", "content": "hello"}],
+            [],
+            step=1,
+            terminal=[],
+            tool_names=set(),
+            preserve_tool_text=False,
+        )
+    ) as stream:
+        assert (await anext(stream)).text == "partial"
+    assert closed.is_set()
+    async with asyncio.timeout(0.25), service._provider_slot(caller="agent.chat"):
+        pass
