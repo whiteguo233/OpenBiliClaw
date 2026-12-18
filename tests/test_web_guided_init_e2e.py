@@ -1562,6 +1562,152 @@ def test_web_e2e_init_rejection_details_are_bounded_plain_text(
     assert start.is_enabled()
 
 
+def _open_bilibili_settings(
+    page: Any, base_url: str, scan_url: str, *, status: str = "anonymous"
+) -> list[Any]:
+    requests: list[Any] = []
+    qr = {
+        "ok": True,
+        "qrcode_key": "testkey",
+        "qrcode_url": f"{scan_url}?navhide=1&qrcode_key=testkey",
+        "expires_in": 180,
+    }
+    _install_fake_runtime_stream(page)
+    page.clock.install()
+    page.on("request", lambda request: requests.append(request))
+    page.route("https://**", lambda route: route.abort())
+    user = {"name": "Alice"} if status == "logged_in" else None
+    page.route(
+        "**/api/bilibili/auth/status",
+        lambda route: route.fulfill(json={"ok": True, "status": status, "user": user}),
+    )
+    page.route("**/api/bilibili/auth/qrcode", lambda route: route.fulfill(json=qr))
+    page.goto(f"{base_url}/web/")
+    page.locator("#settingsBtn").click()
+    page.locator('[data-settings-tab="sources"]').click()
+    page.locator('[aria-controls="sourceCardBody-bilibili"]').click()
+    page.locator("#biliAuth:enabled").wait_for()
+    return requests
+
+
+def test_desktop_web_bilibili_qr_login(
+    guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    scan_url = "https://account.bilibili.com/h5/account-h5/auth/scan-web"
+    requests = _open_bilibili_settings(page, base_url, scan_url)
+    statuses = iter(["scanned", "logged_in"])
+    page.route(
+        "**/api/bilibili/auth/qrcode/poll",
+        lambda route: route.fulfill(json={"ok": True, "status": next(statuses)}),
+    )
+    auth = page.locator("#biliAuth")
+    login = page.locator("#biliQrLoginBtn")
+    cancel = page.locator("#biliQrCancelBtn")
+    save = page.locator("#settingsSaveBtn")
+    assert auth.input_value() == "cookie"
+    assert page.locator("#biliCookie").is_visible() and login.is_hidden()
+    auth.select_option("qrcode")
+    assert page.locator("#biliCookie").is_hidden() and cancel.is_hidden()
+    assert login.is_visible() and login.get_attribute("type") == "button"
+    assert page.locator("#biliQrStatus").get_attribute("role") == "status"
+    assert not any("/auth/qrcode" in req.url for req in requests)
+
+    login.click()
+    page.locator("#biliQrCode svg").wait_for()
+    assert page.locator("#biliQrDataNotice").is_hidden()
+    assert cancel.is_visible() and save.is_disabled()
+    page.clock.fast_forward(5000)
+    page.locator("#biliQrStatus", has_text="已扫码").wait_for()
+    assert save.is_disabled()
+    page.clock.fast_forward(5000)
+    page.locator("#biliQrStatus", has_text="B 站登录已保存。").wait_for()
+    assert save.is_enabled() and cancel.is_hidden()
+    assert page.locator("#biliQrCode svg").count() == 0
+    assert all("testkey" not in req.url for req in requests)
+    start, *polls = [req for req in requests if "/auth/qrcode" in req.url]
+    assert start.method == "POST" and start.url == f"{base_url}/api/bilibili/auth/qrcode"
+    assert [(req.method, req.url, req.post_data_json) for req in polls] == [
+        ("POST", f"{start.url}/poll", {"qrcode_key": "testkey"})
+    ] * 2
+    assert stub.config_puts == []
+
+
+@pytest.mark.parametrize("status", ["logged_in", "expired"])
+def test_desktop_web_bilibili_qr_relogin_notice(
+    guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any, status: str
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    scan_url = "https://account.bilibili.com/h5/account-h5/auth/scan-web"
+    requests = _open_bilibili_settings(page, base_url, scan_url, status=status)
+    page.locator("#biliAuth").select_option("qrcode")
+    login = page.locator("#biliQrLoginBtn")
+    login.click()
+    dialog = page.locator("#biliQrConfirm")
+    if status == "logged_in":
+        dialog.wait_for()
+        assert "Alice" in dialog.inner_text()
+        dialog.locator('[value="cancel"]').click()
+        page.locator("#biliQrLoginBtn:enabled").wait_for()
+        assert not any("/auth/qrcode" in req.url for req in requests)
+        login.click()
+        dialog.locator('[value="continue"]').click()
+    page.locator("#biliQrCode svg").wait_for()
+    assert dialog.is_hidden()
+    assert page.locator("#biliQrDataNotice").is_visible() == (status == "expired")
+    assert sum(req.url.endswith("/auth/qrcode") for req in requests) == 1
+    assert stub.config_puts == []
+
+
+@pytest.mark.parametrize("mode", ["qrcode", "none"])
+def test_desktop_web_bilibili_qr_cancel_or_switch_skips_hidden_cookie(
+    guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any, mode: str
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    scan_url = "https://passport.bilibili.com/h5-app/passport/login/scan"
+    requests = _open_bilibili_settings(page, base_url, scan_url)
+    page.locator("#biliCookie").fill("SESSDATA=unsaved")
+    page.locator("#biliAuth").select_option("qrcode")
+    page.locator("#biliQrLoginBtn").click()
+    page.locator("#biliQrCode svg").wait_for()
+    if mode == "qrcode":
+        page.locator("#biliQrCancelBtn").click()
+        assert page.locator("#biliQrLoginBtn").is_enabled()
+    else:
+        page.locator("#biliAuth").select_option(mode)
+        assert page.locator("#biliQrLoginBtn").is_hidden()
+    page.clock.fast_forward(5000)
+    assert page.locator("#biliQrCode svg").count() == 0
+    assert page.locator("#biliQrCancelBtn").is_hidden() and page.locator("#biliCookie").is_hidden()
+    assert not any("/qrcode/poll" in req.url for req in requests)
+    assert stub.config_puts == []
+    save = page.locator("#settingsSaveBtn")
+    assert save.is_enabled()
+    with page.expect_response(f"{base_url}/api/config"):
+        save.click()
+    (saved,) = stub.config_puts
+    assert saved["bilibili"]["auth_method"] == mode
+    assert "cookie" not in saved["bilibili"]
+
+
+def test_desktop_web_bilibili_qr_rejects_foreign_url(
+    guided_init_server: tuple[str, GuidedInitStub], chromium_page: Any
+) -> None:
+    base_url, stub = guided_init_server
+    page = chromium_page
+    requests = _open_bilibili_settings(page, base_url, "https://passport.bilibili.com.invalid/scan")
+    page.locator("#biliAuth").select_option("qrcode")
+    page.locator("#biliQrLoginBtn").click()
+    page.locator("#biliQrStatus", has_text="二维码无效").wait_for()
+    assert page.locator("#biliQrCode svg").count() == 0
+    assert page.locator("#biliQrLoginBtn").is_enabled()
+    assert not any("/qrcode/poll" in req.url for req in requests)
+    assert stub.config_puts == []
+
+
 def test_desktop_web_e2e_reinit_keeps_backend_rejection_detail(
     guided_init_server: tuple[str, GuidedInitStub],
     chromium_page: Any,

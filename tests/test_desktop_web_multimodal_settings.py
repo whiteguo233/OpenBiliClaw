@@ -227,8 +227,9 @@ def test_desktop_settings_save_requires_dirty_state_and_guards_reentry() -> None
     assert "disabled" in save_button.group(0)
 
     assert "let settingsSaveInFlight = false;" in js
-    assert "if (save) save.disabled = settingsSaveInFlight || count === 0;" in js
-    assert "if (settingsSaveInFlight || settingsDirtyFields.size === 0)" in js
+    assert "!settingsSaveInFlight && !state.biliQrSession && settingsDirtyFields.size > 0" in js
+    assert "if (save) save.disabled = !canSaveSettings();" in js
+    assert "if (!canSaveSettings())" in js
     assert "settingsSaveInFlight = true;" in js
     assert "settingsSaveInFlight = false;" in js
     assert "submitBtn.disabled = false" not in js

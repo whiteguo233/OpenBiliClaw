@@ -42,6 +42,8 @@
       sources: "/sources",
       webProbe: "/sources/web/probe",
       sourceCredentials: "/sources/credentials",
+      biliAuthStatus: "/bilibili/auth/status",
+      biliQr: "/bilibili/auth/qrcode",
       configProbe: "/config/probe-service",
       configModelDiscovery: "/config/discover-models",
       updateStatus: "/update-status",
@@ -144,6 +146,7 @@
       llmEditingInstanceId: "",
       sourceStatus: null,
       sourceCredentials: null,
+      biliQrSession: null,
       runtimeStatus: null,
       runtimeSocket: null,
       // 最近一次「成功」读到的平台可推库存快照 {total_available, by_platform}。
@@ -528,6 +531,8 @@
           return;
         }
         configSnapshotRetryAttempt = 0;
+        // A background read can finish while the user is scanning or editing a draft.
+        if (state.config && (state.biliQrSession || settingsDirtyFields.size)) return;
         applyConfigSnapshot(snapshot);
       } finally {
         configSnapshotRecoveryInFlight = false;
@@ -3158,6 +3163,7 @@
     const MAIN_PAGE_IDS = ["homePage", "contentLibraryPage", "profilePage", "chatPage", "settingsPage"];
 
     function showMainPage(pageId) {
+      if (pageId !== "settingsPage") stopBiliQrLogin();
       MAIN_PAGE_IDS.forEach((id) => {
         const page = document.getElementById(id);
         if (!page) return;
@@ -10102,12 +10108,12 @@ ${cardFeedbackBarHtml()}`;
       void runSourceVerify(button.closest(".source-status-row"));
     });
 
-    function renderSourceCredentialRows(data) {
+    function renderSourceCredentialRows(data, keys) {
       // Status and credentials now live on the same per-source card, so both
       // renderers resolve their rows from one container.
       const list = $("#sourceStatusList");
       if (!list) return;
-      SOURCE_STATUS_KEYS.forEach((key) => {
+      keys.forEach((key) => {
         const row = list.querySelector(`[data-source-credential="${key}"]`);
         if (!row) return;
         const summary = row.querySelector(".source-credential-summary");
@@ -10135,14 +10141,16 @@ ${cardFeedbackBarHtml()}`;
       // config.toml has no field to read and the hint has to come from here.
       // Generalising it would mean either a new contract field or moving three
       // other platforms off the config snapshot — both beyond this change.
-      setCookieOverrideInput("redditCookie", data?.reddit?.available ? "synced" : "", " Reddit");
+      if (keys.includes("reddit")) {
+        setCookieOverrideInput("redditCookie", data?.reddit?.available ? "synced" : "", " Reddit");
+      }
     }
 
-    async function renderSourceCredentials() {
+    async function renderSourceCredentials(keys = SOURCE_STATUS_KEYS) {
       let data = null;
       try { data = await requestJson(ENDPOINTS.sourceCredentials); } catch { data = null; }
       state.sourceCredentials = data;
-      renderSourceCredentialRows(data);
+      renderSourceCredentialRows(data, keys);
     }
 
     const WEB_RECIPE_STATUS_VIEW = {
@@ -10700,6 +10708,7 @@ ${cardFeedbackBarHtml()}`;
 
     function setSourceCardOpen(card, open) {
       if (!card) return;
+      if (!open && card.dataset.sourceStatus === "bilibili") stopBiliQrLogin();
       card.dataset.open = open ? "1" : "0";
       card.querySelector(".source-card-face")?.setAttribute("aria-expanded", open ? "true" : "false");
     }
@@ -11781,6 +11790,8 @@ ${cardFeedbackBarHtml()}`;
       if (embeddingMultimodal) embeddingMultimodal.checked = llm.embedding?.multimodal_enabled === true;
       syncEmbeddingFields();
       setSelect("biliAuth", config.bilibili?.auth_method || "cookie");
+      $("#biliAuth").disabled = false;
+      syncBiliAuthFields();
       setCookieOverrideInput("biliCookie", config.bilibili?.cookie, " B 站");
       setInput("biliBrowserExecutable", config.bilibili?.browser_executable);
       setSelect("biliBrowserHeaded", config.bilibili?.browser_headed === true ? "on" : "off");
@@ -13057,6 +13068,122 @@ ${cardFeedbackBarHtml()}`;
       scheduleAutoLoadCheck();
     }
 
+    function syncBiliAuthFields() {
+      const method = getInput("biliAuth");
+      $("#biliCookieField").hidden = method !== "cookie";
+      $("#biliQrPanel").hidden = method !== "qrcode";
+      if (method !== "qrcode") stopBiliQrLogin();
+    }
+
+    function confirmBiliQrLogin(user) {
+      const dialog = $("#biliQrConfirm");
+      const account = $("#biliQrAccount strong");
+      account.textContent = user?.name || (user?.mid ? `UID ${user.mid}` : "");
+      $("#biliQrAccount").hidden = !account.textContent;
+      // Escape must never reuse a previous confirmation.
+      dialog.returnValue = "cancel";
+      dialog.showModal();
+      return new Promise(resolve => {
+        dialog.addEventListener("close", () => {
+          account.textContent = "";
+          resolve(dialog.returnValue === "continue");
+        }, { once: true });
+      });
+    }
+
+    function stopBiliQrLogin(message = "") {
+      if (state.biliQrSession) {
+        state.biliQrSession.abort();
+        state.biliQrSession = null;
+        renderSettingsDirty();
+      }
+      if ($("#biliQrConfirm").open) $("#biliQrConfirm").close("cancel");
+      $("#biliQrDataNotice").hidden = true;
+      $("#biliQrCode").replaceChildren();
+      $("#biliQrCancelBtn").hidden = true;
+      $("#biliQrStatus").textContent = message;
+    }
+
+    async function startBiliQrLogin() {
+      if ($("#biliQrLoginBtn").disabled || getInput("biliAuth") !== "qrcode") return;
+      const session = new AbortController();
+      state.biliQrSession = session;
+      const status = $("#biliQrStatus");
+      const code = $("#biliQrCode");
+      renderSettingsDirty();
+      $("#biliQrCancelBtn").hidden = false;
+      status.textContent = "正在检查 B 站登录状态…";
+
+      // Keep the key on the backend that issued it, out of URLs and access logs.
+      const baseUrl = getApiBase();
+      const post = (path, options = {}) => requestJsonStrict(path, {
+        baseUrl, method: "POST", signal: AbortSignal.any([session.signal, AbortSignal.timeout(30000)]),
+        ...options,
+      });
+      try {
+        const current = await requestJson(ENDPOINTS.biliAuthStatus, {
+          baseUrl, cache: "no-store", signal: AbortSignal.any([session.signal, AbortSignal.timeout(10000)]),
+        });
+        if (session.signal.aborted) return;
+        if (current?.status === "logged_in") {
+          const confirmed = await confirmBiliQrLogin(current.user);
+          if (session.signal.aborted) return;
+          if (!confirmed) return stopBiliQrLogin();
+        } else {
+          // The status endpoint also reports an unreachable Bilibili account as expired.
+          $("#biliQrDataNotice").hidden = current?.status === "anonymous";
+        }
+        status.textContent = "正在生成二维码…";
+        const qr = await post(ENDPOINTS.biliQr);
+        if (session.signal.aborted) return;
+        const url = new URL(qr.qrcode_url);
+        const origins = ["https://account.bilibili.com", "https://passport.bilibili.com"];
+        if (!qr.ok || !qr.qrcode_key || !origins.includes(url.origin) || url.username || url.password ||
+            url.searchParams.get("qrcode_key") !== qr.qrcode_key) {
+          return stopBiliQrLogin("B 站返回的二维码无效，请重试。");
+        }
+        code.innerHTML = window.OBCMobileQr.createQrSvgMarkup(qr.qrcode_url, { moduleSize: 4 });
+        code.firstElementChild.setAttribute("aria-label", "B 站登录二维码");
+        status.textContent = "请用哔哩哔哩 App 扫码。";
+        const expiresAt = Date.now() + qr.expires_in * 1000;
+        while (Date.now() < expiresAt) {
+          await new Promise(resolve => window.setTimeout(resolve, 2500));
+          if (session.signal.aborted) return;
+          if (Date.now() >= expiresAt) break;
+          const result = await post(`${ENDPOINTS.biliQr}/poll`, {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ qrcode_key: qr.qrcode_key }),
+          });
+          if (session.signal.aborted) return;
+          if (result.status === "expired") break;
+          if (result.status === "pending") continue;
+          if (result.status === "scanned") {
+            status.textContent = "已扫码，请在手机上确认登录。";
+            continue;
+          }
+          if (result.status === "logged_in") {
+            setCookieOverrideInput("biliCookie", true, " B 站");
+            settingsDirtyFields.delete("biliCookie");
+            stopBiliQrLogin("B 站登录已保存。");
+          } else {
+            stopBiliQrLogin("未能验证 B 站登录，请检查接入状态后重试。");
+          }
+          void renderSourceCredentials(["bilibili"]);
+          void renderSourcesStatus();
+          void refreshInitStatus();
+          return;
+        }
+        stopBiliQrLogin("二维码已过期，请重新扫码。");
+      } catch {
+        if (!session.signal.aborted) stopBiliQrLogin("扫码登录失败，请稍后重试。");
+      }
+    }
+
+    safeBind("#biliAuth", "change", syncBiliAuthFields);
+    safeBind("#biliQrLoginBtn", "click", startBiliQrLogin);
+    safeBind("#biliQrCancelBtn", "click", () => stopBiliQrLogin("已取消扫码。"));
+    window.addEventListener("pagehide", () => stopBiliQrLogin());
+
     function syncBilibiliDateFields() {
       const preset = getInput("biliDatePreset");
       const mode = getInput("biliDateMode");
@@ -13161,7 +13288,7 @@ ${cardFeedbackBarHtml()}`;
       });
       if (getInput("embeddingApiKey")) embedding.api_key = getInput("embeddingApiKey");
       if (getInput("embeddingBaseUrl")) embedding.base_url = getInput("embeddingBaseUrl");
-      const cookie = getInput("biliCookie");
+      const cookie = getInput("biliAuth") === "cookie" ? getInput("biliCookie") : "";
       const douyinCookie = getInput("douyinCookie");
       const tiktokCookie = getInput("tiktokCookie");
       const twitterCookie = getInput("twitterCookie");
@@ -13910,6 +14037,7 @@ ${cardFeedbackBarHtml()}`;
     });
 
     function setActiveSettingsPanel(panelName = "models") {
+      if (panelName !== "sources") stopBiliQrLogin();
       const tabs = [...document.querySelectorAll("[data-settings-tab]")];
       tabs.forEach((tab) => {
         const isActive = tab.dataset.settingsTab === panelName;
@@ -14569,6 +14697,11 @@ ${cardFeedbackBarHtml()}`;
       scheduleBackendHydration();
     }
 
+    // QR confirmation writes the credential immediately. Don't race it with a form save.
+    function canSaveSettings() {
+      return !settingsSaveInFlight && !state.biliQrSession && settingsDirtyFields.size > 0;
+    }
+
     function renderSettingsDirty() {
       const bar = $("#settingsSaveBar");
       const msg = $("#settingsSaveMsg");
@@ -14596,7 +14729,8 @@ ${cardFeedbackBarHtml()}`;
           : (messages[phase] || messages.idle);
       }
       if (discard) discard.disabled = settingsSaveInFlight || count === 0;
-      if (save) save.disabled = settingsSaveInFlight || count === 0;
+      if (save) save.disabled = !canSaveSettings();
+      $("#biliQrLoginBtn").disabled = Boolean(state.biliQrSession) || settingsSaveInFlight || settingsPendingApplyRevision > 0;
     }
 
     function applyConfigApplyStatus(snapshot, { source = "status" } = {}) {
@@ -14787,7 +14921,7 @@ ${cardFeedbackBarHtml()}`;
     safeBind("#settingsForm", "submit", async (event) => {
       event.preventDefault();
       const submitBtn = $("#settingsSaveBtn");
-      if (settingsSaveInFlight || settingsDirtyFields.size === 0) {
+      if (!canSaveSettings()) {
         renderSettingsDirty();
         return;
       }
