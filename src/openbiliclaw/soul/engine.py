@@ -443,6 +443,7 @@ class SoulEngine:
         dialogue_tone_prompt: str = "",
         output_language: str = "",
         database: Any | None = None,
+        run_startup_maintenance: bool = True,
     ) -> None:
         self._llm = llm
         self._memory = memory
@@ -598,7 +599,7 @@ class SoulEngine:
         # (P1 retired). Idempotent (marker + content-hash dedup) and best-effort —
         # a failure never blocks engine construction. Runs before the first
         # pipeline save so the raw deep-buffer keys are still on disk to read.
-        if data_dir is not None:
+        if run_startup_maintenance and data_dir is not None:
             try:
                 migrate_pipeline_deep_buffers(data_dir, memory, self._ledger)
             except Exception:
@@ -649,10 +650,11 @@ class SoulEngine:
         # session — reconcile it to ``applied_unverified`` (never resubmit;
         # prefer under- to double-counting). Fresh replays created later in THIS
         # session are consumed by ``replay_held_updates`` instead. Best-effort.
-        try:
-            self._confusion_manager.recover_replaying()
-        except Exception:
-            logger.debug("held-replay crash recovery failed", exc_info=True)
+        if run_startup_maintenance:
+            try:
+                self._confusion_manager.recover_replaying()
+            except Exception:
+                logger.debug("held-replay crash recovery failed", exc_info=True)
 
     def set_embedding_service(self, embedding_service: Any) -> None:
         """Attach or update the embedding service after construction.
@@ -753,6 +755,41 @@ class SoulEngine:
             len(events),
             _time.monotonic() - t0,
         )
+
+    async def stage_local_profile_rebuild(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        event_chunk_size: int,
+        no_analyze: bool,
+    ) -> tuple[dict[str, Any], OnionProfile]:
+        """Compute both derived layers without writing either or changing cognition records."""
+        from .local_profile_rebuild import preserve_existing_preference
+
+        existing = dict(self._memory.get_layer("preference").data)
+        preference = existing
+        if not no_analyze:
+            analyzed = await self._preference_analyzer.analyze_events(
+                events=events,
+                existing_preference=existing,
+                event_chunk_size=event_chunk_size,
+                ground_init_awareness=True,
+                archive_historical_interests=True,
+            )
+            analyzed.pop(INIT_COGNITION_CONTEXT_KEY, None)
+            preference = preserve_existing_preference(existing, analyzed)
+        legacy = await self._profile_builder.build(
+            history=events,
+            preference=preference,
+            awareness_notes=[awareness_note_to_dict(item) for item in self._load_awareness_notes()],
+            active_insights=[insight_hypothesis_to_dict(item) for item in self._load_insights()],
+        )
+        profile = OnionProfile.from_legacy(legacy)
+        profile.populate_from_flat_preference(preference)
+        created_at = self._memory.get_layer("soul").data.get("created_at")
+        if isinstance(created_at, str) and created_at:
+            profile.created_at = created_at
+        return preference, profile
 
     async def build_initial_profile(self, history: list[dict[str, Any]]) -> OnionProfile:
         """Build an initial soul profile from historical data.

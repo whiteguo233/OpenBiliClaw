@@ -40,7 +40,25 @@ CLI `chat` 仍使用 legacy 单轮对话；网页搜索、链接阅读与聊天�
 
 ## 全局选项
 
-`openbiliclaw rebuild-profile --source instagram --limit 5000` 从本地已保存事件重新分析偏好并生成画像，使用当前 LLM 路由，不重新抓取平台数据，也不要求 B 站登录（包括仅重建 B 站已有事件的情况）。它会更新所选 project/data root 的画像，验证时必须显式设置隔离的 `OPENBILICLAW_PROJECT_ROOT`。没有事件时仍非零退出；配置检查保持启用。`--source` 支持事件 metadata 中的来源标识，不限于旧帮助列出的四个平台。
+### 本地画像重算（`rebuild-profile`）
+
+```bash
+# 预检：不联网抓取、不调用模型、不改写画像。
+openbiliclaw rebuild-profile --source instagram --limit 5000
+# 要执行时先退出运行中的后端，再加 --apply；交互终端还会确认。
+openbiliclaw rebuild-profile --source instagram --limit 5000 --apply
+```
+
+`--limit` 先选最近的有效本地事件，`--source` 再按事件来源过滤；不要求 B 站登录。
+预检打印选中数、来源分布、已知动作日期、未知时间条数与模型调用粗估。请求可能因 prompt
+大小或错误恢复拆分，实际费用取决于配置模型和用量，不能从该粗估推出免费或上限。
+`--no-analyze` 保留偏好文件，仅重新综合画像。没有事件则非零退出；执行时仍检查模型配置。
+
+这是 CLI 的离线维护路径，暂不新增桌面 Web、移动 Web 或插件入口。会在
+`memory/profile_rebuild_backups/before-*/` 保留旧文件，普通写入错误或 Ctrl-C 尝试自动恢复。
+若系统强制终止进程而来不及回滚，保持后端关闭，按该次备份的 `manifest.json`
+恢复原有文件，并删除仅这次新建的同名文件（`absent_before` 列表）。
+验证时使用隔离的 `OPENBILICLAW_PROJECT_ROOT`。
 
 ```bash
 openbiliclaw [--log-level DEBUG|INFO|WARNING|ERROR] <命令>
@@ -1038,7 +1056,7 @@ X (Twitter) 与其它平台不同：init 阶段**没有 bootstrap 导入任务**
 - `--github-username <name>`：本次读取公开 Star 的 username；不提供时回退 `[sources.github].username` 或由 PAT `/user` 识别。
 - `--github-token <token>`：GitHub 专用 PAT；只用于身份校验、公开 Star 和公开 API 提额。不提供时仅回退 `OPENBILICLAW_GITHUB_TOKEN` 与 `[sources.github].access_token`。
 - `--bilibili-favorite-limit N` / `--bilibili-follow-limit N`：覆盖 B 站收藏 / 关注初始化信号上限，默认各 `300`；`0` 表示跳过对应信号。
-- `--force`：已初始化时仍强制重新初始化。默认已初始化时，交互终端会先二次确认（`检测到系统已初始化` + y/N，默认 No，选 No 直接退出、不做任何改动）；`--force` 跳过确认，并按「重新初始化」语义执行——重新拉取所选平台数据、重建完整画像并补足首轮发现池，**现有事件、收藏与对话历史全部保留**，仅覆盖画像与推荐池（**旧推荐池会被清空并按新画像重建**）。非交互（脚本化）终端不弹确认，保持原有「直接重跑」行为（不传 `--force` 时也不清池）；只想基于已有事件重跑画像可优先用 `rebuild-profile`（不重新拉数据，更省）。
+- `--force`：已初始化时仍强制重新初始化。默认已初始化时，交互终端会先二次确认（`检测到系统已初始化` + y/N，默认 No，选 No 直接退出、不做任何改动）；`--force` 跳过确认，并按「重新初始化」语义执行——重新拉取所选平台数据、重建完整画像并补足首轮发现池，**现有事件、收藏与对话历史全部保留**，仅覆盖画像与推荐池（**旧推荐池会被清空并按新画像重建**）。非交互（脚本化）终端不弹确认，保持原有「直接重跑」行为（不传 `--force` 时也不清池）；只想基于已有事件重跑画像可优先用 `rebuild-profile` 预检，确认后加 `--apply`（不重新拉数据、不清池）。
 - `--reset-cognition`：重新初始化时同时清空长期 awareness / insight 认知层（换账号或大改兴趣时建议），仅配合 `--force` 有意义；不清空时旧 LLM 观察继续作为新画像的构建上下文。
 - `--no-backup`：force 重初始化前跳过自动备份。默认 `init --force` 会先把数据库与 `data/memory/` 全部画像/认知层快照到 `data/backups/reinit-<时间戳>/`，再开始重建（覆盖的画像、`--reset-cognition` 删除的认知层因此可恢复）。
 - `OPENBILICLAW_NO_BILIBILI=1` / `OPENBILICLAW_NO_XHS=1` / `OPENBILICLAW_NO_DOUYIN=1` / `OPENBILICLAW_NO_YOUTUBE=1` / `OPENBILICLAW_NO_X=1` / `OPENBILICLAW_NO_ZHIHU=1` / `OPENBILICLAW_NO_REDDIT=1` / `OPENBILICLAW_NO_LINUXDO=1` / `OPENBILICLAW_NO_BANGUMI=1` / `OPENBILICLAW_NO_GITHUB=1`：永久跳过对应源；作为持久禁用开关，它优先于同一来源的 `--yes-*`。
@@ -1394,7 +1412,7 @@ $ openbiliclaw fetch-zhihu --wait-seconds 240
 $ openbiliclaw fetch-x -n 50
 拉取 X 点赞 / 收藏
   X 点赞 50 条 / 收藏 23 条 → 共 73 条事件。
-  已写入 memory：73 条事件。 跑 `openbiliclaw rebuild-profile` 让画像吃进新信号。
+  已写入 memory：73 条事件。 用 `openbiliclaw rebuild-profile` 预检，确认后加 `--apply` 更新画像。
 ```
 
 `--limit/-n` 控制每类最多拉取条数（默认 50，`init` 回填用 200）；`--dry-run` 只拉取并打印、不写 memory。点赞 → `event_type="like"`、收藏 → `event_type="favorite"`（均为显式正向信号）。cookie 未同步时静默跳过（0 条事件、退出码 0），不报错；拉取本身 best-effort，单类失败（cookie 过期 / 限流 / 偶发 TLS）只打印告警、不中断。每个真实请求无论成功或失败都会更新共享 `XSourceHealthStore`（证据绑定当前 Cookie 指纹），所以 dry-run 成功后来源状态能立即显示「请求反馈」验证，401/403/429 也会给设置页留下可定位的健康状态；dry-run 仍然不会写画像事件。

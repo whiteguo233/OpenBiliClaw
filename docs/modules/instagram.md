@@ -89,7 +89,7 @@ Guided init (explicit opt-in)
 
 `scripts/instagram_synthetic_e2e.py --root <隔离项目>` 可在已有隔离配置、尚无数据库的目录中，模拟浏览器任务的规范化回传。必须同时设置 `OPENBILICLAW_PROJECT_ROOT` 指向该目录、配置 `data_dir=<隔离项目>/data` 并关闭 scheduler；脚本拒绝复用已有数据库，不复制真实账号数据，不请求 Instagram。它使用正式 next-task/task-result API 与真实 ingress/memory，验证 2 like + 2 favorite + 1 follow、partial 保留、重复回调/新任务去重、账号不一致拒绝及 smoke-only 不写事件。合成 URL 不代表真实内容。
 
-随后可在同一隔离 root 运行 `openbiliclaw rebuild-profile --source instagram --limit 20`，实际调用当前配置 LLM；这验证的是“合成事件→真实模型画像”。2026-09-30 已通过；新画像驱动正式 discovery 得到 4 条合成候选，但 evaluator 的全部 provider 限流，候选保留为 pending_eval，不能称为推荐闭环通过。真实账号非空回拉须另用新隔离 root，不能混用合成账号绑定。
+随后可在同一隔离 root 运行 `openbiliclaw rebuild-profile --source instagram --limit 20` 预检并追加 `--apply`，实际调用当前配置 LLM；这验证的是“合成事件→真实模型画像”。2026-09-30 已通过；新画像驱动正式 discovery 得到 4 条合成候选，但 evaluator 的全部 provider 限流，候选保留为 pending_eval，不能称为推荐闭环通过。真实账号非空回拉须另用新隔离 root，不能混用合成账号绑定。
 
 三个 scope 独立分页、独立计数、独立完整性：
 
