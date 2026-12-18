@@ -129,7 +129,8 @@ _STORES = {"京东": "jd.com", "天猫": "tmall.com", "淘宝": "taobao.com"}
 # A short bare term must end the request. Never send a trailing instruction
 # or personal context as part of an automatic multi-platform query.
 _SEARCH_TERM = re.compile(
-    r'(?:搜索|搜一下|检索|关键词|search for)(?:\s*[：:]?\s*[「“"]([^」”"\n]{1,120})[」”"]'
+    r'(?:搜索|搜一下|检索|关键词|search for|[查搜](?=\s*[：:]?\s*[「“"]))'
+    r'(?:\s*[：:]?\s*[「“"]([^」”"\n]{1,120})[」”"]'
     r"|(?:[ \t]+|[：:][ \t]*)([\w][\w+#.-]{0,39})[ \t]*[。！!？?]?\s*$)",
     re.I,
 )

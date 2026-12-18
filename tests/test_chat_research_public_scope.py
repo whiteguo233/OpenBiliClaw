@@ -158,9 +158,12 @@ def test_actual_durable_stream_never_publishes_mismatched_read_evidence(tmp_path
         ("GitHub 和 V2EX", ("github", "v2ex")),
     ],
 )
-async def test_literal_supplemental_ban_executes_each_named_search_exactly_once(site, platforms):
+@pytest.mark.parametrize("verb", ["搜索", "查", "搜"])
+async def test_literal_supplemental_ban_executes_each_named_search_exactly_once(
+    site, platforms, verb
+):
     query = "pi coding agent"
-    prompt = f"只在 {site} 搜索「{query}」，不要上网补搜或换关键词。"
+    prompt = f"只在 {site} {verb}「{query}」。没找到就说明，不要上网补搜或换关键词。"
     assert source_scope(prompt).literal_search == query
     assert source_scope(prompt + "不要联网。").local == "collected"
     assert source_scope(f"搜索「{query}」，不要上网补搜。").local == "collected"
@@ -224,3 +227,35 @@ async def test_ordinary_explicit_web_tool_keeps_prevalidated_redirect_behavior()
     assert not state.guarded
     result = await state.dispatch("read_webpage", {"url": requested})
     assert result.ok and json.loads(result.content)["url"] == changed
+
+
+def test_exact_two_site_quoted_short_verb_never_prints_raw_tool_result(tmp_path):
+    literal = "obczzqnohit20261218 sentinel"
+    prompt = f"只在 GitHub 和 V2EX 查「{literal}」。没找到就说明，不要上网补搜或换关键词。"
+    search = AsyncMock(return_value=json.dumps({"items": [], "degraded": True}))
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=("github", "v2ex")),
+            Tool("read_content", "", lambda _: pytest.fail("no cited target")),
+        ]
+    )
+
+    class SummaryModel(_Model):
+        async def complete_with_native_tools(self, *, tools, **kwargs):
+            self.calls += 1
+            return LLMResponse(content="无法核实这两个平台是否有相关原文。")
+
+    model = SummaryModel()
+    app, db = _app(tmp_path, registry, model)
+    try:
+        turn, _ = _drive(app, prompt)
+        calls = [entry.args[0] for entry in search.await_args_list]
+        assert {(x["platform"], x["query"]) for x in calls} == {
+            ("github", literal),
+            ("v2ex", literal),
+        }
+        assert len(calls) == 2
+        assert '"items":' not in turn["reply"]
+        assert "无法核实" in turn["reply"] or "未能完成可靠对比" in turn["reply"]
+    finally:
+        db.close()
