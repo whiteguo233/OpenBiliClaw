@@ -214,8 +214,10 @@ class AccountSyncService:
     # bounds the worst case (~1 + 500/20 requests), so depth costs nothing.
     max_items_per_folder: int = 500
     max_total_items: int = 500
-    following_page_size: int = 100
-    following_max_pages: int = 5
+    # /x/relation/followings returns at most 50 rows per page. Using 100
+    # makes a full upstream page look short; 50 x 10 retains the 500-row cap.
+    following_page_size: int = 50
+    following_max_pages: int = 10
     check_interval_seconds: int = 300
     llm_work_allowed: Callable[[], bool] | None = None
     database: SupportsRecentEventUrls | None = None
@@ -433,10 +435,9 @@ class AccountSyncService:
                 issues,
             )
 
-        # Following is paginated (page_size=100, hard cap following_max_pages)
-        # so follows past position 100 finally sync. On a mid-loop page failure
-        # the pages fetched so far are still ingested; the ``following_mids``
-        # set-diff makes the next sync re-cover anything missed.
+        # Following pages are capped at 50 rows by Bilibili. Earlier pages
+        # can still be ingested if a later page fails, but a partial read
+        # must not replace the preceding round's dedup baseline.
         following_owner = getattr(self.bilibili_client, "following_owner_mid", "")
         observed_at = self._now()
         following, following_error = await self._collect_following()
@@ -449,11 +450,22 @@ class AccountSyncService:
             self._reconcile_special_follows(
                 state, following_owner, following, observed_at=observed_at
             )
-        current_signature = self._following_signature(following)
         previous_signature = str(state.get("following_signature", ""))
         previous_mids = self._following_mids_from_state(state)
+        following_mids = self._following_mids(following)
+        deferred_mids: set[str] = set()
+        if following_mids and following_error is not None:
+            # Keep one additional round's budget for partial reads. If a long
+            # outage fills it, leave excess new MIDs for a successful snapshot
+            # rather than evicting known MIDs or sending untracked events.
+            partial_cap = 2 * self.following_page_size * self.following_max_pages
+            room = max(0, partial_cap - len(previous_mids))
+            new_mids = [mid for mid in following_mids if mid not in previous_mids]
+            following_mids = sorted(previous_mids.union(new_mids[:room]))
+            deferred_mids.update(new_mids[room:])
+        current_signature = ",".join(following_mids)
         if current_signature and current_signature != previous_signature:
-            new_following = self._filter_following(following, previous_mids)
+            new_following = self._filter_following(following, previous_mids | deferred_mids)
             # Without this flag the first import's whole following list reads
             # as "followed N creators today" — the exact misread that pushed
             # personality dimensions from an import artefact.
@@ -464,10 +476,10 @@ class AccountSyncService:
                 )
             )
             state["following_signature"] = current_signature
-            state["following_mids"] = self._following_mids(following)
+            state["following_mids"] = following_mids
             state["last_following_sync_at"] = self._now().isoformat()
         elif current_signature and not state.get("following_mids"):
-            state["following_mids"] = self._following_mids(following)
+            state["following_mids"] = following_mids
         if following_error is not None:
             errors.append(str(following_error))
             error_kind = self._record_stage_error(
@@ -1886,9 +1898,6 @@ class AccountSyncService:
         if rows:
             accounts[owner_mid] = rows
             state["bilibili_special_follow_by_account"] = accounts
-
-    def _following_signature(self, following: list[Any]) -> str:
-        return ",".join(self._following_mids(following))
 
     def _following_mids(self, following: list[Any]) -> list[str]:
         mids = {

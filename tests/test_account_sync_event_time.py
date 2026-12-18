@@ -133,13 +133,13 @@ async def test_follow_source_marker_survives_partial_account_sync_without_weight
 
     client = _PaginatedClient(
         following_pages=[
-            [FollowingUser(mid=mid, uname=f"up-{mid}", special=mid < 50) for mid in range(100)]
+            [FollowingUser(mid=mid, uname=f"up-{mid}", special=mid < 25) for mid in range(1, 51)]
         ],
         fail_following_page=2,
     )
     memory = _FakeMemoryManager()
     await _service(bilibili_client=client, memory_manager=memory).sync_now()
-    assert client.following_calls == [(1, 100), (2, 100)]
+    assert client.following_calls == [(1, 50), (2, 50)]
     follows = [event for event in memory.events if event["event_type"] == "follow"]
     metadata = [event["metadata"] for event in follows]
     assert any(item.get("bilibili_special_follow") is True for item in metadata)
@@ -188,25 +188,25 @@ async def test_guided_init_preserves_available_follow_markers_without_expanding_
 async def test_same_mid_marker_change_or_omission_is_not_a_new_follow(initial: bool) -> None:
     from tests.test_account_sync import _PaginatedClient
 
-    first_page = [FollowingUser(mid=mid, uname=f"up-{mid}") for mid in range(1, 101)]
+    first_page = [FollowingUser(mid=mid, uname=f"up-{mid}") for mid in range(1, 51)]
     client = _PaginatedClient(
-        following_pages=[first_page, [FollowingUser(mid=101, uname="tracked", special=initial)]]
+        following_pages=[first_page, [FollowingUser(mid=51, uname="tracked", special=initial)]]
     )
     memory = _FakeMemoryManager()
     service = _service(bilibili_client=client, memory_manager=memory)
     await service.sync_now()
     signature = memory.state["following_signature"]
-    client.following_pages[1] = [FollowingUser(mid=101, uname="tracked", special=not initial)]
+    client.following_pages[1] = [FollowingUser(mid=51, uname="tracked", special=not initial)]
     result = await service.sync_now()
     assert result["new_event_count"] == 0
     assert memory.state["following_signature"] == signature
     client.following_pages[1] = [
-        FollowingUser(mid=101, uname="tracked"),  # source no longer returns a marker
-        FollowingUser(mid=102, uname="new", special=True),
+        FollowingUser(mid=51, uname="tracked"),  # source no longer returns a marker
+        FollowingUser(mid=52, uname="new", special=True),
     ]
     result = await service.sync_now()
     assert result["new_event_count"] == 1
-    assert client.following_calls == [(1, 100), (2, 100)] * 3
+    assert client.following_calls == [(1, 50), (2, 50)] * 3
     tracked_events = [event for event in memory.events if event["title"] == "tracked"]
     assert len(tracked_events) == 1
     assert tracked_events[0]["metadata"]["bilibili_special_follow"] is initial
