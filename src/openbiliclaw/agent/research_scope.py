@@ -150,6 +150,15 @@ def explicit_search_term(request: str) -> str:
     return (matches[0][1] or bare).strip()
 
 
+GITHUB_REPOSITORY_TERM = re.compile(r"(?:[a-z0-9-]+/)?[a-z0-9_][a-z0-9_.-]*", re.I | re.ASCII)
+
+
+def supplemental_search_forbidden(request: str) -> bool:
+    """Recognize a supplemental-search ban without treating the literal as a direction."""
+    direction = search_directions(request)
+    return bool(_NO_EXTRA_NETWORK_SEARCH.search(direction))
+
+
 def search_directions(text: str) -> str:
     """Keep a search verb but not the supplied literal when identifying intent."""
 
@@ -552,14 +561,17 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
                 return SourceScope(
                     urls=urls, links_only=True, excluded=excluded, denied_urls=denied
                 )
-            if offline:
-                return SourceScope(local="collected")
             platforms, domains = _selected_sites(clause)
             # Keep recognized natural forms that put a qualifier before the list.
             if not (platforms or domains):
                 platforms = named_platforms(clause)
                 domains = tuple(domain for name, domain in _STORES.items() if name in clause)
-            if platforms or domains:
+            bounded_github = bool(
+                platforms == ("github",)
+                and not domains
+                and GITHUB_REPOSITORY_TERM.fullmatch(explicit_search_term(scoped))
+            )
+            if (platforms or domains) and (not offline or bounded_github):
                 return SourceScope(
                     platforms=platforms, domains=domains, excluded=excluded, denied_urls=denied
                 )

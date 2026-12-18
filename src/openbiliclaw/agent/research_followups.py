@@ -137,6 +137,7 @@ def resume_transcription(
 _PROSE_LINK = re.compile(r"(?<![!\\])\[[^\[\]\n]+\]\((https?://[^\s()<>`]+)\)")
 _LIST_ROW = re.compile(r"(?m)^[ \t]*(?:[-+*] |\d+[.、)]\s)")
 _FLAT_BULLET = re.compile(r"[-+*] +(.+)")
+_SOURCE_ROW = re.compile(r"(?:来源|來源)\s*(\d{1,2})[ :：]+(.+)")
 
 
 def _cited_prose_url(reply: str, number: int) -> str:
@@ -181,6 +182,28 @@ def _cited_bullet_url(reply: str, number: int) -> str:
     return ordered[number - 1] if 1 <= number <= len(ordered) else ""
 
 
+def _labelled_source_url(reply: str, number: int) -> str | None:
+    """Resolve an explicit contiguous '来源 1:', '来源 2:' list or decline it."""
+    rows = [(line, _SOURCE_ROW.fullmatch(line)) for line in reply.splitlines()]
+    if not any(row for _, row in rows):
+        return None
+    ordered: list[str] = []
+    for line, row in rows:
+        if not row:
+            if _LIST_ROW.match(line) or extract_urls(line):
+                return ""
+            continue
+        urls = set(extract_urls(row[2]))
+        links = set(_PROSE_LINK.findall(row[2]))
+        if int(row[1]) != len(ordered) + 1 or len(links) != 1 or links != urls:
+            return ""
+        url = next(iter(links))
+        if url in ordered:
+            return ""
+        ordered.append(url)
+    return ordered[number - 1] if 1 <= number <= len(ordered) else ""
+
+
 def previous_item_url(request: str, previous_reply: str) -> str:
     """Resolve an ordinal against displayed items or unambiguous cited prose."""
     if re.search(r"^(?:请)?(?:再试|重试|重新打开|重新读)", request) and not extract_urls(request):
@@ -207,6 +230,8 @@ def previous_item_url(request: str, previous_reply: str) -> str:
     if literal_ordinal:
         previous_reply = without_markdown_code(previous_reply, keep_indented_lists=True)
         previous_reply = re.sub(r"<!--.*?(?:-->|\Z)", "", previous_reply, flags=re.S)
+        if (labelled := _labelled_source_url(previous_reply, number)) is not None:
+            return labelled
     item = re.search(rf"(?ms)^\s*{number}[.、)]\s*(.*?)(?=^\s*\d+[.、)]\s|\Z)", previous_reply)
     if item:
         entry = item[1]

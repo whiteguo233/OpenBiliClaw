@@ -315,6 +315,9 @@ class AgentLoop:
                 research_incomplete=True,
             )
             return
+        if initial_reply := research.initial_answer():
+            yield AgentEvent(type="final", text=initial_reply, research_incomplete=True)
+            return
         registry = research.registry
         system_instruction += research.instructions
         tool_schemas = registry.llm_schemas()

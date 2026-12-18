@@ -1714,3 +1714,158 @@ def test_ordinal_prose_does_not_guess_from_ambiguous_or_nonprose_links(second):
 def test_ordinal_flat_bullets_decline_nested_uncited_or_mixed_items(separator):
     first, _, second = _BULLET_RESEARCH_ANSWER.partition("\n")
     assert not previous_item_url(_ORDINAL_QUOTE, f"{first}\n{separator}\n{second}")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "只在 GitHub 搜索「pallets/click」，做深度研究。只允许读一份 README，"
+        "只打开搜索结果中最相关的一个仓库。用一句话解释用途并引用。",
+        "只在 GitHub 搜索「pallets/click」，做深度研究。只允许读一份 README，"
+        "只打开搜索结果中最相关的一个仓库。用一句话解释用途并引用。不要读或引用第二个。",
+        "只在 GitHub 深度搜索「pallets/click」。先搜索再读最相关项目的 README，"
+        "一句话说明 Click 的用途并引用原文，不要查别站。",
+    ],
+)
+async def test_only_one_github_readme_ranks_exact_plus_keeps_second_out(prompt):
+    target, distractor = _CLICK_README, "https://github.com/another/click"
+    dispatched = []
+
+    def search(args):
+        dispatched.append(("search", args["query"]))
+        return json.dumps(
+            {
+                "items": [{"url": distractor}, {"url": target}],
+                "degraded": True,
+                "scope_complete": False,
+            }
+        )
+
+    def read(args):
+        dispatched.append(("read", args["url"]))
+        return document(args["url"], "readme")
+
+    answer = f"Click 资料中的用途说明。[来源 1]({target})"
+    events = await run(
+        Model(LLMResponse(content=answer)),
+        [
+            Tool("search_platform_content", "", search),
+            Tool("read_content", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("alternate source")),
+        ],
+        prompt,
+    )
+    assert dispatched == [("search", "pallets/click"), ("read", target)]
+    assert events[-1].text == answer
+
+
+@pytest.mark.parametrize("failed", (False, True))
+async def test_supplemental_search_ban_preserves_one_literal_online_request_and_true_gap(failed):
+    literal = "obczzqnohit20261218ax53"
+    query = (
+        f"另一个问题。只在 GitHub 搜索「{literal}」，核对有没有这个项目。"
+        "没命中就说没有找到，不要上网补搜或换关键词。"
+    )
+    assert source_scope(query).platforms == ("github",)
+    assert source_scope(query + "不要联网。").local == "collected"
+    assert source_scope(f"搜索「{literal}」，不要上网补搜。").local == "collected"
+    calls = []
+
+    def search(args):
+        calls.append(args)
+        if failed:
+            raise ValueError("no connection")
+        return json.dumps({"items": [], "scope_complete": True, "affirmative_empty": True})
+
+    events = await run(
+        Model(),
+        [
+            Tool("search_platform_content", "", search),
+            Tool("read_content", "", lambda _: pytest.fail("unobserved read")),
+            Tool("search_local_content", "", lambda _: pytest.fail("local downgrade")),
+            Tool("search_web", "", lambda _: pytest.fail("supplemental search")),
+        ],
+        query,
+    )
+    assert [(x["platform"], x["query"]) for x in calls] == [("github", literal)]
+    assert ("没有找到" if not failed else "无法判断") in events[-1].text
+    assert "GitHub" in events[-1].text and "不存在" not in events[-1].text
+
+
+@pytest.mark.parametrize(
+    "prior,expected",
+    [
+        (f"来源 1: 项目甲。[查看原文]({A})\n来源 2: 项目乙。[查看原文]({B})", B),
+        (f"来源 1: 项目甲。[原文]({A})\n来源 3: 项目乙。[原文]({B})", ""),
+        (f"来源 1: 项目甲。[原文]({A})\n来源 2: 项目乙。[原文]({A})", ""),
+        (f"来源 1: 项目甲。[原文]({A})\n- [另一个项目]({B})", ""),
+        (f"来源 1: 项目甲。[原文]({A})\n```md\n来源 2: 项目乙。[原文]({B})\n```", ""),
+    ],
+)
+def test_numbered_source_label_requires_distinct_contiguous_observed_citations(prior, expected):
+    assert previous_item_url(_ORDINAL_QUOTE, prior) == expected
+
+
+async def test_keyword_single_read_boundary_denies_unobserved_tools_and_capped_miss():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    search = AsyncMock(
+        return_value=json.dumps(
+            {
+                "items": [{"url": "https://github.com/other/click"}],
+                "scope_complete": False,
+                "terminal_evidence": "search_capped",
+                "degraded": True,
+            }
+        )
+    )
+    never = AsyncMock(side_effect=AssertionError("outside single lookup"))
+    prompt = "只在 GitHub 搜索「pallets/click」。只允许读一份 README。"
+    state = ResearchTurn(
+        prompt,
+        ToolRegistry(
+            [
+                Tool("search_platform_content", "", search),
+                Tool("read_content", "", never),
+                Tool("search_web", "", never),
+                Tool("search_local_content", "", never),
+            ]
+        ),
+    )
+    jump = await state.dispatch("read_content", {"url": _CLICK_README})
+    assert not jump.ok and jump.error == "source_scope"
+    change = await state.dispatch(
+        "search_platform_content", {"platform": "github", "query": "other"}
+    )
+    assert not change.ok and change.error == "source_scope"
+    name, args = state.next_batch(10)[0]
+    result = await state.dispatch(name, args)
+    state.observe(name, args, result)
+    assert "无法判断" in state.early_answer() or "未能确认" in state.early_answer()
+    assert "没有找到" not in state.early_answer()
+    blocked = await state.dispatch("read_content", {"url": "https://github.com/other/click"})
+    assert not blocked.ok
+    assert not (await state.dispatch("search_platform_content", args)).ok
+    assert not (await state.dispatch("search_web", {"query": "pallets/click"})).ok
+    assert not (await state.dispatch("search_local_content", {"query": "pallets/click"})).ok
+    never.assert_not_awaited()
+    search.assert_awaited_once()
+
+
+async def test_blanket_offline_never_infers_online_absence_from_local_empty():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+
+    query = "只在 GitHub 搜索「pallets/click」。不要上网补搜；不要联网。"
+    never = AsyncMock(
+        side_effect=AssertionError("offline should not check online or infer absence")
+    )
+    tools = [
+        Tool("search_local_content", "", never),
+        Tool("read_content", "", never),
+        Tool("search_platform_content", "", never),
+    ]
+    events = await run(Model(), tools, query)
+    assert "没有进行 GitHub 在线检索" in events[-1].text
+    assert "不存在" not in events[-1].text and "没有找到" not in events[-1].text
+    never.assert_not_awaited()
+    assert ResearchTurn(query, ToolRegistry(tools)).sources.local == "collected"

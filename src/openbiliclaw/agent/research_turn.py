@@ -19,6 +19,7 @@ from .research_claims import claim_gap, conditions
 from .research_followups import ResearchFollowups
 from .research_markdown import unwrap_guided_citations, without_markdown_code
 from .research_scope import (
+    GITHUB_REPOSITORY_TERM,
     SourceScope,
     allowed_read_directions,
     cross_platform_request,
@@ -28,6 +29,7 @@ from .research_scope import (
     search_directions,
     source_scope,
     split_platform_exclusions,
+    supplemental_search_forbidden,
 )
 from .tool_text import explicit_tool_requests
 from .tools.product_offers import transaction_page
@@ -49,7 +51,16 @@ _OTHER_PAGES_ONLY = re.compile(
     r"|不要(?:打开|阅读)(?:任何)?其他)(?:网页|链接|页面)(?=[。；，、！？,;!?.\s]|$)"
 )
 _REPOSITORY = re.compile(r"https://github\.com/([a-z0-9-]+/[a-z0-9_.-]+)/?", re.I | re.ASCII)
-_REPO_TERM = re.compile(r"(?:[a-z0-9-]+/)?[a-z0-9_][a-z0-9_.-]*", re.I | re.ASCII)
+_SINGLE_REPO = re.compile(
+    r"只(?:允许|能)?(?:读|阅读|打开)\s*(?:一|1)[份篇个]\s*(?:README|仓库|项目)"
+    r"|只打开[^，。；\n]{0,24}最相关的?(?:一|1)个仓库",
+    re.I,
+)
+_TOP_REPO_README = re.compile(r"(?:读|阅读|打开)最相关的?(?:仓库|项目)的?\s*README", re.I)
+_SKIP_SECOND_READ = re.compile(
+    r"(?:不要|禁止|别|无需)(?:读|阅读|打开)(?:或引用)?第(?:二|2)[个份条](?:仓库|项目|链接|README)?",
+    re.I,
+)
 _PAGE_CHARS = 3000
 _MAX_CONTINUATIONS = 4
 _MAX_PER_DOCUMENT = 2
@@ -197,7 +208,36 @@ class ResearchTurn:
         self.registry = registry
         # “Do not open any OTHER page” reinforces an existing exact allow-list.
         # Only remove that modifier for scheduling, never from the user's prompt.
-        scheduling = scoped
+        literal_query = explicit_search_term(scoped)
+        single_github = bool(literal_query and self.sources.platforms == ("github",))
+        self._exact_github = bool(
+            single_github
+            and GITHUB_REPOSITORY_TERM.fullmatch(literal_query)
+            and supplemental_search_forbidden(scoped)
+        )
+        comparing = bool(_COMPARE.search(direction) or cross_platform_request(direction))
+        self._single_query = (
+            literal_query
+            if single_github
+            and (
+                self._exact_github
+                or _SINGLE_REPO.search(direction)
+                or (_TOP_REPO_README.search(direction) and not comparing)
+            )
+            else ""
+        )
+        self._single_candidate = ""
+        self._single_search_done = False
+        self._single_stop = ""
+        self._single_read_done = False
+        if (
+            self.sources.local
+            and supplemental_search_forbidden(scoped)
+            and GITHUB_REPOSITORY_TERM.fullmatch(literal_query)
+            and named_platforms(direction) == ("github",)
+        ):
+            self._single_stop = "本轮没有进行 GitHub 在线检索，不能用本地收录判断项目是否存在。"
+        scheduling = _SKIP_SECOND_READ.sub("", scoped) if self._single_query else scoped
         if self.sources.links_only and self.sources.urls:
             scheduling = allowed_read_directions(_OTHER_PAGES_ONLY.sub("", scoped))
         self.followups = ResearchFollowups(
@@ -283,10 +323,20 @@ class ResearchTurn:
             and not (self.followups.open_each or self.followups.open_first)
         )
         direct_evidence = wants_original and not deep and not _COMPARE.search(direction)
+        local_lookup = bool(
+            self.sources.local in {"favorite", "watch_later"} and not _COMPARE.search(direction)
+        )
         self._minimum = (
             1
             if not self.multiple
-            and (len(self._required_links) == 1 or (not self._required_links and direct_evidence))
+            and (not comparing or bool(self._required_links))
+            and (
+                len(self._required_links) == 1
+                or (
+                    not self._required_links
+                    and (direct_evidence or self._single_query or local_lookup)
+                )
+            )
             else 2
         )
         self.research = bool(
@@ -296,6 +346,7 @@ class ResearchTurn:
             and not self.followups.enumerate
             and (
                 self.multiple
+                or bool(self._single_query)
                 or deep
                 or wants_original
                 or bool(self._required_links)
@@ -325,13 +376,29 @@ class ResearchTurn:
         self._continued: Counter[str] = Counter()
         self._repaired = False
         self.citation_only = False
+        if self._single_query:
+            self.instructions += (
+                "\n仅使用指定 GitHub 关键词获取结果，最多打开一份实际命中的 README。"
+                "不要补搜、使用本地历史或把预览当作原文。"
+            )
+            if "search_platform_content" in self.registry:
+                self.followups.pending.append(
+                    (
+                        "search_platform_content",
+                        {
+                            "query": self._single_query,
+                            "platform": "github",
+                            "limit": 3,
+                        },
+                    )
+                )
         if self.research:
             self.instructions += _GUIDE
             if self._required_links:
                 self.instructions += (
                     "\n仅使用指定链接。逐项引用本轮实际读到的每份指定原文，不能省略 URL。"
                 )
-            if not urls and not reference_url:
+            if not urls and not reference_url and not self._single_query:
                 self._explicit_search(scoped)
             if not self.sources.local:
                 for url in urls[:6]:
@@ -401,10 +468,14 @@ class ResearchTurn:
     @property
     def synthesis_only(self) -> bool:
         """After scheduled reads, do not repeat a completed fixed-source plan."""
-        return self.citation_only or bool(
-            self.research
-            and self._required_links
-            and self._required_links <= {doc.url for doc in self._originals()}
+        return (
+            self.citation_only
+            or bool(self._single_read_done and self._originals())
+            or bool(
+                self.research
+                and self._required_links
+                and self._required_links <= {doc.url for doc in self._originals()}
+            )
         )
 
     def schemas(self, schemas: list[dict[str, Any]], required: set[str]) -> list[dict[str, Any]]:
@@ -516,8 +587,76 @@ class ResearchTurn:
             batch.append(pending.popleft())
         return batch
 
+    def _permits_single_lookup(self, name: str, args: dict[str, Any]) -> bool:
+        if not self._single_query:
+            return True
+        if name == "search_platform_content":
+            return (
+                not self._single_search_done
+                and args.get("platform") == "github"
+                and args.get("query") == self._single_query
+            )
+        if (
+            name == "read_content"
+            and self._single_candidate
+            and args.get("url") == self._single_candidate
+        ):
+            offset = args.get("offset", 0)
+            if type(offset) is not int or offset < 0:
+                return False
+            if not offset:
+                return not self._single_read_done
+            doc = self.materials.get((self._single_candidate, False))
+            return bool(doc and doc.cursor == offset and offset > 0)
+        return False
+
+    def _select_single_github(self, result: ToolResult, page: dict[str, Any]) -> None:
+        self._single_search_done = True
+        rows = page.get("items", page.get("results"))
+        if not result.ok or not isinstance(rows, list):
+            self._single_stop = "未能完成这次 GitHub 检索，无法判断是否有该项目。"
+            return
+        incomplete = bool(page.get("degraded") or page.get("scope_complete") is False)
+        term = self._single_query.casefold()
+        candidates: list[tuple[str, bool]] = []
+        for row in rows:
+            url = row.get("url") if isinstance(row, dict) else None
+            match = _REPOSITORY.fullmatch(url) if isinstance(url, str) else None
+            if not url or not match or not self.sources.allows_url(url):
+                continue
+            path = match[1].casefold()
+            candidates.append((url, term in (path, path.split("/")[1])))
+        exact = [url for url, match in candidates if match]
+        exact_requested = self._exact_github or (
+            "/" in term and bool(GITHUB_REPOSITORY_TERM.fullmatch(term))
+        )
+        if exact_requested and not exact:
+            self._single_stop = (
+                "GitHub 搜索结果不完整，未能确认是否有该项目。"
+                if incomplete
+                else "本次使用指定关键词在 GitHub 的搜索结果中，没有找到这个项目。"
+            )
+            return
+        if not candidates:
+            self._single_stop = (
+                "GitHub 搜索结果不完整，无法确认可打开的 README。"
+                if incomplete
+                else "本次 GitHub 搜索未找到可打开 README 的仓库。"
+            )
+            return
+        if not self.followups.may_read:
+            if exact:
+                self._single_stop = f"GitHub 搜索结果中找到项目 [仓库]({exact[0]})，未读取原文。"
+            else:
+                self._single_stop = "按本轮限制没有打开仓库，无法基于 README 核对。"
+            return
+        self._single_candidate = exact[0] if exact else candidates[0][0]
+        self.followups.pending.append(
+            ("read_content", {"url": self._single_candidate, "chars": _PAGE_CHARS})
+        )
+
     async def dispatch(self, name: str, args: dict[str, Any]) -> ToolResult:
-        if not self.sources.permits(name, args):
+        if not self.sources.permits(name, args) or not self._permits_single_lookup(name, args):
             return ToolResult(
                 ok=False, content="本轮限定了资料来源，此请求未执行。", error="source_scope"
             )
@@ -587,7 +726,11 @@ class ResearchTurn:
                 if f.caption_request
                 else f"未能读取这条引用的原文，无法逐字核对。[原链接]({f.reference_url})"
             )
-        titles = f.observe(name, args, result.content) if result.ok else None
+        titles = (
+            f.observe(name, args, result.content)
+            if result.ok and not (self._single_query and name in _SEARCH)
+            else None
+        )
         if name not in _SEARCH | _READ:
             return titles
         try:
@@ -596,6 +739,20 @@ class ResearchTurn:
             raw_page = None
         page = raw_page if isinstance(raw_page, dict) else {}
         self.channels.observe(name, args, result, page)
+        if self._single_query and result.error != "source_scope":
+            if name == "search_platform_content":
+                self._select_single_github(result, page)
+                return titles
+            if name == "read_content":
+                self._single_read_done = True
+                if (
+                    not result.ok
+                    or page.get("material") != "readme"
+                    or not str(page.get("content", "")).strip()
+                ):
+                    self._single_stop = (
+                        "已定位 GitHub 搜索结果，但没有读到可核验的 README；未改读其他仓库。"
+                    )
         platform = str(args.get("platform") or "")
         if (
             self._archive_query
@@ -744,7 +901,7 @@ class ResearchTurn:
     def _offer_repositories(self, query: str, urls: list[str]) -> None:
         """Rank the actual repository path, not title/snippet mentions or popularity."""
         term = query.strip().casefold()
-        if not _REPO_TERM.fullmatch(term):
+        if not GITHUB_REPOSITORY_TERM.fullmatch(term):
             term = ""
         paths = {url: match[1].casefold() for url in urls if (match := _REPOSITORY.fullmatch(url))}
         exact = {url for url, path in paths.items() if term in (path, path.split("/")[1])}
@@ -836,6 +993,9 @@ class ResearchTurn:
     def can_salvage(self) -> bool:
         return self.guarded and bool(self.materials or self.searched or self.channels.read_failures)
 
+    def initial_answer(self) -> str:
+        return self._single_stop
+
     def early_answer(self) -> str:
         if p := self.purchase:
             if p.confirmed and not p.needs_comparison:
@@ -843,7 +1003,7 @@ class ResearchTurn:
             if p.stalled and not p.pending:
                 return self.partial()
             return ""
-        return self.followups.quote_reply
+        return self._single_stop or self.followups.quote_reply
 
     def _snapshot_notes(self) -> dict[str, str]:
         # Local and public copies of one URL may be compared as snapshots,
@@ -929,7 +1089,8 @@ class ResearchTurn:
                 answer += "\n\n检索范围与限制：" + restrictions + "。"
             return answer
         notes = self._snapshot_notes()
-        lines = [*notes.values()] if notes else [explanation or "本轮未能完成可靠对比。"]
+        default = "本轮未能完成原文核对。" if self._minimum == 1 else "本轮未能完成可靠对比。"
+        lines = [*notes.values()] if notes else [explanation or default]
         lines.append(self._gap())
         quoted: set[str] = set()
         for doc in list(self.materials.values())[: max(8, len(self.platforms) + 2)]:
@@ -978,9 +1139,12 @@ class ResearchTurn:
     def citation_guide(self) -> str:
         """Resurface eligible URLs after a long tool trace without copying page instructions."""
         docs = self._originals()
-        fixed = self.synthesis_only
+        required = self._required_links | (
+            {self._single_candidate} if self._single_candidate else set()
+        )
+        fixed = bool(self.synthesis_only and required)
         if fixed:
-            docs = [doc for doc in docs if not doc.local and doc.url in self._required_links]
+            docs = [doc for doc in docs if not doc.local and doc.url in required]
         # Lead with one source each so a long same-site result set cannot crowd out the rest.
         first: dict[str, Material] = {}
         for doc in docs:
@@ -1028,8 +1192,11 @@ class ResearchTurn:
             return self.partial(), ""
         eligible = self._originals()
         originals = {doc.url for doc in eligible}
-        if self._required_links:
-            text = unwrap_guided_citations(text, originals & self._required_links)
+        required = self._required_links | (
+            {self._single_candidate} if self._single_candidate else set()
+        )
+        if required:
+            text = unwrap_guided_citations(text, originals & required)
         prose = without_markdown_code(text)
         cited = set(extract_urls(prose))
         known = {doc.url for doc in self.materials.values()}
@@ -1038,13 +1205,19 @@ class ResearchTurn:
         matched_pair = not self.multiple and bool(cited.intersection(snapshots))
         enough = (
             (len(originals & cited) >= self._minimum or matched_pair)
-            and self._required_links <= (originals & cited)
+            and required <= (originals & cited)
             and not (cited - known)
             and (not self.multiple or len(cited_sources) >= 2)
         )
         gap = self._gap()
         if not self._repaired and (not enough or self._gap(include_notes=False)):
             self._repaired = True
+            if self._single_candidate and self._single_candidate in originals:
+                self.citation_only = True
+                return "", (
+                    "不要再检索。请用一条 Markdown 链接引用本轮已读取的这份 README，"
+                    "并只回答这份原文支持的内容。" + self.citation_guide()
+                )
             if self._required_links and self._required_links <= originals:
                 self.citation_only = True
                 return "", (
@@ -1067,12 +1240,10 @@ class ResearchTurn:
             ):
                 explanation = "\n综合回答的引用未通过核对，以上仅列出实际读取的材料。"
             return self.partial() + explanation, ""
-        if self._required_links:
+        if required:
             # Never use titles, the request, local snapshots or unread continuation bytes.
             passages = {
-                doc.url: doc.excerpt
-                for doc in eligible
-                if not doc.local and doc.url in self._required_links
+                doc.url: doc.excerpt for doc in eligible if not doc.local and doc.url in required
             }
             if reason := claim_gap(prose, passages, self._direction):
                 return self.partial(explanation=reason), ""
