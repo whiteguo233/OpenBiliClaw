@@ -243,7 +243,7 @@ def test_exact_two_site_quoted_short_verb_never_prints_raw_tool_result(tmp_path)
     class SummaryModel(_Model):
         async def complete_with_native_tools(self, *, tools, **kwargs):
             self.calls += 1
-            return LLMResponse(content="无法核实这两个平台是否有相关原文。")
+            pytest.fail("bounded empty searches should not ask a model to invent a summary")
 
     model = SummaryModel()
     app, db = _app(tmp_path, registry, model)
@@ -256,6 +256,85 @@ def test_exact_two_site_quoted_short_verb_never_prints_raw_tool_result(tmp_path)
         }
         assert len(calls) == 2
         assert '"items":' not in turn["reply"]
-        assert "无法核实" in turn["reply"] or "未能完成可靠对比" in turn["reply"]
+        assert "在本次可查范围内未取得可核验结果" in turn["reply"]
+        assert model.calls == 0
     finally:
         db.close()
+
+
+_EXAMPLE = '让 agent 重构某段代码、修某个函数的 bug、解释某几行 —— 你只需要"指"给它看。'
+_EXAMPLE_PROMPT = (
+    "只用这个 V2EX 指定链接的正文，写一个作者明确列出的使用场景并引用。"
+    f"不要复述标题或推广口号。{V2EX}"
+)
+
+
+def test_exact_v2ex_authored_example_is_literal_cited_and_uses_no_model(tmp_path):
+    content = f"推广标题\n\n功能介绍\n\n适合的场景：{_EXAMPLE}"
+    read = AsyncMock(
+        return_value=json.dumps(
+            {"url": V2EX, "title": "推广标题", "material": "body", "content": content}
+        )
+    )
+    registry = ToolRegistry([Tool("read_content", "", read)])
+    model = _Model()
+    app, db = _app(tmp_path, registry, model)
+    try:
+        turn, sse = _drive(app, _EXAMPLE_PROMPT)
+        assert f"> {_EXAMPLE}" in turn["reply"]
+        assert f"[查看原文]({V2EX})" in turn["reply"]
+        assert "推广标题" not in turn["reply"] and "Python" not in sse
+        read.assert_awaited_once()
+        assert model.calls == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "body,extra",
+    [
+        ("仅有一个标题", ""),
+        ("### 使用场景：此行只是标题，不是实际正文里的案例", ""),
+        ("\n```markdown\n使用场景：这是程序代码中的示意文字而非正文案例。\n```", ""),
+        ("适合的场景：暂无，稍后再补一份真正案例。", ""),
+        ("<!--适合的场景：这行内容对于正常网页读者不可见。-->", ""),
+        ("适合的场景：`foo_bar_only_example()`", ""),
+        (f"适合的场景：{_EXAMPLE}", "并解释为什么适合"),
+        (f"适合的场景：{_EXAMPLE}", "比较多个不同场景"),
+    ],
+)
+async def test_authored_example_does_not_replace_heading_placeholder_or_larger_task(body, extra):
+    read = AsyncMock(return_value=json.dumps({"url": V2EX, "material": "body", "content": body}))
+    state = ResearchTurn(_EXAMPLE_PROMPT + extra, ToolRegistry([Tool("read_content", "", read)]))
+    action = state.next_batch(20)[0]
+    state.observe(*action, await state.dispatch(*action))
+    assert not state.early_answer()
+
+
+async def test_denied_repeat_cannot_replace_real_empty_or_limited_channel_results():
+    prompt = "只在 GitHub 和 V2EX 查「obczzqnohit sentinel」。没找到就说明，不要上网补搜。"
+
+    def search(args):
+        if args["platform"] == "github":
+            return json.dumps({"items": [], "scope_complete": True, "affirmative_empty": True})
+        return json.dumps({"items": [], "scope_complete": False, "coverage": "最新和热门"})
+
+    state = ResearchTurn(
+        prompt,
+        ToolRegistry(
+            [
+                Tool("search_platform_content", "", search, source_platforms=("github", "v2ex")),
+                Tool("read_content", "", lambda args: pytest.fail("no read target")),
+            ]
+        ),
+    )
+    first, second = state.next_batch(10)
+    state.observe(*first, await state.dispatch(*first))
+    denied = await state.dispatch(*first)
+    assert not denied.ok and denied.error == "source_scope"
+    state.observe(*first, denied)
+    state.observe(*second, await state.dispatch(*second))
+    reply = state.early_answer()
+    assert "GitHub：没有找到与原词匹配的结果" in reply
+    assert "V2EX：在本次可查范围内未取得可核验结果" in reply
+    assert "搜索失败" not in state.channels.notes()

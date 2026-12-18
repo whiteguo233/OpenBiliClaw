@@ -152,23 +152,43 @@ _USE_CASE_PLACEHOLDER = re.compile(
 _USE_CASE_BULLET = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)、]\s+)(.+)$")
 
 
-def _explicit_use_case(body: str) -> bool:
-    """Only count a substantive example following a visible, explicit body label."""
+def explicit_use_case_example(body: str, *, truncated: bool = False) -> str:
+    """Find a bounded, visible and explicitly labeled example in a source body."""
+    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
     lines = without_markdown_code(body, inline=False).splitlines()
     for index, line in enumerate(lines):
         label = _USE_CASE_HEADING.fullmatch(line)
-        if label is None:
+        if label is None or line.startswith(("    ", "\t")):
             continue
+        end = index
         example = (label["example"] or "").strip()
+        if example and line.lstrip().startswith("#"):
+            continue
         if not example:
-            next_line = next((row for row in lines[index + 1 :] if row.strip()), "")
-            item = _USE_CASE_BULLET.fullmatch(next_line)
+            end = next((i for i in range(index + 1, len(lines)) if lines[i].strip()), -1)
+            if end < 0 or lines[end].startswith(("    ", "\t")):
+                continue
+            item = _USE_CASE_BULLET.fullmatch(lines[end])
             if item is None:
                 continue
             example = item[1].strip()
-        if not _USE_CASE_PLACEHOLDER.match(example) and sum(c.isalpha() for c in example) >= 8:
-            return True
-    return False
+        # Don't quote a split tail as if it was complete, or let an active
+        # link, hidden markup or source example-only code reach the reply.
+        if (
+            _USE_CASE_PLACEHOLDER.match(example)
+            or re.search(r"[<>{}]|https?://|!\[|\]\(", example, re.I)
+            or sum(char.isalpha() for char in without_markdown_code(example)) < 8
+        ):
+            continue
+        if len(example) > 240 or (truncated and end == len(lines) - 1 and not body.endswith("\n")):
+            sentence = re.search(r"[。！？]|[.!?](?=\s|$)", example[:240])
+            if sentence is None:
+                continue
+            example = example[: sentence.end()]
+            if sum(c.isalpha() for c in example) < 8:
+                continue
+        return example
+    return ""
 
 
 def _attributed(text: str, urls: tuple[str, ...]) -> Iterator[tuple[str, tuple[str, ...]]]:
@@ -277,7 +297,7 @@ def claim_gap(text: str, passages: dict[str, str], question: str = "") -> str:
             if (
                 len(targets) == 1
                 and _USE_CASE_DENIAL.search(claim)
-                and _explicit_use_case(passages.get(next(iter(targets)), ""))
+                and explicit_use_case_example(passages.get(next(iter(targets)), ""))
             ):
                 return "所引原文明确列出了使用场景，不能据此说原文未列出。"
             if not claim.strip() or _UNCERTAIN.search(claim):

@@ -15,7 +15,7 @@ from openbiliclaw.sources.research_documents import Document, documents
 
 from .purchase_research import INSTRUCTIONS, PurchaseResearch, purchase_request
 from .research_channels import ResearchChannels, channel, issue_label
-from .research_claims import claim_gap, conditions
+from .research_claims import claim_gap, conditions, explicit_use_case_example
 from .research_followups import ResearchFollowups
 from .research_markdown import unwrap_guided_citations, without_markdown_code
 from .research_scope import (
@@ -46,6 +46,14 @@ _ORIGINAL_REQUEST = re.compile(
     r"|只(?:读|阅读|打开)[^，。；\n]{0,24}(?:原文|正文|README)"
     r"|\b(?:open|read|verify) (?:the |each )?(?:original|full) (?:text|source|article)\b",
     re.I,
+)
+_SINGLE_AUTHORED_EXAMPLE = re.compile(
+    r"(?:一|1)[个项条]\s*(?:帖子里)?作者(?:明确|明確)?(?:列出|提到|给出|給出)的?"
+    r"\s*(?:(?:具体|明示)的?)?(?:使用场景|应用场景|用例)"
+    r"|(?:作者明确(?:列出|提到|给出)的?)\s*(?:一个|一条)(?:使用场景|应用场景|用例)"
+)
+_EXAMPLE_ADDITIONAL_WORK = re.compile(
+    r"对比|比较|分析|评估|翻译|逐字|所有|全部|多个|分别|各自|并(?:解释|说明|总结|评价|推断|给出|建议)"
 )
 _OTHER_PAGES_ONLY = re.compile(
     r"(?:^|(?<=[，。；！？,;!?\s]))(?:除此[之以]外\s*[，,]?\s*请?不要(?:打开|阅读)(?:任何|其他)?"
@@ -221,6 +229,8 @@ class ResearchTurn:
         self._literal_query = self.sources.literal_search
         self._literal_initial = bool(self._literal_query and literal_query == self._literal_query)
         self._literal_hits: set[str] = set()
+        self._literal_platforms = frozenset(selected_platforms)
+        self._literal_outcomes: dict[str, str] = {}
         if self._literal_query and reference_url and self.sources.allows_url(reference_url):
             self._literal_hits.add(reference_url)
         self._single_platform = selected_platforms[0] if len(selected_platforms) == 1 else ""
@@ -338,6 +348,12 @@ class ResearchTurn:
         # requirement to re-open the entire previous comparison.
         self._required_links = frozenset(supplied if self.sources.links_only else ())
         self._direction = direction
+        self._authored_example = bool(
+            (len(self._required_links) == 1 or self._single_query)
+            and not self.multiple
+            and _SINGLE_AUTHORED_EXAMPLE.search(direction)
+            and not _EXAMPLE_ADDITIONAL_WORK.search(direction)
+        )
         self._thresholds = conditions(direction) if self._required_links else set()
         wants_original = bool(
             _ORIGINAL_REQUEST.search(direction)
@@ -810,6 +826,10 @@ class ResearchTurn:
         self, name: str, args: dict[str, Any], result: ToolResult, *, result_visible: bool = True
     ) -> list[str] | None:
         """Advance the plan using only the actual result, before display truncation."""
+        if result.error == "source_scope":
+            # A model proposal blocked before I/O must never overwrite the
+            # actual search result or change observed coverage.
+            return None
         if self.purchase:
             self.purchase.observe(name, args, result.content, result.ok)
         f = self.followups
@@ -859,17 +879,29 @@ class ResearchTurn:
             raw_page = None
         page = raw_page if isinstance(raw_page, dict) else {}
         self.channels.observe(name, args, result, page)
-        if result.ok and self._literal_query and name == "search_platform_content":
+        if self._literal_query and name == "search_platform_content":
+            platform_name = str(args.get("platform", ""))
             rows = page.get("items", page.get("results"))
-            if isinstance(rows, list):
+            if result.ok and isinstance(rows, list):
                 self._literal_hits.update(
                     hit_url
                     for row in rows
                     if isinstance(row, dict)
                     and isinstance(hit_url := row.get("url"), str)
                     and self.sources.allows_url(hit_url)
-                    and infer_source_platform_from_url(hit_url) == args.get("platform")
+                    and infer_source_platform_from_url(hit_url) == platform_name
                 )
+                status = (
+                    "没有找到与原词匹配的结果"
+                    if not rows
+                    and page.get("scope_complete")
+                    and page.get("affirmative_empty")
+                    and not page.get("degraded")
+                    else "在本次可查范围内未取得可核验结果"
+                )
+            else:
+                status = "检索未完成，无法判断是否有匹配结果"
+            self._literal_outcomes[platform_name] = status
         if self._single_query and result.error != "source_scope":
             if name == "search_platform_content":
                 if self._single_platform == "github":
@@ -1140,7 +1172,38 @@ class ResearchTurn:
             if p.stalled and not p.pending:
                 return self.partial()
             return ""
-        return self._single_stop or self.followups.quote_reply
+        if reply := self._single_stop or self.followups.quote_reply:
+            return reply
+        if (
+            self._literal_initial
+            and not self._single_query
+            and not self._literal_hits
+            and self._literal_platforms
+            and self._literal_platforms <= self._literal_outcomes.keys()
+        ):
+            captions = {"github": "GitHub", "v2ex": "V2EX"}
+            return "仅按指定平台和原词查询：\n" + "\n".join(
+                f"- {captions.get(p, p)}：{description}。"
+                for p, description in self._literal_outcomes.items()
+            )
+        if not self._authored_example:
+            return ""
+        originals = [doc for doc in self._originals() if not doc.local]
+        if len(originals) != 1:
+            return ""
+        original = originals[0]
+        if (
+            original.kind not in {"body", "readme", "web_text"}
+            or original.offset
+            or original.url not in self._required_links | {self._single_candidate}
+            or re.search(r"[\s<>()[\]`\\]", original.url)
+        ):
+            return ""
+        example = explicit_use_case_example(original.excerpt, truncated=original.more)
+        if not example:
+            return ""
+        quote = re.sub(r"([\\\[\]*_|])", r"\\\1", example)
+        return f"作者明确列出的一个使用场景：\n\n> {quote}\n\n[查看原文]({original.url})"
 
     def _snapshot_notes(self) -> dict[str, str]:
         # Local and public copies of one URL may be compared as snapshots,
