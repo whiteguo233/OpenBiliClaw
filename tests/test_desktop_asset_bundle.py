@@ -22,6 +22,7 @@ def assets(tmp_path: Path) -> DesktopAssets:
         "/web/assets/css/app.css",
         "/web/assets/css/classic.css",
         "/shared/custom-sources.css",
+        "/shared/bilibili-library.css",
         "/shared/jev-settings.css",
         "/shared/sponsored-settings.css",
     )
@@ -53,6 +54,7 @@ def test_desktop_serves_one_ordered_bootstrap_script() -> None:
     assert "createPendingActionCoordinator" in bundle.text
     assert "startDesktopBackendSession" in bundle.text
     assert "OpenBiliClawCustomSources" in bundle.text
+    assert "OpenBiliClawBilibiliLibrary" in bundle.text
     assert client.get("/web/index.html").text == response.text
     assert client.get("/web").text == response.text
     assert client.get("/shared/i18n.js").status_code == 200
@@ -92,7 +94,9 @@ def test_bundle_keeps_dependency_order_and_only_compresses_each_build_once(
         "/shared/jev-settings.js",
         "/shared/jev-settings.css",
         "/shared/custom-sources.js",
+        "/shared/bilibili-library.js",
         "/shared/custom-sources.css",
+        "/shared/bilibili-library.css",
         "/shared/sponsored-settings.js",
         "/shared/sponsored-settings.css",
     ],

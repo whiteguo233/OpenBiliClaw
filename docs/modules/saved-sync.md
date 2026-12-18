@@ -214,3 +214,7 @@ TikTok executor 在内容等待结束、点击前与确认循环内重新读取�
 已取得当前用户对具体公开视频及 `TikTok Favorites` 的明确授权并执行实际写入尝试。实机暴露两个页面适配缺口：下一条预加载视频的书签仍有可见 CSS，以及选中后 aria 文案仍写“添加到收藏”。现在限制完整视口内的唯一控件，点击唯一内层 button，并识别其特定金色书签。
 
 即时金色是乐观 UI，不能直接入账。`runNativeSaveTask` 对 TikTok 即时成功一律要求刷新、新 document instance 的只读 `already_synced`；未确认继续返回 `native_confirmation_not_observed`。不二次点击，不取消上游收藏。公开 API、local-first 和 auto-sync 默认关闭保持不变。真实请求的 HTTP 200 / 业务状态 0 未能通过刷新持久化核验，当前仍是 **FAIL**，非空画像和周期链路仍 **BLOCKED**；不是缺少授权，亦没有证据指向 Intel CPU。
+
+## 独立的 B 站清单镜像（#144）
+
+新增的桌面／移动 Web「B 站清单」只读面板不是 saved membership 或原生保存同步入口。手动触发 `POST /api/bilibili/library/catalog` 读取当前账户可选收藏夹与上次快照，`POST /api/bilibili/library/refresh` 只读取明确选择的收藏夹和可选稍后再看。长文件夹 ID 使用十进制字符串；客户端提交短期账号版本，换号或凭据变化后须重读目录。不隐式发送模型请求，不支持删除、对账、写回或后台抓取。详见 [B 站接入层](bilibili.md#b-站清单只读镜像144)。

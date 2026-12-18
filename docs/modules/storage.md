@@ -986,3 +986,7 @@ db.suppress_low_confidence_recommendations()
 `Database.read_profile_rebuild_events(path, limit=...)` 通过只读 SQLite 连接复用
 `query_events` 的排序与失活账号过滤，不创建或迁移数据库、不修改任何事件。
 此入口供 CLI 预检和执行前范围复核；模型费用仍通过独立的用量账本记录。
+
+## B 站清单只读快照
+
+`memory/bilibili_library_mirror.json` 用原子替换保存当前上次更新的单账号、已选择清单快照；本地快照仅保存来源标题、BV/视频标题、读取状态和时间，不保存凭据。登录账号不匹配时不读取旧快照；它不进入 SQLite saved membership、行为事件、历史或画像表。

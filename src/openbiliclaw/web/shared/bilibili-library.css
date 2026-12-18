@@ -1,0 +1,11 @@
+.bili-mirror { display: grid; gap: .75rem; max-width: 56rem; }
+.bili-mirror > button, .bili-mirror form > button { justify-self: start; min-height: 2.75rem; padding: .35rem .8rem; }
+.bili-mirror form:not([hidden]), .bili-mirror fieldset { display: grid; gap: .55rem; }
+.bili-mirror fieldset { margin: 0; padding: .65rem .85rem; border: 1px solid currentColor; border-radius: .45rem; }
+.bili-mirror-choice { display: flex; align-items: center; gap: .5rem; min-height: 2rem; overflow-wrap: anywhere; }
+.bili-mirror-source { margin-top: 1rem; overflow-wrap: anywhere; }
+.bili-mirror-source ul { padding-inline-start: 1.25rem; }
+.bili-mirror-source li { margin-block: .35rem; }
+.bili-mirror-source a { text-decoration: underline; }
+
+.bili-mirror-choice input[type="checkbox"] { -webkit-appearance: checkbox; appearance: auto; width: 1.1rem; height: 1.1rem; flex-shrink: 0; }

@@ -1456,9 +1456,8 @@ class BilibiliAPIClient:
         items: list[dict[str, Any]] = []
         page = 1
         while len(items) < item_limit:
-            data = await self._get_json(
-                "/x/v3/fav/resource/list",
-                params={"media_id": media_id, "pn": page, "ps": effective_page_size},
+            data = await self.get_favorites_page(
+                media_id, page=page, page_size=effective_page_size
             )
             batch = _json_list(data.get("medias", []))
             if not batch:
@@ -1472,6 +1471,22 @@ class BilibiliAPIClient:
                 break
             page += 1
         return items[:item_limit]
+
+    async def get_favorites_page(
+        self, media_id: int, *, page: int, page_size: int
+    ) -> dict[str, Any]:
+        """Read one folder page including the upstream pagination evidence."""
+        return await self._get_json(
+            "/x/v3/fav/resource/list",
+            params={"media_id": media_id, "pn": page, "ps": page_size},
+        )
+
+    async def get_watch_later_page(self, *, page: int, page_size: int) -> dict[str, Any]:
+        """Read the same paginated queue used by bilibili.com/watchlater/."""
+        return await self._get_json(
+            "/x/v2/history/toview/web",
+            params={"pn": page, "ps": page_size, "viewed": 0, "key": "", "asc": 0, "need_split": 1},
+        )
 
     async def get_favorite_folders(self) -> list[FavoriteFolder]:
         """Get the authenticated user's favorite folder metadata."""

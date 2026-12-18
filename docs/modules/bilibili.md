@@ -263,3 +263,11 @@ headed = false     # 调试时设为 true
 12. **账号写入 fail closed**：收藏/稍后再看在视频信息 lookup 前先验证 `SESSDATA + bili_jct`；BV → aid 通过 `_get_json()` 解析 application code，只有非 bool 的正整数 aid 才允许发写 POST。只有最终 favorite resource-deal POST 的 `11201` 会被 client 包装成 `BilibiliFavoriteDuplicateError`，adapter 还要求 resolved action 为 favorite 才映射 `already_synced`；folder/resolver 的 generic `11201` 及非 favorite route 的 duplicate 异常保持 failed。watch-later 的 `90003` 是视频不可用并固定返回 failed。
 13. **收藏夹并发单飞范围**：每个 `BilibiliAPIClient` 按 exact title 持有实例内 `asyncio.Lock`；进入锁后重新查询再决定创建，只避免同一个 client 实例内的并发调用重复创建 `OpenBiliClaw`。不同 client（即使使用同一账号）、不同进程或 event loop 之间没有协调；不宣称 account/process 级全局单飞。
 14. **近期 lane 不扩张请求预算**：生产 composition 只把既有第 1 个 search query 改为 `pubdate` 并收窄到 5 条，不复制关键词、不新建 source strategy，也不提高候选 admission 配额；其 provenance 只用于回放与诊断，避免把“较新”误当成“更相关”。
+
+## B 站清单只读镜像（#144）
+
+桌面 Web 与移动 Web 的「内容库 → B 站清单」需要手动读取收藏夹、选择清单、再更新快照。现有收藏夹读取增加 `get_favorites_page`，保留原有 `get_favorites` 行为；`get_watch_later_page` 复用 B 站 [稍后再看页面](https://www.bilibili.com/watchlater/) 的 GET 分页路径 `/x/v2/history/toview/web`，只读 `count/list`，剔除分组标记。匿名返回登录要求。未在真实登录账号验收返回的数据；测试使用源契约夹具。
+
+最多选 5 个收藏夹，可另选稍后再看，每个列表最多 5 页 × 20 个条目，整轮最多 35 秒。只展示能确认 BV 号的视频；目录数量与实际行数不一致、上游丢字段、跨页重复、达到页数上限仍有更多数据等情况视为不完整。认证出错或整轮超时不发布；来源错误或不完整保留该清单旧快照，不用缺行推断删除。限流后本轮不再读后续清单。
+
+与平台原生保存、常驻账号同步分开：无后台任务、没有站内写入、不合并本地收藏或稍后再看、不把稍后再看送入画像。已有 B 站收藏→画像链路保持原状。

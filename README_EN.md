@@ -448,6 +448,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Chat · posts, captions & speech → citations & gaps; archives unverified      │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │
+│  Bilibili library: manual Web selection → separate read-only snapshot          │
 └───────────────────────────────────────────────────────────────────────────────┘
 ```
 

@@ -2,12 +2,14 @@
 
 import { initWatchLaterView, initFavoritesView } from "./saved.js";
 import { initHistoryView } from "./history.js";
+import { requestJson } from "../api.js";
 
 const STORAGE_KEY = "openbiliclaw.mobile.contentLibraryTab";
 const TABS = [
   { id: "watchLater", slug: "watch-later", label: "稍后再看", panel: "mobileLibraryWatchLaterPanel" },
   { id: "favorites", slug: "favorites", label: "收藏", panel: "mobileLibraryFavoritesPanel" },
   { id: "history", slug: "history", label: "历史记录", panel: "mobileLibraryHistoryPanel" },
+  { id: "bilibili", slug: "bilibili", label: "B 站清单", panel: "mobileLibraryBilibiliPanel" },
 ];
 const LEGACY_ALIASES = new Map([
   ["watchlater", "watchLater"],
@@ -16,6 +18,7 @@ const LEGACY_ALIASES = new Map([
   ["favorites", "favorites"],
   ["favorite", "favorites"],
   ["history", "history"],
+  ["bilibili", "bilibili"],
 ]);
 
 let $root = null;
@@ -51,6 +54,7 @@ function initializeChild(tab) {
   if (!(panel instanceof HTMLElement)) return;
   if (tab === "watchLater") initWatchLaterView(panel);
   else if (tab === "favorites") initFavoritesView(panel);
+  else if (tab === "bilibili") globalThis.OpenBiliClawBilibiliLibrary?.mount(panel, requestJson);
   else initHistoryView(panel);
 }
 
@@ -66,6 +70,7 @@ function activateContentLibraryTab(value, {
   if (scroller instanceof HTMLElement && changed) {
     scrollPositions.set(activeTab, scroller.scrollTop);
   }
+  if (changed && activeTab === "bilibili") clearBilibiliLibrary();
   activeTab = nextTab;
   persistContentLibraryTab(nextTab);
 
@@ -141,9 +146,15 @@ export function initContentLibraryView(root, { tab = storedContentLibraryTab(), 
   activateContentLibraryTab(tab, { forceInit: entering, restoreScroll: entering });
 }
 
+function clearBilibiliLibrary() {
+  const panel = document.getElementById("mobileLibraryBilibiliPanel");
+  if (panel) globalThis.OpenBiliClawBilibiliLibrary?.unmount(panel);
+}
+
 export function leaveContentLibraryView() {
   if (!isVisible) return;
   const scroller = document.getElementById("app");
   if (scroller instanceof HTMLElement) scrollPositions.set(activeTab, scroller.scrollTop);
+  clearBilibiliLibrary();
   isVisible = false;
 }

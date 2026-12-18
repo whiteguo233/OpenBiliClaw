@@ -3685,7 +3685,13 @@ ${savedCardFeedbackBarHtml(listKind)}
     }
 
     const DESKTOP_CONTENT_LIBRARY_STORAGE_KEY = "openbiliclaw.webui.contentLibraryTab";
-    const DESKTOP_CONTENT_LIBRARY_TABS = ["watchLater", "favorites", "history"];
+    const DESKTOP_CONTENT_LIBRARY_TABS = ["watchLater", "favorites", "history", "bilibili"];
+    const DESKTOP_LIBRARY_ELEMENTS = {
+      watchLater: ["WatchLater", "watchLaterPage"],
+      favorites: ["Favorites", "favoritesPage"],
+      history: ["History", "historyPage"],
+      bilibili: ["Bilibili", "bilibiliLibraryPage"],
+    };
     const desktopContentLibraryScroll = new Map();
     let desktopContentLibraryTab = "watchLater";
     let desktopContentLibraryVisible = false;
@@ -3698,7 +3704,8 @@ ${savedCardFeedbackBarHtml(listKind)}
         watch_later: "watchLater",
         favorites: "favorites",
         favorite: "favorites",
-        history: "history"
+        history: "history",
+        bilibili: "bilibili",
       }[normalized] || fallback;
     }
 
@@ -3728,12 +3735,21 @@ ${savedCardFeedbackBarHtml(listKind)}
     function leaveDesktopContentLibrary() {
       if (!desktopContentLibraryVisible) return;
       desktopContentLibraryScroll.set(desktopContentLibraryTab, window.scrollY);
+      clearDesktopBilibiliLibrary();
       desktopContentLibraryVisible = false;
+    }
+
+    function clearDesktopBilibiliLibrary() {
+      const panel = document.getElementById("bilibiliLibraryPage");
+      if (panel) globalThis.OpenBiliClawBilibiliLibrary?.unmount(panel);
     }
 
     function loadDesktopContentLibraryTab(tab) {
       if (tab === "watchLater") void refreshWatchLater();
       else if (tab === "favorites") void refreshFavorites();
+      else if (tab === "bilibili") globalThis.OpenBiliClawBilibiliLibrary?.mount(
+        document.getElementById("bilibiliLibraryPage"), requestJsonStrict
+      );
       else void refreshContentHistory();
     }
 
@@ -3743,12 +3759,13 @@ ${savedCardFeedbackBarHtml(listKind)}
       if (desktopContentLibraryVisible && changed) {
         desktopContentLibraryScroll.set(desktopContentLibraryTab, window.scrollY);
       }
+      if (changed && desktopContentLibraryTab === "bilibili") clearDesktopBilibiliLibrary();
       desktopContentLibraryTab = tab;
       storageSet(DESKTOP_CONTENT_LIBRARY_STORAGE_KEY, tab);
       DESKTOP_CONTENT_LIBRARY_TABS.forEach((name) => {
-        const suffix = name === "watchLater" ? "WatchLater" : name === "favorites" ? "Favorites" : "History";
+        const [suffix] = DESKTOP_LIBRARY_ELEMENTS[name];
         const button = document.getElementById(`contentLibrary${suffix}Tab`);
-        const panel = document.getElementById(name === "watchLater" ? "watchLaterPage" : name === "favorites" ? "favoritesPage" : "historyPage");
+        const panel = document.getElementById(DESKTOP_LIBRARY_ELEMENTS[name][1]);
         const selected = name === tab;
         button?.classList.toggle("is-active", selected);
         button?.setAttribute("aria-selected", String(selected));
@@ -3792,7 +3809,7 @@ ${savedCardFeedbackBarHtml(listKind)}
 
     function bindDesktopContentLibrary() {
       const buttons = DESKTOP_CONTENT_LIBRARY_TABS.map((name) => {
-        const suffix = name === "watchLater" ? "WatchLater" : name === "favorites" ? "Favorites" : "History";
+        const [suffix] = DESKTOP_LIBRARY_ELEMENTS[name];
         return document.getElementById(`contentLibrary${suffix}Tab`);
       }).filter((button) => button instanceof HTMLButtonElement);
       buttons.forEach((button, index) => {
