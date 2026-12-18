@@ -1450,3 +1450,27 @@ def test_explicit_link_cannot_use_archived_body_to_support_live_claim():
     assert repair
     fallback, _ = turn.finish(answer)
     assert answer not in fallback and "未在线核实" in fallback
+
+
+@pytest.mark.parametrize("guard", ["不要上网补搜", "不用再联网补查", "别上网补充搜索"])
+async def test_no_supplemental_search_keeps_two_fixed_links(guard):
+    question = (
+        f"做深度研究，只读下面两个指定公开链接，不要打开其他网页；"
+        f"两个都读不到就明确说明，{guard}。{A} {B}"
+    )
+    scope = source_scope(question)
+    assert scope.links_only and scope.urls == (A, B)
+    read = AsyncMock(side_effect=ValueError("unreadable"))
+    search = AsyncMock(side_effect=AssertionError("no supplemental search"))
+    events = await run(
+        Model(), [Tool("read_content", "", read), Tool("search_web", "", search)], question
+    )
+    assert [r.args[0]["url"] for r in read.await_args_list] == [A, B]
+    search.assert_not_awaited()
+    assert "2 份指定原文未读到" in events[-1].text
+
+
+def test_no_supplemental_search_does_not_override_an_explicit_offline_rule():
+    assert source_scope(f"{REQUEST}。不要上网补搜，也不要联网。").local == "collected"
+    assert source_scope("只查 GitHub。不要上网补搜。").local == "collected"
+    assert source_scope(f"{REQUEST}。不要上网补搜。不要打开任何网页。").no_web

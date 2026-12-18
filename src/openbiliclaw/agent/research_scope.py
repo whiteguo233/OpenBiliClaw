@@ -87,8 +87,10 @@ _ONLINE = re.compile(
     r"|\b(?:online|live) only\b|(?:do not|don't) (?:use|search|read) (?:local|cached)\b",
     re.I,
 )
+_NETWORK_STOP = r"(?:别|不要|不必|不用|无需|禁止)(?:再)?(?:去)?(?:上网|联网|查网)"
+_NO_EXTRA_NETWORK_SEARCH = re.compile(rf"{_NETWORK_STOP}\s*补(?:充)?(?:搜索|检索|搜|查)")
 _OFFLINE = re.compile(
-    r"(?:别|不要|不必|不用|无需|禁止)(?:再)?(?:去)?(?:上网|联网|查网)|"
+    rf"{_NETWORK_STOP}|"
     r"(?:只|仅)(?:限|使用|参考|看|查|用|搜|在|从)(?:我(?:的)?)?本地|"
     r"\boffline only\b|only (?:use|search) local|do not (?:search|browse)(?! (?:local|cached))",
     re.I,
@@ -522,7 +524,11 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
             return SourceScope(no_web=True)
         if local := collection_scope(text):
             return SourceScope(local=local)
-        if _OFFLINE.search(text):
+        # A ban on *supplemental search* is not a ban on opening the
+        # explicitly selected links. Still honor blanket offline language,
+        # and keep the prior offline behavior if no fixed selection exists.
+        offline = _OFFLINE.search(text)
+        if offline and _OFFLINE.search(_NO_EXTRA_NETWORK_SEARCH.sub(" ", text)):
             return SourceScope(local="collected")
         if ordinal_urls is not None:
             bound = SourceScope(denied_urls=denied, excluded=excluded)
@@ -546,6 +552,8 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
                 return SourceScope(
                     urls=urls, links_only=True, excluded=excluded, denied_urls=denied
                 )
+            if offline:
+                return SourceScope(local="collected")
             platforms, domains = _selected_sites(clause)
             # Keep recognized natural forms that put a qualifier before the list.
             if not (platforms or domains):
@@ -555,6 +563,8 @@ def source_scope(request: str, prior_user_turns: Iterable[str] = ()) -> SourceSc
                 return SourceScope(
                     platforms=platforms, domains=domains, excluded=excluded, denied_urls=denied
                 )
+        if offline:
+            return SourceScope(local="collected")
         if _ONLINE.search(text):
             return SourceScope(online_only=True, excluded=excluded, denied_urls=denied)
         narrowing = negative and not text.strip(" ，。；、！？.?!,;\t\n")
