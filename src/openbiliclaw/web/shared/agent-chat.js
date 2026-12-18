@@ -934,7 +934,76 @@
     return parts.join("");
   }
 
+  function researchGuideMarkup() {
+    return '<details class="research-topic-guide"><summary>调整深度研究范围</summary>' +
+      '<form data-research-guide><label>想弄清的问题<input name="question" required maxlength="600"></label> ' +
+      '<label>只用或排除哪些来源（可选）<input name="scope" maxlength="400"></label> ' +
+      '<label>比较维度或时间范围（可选）<input name="criteria" maxlength="400"></label> ' +
+      '<button type="submit">带入发送框</button></form>' +
+      '<p>先明确范围，再发送。已有答案时，可以直接追问或用此表补充条件。</p></details>';
+  }
+
+  function researchPrompt(form) {
+    const fields = new FormData(form);
+    const question = String(fields.get("question") || "").trim();
+    if (!question) return "";
+    const scope = String(fields.get("scope") || "").trim();
+    const criteria = String(fields.get("criteria") || "").trim();
+    return ["请做深度研究，读取实际能访问的资料并注明出处；标明未读到或无法核对的部分。",
+      "要研究的问题：" + question, scope && "来源范围：" + scope,
+      criteria && "比较维度或时间范围：" + criteria].filter(Boolean).join("\n");
+  }
+
+  function researchCardsMarkup(turn, { refine = false } = {}) {
+    const cards = new Map();
+    const blocked = new Set();
+    const labels = { body: "已读正文", web_text: "已读网页", readme: "已读 README",
+      snapshot: "本地历史 · 未在线核实", local: "本地材料 · 未在线核实", search_preview: "检索预览 · 未读原文" };
+    function add(item, kind, replace) {
+      if (!labels[kind]) return;
+      let url;
+      try { url = new URL(item.url); } catch { return; }
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
+      if (!replace && cards.has(url.href)) return;
+      cards.set(url.href, { title: String(item.title || url.hostname).slice(0, 160), kind });
+    }
+    for (const event of agentEventsFromTurn(turn)) {
+      if (event?.type !== "tool_result") continue;
+      const name = String(event.tool_name || "");
+      if (!researchRead.has(name) && !researchSearch.has(name)) continue;
+      if (event.ok === false) {
+        blocked.add(toolDisplayName(name));
+        continue;
+      }
+      let data;
+      try { data = JSON.parse(event.text); } catch { continue; }
+      if (!data || typeof data !== "object") continue;
+      if (researchSearch.has(name)) {
+        const platform = researchLabels.get(data.platform) || toolDisplayName(name);
+        if (data.degraded === true || data.scope_complete === false) {
+          blocked.add(platform + "（覆盖有限）");
+        }
+        const items = data.items || data.results;
+        if (Array.isArray(items)) {
+          for (const item of items.slice(0, 12)) {
+            if (item && typeof item === "object") add(item, "search_preview", false);
+          }
+        }
+      } else if (String(data.content || "").trim()) {
+        add(data, data.item_key ? "local" : name === "read_webpage" ? "web_text" : data.material, true);
+      }
+    }
+    if (!cards.size && !blocked.size) return "";
+    return '<section class="research-source-cards" aria-label="研究来源"><strong>研究来源</strong><ul>' +
+      Array.from(cards).slice(0, 12).map(([url, item]) =>
+        '<li><small>' + labels[item.kind] + '</small> <a href="' + escapeHtml(url) +
+        '" target="_blank" rel="noopener noreferrer">' + escapeHtml(item.title) + '</a></li>').join("") +
+      Array.from(blocked).slice(0, 6).map(name => '<li>未取得材料 · ' + escapeHtml(name) + '</li>').join("") +
+      "</ul>" + (refine ? researchGuideMarkup() : "") + "</section>";
+  }
+
   global.OpenBiliClawAgentChat = {
+    researchGuideMarkup, researchPrompt, researchCardsMarkup,
     escapeHtml,
     researchResultDetail,
     researchProgress,

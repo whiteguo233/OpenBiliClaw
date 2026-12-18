@@ -2604,3 +2604,11 @@ details.agent-tool-detail summary { color: var(--muted); font-size: var(--text-x
   .chat-page { height: auto; }
   .chat-page .chat-log { min-height: 160px; max-height: 50vh; }
 }
+
+.research-topic-guide { padding: .5rem; }
+.research-topic-guide form { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
+.research-topic-guide label { display: flex; flex: 1 1 11rem; flex-direction: column; min-width: 0; }
+.research-topic-guide input { min-width: 0; }
+.research-source-cards { padding: .55rem .75rem; overflow-wrap: anywhere; }
+.research-source-cards ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: .4rem; padding: 0; list-style: none; }
+.research-source-cards li { padding: .4rem; border: 1px solid currentColor; border-radius: .45rem; }

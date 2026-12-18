@@ -1358,6 +1358,12 @@ function render() {
       const assistantBubble = container.querySelector('[data-part="assistant"]');
       container.insertBefore(runSlot, assistantBubble || null);
     }
+    const cards = agentChat.researchCardsMarkup(turn, { refine: turn === dialogueTurns.at(-1) });
+    if (cards) {
+      const slot = document.createElement("div");
+      slot.innerHTML = cards;
+      container.appendChild(slot);
+    }
     if (isAgentTaskSummaryTurn(turn)) {
       const summarySlot = document.createElement("div");
       summarySlot.innerHTML = renderAgentTaskSummaryMarkup(turn.payload, { markdown: renderMarkdown });
@@ -1393,6 +1399,15 @@ function render() {
   // Scroll tracking
   messages.addEventListener("scroll", () => {
     userScrolledUp = !isNearChatBottom(messages);
+  });
+  messages.addEventListener("submit", (event) => {
+    if (!(event.target instanceof HTMLFormElement) || !event.target.matches("[data-research-guide]")) return;
+    event.preventDefault();
+    const text = agentChat.researchPrompt(event.target);
+    const input = $root?.querySelector("#chat-input");
+    if (!text || !input) return;
+    input.value = input.value.trim() ? input.value + "\n\n" + text : text;
+    input.focus();
   });
   messages.addEventListener("click", (event) => {
     activateReplyQuote(event, messages);

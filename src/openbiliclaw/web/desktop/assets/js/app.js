@@ -7589,7 +7589,8 @@ ${cardFeedbackBarHtml()}`;
       return !reply && (status === "pending" || status === "processing");
     }
 
-    function chatHtml(messages) {
+    function chatHtml(messages, { showResearch = false } = {}) {
+      const latestTurn = messages.filter((message) => message?.turn).at(-1)?.turn;
       if (agentChatEnabled() && !messages.length && !state.agentChat.live) {
         return '<p class="chat-session-empty">这个会话还没有消息，说点什么开始吧。</p>';
       }
@@ -7605,9 +7606,10 @@ ${cardFeedbackBarHtml()}`;
           const waiting = desktopTurnIsWaitingForReply(msg.turn)
             ? desktopChatThinkingMarkup()
             : "";
+          const cards = showResearch ? globalThis.OpenBiliClawAgentChat?.researchCardsMarkup(msg.turn, { refine: msg.turn === latestTurn }) || "" : "";
           const agentEvents = chatAgentCore ? chatAgentCore.turnAgentEvents(msg.turn) : [];
           if (agentEvents.length) {
-            return `${replyQuoteMarkup(msg.turn, desktopDialogueTurns())}${desktopAgentTurnMarkup(msg.turn)}${waiting}`;
+            return `${replyQuoteMarkup(msg.turn, desktopDialogueTurns())}${desktopAgentTurnMarkup(msg.turn)}${cards}${waiting}`;
           }
           return `${replyQuoteMarkup(msg.turn, desktopDialogueTurns())}${renderTurnMarkup(msg.turn, { surface: "desktop" })}${waiting}`;
         }
@@ -9081,7 +9083,7 @@ ${cardFeedbackBarHtml()}`;
       renderDesktopPendingConfirmations();
       const chatLog = $("#chatLog");
       // M8：流式中的过程视图与部分答复追加在主聊天尾部（不进 state.chat）。
-      renderChatLogElement(chatLog, chatHtml(state.chat) + liveAgentChatMarkup(), { forceBottom });
+      renderChatLogElement(chatLog, chatHtml(state.chat, { showResearch: true }) + liveAgentChatMarkup(), { forceBottom });
       const messageChatLog = $("#messageChatLog");
       if (messageChatLog) {
         const baseMessages = state.messageChatPrompt
@@ -14574,6 +14576,16 @@ ${cardFeedbackBarHtml()}`;
     safeBind("#chatApprovalsClose", "click", () => {
       state.agentChat.approvalsOpen = false;
       renderChatApprovalsPanelVisibility();
+    });
+    safeBind("#chatLog", "submit", (event) => {
+      if (!(event.target instanceof HTMLFormElement) || !event.target.matches("[data-research-guide]")) return;
+      event.preventDefault();
+      const text = globalThis.OpenBiliClawAgentChat?.researchPrompt(event.target);
+      const input = $("#chatInput");
+      if (!text || !input) return;
+      const staged = text.replace(/\n+/g, " ");
+      input.value = input.value.trim() ? input.value + " " + staged : staged;
+      input.focus();
     });
     safeBind("#chatForm", "submit", (event) => { event.preventDefault(); if (chatPersonaIsSaving()) return; const input = $("#chatInput"); const text = input?.value?.trim() || ""; if (!text) return; input.value = ""; sendChat(text); });
     safeBind("#messageChatBackBtn", "click", returnToMessages);
