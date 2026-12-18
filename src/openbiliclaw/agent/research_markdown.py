@@ -9,7 +9,9 @@ _INLINE_TICKS = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.S)
 _BLOCKQUOTE = re.compile(r"^(?: {0,3}> ?)+")
 
 
-def without_markdown_code(text: str, *, inline: bool = True) -> str:
+def without_markdown_code(
+    text: str, *, inline: bool = True, keep_indented_lists: bool = False
+) -> str:
     """Mask fenced blocks and optionally inline code without joining separate text."""
     fence = ""
     prose: list[str] = []
@@ -22,7 +24,11 @@ def without_markdown_code(text: str, *, inline: bool = True) -> str:
         elif match:
             fence = match[1]
             prose.append("")
-        elif inline and line.startswith(("    ", "\t")):
+        elif (
+            inline
+            and line.startswith(("    ", "\t"))
+            and not (keep_indented_lists and re.match(r"(?:[-+*]|\d+[.、)])\s", line.lstrip()))
+        ):
             prose.append("")
         else:
             prose.append(line)

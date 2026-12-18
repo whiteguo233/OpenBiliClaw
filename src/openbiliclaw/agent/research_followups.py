@@ -135,14 +135,14 @@ def resume_transcription(
 
 
 _PROSE_LINK = re.compile(r"(?<![!\\])\[[^\[\]\n]+\]\((https?://[^\s()<>`]+)\)")
-_LIST_ROW = re.compile(r"(?m)^ {0,3}(?:[-+*] |\d+[.、)]\s)")
+_LIST_ROW = re.compile(r"(?m)^[ \t]*(?:[-+*] |\d+[.、)]\s)")
+_FLAT_BULLET = re.compile(r"[-+*] +(.+)")
 
 
 def _cited_prose_url(reply: str, number: int) -> str:
     """Resolve only unambiguous prose paragraphs with one Markdown citation target each."""
     if _LIST_ROW.search(reply):
         return ""
-    reply = re.sub(r"<!--.*?(?:-->|\Z)", "", reply, flags=re.S)
     ordered: list[str] = []
     for paragraph in re.split(r"\n[ \t]*\n", reply):
         body = "\n".join(
@@ -158,6 +158,26 @@ def _cited_prose_url(reply: str, number: int) -> str:
         if url in ordered or not any(char.isalpha() for char in _PROSE_LINK.sub("", body)):
             return ""  # repeat or detached citation: no reliable item boundary
         ordered.append(url)
+    return ordered[number - 1] if 1 <= number <= len(ordered) else ""
+
+
+def _cited_bullet_url(reply: str, number: int) -> str:
+    """Read unambiguous flat bullets, including prose followed by its citation."""
+    ordered: list[str] = []
+    for line in reply.splitlines():
+        if not line.strip() or line.lstrip().startswith((">", "#")):
+            continue
+        if row := _FLAT_BULLET.fullmatch(line):
+            urls = set(extract_urls(row[1]))
+            links = set(_PROSE_LINK.findall(row[1]))
+            if len(links) != 1 or links != urls:
+                return ""
+            url = next(iter(links))
+            if url in ordered:
+                return ""
+            ordered.append(url)
+        elif _LIST_ROW.match(line) or extract_urls(line):
+            return ""  # nested list or a second citation scheme or an ungrouped URL
     return ordered[number - 1] if 1 <= number <= len(ordered) else ""
 
 
@@ -185,7 +205,8 @@ def previous_item_url(request: str, previous_reply: str) -> str:
     token = ordinal[1]
     number = int(token) if token.isdecimal() else "一二三四五六七八九十".index(token) + 1
     if literal_ordinal:
-        previous_reply = without_markdown_code(previous_reply)
+        previous_reply = without_markdown_code(previous_reply, keep_indented_lists=True)
+        previous_reply = re.sub(r"<!--.*?(?:-->|\Z)", "", previous_reply, flags=re.S)
     item = re.search(rf"(?ms)^\s*{number}[.、)]\s*(.*?)(?=^\s*\d+[.、)]\s|\Z)", previous_reply)
     if item:
         entry = item[1]
@@ -193,13 +214,8 @@ def previous_item_url(request: str, previous_reply: str) -> str:
         # Our price comparisons and partial answers use source-linked bullets.
         rows = re.findall(r"(?m)^[-*] +(\[[^\n]*?\]\(https?://[^\n]+)", previous_reply)
         if literal_ordinal:
-            if not rows:
-                return _cited_prose_url(previous_reply, number)
-            if any(
-                _PROSE_LINK.search(line) and not line.lstrip().startswith(("-", "*", ">", "#"))
-                for line in previous_reply.splitlines()
-            ):
-                return ""  # incomparable ordinal schemes mixed in one reply
+            resolver = _cited_bullet_url if _LIST_ROW.search(previous_reply) else _cited_prose_url
+            return resolver(previous_reply, number)
         if not 1 <= number <= len(rows) or re.search(r"(?m)^\d+[.、)]\s", previous_reply):
             return ""
         entry = rows[number - 1]

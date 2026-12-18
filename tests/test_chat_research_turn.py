@@ -1640,8 +1640,15 @@ _PROSE_RESEARCH_ANSWER = (
 )
 
 
-async def test_ordinal_in_two_ordinary_research_paragraphs_reads_only_second_github_source():
-    reference = previous_item_url(_ORDINAL_QUOTE, _PROSE_RESEARCH_ANSWER)
+_BULLET_RESEARCH_ANSWER = (
+    f"- Click 是一个用于创建命令行界面的 Python 包。[来源 1]({_CLICK_README})\n"
+    f"- Pytest 框架使编写小型测试变得容易。[来源 2]({_PYTEST_README})"
+)
+
+
+@pytest.mark.parametrize("prior", [_PROSE_RESEARCH_ANSWER, _BULLET_RESEARCH_ANSWER])
+async def test_ordinal_in_ordinary_research_reply_reads_only_second_github_source(prior):
+    reference = previous_item_url(_ORDINAL_QUOTE, prior)
     assert reference == _PYTEST_README
     scope = source_scope(
         _ORDINAL_QUOTE,
@@ -1691,3 +1698,19 @@ async def test_ordinal_in_two_ordinary_research_paragraphs_reads_only_second_git
 def test_ordinal_prose_does_not_guess_from_ambiguous_or_nonprose_links(second):
     first = _PROSE_RESEARCH_ANSWER.partition("\n\n")[0]
     assert not previous_item_url(_ORDINAL_QUOTE, f"{first}\n\n{second}")
+
+
+@pytest.mark.parametrize(
+    "separator",
+    [
+        "  - [嵌套条目](https://example.com)",
+        "    - [深层条目](https://example.com)",
+        "这里改用另一段。[引用](https://example.com)",
+        "- 没有引用，不能跳过这一项",
+        "- [两个引用](https://example.com) [同时引用 Click](" + _CLICK_README + ")",
+        "- [重复引用 Click](" + _CLICK_README + ")",
+    ],
+)
+def test_ordinal_flat_bullets_decline_nested_uncited_or_mixed_items(separator):
+    first, _, second = _BULLET_RESEARCH_ANSWER.partition("\n")
+    assert not previous_item_url(_ORDINAL_QUOTE, f"{first}\n{separator}\n{second}")
