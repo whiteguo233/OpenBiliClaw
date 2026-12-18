@@ -275,7 +275,9 @@ INTERACTION_TIME_KEYS: tuple[str, ...] = (
 )
 
 
-def parse_event_timestamp(metadata: dict[str, Any] | None) -> datetime | None:
+def parse_event_timestamp(
+    metadata: dict[str, Any] | None, *, not_after: datetime | None = None
+) -> datetime | None:
     """Extract a timezone-aware UTC event time from an event's metadata.
 
     Canonical ``metadata.timestamp`` wins. Producers that kept a
@@ -288,16 +290,14 @@ def parse_event_timestamp(metadata: dict[str, Any] | None) -> datetime | None:
     ISO string. Returns ``None`` when no usable interaction time is present so
     callers can conservatively skip causality-dependent decisions (Phase 0 rule:
     time unavailable → do not discount). Content-publication fields are never
-    consulted.
+    consulted. An optional UTC-aware ``not_after`` excludes future candidates
+    while still allowing the next valid interaction timestamp to be used.
     """
     if not isinstance(metadata, dict):
         return None
-    parsed = _coerce_event_time(metadata.get("timestamp"))
-    if parsed is not None:
-        return parsed
-    for key in INTERACTION_TIME_KEYS:
+    for key in ("timestamp", *INTERACTION_TIME_KEYS):
         parsed = _coerce_event_time(metadata.get(key))
-        if parsed is not None:
+        if parsed is not None and (not_after is None or parsed <= not_after):
             return parsed
     return None
 
@@ -307,7 +307,7 @@ def _coerce_event_time(raw: object) -> datetime | None:
     if raw is None or isinstance(raw, bool):  # bool is an int subclass
         return None
     if isinstance(raw, int | float):
-        return _epoch_to_datetime(float(raw)) if raw > 0 else None
+        return _epoch_to_datetime(raw) if raw > 0 else None
     if isinstance(raw, str) and raw.strip():
         text = raw.strip()
         try:
@@ -324,12 +324,12 @@ def _coerce_event_time(raw: object) -> datetime | None:
     return None
 
 
-def _epoch_to_datetime(value: float) -> datetime | None:
+def _epoch_to_datetime(value: int | float) -> datetime | None:
     """Convert an epoch value to UTC, treating large magnitudes as milliseconds."""
     # Values above ~1e11 are milliseconds (year 5138 in seconds), so any real
     # ms epoch (~1.7e12 today) divides cleanly while second epochs pass through.
-    seconds = value / 1000.0 if abs(value) >= 1e11 else value
     try:
+        seconds = value / 1000.0 if abs(value) >= 1e11 else value
         return datetime.fromtimestamp(seconds, UTC)
     except (OverflowError, OSError, ValueError):
         return None

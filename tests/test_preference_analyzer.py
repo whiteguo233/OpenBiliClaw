@@ -2291,3 +2291,41 @@ async def test_init_undated_single_batch_becomes_background_not_a_fresh_interest
     )
     assert result["interests"] == []
     assert [row["name"] for row in result["archived_interests"]] == ["Old"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_preference_prompt_does_not_misdate_source_time(tmp_path) -> None:
+    from openbiliclaw.storage.database import Database
+
+    db = Database(tmp_path / "source-time.db")
+    db.initialize()
+    try:
+        db.insert_event(
+            "like",
+            title="可信动作时间",
+            metadata={"timestamp": "1785532358000", "liked_at": "2001-01-01T00:00:00Z"},
+        )
+        db.insert_event(
+            "like",
+            title="没有可信动作时间",
+            metadata={"timestamp": 200_000_000_000_000, "time_quality": "source"},
+        )
+        rows = db.query_events()
+        assert all(isinstance(row["metadata"], str) for row in rows)
+
+        service = RejectingContextStructuredService()
+        result = await PreferenceAnalyzer(service).analyze_events(
+            events=rows, existing_preference={}
+        )
+
+        [prompt] = service.calls
+        assert prompt.count("2026-07-31T21:12:38+00:00") == 1
+        assert "1976" not in prompt
+        assert "1785532358000" not in prompt
+        assert "2001-01-01" not in prompt
+        assert '"time_quality": "source"' in prompt
+        assert '"time_quality": "ingest"' in prompt
+        assert result["interests"][0]["name"] == "AI Agent"
+        assert db.query_events() == rows
+    finally:
+        db.close()

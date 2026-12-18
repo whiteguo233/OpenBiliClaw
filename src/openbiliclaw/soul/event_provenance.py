@@ -33,7 +33,11 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from openbiliclaw.sources.event_format import normalize_history_view, parse_event_timestamp
+from openbiliclaw.sources.event_format import (
+    INTERACTION_TIME_KEYS,
+    normalize_history_view,
+    parse_event_timestamp,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -135,14 +139,13 @@ def is_snapshot_event(event: Mapping[str, Any]) -> bool:
     return namespace in {"import", "source_import"} and not has_source_time(event)
 
 
-def _epoch_to_iso(value: float) -> str:
-    seconds = value / 1000.0 if abs(value) >= 1e11 else value
-    return datetime.fromtimestamp(seconds, UTC).isoformat()
-
-
-def event_source_time(event: Mapping[str, Any]) -> datetime | None:
+def event_source_time(
+    event: Mapping[str, Any], *, not_after: datetime | None = None
+) -> datetime | None:
     """Read raw interaction time, not ingest or content publication time."""
-    return parse_event_timestamp(event_metadata(event)) or parse_event_timestamp(dict(event))
+    return parse_event_timestamp(
+        event_metadata(event), not_after=not_after
+    ) or parse_event_timestamp(dict(event), not_after=not_after)
 
 
 _INIT_RECENT_EVIDENCE_WINDOW = timedelta(days=90)
@@ -167,10 +170,11 @@ def recent_init_evidence_time(event: Mapping[str, Any], reference: datetime) -> 
     return when.astimezone(UTC)
 
 
-def _event_epoch(event: Mapping[str, Any]) -> float:
-    """Return the event's real epoch seconds, or 0.0 when unknown."""
-    when = event_source_time(event)
-    return when.timestamp() if when is not None else 0.0
+def _cognition_source_time(event: Mapping[str, Any], reference: datetime) -> datetime | None:
+    """Reject untrusted and future dates before exposing them as action time."""
+    if event_metadata(event).get(TIME_QUALITY_METADATA_KEY) not in (None, "", TIME_QUALITY_SOURCE):
+        return None
+    return event_source_time(event, not_after=reference)
 
 
 def _creator_name(event: Mapping[str, Any]) -> str:
@@ -198,28 +202,32 @@ def apply_event_provenance(
     (``interaction_time`` / ``watched_at`` / ``view_at`` …) is promoted into
     ``metadata.timestamp``, so the prompt's "timestamp is the moment" contract
     holds for every source instead of silently treating those rows as undated.
+    A validated source datetime is rendered once as UTC ISO text (including
+    epoch numbers and numeric strings). Other interaction-time fields are
+    dropped from the copy so they cannot give the model a conflicting date.
     Rows with no interaction time are labelled ``time_quality="ingest"`` so the
     prompt rule "no timestamp means time unknown" has something to bind to.
     """
     projected: list[dict[str, Any]] = []
+    reference = datetime.now(UTC)
     for event in events:
-        row = dict(event)
-        metadata = dict(event_metadata(event))
+        # Correct the legacy Bilibili playhead before removing the source key
+        # (view_at) that identifies the old imported history shape.
+        row = normalize_history_view({**event, "metadata": dict(event_metadata(event))})
+        metadata = row["metadata"]
         # Preserve source truth in the ledger without introducing a new
         # recommendation preference or weight through the model prompt.
         metadata.pop("bilibili_special_follow", None)
-        row.pop("created_at", None)
-        source_epoch = _event_epoch(event)
-        if source_epoch > 0:
-            if not metadata.get(TIMESTAMP_METADATA_KEY):
-                # Promote the private key so the prompt sees one canonical time
-                # field regardless of which producer wrote the row.
-                metadata[TIMESTAMP_METADATA_KEY] = _epoch_to_iso(source_epoch)
-            metadata.setdefault(TIME_QUALITY_METADATA_KEY, TIME_QUALITY_SOURCE)
-        else:
-            metadata.setdefault(TIME_QUALITY_METADATA_KEY, TIME_QUALITY_INGEST)
+        when = _cognition_source_time(row, reference)
+        for key in ("created_at", TIMESTAMP_METADATA_KEY, *INTERACTION_TIME_KEYS):
+            row.pop(key, None)
+            metadata.pop(key, None)
+        if when is not None:
+            metadata[TIMESTAMP_METADATA_KEY] = when.isoformat()
+            metadata[TIME_QUALITY_METADATA_KEY] = TIME_QUALITY_SOURCE
+        elif metadata.get(TIME_QUALITY_METADATA_KEY) != TIME_QUALITY_SNAPSHOT:
+            metadata[TIME_QUALITY_METADATA_KEY] = TIME_QUALITY_INGEST
         row["metadata"] = metadata or None
-        row = normalize_history_view(row)
         # Preserve the resume position in the ledger, but don't let a seek
         # turn into an inferred watch duration in a preference or awareness prompt.
         if (row.get("event_type") or row.get("type")) == "view" and row["metadata"]:
@@ -281,7 +289,10 @@ def _snapshot_creator_row(
     retracted = [row for row in rows if bool(event_metadata(row).get("retracted"))]
     kept = [row for row in rows if not bool(event_metadata(row).get("retracted"))]
     names = [name for name in (_creator_name(row) for row in kept) if name]
-    epochs = sorted(epoch for epoch in (_event_epoch(row) for row in rows) if epoch > 0)
+    reference = datetime.now(UTC)
+    times = sorted(
+        when for row in rows if (when := _cognition_source_time(row, reference)) is not None
+    )
 
     metadata: dict[str, Any] = {
         SNAPSHOT_METADATA_KEY: True,
@@ -294,13 +305,11 @@ def _snapshot_creator_row(
         metadata["retracted_total"] = len(retracted)
     if names:
         metadata[CREATORS_METADATA_KEY] = names[:CREATOR_SNAPSHOT_NAMES_CAP]
-    if epochs:
-        metadata["first_at"] = _epoch_to_iso(epochs[0])
-        metadata["last_at"] = _epoch_to_iso(epochs[-1])
-
     window = ""
-    if epochs:
-        window = f"，关注时间 {_epoch_to_iso(epochs[0])[:10]} ~ {_epoch_to_iso(epochs[-1])[:10]}"
+    if times:
+        metadata["first_at"] = times[0].isoformat()
+        metadata["last_at"] = times[-1].isoformat()
+        window = f"，关注时间 {times[0].date().isoformat()} ~ {times[-1].date().isoformat()}"
     context = (
         f"账号导入存量：关注了 {total} 位创作者{window}。这是账号历史清单，不是最近发生的行为。"
     )
