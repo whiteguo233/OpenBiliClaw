@@ -883,10 +883,12 @@ Git / Docker / desktop + updater → pinned SDK verification → atomic activati
 
 请求预算数据流（2026-11-08，待发布）：`llm.timeout → LLM 注册表 / 免费适配器 → Rust IPC timeout_ms → HTTP 剩余预算`。初始化根据注册表预算计算阶段期限；组件边界和签名模型输入不变。
 
-### B 站清单只读镜像
+### B 站清单快照与双向同步
 
 ```text
 桌面／移动 Web 内容库 → 用户手选收藏夹／稍后再看 → 已确认当前账号的有界 GET
   → 独立账号隔离快照 → 来源标签与完整／部分／失败状态
-  ↛ 本地 saved membership、行为事件、画像或 B 站写入
+  → 手动核对并确认后，选中列表 ↔ 本地 saved membership（单边移除，批次只加）
+  ↛ 不完整快照、跨收藏夹自动同步、行为事件或画像写入
+B 站收藏→初始化/账号同步→画像（原链路独立）
 ```

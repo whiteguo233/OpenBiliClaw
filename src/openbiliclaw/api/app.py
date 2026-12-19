@@ -8366,6 +8366,8 @@ def create_app(
             snapshot_path=config.data_path / "memory" / "bilibili_library_mirror.json",
             resolve_connection=_resolve_bilibili_library_connection,
             get_gate=_get_auth_gate,
+            get_database=lambda: ctx.database,
+            invalidate_saved_state=lambda kind, key: _invalidate_saved_state(kind, key),
         )
     )
 

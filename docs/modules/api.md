@@ -965,3 +965,14 @@ scheme 归一化的前提是入口能算出外部有效 host：反向代理保�
 `POST /api/config/probe-service` 的 `kind=embedding` 在 provider 为 `siliconflow_free` 时沿用业务向量 180 秒预算，覆盖本地 RPM 窗口等待；Ollama 主动探测仍为 45 秒，其他远端主动探测及后台 health 的 15 秒边界不变。PC / 插件探测客户端给 Embedding 190 秒，首次设置已有 190 秒。忙碌/超时仍返回 `EMBEDDING_BUSY`、`retryable=true`，没有把失败当成功。
 
 `RuntimeContext.try_apply_llm_instance_config()` 在比较完整配置时规范等价语言标签（例如 `zh` / `zh-Hans`），避免 PC 整表保存仅切换默认链却误入后台学习排空。真实语言、端点、模块路由及向量空间变化仍不走该快捷路径；在途调用保留旧 adapter，新调用使用新链。实测与限制见[完整流程验收](../testing/2026-11-08-free-full-e2e.md)。
+
+
+### B 站清单对账（#144）
+
+`POST /api/bilibili/library/catalog` 取当前账号目录和上次快照，`POST /api/bilibili/library/refresh` 按选择刷新。两个变更入口用短期账号版本、选定清单键、确切 BV、方向、明确确认，并复核调用的是同源 OpenBiliClaw 客户端。
+
+- `POST /api/bilibili/library/membership`：手动设置单条目的本地或站内存在状态。
+- `POST /api/bilibili/library/reconcile`：手动确认最多 8 条明确的单向添加，不接受批量删除。
+- `accepted` 只表示站内接收操作，不代表快照已经更新。部分、未知和账号切换结果停止剩余操作，不会自动重试。若不能安全核对缺项则不新增。
+
+详见 [B 站接入层文档](bilibili.md#b-站清单双向同步144)。

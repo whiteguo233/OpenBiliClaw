@@ -9,3 +9,5 @@
 .bili-mirror-source a { text-decoration: underline; }
 
 .bili-mirror-choice input[type="checkbox"] { -webkit-appearance: checkbox; appearance: auto; width: 1.1rem; height: 1.1rem; flex-shrink: 0; }
+.bili-mirror-source button { margin-inline-start: .4rem; min-height: 2.25rem; padding: .2rem .5rem; }
+.bili-mirror-source h4 { margin-block: .9rem .4rem; }

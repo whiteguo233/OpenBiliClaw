@@ -302,7 +302,7 @@ Blue Fish (opt-in): single writer → eligibility + account checks → current p
                     → permitted action → durable reservation → acknowledgement / uncertain (no replay)
 
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
-Bilibili Web library manual selection → bounded account-verified GETs → separate read-only snapshot (no profile/writeback)
+Bilibili Web library selection → bounded, account-verified snapshot → confirmed per-list sync ↔ local saved lists; profile import remains separate
 source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → LLM sparse v7 / Jev evaluation
 
 Setup / popup / desktop / mobile / CLI → ordinary config API

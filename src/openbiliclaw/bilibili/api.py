@@ -14,7 +14,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import quote, urlencode, urlparse
 from xml.etree import ElementTree
 
@@ -26,6 +26,9 @@ from openbiliclaw.bilibili.search_backoff import (
     read_shared_backoff,
     snapshot_from_monotonic,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -386,8 +389,10 @@ class BilibiliAPIClient:
         *,
         min_request_interval: float = 0.2,
         proxy: str | None = None,
+        before_post: Callable[[], None] | None = None,
     ) -> None:
         self._cookie = cookie
+        self._before_post = before_post
         self._min_request_interval = min_request_interval
         self._proxy = proxy or None
         self._last_request_at = 0.0
@@ -676,6 +681,8 @@ class BilibiliAPIClient:
         """Perform an authenticated form POST and return its decoded data object."""
         self._csrf_token()
         await self._respect_rate_limit()
+        if self._before_post is not None:
+            self._before_post()
         try:
             resp = await self._client.post(f"{self._BASE_URL}{path}", data=data)
             resp.raise_for_status()

@@ -442,6 +442,9 @@ membership = db.upsert_saved_membership("favorite", item, note="稍后整理")
 native = db.ensure_native_save_state("favorite", item.item_key, "favorite")
 current = db.get_saved_membership("favorite", item.item_key)
 rows = db.list_saved_memberships("favorite", limit=50, offset=0)
+bili_rows = db.list_saved_memberships("favorite", platform="bilibili")
+# Import an explicitly selected Bilibili membership without rewriting title/note/time.
+db.upsert_saved_membership("favorite", item, preserve_existing=True)
 
 task_rows = db.create_native_sync_task_snapshot(
     "favorite", [item.item_key], "task-id", "manual_selected"
@@ -989,4 +992,4 @@ db.suppress_low_confidence_recommendations()
 
 ## B 站清单只读快照
 
-`memory/bilibili_library_mirror.json` 用原子替换保存当前上次更新的单账号、已选择清单快照；本地快照仅保存来源标题、BV/视频标题、读取状态和时间，不保存凭据。登录账号不匹配时不读取旧快照；它不进入 SQLite saved membership、行为事件、历史或画像表。
+`memory/bilibili_library_mirror.json` 用原子替换保存当前上次更新的单账号、已选择清单快照；本地快照仅保存来源标题、BV/视频标题、读取状态和时间，不保存凭据。登录账号不匹配时不读取旧快照；快照本身不进入 SQLite saved membership、行为事件、历史或画像表。显式导入只增补独立的 normalized membership；`upsert_saved_membership(..., preserve_existing=True)` 在事务内保留已有列表成员、备注、时间与跨表共享的内容元数据，`list_saved_memberships(..., platform="bilibili")` 在分页前筛出同站内容。

@@ -19227,29 +19227,46 @@ class Database:
         list_kind: str,
         item: SavedItemInput,
         note: str = "",
+        *,
+        preserve_existing: bool = False,
     ) -> dict[str, Any]:
         """Atomically upsert an item snapshot and its local list membership."""
         normalized_kind = self._saved_list_kind(list_kind)
         item_key = item.item_key
+        item_conflict = (
+            "DO NOTHING"
+            if preserve_existing
+            else """
+            DO UPDATE SET
+                source_platform = excluded.source_platform,
+                content_id = excluded.content_id,
+                content_url = excluded.content_url,
+                content_type = excluded.content_type,
+                title = excluded.title,
+                author_name = excluded.author_name,
+                cover_url = excluded.cover_url,
+                updated_at = CURRENT_TIMESTAMP
+        """
+        )
         conn = self.open_connection()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if preserve_existing:
+                current = conn.execute(
+                    self._saved_membership_select() + " WHERE m.list_kind = ? AND m.item_key = ?",
+                    (normalized_kind, item_key),
+                ).fetchone()
+                if current is not None:
+                    conn.commit()
+                    return dict(current)
             conn.execute(
-                """
+                f"""
                 INSERT INTO saved_items (
                     item_key, source_platform, content_id, content_url, content_type,
                     title, author_name, cover_url
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(item_key) DO UPDATE SET
-                    source_platform = excluded.source_platform,
-                    content_id = excluded.content_id,
-                    content_url = excluded.content_url,
-                    content_type = excluded.content_type,
-                    title = excluded.title,
-                    author_name = excluded.author_name,
-                    cover_url = excluded.cover_url,
-                    updated_at = CURRENT_TIMESTAMP
+                ON CONFLICT(item_key) {item_conflict}
                 """,
                 (
                     item_key,
@@ -19388,14 +19405,22 @@ class Database:
         list_kind: str,
         limit: int = 50,
         offset: int = 0,
+        *,
+        platform: str | None = None,
     ) -> list[dict[str, Any]]:
         """List normalized memberships newest first with native-sync state."""
         normalized_kind = self._saved_list_kind(list_kind)
         self._ensure_fresh_read()
+        where = " WHERE m.list_kind = ?"
+        params: tuple[str, ...] = (normalized_kind,)
+        if platform is not None:
+            where += " AND i.source_platform = ?"
+            params += (platform,)
         rows = self.conn.execute(
             self._saved_membership_select()
-            + " WHERE m.list_kind = ? ORDER BY m.added_at DESC, m.item_key ASC LIMIT ? OFFSET ?",
-            (normalized_kind, limit, offset),
+            + where
+            + " ORDER BY m.added_at DESC, m.item_key ASC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         ).fetchall()
         return [dict(row) for row in rows]
 

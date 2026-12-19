@@ -217,4 +217,6 @@ TikTok executor 在内容等待结束、点击前与确认循环内重新读取�
 
 ## 独立的 B 站清单镜像（#144）
 
-新增的桌面／移动 Web「B 站清单」只读面板不是 saved membership 或原生保存同步入口。手动触发 `POST /api/bilibili/library/catalog` 读取当前账户可选收藏夹与上次快照，`POST /api/bilibili/library/refresh` 只读取明确选择的收藏夹和可选稍后再看。长文件夹 ID 使用十进制字符串；客户端提交短期账号版本，换号或凭据变化后须重读目录。不隐式发送模型请求，不支持删除、对账、写回或后台抓取。详见 [B 站接入层](bilibili.md#b-站清单只读镜像144)。
+桌面／移动 Web「B 站清单」是单独的、手动确认的对账入口。手动触发 `POST /api/bilibili/library/catalog` 获取可选收藏夹和上次快照，`POST /api/bilibili/library/refresh` 更新明确选择的收藏夹和稍后再看。长文件夹 ID 使用十进制字符串；客户端提交短期账号版本，换号或凭据变化后须重读目录。
+
+`POST /api/bilibili/library/membership` 对选中侧显式添加或移除一个条目；`POST /api/bilibili/library/reconcile` 按确切 BV 列表批量补入同一目标（最多 8 条，只加不删）。两端都不因另一侧缺行而自动删除。导入本地时保留同条目的已有元数据、备注、原生同步任务，不把导入误作本地新增保存触发自动出站；写回时只用已登录账号和选定收藏夹 ID，不创建或写入默认收藏夹。遥测、画像、平台中立的默认原生保存路由不变。详见 [B 站接入层](bilibili.md#b-站清单双向同步144)。

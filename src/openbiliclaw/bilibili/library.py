@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 PAGE_SIZE = 20
 MAX_PAGES = 5
+VERIFY_PAGES = 15
 MAX_FOLDERS = 5
 WATCH_LATER_KEY = "watch_later"
 _BVID = re.compile(r"BV[0-9A-Za-z]{10}\Z")
@@ -32,8 +33,10 @@ class MirrorSource(BaseModel):
     label: str = Field(max_length=120)
     status: Literal["complete", "partial", "error"]
     retained: bool = False
+    windowed: bool = False
+    expected_rows: int | None = Field(default=None, ge=0)
     captured_at: datetime | None
-    items: list[MirrorItem] = Field(max_length=PAGE_SIZE * MAX_PAGES)
+    items: list[MirrorItem] = Field(max_length=PAGE_SIZE * VERIFY_PAGES)
 
 
 class MirrorSnapshot(BaseModel):
@@ -106,15 +109,20 @@ async def read_source(
     fetch_page: Callable[[int], Awaitable[dict[str, Any]]],
     *,
     folder_count: int | None = None,
+    max_pages: int = MAX_PAGES,
 ) -> MirrorSource:
     """Read only bounded pages; inconsistent coverage is never a complete snapshot."""
+    if not MAX_PAGES <= max_pages <= VERIFY_PAGES:
+        raise ValueError("invalid Bilibili read budget")
     observed: dict[str, MirrorItem] = {}
+    non_video_keys: set[tuple[int, int]] = set()
     complete = False
     suspect = False
-    expected_count: int | None = None
+    expected_count = folder_count
+    naturally_paged = False
     real_rows = 0
     list_field = "list" if key == WATCH_LATER_KEY else "medias"
-    for page in range(1, MAX_PAGES + 1):
+    for page in range(1, max_pages + 1):
         data = await fetch_page(page)
         rows = data.get(list_field)
         if list_field not in data or (rows is not None and not isinstance(rows, list)):
@@ -124,11 +132,23 @@ async def read_source(
         if len(rows) > PAGE_SIZE + (2 if key == WATCH_LATER_KEY else 0):
             break
         if key != WATCH_LATER_KEY:
-            video_rows = [
-                row
-                for row in rows
-                if not isinstance(row, dict) or type(row.get("type")) is not int or row["type"] == 2
-            ]
+            video_rows = []
+            for row in rows:
+                if (
+                    not isinstance(row, dict)
+                    or type(row.get("type")) is not int
+                    or row["type"] == 2
+                ):
+                    video_rows.append(row)
+                    continue
+                item_id = row.get("id")
+                if type(item_id) is not int or item_id <= 0:
+                    suspect = True
+                    continue
+                identity = (row["type"], item_id)
+                if identity in non_video_keys:
+                    suspect = True
+                non_video_keys.add(identity)
         else:
             video_rows = rows
         items, malformed = _items(video_rows)
@@ -156,6 +176,7 @@ async def read_source(
                 break
             if not rows or page * PAGE_SIZE >= count:
                 break
+            naturally_paged = page == max_pages
         else:
             real_rows += len(rows)
             has_more = data.get("has_more")
@@ -164,19 +185,29 @@ async def read_source(
                 break
             if has_more is not True or not rows:
                 break
+            naturally_paged = page == max_pages
 
     return MirrorSource(
         key=key,
         label=label,
         status="complete" if complete and not suspect else "partial",
+        windowed=(
+            not suspect
+            and naturally_paged
+            and expected_count is not None
+            and real_rows == max_pages * PAGE_SIZE < expected_count
+        ),
+        expected_rows=expected_count
+        if expected_count is not None and expected_count >= 0
+        else None,
         captured_at=datetime.now(UTC),
-        items=list(observed.values())[: PAGE_SIZE * MAX_PAGES],
+        items=list(observed.values())[: PAGE_SIZE * max_pages],
     )
 
 
 def retain_previous(current: MirrorSource, previous: MirrorSource | None) -> MirrorSource:
     """On partial/failure retain the last observation instead of inferring deletion."""
-    if current.status == "complete" or previous is None:
+    if current.status == "complete" or current.windowed or previous is None:
         return current
     return current.model_copy(
         update={"items": previous.items, "captured_at": previous.captured_at, "retained": True}
