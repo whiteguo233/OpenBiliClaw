@@ -61,7 +61,10 @@ function closestHref(element: Element): string | null {
   return typeof link.href === "string" ? link.href : link.getAttribute("href");
 }
 
-export function startCollector(adapter: PlatformAdapter): void {
+export function startCollector(
+  adapter: PlatformAdapter,
+  { ignoreClick }: { ignoreClick?: (event: MouseEvent) => boolean } = {},
+): void {
   let currentUrl = window.location.href;
   let scrollTimer: number | null = null;
   let lastScrollEventAt = 0;
@@ -305,7 +308,7 @@ export function startCollector(adapter: PlatformAdapter): void {
   const observeClicks = (): void => {
     const dislikeToggles = new Map<string, DislikeToggleState>();
     document.addEventListener("click", (event) => {
-      if (!(event.target instanceof Element)) return;
+      if (ignoreClick?.(event) || !(event.target instanceof Element)) return;
       const target = event.target;
       const href = closestHref(target);
       const targetText = target.textContent?.trim().slice(0, 100) ?? null;

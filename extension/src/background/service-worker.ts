@@ -143,7 +143,13 @@ import { handleE2ERuntimeEvent } from "./e2e-runner.ts";
 // (which doesn't rewrite .js → .ts for source-only modules) can follow
 // the import when test files load these dispatchers directly. esbuild
 // bundles either extension, so production builds are unaffected.
-import { apiUrl, onBackendEndpointChange, wsUrl } from "../shared/backend-endpoint.ts";
+import { apiUrl, getBackendEndpoint, onBackendEndpointChange, wsUrl } from "../shared/backend-endpoint.ts";
+import {
+  OPEN_BILI_PAGE_ENTRY,
+  biliPageEntryWebUrl,
+  isBiliPageEntryEnabled,
+  isBiliPageEntryUrl,
+} from "../shared/bili-page-entry.ts";
 import {
   authenticatedFetch,
   clearSession,
@@ -716,7 +722,25 @@ async function postBangumiIdentity(payload: { uid: number; username: string }): 
   }
 }
 
+async function openBiliPageEntry(sender: chrome.runtime.MessageSender): Promise<boolean> {
+  const tabId = sender.tab?.id;
+  if (sender.id !== chrome.runtime.id || sender.frameId !== 0 || tabId === undefined
+      || !isBiliPageEntryUrl(sender.url) || !isBiliPageEntryUrl(sender.tab?.url)) return false;
+  if (await isNativeSaveTaskTabId(tabId) || !(await isBiliPageEntryEnabled())) return false;
+  const url = biliPageEntryWebUrl(await getBackendEndpoint());
+  if (!url) return false;
+  // No opener and no parameters derived from the Bilibili page or its cookies.
+  await chrome.tabs.create({ url });
+  return true;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.action === OPEN_BILI_PAGE_ENTRY) {
+    void openBiliPageEntry(sender)
+      .then((ok) => sendResponse({ ok }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
   if (message?.type === "NATIVE_SAVE_TASK_TAB_QUERY") {
     void (async () => {
       const nativeSaveTaskTab = await isNativeSaveTaskTabId(sender.tab?.id);
