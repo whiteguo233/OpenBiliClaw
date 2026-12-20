@@ -13463,7 +13463,27 @@ class Database:
                     facts.content_id,
                     facts.content_url,
                     facts.event_title,
-                    facts.event_author
+                    facts.event_author,
+                    CASE WHEN r.id IS NOT NULL
+                      AND facts.content_id != ''
+                      AND COALESCE(
+                          NULLIF(content_history_item_key_platform(
+                              normalize_content_history_item_key(r.item_key)
+                          ), ''),
+                          NULLIF(content_history_item_key_platform(
+                              normalize_content_history_item_key(r.bvid)
+                          ), '')
+                      ) = facts.source_platform
+                      AND (
+                          r.bvid = facts.content_id
+                          OR content_history_item_key_content_id(
+                              normalize_content_history_item_key(r.item_key)
+                          ) = facts.content_id
+                          OR content_history_item_key_content_id(
+                              normalize_content_history_item_key(r.bvid)
+                          ) = facts.content_id
+                      )
+                      THEN COALESCE(r.feedback_type, '') ELSE NULL END AS like_state
                 FROM recent_click_facts AS facts
                 LEFT JOIN recommendations AS r ON r.id = facts.raw_recommendation_id
             )
@@ -13482,6 +13502,7 @@ class Database:
                         recent_clicks.source_kind,
                         recent_clicks.occurred_at,
                         recent_clicks.recommendation_id,
+                        recent_clicks.like_state,
                         recent_clicks.resolved_item_key AS item_key,
                         COALESCE(
                             NULLIF(normalize_source_platform(c.source_platform), ''),
@@ -13984,7 +14005,7 @@ class Database:
                 source_id,
                 item_key,
             )
-        context_columns = ""
+        context_columns = ", like_state" if normalized_category == "clicked" else ""
         if normalized_category == "removed":
             context_columns = """
                 , favorite_occurred_at, favorite_restored, favorite_source_id

@@ -15,6 +15,7 @@ from openbiliclaw.api.app import (
     _encode_content_history_cursor,
     create_app,
 )
+from openbiliclaw.memory.manager import MemoryManager
 from openbiliclaw.saved_sync.models import SavedItemInput
 from openbiliclaw.storage.database import CONTENT_HISTORY_RETENTION_DAYS, Database
 
@@ -288,6 +289,8 @@ def test_content_history_api_paginates_and_normalizes_fallback_url() -> None:
                 "cover_url": "https://i0.hdslb.com/bfs/archive/history.jpg",
                 "body_text": "",
                 "recommendation_id": 9,
+                "can_like": False,
+                "liked": False,
                 "occurred_at": "2026-08-09 12:00:00",
                 "context": "",
                 "restored": False,
@@ -1106,3 +1109,72 @@ def test_all_browser_surfaces_expose_lazy_paginated_history() -> None:
     assert 'image.setAttribute("loading", "lazy")' in popup_js
     assert 'image.setAttribute("fetchpriority", "low")' in popup_js
     assert "loadContentHistoryCategory" in popup_js
+
+
+def test_clicked_linuxdo_like_is_app_feedback_and_survives_reload(tmp_path: Path) -> None:
+    database = _database(tmp_path)
+    content_id = "321234"
+    item_key = "linuxdo:321234"
+    url = "https://linux.do/t/topic/321234"
+    database.cache_content(
+        item_key,
+        title="Linux.do 历史推荐",
+        source_platform="linuxdo",
+        content_id=content_id,
+        content_url=url,
+        content_type="article",
+        relevance_score=0.9,
+    )
+    recommendation_id = database.insert_recommendation(item_key, confidence=0.9)
+    metadata = {
+        "source": "recommendation_click",
+        "event_namespace": "recommendation",
+        "source_platform": "linuxdo",
+        "recommendation_id": recommendation_id,
+        "content_id": content_id,
+    }
+    for _ in range(2):
+        database.insert_event("click", title="打开帖子", url=url, metadata=metadata)
+    database.insert_event(
+        "click",
+        title="原推荐已不存在",
+        url="https://linux.do/t/topic/98765",
+        metadata={**metadata, "recommendation_id": 99999, "content_id": "98765"},
+    )
+    memory = MemoryManager(tmp_path / "data", database=database)
+    memory.initialize()
+    client = TestClient(create_app(database=database, memory_manager=memory, soul_engine=object()))
+    history_url = "/api/content-history?category=clicked"
+    items = {row["content_id"]: row for row in client.get(history_url).json()["items"]}
+    assert len(items) == 2
+    assert items[content_id]["can_like"] is True
+    assert items[content_id]["liked"] is False
+    assert items["98765"]["can_like"] is False
+
+    payload = {
+        "recommendation_id": recommendation_id,
+        "feedback_type": "like",
+        "request_id": "history-linuxdo-like-test",
+    }
+    for _ in range(2):
+        response = client.post("/api/feedback", json=payload)
+        assert response.status_code == 200, response.text
+    reloaded = {row["content_id"]: row for row in client.get(history_url).json()["items"]}
+    assert reloaded[content_id]["liked"] is True
+    events = memory.query_events(event_types=["feedback"], limit=10)
+    assert len(events) == 1
+    stored_metadata = json.loads(events[0]["metadata"])
+    assert stored_metadata["recommendation_id"] == recommendation_id
+    assert stored_metadata["source_platform"] == "linuxdo"
+
+
+def test_clicked_history_surfaces_have_explicit_in_app_like() -> None:
+    for path in (
+        "src/openbiliclaw/web/js/views/history.js",
+        "src/openbiliclaw/web/desktop/assets/js/app.js",
+        "extension/popup/popup.js",
+    ):
+        source = Path(path).read_text(encoding="utf-8")
+        assert 'category === "clicked" && item.can_like === true' in source
+        assert "historyLikesPending.has(" in source
+        assert "已点赞" in source

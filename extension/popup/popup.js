@@ -1688,6 +1688,8 @@ function openContentHistoryItem(item, category) {
   window.open(url, "_blank");
 }
 
+const historyLikesPending = new Set();
+
 function buildContentHistoryCard(item, category) {
   const card = document.createElement("article");
   card.className = "history-card";
@@ -1792,6 +1794,33 @@ function buildContentHistoryCard(item, category) {
       contextList.append(row);
     }
     card.append(contextList);
+  }
+  if (category === "clicked" && item.can_like === true) {
+    const like = document.createElement("button");
+    const id = item.recommendation_id;
+    like.type = "button";
+    like.className = "history-restore";
+    like.dataset.historyLike = "";
+    like.disabled = item.liked === true || historyLikesPending.has(id);
+    like.textContent = item.liked ? "已点赞" : historyLikesPending.has(id) ? "提交中…" : "点赞";
+    like.addEventListener("click", async () => {
+      if (item.liked || !Number.isSafeInteger(id) || id <= 0 || historyLikesPending.has(id)) return;
+      const token = contentHistoryFocusToken({ category: "clicked", itemKey: item.item_key });
+      historyLikesPending.add(id);
+      renderContentHistory();
+      try {
+        await submitFeedback(buildFeedbackPayload(id, "like"));
+        for (const row of contentHistoryState.clicked.items) if (row.recommendation_id === id) row.liked = true;
+        setHint("已点赞。", "success");
+      } catch {
+        setHint("点赞未确认，请刷新后重试。", "error");
+      } finally {
+        historyLikesPending.delete(id);
+        renderContentHistory();
+        restoreContentHistoryFocus(token);
+      }
+    });
+    card.append(like);
   }
   return card;
 }

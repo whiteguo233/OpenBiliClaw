@@ -10716,6 +10716,8 @@ def create_app(
             cover_url=cover_url,
             body_text=str(row.get("body_text", "") or ""),
             recommendation_id=(int(recommendation_id) if recommendation_id is not None else None),
+            can_like=row.get("like_state") is not None,
+            liked=row.get("like_state") == "like",
             occurred_at=str(row.get("occurred_at", "") or ""),
             context=str(row.get("context", "") or ""),
             restored=bool(row.get("restored", False)),
