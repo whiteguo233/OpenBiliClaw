@@ -27,7 +27,7 @@ test("mobile content library keeps canonical and legacy routes without duplicate
   assert.match(library, /event\.key === "Home"/);
   assert.match(library, /leaveContentLibraryView/);
   assert.match(library, /scrollPositions\.set\(activeTab, scroller\.scrollTop\)/);
-  assert.match(css, /\.content-library-tabs\s*\{[\s\S]*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\)[\s\S]*gap:\s*8px/);
+  assert.match(css, /\.content-library-tabs\s*\{[\s\S]*grid-template-columns:\s*repeat\(4, minmax\(0, 1fr\)\)[\s\S]*gap:\s*8px/);
   assert.match(css, /\.content-library-tab\s*\{[\s\S]*min-height:\s*44px/);
 });
 
