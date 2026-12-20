@@ -14,7 +14,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import quote, urlencode, urlparse
 from xml.etree import ElementTree
 
@@ -26,6 +26,9 @@ from openbiliclaw.bilibili.search_backoff import (
     read_shared_backoff,
     snapshot_from_monotonic,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -386,8 +389,10 @@ class BilibiliAPIClient:
         *,
         min_request_interval: float = 0.2,
         proxy: str | None = None,
+        before_post: Callable[[], None] | None = None,
     ) -> None:
         self._cookie = cookie
+        self._before_post = before_post
         self._min_request_interval = min_request_interval
         self._proxy = proxy or None
         self._last_request_at = 0.0
@@ -676,6 +681,8 @@ class BilibiliAPIClient:
         """Perform an authenticated form POST and return its decoded data object."""
         self._csrf_token()
         await self._respect_rate_limit()
+        if self._before_post is not None:
+            self._before_post()
         try:
             resp = await self._client.post(f"{self._BASE_URL}{path}", data=data)
             resp.raise_for_status()
@@ -1456,9 +1463,8 @@ class BilibiliAPIClient:
         items: list[dict[str, Any]] = []
         page = 1
         while len(items) < item_limit:
-            data = await self._get_json(
-                "/x/v3/fav/resource/list",
-                params={"media_id": media_id, "pn": page, "ps": effective_page_size},
+            data = await self.get_favorites_page(
+                media_id, page=page, page_size=effective_page_size
             )
             batch = _json_list(data.get("medias", []))
             if not batch:
@@ -1472,6 +1478,22 @@ class BilibiliAPIClient:
                 break
             page += 1
         return items[:item_limit]
+
+    async def get_favorites_page(
+        self, media_id: int, *, page: int, page_size: int
+    ) -> dict[str, Any]:
+        """Read one folder page including the upstream pagination evidence."""
+        return await self._get_json(
+            "/x/v3/fav/resource/list",
+            params={"media_id": media_id, "pn": page, "ps": page_size},
+        )
+
+    async def get_watch_later_page(self, *, page: int, page_size: int) -> dict[str, Any]:
+        """Read the same paginated queue used by bilibili.com/watchlater/."""
+        return await self._get_json(
+            "/x/v2/history/toview/web",
+            params={"pn": page, "ps": page_size, "viewed": 0, "key": "", "asc": 0, "need_split": 1},
+        )
 
     async def get_favorite_folders(self) -> list[FavoriteFolder]:
         """Get the authenticated user's favorite folder metadata."""

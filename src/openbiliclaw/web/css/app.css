@@ -286,7 +286,7 @@ body.chat-view-active .back-to-top {
 .content-library-head > p:last-child { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
 .content-library-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 12px;
   padding: 4px;

@@ -44,6 +44,8 @@
   <script src="/shared/agent-chat.js" defer></script>
   <script src="/shared/source-status.js" defer></script>
   <script src="/shared/custom-sources.js" defer></script>
+  <script src="/shared/bilibili-library.js" defer></script>
+  <link rel="stylesheet" href="/shared/bilibili-library.css">
   <script src="/shared/i18n.js" defer></script>
   <script src="/shared/director-client.js" defer></script>
   <link rel="stylesheet" href="/shared/jev-settings.css">
@@ -245,6 +247,7 @@
           <button id="contentLibraryWatchLaterTab" class="content-library-tab" type="button" role="tab" aria-selected="false" aria-controls="watchLaterPage" tabindex="-1"><span>稍后再看</span><span class="nav-count-badge" id="watchLaterCountBadge" hidden></span></button>
           <button id="contentLibraryFavoritesTab" class="content-library-tab" type="button" role="tab" aria-selected="false" aria-controls="favoritesPage" tabindex="-1"><span>收藏</span><span class="nav-count-badge" id="favoritesCountBadge" hidden></span></button>
           <button id="contentLibraryHistoryTab" class="content-library-tab" type="button" role="tab" aria-selected="false" aria-controls="historyPage" tabindex="-1">历史记录</button>
+          <button id="contentLibraryBilibiliTab" class="content-library-tab" type="button" role="tab" aria-selected="false" aria-controls="bilibiliLibraryPage" tabindex="-1">B 站清单</button>
         </div>
 
       <section class="saved-page content-library-panel" id="watchLaterPage" role="tabpanel" aria-labelledby="contentLibraryWatchLaterTab" hidden>
@@ -275,6 +278,7 @@
         <div class="saved-empty" id="favoritesEmpty" hidden>还没有收藏的内容，去推荐里点星标收藏吧。</div>
       </section>
 
+      <section id="bilibiliLibraryPage" class="content-library-panel" role="tabpanel" aria-labelledby="contentLibraryBilibiliTab" hidden></section>
       <section class="history-page content-library-panel" id="historyPage" role="tabpanel" aria-labelledby="contentLibraryHistoryTab" hidden>
         <div class="content-page-head history-page-head">
           <div>

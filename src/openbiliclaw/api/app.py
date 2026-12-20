@@ -8346,6 +8346,31 @@ def create_app(
             **outcome,
         }
 
+    from openbiliclaw.api.bilibili_library import create_bilibili_library_router
+
+    def _resolve_bilibili_library_connection() -> tuple[str, str | None]:
+        from openbiliclaw.bilibili.auth import resolve_runtime_cookie
+        from openbiliclaw.config import load_config
+
+        cfg = _pin_active_runtime_config(load_config())
+        return (
+            resolve_runtime_cookie(
+                data_dir=cfg.data_path,
+                configured_cookie=str(getattr(cfg.bilibili, "cookie", "") or ""),
+            ),
+            getattr(cfg.bilibili, "proxy", None) or None,
+        )
+
+    app.include_router(
+        create_bilibili_library_router(
+            snapshot_path=config.data_path / "memory" / "bilibili_library_mirror.json",
+            resolve_connection=_resolve_bilibili_library_connection,
+            get_gate=_get_auth_gate,
+            get_database=lambda: ctx.database,
+            invalidate_saved_state=lambda kind, key: _invalidate_saved_state(kind, key),
+        )
+    )
+
     @app.get("/api/bilibili/auth/status")
     async def bilibili_auth_status() -> dict[str, Any]:
         """Return Bilibili login state for the mobile native player."""

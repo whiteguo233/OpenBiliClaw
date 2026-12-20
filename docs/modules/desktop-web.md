@@ -396,3 +396,7 @@ tab 栏改为按内容宽度排布并允许横向滚动。完整契约见 [多�
 | 初始化写入阻断 | 保留服务端扁平 `detail` 文本，提示初始化进行中；发送草稿继续保留。 |
 
 共享接口 `OpenBiliClawDialogueConfirmation.contextErrorCode/contextErrorMessage` 同时识别嵌套 `detail.code/message` 与写入守卫的 `error/detail`；没有改变请求或重试策略。完成页继续使用同一份 Sponsored 表单配置。
+
+## B 站清单
+
+「内容库 → B 站清单」是与本地收藏和稍后再看分开的来源面板。首次进入不请求 B 站；点击「读取 B 站收藏夹」，勾选后手动更新。与移动 Web 共用渲染和状态提示；页面离开后清除 DOM 中的快照。错误和不完整状态不显示为清单已清空。
