@@ -2,29 +2,29 @@
   "public_key_hex": "a11ea610baa5c797c7ff2738c48d530333a30219c6988bdeba948000716893bc",
   "releases": {
     "linux-arm64": {
-      "manifest_sha256": "9b7d0583a0f19d70331ef36570f896f4b3808acc3db74e77e74ab5a658948c81",
-      "sha256": "335d87f9741eed46640c3c94ea9e4403a258d866cb03bd7d0fc44e995e6840ab",
-      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/1797f53bef457601be753909163e7281b951ccf0/obc-sponsored-runtime-linux-arm64.tar.gz"
+      "manifest_sha256": "bcad97b04ba5505d84884c068c1cc2b048bf83e29885da38ec9faacf3c8214da",
+      "sha256": "7c86a38add439836fc5325f7627105ab630b8d75a1a4a6acad5be608d5dff9d5",
+      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/aaaae5af7073ef25a3f2c37da49aa592cc68f6f1/obc-sponsored-runtime-linux-arm64.tar.gz"
     },
     "linux-x86_64": {
-      "manifest_sha256": "880c6b2efb6889c8a8f0eda722f20ad2a7e1eaab7f35abd478532bd8d92808be",
-      "sha256": "0a62e73e453ec9e161151d115be04a072b63da54077146a41d5f6390310dfc6a",
-      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/1797f53bef457601be753909163e7281b951ccf0/obc-sponsored-runtime-linux-x86_64.tar.gz"
+      "manifest_sha256": "ebd39fd443cceec4ddfc769195cdbc3d98fa06f615d27ebab5bd5d95201ddfde",
+      "sha256": "dff0f29b13b36d255146fe3c780da3b5f2b696745e7137a5c47974342b859fee",
+      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/aaaae5af7073ef25a3f2c37da49aa592cc68f6f1/obc-sponsored-runtime-linux-x86_64.tar.gz"
     },
     "macos-arm64": {
-      "manifest_sha256": "766a2a756368f21d6725b8b558f3b8bc9812fffa296073fa57adb6c77819d3c6",
-      "sha256": "8d38965b09270fee241d6e625678e1df79565193071ae2a4b5195ffe2d07c1e8",
-      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/1797f53bef457601be753909163e7281b951ccf0/obc-sponsored-runtime-macos-arm64.tar.gz"
+      "manifest_sha256": "42b34b422976218a7718f3a2f57eb64b5d0dbbb83399dc830645f2af5094e1da",
+      "sha256": "e42e30e00445baa3288546effd038433794c7a65ffb6beb0055b307c40995d9b",
+      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/aaaae5af7073ef25a3f2c37da49aa592cc68f6f1/obc-sponsored-runtime-macos-arm64.tar.gz"
     },
     "macos-x86_64": {
-      "manifest_sha256": "05196d10221d7faaa71c22467a6edb3842ed3e46d487a76b6d3d9927e70a8ab7",
-      "sha256": "45ee98cda52757d66ba08a7843ce8a568781f8158e55db9f5b59023d64900e98",
-      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/1797f53bef457601be753909163e7281b951ccf0/obc-sponsored-runtime-macos-x86_64.tar.gz"
+      "manifest_sha256": "5f75848cfe7e4b9ba1c5800f428352b82530f2c8a8e9909e7e13e84736b4f0fc",
+      "sha256": "9783181ad5b11761b42df9b1b2557fa2f382789061a06995b857e55c55fc9a2c",
+      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/aaaae5af7073ef25a3f2c37da49aa592cc68f6f1/obc-sponsored-runtime-macos-x86_64.tar.gz"
     },
     "windows-x86_64": {
-      "manifest_sha256": "00a9964f69a076b778af9f15021a44de10ac75249382cf779ea9e949ec1b8c8e",
-      "sha256": "4bb00d1d34c3e65c28532aa22bbd1d29fd26a1db5192d1c7bf46d6eab8dff273",
-      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/1797f53bef457601be753909163e7281b951ccf0/obc-sponsored-runtime-windows-x86_64.tar.gz"
+      "manifest_sha256": "3a81dc3f76b01019037ab88817a8d27ae27bb0064f880e4714f959093f844054",
+      "sha256": "35bcc15622b0c0a64e98cdaabfc82c249701417b5ef3803b1bd29e0df328f985",
+      "url": "https://raw.githubusercontent.com/whiteguo233/OpenBiliClaw/aaaae5af7073ef25a3f2c37da49aa592cc68f6f1/obc-sponsored-runtime-windows-x86_64.tar.gz"
     }
   },
   "schema_version": 1
