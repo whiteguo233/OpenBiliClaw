@@ -1,7 +1,7 @@
 /**
  * OpenBiliClaw — Bilibili content script entry (isolated world).
  *
- * Injected into bilibili.com pages. Two responsibilities:
+ * Injected into bilibili.com pages. Responsibilities:
  *
  *   1. Wire the generic collector kernel to the bilibili adapter
  *      (`startCollector`) for navigation / click / search / scroll context.
@@ -10,6 +10,7 @@
  *      (`source: "obc-bili-interact"`) and forward each captured danmaku /
  *      comment / action as a unified BEHAVIOR_EVENT to the service worker →
  *      backend.
+ *   3. Mount the opt-in recommendation entry on ordinary home/video pages.
  *
  * The MAIN-world tap (`dist/main/bili-interact-tap.js`) runs at
  * document_start in `world: MAIN` (see manifest.json) and observes the user's
@@ -17,6 +18,7 @@
  * page's requests.
  */
 
+import { installBiliPageEntry, isBiliPageEntryClick } from "./bili/page-entry.ts";
 import { bilibiliAdapter } from "../shared/platforms/bilibili.ts";
 import { shouldStartPassiveCollector } from "./native-save/task-mode.ts";
 import type { BehaviorEvent } from "../shared/types.js";
@@ -110,8 +112,9 @@ function sendEvent(event: BehaviorEvent): void {
 if (typeof window !== "undefined" && typeof chrome !== "undefined") {
   void shouldStartPassiveCollector().then((shouldStart) => {
     if (!shouldStart) return;
+    installBiliPageEntry();
     void import("./kernel.js").then(({ startCollector }) => {
-      startCollector(bilibiliAdapter);
+      startCollector(bilibiliAdapter, { ignoreClick: isBiliPageEntryClick });
     });
   });
   void import("./bili/task-executor.js").then(({ installBiliMessageListener }) => {

@@ -112,6 +112,27 @@ async function notarizeAndStaple(archivePath, staplePath) {
   await stapleNotarizationTicket(staplePath);
 }
 
+/** Reject validly signed but unregistrable/debuggable Safari bundles. */
+export function assertSafariSigningEntitlements(entitlements, bundleName) {
+  if (entitlements["com.apple.security.app-sandbox"] !== true) {
+    throw new Error(`${bundleName} is missing the required App Sandbox entitlement`);
+  }
+  if (entitlements["com.apple.security.get-task-allow"] === true) {
+    throw new Error(`${bundleName} unexpectedly allows debugger attachment`);
+  }
+}
+
+function verifySafariBundleEntitlements(bundlePath) {
+  const plist = execFileSync("codesign", ["-d", "--entitlements", ":-", bundlePath], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const entitlements = plist.length ? JSON.parse(execFileSync(
+    "plutil", ["-convert", "json", "-o", "-", "--", "-"],
+    { input: plist, encoding: "utf8" },
+  )) : {};
+  assertSafariSigningEntitlements(entitlements, bundlePath);
+}
+
 async function packageSafari() {
   if (!["dmg", "zip"].includes(format)) {
     throw new Error("--format must be dmg or zip");
@@ -193,8 +214,10 @@ async function packageSafari() {
     `CODE_SIGN_IDENTITY=${signIdentity}`,
     "CODE_SIGNING_REQUIRED=YES",
     "CODE_SIGNING_ALLOWED=YES",
-    // Xcode build (unlike archive/export) can otherwise inject debugging access.
+    // Disabling injected debugging access also removes the converter's App
+    // Sandbox settings. Explicit per-target files restore only its intended rights.
     "CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO",
+    `CODE_SIGN_ENTITLEMENTS=${resolve(root, "scripts", "safari-signing", "$(PRODUCT_NAME).entitlements")}`,
     "ENABLE_HARDENED_RUNTIME=YES",
   ];
   if (teamId) {
@@ -221,6 +244,10 @@ async function packageSafari() {
   execFileSync("codesign", ["--verify", "--deep", "--strict", appPath], {
     stdio: "inherit",
   });
+  verifySafariBundleEntitlements(appPath);
+  verifySafariBundleEntitlements(resolve(
+    appPath, "Contents", "PlugIns", "OpenBiliClaw Extension.appex",
+  ));
 
   // --- 4. Notarize + staple ----------------------------------------------
   if (notarize) {

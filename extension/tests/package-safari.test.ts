@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { makeSafariArtifactName, stapleNotarizationTicket } from "../scripts/package-safari.mjs";
+import { assertSafariSigningEntitlements, makeSafariArtifactName, stapleNotarizationTicket } from "../scripts/package-safari.mjs";
 
 test("Safari package name normalizes plain and tag-shaped versions", () => {
   assert.equal(
@@ -83,4 +83,14 @@ test("Safari retries a bounded ticket command timeout", async () => {
     warn: () => {},
   });
   assert.equal(calls, 3);
+});
+
+
+test("Safari signing rejects absent sandbox and injected debug rights", () => {
+  const sandbox = { "com.apple.security.app-sandbox": true };
+  assert.doesNotThrow(() => assertSafariSigningEntitlements(sandbox, "host.app"));
+  assert.throws(() => assertSafariSigningEntitlements({}, "extension.appex"), /App Sandbox/);
+  assert.throws(() => assertSafariSigningEntitlements(
+    { ...sandbox, "com.apple.security.get-task-allow": true }, "extension.appex",
+  ), /debugger attachment/);
 });

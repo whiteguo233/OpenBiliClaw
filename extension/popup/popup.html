@@ -8817,6 +8817,15 @@
           <p class="settings-probe-status" id="cfgTailnetStatus" aria-live="polite">读取 Tailnet 状态中…</p>
           <p class="settings-note">凭据只在运行后端的电脑上以私有文件暂存到下次完整重启（POSIX 权限 0600），交给 helper 后立即删除，不会写进 config.toml 或回传插件。</p>
         </div>
+        <div class="settings-field">
+          <div class="settings-field-row">
+            <input id="cfgBiliPageEntry" type="checkbox" data-settings-ignore-dirty
+                   aria-describedby="cfgBiliPageEntryHint" disabled>
+            <label for="cfgBiliPageEntry">在 B 站网页显示 OpenBiliClaw 推荐入口</label>
+          </div>
+          <p class="settings-hint" id="cfgBiliPageEntryHint">默认关闭，只在此浏览器生效，改动立即保存。B 站首页和视频页上的入口会在新标签页打开已配置的 OpenBiliClaw，不修改 B 站推荐。</p>
+          <p id="cfgBiliPageEntryStatus" class="settings-probe-status" aria-live="polite"></p>
+        </div>
         <div class="settings-field" id="savedSyncControlField">
           <label>保存与平台同步</label>
           <div class="settings-field-row">
@@ -9418,6 +9427,7 @@
 <script src="shared/sponsored-settings.js"></script>
   <script src="shared/jev-settings.js"></script>
   <script src="shared/agent-chat.js"></script>
+  <script src="bili-page-entry-setting.js"></script>
   <script type="module" src="popup.js"></script>
   <script type="module" src="popup-fish.js"></script>
 </body>
