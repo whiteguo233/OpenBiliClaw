@@ -4609,6 +4609,28 @@ ${savedCardFeedbackBarHtml(listKind)}
       return String(contentUrl({ ...item, bvid: item.content_id }) || "").trim();
     }
 
+    const historyLikesPending = new Set();
+
+    async function likeContentHistoryItem(index) {
+      const item = contentHistoryState.clicked.items[index];
+      const id = item?.recommendation_id;
+      if (!item?.can_like || item.liked || !Number.isSafeInteger(id) || id <= 0 || historyLikesPending.has(id)) return;
+      const token = contentHistoryFocusToken({ category: "clicked", itemKey: item.item_key, action: "like" });
+      historyLikesPending.add(id);
+      renderContentHistory();
+      try {
+        await submitFeedback({ id }, "like");
+        for (const row of contentHistoryState.clicked.items) if (row.recommendation_id === id) row.liked = true;
+        showToast("已点赞");
+      } catch {
+        showToast("点赞未确认，请刷新后重试");
+      } finally {
+        historyLikesPending.delete(id);
+        renderContentHistory();
+        restoreContentHistoryFocus(token);
+      }
+    }
+
     function contentHistoryCardHtml(item, category, index) {
       const title = String(item.title || item.body_text || "这条内容暂时没有标题").trim();
       const cover = imageProxyUrl(item.cover_url);
@@ -4636,6 +4658,7 @@ ${savedCardFeedbackBarHtml(listKind)}
             </span>
           </button>
           ${contextsHtml}
+          ${category === "clicked" && item.can_like === true ? `<button class="pill-btn" type="button" data-history-like="${index}" aria-label="在 OpenBiliClaw 点赞：${escapeHtml(title)}"${item.liked || historyLikesPending.has(item.recommendation_id) ? " disabled" : ""}>${item.liked ? "已点赞" : historyLikesPending.has(item.recommendation_id) ? "提交中…" : "点赞"}</button>` : ""}
         </article>`;
     }
 
@@ -4724,7 +4747,8 @@ ${savedCardFeedbackBarHtml(listKind)}
         ));
       }
       if (card && !target) {
-        target = card.querySelector("[data-history-restore]:not(:disabled):not([aria-disabled='true'])")
+        target = card.querySelector("[data-history-like]:not(:disabled)")
+          || card.querySelector("[data-history-restore]:not(:disabled):not([aria-disabled='true'])")
           || card.querySelector("[data-history-open]:not(:disabled)");
       }
       if (!target && token.action) {
@@ -4768,6 +4792,9 @@ ${savedCardFeedbackBarHtml(listKind)}
     }
 
     function bindContentHistoryCards() {
+      document.querySelectorAll("#historySections [data-history-like]").forEach((button) => {
+        button.addEventListener("click", () => void likeContentHistoryItem(Number(button.dataset.historyLike)));
+      });
       document.querySelectorAll("#historySections .history-card-media img").forEach((image) => {
         image.addEventListener("error", () => {
           const media = image.closest(".history-card-media");

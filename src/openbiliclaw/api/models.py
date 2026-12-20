@@ -348,6 +348,8 @@ class ContentHistoryItemOut(BaseModel):
     cover_url: str = ""
     body_text: str = ""
     recommendation_id: int | None = None
+    can_like: bool = False
+    liked: bool = False
     occurred_at: str = ""
     context: str = ""
     restored: bool = False
