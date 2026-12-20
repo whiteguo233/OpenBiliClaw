@@ -20,6 +20,10 @@ test("mobile content library keeps canonical and legacy routes without duplicate
   assert.match(app, /e\.key === "Home"/);
   assert.match(app, /e\.key === "End"/);
 
+  const libraryTabs = library.match(/const TABS = \[[\s\S]*?\n\];/)?.[0] ?? "";
+  assert.deepEqual([...libraryTabs.matchAll(/id: "([^"]+)", slug: "([^"]+)"/g)].map(([, id, slug]) => [id, slug]), [
+    ["watchLater", "watch-later"], ["favorites", "favorites"], ["history", "history"], ["bilibili", "bilibili"],
+  ]);
   assert.match(library, /role="tablist"/);
   assert.match(library, /role="tabpanel"/);
   assert.match(library, /aria-selected/);
@@ -40,6 +44,7 @@ test("desktop content library supports canonical hash history and legacy aliases
   assert.match(html, /id="contentLibraryWatchLaterTab"[^>]*role="tab"/);
   assert.match(html, /id="contentLibraryFavoritesTab"[^>]*role="tab"/);
   assert.match(html, /id="contentLibraryHistoryTab"[^>]*role="tab"/);
+  assert.match(html, /id="contentLibraryBilibiliTab"[^>]*role="tab"/);
   assert.match(app, /#library\/\$\{desktopContentLibrarySlug\(desktopContentLibraryTab\)\}/);
   assert.match(app, /\["watchLater", "watch-later", "watch_later", "favorites", "favorite", "history"\]/);
   assert.match(app, /window\.addEventListener\("hashchange"/);
