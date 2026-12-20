@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpenBiliClaw · B 站推荐入口</title>
+</head>
+<body>
+  <main>
+    <h1>OpenBiliClaw · B 站推荐入口</h1>
+    <label>
+      <input id="cfgBiliPageEntry" type="checkbox" aria-describedby="cfgBiliPageEntryHint" disabled>
+      在 B 站网页显示 OpenBiliClaw 推荐入口
+    </label>
+    <p id="cfgBiliPageEntryHint">默认关闭，只在此浏览器生效。改动立即保存，不需要连接后端。</p>
+    <p id="cfgBiliPageEntryStatus" role="status" aria-live="polite"></p>
+  </main>
+  <script src="bili-page-entry-setting.js"></script>
+</body>
+</html>

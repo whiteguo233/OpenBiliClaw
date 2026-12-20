@@ -51,9 +51,9 @@ test("destination is only the configured Web path, and invalid endpoints fail cl
 });
 
 test("popup uses the shared storage key and has no pre-checked opt-in", () => {
-  const js = readFileSync(new URL("../popup/popup.js", import.meta.url), "utf8");
+  const js = readFileSync(new URL("../popup/bili-page-entry-setting.js", import.meta.url), "utf8");
   const html = readFileSync(new URL("../popup/popup.html", import.meta.url), "utf8");
-  assert.ok(js.includes(`const BILI_PAGE_ENTRY_KEY = "${BILI_PAGE_ENTRY_KEY}"`));
+  assert.ok(js.includes(`const key = "${BILI_PAGE_ENTRY_KEY}"`));
   const input = html.match(/<input id="cfgBiliPageEntry"[^>]*>/)?.[0];
   assert.ok(input && input.includes("data-settings-ignore-dirty") && input.includes("disabled"));
   assert.ok(!input?.includes("checked"));

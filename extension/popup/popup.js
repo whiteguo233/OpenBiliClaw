@@ -4047,47 +4047,6 @@ function closeMobileQrPanel() {
   closePopupOverlay(elements.mobileQrOverlay);
 }
 
-// Must match BILI_PAGE_ENTRY_KEY in shared/bili-page-entry.ts.
-const BILI_PAGE_ENTRY_KEY = "bili_page_recommendation_entry";
-
-function bindBiliPageEntrySetting() {
-  const input = document.getElementById("cfgBiliPageEntry");
-  const status = document.getElementById("cfgBiliPageEntryStatus");
-  const local = globalThis.chrome?.storage?.local;
-  if (!(input instanceof HTMLInputElement) || !status || !local) return;
-
-  let saved = false;
-  local.get(BILI_PAGE_ENTRY_KEY, (values) => {
-    if (chrome.runtime.lastError) {
-      status.textContent = "无法读取本浏览器的入口设置。";
-      return;
-    }
-    saved = values?.[BILI_PAGE_ENTRY_KEY] === true;
-    input.checked = saved;
-    input.disabled = false;
-  });
-  chrome.storage.onChanged.addListener((changes, area) => {
-    const change = changes[BILI_PAGE_ENTRY_KEY];
-    if (area !== "local" || !change) return;
-    saved = change.newValue === true;
-    input.checked = saved;
-  });
-  input.addEventListener("change", () => {
-    const enabled = input.checked;
-    input.disabled = true;
-    local.set({ [BILI_PAGE_ENTRY_KEY]: enabled }, () => {
-      if (chrome.runtime.lastError) {
-        input.checked = saved;
-        status.textContent = "没能保存入口设置，请重试。";
-      } else {
-        saved = enabled;
-        status.textContent = enabled ? "已开启 B 站推荐入口。" : "已关闭 B 站推荐入口。";
-      }
-      input.disabled = false;
-    });
-  });
-}
-
 function bindOpenWeb() {
   if (elements.openWebButton instanceof HTMLElement) {
     elements.openWebButton.addEventListener("click", async () => {
@@ -13438,7 +13397,6 @@ async function initializePopup() {
   bindChat();
   bindDialogueConfirmations();
   bindOpenWeb();
-  bindBiliPageEntrySetting();
   bindMobileQr();
   bindSettings();
   bindStarButton();
