@@ -31,6 +31,7 @@ from .research_scope import (
     split_platform_exclusions,
     supplemental_search_forbidden,
 )
+from .research_screening import ResearchScreening
 from .tool_text import explicit_tool_requests
 from .tools.product_offers import transaction_page
 from .tools.registry import ToolRegistry, ToolResult, archived_platforms
@@ -210,6 +211,7 @@ class ResearchTurn:
                 self.instructions += "\n只能用指定的来源，禁止全网搜索或引用其他来源。"
         scoped, _ = split_platform_exclusions(request)
         direction = search_directions(scoped)
+        self.screening = ResearchScreening(scoped)
         if self.sources.no_web:
             self.instructions += "\n不得访问网页或抓取链接；只能处理用户已经提供的文字。"
             registry = registry.subset(set())
@@ -384,6 +386,14 @@ class ResearchTurn:
             and not self.followups.enumerate
             and (
                 self.multiple
+                or (
+                    self.screening.active
+                    and bool(
+                        self.platforms
+                        or deep
+                        or re.search(r"搜索|检索|查找|search", direction, re.I)
+                    )
+                )
                 or bool(self._single_query)
                 or deep
                 or wants_original
@@ -879,6 +889,21 @@ class ResearchTurn:
             raw_page = None
         page = raw_page if isinstance(raw_page, dict) else {}
         self.channels.observe(name, args, result, page)
+        if result.ok and self.screening.active and not self.purchase and not self.sources.local:
+            if name == "search_platform_content":
+                platform = str(args.get("platform") or "")
+                items = page.get("items")
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and self.sources.allows_url(
+                            str(item.get("url") or "")
+                        ):
+                            self.screening.record(platform, item)
+            elif name == "read_content" and not (args.get("scope") or args.get("item_key")):
+                url = str(page.get("url") or "")
+                platform = infer_source_platform_from_url(url)
+                if platform and self.sources.allows_url(url) and url == args.get("url"):
+                    self.screening.record(platform, page, detail=True)
         if self._literal_query and name == "search_platform_content":
             platform_name = str(args.get("platform", ""))
             rows = page.get("items", page.get("results"))
@@ -1288,6 +1313,8 @@ class ResearchTurn:
             if restrictions := self.channels.notes():
                 answer += "\n\n检索范围与限制：" + restrictions + "。"
             return answer
+        if report := self.screening.report():
+            return report + "\n\n资料范围：" + self._gap()
         notes = self._snapshot_notes()
         default = "本轮未能完成原文核对。" if self._minimum == 1 else "本轮未能完成可靠对比。"
         lines = [*notes.values()] if notes else [explanation or default]
@@ -1377,6 +1404,12 @@ class ResearchTurn:
             + "\n".join(lines)
         )
 
+    def screening_answer(self) -> str:
+        if not (report := self.screening.report()):
+            return ""
+        gap = self.channels.notes()
+        return report + ("\n\n检索范围与限制：" + gap if gap else "")
+
     def finish(self, text: str) -> tuple[str, str]:
         """Return either a checked answer or a bounded request for additional work."""
         if p := self.purchase:
@@ -1388,6 +1421,8 @@ class ResearchTurn:
                     "网页不可读时换一个允许的来源；遵守原问题的来源限制。"
                 )
             return self.partial(), ""
+        if report := self.screening_answer():
+            return report, ""
         if self._missing_thresholds() and self.synthesis_only:
             return self.partial(), ""
         eligible = self._originals()

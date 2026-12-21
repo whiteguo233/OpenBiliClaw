@@ -29,6 +29,7 @@ class Document:
     expand: Callable[[], Awaitable[str]] | None = field(default=None, repr=False, compare=False)
     track: CaptionTrack | None = field(default=None, repr=False, kw_only=True)
     complete: bool = field(default=False, kw_only=True)
+    signals: dict[str, object] = field(default_factory=dict, repr=False, kw_only=True)
 
 
 documents: ContextVar[dict[str, Document] | None] = ContextVar("research_documents", default=None)

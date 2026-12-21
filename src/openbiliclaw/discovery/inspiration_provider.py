@@ -23,6 +23,7 @@ from openbiliclaw.discovery.inspiration_backends import (
     normalize_inspiration_search_backends,
 )
 from openbiliclaw.proc import no_window_kwargs
+from openbiliclaw.sources.research_signals import content_engagement, engagement
 
 
 def _overseas_routing_kwargs(transport: httpx.AsyncBaseTransport | None) -> dict[str, Any]:
@@ -1197,7 +1198,15 @@ class BilibiliPlatformSearchBackend:
                         _first_text(row.get("author"), row.get("up_name"), row.get("typename")),
                     ]
                 )
-                previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
+                previews.append(
+                    ExaPreviewItem(
+                        title=title,
+                        url=url,
+                        highlights=tuple(highlights),
+                        engagement=engagement("bilibili", row),
+                        promotion_text=_clean_title(row.get("description") or row.get("desc")),
+                    )
+                )
             if len(previews) >= total:
                 break
         return _dedupe_previews(previews, limit=total)
@@ -1236,7 +1245,15 @@ class YoutubePlatformSearchBackend:
             )
             description = _youtube_text(row.get("descriptionSnippet") or row.get("description"))
             highlights = _clean_highlights([description, channel])
-            previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
+            previews.append(
+                ExaPreviewItem(
+                    title=title,
+                    url=url,
+                    highlights=tuple(highlights),
+                    engagement=engagement("youtube", row),
+                    promotion_text=description,
+                )
+            )
         return _dedupe_previews(previews, limit=max(1, int(limit)))
 
 
@@ -1362,7 +1379,15 @@ def reddit_search_previews(rows: list[dict[str, Any]], *, limit: int) -> list[Ex
         highlights = _clean_highlights(
             [_clean_title(body), subreddit, _first_text(row.get("author"))]
         )
-        previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
+        previews.append(
+            ExaPreviewItem(
+                title=title,
+                url=url,
+                highlights=tuple(highlights),
+                engagement=engagement("reddit", row),
+                promotion_text=body,
+            )
+        )
     return _dedupe_previews(previews, limit=limit)
 
 
@@ -1399,7 +1424,17 @@ def _tiktok_preview(item: Any) -> ExaPreviewItem | None:
         author = _first_text(getattr(item, "author_name", ""), getattr(item, "up_name", ""))
     if not title or not url:
         return None
-    return ExaPreviewItem(title=title, url=url, highlights=tuple(_clean_highlights([author])))
+    return ExaPreviewItem(
+        title=title,
+        url=url,
+        highlights=tuple(_clean_highlights([author])),
+        engagement=engagement("tiktok", item)
+        if isinstance(item, dict)
+        else content_engagement(item),
+        promotion_text=_first_text(item.get("description"))
+        if isinstance(item, dict)
+        else _first_text(getattr(item, "description", "")),
+    )
 
 
 class TiktokPlatformSearchBackend:
@@ -1563,7 +1598,15 @@ class V2EXPlatformSearchBackend:
                     _first_text(member.get("username"), row.get("author_name")),
                 ]
             )
-            previews.append(ExaPreviewItem(title=title, url=url, highlights=tuple(highlights)))
+            previews.append(
+                ExaPreviewItem(
+                    title=title,
+                    url=url,
+                    highlights=tuple(highlights),
+                    engagement=engagement("v2ex", row),
+                    promotion_text=_first_text(row.get("content")),
+                )
+            )
         return _dedupe_previews(previews, limit=max(1, int(limit)))
 
 
@@ -1614,6 +1657,8 @@ class WeiboPlatformSearchBackend:
                 ExaPreviewItem(
                     title=_clean_title(content.title),
                     url=content.content_url,
+                    engagement=engagement("weibo", row),
+                    promotion_text=content.body_text,
                     highlights=tuple(_clean_highlights([content.body_text, content.author_name])),
                 )
             )
@@ -1826,6 +1871,8 @@ def _douyin_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
     return ExaPreviewItem(
         title=_clean_title(title),
         url=url,
+        engagement=engagement("douyin", row.get("statistics"), row),
+        promotion_text=_first_text(row.get("desc")),
         highlights=tuple(_clean_highlights([author, _statistics_highlight(row.get("statistics"))])),
     )
 
@@ -1854,6 +1901,8 @@ def _xhs_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
     return ExaPreviewItem(
         title=_clean_title(title),
         url=url,
+        engagement=engagement("xiaohongshu", row.get("interact_info"), row),
+        promotion_text=desc,
         highlights=tuple(_clean_highlights([desc, author])),
     )
 
@@ -1871,6 +1920,8 @@ def _zhihu_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
     return ExaPreviewItem(
         title=_clean_title(title),
         url=url,
+        engagement=engagement("zhihu", row),
+        promotion_text=summary,
         highlights=tuple(_clean_highlights([summary, author])),
     )
 
@@ -1917,6 +1968,8 @@ def _x_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
     return ExaPreviewItem(
         title=_clean_title(title),
         url=url,
+        engagement=engagement("twitter", row.get("metrics"), row),
+        promotion_text=article_text or raw_text,
         highlights=tuple(
             _clean_highlights(
                 [

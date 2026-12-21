@@ -10,11 +10,13 @@ from urllib.parse import urlsplit
 
 from openbiliclaw.sources.platforms import normalize_source_platform
 from openbiliclaw.sources.research_documents import Document, documents, open_document, remember
+from openbiliclaw.sources.research_signals import engagement, promotion
 from openbiliclaw.storage.content_research import find_content
 
 from ..research_channels import issue_label
+from ..research_screening import ResearchScreening
 from .common import clamp_int, require_component, short
-from .registry import Tool, archived_platforms
+from .registry import Tool, archived_platforms, tool_user_message
 from .research_readers import read_work
 from .web_reading import MAX_CONTENT_CHARS, fetch_public_webpage, fetch_subtitle_track
 
@@ -199,15 +201,22 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
                 reverse=True,
             )
         )
-    items = [
-        {
+    screening = ResearchScreening(tool_user_message.get()).active
+    items: list[dict[str, Any]] = []
+    for item in candidates[:limit]:
+        if not item.url.startswith(("https://", "http://")):
+            continue
+        row: dict[str, Any] = {
             "url": item.url,
             "title": short(item.title, 150),
             "snippet": short(" ".join(item.highlights), 180),
         }
-        for item in candidates[:limit]
-        if item.url.startswith(("https://", "http://"))
-    ]
+        if screening:
+            row["research_signals"] = {
+                "engagement": item.engagement or {},
+                "promotion": promotion(item.promotion_text, "平台检索片段", allow_disclosure=False),
+            }
+        items.append(row)
     result = {
         "platform": platform,
         "query": search_query,
@@ -245,6 +254,8 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         )
     while len(_json(result)) > _budget(ctx) and items:
         if len(items) == 1:
+            if items[0].pop("research_signals", None) is not None:
+                continue
             raise ValueError("原文链接超过工具结果上限，请缩小查询或提高工具结果上限")
         items.pop()
         result["scope_complete"] = False
@@ -344,13 +355,16 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     if doc is None:
         doc = await read_work(ctx, url, parsed, fetch_subtitle_track)
         if doc is None:
-            original = await _platform_document(ctx, parsed.hostname or "", parsed.path)
-            if original:
-                doc = Document(*original)
+            doc = await _platform_document(ctx, parsed.hostname or "", parsed.path)
         if doc:
             # A cursor belongs to this snapshot, not to a freshly fetched version.
             remember(url, doc)
     if doc:
+        signals = {}
+        if offset == 0 and ResearchScreening(tool_user_message.get()).active:
+            signals = dict(doc.signals)
+            if doc.material == "body" and doc.provenance in {"平台原帖字段", "平台展开的原帖正文"}:
+                signals["promotion"] = promotion(doc.text, "平台原帖", allow_disclosure=True)
         return _passage(
             {
                 "url": url,
@@ -359,6 +373,7 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
                 "gap": doc.gap,
                 "provenance": doc.provenance,
                 "language": doc.language,
+                **({"research_signals": signals} if signals else {}),
             },
             doc.text[offset : offset + chars],
             offset,
@@ -392,26 +407,33 @@ async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     )
 
 
-async def _platform_document(
-    ctx: AgentToolContext, host: str, path: str
-) -> tuple[str, str, str] | None:
+async def _platform_document(ctx: AgentToolContext, host: str, path: str) -> Document | None:
     """Resolve known public work URLs via their configured platform connection."""
     if host in {"www.tiktok.com", "tiktok.com"}:
         from .tiktok_reading import tiktok_document
 
-        return await tiktok_document(path)
+        result = await tiktok_document(path)
+        return Document(*result) if result else None
     if host == "github.com" and ctx.research_github:
         repo = re.fullmatch(r"/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?", path)
         if repo:
             text = await ctx.research_github.get_public_readme(repo[1], repo[2])
-            return f"{repo[1]}/{repo[2]}", text, "readme"
+            return Document(f"{repo[1]}/{repo[2]}", text, "readme")
     if host in {"v2ex.com", "www.v2ex.com"} and ctx.research_v2ex:
         topic = re.fullmatch(r"/t/([0-9]+)/?", path)
         if topic:
             row = await ctx.research_v2ex.get_topic(topic[1])
             title = str(row.get("title") or "")
             text = str(row.get("content") or "").strip()
-            return title, text or title, "body" if text else "title"
+            return Document(
+                title,
+                text or title,
+                "body" if text else "title",
+                signals={
+                    "engagement": engagement("v2ex", row),
+                    "promotion": promotion(text, "平台原帖", allow_disclosure=True),
+                },
+            )
     return None
 
 

@@ -955,6 +955,12 @@
   }
 
   function researchCardsMarkup(turn, { refine = false } = {}) {
+    const events = agentEventsFromTurn(turn);
+    const screening = events.find(event => event?.type === "final" &&
+      Array.isArray(event.research_screened_urls));
+    const visible = screening ? new Set(screening.research_screened_urls.map(value => {
+      try { return new URL(value).href; } catch { return ""; }
+    })) : null;
     const cards = new Map();
     const blocked = new Set();
     const labels = { body: "已读正文", web_text: "已读网页", readme: "已读 README",
@@ -964,10 +970,11 @@
       let url;
       try { url = new URL(item.url); } catch { return; }
       if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
+      if (visible && !visible.has(url.href)) return;
       if (!replace && cards.has(url.href)) return;
       cards.set(url.href, { title: String(item.title || url.hostname).slice(0, 160), kind });
     }
-    for (const event of agentEventsFromTurn(turn)) {
+    for (const event of events) {
       if (event?.type !== "tool_result") continue;
       const name = String(event.tool_name || "");
       if (!researchRead.has(name) && !researchSearch.has(name)) continue;

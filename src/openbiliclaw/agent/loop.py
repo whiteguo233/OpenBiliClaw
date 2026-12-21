@@ -159,6 +159,7 @@ class AgentEvent:
     impact: str = ""
     caption_track: dict[str, object] | None = None
     research_incomplete: bool = False
+    research_screened_urls: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for SSE / JSON transport (M2 wires this into /api/chat)."""
@@ -175,6 +176,8 @@ class AgentEvent:
             data["approval_id"] = self.approval_id
         if self.impact:
             data["impact"] = self.impact
+        if self.research_screened_urls is not None:
+            data["research_screened_urls"] = self.research_screened_urls
         if self.research_incomplete:
             data["research_incomplete"] = True
         if self.type == "tool_result":
@@ -350,6 +353,16 @@ class AgentLoop:
                 ]
                 text = ""
                 reasoning = ""
+            elif not required_tools and (screened := research.screening_answer()):
+                # Observations and user filters are enough; no synthesis call
+                # can improve their factual content or overwrite the evidence.
+                yield AgentEvent(
+                    type="final",
+                    step=step,
+                    text=screened,
+                    research_screened_urls=research.screening.filtered_urls(),
+                )
+                return
             elif not required_tools and research.incomplete_fixed_plan:
                 yield AgentEvent(
                     type="final", step=step, text=research.partial(), research_incomplete=True
@@ -666,6 +679,7 @@ class AgentLoop:
                 step=self._max_steps,
                 text=research.partial(),
                 research_incomplete=True,
+                research_screened_urls=research.screening.filtered_urls(),
             )
             return
         try:

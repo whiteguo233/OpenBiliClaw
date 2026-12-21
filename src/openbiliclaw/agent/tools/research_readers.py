@@ -13,6 +13,7 @@ import httpx
 from openbiliclaw.bilibili.api import SubtitleLoginRequiredError
 from openbiliclaw.sources.link_ingest import extract_urls
 from openbiliclaw.sources.research_documents import Document
+from openbiliclaw.sources.research_signals import engagement, promotion
 
 from .common import require_component
 from .registry import tool_user_message
@@ -42,6 +43,12 @@ async def _bilibili(
     client: Any, url: str, bvid: str, part: int, fetch: Callable[[str], Awaitable[CaptionTrack]]
 ) -> Document:
     view = await client.get_video_view_data(bvid)
+    description = str(view.get("desc") or "").strip()
+    stats = view.get("stat")
+    signals = {
+        "engagement": engagement("bilibili", stats),
+        "promotion": promotion(description, "作品简介", allow_disclosure=True),
+    }
     pages = view.get("pages") or [{"cid": view.get("cid")}]
     if not 1 <= part <= len(pages):
         raise ValueError("视频分集不存在")
@@ -77,6 +84,7 @@ async def _bilibili(
                         language=language,
                         track=subtitles,
                         complete=True,
+                        signals=signals,
                     )
     except SubtitleLoginRequiredError:
         gap = "播放器要求登录才能读取该分集字幕"
@@ -96,12 +104,17 @@ async def _bilibili(
         )
         preview = await transcribe_preview(bvid, cid, title, extended=extended, start=start)
         if preview:
-            return replace(preview, gap=gap + "。" + preview.gap)
+            return replace(preview, gap=gap + "。" + preview.gap, signals=signals)
         gap += "，本机未能生成音频转写"
-    description = str(view.get("desc") or "").strip()
-    stats = view.get("stat") or {}
+    stats = stats if isinstance(stats, dict) else {}
     facts = []
-    for key, label in (("view", "播放"), ("like", "点赞"), ("favorite", "收藏"), ("reply", "评论")):
+    for key, label in (
+        ("view", "播放"),
+        ("like", "点赞"),
+        ("coin", "投币"),
+        ("favorite", "收藏"),
+        ("reply", "评论"),
+    ):
         value = stats.get(key)
         if type(value) is int and value >= 0:
             facts.append(f"{label} {value}")
@@ -111,8 +124,14 @@ async def _bilibili(
             lines.append(f"第 {part} 分集时长 {duration} 秒")
         if description:
             lines.append("简介\n" + description)
-        return Document(title, "\n".join(lines), "catalog", "B 站作品数据", gap)
-    return Document(title, description or title, "description" if description else "title", gap=gap)
+        return Document(title, "\n".join(lines), "catalog", "B 站作品数据", gap, signals=signals)
+    return Document(
+        title,
+        description or title,
+        "description" if description else "title",
+        gap=gap,
+        signals=signals,
+    )
 
 
 async def _bangumi(client: Any, subject_id: int) -> Document:

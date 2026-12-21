@@ -1,0 +1,300 @@
+"""#282: honest source data and deterministic filters in the native chat loop."""
+
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from openbiliclaw.agent.loop import AgentLoop
+from openbiliclaw.agent.research_screening import ResearchScreening
+from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+from openbiliclaw.discovery.inspiration_provider import BilibiliPlatformSearchBackend
+from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.sources.research_signals import count, engagement, promotion
+
+A = "https://www.bilibili.com/video/BV1234567890"
+B = "https://www.bilibili.com/video/BV1234567891"
+C = "https://www.bilibili.com/video/BV1234567892"
+QUESTION = "深度研究：仅在B站搜索「剪辑教程」，显示互动量，按播放量排序并标注疑似软广"
+
+
+@pytest.mark.parametrize("value", [True, None, "-1", "2.5W", "1.2K views", "hidden", {}])
+def test_unavailable_counts_never_become_zero(value):
+    assert count(value) is None
+
+
+def test_native_counts_preserve_zero_and_do_not_equate_platform_semantics():
+    assert engagement("bilibili", {"play": "1,234", "like": 0, "video_review": 23}) == {
+        "views": 1234,
+        "likes": 0,
+        "danmaku": 23,
+    }
+    assert engagement("youtube", {"viewCountText": {"runs": [{"text": "1,234 views"}]}}) == {
+        "views": 1234
+    }
+    assert engagement("reddit", {"score": -2, "num_comments": 0, "ups": 6}) == {
+        "score": -2,
+        "comments": 0,
+    }
+    assert engagement("zhihu", {"voteup_count": 7}) == {"upvotes": 7}
+    # Existing browser transport aliases follows and answer counts onto
+    # favorites/comments. Do not reuse those ambiguous counts in research.
+    assert engagement(
+        "zhihu_extension", {"voteup": 0, "favorite_count": 15, "comment_count": 2}
+    ) == {"upvotes": 0}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "本视频不是品牌赞助。",
+        "如何用优惠码 AB123 判断广告？",
+        "「本期视频由甲厂赞助」是虚构案例。",
+        "不要使用优惠码 CLEAR20。",
+        "评论区有人留言：使用优惠码 CLEAR20。",
+        "一位读者说：使用优惠码 CLEAR20。",
+        "我看到一句广告‘优惠’，它是「使用优惠码 CLEAR20」。",
+        "平台广告规则要求披露：本期视频由某品牌赞助。",
+        'An article about ad policy cites "Use my code EXAMPLE".',
+        "普通测评：点赞一百万，自费购买。",
+    ],
+)
+def test_promotion_does_not_infer_authenticity_or_ads_from_unrelated_language(text):
+    assert promotion(text, "作品简介", allow_disclosure=True) == {}
+
+
+def test_promotion_requires_authored_evidence_for_explicit_disclosure():
+    description = "本期视频由样例品牌独家赞助。欢迎观看。"
+    assert promotion(description, "平台检索片段", allow_disclosure=False) == {}
+    mark = promotion(description, "作品简介", allow_disclosure=True)
+    assert mark == {
+        "status": "disclosed",
+        "quote": "本期视频由样例品牌独家赞助",
+        "source": "作品简介",
+    }
+    assert promotion("使用优惠码 TEST20 下单。", "平台检索片段", allow_disclosure=False) == {
+        "status": "possible",
+        "quote": "使用优惠码 TEST20",
+        "source": "平台检索片段",
+    }
+
+
+def test_only_observed_candidates_participate_and_urls_are_bound_to_platform():
+    screen = ResearchScreening("播放至少1万，只看疑似软广，按播放量升序")
+    good = {
+        "engagement": {"views": 10_000},
+        "promotion": {"status": "possible", "quote": "使用优惠码 ABC", "source": "平台检索片段"},
+    }
+    screen.record("bilibili", {"url": A, "title": "符合", "research_signals": good})
+    screen.record("bilibili", {"url": B, "title": "未获取"})
+    screen.record("bilibili", {"url": "https://example.org/evil", "title": "错平台"})
+    result = screen.report()
+    assert A in result and B not in result and "example.org" not in result
+    assert "10,000" in result and "升序" in result and "无数据不参与" in result
+    assert ResearchScreening("点赞大于100").minimums == {"likes": 101}
+    assert ResearchScreening("点赞大于等于100").minimums == {"likes": 100}
+    assert ResearchScreening("显示待办事项").active is False
+    assert ResearchScreening("深度研究商业合作史").active is False
+
+
+class OfflinePlanner:
+    def __init__(self):
+        self.calls = 0
+
+    async def complete_with_native_tools(self, **_kwargs):
+        self.calls += 1
+        return LLMResponse(content="模型把所有高播放都说成了广告（不应传给用户）。")
+
+
+def backend():
+    return BilibiliPlatformSearchBackend(
+        type(
+            "BiliSearch",
+            (),
+            {
+                "search": AsyncMock(
+                    return_value=[
+                        {"title": "剪辑教程 低播放", "arcurl": A, "play": 100, "favorites": 0},
+                        {"title": "剪辑教程 高播放", "arcurl": B, "play": 9000, "video_review": 22},
+                        {
+                            "title": "剪辑教程 未知播放",
+                            "arcurl": C,
+                            "description": "使用优惠码 CLIP20。",
+                        },
+                    ]
+                )
+            },
+        )(),
+    )
+
+
+async def test_search_and_native_detail_through_real_agent_loop():
+    client = AsyncMock()
+    high = {
+        "title": "剪辑教程 高播放",
+        "desc": "本视频由样例品牌赞助。",
+        "stat": {"coin": 18, "view": 9010, "like": 0, "reply": 4},
+    }
+    client.get_video_view_data.side_effect = lambda bvid: (
+        high if bvid == B.rsplit("/", 1)[-1] else {"title": "剪辑教程"}
+    )
+    source = backend()
+    registry = build_agent_tool_registry(
+        AgentToolContext(research_backends=(source,), research_bilibili=client)
+    )
+    planner = OfflinePlanner()
+    messages = [
+        event
+        async for event in AgentLoop(planner, registry).run(
+            system_instruction="",
+            user_message=QUESTION,
+        )
+    ]
+    assert planner.calls == 0
+    search = [entry for entry in messages if entry.tool_name == "search_platform_content"]
+    assert len([entry for entry in search if entry.type == "tool_call"]) == 1
+    payload = json.loads(next(entry.text for entry in search if entry.type == "tool_result"))
+    assert payload["items"][0]["research_signals"]["engagement"]["favorites"] == 0
+    reply = messages[-1].text
+    assert "本轮搜到的内容筛选" in reply and "不应传给用户" not in reply
+    assert reply.index(B) < reply.index(A) < reply.index(C)
+    assert "疑似推广" in reply and "CLIP20" in reply and "收藏 0" in reply
+    # Exact URL resolves native Bili stat, leaving search-play and detail-play distinguishable.
+    details = [
+        event
+        async for event in AgentLoop(OfflinePlanner(), registry).run(
+            system_instruction="",
+            user_message=f"只打开 {B}，显示互动量并标注疑似软广",
+        )
+    ]
+    assert "作品详情" in details[-1].text
+    assert "投币 18" in details[-1].text and "点赞 0" in details[-1].text
+    assert "明确披露商业合作" in details[-1].text
+    assert A not in details[-1].text and "没有推广证据不等于真实分享" in details[-1].text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mobile", [False, True])
+def test_screening_in_existing_chat_ui(tmp_path, monkeypatch, mobile):
+    """Actual Chromium UI, FastAPI SSE and SQLite; only the inputs are fixtures."""
+    import socket
+    import threading
+    import time
+
+    import uvicorn
+
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    from .test_api_auth import _build_app
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    app, db = _build_app(tmp_path, monkeypatch, enabled=False, password=None)
+    model = OfflinePlanner()
+    registry = build_agent_tool_registry(
+        AgentToolContext(database=db, research_backends=(backend(),))
+    )
+    context = app.state.runtime_context
+    context.agent_tool_registry = registry
+    context.agent_loop = AgentLoop(model, registry)
+    context.dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+    )
+    server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="critical"))
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    worker = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started:
+            assert time.monotonic() < deadline
+            time.sleep(0.03)
+        with playwright.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 390 if mobile else 1250, "height": 900})
+            chat = page.locator("#mobile-shell-tab-chat" if mobile else "#chatBtn")
+            page.goto(base + ("/m/" if mobile else "/web/"))
+            chat.click()
+            page.locator("#chat-input" if mobile else "#chatInput").fill(
+                QUESTION + "，排除疑似软广"
+            )
+            page.locator("#chat-send" if mobile else "#chatForm button[type=submit]").click()
+            outcome = page.locator('strong:visible:text-is("本轮搜到的内容筛选")').first
+            playwright.expect(outcome).to_be_visible(timeout=15000)
+            playwright.expect(
+                page.get_by_text("保留项不等于非广告", exact=False).first
+            ).to_be_visible()
+            playwright.expect(
+                page.get_by_role("link", name="剪辑教程 高播放").first
+            ).to_have_attribute("href", B)
+            assert page.locator(f'.research-source-cards a[href="{C}"]').count() == 0
+            rows = db.conn.execute(
+                "SELECT reply FROM chat_turns WHERE status='completed' ORDER BY created_at DESC"
+            ).fetchall()
+            assert rows and B in rows[0][0] and C not in rows[0][0] and "弹幕 22" in rows[0][0]
+            page.reload()
+            chat.click()
+            playwright.expect(outcome).to_be_visible()
+            browser.close()
+    finally:
+        server.should_exit = True
+        worker.join(timeout=5)
+
+
+def test_unsupported_counts_and_approximate_values_are_not_invented():
+    assert engagement("github", {"stargazers_count": 100, "like_count": 5}) == {}
+    assert engagement("instagram", {"like_count": None}) == {}
+    assert engagement("youtube", {"viewCountText": {"simpleText": "1.2K views"}}) == {}
+    screening = ResearchScreening("显示互动量并标注疑似软广")
+    screening.record("github", {"url": "https://github.com/org/project", "title": "Project"})
+    reply = screening.report()
+    assert "互动数据未取得" in reply and "推广证据不足" in reply
+    assert "点赞 0" not in reply and "明确披露商业合作" not in reply
+
+
+def test_gaps_report_distinct_unsupported_channels_without_cross_platform_sort():
+    screen = ResearchScreening("按播放量排序")
+    for i, (p, u) in enumerate(
+        [
+            ("bilibili", A),
+            ("bilibili", B),
+            ("youtube", "https://www.youtube.com/watch?v=abcdefghijk"),
+        ]
+    ):
+        p = str(p)
+        screen.record(
+            p,
+            {
+                "url": u,
+                "title": str(i),
+                "research_signals": {
+                    "engagement": {"views": i * 500},
+                    "promotion": {},
+                },
+            },
+        )
+    reply = screen.report()
+    assert reply.index(B) < reply.index(A) < reply.index("https://www.youtube.com/")
+    assert "不做跨平台排名" in reply
+
+
+def test_multiple_metric_conditions_are_anded():
+    screen = ResearchScreening("点赞至少100，收藏超过200")
+    for url, likes, saves in [(A, 100, 201), (B, 100, 200), (C, 99, 500)]:
+        screen.record(
+            "bilibili",
+            {
+                "url": url,
+                "title": "材料",
+                "research_signals": {
+                    "engagement": {"likes": likes, "favorites": saves},
+                },
+            },
+        )
+    assert screen.filtered_urls() == [A]
+    assert "同时满足" in screen.report()

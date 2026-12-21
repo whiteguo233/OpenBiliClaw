@@ -16,6 +16,7 @@ from openbiliclaw.sources.linuxdo_tasks import (
 )
 from openbiliclaw.sources.reddit_tasks import RedditTaskQueue
 from openbiliclaw.sources.research_documents import remember_post
+from openbiliclaw.sources.research_signals import content_engagement, engagement
 from openbiliclaw.sources.task_result_protocol import parse_task_result
 from openbiliclaw.sources.xhs_tasks import XhsTaskQueue
 from openbiliclaw.sources.zhihu_tasks import ZhihuTaskQueue, zhihu_discovery_items_to_contents
@@ -221,6 +222,10 @@ class ExtensionResearchSearch:
                         ExaPreviewItem(
                             title=row["title"],
                             url=url,
+                            engagement=engagement(
+                                self.platform, row.get("statistics"), row.get("interact_info"), row
+                            ),
+                            promotion_text=str(row.get("body_text") or row.get("desc") or ""),
                             highlights=(str(row.get("body_text") or row.get("desc") or ""),),
                         )
                     )
@@ -238,9 +243,22 @@ class ExtensionResearchSearch:
                     row.body_text,
                     complete=False,
                 )
+        metrics_by_url = (
+            {
+                raw.get("url") or raw.get("content_url"): engagement("zhihu_extension", raw)
+                for raw in rows
+                if isinstance(raw.get("url") or raw.get("content_url"), str)
+            }
+            if self.platform == "zhihu"
+            else {}
+        )
         return [
             ExaPreviewItem(
-                title=row.title, url=row.content_url, highlights=(row.body_text or row.description,)
+                title=row.title,
+                url=row.content_url,
+                highlights=(row.body_text or row.description,),
+                engagement=metrics_by_url.get(row.content_url, content_engagement(row)),
+                promotion_text=row.body_text or row.description,
             )
             for row in contents
             if row.content_url
