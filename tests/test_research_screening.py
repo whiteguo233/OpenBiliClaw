@@ -235,6 +235,7 @@ def test_screening_in_existing_chat_ui(tmp_path, monkeypatch, mobile):
         llm=None,
         soul_engine=object(),
         llm_service=model,
+        database=db,
         learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
     )
     server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="critical"))
@@ -275,6 +276,19 @@ def test_screening_in_existing_chat_ui(tmp_path, monkeypatch, mobile):
             page.reload()
             chat.click()
             playwright.expect(outcome).to_be_visible()
+            before_calls = model.calls
+            # Same durable conversation, different order, no new platform read or model call.
+            request = "沿用上一轮的推广筛选，只改成按播放升序。不要联网补查，用刚才的结果。"
+            page.locator("#chat-input" if mobile else "#chatInput").fill(request)
+            page.locator("#chat-send" if mobile else "#chatForm button[type=submit]").click()
+            playwright.expect(
+                page.get_by_text("沿用本会话上一轮取得的数据，未联网补查。", exact=False).first
+            ).to_be_visible(timeout=12000)
+            result = db.conn.execute(
+                "SELECT reply FROM chat_turns WHERE message=? AND status='completed'", (request,)
+            ).fetchone()[0]
+            assert result.index(A) < result.index(B) and C not in result
+            assert model.calls == before_calls
             browser.close()
     finally:
         server.should_exit = True
@@ -333,3 +347,118 @@ def test_multiple_metric_conditions_are_anded():
         )
     assert screen.filtered_urls() == [A]
     assert "同时满足" in screen.report()
+
+
+def test_upper_range_equality_and_ties():
+    urls = [f"https://www.v2ex.com/t/{i}" for i in range(6)]
+    for query, expected in [
+        ("回复不超过0", [0]),
+        ("回复大于0且小于9", [2, 3, 4]),
+        ("回复等于8", [2, 4]),
+        ("回复在2到8", [2, 3, 4]),
+        ("回复至少4且不超过0", []),
+    ]:
+        screen = ResearchScreening(query + "，按回复升序")
+        for i, (url, n) in enumerate(zip(urls, [0, None, 8, 2, 8, 9], strict=True)):
+            evidence = {"replies": n} if n is not None else {}
+            screen.record(
+                "v2ex",
+                {
+                    "url": url,
+                    "title": str(i),
+                    "research_signals": {"engagement": evidence},
+                },
+            )
+        assert screen.filtered_urls() == [urls[i] for i in expected]
+        if query == "回复等于8":
+            report = screen.report()
+            assert report.index(urls[2]) < report.index(urls[4])  # stable ties
+
+
+def test_audience_support_does_not_hide_genuine_disclosure():
+    joke = "本期视频由大家的点赞、投币赞助播出"
+    assert promotion(joke, "作品简介", allow_disclosure=True) == {}
+    actual = "本期视频由样例品牌赞助播出"
+    assert promotion(joke + "；" + actual, "作品简介", allow_disclosure=True)["quote"] == actual
+
+
+async def test_comparison_adds_valid_citations_before_deterministic_screen():
+    from openbiliclaw.agent.tools.registry import Tool, ToolRegistry
+
+    def read(args):
+        return json.dumps(
+            {
+                "url": args["url"],
+                "title": "来源",
+                "material": "body",
+                "content": "原文说明这套工具支持离线安装。",
+                "research_signals": {"engagement": {"views": 8}},
+            },
+            ensure_ascii=False,
+        )
+
+    class Planner:
+        async def complete_with_native_tools(self, **kwargs):
+            return LLMResponse(content=f"两项均支持离线安装。[原文甲]({A}) [原文乙]({B})")
+
+    events = [
+        e
+        async for e in AgentLoop(
+            Planner(),
+            ToolRegistry(
+                [
+                    Tool("read_content", "读取正文", read),
+                ]
+            ),
+        ).run(
+            system_instruction="",
+            user_message=f"只用以下链接，对比安装方式，显示互动量并按播放排序：{A} 和 {B}",
+        )
+    ]
+    assert events[-1].text.startswith("两项均支持离线安装")
+    assert "本轮搜到的内容筛选" in events[-1].text
+    assert "播放 8" in events[-1].text
+
+
+@pytest.mark.parametrize("question", ["回复至少1.5万", "回复至少4或者播放大于10"])
+def test_unsupported_numeric_condition_does_not_silently_widen_results(question):
+    screen = ResearchScreening(question)
+    # Explicit, unsupported constraints still activate screening.
+    assert screen.active
+    screen.record(
+        "v2ex",
+        {
+            "url": "https://www.v2ex.com/t/1",
+            "title": "样本",
+            "research_signals": {"engagement": {"replies": 5}},
+        },
+    )
+    assert screen.filtered_urls() == []
+    assert "数值条件未能识别" in screen.report()
+
+
+async def test_reuse_with_no_recent_snapshot_is_honest_and_session_scoped():
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    class Store:
+        def list_chat_turns_by_session(self, *, session_id, scope, limit):
+            assert session_id == "session-isolated" and scope == "chat"
+            return [{"status": "completed", "turn_id": "different", "payload": {}}], 1
+
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        database=Store(),
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+    )
+    events = [
+        event
+        async for event in dialogue.stream_agent_reply(
+            None,
+            "沿用上一轮结果，改成按评论升序。不要联网补查。",
+            session_id="session-isolated",
+            turn_id="current",
+        )
+    ]
+    assert len(events) == 1
+    assert "没有可重排的互动数据" in events[0].text

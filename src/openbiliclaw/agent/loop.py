@@ -160,6 +160,7 @@ class AgentEvent:
     caption_track: dict[str, object] | None = None
     research_incomplete: bool = False
     research_screened_urls: list[str] | None = None
+    research_snapshot: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for SSE / JSON transport (M2 wires this into /api/chat)."""
@@ -176,6 +177,8 @@ class AgentEvent:
             data["approval_id"] = self.approval_id
         if self.impact:
             data["impact"] = self.impact
+        if self.research_snapshot:
+            data["research_snapshot"] = self.research_snapshot
         if self.research_screened_urls is not None:
             data["research_screened_urls"] = self.research_screened_urls
         if self.research_incomplete:
@@ -361,6 +364,7 @@ class AgentLoop:
                     step=step,
                     text=screened,
                     research_screened_urls=research.screening.filtered_urls(),
+                    research_snapshot=research.screening.snapshot(),
                 )
                 return
             elif not required_tools and research.incomplete_fixed_plan:
@@ -443,7 +447,13 @@ class AgentLoop:
                     if correction:
                         messages.append({"role": "user", "content": correction})
                         continue
-                    yield AgentEvent(type="final", step=step, text=checked_reply)
+                    yield AgentEvent(
+                        type="final",
+                        step=step,
+                        text=checked_reply,
+                        research_screened_urls=research.screening.filtered_urls(),
+                        research_snapshot=research.screening.snapshot(),
+                    )
                     return
                 note = followups.material_note(text)
                 if note:
@@ -680,6 +690,7 @@ class AgentLoop:
                 text=research.partial(),
                 research_incomplete=True,
                 research_screened_urls=research.screening.filtered_urls(),
+                research_snapshot=research.screening.snapshot(),
             )
             return
         try:

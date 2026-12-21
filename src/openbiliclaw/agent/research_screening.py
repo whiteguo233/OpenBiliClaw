@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -51,8 +51,20 @@ _SORT = re.compile(
     re.I,
 )
 _MIN = re.compile(
-    rf"({_LABEL})(?:量|数|數)?\s*(至少|不低[于於]|大[于於]等[于於]|>=|≥|超过|超過|大[于於]|>)"
+    rf"({_LABEL})(?:量|数|數)?\s*(至少|不低[于於]|大[于於]等[于於]|>=|≥|超过|超過|大[于於]|>|至多|不超过|不超過|不高[于於]|小[于於]等[于於]|<=|≤|低[于於]|小[于於]|<|等[于於]|恰好|=|为|為)"
     r"\s*([0-9]{1,15})(?![0-9.,])\s*([万萬千kK]?)(?![0-9.,])",
+    re.I,
+)
+_RANGE = re.compile(
+    rf"({_LABEL})(?:量|数|數)?\s*(?:介于|介於|在)?\s*"
+    r"([0-9]{1,15})\s*([万萬千kK]?)\s*(?:到|至|[~～—–-])\s*"
+    r"([0-9]{1,15})\s*([万萬千kK]?)(?![0-9.,])",
+    re.I,
+)
+_BOUND_CUE = re.compile(
+    rf"({_LABEL})(?:量|数|數)?\s*"
+    r"(?:至少|至多|超过|超過|不超过|不超過|不低[于於]|不高[于於]"
+    r"|[大小低][于於]|等[于於]|介[于於]|恰好|[<>=≤≥])",
     re.I,
 )
 _SHOW = re.compile(
@@ -111,10 +123,38 @@ class ResearchScreening:
         strict = {"超过", "超過", "大于", "大於", ">"}
         units = {"万": 10000, "萬": 10000, "千": 1000, "k": 1000}
         self.minimums: dict[str, int] = {}
-        for match in _MIN.finditer(request):
+        self.maximums: dict[str, int] = {}
+        upper = {"至多", "不超过", "不超過", "不高于", "不高於", "小于等于", "小於等於", "<=", "≤"}
+        upper_strict = {"低于", "低於", "小于", "小於", "<"}
+        equal = {"等于", "等於", "恰好", "=", "为", "為"}
+        bounds = []
+        direct = list(_MIN.finditer(request))
+        ranges = list(_RANGE.finditer(request))
+        matched = {match.start() for match in [*direct, *ranges]}
+        self.unsupported_bound = any(
+            cue.start() not in matched for cue in _BOUND_CUE.finditer(request)
+        ) or (len(matched) > 1 and bool(re.search(r"或者|或是|\bor\b", request, re.I)))
+        for match in direct:
+            bounds.append(match)
+            # “回复至少4且不超过0”: the second bound inherits this metric.
+            tail = re.match(r"\s*(?:且|并且|並且)\s*", request[match.end() :])
+            if tail and (elided := _MIN.match(match[1] + request[match.end() + tail.end() :])):
+                bounds.append(elided)
+        for match in bounds:
             key = _METRICS[match[1].lower()]
             lower = int(match[3]) * units.get(match[4].lower(), 1) + int(match[2] in strict)
-            self.minimums[key] = max(lower, self.minimums.get(key, 0))
+            op = match[2]
+            if op not in upper | upper_strict:
+                self.minimums[key] = max(lower, self.minimums.get(key, lower))
+            if op in upper | upper_strict | equal:
+                limit = lower - int(op in upper_strict)
+                self.maximums[key] = min(limit, self.maximums.get(key, limit))
+        for match in ranges:
+            key = _METRICS[match[1].lower()]
+            lo = int(match[2]) * units.get((match[3] or match[5]).lower(), 1)
+            hi = int(match[4]) * units.get((match[5] or match[3]).lower(), 1)
+            self.minimums[key] = max(lo, self.minimums.get(key, lo))
+            self.maximums[key] = min(hi, self.maximums.get(key, hi))
         self.ascending = bool(self.sort and re.search(r"升序|从低到高|從低到高", self.sort[0]))
         self.filter = (
             "exclude" if _OMIT.search(request) else "only" if _ONLY.search(request) else ""
@@ -122,6 +162,8 @@ class ResearchScreening:
         self.active = bool(
             self.sort
             or self.minimums
+            or self.maximums
+            or self.unsupported_bound
             or self.filter
             or _PROMO.search(request)
             or _SHOW.search(request)
@@ -167,14 +209,62 @@ class ResearchScreening:
             ):
                 row.promotion = (status, quote[:100], source)
 
+    def snapshot(self) -> dict[str, Any] | None:
+        if not self.results:
+            return None
+        return {
+            "rows": [asdict(row) for row in self.results.values()],
+            "minimums": self.minimums,
+            "maximums": self.maximums,
+            "filter": self.filter,
+        }
+
+    def restore(self, snapshot: dict[str, Any]) -> None:
+        for bound_kind in ("minimums", "maximums"):
+            prior = snapshot.get(bound_kind, {})
+            if isinstance(prior, dict):
+                current = getattr(self, bound_kind)
+                for key, bound in prior.items():
+                    if key in METRIC_LABELS and type(bound) is int:
+                        current.setdefault(key, bound)
+        if not self.filter and snapshot.get("filter") in {"only", "exclude"}:
+            self.filter = snapshot["filter"]
+        for row in snapshot.get("rows", [])[:20]:
+            if not isinstance(row, dict) or not isinstance(platform := row.get("platform"), str):
+                continue
+            for detail, origin in ((False, "平台检索结果"), (True, "作品详情")):
+                metrics = {
+                    key: v[0]
+                    for key, v in row.get("metrics", {}).items()
+                    if isinstance(v, (list, tuple)) and len(v) == 2 and v[1] == origin
+                }
+                marker = row.get("promotion", ())
+                mark = (
+                    dict(zip(("status", "quote", "source"), marker, strict=True))
+                    if len(marker) == 3
+                    else {}
+                )
+                self.record(
+                    platform,
+                    {**row, "research_signals": {"engagement": metrics, "promotion": mark}},
+                    detail=detail,
+                )
+
     def visible(self, row: Candidate) -> bool:
+        if self.unsupported_bound:
+            return False
         for key, minimum in self.minimums.items():
             if key not in row.metrics or row.metrics[key][0] < minimum:
+                return False
+        for key, maximum in self.maximums.items():
+            if key not in row.metrics or row.metrics[key][0] > maximum:
                 return False
         return not self.filter or bool(row.promotion[0]) == (self.filter == "only")
 
     def filtered_urls(self) -> list[str] | None:
-        if not self.results or not (self.minimums or self.filter):
+        if not self.results or not (
+            self.minimums or self.maximums or self.filter or self.unsupported_bound
+        ):
             return None  # no filter: leave the original evidence cards in place
         return [row.url for row in self.results.values() if self.visible(row)]
 
@@ -191,10 +281,15 @@ class ResearchScreening:
                 f"按平台分组，组内按{METRIC_LABELS[metric]}{'升' if self.ascending else '降'}序；"
                 "缺失排最后。不做跨平台排名。"
             )
-        if self.minimums:
+        if self.unsupported_bound:
+            lines.append("有数值条件未能识别，未按不完整条件展示结果。请用整数下限、上限或范围。")
+        if self.minimums or self.maximums:
             thresholds = "、".join(
-                f"{METRIC_LABELS[key]} ≥ {value:,}" for key, value in self.minimums.items()
+                [f"{METRIC_LABELS[key]} ≥ {value:,}" for key, value in self.minimums.items()]
+                + [f"{METRIC_LABELS[key]} ≤ {value:,}" for key, value in self.maximums.items()]
             )
+            if any(self.minimums.get(key, 0) > maximum for key, maximum in self.maximums.items()):
+                lines.append("上下限互相冲突，没有可满足的结果。")
             lines.append(f"仅列同时满足 {thresholds} 的结果；无数据不参与。")
         if self.filter:
             lines.append(

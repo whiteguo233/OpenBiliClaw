@@ -126,6 +126,10 @@ _QUOTED = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|\
 # Common editorial style is to place the uploader's disclosure in a bounded
 # parenthetical after the actual introduction. Do not generalize this to an
 # arbitrary interior substring or any quoted / attributed material.
+_AUDIENCE_SUPPORT = re.compile(
+    r"(?:大家|观众|觀眾|粉丝|粉絲|各位|你们|你們|网友|網友)(?:的)?"
+    r"[^。；]{0,18}(?:点赞|點讚|投币|投幣|三连|三連|关注|關注)"
+)
 _PAREN_DISCLOSURE = re.compile(r"（([^（）]{1,100})）|\(([^()]{1,100})\)")
 
 
@@ -190,7 +194,7 @@ def promotion(text: str, source: str, *, allow_disclosure: bool) -> dict[str, st
     possible: dict[str, str] = {}
     excerpt = text[:2000]
     quoted = [match.span() for match in _QUOTED.finditer(excerpt)]
-    for sentence in re.finditer(r"[^。！？\n]+", excerpt):
+    for sentence in re.finditer(r"[^。！？；\n]+", excerpt):
         raw = sentence[0]
         line = raw.strip()
         start = sentence.start() + len(raw) - len(raw.lstrip())
@@ -208,7 +212,11 @@ def promotion(text: str, source: str, *, allow_disclosure: bool) -> dict[str, st
             continue
         if allow_disclosure:
             disclosure = _DISCLOSURE.match(line)
-            if disclosure and not in_quote(0, disclosure.end()):
+            if (
+                disclosure
+                and not in_quote(0, disclosure.end())
+                and not _AUDIENCE_SUPPORT.search(disclosure[0])
+            ):
                 return {
                     "status": "disclosed",
                     "quote": " ".join(line.split())[:100],
@@ -218,7 +226,9 @@ def promotion(text: str, source: str, *, allow_disclosure: bool) -> dict[str, st
                 if in_quote(*parenthetical.span()):
                     continue
                 statement = (parenthetical[1] or parenthetical[2]).strip()
-                if _DISCLOSURE.match(statement):
+                if (inner := _DISCLOSURE.match(statement)) and not _AUDIENCE_SUPPORT.search(
+                    inner[0]
+                ):
                     return {
                         "status": "disclosed",
                         "quote": " ".join(statement.split()),

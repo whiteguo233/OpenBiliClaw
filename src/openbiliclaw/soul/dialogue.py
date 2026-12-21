@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
@@ -526,6 +527,57 @@ class SocraticDialogue:
             if isinstance(dialogue_binding, Mapping)
             else dialogue_binding
         )
+
+        from openbiliclaw.agent.loop import AgentEvent
+        from openbiliclaw.agent.research_scope import named_platforms
+        from openbiliclaw.agent.research_screening import ResearchScreening
+        from openbiliclaw.sources.link_ingest import extract_urls
+
+        replay_screen = ResearchScreening(user_message)
+        if (
+            replay_screen.active
+            and scope == "chat"
+            and re.search(r"上一轮|上一輪|刚才|剛才|previous results", user_message, re.I)
+            and re.search(r"沿用|重排|改成按|换成按|re.?sort|刚才的结果", user_message, re.I)
+            and not named_platforms(user_message)
+            and not extract_urls(user_message)
+        ):
+            async with self._respond_lock:
+                lister = getattr(self._database, "list_chat_turns_by_session", None)
+                rows = (
+                    lister(session_id=session_id, scope=scope, limit=4)[0]
+                    if (session_id and callable(lister))
+                    else []
+                )
+                prior: dict[str, Any] = next(
+                    (
+                        r
+                        for r in reversed(rows)
+                        if r.get("turn_id") != turn_id and r.get("status") == "completed"
+                    ),
+                    {},
+                )
+                raw_payload = prior.get("payload", {})
+                events = (
+                    raw_payload.get("agent_events", []) if isinstance(raw_payload, dict) else []
+                )
+                for event in reversed(events):
+                    if isinstance(event, dict) and event.get("type") == "final":
+                        if isinstance(snapshot := event.get("research_snapshot"), dict):
+                            replay_screen.restore(snapshot)
+                        break
+                if report := replay_screen.report():
+                    yield AgentEvent(
+                        type="final",
+                        text="沿用本会话上一轮取得的数据，未联网补查。\n\n" + report,
+                        research_screened_urls=replay_screen.filtered_urls(),
+                        research_snapshot=replay_screen.snapshot(),
+                    )
+                else:
+                    yield AgentEvent(
+                        type="final", text="上一轮没有可重排的互动数据，本轮没有联网补查。"
+                    )
+            return
 
         async with self._respond_lock:
             history = self._agent_history(session_id, refresh_durable=bool(turn_id))

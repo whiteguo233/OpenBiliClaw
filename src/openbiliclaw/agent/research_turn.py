@@ -212,6 +212,11 @@ class ResearchTurn:
         scoped, _ = split_platform_exclusions(request)
         direction = search_directions(scoped)
         self.screening = ResearchScreening(scoped)
+        self.screening_comparison = bool(
+            re.search(
+                r"对比|比较|分析|总结|各自.{0,8}结论|compare|summarize|analyse", direction, re.I
+            )
+        )
         if self.sources.no_web:
             self.instructions += "\n不得访问网页或抓取链接；只能处理用户已经提供的文字。"
             registry = registry.subset(set())
@@ -458,6 +463,11 @@ class ResearchTurn:
                     )
         if self.research:
             self.instructions += _GUIDE
+            if self.screening.active and self.screening_comparison:
+                self.instructions += (
+                    "\n请回答内容问题并逐项引用来源。互动数字、推广标签及筛选结果由程序生成，"
+                    "不要在正文复述、推断或补写这些字段。"
+                )
             if self._required_links:
                 self.instructions += (
                     "\n仅使用指定链接。逐项引用本轮实际读到的每份指定原文，不能省略 URL。"
@@ -1314,7 +1324,12 @@ class ResearchTurn:
                 answer += "\n\n检索范围与限制：" + restrictions + "。"
             return answer
         if report := self.screening.report():
-            return report + "\n\n资料范围：" + self._gap()
+            note = (
+                "未取得足以核验内容比较的原文，以下只列可核验的互动数据。\n\n"
+                if self.screening_comparison
+                else ""
+            )
+            return note + report + "\n\n资料范围：" + self._gap()
         notes = self._snapshot_notes()
         default = "本轮未能完成原文核对。" if self._minimum == 1 else "本轮未能完成可靠对比。"
         lines = [*notes.values()] if notes else [explanation or default]
@@ -1404,7 +1419,9 @@ class ResearchTurn:
             + "\n".join(lines)
         )
 
-    def screening_answer(self) -> str:
+    def screening_answer(self, *, include_comparison: bool = False) -> str:
+        if self.screening_comparison and not include_comparison:
+            return ""
         if not (report := self.screening.report()):
             return ""
         gap = self.channels.notes()
@@ -1484,6 +1501,7 @@ class ResearchTurn:
             }
             if passages and (reason := claim_gap(prose, passages, self._direction)):
                 return self.partial(explanation=reason), ""
-        return text + ("\n\n资料范围：" + gap if gap else "") + self.followups.material_note(
-            text
-        ), ""
+        reply = text + ("\n\n资料范围：" + gap if gap else "") + self.followups.material_note(text)
+        if report := self.screening_answer(include_comparison=True):
+            reply += "\n\n" + report
+        return reply, ""
