@@ -123,6 +123,12 @@ _ATTRIBUTED = re.compile(
 _QUOTED = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|\"[^\"]*\"|`[^`]*`")
 
 
+# Common editorial style is to place the uploader's disclosure in a bounded
+# parenthetical after the actual introduction. Do not generalize this to an
+# arbitrary interior substring or any quoted / attributed material.
+_PAREN_DISCLOSURE = re.compile(r"（([^（）]{1,100})）|\(([^()]{1,100})\)")
+
+
 def count(value: object, *, signed: bool = False) -> int | None:
     if isinstance(value, Mapping):
         raw = value.get("simpleText")
@@ -182,33 +188,52 @@ def content_engagement(content: Any) -> dict[str, int]:
 def promotion(text: str, source: str, *, allow_disclosure: bool) -> dict[str, str]:
     """Classify narrow verbatim evidence, never popularity or inferred intent."""
     possible: dict[str, str] = {}
-    for line in re.split(r"[。！？\n]", text[:2000]):
-        line = " ".join(line.split()).strip()
+    excerpt = text[:2000]
+    quoted = [match.span() for match in _QUOTED.finditer(excerpt)]
+    for sentence in re.finditer(r"[^。！？\n]+", excerpt):
+        raw = sentence[0]
+        line = raw.strip()
+        start = sentence.start() + len(raw) - len(raw.lstrip())
+
+        def in_quote(left: int, right: int, start: int = start) -> bool:
+            return any(start + left < end and begin < start + right for begin, end in quoted)
+
         if (
             not line
             or _NEGATED.search(line)
             or _ATTRIBUTED.search(line)
+            or in_quote(0, 1)
             or line.startswith(("「", "『", "“", ">", '"', "'", "【", "`"))
         ):
             continue
-        # An ad copy embedded as a direct quote is not the author's offer.
-        quoted = [match.span() for match in _QUOTED.finditer(line)]
-        disclosure = _DISCLOSURE.match(line)
-        if allow_disclosure and disclosure:
-            return {"status": "disclosed", "quote": line[:100], "source": source}
+        if allow_disclosure:
+            disclosure = _DISCLOSURE.match(line)
+            if disclosure and not in_quote(0, disclosure.end()):
+                return {
+                    "status": "disclosed",
+                    "quote": " ".join(line.split())[:100],
+                    "source": source,
+                }
+            for parenthetical in _PAREN_DISCLOSURE.finditer(line):
+                if in_quote(*parenthetical.span()):
+                    continue
+                statement = (parenthetical[1] or parenthetical[2]).strip()
+                if _DISCLOSURE.match(statement):
+                    return {
+                        "status": "disclosed",
+                        "quote": " ".join(statement.split()),
+                        "source": source,
+                    }
         if not possible:
             for pattern in _INDIRECT:
                 match = next(
-                    (
-                        match
-                        for match in pattern.finditer(line)
-                        if not any(
-                            match.start() < end and start < match.end() for start, end in quoted
-                        )
-                    ),
-                    None,
+                    (match for match in pattern.finditer(line) if not in_quote(*match.span())), None
                 )
                 if match:
-                    possible = {"status": "possible", "quote": match[0], "source": source}
+                    possible = {
+                        "status": "possible",
+                        "quote": " ".join(match[0].split()),
+                        "source": source,
+                    }
                     break
     return possible

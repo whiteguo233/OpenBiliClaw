@@ -79,6 +79,41 @@ def test_promotion_requires_authored_evidence_for_explicit_disclosure():
     }
 
 
+@pytest.mark.parametrize(
+    "text, quote",
+    [
+        ("本期为故事分享。（本期视频由样例品牌赞助）", "本期视频由样例品牌赞助"),
+        (
+            "We compare two coffee grinders (This video is sponsored by Sample).",
+            "This video is sponsored by Sample",
+        ),
+    ],
+)
+def test_parenthetical_disclosure_is_recognized_in_native_authored_text(text, quote):
+    assert promotion(text, "平台原帖", allow_disclosure=True) == {
+        "status": "disclosed",
+        "quote": quote,
+        "source": "平台原帖",
+    }
+    assert promotion(text, "平台检索片段", allow_disclosure=False) == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "评述「广告样式（本期视频由样例品牌赞助）」而已",
+        "评述「广告格式很长。继续引用（本期视频由样例品牌赞助）」而已",
+        "广告政策示例（本期视频由样例品牌赞助）",
+        "读者说：（本期视频由样例品牌赞助）",
+        "分享一些经验（本期视频并非由样例品牌赞助）",
+        "本视频没有商业合作（本期视频由样例品牌赞助）",
+        "转录的他人字幕写道：（本期视频由样例品牌赞助）",
+    ],
+)
+def test_parenthetical_examples_attributions_and_denials_are_not_disclosures(text):
+    assert promotion(text, "作品简介", allow_disclosure=True) == {}
+
+
 def test_only_observed_candidates_participate_and_urls_are_bound_to_platform():
     screen = ResearchScreening("播放至少1万，只看疑似软广，按播放量升序")
     good = {
