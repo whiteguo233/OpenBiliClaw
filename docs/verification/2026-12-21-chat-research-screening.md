@@ -55,3 +55,13 @@ conflicting virtual contexts when the request explicitly asks for reality or
 excludes games. Exact links do not go through this filter. These are bounded
 context signals, not semantic search or a complete classification of topics.
 No new upstream or model call was added.
+
+### Bilingual bounds and sort follow-up
+
+Strict integer synonyms (for example 少于 / fewer than) use an exclusive bound.
+A pair of explicit OR clauses is evaluated as two alternatives, requiring real
+evidence for at least one branch. Complex OR expressions or partially parsed
+thresholds do not display misleading rows. AND, intervals, known zero and
+missing-data handling remain deterministic. English sort suffixes now retain
+direction, with stable ties and unknown metrics last within a reliability band.
+Any typed OR predicate survives explicit same-conversation offline re-sorting.

@@ -420,7 +420,7 @@ async def test_comparison_adds_valid_citations_before_deterministic_screen():
     assert "播放 8" in events[-1].text
 
 
-@pytest.mark.parametrize("question", ["回复至少1.5万", "回复至少4或者播放大于10"])
+@pytest.mark.parametrize("question", ["回复至少1.5万", "回复至少4或者播放大于10且点赞超过3"])
 def test_unsupported_numeric_condition_does_not_silently_widen_results(question):
     screen = ResearchScreening(question)
     # Explicit, unsupported constraints still activate screening.
@@ -556,3 +556,69 @@ def test_empty_screening_uses_search_wording_and_preserves_explicit_comparison()
         assert ("未取得可展示的检索结果" in reply) is not comparison
         assert ("相互核对" in reply or "可靠对比" in reply) is comparison
         assert "最新和热门" in reply
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("只显示回复少于1", [0]),
+        ("仅列回覆不足1", [0]),
+        ("show replies fewer than 1", [0]),
+        ("只显示回复少于0", []),
+        ("仅列回复至少20或者回复少于1", [0, 20, 22]),
+        ("仅列回复至少20或少于1。", [0, 20, 22]),
+        ("show replies at least 20 or replies less than 1.", [0, 20, 22]),
+        ("只显示回复不少于2且少于20", [2, 8]),
+        ("只显示回复至少20或者回复少于1且点赞不少于5", []),
+        ("回复至少20或者回复少于1.5", []),
+        ("回复至少20或者很多", []),
+    ],
+)
+def test_bilingual_thresholds_fail_closed_and_preserve_typed_or(prompt, expected):
+    screen = ResearchScreening(prompt)
+    reverse = {}
+    for i, n in enumerate([0, None, 2, 8, 20, 22]):
+        url = f"https://www.v2ex.com/t/{i + 1}"
+        reverse[url] = n
+        screen.record(
+            "v2ex",
+            {
+                "title": f"V2EX sample {i}",
+                "url": url,
+                "research_signals": {"engagement": {"replies": n}},
+            },
+        )
+    assert [reverse[u] for u in screen.filtered_urls() or []] == expected
+    replay = ResearchScreening("sort by replies ascending")
+    replay.restore(json.loads(json.dumps(screen.snapshot())))
+    assert [reverse[u] for u in replay.filtered_urls() or []] == expected
+
+
+@pytest.mark.parametrize(
+    ("prompt", "ascending"),
+    [
+        ("sort by replies ascending", True),
+        ("sort by replies ASC", True),
+        ("sort by replies from lowest to highest", True),
+        ("sort by replies descending", False),
+        ("sort by replies from highest to lowest", False),
+        ("依回覆從低到高", True),
+    ],
+)
+def test_sort_direction_is_recognized_in_both_languages(prompt, ascending):
+    screen = ResearchScreening(prompt)
+    assert screen.ascending is ascending
+
+
+def test_mixed_metric_or_requires_one_known_branch():
+    screen = ResearchScreening("回复少于1或者点赞至少10。")
+    for i, metrics in enumerate([{"replies": 0}, {"likes": 10}, {"replies": 1}, {}], 1):
+        screen.record(
+            "v2ex",
+            {
+                "url": f"https://www.v2ex.com/t/{i}",
+                "title": f"sample {i}",
+                "research_signals": {"engagement": metrics},
+            },
+        )
+    assert screen.filtered_urls() == ["https://www.v2ex.com/t/1", "https://www.v2ex.com/t/2"]

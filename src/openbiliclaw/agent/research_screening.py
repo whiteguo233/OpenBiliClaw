@@ -47,26 +47,59 @@ _PROMO = re.compile(
 _SORT = re.compile(
     rf"(?:按|依)\s*({_LABEL})(?:量|数|數)?\s*"
     r"(?:排序|降序|升序|从高到低|從高到低|从低到高|從低到高)"
-    rf"|\bsort\s+by\s+({_LABEL})\b",
+    rf"|\bsort\s+by\s+({_LABEL})\b"
+    r"(?:\s+(?P<direction>ascending|descending|asc|desc|"
+    r"(?:from\s+)?(?:low(?:est)?\s+to\s+high(?:est)?|high(?:est)?\s+to\s+low(?:est)?))\b)?",
     re.I,
 )
+_LOWER = "至少|不少[于於]|不低[于於]|大[于於]等[于於]|>=|≥|at least"
+_LOWER_STRICT = "超过|超過|多[于於]|大[于於]|>|more than|greater than|over"
+_UPPER = "至多|不超过|不超過|不多[于於]|不高[于於]|小[于於]等[于於]|<=|≤|at most|no more than"
+_UPPER_STRICT = "低[于於]|小[于於]|少[于於]|不足|<|less than|fewer than|under"
+_EQUAL = "等[于於]|恰好|=|为|為|exactly|equals?"
+_OPERATOR = "|".join((_LOWER, _UPPER, _LOWER_STRICT, _UPPER_STRICT, _EQUAL))
 _MIN = re.compile(
-    rf"({_LABEL})(?:量|数|數)?\s*(至少|不低[于於]|大[于於]等[于於]|>=|≥|超过|超過|大[于於]|>|至多|不超过|不超過|不高[于於]|小[于於]等[于於]|<=|≤|低[于於]|小[于於]|<|等[于於]|恰好|=|为|為)"
-    r"\s*([0-9]{1,15})(?![0-9.,])\s*([万萬千kK]?)(?![0-9.,])",
+    rf"({_LABEL})(?:量|数|數)?\s*({_OPERATOR})"
+    r"\s*([0-9]{1,15})(?![0-9]|[.,][0-9])\s*([万萬千kK]?)(?![0-9]|[.,][0-9])",
     re.I,
 )
 _RANGE = re.compile(
-    rf"({_LABEL})(?:量|数|數)?\s*(?:介于|介於|在)?\s*"
-    r"([0-9]{1,15})\s*([万萬千kK]?)\s*(?:到|至|[~～—–-])\s*"
-    r"([0-9]{1,15})\s*([万萬千kK]?)(?![0-9.,])",
+    rf"({_LABEL})(?:量|数|數)?\s*(?:介于|介於|在|between)?\s*"
+    r"([0-9]{1,15})\s*([万萬千kK]?)\s*(?:到|至|[~～—–-]|and|to)\s*"
+    r"([0-9]{1,15})\s*([万萬千kK]?)(?![0-9]|[.,][0-9])",
     re.I,
 )
 _BOUND_CUE = re.compile(
-    rf"({_LABEL})(?:量|数|數)?\s*"
-    r"(?:至少|至多|超过|超過|不超过|不超過|不低[于於]|不高[于於]"
-    r"|[大小低][于於]|等[于於]|介[于於]|恰好|[<>=≤≥])",
+    rf"({_LABEL})(?:量|数|數)?\s*(?:{_OPERATOR}|介[于於]|between|不少|不多)",
     re.I,
 )
+_JOIN = re.compile(r"\s*(或(?:者|是)?|(?:并|並)?且|\bor\b|\band\b)\s*", re.I)
+_OR = re.compile(r"或(?:者|是)?|\bor\b", re.I)
+_SIMPLE_END = re.compile(r"(?:\s*(?:[。；，：.!?;,]|$)|\s*$)")
+_UNITS = {"万": 10000, "萬": 10000, "千": 1000, "k": 1000}
+
+Bounds = tuple[dict[str, int], dict[str, int]]
+
+
+def _bounds(match: re.Match[str], *, interval: bool = False) -> Bounds:
+    key = _METRICS[match[1].lower()]
+    if interval:
+        lo = int(match[2]) * _UNITS.get((match[3] or match[5]).lower(), 1)
+        hi = int(match[4]) * _UNITS.get((match[5] or match[3]).lower(), 1)
+        return {key: lo}, {key: hi}
+    op = match[2].lower()
+    value = int(match[3]) * _UNITS.get(match[4].lower(), 1)
+    if re.fullmatch(_LOWER_STRICT, op):
+        return {key: value + 1}, {}
+    if re.fullmatch(_UPPER_STRICT, op):
+        return {}, {key: value - 1}
+    if re.fullmatch(_UPPER, op):
+        return {}, {key: value}
+    if re.fullmatch(_EQUAL, op):
+        return {key: value}, {key: value}
+    return {key: value}, {}
+
+
 _SHOW = re.compile(
     r"(?:列出|显示|顯示|标注|標註|展示|查看)\s*(?:每[条條项項个個]的)?"
     rf"\s*(?:互动|互動|({_LABEL})(?:量|数|數)?)"
@@ -129,42 +162,69 @@ class ResearchScreening:
 
     def __init__(self, request: str):
         self.sort = _SORT.search(request)
-        strict = {"超过", "超過", "大于", "大於", ">"}
-        units = {"万": 10000, "萬": 10000, "千": 1000, "k": 1000}
         self.minimums: dict[str, int] = {}
         self.maximums: dict[str, int] = {}
-        upper = {"至多", "不超过", "不超過", "不高于", "不高於", "小于等于", "小於等於", "<=", "≤"}
-        upper_strict = {"低于", "低於", "小于", "小於", "<"}
-        equal = {"等于", "等於", "恰好", "=", "为", "為"}
-        bounds = []
-        direct = list(_MIN.finditer(request))
-        ranges = list(_RANGE.finditer(request))
-        matched = {match.start() for match in [*direct, *ranges]}
+        self.any_of: list[Bounds] = []
+        atoms = sorted(
+            [(m.start(), m.end(), _bounds(m), m[1]) for m in _MIN.finditer(request)]
+            + [
+                (m.start(), m.end(), _bounds(m, interval=True), m[1])
+                for m in _RANGE.finditer(request)
+            ]
+        )
+        starts = {atom[0] for atom in atoms}
         self.unsupported_bound = any(
-            cue.start() not in matched for cue in _BOUND_CUE.finditer(request)
-        ) or (len(matched) > 1 and bool(re.search(r"或者|或是|\bor\b", request, re.I)))
-        for match in direct:
-            bounds.append(match)
-            # “回复至少4且不超过0”: the second bound inherits this metric.
-            tail = re.match(r"\s*(?:且|并且|並且)\s*", request[match.end() :])
-            if tail and (elided := _MIN.match(match[1] + request[match.end() + tail.end() :])):
-                bounds.append(elided)
-        for match in bounds:
-            key = _METRICS[match[1].lower()]
-            lower = int(match[3]) * units.get(match[4].lower(), 1) + int(match[2] in strict)
-            op = match[2]
-            if op not in upper | upper_strict:
-                self.minimums[key] = max(lower, self.minimums.get(key, lower))
-            if op in upper | upper_strict | equal:
-                limit = lower - int(op in upper_strict)
-                self.maximums[key] = min(limit, self.maximums.get(key, limit))
-        for match in ranges:
-            key = _METRICS[match[1].lower()]
-            lo = int(match[2]) * units.get((match[3] or match[5]).lower(), 1)
-            hi = int(match[4]) * units.get((match[5] or match[3]).lower(), 1)
-            self.minimums[key] = max(lo, self.minimums.get(key, lo))
-            self.maximums[key] = min(hi, self.maximums.get(key, hi))
-        self.ascending = bool(self.sort and re.search(r"升序|从低到高|從低到高", self.sort[0]))
+            cue.start() not in starts for cue in _BOUND_CUE.finditer(request)
+        )
+        joins: list[tuple[int, re.Match[str]]] = []
+        # An elided second metric is only inherited with an explicit logical join.
+        for _, end, _, metric in list(atoms):
+            join = _JOIN.match(request, end)
+            if not join:
+                continue
+            joins.append((end, join))
+            if join.end() in starts:
+                continue
+            tail = request[join.end() :]
+            if elided := _MIN.match(metric + tail):
+                e = join.end() + elided.end() - len(metric)
+                atoms.append((join.end(), e, _bounds(elided), metric))
+                if _JOIN.match(request, e):
+                    self.unsupported_bound = True
+            else:
+                self.unsupported_bound = True
+        atoms.sort()
+        loose_or = any(
+            _OR.search(request[left[1] : right[0]])
+            for left, right in zip(atoms, atoms[1:], strict=False)
+        )
+        if loose_or or any(_OR.fullmatch(join[1]) for _, join in joins):
+            simple = (
+                len(atoms) == 2
+                and len(joins) == 1
+                and not self.unsupported_bound
+                and _OR.fullmatch(joins[0][1][1])
+                and joins[0][1].end() == atoms[1][0]
+                and _SIMPLE_END.match(request, atoms[1][1])
+                and not re.search(r"[()（）]", request[atoms[0][0] : atoms[1][1]])
+            )
+            if simple:
+                self.any_of = [atom[2] for atom in atoms]
+            else:
+                self.unsupported_bound = True
+        else:
+            for _, _, (minimums, maximums), _ in atoms:
+                for key, val in minimums.items():
+                    self.minimums[key] = max(val, self.minimums.get(key, val))
+                for key, val in maximums.items():
+                    self.maximums[key] = min(val, self.maximums.get(key, val))
+        self.ascending = bool(
+            self.sort
+            and (
+                re.search(r"升序|从低到高|從低到高", self.sort[0])
+                or re.match(r"(?:from\s+)?(?:asc|low)", self.sort["direction"] or "", re.I)
+            )
+        )
         self.filter = (
             "exclude" if _OMIT.search(request) else "only" if _ONLY.search(request) else ""
         )
@@ -172,6 +232,7 @@ class ResearchScreening:
             self.sort
             or self.minimums
             or self.maximums
+            or self.any_of
             or self.unsupported_bound
             or self.filter
             or _PROMO.search(request)
@@ -231,6 +292,8 @@ class ResearchScreening:
             "rows": [asdict(row) for row in self.results.values()],
             "minimums": self.minimums,
             "maximums": self.maximums,
+            "any_of": self.any_of,
+            "unsupported_bound": self.unsupported_bound,
             "filter": self.filter,
         }
 
@@ -242,6 +305,26 @@ class ResearchScreening:
                 for key, bound in prior.items():
                     if key in METRIC_LABELS and type(bound) is int:
                         current.setdefault(key, bound)
+        prior_any = snapshot.get("any_of")
+        if isinstance(prior_any, (list, tuple)) and len(prior_any) == 2:
+            clean: list[Bounds] = []
+            for branch in prior_any:
+                if (
+                    isinstance(branch, (list, tuple))
+                    and len(branch) == 2
+                    and all(isinstance(part, dict) for part in branch)
+                ):
+                    lo, hi = (
+                        {k: v for k, v in part.items() if k in METRIC_LABELS and type(v) is int}
+                        for part in branch
+                    )
+                    if lo or hi:
+                        clean.append((lo, hi))
+            if len(clean) == 2 and self.any_of and self.any_of != clean:
+                self.unsupported_bound = True
+            elif len(clean) == 2:
+                self.any_of = clean
+        self.unsupported_bound |= snapshot.get("unsupported_bound") is True
         if not self.filter and snapshot.get("filter") in {"only", "exclude"}:
             self.filter = snapshot["filter"]
         for row in snapshot.get("rows", [])[:20]:
@@ -281,11 +364,17 @@ class ResearchScreening:
         for key, maximum in self.maximums.items():
             if key not in row.metrics or row.metrics[key][0] > maximum:
                 return False
+        if self.any_of and not any(
+            all(key in row.metrics and row.metrics[key][0] >= val for key, val in lo.items())
+            and all(key in row.metrics and row.metrics[key][0] <= val for key, val in hi.items())
+            for lo, hi in self.any_of
+        ):
+            return False
         return not self.filter or bool(row.promotion[0]) == (self.filter == "only")
 
     def filtered_urls(self) -> list[str] | None:
         if not self.results or not (
-            self.minimums or self.maximums or self.filter or self.unsupported_bound
+            self.minimums or self.maximums or self.any_of or self.filter or self.unsupported_bound
         ):
             return None  # no filter: leave the original evidence cards in place
         return [row.url for row in self.results.values() if self.visible(row)]
@@ -304,8 +393,20 @@ class ResearchScreening:
                 "缺失排最后。不做跨平台排名。"
             )
         if self.unsupported_bound:
-            lines.append("有数值条件未能识别，未按不完整条件展示结果。请用整数下限、上限或范围。")
-        if self.minimums or self.maximums:
+            lines.append(
+                "有数值条件未能识别，未按不完整条件展示结果。"
+                "请明确写出整数下限、上限、范围或两个简单的「或者」条件。"
+            )
+        if self.any_of and not self.unsupported_bound:
+            branches = [
+                " 且 ".join(
+                    [f"{METRIC_LABELS[key]} ≥ {val:,}" for key, val in lo.items()]
+                    + [f"{METRIC_LABELS[key]} ≤ {val:,}" for key, val in hi.items()]
+                )
+                for lo, hi in self.any_of
+            ]
+            lines.append("仅列满足任一条件的结果：" + " 或 ".join(branches) + "；无数据不参与。")
+        if (self.minimums or self.maximums) and not self.unsupported_bound:
             thresholds = "、".join(
                 [f"{METRIC_LABELS[key]} ≥ {value:,}" for key, value in self.minimums.items()]
                 + [f"{METRIC_LABELS[key]} ≤ {value:,}" for key, value in self.maximums.items()]
