@@ -246,6 +246,28 @@ def _bounded_search_score(
     return (1, len(matched), sum(len(term) for term in matched))
 
 
+_VIRTUAL_CONTEXT = re.compile(
+    r"新手指引|游戏攻略|遊戲攻略|游玩笔记|遊玩筆記|游戏内|遊戲內|玩家交易"
+    r"|游戏机制|遊戲機制|\bin.game\b|\bwalkthrough\b",
+    re.I,
+)
+
+
+def search_relevance(title: str, body: str, query: str, node: str = "") -> str:
+    """Label contextual evidence, not a categorical judgement of relevance."""
+    query = query.strip().casefold()
+    if not query or _bounded_search_score(title.casefold(), query, _bounded_search_terms(query))[0]:
+        return ""
+    if _VIRTUAL_CONTEXT.search(f"{title} {body[:4000]} {node}") or node.strip().casefold() in {
+        "games",
+        "gaming",
+        "游戏",
+        "遊戲",
+    }:
+        return "virtual_context"
+    return "body_only"
+
+
 def _feed_item_to_topic(item: Mapping[str, Any], *, node_name: str = "") -> dict[str, Any]:
     author = _as_mapping(item.get("author"))
     url = str(item.get("url") or item.get("link") or "").strip()

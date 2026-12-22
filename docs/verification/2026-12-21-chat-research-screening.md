@@ -39,3 +39,19 @@
 - 支持整数上、下限、等于及区间；矛盾或不能识别的条件不会放行结果。明确 0 与未知保持区分。
 - 同时要求内容比较和互动筛选，先走原文、引用校验，再补上确定性的结果表。未取得足够原文时明确说不能核验比较。
 - 同一会话明确要求重排上一轮、不另指定来源时，使用最近已完成回合内持久化的类型化数据。保留旧条件和来源证据，不调用模型或网络；上一轮无快照明确提示，不从别的会话或更早的旧结果借用。
+
+### Evidence and V2EX relevance follow-up
+
+A metric request with a blanket network ban now returns a deterministic unknown
+before passing prior messages to the model. Explicit same-conversation typed
+re-sorting remains available; raw conversation text is not accepted as evidence.
+Named local collection routing and an explicit ban on supplemental searches
+are distinct from a blanket network ban.
+
+The bounded V2EX recent/hot fallback distinguishes title matches from body-only
+keyword matches in Chat screening. It places weaker matches after stronger
+matches, labels possible virtual/game framing, and excludes recognized
+conflicting virtual contexts when the request explicitly asks for reality or
+excludes games. Exact links do not go through this filter. These are bounded
+context signals, not semantic search or a complete classification of topics.
+No new upstream or model call was added.

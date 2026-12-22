@@ -302,6 +302,13 @@ def _link_selection(clause: str) -> tuple[str, ...] | None:
 
 # Parse directives outside the URLs themselves. Keep the input URLs byte-exact
 # for evidence and citations; ordinal references follow their displayed order.
+_BLANKET_NETWORK_DENIAL = re.compile(
+    r"^\s*(?:请\s*)?(?:严禁|嚴禁|禁止|不要|不得|别|別|不准)(?:再)?\s*"
+    r"(?:访问网络|訪問網路|上网|上網|联网|聯網|查网|查網)\s*$"
+    r"|^\s*(?:please\s+)?(?:never|do not|don['’]t)\s+"
+    r"(?:go online|use the (?:web|internet)|access the (?:web|internet))\s*$",
+    re.I,
+)
 _READ_DENIAL = re.compile(
     r"(?<![分特])(?:不要|禁止|别|別|不许|不用|无需)\s*(?:再\s*)?"
     r"(?:打开|访问|阅读|读取|查看|读)(?!完)"
@@ -409,6 +416,17 @@ def _link_read_limits(text: str) -> tuple[bool, frozenset[str], tuple[str, ...] 
                 urls[n] for m in _ORDINAL.finditer(clause) if (n := _ordinal_index(m)) < len(urls)
             )
     return False, frozenset(denied), selected
+
+
+def forbids_network_evidence(request: str) -> bool:
+    """Detect an explicit network ban without changing local-source routing."""
+    if source_scope(request).no_web:
+        return True
+    clean = _SEARCH_TERM.sub(" ", request)
+    return any(
+        _BLANKET_NETWORK_DENIAL.fullmatch(clause)
+        for clause in re.split(r"[，。；！？,;!?\n]|\.(?=\s|$)", clean)
+    )
 
 
 def allowed_read_directions(request: str) -> str:

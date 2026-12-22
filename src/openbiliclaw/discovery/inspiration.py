@@ -157,6 +157,7 @@ class ExaPreviewItem:
     # Chat-only annotations do not alter discovery preview identity.
     engagement: Mapping[str, int] | None = field(default=None, compare=False, repr=False)
     promotion_text: str = field(default="", compare=False, repr=False)
+    relevance: str = field(default="", compare=False, repr=False)
 
 
 @dataclass(frozen=True)

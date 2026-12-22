@@ -462,3 +462,45 @@ async def test_reuse_with_no_recent_snapshot_is_honest_and_session_scoped():
     ]
     assert len(events) == 1
     assert "没有可重排的互动数据" in events[0].text
+
+
+def test_v2ex_context_labels_do_not_treat_body_matches_as_main_topic():
+    from openbiliclaw.sources.v2ex_client import search_relevance
+
+    assert search_relevance("WORLD 游玩笔记", "在太阳岛种咖啡", "咖啡") == "virtual_context"
+    assert search_relevance("咖啡烘焙指南", "玩家也能来交流", "咖啡") == ""
+    assert search_relevance("家庭饮品", "聊一聊咖啡和茶", "咖啡") == "body_only"
+    assert search_relevance("游戏攻略：咖啡", "在游戏内种咖啡", "咖啡") == ""
+
+    screen = ResearchScreening("显示互动量，按回复降序")
+    for i, label, replies in [(1, "virtual_context", 20), (2, "", 0)]:
+        screen.record(
+            "v2ex",
+            {
+                "title": f"topic {i}",
+                "url": f"https://www.v2ex.com/t/{i}",
+                "research_signals": {"relevance": label, "engagement": {"comments": replies}},
+            },
+        )
+    replay = ResearchScreening("按回复降序")
+    replay.restore(screen.snapshot() or {})
+    text = replay.report()
+    assert "不是现实同主题证据" in text
+    assert text.index("topic 2") < text.index("topic 1")
+
+
+def test_offline_indirect_metric_question_recognized():
+    screen = ResearchScreening("请告诉我该视频的播放、点赞、投币和收藏数")
+    assert screen.requires_metric_evidence("请告诉我该视频的播放、点赞、投币和收藏数")
+
+
+def test_blanket_no_network_with_denied_url_is_not_just_url_denial():
+    from openbiliclaw.agent.research_scope import forbids_network_evidence
+
+    assert forbids_network_evidence(
+        "严禁联网，不要打开 https://www.bilibili.com/video/BV1wx411Z7DW，"
+        "仅说明无法核实，勿调用任何站点；显示互动量"
+    )
+    assert not forbids_network_evidence(
+        "不要联网补搜，只打开 https://www.v2ex.com/t/1266443，显示互动量"
+    )

@@ -529,8 +529,12 @@ class SocraticDialogue:
         )
 
         from openbiliclaw.agent.loop import AgentEvent
-        from openbiliclaw.agent.research_scope import named_platforms
-        from openbiliclaw.agent.research_screening import ResearchScreening
+        from openbiliclaw.agent.research_scope import (
+            forbids_network_evidence,
+            named_platforms,
+            source_scope,
+        )
+        from openbiliclaw.agent.research_screening import OFFLINE_METRIC_REPLY, ResearchScreening
         from openbiliclaw.sources.link_ingest import extract_urls
 
         replay_screen = ResearchScreening(user_message)
@@ -539,6 +543,12 @@ class SocraticDialogue:
             and scope == "chat"
             and re.search(r"上一轮|上一輪|刚才|剛才|previous results", user_message, re.I)
             and re.search(r"沿用|重排|改成按|换成按|re.?sort|刚才的结果", user_message, re.I)
+            and not re.search(
+                r"(?:不要|禁止|不得|别|別|不许)(?:再)?(?:用|使用|沿用|参考|參考|引用)"
+                r"|\b(?:do not|never) (?:use|reuse|reference) (?:the )?(?:prior|previous|last)",
+                user_message,
+                re.I,
+            )
             and not named_platforms(user_message)
             and not extract_urls(user_message)
         ):
@@ -579,6 +589,12 @@ class SocraticDialogue:
                     )
             return
 
+        if forbids_network_evidence(user_message) and replay_screen.requires_metric_evidence(
+            user_message
+        ):
+            yield AgentEvent(type="final", text=OFFLINE_METRIC_REPLY, research_incomplete=True)
+            return
+
         async with self._respond_lock:
             history = self._agent_history(session_id, refresh_durable=bool(turn_id))
             history_length = len(history)
@@ -593,7 +609,6 @@ class SocraticDialogue:
                     if binding is not None
                     else user_message
                 )
-                from openbiliclaw.agent.research_scope import source_scope
                 from openbiliclaw.agent.skill import DEFAULT_SKILL_NAME
 
                 sources = source_scope(

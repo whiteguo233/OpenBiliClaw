@@ -201,7 +201,21 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
                 reverse=True,
             )
         )
-    screening = ResearchScreening(tool_user_message.get()).active
+    original_request = tool_user_message.get()
+    screening = ResearchScreening(original_request).active
+    context_excluded = False
+    if screening and platform == "v2ex":
+        candidates = tuple(sorted(candidates, key=lambda item: bool(item.relevance)))
+        real_only = re.search(
+            r"现实(?:世界)?(?:中|里的|的)|真实生活(?:中|里的|的)|线下(?:的|现实)"
+            r"|(?:不要|排除|排除掉|不看|不含)游戏|\breal.world\b|\bnot in.game\b",
+            original_request,
+            re.I,
+        )
+        if real_only:
+            scoped = tuple(item for item in candidates if item.relevance != "virtual_context")
+            context_excluded = len(scoped) != len(candidates)
+            candidates = scoped
     items: list[dict[str, Any]] = []
     for item in candidates[:limit]:
         if not item.url.startswith(("https://", "http://")):
@@ -214,6 +228,7 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         if screening:
             row["research_signals"] = {
                 "engagement": item.engagement or {},
+                "relevance": item.relevance,
                 "promotion": promotion(item.promotion_text, "平台检索片段", allow_disclosure=False),
             }
         items.append(row)
@@ -236,6 +251,10 @@ async def search_platform(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             else {}
         ),
     }
+    if context_excluded:
+        result["terminal_evidence"] = (
+            "已排除和明确主题范围冲突的游戏/虚拟语境；只查了最新和热门主题。"
+        )
     surface = getattr(backend, "search_surface", "")
     if surface in {"hashtag", "topic"}:
         result.update(

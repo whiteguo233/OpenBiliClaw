@@ -308,6 +308,15 @@ class AgentLoop:
             reference_url=reference_url,
             purchase_context=purchase_context,
         )
+        from .research_scope import forbids_network_evidence
+
+        if research.screening.requires_metric_evidence(raw_request) and (
+            research.sources.no_web or forbids_network_evidence(raw_request)
+        ):
+            from .research_screening import OFFLINE_METRIC_REPLY
+
+            yield AgentEvent(type="final", text=OFFLINE_METRIC_REPLY, research_incomplete=True)
+            return
         if ordinal_sentence_request(raw_request) and (
             not research.followups.reference_url or not research.sources.allows_url(reference_url)
         ):

@@ -73,6 +73,14 @@ _SHOW = re.compile(
     r"|\bengagement (?:metrics|stats|counts)\b",
     re.I,
 )
+_METRIC_QUESTION = re.compile(
+    rf"(?:{_LABEL})(?:量|数|數)?(?:是多少|有多少|多少)"
+    rf"|(?:告诉我|告訴我|给我|給我|核实|核實)[^。！？\n]{{0,45}}(?:{_LABEL})(?:数|數|量)"
+    r"|\b(?:how many|what are the)\s+(?:likes|views|comments|replies|favorites)\b",
+    re.I,
+)
+OFFLINE_METRIC_REPLY = "本轮没有联网查证，无法核实互动数据。"
+
 _OMIT = re.compile(
     r"(?:排除|过滤掉|過濾掉|不看|剔除)[^。；\n]{0,8}(?:软广|軟廣|商单|商單|广告|廣告|推广|推廣)"
     r"|\b(?:hide|exclude|filter out) (?:paid |suspected )?(?:sponsored|ads?|promotion)\b",
@@ -113,6 +121,7 @@ class Candidate:
     url: str
     metrics: dict[str, tuple[int, str]] = field(default_factory=dict)
     promotion: tuple[str, str, str] = ("", "", "")
+    relevance: str = ""
 
 
 class ResearchScreening:
@@ -170,6 +179,9 @@ class ResearchScreening:
         )
         self.results: dict[str, Candidate] = {}
 
+    def requires_metric_evidence(self, request: str) -> bool:
+        return self.active or bool(_METRIC_QUESTION.search(request))
+
     def record(self, platform: str, item: dict[str, Any], *, detail: bool = False) -> None:
         if not self.active:
             return
@@ -182,6 +194,9 @@ class ResearchScreening:
         signals = item.get("research_signals")
         if not isinstance(signals, dict):
             return
+        relevance = signals.get("relevance")
+        if relevance in ("body_only", "virtual_context"):
+            row.relevance = relevance
         metrics = signals.get("engagement")
         if isinstance(metrics, dict):
             for key, value in metrics.items():
@@ -246,7 +261,14 @@ class ResearchScreening:
                 )
                 self.record(
                     platform,
-                    {**row, "research_signals": {"engagement": metrics, "promotion": mark}},
+                    {
+                        **row,
+                        "research_signals": {
+                            "engagement": metrics,
+                            "promotion": mark,
+                            "relevance": row.get("relevance"),
+                        },
+                    },
                     detail=detail,
                 )
 
@@ -299,11 +321,13 @@ class ResearchScreening:
             )
         for platform, rows in groups.items():
             visible = [row for row in rows if self.visible(row)]
-            if metric:
+            if metric or any(row.relevance for row in visible):
                 visible.sort(
                     key=lambda row: (
-                        metric not in row.metrics,
-                        (1 if self.ascending else -1) * row.metrics.get(metric, (0, ""))[0],
+                        bool(row.relevance),
+                        bool(metric and metric not in row.metrics),
+                        (1 if self.ascending else -1)
+                        * (row.metrics.get(metric, (0, ""))[0] if metric else 0),
                     )
                 )
             lines.append(
@@ -324,9 +348,13 @@ class ResearchScreening:
                     if status
                     else "推广证据不足"
                 )
+                caveat = {
+                    "virtual_context": "｜词仅见于正文，涉及游戏/虚拟场景，不是现实同主题证据",
+                    "body_only": "｜词仅见于正文，主主题相关性待确认",
+                }.get(row.relevance, "")
                 lines.append(
                     f"- [{_plain(row.title, 90)}]({row.url})｜"
-                    f"{metrics or '互动数据未取得'}｜{marker}"
+                    f"{metrics or '互动数据未取得'}｜{marker}{caveat}"
                 )
         lines.append("\n未显示的指标为未知；互动量不作为广告判断。没有推广证据不等于真实分享。")
         return "\n".join(lines)

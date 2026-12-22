@@ -1570,6 +1570,8 @@ class V2EXPlatformSearchBackend:
         self._client = client
 
     async def search(self, query: str, *, limit: int, pages: int = 1) -> list[ExaPreviewItem]:
+        from openbiliclaw.sources.v2ex_client import search_relevance
+
         del pages
         search = getattr(self._client, "search_topics", None)
         if not callable(search):
@@ -1605,6 +1607,12 @@ class V2EXPlatformSearchBackend:
                     highlights=tuple(highlights),
                     engagement=engagement("v2ex", row),
                     promotion_text=_first_text(row.get("content")),
+                    relevance=search_relevance(
+                        title,
+                        _first_text(row.get("content")),
+                        query,
+                        _first_text(node.get("title"), node.get("name")),
+                    ),
                 )
             )
         return _dedupe_previews(previews, limit=max(1, int(limit)))
