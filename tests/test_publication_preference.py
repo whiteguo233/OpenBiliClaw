@@ -115,6 +115,19 @@ def test_strict_weight_excludes_out_of_range_and_missing_dates() -> None:
         assert decision.eligible is False
 
 
+def test_custom_window_accepts_datetime_bounds_without_type_error() -> None:
+    preference = PublicationDatePreference(
+        preset=PRESET_CUSTOM,
+        start_date=datetime(2023, 1, 1, 12, 30, tzinfo=UTC),
+        end_date="2023-12-31",
+        weight=0.5,
+    )
+
+    assert preference.start_date == date(2023, 1, 1)
+    assert type(preference.start_date) is date
+    assert preference.end_date == date(2023, 12, 31)
+
+
 def test_rolling_week_uses_local_calendar_days_and_utc_boundaries() -> None:
     preference = PublicationDatePreference(preset=PRESET_LAST_7_DAYS, weight=1.0)
     window = resolve_publication_window(preference, now=NOW, local_tz=CN_TZ)

@@ -611,6 +611,60 @@ def test_temporal_ranking_shadow_records_aggregate_topk_counterfactual() -> None
     assert "BV_BREAKING_PRIVATE_ID" not in str(stored[0])
 
 
+def test_temporal_ranking_shadow_scales_counterfactual_by_publication_multiplier() -> None:
+    db, _ = _make_db()
+    now = _now()
+    # Out-of-window Bilibili content gets a 0.5x score multiplier (weight=0.5).
+    curator = PoolCurator(
+        db,
+        weights=ScoringWeights(
+            relevance=1.0,
+            freshness=0.20,
+            topic_fatigue=0.0,
+            source_monotony=0.0,
+            serendipity=0.0,
+        ),
+        publication_preference=PublicationDatePreference(
+            preset="custom",
+            start_date="2020-01-01",
+            end_date="2020-12-31",
+            weight=0.5,
+        ),
+    )
+    # Out-of-window breaking item: base=0.50, raw temporal_bonus=0.20*0.8=0.16
+    # Effective score = (0.50 + 0.16) * 0.5 = 0.33; true no-bonus baseline = 0.50 * 0.5 = 0.25.
+    # Subtracting unscaled 0.16 would yield 0.17 (< 0.20), flipping the rank.
+    breaking = _temporal_item(
+        bvid="BV_OUT_OF_WINDOW_BREAKING",
+        temporal_class="breaking",
+        temporal_confidence=0.8,
+        published_at=now.isoformat(),
+    )
+    breaking.relevance_score = 0.50
+    breaking.source_strategy = "search"
+
+    # Non-Bilibili evergreen item (multiplier=1.0, no bonus): score = baseline = 0.20.
+    evergreen = _temporal_item(
+        bvid="BV_YT_EVERGREEN",
+        temporal_class="evergreen",
+        temporal_confidence=1.0,
+        published_at=now.isoformat(),
+    )
+    evergreen.source_platform = "youtube"
+    evergreen.relevance_score = 0.20
+    evergreen.source_strategy = "search"
+
+    candidates = [breaking, evergreen]
+    context = ScoringContext(now=now)
+    scores = curator.score_candidates(candidates, context)
+    audit = curator.build_temporal_ranking_shadow_audit(candidates, scores, context)
+
+    assert audit is not None
+    # Both effective (0.33 > 0.20) and baseline (0.25 > 0.20) rank breaking first.
+    top10 = audit.top_k_metrics[0]
+    assert top10.positional_match_count == 2
+
+
 async def test_async_scoring_uses_same_publication_temporal_bonus_as_sync() -> None:
     db, _ = _make_db()
     curator = PoolCurator(db)

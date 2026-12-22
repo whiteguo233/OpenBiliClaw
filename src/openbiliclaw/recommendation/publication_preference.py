@@ -48,6 +48,8 @@ _PRESET_ALIASES: Final = {
 def _parse_date(value: date | str | None, *, field_name: str) -> date | None:
     if value is None:
         return None
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     if isinstance(value, str) and not value.strip():
