@@ -310,7 +310,9 @@ def test_entry_worker_dispatch_converts_child_crashes_to_system_exit() -> None:
     dispatch = source.split("runpy.run_module(sys.argv[2]", 1)[1]
     guard = dispatch.split("raise SystemExit(0)", 1)[0]
 
-    assert "except Exception:" in guard
+    assert "except Exception as exc:" in guard
+    assert "_report_desktop_startup_failure(" in guard
+    assert "print_exc" not in guard
     assert "SystemExit(1)" in guard
 
 
