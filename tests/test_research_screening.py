@@ -212,6 +212,7 @@ async def test_search_and_native_detail_through_real_agent_loop():
 @pytest.mark.parametrize("mobile", [False, True])
 def test_screening_in_existing_chat_ui(tmp_path, monkeypatch, mobile):
     """Actual Chromium UI, FastAPI SSE and SQLite; only the inputs are fixtures."""
+    import asyncio
     import socket
     import threading
     import time
@@ -225,9 +226,22 @@ def test_screening_in_existing_chat_ui(tmp_path, monkeypatch, mobile):
     playwright = pytest.importorskip("playwright.sync_api")
     app, db = _build_app(tmp_path, monkeypatch, enabled=False, password=None)
     model = OfflinePlanner()
-    registry = build_agent_tool_registry(
-        AgentToolContext(database=db, research_backends=(backend(),))
-    )
+    source = backend()
+    source_search = source.search
+    blocked = threading.Event()
+    stopped = threading.Event()
+
+    async def search(query, **kwargs):
+        if query == "慢测试":
+            blocked.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+        return await source_search(query, **kwargs)
+
+    monkeypatch.setattr(source, "search", search)
+    registry = build_agent_tool_registry(AgentToolContext(database=db, research_backends=(source,)))
     context = app.state.runtime_context
     context.agent_tool_registry = registry
     context.agent_loop = AgentLoop(model, registry)
@@ -289,6 +303,29 @@ def test_screening_in_existing_chat_ui(tmp_path, monkeypatch, mobile):
             ).fetchone()[0]
             assert result.index(A) < result.index(B) and C not in result
             assert model.calls == before_calls
+            if mobile:
+                question = "仅在B站搜索「慢测试」，显示互动量"
+                page.locator("#chat-input").fill(question)
+                page.locator("#chat-send").click()
+                assert blocked.wait(5)
+                page.get_by_role("button", name="停止回复").click()
+                label = page.get_by_text("回复已停止", exact=True)
+                playwright.expect(label).to_be_visible()
+                assert stopped.wait(5)
+                page.reload()
+                chat.click()
+                playwright.expect(label).to_be_visible()
+                assert (
+                    db.conn.execute(
+                        "SELECT status FROM chat_turns WHERE message=?", (question,)
+                    ).fetchone()[0]
+                    == "cancelled"
+                )
+                page.locator("#chat-input").fill(QUESTION + "，显示原链接")
+                page.locator("#chat-send").click()
+                playwright.expect(
+                    page.get_by_role("link", name="剪辑教程 高播放").last
+                ).to_be_visible()
             browser.close()
     finally:
         server.should_exit = True

@@ -65,3 +65,16 @@ thresholds do not display misleading rows. AND, intervals, known zero and
 missing-data handling remain deterministic. English sort suffixes now retain
 direction, with stable ties and unknown metrics last within a reliability band.
 Any typed OR predicate survives explicit same-conversation offline re-sorting.
+
+### Mobile ordinary-chat cancellation
+
+Mobile Web exposes **停止回复** once the durable ordinary chat turn exists.
+The native client submits the same cancellation request instead of merely
+dropping the local wait. Cancellation checks the existing channel and
+conversation binding and atomically settles only a pending ordinary chat
+turn. The active execution is interrupted and terminal rows are not restarted.
+Confirmed Agent events are retained; unverified token deltas are not a reply.
+Disconnecting/reloading is not cancellation. This separately leaves the
+durable task-center cancellation contract unchanged.
+An already-started provider request or approved external operation cannot
+be promised to be recalled or refunded.

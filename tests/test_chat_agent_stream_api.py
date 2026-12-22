@@ -1790,3 +1790,98 @@ def test_research_timeout_then_followup_in_same_session_skips_failure_learning(
                 assert "构建 Python 命令行界面" in saved["reply"]
                 assert len(learned) == 1
         assert model.calls == readme.await_count == 2
+
+
+@pytest.mark.parametrize("path", ["/api/chat/agent/stream", "/api/chat/stream"])
+async def test_cancel_active_chat_round_keeps_checkpoint_and_does_not_replay(
+    tmp_path: Path, path: str
+) -> None:
+    import httpx
+
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+    resumed = False
+
+    class Dialogue(FakeAgentDialogue):
+        async def stream_agent_reply(self, *args: Any, **kwargs: Any) -> Any:
+            if args[1] == "unrelated":
+                yield AgentEvent(type="final", text="unrelated completed")
+                return
+            yield AgentEvent(
+                type="tool_result", step=1, tool_name="test", text="confirmed evidence"
+            )
+            entered.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+            nonlocal resumed
+            resumed = True
+
+        async def respond_stream(self, message: str, **kwargs: Any) -> Any:
+            if message == "unrelated":
+                yield "unrelated completed"
+                return
+            yield "tentative text"
+            entered.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+            nonlocal resumed
+            resumed = True
+
+    app = _app(tmp_path, Dialogue([]))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 12345)),
+        base_url="http://127.0.0.1",
+    ) as c:
+        payload = {"turn_id": "round-stop-test", "message": "read only", "streaming": True}
+        response = await c.post("/api/chat/turns", json=payload)
+        assert response.status_code == 200, response.text
+        turn = response.json()
+        stream = asyncio.create_task(c.post(path, json=payload))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert (
+            await c.post("/api/chat/sessions", json={"session_id": "unrelated"})
+        ).status_code == 200
+        sibling = {
+            **payload,
+            "turn_id": "other-round",
+            "session_id": "unrelated",
+            "message": "unrelated",
+        }
+        assert (await c.post("/api/chat/turns", json=sibling)).status_code == 200
+        other_stream = asyncio.create_task(c.post(path, json=sibling))
+        uri = "/api/chat/turns/round-stop-test/cancel"
+        mismatch = await c.post(uri, json={"session": turn["session"], "session_id": "another"})
+        assert mismatch.status_code == 404
+        binding = {key: turn[key] for key in ("session", "session_id")}
+        for _ in range(2):
+            ack = await c.post(uri, json=binding)
+            assert ack.status_code == 200
+            assert ack.json()["status"] == "cancelled"
+        await asyncio.wait_for(stopped.wait(), 5)
+        result = await asyncio.wait_for(stream, 5)
+        assert ("cancelled", {"status": "cancelled"}) in _parse_sse(result.text)
+        assert not resumed
+        other = await asyncio.wait_for(other_stream, 5)
+        assert any(
+            kind == "done" and data.get("reply") == "unrelated completed"
+            for kind, data in _parse_sse(other.text)
+        )
+        late = await c.post(
+            "/api/chat/turns/other-round/cancel",
+            json={"session": turn["session"], "session_id": "unrelated"},
+        )
+        assert late.json()["status"] == "completed"
+        saved = (await c.get("/api/chat/turns/round-stop-test")).json()
+        assert saved["status"] == "cancelled"
+        assert not saved["reply"]
+        if path.endswith("/agent/stream"):
+            assert any(
+                e.get("type") == "tool_result" and "confirmed evidence" in e.get("text", "")
+                for e in saved["payload"]["agent_events"]
+            )
+        replay = await c.post(path, json=payload)
+        assert ("cancelled", {"status": "cancelled"}) in _parse_sse(replay.text)

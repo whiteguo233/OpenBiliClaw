@@ -6859,7 +6859,7 @@ ${cardFeedbackBarHtml()}`;
             onContent(String(data.delta || ""));
           } else if (currentEvent === "tool_call" && typeof onToolCall === "function") {
             onToolCall(data);
-          } else if (currentEvent === "done" && typeof onDone === "function") {
+          } else if ((currentEvent === "done" || currentEvent === "cancelled") && typeof onDone === "function") {
             onDone(data);
           } else if (currentEvent === "phase" && typeof onPhase === "function") {
             onPhase(data);
@@ -8439,7 +8439,7 @@ ${cardFeedbackBarHtml()}`;
         applyApprovalExecutingOverrides(chatAgentCore.buildAgentProcess(chatAgentCore.turnAgentEvents(turn))),
       );
       const failed = ["error", "failed"].includes(String(turn.status || "").toLowerCase());
-      const reply = failed
+      const reply = turn.status === "cancelled" ? "回复已停止" : failed
         ? String(turn.error || "这句还没发出去，稍后再试。")
         : String(turn.reply || turn.assistant_message || "");
       const replyBubble = reply
@@ -8450,6 +8450,12 @@ ${cardFeedbackBarHtml()}`;
 
     function handleAgentStreamEvent(name, data, live) {
       if (!chatAgentCore) return;
+      if (name === "cancelled") {
+        live.replyText = "回复已停止";
+        live.finished = true;
+        renderChat({ forceBottom: true });
+        return;
+      }
       if (name === "done") {
         live.replyText = String(data?.reply || live.process.finalText || live.replyText || "");
         if (data?.skill && live.sessionId === state.agentChat.sessionId &&
@@ -8553,7 +8559,7 @@ ${cardFeedbackBarHtml()}`;
           renderChat({ forceBottom: true });
         },
         onDone: (data) => {
-          accumulated = String(data.reply || accumulated);
+          accumulated = data.status === "cancelled" ? "回复已停止" : String(data.reply || accumulated);
           void finish(accumulated);
         },
       });

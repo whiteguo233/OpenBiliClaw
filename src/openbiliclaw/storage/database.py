@@ -3974,6 +3974,17 @@ class Database:
             self._touch_chat_session_for_turn(turn_id)
         return cursor.rowcount == 1
 
+    def cancel_chat_turn(self, turn_id: str, *, session: str, session_id: str) -> bool:
+        """Only the matching, still-pending ordinary chat round may be stopped."""
+        cursor = self._execute_write(
+            """
+            UPDATE chat_turns SET status='cancelled', updated_at=CURRENT_TIMESTAMP
+            WHERE turn_id=? AND session=? AND session_id=? AND scope='chat' AND status='pending'
+            """,
+            (turn_id, session, session_id),
+        )
+        return cursor.rowcount == 1
+
     def fail_chat_turn(self, turn_id: str, *, error: str, reply: str = "") -> bool:
         """CAS a pending popup chat turn to an explicit terminal failure."""
         cursor = self._execute_write(
@@ -4246,7 +4257,7 @@ class Database:
                     json(?)
                 ),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE turn_id = ?
+            WHERE turn_id = ? AND status != 'cancelled'
             """,
             (serialized, turn_id),
         )

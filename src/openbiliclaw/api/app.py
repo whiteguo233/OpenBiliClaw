@@ -12726,6 +12726,50 @@ def create_app(
             reply = safe_llm_failure_message(exc)
         return JSONResponse(content={"reply": reply})
 
+    chat_agent_stream_tasks: set[asyncio.Task[None]] = set()
+    chat_turn_executions: dict[str, set[asyncio.Task[None]]] = {}
+
+    def _track_chat_turn_execution(turn_id: str, task: asyncio.Task[None]) -> None:
+        pending = chat_turn_executions.setdefault(turn_id, set())
+        pending.add(task)
+
+        def release(done: asyncio.Task[None]) -> None:
+            pending.discard(done)
+            if not pending and chat_turn_executions.get(turn_id) is pending:
+                chat_turn_executions.pop(turn_id, None)
+
+        task.add_done_callback(release)
+
+    async def _durable_chat_stream(turn_id: str, events: AsyncIterator[str]) -> AsyncIterator[str]:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        subscribed = True
+
+        async def produce() -> None:
+            async with aclosing(events):
+                async for frame in events:
+                    if subscribed:
+                        queue.put_nowait(frame)
+
+        def finished(done: asyncio.Task[None]) -> None:
+            chat_agent_stream_tasks.discard(done)
+            if not done.cancelled() and done.exception() is not None:
+                logger.error("Durable chat producer failed", exc_info=done.exception())
+            if subscribed:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(produce(), name=f"chat-stream:{turn_id}")
+        chat_agent_stream_tasks.add(task)
+        task.add_done_callback(finished)
+        _track_chat_turn_execution(turn_id, task)
+        try:
+            while (frame := await queue.get()) is not None:
+                yield frame
+            row = _get_chat_turn_row(turn_id)
+            if row is not None and row.get("status") == "cancelled":
+                yield 'event: cancelled\ndata: {"status":"cancelled"}\n\n'
+        finally:
+            subscribed = False
+
     @app.post("/api/chat/stream")
     async def chat_stream(payload: ChatTurnIn) -> StreamingResponse:
         """SSE chat endpoint for streamed content display.
@@ -12829,6 +12873,8 @@ def create_app(
                         if latest is None:
                             yield sse("error", {"error": "Chat turn not found."})
                             return
+                        if latest.status == "cancelled":
+                            return
                         if latest.status != "pending":
                             reply = latest.error if latest.status == "failed" else latest.reply
                             yield sse("content", {"delta": reply})
@@ -12865,15 +12911,15 @@ def create_app(
             yield sse("done", {"reply": reply})
 
         return StreamingResponse(
-            _sse_heartbeat_wrap(_event_stream()),
+            _sse_heartbeat_wrap(
+                _durable_chat_stream(turn_id, _event_stream()) if turn_id else _event_stream()
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
         )
-
-    chat_agent_stream_tasks: set[asyncio.Task[None]] = set()
 
     @app.post("/api/chat/agent/stream")
     async def chat_agent_stream(payload: ChatTurnIn) -> StreamingResponse:
@@ -12993,6 +13039,8 @@ def create_app(
                         latest = _normalize_chat_turn(latest_row) if latest_row else None
                         if latest is None:
                             yield sse("error", {"error": "Chat turn not found."})
+                            return
+                        if latest.status == "cancelled":
                             return
                         if latest.status != "pending":
                             saved_events = latest.payload.get("agent_events", [])
@@ -13140,29 +13188,10 @@ def create_app(
                 },
             )
 
-        async def _durable_event_stream() -> AsyncIterator[str]:
-            # The producer owns execution; closing one HTTP subscriber must
-            # never restart a partially executed write on the fallback lane.
-            queue: asyncio.Queue[str | None] = asyncio.Queue()
-
-            async def produce() -> None:
-                try:
-                    async for frame in _event_stream():
-                        queue.put_nowait(frame)
-                finally:
-                    queue.put_nowait(None)
-
-            task = asyncio.create_task(produce(), name=f"chat-agent-stream:{turn_id}")
-            chat_agent_stream_tasks.add(task)
-            task.add_done_callback(chat_agent_stream_tasks.discard)
-            while True:
-                frame = await queue.get()
-                if frame is None:
-                    return
-                yield frame
-
         return StreamingResponse(
-            _sse_heartbeat_wrap(_durable_event_stream() if turn_id else _event_stream()),
+            _sse_heartbeat_wrap(
+                _durable_chat_stream(turn_id, _event_stream()) if turn_id else _event_stream()
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -14755,8 +14784,18 @@ def create_app(
                     turn_id,
                 )
 
+    async def _process_cancellable_chat_turn(turn_id: str) -> None:
+        execution = asyncio.create_task(_complete_durable_chat_turn(turn_id))
+        _track_chat_turn_execution(turn_id, execution)
+        try:
+            await execution
+        except asyncio.CancelledError:
+            row = _get_chat_turn_row(turn_id)
+            if row is None or row.get("status") != "cancelled":
+                raise
+
     chat_reply_scheduler = DurableChatReplyScheduler(
-        processor=_complete_durable_chat_turn,
+        processor=_process_cancellable_chat_turn,
         database_resolver=lambda: getattr(ctx, "database", None),
     )
     app.state.chat_reply_scheduler = chat_reply_scheduler
@@ -15324,6 +15363,31 @@ def create_app(
         if turn.status == "pending":
             chat_reply_scheduler.schedule(turn.turn_id)
         return turn
+
+    @app.post("/api/chat/turns/{turn_id}/cancel", response_model=ChatTurnOut)
+    async def cancel_chat_turn(turn_id: str, payload: dict[str, str]) -> ChatTurnOut:
+        session = payload.get("session", "").strip()
+        session_id = payload.get("session_id", "").strip()
+        if not session or not session_id:
+            raise HTTPException(status_code=422, detail="Chat turn session is required.")
+        row = _get_chat_turn_row(turn_id)
+        if (
+            row is None
+            or row.get("session") != session
+            or row.get("session_id") != session_id
+            or row.get("scope") != "chat"
+        ):
+            raise HTTPException(status_code=404, detail="Chat turn not found.")
+        cancel = _chat_db_method("cancel_chat_turn")
+        if cancel is None:
+            raise HTTPException(status_code=503, detail="Chat turn cancellation is unavailable.")
+        if cancel(turn_id, session=session, session_id=session_id):
+            for task in tuple(chat_turn_executions.get(turn_id, ())):
+                task.cancel()
+        updated = _get_chat_turn_row(turn_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Chat turn not found.")
+        return _normalize_chat_turn(updated)
 
     # --- Multi-session chat endpoints (「聊一聊」 M5) ---
 

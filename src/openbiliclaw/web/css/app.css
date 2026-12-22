@@ -2701,6 +2701,8 @@ body.chat-view-active.chat-keyboard-active .chat-input { max-height: 88px; min-h
   font: inherit;
 }
 
+.chat-stop-btn { min-height: 44px; padding: 8px 14px; }
+
 .chat-retry-btn:active { opacity: 0.6; }
 
 /* ── Reduced Motion ───────────────────────────────────────── */

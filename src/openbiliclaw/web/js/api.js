@@ -416,6 +416,13 @@ export async function startChatTurn({
   return requestJson("/chat/turns", { ...json(payload), timeoutMs: CHAT_TURN_CREATE_TIMEOUT_MS });
 }
 
+export async function cancelChatTurn(turn) {
+  return requestJson(`/chat/turns/${encodeURIComponent(turn.turn_id)}/cancel`, json({
+    session: turn.session,
+    session_id: turn.session_id,
+  }));
+}
+
 export async function fetchChatTurn(turnId, { signal, timeoutMs = 10_000 } = {}) {
   return requestJson(`/chat/turns/${encodeURIComponent(turnId)}`, { signal, timeoutMs });
 }
@@ -533,7 +540,7 @@ export async function streamAgentChatTurn({
   );
   const response = await postSse("/chat/agent/stream", body, { signal: watchdog.signal });
   await readSseStream(response, (name, data) => {
-    if (name === "done") donePayload = data;
+    if (name === "done" || name === "cancelled") donePayload = data;
     if (name === "error") {
       const err = new Error(String(data?.error || "对话失败了，请稍后重试。"));
       err.agentStreamError = true;
@@ -577,7 +584,7 @@ export async function streamChatTurnLegacy({
   await readSseStream(response, (name, data) => {
     if (name === "content") onContent?.(String(data?.delta || ""));
     else if (name === "tool_call") onContent?.(`\n\n🔧 调用工具：${String(data?.name || "工具")}\n`);
-    else if (name === "done") donePayload = data;
+    else if (name === "done" || name === "cancelled") donePayload = data;
   }, watchdog);
   if (donePayload) onDone?.(donePayload);
   return donePayload;
