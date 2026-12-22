@@ -1330,6 +1330,14 @@ class ResearchTurn:
                 else ""
             )
             return note + report + "\n\n资料范围：" + self._gap()
+        if (
+            self.screening.active
+            and not self.screening_comparison
+            and self.searched
+            and not self.materials
+            and (restriction := self.channels.notes())
+        ):
+            return "本轮未取得可展示的检索结果。\n\n检索范围与限制：" + restriction + "。"
         notes = self._snapshot_notes()
         default = "本轮未能完成原文核对。" if self._minimum == 1 else "本轮未能完成可靠对比。"
         lines = [*notes.values()] if notes else [explanation or default]

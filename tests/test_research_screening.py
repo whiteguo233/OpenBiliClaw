@@ -504,3 +504,55 @@ def test_blanket_no_network_with_denied_url_is_not_just_url_denial():
     assert not forbids_network_evidence(
         "不要联网补搜，只打开 https://www.v2ex.com/t/1266443，显示互动量"
     )
+
+
+@pytest.mark.parametrize("real_only", [False, True])
+async def test_v2ex_same_candidates_distinguish_explicit_reality_from_ambiguous_query(real_only):
+    from types import SimpleNamespace
+
+    from openbiliclaw.agent.tools.registry import tool_user_message
+    from openbiliclaw.agent.tools.research_tools import search_platform
+    from openbiliclaw.discovery.inspiration_provider import V2EXPlatformSearchBackend
+
+    rows = [
+        {"id": "1", "title": "WORLD 游玩笔记", "content": "在太阳岛种咖啡"},
+        {"id": "2", "title": "咖啡烘焙经验", "content": "聊手冲咖啡"},
+        {"id": "3", "title": "家庭饮品", "content": "平时喝咖啡和茶"},
+    ]
+    client = SimpleNamespace(search_topics=AsyncMock(return_value=SimpleNamespace(data=rows)))
+    context = AgentToolContext(research_backends=(V2EXPlatformSearchBackend(client),))
+    intent = "只查现实中的咖啡，排除游戏" if real_only else "找咖啡"
+    token = tool_user_message.set(intent + "，显示互动量")
+    try:
+        result = json.loads(await search_platform(context, {"platform": "v2ex", "query": "咖啡"}))
+    finally:
+        tool_user_message.reset(token)
+    assert [r["title"] for r in result["items"]] == [
+        "咖啡烘焙经验",
+        *(["WORLD 游玩笔记"] if not real_only else []),
+        "家庭饮品",
+    ]
+    if not real_only:
+        assert result["items"][1]["research_signals"]["relevance"] == "virtual_context"
+    assert client.search_topics.await_count == 1
+
+
+def test_empty_screening_uses_search_wording_and_preserves_explicit_comparison():
+    from openbiliclaw.agent.research_turn import ResearchTurn
+    from openbiliclaw.agent.tools.registry import ToolResult
+
+    registry = build_agent_tool_registry(AgentToolContext(research_backends=(backend(),)))
+    for comparison in (False, True):
+        request = ("比较原文，并" if comparison else "") + "显示互动量"
+        state = ResearchTurn(request, registry)
+        page = {"coverage": "仅最新与热门", "items": []}
+        state.channels.observe(
+            "search_platform_content",
+            {"platform": "v2ex"},
+            ToolResult(ok=True, content=json.dumps(page)),
+            page,
+        )
+        reply = state.partial()
+        assert ("未取得可展示的检索结果" in reply) is not comparison
+        assert ("相互核对" in reply or "可靠对比" in reply) is comparison
+        assert "最新和热门" in reply
