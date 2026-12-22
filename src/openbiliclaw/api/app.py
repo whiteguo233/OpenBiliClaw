@@ -23245,6 +23245,21 @@ def create_app(
                         if field_name in {"provider_type", "auth_mode", "api_flavor"}:
                             new_value = new_value.strip().lower()
                         setattr(target, field_name, new_value)
+                    if existing is not None and existing.api_key:
+                        old_url = existing.base_url.strip().rstrip("/")
+                        new_url = target.base_url.strip().rstrip("/")
+                        minimax_urls = {"https://api.minimax.cn/v1", "https://api.minimax.io/v1"}
+                        if (
+                            old_url != new_url
+                            and ({old_url, new_url} & minimax_urls)
+                            and target.api_key == existing.api_key
+                        ):
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "MiniMax endpoint changed; enter a new API Key for that region."
+                                ),
+                            )
                     if "enabled" in raw_instance:
                         target.enabled = _as_bool(raw_instance["enabled"])
                     if "num_ctx" in raw_instance:
@@ -23667,6 +23682,26 @@ def create_app(
             message = message.replace(secret, "[REDACTED]")
         return message[:1000] + ("..." if len(message) > 1000 else "")
 
+    def _minimax_discovery_error(exc: Exception) -> str:
+        """Give bounded diagnostics for official MiniMax endpoints, no remote body."""
+        import httpx
+
+        status = getattr(exc, "status_code", None)
+        if status in (401, 403):
+            return (
+                "MiniMax authentication failed: check API Key and account region "
+                "(CN or international)."
+            )
+        if status in (400, 404, 405):
+            return "MiniMax model-list endpoint rejected the request: check Base URL ending in /v1."
+        if status == 429:
+            return "MiniMax model-list request was rate limited; try later."
+        if isinstance(exc, (TimeoutError, httpx.RequestError)) or type(exc).__name__ in {
+            "APIConnectionError", "APITimeoutError"
+        }:
+            return "MiniMax network request failed or timed out; check connectivity."
+        return "MiniMax model-list request failed; check the service and try again."
+
     async def _discover_llm_models(
         cfg: Any,
         *,
@@ -23791,7 +23826,13 @@ def create_app(
                 provider=provider,
                 reasoning_efforts=efforts,
                 reasoning_efforts_source=effort_source,
-                error=_safe_model_discovery_error(exc, api_key),
+                error=(
+                    _minimax_discovery_error(exc)
+                    if str(getattr(instance, "base_url", "")).rstrip("/") in {
+                        "https://api.minimax.cn/v1", "https://api.minimax.io/v1"
+                    }
+                    else _safe_model_discovery_error(exc, api_key)
+                ),
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
 

@@ -428,7 +428,7 @@
                 <h3 id="llmInstancesHeading">LLM 实例</h3>
                 <p class="settings-note-inline">一个实例就是完整可调用端点：渠道、Base URL、凭据和模型都在这里配置。</p>
               </div>
-              <button class="pill-btn primary llm-add-instance" id="addLlmInstance" type="button">
+              <button class="pill-btn primary llm-add-instance" id="addLlmInstance" type="button" disabled>
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                 新建实例
               </button>
@@ -1968,6 +1968,11 @@
             </button>
           </div>
           <div class="llm-instance-form">
+            <label class="settings-field full" id="llmInstancePresetField">
+              <span>快速配置</span>
+              <select id="llmInstancePreset"><option value="">手动配置</option><option value="minimax-cn">MiniMax 中国站</option><option value="minimax-io">MiniMax 国际站</option></select>
+              <small class="llm-field-help">MiniMax：选择 API Key 所属站点，模型可手填（如 MiniMax-M4、MiniMax-M3.1-Flash）。获取模型不等于连接测试；保存后按需加入调用链。</small>
+            </label>
             <label class="settings-field"><span>实例名称</span><input id="llmInstanceName" autocomplete="off" placeholder="例如：DeepSeek 官方"></label>
             <label class="settings-field"><span>实例 ID</span><input id="llmInstanceId" autocomplete="off" spellcheck="false" placeholder="deepseek-main" aria-describedby="llmInstanceIdHint"></label>
             <p class="settings-note-inline llm-instance-id-hint" id="llmInstanceIdHint">保存后 ID 不可修改；调用链通过它稳定引用实例。</p>

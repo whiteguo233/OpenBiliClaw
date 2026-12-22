@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
@@ -24,7 +25,6 @@ from openbiliclaw.llm.base import LLMResponse
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import pytest
 
 
 def _instance(
@@ -458,3 +458,99 @@ def test_discover_models_points_opencode_go_at_the_console_model_list(
     # sends users to the console instead of probing a 404.
     assert "https://opencode.ai/console/go#models" in body["error"]
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    ["https://api.minimax.cn/v1", "https://api.minimax.io/v1"],
+)
+def test_minimax_model_discovery_does_not_reuse_other_region_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, endpoint: str
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    async def fake_list_models(self: Any) -> list[str]:
+        calls.append((str(self.base_url), str(self._client.api_key)))
+        return ["MiniMax-M4"]
+
+    monkeypatch.setattr(
+        "openbiliclaw.llm.openai_provider.OpenAIProvider.list_models", fake_list_models
+    )
+    client, path = _client(monkeypatch, tmp_path, _native_config())
+    before = path.read_bytes()
+    payload = _native_payload_from_get(client.get("/api/config").json()["llm"])
+    payload["instances"]["gateway-a"]["base_url"] = endpoint
+    bad = client.post("/api/config/discover-models", json={
+        "instance_id": "gateway-a", "config": {"llm": payload}
+    })
+    assert bad.status_code == 400
+    assert not calls
+    payload["instances"]["gateway-a"]["api_key"] = "new-region-key"
+    good = client.post("/api/config/discover-models", json={
+        "instance_id": "gateway-a", "config": {"llm": payload}
+    })
+    assert good.status_code == 200
+    assert good.json()["models"] == ["MiniMax-M4"]
+    assert calls == [(endpoint, "new-region-key")]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("status", "diagnostic"),
+    [(401, "authentication"), (404, "Base URL"), (429, "rate limited"), (500, "failed")],
+)
+def test_minimax_discovery_errors_do_not_echo_remote_body(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int, diagnostic: str
+) -> None:
+    class RemoteError(Exception):
+        status_code = status
+
+    async def fake_list_models(self: Any) -> list[str]:
+        raise RemoteError("private response body, secret-a")
+
+    monkeypatch.setattr(
+        "openbiliclaw.llm.openai_provider.OpenAIProvider.list_models", fake_list_models
+    )
+    config = _native_config()
+    config.llm.instances["gateway-a"].base_url = "https://api.minimax.cn/v1"
+    client, path = _client(monkeypatch, tmp_path, config)
+    before = path.read_bytes()
+    response = client.post(
+        "/api/config/discover-models",
+        json={"instance_id": "gateway-a", "config": {}},
+    )
+    assert response.status_code == 200
+    assert response.json()["ok"] is False
+    assert diagnostic in response.json()["error"]
+    assert "secret-a" not in response.text and "private response body" not in response.text
+    assert path.read_bytes() == before
+
+
+async def test_minimax_documented_wire_format_is_openai_compatible(monkeypatch) -> None:
+    import httpx
+    from openai import AsyncOpenAI
+
+    from openbiliclaw.llm import openai_provider
+
+    calls = []
+
+    def model_list(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, str(request.url), request.headers["Authorization"]))
+        return httpx.Response(200, json={
+            "object": "list",
+            "data": [{"id": "MiniMax-M4", "object": "model", "created": 1795848530,
+                      "owned_by": "minimax"}],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(model_list)) as http:
+        def sdk(**kwargs: Any) -> AsyncOpenAI:
+            kwargs["http_client"] = http
+            return AsyncOpenAI(**kwargs)
+
+        monkeypatch.setattr(openai_provider, "AsyncOpenAI", sdk)
+        provider = openai_provider.OpenAIProvider(
+            api_key="fixture-key", model="MiniMax-M4", base_url="https://api.minimax.cn/v1",
+            provider_name="openai_compatible",
+        )
+        assert await provider.list_models() == ["MiniMax-M4"]
+    assert calls == [("GET", "https://api.minimax.cn/v1/models", "Bearer fixture-key")]

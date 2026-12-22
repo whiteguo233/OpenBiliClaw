@@ -11285,6 +11285,8 @@ ${cardFeedbackBarHtml()}`;
     }
 
     function renderLlmRouting() {
+      const add = $("#addLlmInstance");
+      if (add) add.disabled = !state.llmDraft;
       if (!state.llmDraft) return;
       renderLlmInstances();
       renderLlmChain("default", "llmDefaultChain", "llmDefaultChainPicker");
@@ -11333,7 +11335,10 @@ ${cardFeedbackBarHtml()}`;
       status.textContent = text;
     }
 
+    let llmModelDiscoveryGeneration = 0;
+
     function resetLlmModelDiscovery() {
+      llmModelDiscoveryGeneration++;
       renderLlmDatalist("llmInstanceModelOptions", []);
       const providerType = getInput("llmInstanceProviderType");
       const codexMode =
@@ -11353,6 +11358,43 @@ ${cardFeedbackBarHtml()}`;
             ? "可从 OpenAI 兼容 /models 获取；接口不支持时仍可手填。"
             : "该 Provider 没有 OpenAI /models 发现契约，模型名请手填。"
       );
+    }
+
+    const MINIMAX_PRESET_URLS = {
+      "minimax-cn": "https://api.minimax.cn/v1",
+      "minimax-io": "https://api.minimax.io/v1"
+    };
+
+    function minimaxEndpointChanged(current, baseUrl) {
+      const previous = String(current?.base_url || "").trim().replace(/\/$/, "");
+      const next = String(baseUrl || "").trim().replace(/\/$/, "");
+      const urls = Object.values(MINIMAX_PRESET_URLS);
+      return previous !== next && (urls.includes(previous) || urls.includes(next));
+    }
+
+    function applyLlmInstancePreset() {
+      if (state.llmEditingInstanceId) return;
+      const preset = getInput("llmInstancePreset");
+      const endpoint = MINIMAX_PRESET_URLS[preset];
+      setInput("llmInstanceApiKey", "");
+      $("#llmInstanceBaseUrl").readOnly = Boolean(endpoint);
+      if (!endpoint) {
+        setInput("llmInstanceBaseUrl", "");
+        setInput("llmInstanceModel", "");
+        return resetLlmModelDiscovery();
+      }
+      setSelect("llmInstanceProviderType", "openai_compatible");
+      setInput("llmInstanceName", preset === "minimax-cn" ? "MiniMax 中国站" : "MiniMax 国际站");
+      let candidate = preset;
+      let suffix = 2;
+      while (state.llmDraft?.instances[candidate]) candidate = `${preset}-${suffix++}`;
+      setInput("llmInstanceId", candidate);
+      setInput("llmInstanceModel", "MiniMax-M4");
+      setInput("llmInstanceBaseUrl", endpoint);
+      setInput("llmInstanceReasoning", "");
+      setSelect("llmInstanceApiFlavor", "");
+      $("#llmInstanceDialog").dataset.providerType = "openai_compatible";
+      syncLlmInstanceConditionalFields();
     }
 
     function buildLlmModelDiscoveryRequest() {
@@ -11411,9 +11453,16 @@ ${cardFeedbackBarHtml()}`;
     }
 
     async function discoverLlmInstanceModels() {
+      const current = state.llmDraft?.instances[state.llmEditingInstanceId] || {};
+      if (minimaxEndpointChanged(current, getInput("llmInstanceBaseUrl")) &&
+          current.api_key && !getInput("llmInstanceApiKey").trim()) {
+        setLlmModelDiscoveryStatus("error", "站点已变更，请重新输入对应站点的 API Key。");
+        return;
+      }
       const request = buildLlmModelDiscoveryRequest();
       const button = $("#refreshLlmInstanceModels");
       if (!request || !button || button.disabled) return;
+      const generation = ++llmModelDiscoveryGeneration;
       button.disabled = true;
       button.textContent = "获取中…";
       setLlmModelDiscoveryStatus("pending", "正在向当前端点请求 /models…");
@@ -11427,6 +11476,7 @@ ${cardFeedbackBarHtml()}`;
             config: request.config
           })
         });
+        if (generation !== llmModelDiscoveryGeneration) return;
         if (Array.isArray(result?.reasoning_efforts) && result.reasoning_efforts.length) {
           renderLlmDatalist(
             "llmInstanceReasoningOptions",
@@ -11446,13 +11496,16 @@ ${cardFeedbackBarHtml()}`;
             : "接口返回了空列表；保留当前手填值。"
         );
       } catch (error) {
+        if (generation !== llmModelDiscoveryGeneration) return;
         setLlmModelDiscoveryStatus(
           "error",
           `获取失败：${error?.message || "未知错误"}；当前输入未改动，仍可手填。`
         );
       } finally {
-        button.disabled = false;
-        button.textContent = "获取模型";
+        if (generation === llmModelDiscoveryGeneration) {
+          button.disabled = false;
+          button.textContent = "获取模型";
+        }
       }
     }
 
@@ -11486,6 +11539,9 @@ ${cardFeedbackBarHtml()}`;
       llmDialogReturnFocus = document.activeElement;
       dialog.dataset.providerType = instance?.provider_type || "";
       $("#llmInstanceDialogTitle").textContent = instance ? "编辑 LLM 实例" : "新建 LLM 实例";
+      setSelect("llmInstancePreset", "");
+      $("#llmInstancePresetField").hidden = Boolean(instance);
+      $("#llmInstanceBaseUrl").readOnly = false;
       setInput("llmInstanceName", instance?.name || "");
       setInput("llmInstanceId", instanceId);
       $("#llmInstanceId").disabled = Boolean(instance);
@@ -11522,6 +11578,7 @@ ${cardFeedbackBarHtml()}`;
       dialog.hidden = true;
       document.body.classList.remove("llm-dialog-open");
       state.llmEditingInstanceId = "";
+      llmModelDiscoveryGeneration++;
       if (llmDialogReturnFocus?.focus) llmDialogReturnFocus.focus();
       llmDialogReturnFocus = null;
     }
@@ -11563,6 +11620,10 @@ ${cardFeedbackBarHtml()}`;
       }
       const current = state.llmDraft.instances[existingId] || {};
       const typedKey = getInput("llmInstanceApiKey");
+      if (minimaxEndpointChanged(current, baseUrl) && current.api_key && !typedKey.trim()) {
+        error.textContent = "站点已变更，请重新输入对应站点的 API Key。";
+        return;
+      }
       const authMode = providerType === "openai" ? getInput("llmInstanceAuthMode") || "api_key" : "";
       const effectiveKey = $("#llmInstanceClearApiKey")?.checked
         ? ""
@@ -14662,7 +14723,19 @@ ${cardFeedbackBarHtml()}`;
     safeBind("[data-close-llm-instance-dialog]", "click", closeLlmInstanceDialog);
     safeBind("#saveLlmInstance", "click", saveLlmInstanceDraft);
     safeBind("#embeddingProvider", "change", syncEmbeddingFields);
-    safeBind("#llmInstanceProviderType", "change", applyLlmProviderDefaults);
+    safeBind("#llmInstancePreset", "change", applyLlmInstancePreset);
+    safeBind("#llmInstanceProviderType", "change", () => {
+      if (getInput("llmInstancePreset")) {
+        setSelect("llmInstancePreset", "");
+        $("#llmInstanceBaseUrl").readOnly = false;
+        setInput("llmInstanceApiKey", "");
+        setInput("llmInstanceBaseUrl", "");
+        setInput("llmInstanceModel", "");
+        setInput("llmInstanceId", "");
+        setInput("llmInstanceName", "");
+      }
+      applyLlmProviderDefaults();
+    });
     safeBind("#refreshLlmInstanceModels", "click", () => { void discoverLlmInstanceModels(); });
     safeBind("#llmInstanceBaseUrl", "input", resetLlmModelDiscovery);
     safeBind("#llmInstanceApiKey", "input", resetLlmModelDiscovery);
