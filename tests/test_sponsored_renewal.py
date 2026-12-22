@@ -362,3 +362,32 @@ def test_cli_free_setup_saves_embedding_choice(
     assert probed == (
         [] if mode == "cloud" else [("my-existing-local-model", "http://127.0.0.1:11435")]
     )
+
+
+async def test_runtime_keychain_interaction_error_is_not_misreported_as_inactive_key(
+    tmp_path: Path,
+) -> None:
+    from openbiliclaw.llm.base import LLMProviderError
+    from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+    from openbiliclaw.llm.sponsored_errors import SponsoredKeychainInteractionError
+
+    cfg = config_at(tmp_path)
+    command = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stderr.write("
+        "'obc-sponsored-runtime: ledger keychain error: OS status -25308 private-detail\\n');"
+        "sys.exit(1)",
+    ]
+    cfg.llm.sponsored = replace(cfg.llm.sponsored, runtime_path=shlex.join(command))
+    sdk = SponsoredProvider(command, registry=approved_registry())
+    try:
+        with pytest.raises(SponsoredKeychainInteractionError) as error:
+            _ = [chunk async for chunk in sdk.stream_complete(MESSAGES)]
+        assert error.value.code == "UNAVAILABLE"
+        assert "private-detail" not in str(error.value)
+        with pytest.raises(LLMProviderError, match="macOS 钥匙串当前不允许交互授权"):
+            SponsoredChatAdapter._raise(error.value)
+        assert not sponsored_status(cfg)["notices"]
+    finally:
+        await sdk.aclose()

@@ -35,6 +35,12 @@ class SponsoredUnavailableError(SponsoredError):
     code = "UNAVAILABLE"
 
 
+class SponsoredKeychainInteractionError(SponsoredUnavailableError):
+    """macOS denied access to the ledger's Keychain without user interaction."""
+
+    message = "macOS 钥匙串当前不允许交互授权，请在已解锁的桌面会话打开应用后重试。"
+
+
 class SponsoredStartupBusyError(SponsoredUnavailableError):
     """A legacy runtime exited before handshake because its ledger was locked."""
 

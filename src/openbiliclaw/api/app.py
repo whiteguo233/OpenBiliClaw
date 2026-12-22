@@ -23697,7 +23697,8 @@ def create_app(
         if status == 429:
             return "MiniMax model-list request was rate limited; try later."
         if isinstance(exc, (TimeoutError, httpx.RequestError)) or type(exc).__name__ in {
-            "APIConnectionError", "APITimeoutError"
+            "APIConnectionError",
+            "APITimeoutError",
         }:
             return "MiniMax network request failed or timed out; check connectivity."
         return "MiniMax model-list request failed; check the service and try again."
@@ -23828,9 +23829,8 @@ def create_app(
                 reasoning_efforts_source=effort_source,
                 error=(
                     _minimax_discovery_error(exc)
-                    if str(getattr(instance, "base_url", "")).rstrip("/") in {
-                        "https://api.minimax.cn/v1", "https://api.minimax.io/v1"
-                    }
+                    if str(getattr(instance, "base_url", "")).rstrip("/")
+                    in {"https://api.minimax.cn/v1", "https://api.minimax.io/v1"}
                     else _safe_model_discovery_error(exc, api_key)
                 ),
                 latency_ms=int((time.perf_counter() - started) * 1000),
@@ -24291,14 +24291,18 @@ def create_app(
                     latency_ms=int((time.monotonic() - started) * 1000),
                 )
             except Exception as exc:
-                from openbiliclaw.llm.sponsored_errors import SponsoredError
+                from openbiliclaw.llm.sponsored_errors import (
+                    SponsoredError,
+                    SponsoredKeychainInteractionError,
+                )
                 from openbiliclaw.sponsored_status import GUIDANCE
 
-                error = (
-                    GUIDANCE.get(exc.code, ("", f"免费模型测试失败：{exc.code}"))[1]
-                    if isinstance(exc, SponsoredError)
-                    else "免费模型测试失败，请检查组件或稍后重试"
-                )
+                if isinstance(exc, SponsoredKeychainInteractionError):
+                    error = exc.message
+                elif isinstance(exc, SponsoredError):
+                    error = GUIDANCE.get(exc.code, ("", f"免费模型测试失败：{exc.code}"))[1]
+                else:
+                    error = "免费模型测试失败，请检查组件或稍后重试"
                 return ConfigServiceProbeResponse(
                     ok=False,
                     kind="sponsored",

@@ -14,7 +14,7 @@ from .base import (
     LLMResponse,
     LLMStreamChunk,
 )
-from .sponsored_errors import SponsoredError, is_fallback_allowed
+from .sponsored_errors import SponsoredError, SponsoredKeychainInteractionError, is_fallback_allowed
 from .sponsored_profiles import CHAT_MODELS, DEFAULT_CHAT_MODEL
 from .sponsored_router import shared_sponsored_provider
 
@@ -114,6 +114,8 @@ class SponsoredChatAdapter(LLMProvider):
     @staticmethod
     def _raise(exc: SponsoredError) -> NoReturn:
         # Contract/security errors must never silently switch providers.
+        if isinstance(exc, SponsoredKeychainInteractionError):
+            raise LLMProviderError(exc.message) from exc
         if exc.code == "RATE_LIMITED":
             raise LLMRateLimitError("硅基流动免费实例被限流，请稍后重试") from exc
         if exc.code == "AUTH_FAILED":

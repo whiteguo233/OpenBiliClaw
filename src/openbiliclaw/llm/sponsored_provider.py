@@ -33,6 +33,7 @@ from .sponsored_errors import (
     SponsoredAuthError,
     SponsoredContractMismatchError,
     SponsoredError,
+    SponsoredKeychainInteractionError,
     SponsoredPolicyInvalidError,
     SponsoredProtocolError,
     SponsoredRateLimitedError,
@@ -969,6 +970,16 @@ class SponsoredProvider:
                 await self._stop_process()
                 if b"another runtime owns this installation ledger" in self._stderr_tail:
                     raise SponsoredStartupBusyError("sponsored ledger startup is busy") from exc
+                # errSecInteractionNotAllowed (-25308) is distinct from an
+                # invalid sponsored API key. Only recognize a native runtime
+                # diagnostic, and never surface its raw stderr.
+                if re.search(
+                    rb"(?im)^obc-sponsored-runtime:[^\n]*keychain[^\n]*-25308(?:\D|$)",
+                    self._stderr_tail,
+                ):
+                    raise SponsoredKeychainInteractionError(
+                        SponsoredKeychainInteractionError.message
+                    ) from exc
                 # Older signed runtimes report an expired policy before IPC hello.
                 # Match their stable code/prefix, never classify generic startup failures as expiry.
                 if re.search(
