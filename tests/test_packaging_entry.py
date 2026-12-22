@@ -1467,3 +1467,32 @@ def test_acquire_installer_mutex_fails_open(monkeypatch: pytest.MonkeyPatch) -> 
 
 if __name__ == "__main__":  # pragma: no cover - convenience
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_startup_failure_report_uses_active_profile_and_never_logs_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import errno
+
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
+    try:
+        raise OSError(errno.EADDRINUSE, "secret-token")
+    except OSError as exc:
+        entry._report_desktop_startup_failure(exc)
+    report = (tmp_path / "logs" / "crash.log").read_text(encoding="utf-8")
+    assert "startup_failed=OSError" in report
+    assert "API port already in use" in report
+    assert "secret-token" not in report
+    assert "test_startup_failure_report" in report
+    assert "API port already in use" in capsys.readouterr().err
+
+
+def test_start_packaged_tailnet_import_failure_does_not_block_desktop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(entry.sys.modules, "openbiliclaw.runtime.tailnet_supervisor", None)
+    runtime_config = SimpleNamespace(
+        tailnet=SimpleNamespace(enabled=True),
+        api=SimpleNamespace(auth=SimpleNamespace(enabled=True)),
+    )
+    assert entry._start_packaged_tailnet(runtime_config, "0.0.0.0", 8420) is None

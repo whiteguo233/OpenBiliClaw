@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import errno
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1126,9 +1128,9 @@ def _start_packaged_tailnet(runtime_config: Any, host: str, port: int) -> Any | 
             "[OpenBiliClaw] 提醒: Tailnet 已开启但应用密码未开启;"
             "建议在本机 Web 的设置页开启局域网访问密码。"
         )
-    from openbiliclaw.runtime.tailnet_supervisor import start_tailnet_if_enabled
-
     try:
+        from openbiliclaw.runtime.tailnet_supervisor import start_tailnet_if_enabled
+
         return start_tailnet_if_enabled(
             runtime_config,
             port,
@@ -1168,6 +1170,46 @@ def _spawn_backend_child(module_name: str, *, env: dict[str, str] | None) -> sub
     )
 
 
+_LAST_DESKTOP_STARTUP_STAGE = "bootstrap"
+
+
+def _desktop_startup_stage(stage: str) -> None:
+    """Record stable stages without putting config, credentials or payloads in logs."""
+    global _LAST_DESKTOP_STARTUP_STAGE
+    _LAST_DESKTOP_STARTUP_STAGE = stage
+    print(f"[OpenBiliClaw] startup_stage={stage}", flush=True)
+
+
+def _report_desktop_startup_failure(exc: Exception) -> None:
+    """Preserve the existing crash report and leave a shareable clue in desktop.log."""
+    import traceback
+
+    message = (
+        f"[OpenBiliClaw] startup_failed={type(exc).__name__} "
+        f"stage={_LAST_DESKTOP_STARTUP_STAGE}"
+    )
+    if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+        message += " (API port already in use; exit the existing backend and retry)"
+    elif isinstance(exc, OSError) and exc.errno is not None:
+        message += f" (errno={exc.errno})"
+    with suppress(Exception):
+        print(message + "; detailed stack: logs/crash.log", file=sys.stderr, flush=True)
+    with suppress(Exception):
+        project_root = Path(os.environ.get("OPENBILICLAW_PROJECT_ROOT") or _user_data_root())
+        crash_dir = project_root / "logs"
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        # Keep frames and exception types, not source strings or exception payloads
+        # which may contain credentials, URLs or private model data.
+        frames = traceback.extract_tb(exc.__traceback__)
+        detail = "\n".join(
+            f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in frames
+        )
+        (crash_dir / "crash.log").write_text(
+            f"{stamp} {message}\n{detail}\n", encoding="utf-8"
+        )
+
+
 def main() -> None:
     project_root, bundled_resources = _resolve_runtime_paths()
     # Windowed (no-console) build: route output to a log file FIRST, before any
@@ -1177,6 +1219,14 @@ def main() -> None:
     with suppress(OSError):
         (project_root / "logs").mkdir(parents=True, exist_ok=True)
     _redirect_output_to_logfile(project_root)
+    from openbiliclaw import __version__
+
+    print(
+        f"[OpenBiliClaw] startup version={__version__} "
+        f"platform={platform.system()} {platform.mac_ver()[0] or platform.release()} "
+        f"arch={platform.machine()}",
+        flush=True,
+    )
     # Tell the user the launch registered. Windows shows the PyInstaller boot
     # splash (closed once the tray appears); macOS — where a menu-bar agent gives
     # no Dock bounce — gets a one-shot notification here instead.
@@ -1246,6 +1296,7 @@ def main() -> None:
     seeded = _seed_default_config(project_root, bundled_resources)
     if seeded:
         from dataclasses import replace
+
         from openbiliclaw.config import load_config_with_diagnostics, save_config
         from openbiliclaw.runtime.sponsored_bundle import installed_runtime_command
 
@@ -1447,7 +1498,9 @@ def main() -> None:
     # Prepare managed Ego during desktop deployment, after migration and
     # single-instance guards resolve the active data directory. The API owns
     # the background task; selftests and worker children do not opt in.
+    _desktop_startup_stage("assemble-api")
     app = create_app(prepare_ego_on_startup=True)
+    _desktop_startup_stage("api-assembled")
 
     if getattr(app, "state", None) is not None:
         app.state.api_listen_host = host
@@ -1461,7 +1514,9 @@ def main() -> None:
         create_wildcard_listener_sockets,
     )
 
+    _desktop_startup_stage("bind-api")
     listener_sockets = create_wildcard_listener_sockets(host, port)
+    _desktop_startup_stage("start-optional-tailnet")
     tailnet_supervisor = _start_packaged_tailnet(runtime_config, host, port)
 
     children: list[ManagedChild] = []
@@ -1519,7 +1574,9 @@ def main() -> None:
     )
 
     try:
+        _desktop_startup_stage("start-backend-children")
         child_supervisor.start()
+        _desktop_startup_stage("await-image-service")
         published_image_port = await_published_port(image_service_port_file)
         if published_image_port is None:
             # No handoff: the child crashed or could not write the file. Warn
@@ -1532,6 +1589,7 @@ def main() -> None:
             )
         publish_url(published_image_port)
 
+        _desktop_startup_stage("start-api-server")
         if use_tray:
             # Windowed build: uvicorn runs in the background and a tray icon owns the
             # foreground (Windows system tray / macOS menu bar). No console window
@@ -1600,14 +1658,9 @@ if __name__ == "__main__":
 
     try:
         main()
-    except Exception:
-        # Startup failed — drop the splash so it doesn't hang on screen forever,
-        # then persist the crash (windowed builds have no console to print to).
+    except Exception as exc:
+        # Keep crash diagnostics in the same active profile, even when the windowed
+        # bootloader has no console.
         _close_splash()
-        with suppress(Exception):
-            import traceback
-
-            crash_dir = _user_data_root() / "logs"
-            crash_dir.mkdir(parents=True, exist_ok=True)
-            (crash_dir / "crash.log").write_text(traceback.format_exc(), encoding="utf-8")
+        _report_desktop_startup_failure(exc)
         raise
