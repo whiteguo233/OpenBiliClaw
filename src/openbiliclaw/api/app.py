@@ -296,7 +296,7 @@ from openbiliclaw.storage.database import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 
     from openbiliclaw.api.source_auth.contract import SourceAuthContract
     from openbiliclaw.api.source_auth.write import CredentialWriteOutcome
@@ -12740,7 +12740,9 @@ def create_app(
 
         task.add_done_callback(release)
 
-    async def _durable_chat_stream(turn_id: str, events: AsyncIterator[str]) -> AsyncIterator[str]:
+    async def _durable_chat_stream(
+        turn_id: str, events: AsyncGenerator[str, None]
+    ) -> AsyncIterator[str]:
         queue: asyncio.Queue[str | None] = asyncio.Queue()
         subscribed = True
 
@@ -12846,7 +12848,7 @@ def create_app(
                     break
                 yield str(delta)
 
-        async def _event_stream() -> AsyncIterator[str]:
+        async def _event_stream() -> AsyncGenerator[str, None]:
             import json as _json
 
             def sse(event: str, data: dict[str, Any]) -> str:
@@ -13019,7 +13021,7 @@ def create_app(
             else _session_persona_id(effective_session_id)
         )
 
-        async def _event_stream() -> AsyncIterator[str]:
+        async def _event_stream() -> AsyncGenerator[str, None]:
             import json as _json
 
             def sse(event: str, data: dict[str, Any]) -> str:
