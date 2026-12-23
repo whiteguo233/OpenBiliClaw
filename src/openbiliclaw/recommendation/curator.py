@@ -477,11 +477,13 @@ class PoolCurator:
             temporal_bonus = (
                 self._temporal_bonus_component(item, context.now) * self._weights.freshness
             )
+            date_decision = self.publication_date_decision(item, now=context.now)
+            effective_temporal_bonus = temporal_bonus * date_decision.score_multiplier
             published = self._publication_datetime(item, context.now)
             effective_scores[identity] = max(0.0, score)
-            baseline_scores[identity] = max(0.0, score - temporal_bonus)
+            baseline_scores[identity] = max(0.0, score - effective_temporal_bonus)
             parseable[identity] = published is not None
-            eligible[identity] = temporal_bonus > 0.0
+            eligible[identity] = effective_temporal_bonus > 0.0
             classes[identity] = self._temporal_class_for_audit(item)
             sources[identity] = self._source_for_audit(item)
             ages[identity] = self._publication_age_bucket(published, context.now)

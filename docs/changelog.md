@@ -4,6 +4,8 @@
 
 ## v0.3.242：B 站清单与推荐历史反馈（2026-12-20）
 
+- **推荐日期偏好与时效审计（待发布）**：`PublicationDatePreference` 传入 `datetime` 边界时先归一化为 `date`，避免与 `date` / ISO 日期混用比较抛 `TypeError`；`PoolCurator.build_temporal_ranking_shadow_audit()` 按发布日期 `score_multiplier` 缩放 `temporal_bonus` 计算无加成反事实基线，并按有效加成判定 `bonus_eligible`。见 [#378](https://github.com/whiteguo233/OpenBiliClaw/pull/378)（感谢 @TheCaptainUniverse）。
+
 - **推荐历史**：桌面和移动 Web、扩展弹窗支持给已点开的原推荐补点「喜欢」；仅记录本地推荐反馈，不会调用来源平台的点赞功能。
 
 - **B 站网页推荐入口**：扩展「设置 → 通用」可选择在 B 站首页和视频页显示 OpenBiliClaw 入口，点击后在新标签页打开已配置的 OpenBiliClaw Web。默认关闭，不改 B 站信息流，不新增权限。见 [#59](https://github.com/whiteguo233/OpenBiliClaw/issues/59)。
