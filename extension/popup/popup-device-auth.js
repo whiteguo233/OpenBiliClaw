@@ -4,11 +4,71 @@ export const DEVICE_KEY_STORAGE_KEY = "obc_extension_device_key";
 export const SESSION_STORAGE_KEY = "obc_auth_session";
 const LEGACY_KEYS = ["obc_auth_password", "obc_auth_token"];
 const REFRESH_SKEW_SECONDS = 60;
+const EXCHANGE_TIMEOUT_MS = 15_000;
 
 let cachedSession = null;
 let sessionLoaded = false;
 let refreshInFlight = null;
+let refreshWaiters = 0;
+let refreshController = null;
 let lastExchangeError = "invalid_device_key";
+let storageChangeListenerRegistered = false;
+
+function ensureStorageChangeListener() {
+  if (storageChangeListenerRegistered) return;
+  const onChanged = globalThis.chrome?.storage?.onChanged;
+  if (typeof onChanged?.addListener !== "function") return;
+  storageChangeListenerRegistered = true;
+  onChanged.addListener((changes, areaName) => {
+    if (areaName !== "local" || !changes) return;
+    if (Object.hasOwn(changes, SESSION_STORAGE_KEY)) {
+      cachedSession = parseSession(changes[SESSION_STORAGE_KEY]?.newValue);
+      sessionLoaded = true;
+    } else if (Object.hasOwn(changes, DEVICE_KEY_STORAGE_KEY)) {
+      cachedSession = null;
+      sessionLoaded = false;
+    }
+  });
+}
+
+function awaitSharedRefresh(promise, controller, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason || new DOMException("Aborted", "AbortError"));
+  }
+  refreshWaiters += 1;
+  let settled = false;
+  const releaseWaiter = (aborted, reason) => {
+    if (settled) return;
+    settled = true;
+    refreshWaiters = Math.max(0, refreshWaiters - 1);
+    if (aborted && refreshWaiters === 0 && refreshController === controller && !controller.signal.aborted) {
+      controller.abort(reason || new DOMException("Aborted", "AbortError"));
+    }
+  };
+  if (!signal) {
+    return promise.finally(() => releaseWaiter(false));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const reason = signal.reason || new DOMException("Aborted", "AbortError");
+      releaseWaiter(true, reason);
+      reject(reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        releaseWaiter(false);
+        reject(error);
+      },
+    );
+  });
+}
 
 function storageLocal() {
   try {
@@ -67,6 +127,7 @@ function parseSession(value) {
 }
 
 async function loadSession() {
+  ensureStorageChangeListener();
   if (sessionLoaded) return cachedSession;
   const items = await storageGet(SESSION_STORAGE_KEY);
   cachedSession = parseSession(items[SESSION_STORAGE_KEY]);
@@ -92,7 +153,8 @@ export async function readPopupSessionToken() {
   return session && session.expires_at > Date.now() / 1000 ? session.token : null;
 }
 
-async function exchange(options = {}, keyOverride = "") {
+async function exchange(options = {}, keyOverride = "", controller = new AbortController()) {
+  ensureStorageChangeListener();
   const items = keyOverride ? {} : await storageGet(DEVICE_KEY_STORAGE_KEY);
   const key = keyOverride || (typeof items[DEVICE_KEY_STORAGE_KEY] === "string"
     ? items[DEVICE_KEY_STORAGE_KEY].trim() : "");
@@ -102,18 +164,24 @@ async function exchange(options = {}, keyOverride = "") {
   }
   const base = await (options.getBaseUrl || getBackendBaseUrl)();
   const doFetch = options.fetchImpl || globalThis.fetch.bind(globalThis);
+  const timeoutTimer = globalThis.setTimeout(
+    () => controller.abort(new Error("exchange_timeout")),
+    EXCHANGE_TIMEOUT_MS,
+  );
   let response;
   try {
     response = await doFetch(`${base}/auth/extension-token`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ key }),
-      signal: options.signal,
+      signal: controller.signal,
     });
   } catch (error) {
-    if (options.signal?.aborted) throw options.signal.reason || error;
+    if (controller.signal.aborted) throw controller.signal.reason || error;
     lastExchangeError = "backend_unreachable";
     return null;
+  } finally {
+    globalThis.clearTimeout(timeoutTimer);
   }
   if (!response.ok) {
     try {
@@ -122,10 +190,18 @@ async function exchange(options = {}, keyOverride = "") {
     } catch {
       lastExchangeError = "invalid_device_key";
     }
-    await clearPopupSession();
+    if (response.status === 401 || response.status === 403) {
+      await clearPopupSession();
+    }
     return null;
   }
-  const payload = await response.json();
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    lastExchangeError = "invalid_device_key";
+    return null;
+  }
   if (!payload?.ok || !payload?.token || !Number.isFinite(Number(payload?.expires_at))) {
     lastExchangeError = "invalid_device_key";
     await clearPopupSession();
@@ -155,11 +231,27 @@ export async function ensurePopupSession(options = {}) {
   if (!options.force && session && session.expires_at > Date.now() / 1000 + REFRESH_SKEW_SECONDS) {
     return session.token;
   }
-  if (refreshInFlight) return refreshInFlight;
-  refreshInFlight = exchange(options).finally(() => {
-    refreshInFlight = null;
-  });
-  return refreshInFlight;
+  if (options.signal?.aborted) {
+    throw options.signal.reason || new DOMException("Aborted", "AbortError");
+  }
+  if (!refreshInFlight) {
+    const controller = new AbortController();
+    refreshController = controller;
+    const sharedOptions = {
+      getBaseUrl: options.getBaseUrl,
+      fetchImpl: options.fetchImpl,
+    };
+    const activePromise = exchange(sharedOptions, "", controller).finally(() => {
+      if (refreshInFlight === activePromise) {
+        refreshInFlight = null;
+        refreshController = null;
+      }
+    });
+    // Prevent unhandled rejection when all waiters abort before exchange settles.
+    activePromise.catch(() => {});
+    refreshInFlight = activePromise;
+  }
+  return awaitSharedRefresh(refreshInFlight, refreshController, options.signal);
 }
 
 export async function pairDeviceKey(key, options = {}) {
@@ -167,11 +259,22 @@ export async function pairDeviceKey(key, options = {}) {
   if (!normalized) throw new Error("missing_device_key");
   cachedSession = null;
   sessionLoaded = true;
-  if (refreshInFlight) await refreshInFlight;
-  refreshInFlight = exchange(options, normalized).finally(() => {
-    refreshInFlight = null;
+  if (refreshInFlight) await refreshInFlight.catch(() => null);
+  const controller = new AbortController();
+  refreshController = controller;
+  const sharedOptions = {
+    getBaseUrl: options.getBaseUrl,
+    fetchImpl: options.fetchImpl,
+  };
+  const activePromise = exchange(sharedOptions, normalized, controller).finally(() => {
+    if (refreshInFlight === activePromise) {
+      refreshInFlight = null;
+      refreshController = null;
+    }
   });
-  const token = await refreshInFlight;
+  activePromise.catch(() => {});
+  refreshInFlight = activePromise;
+  const token = await awaitSharedRefresh(activePromise, controller, options.signal);
   if (!token) {
     await storageRemove(DEVICE_KEY_STORAGE_KEY);
     throw new Error(lastExchangeError || "invalid_device_key");
@@ -221,5 +324,8 @@ export function __resetPopupDeviceAuthForTests() {
   cachedSession = null;
   sessionLoaded = false;
   refreshInFlight = null;
+  refreshWaiters = 0;
+  refreshController = null;
   lastExchangeError = "invalid_device_key";
+  storageChangeListenerRegistered = false;
 }

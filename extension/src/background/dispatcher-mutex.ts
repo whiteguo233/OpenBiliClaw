@@ -90,6 +90,14 @@ export function releaseDispatcherMutex(ownerLabel: string): void {
   globals.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = undefined;
 }
 
+/** Refresh the held-since timestamp while the current owner makes forward progress. */
+export function refreshDispatcherMutex(ownerLabel: string): void {
+  const globals = mutexGlobals();
+  if (globals.__OBC_DISPATCHER_MUTEX_HOLDER__ === ownerLabel) {
+    globals.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
+  }
+}
+
 /** Diagnostic: who currently holds the slot, or null. */
 export function dispatcherMutexHolder(): string | null {
   return mutexGlobals().__OBC_DISPATCHER_MUTEX_HOLDER__ ?? null;

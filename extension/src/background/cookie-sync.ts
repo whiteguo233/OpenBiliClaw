@@ -143,6 +143,7 @@ type CookieSyncPlatform =
 
 const debounceTimers: Partial<Record<CookieSyncPlatform, ReturnType<typeof setTimeout>>> = {};
 let cookieSyncStarted = false;
+let cookieChangeListenerRegistered = false;
 
 function getChromeApi(): typeof chrome | null {
   if (typeof chrome === "undefined") {
@@ -160,9 +161,25 @@ function scheduleCookieSyncAlarm(alarmName: string, minutes: number): void {
   });
 }
 
-function scheduleHourlyCookieSync(alarmName: string): void {
+function scheduleHourlyCookieSync(alarmName: string, ifMissingOnly = false): void {
   const chromeApi = getChromeApi();
   if (!chromeApi?.alarms?.create) return;
+  if (ifMissingOnly && typeof chromeApi.alarms.get === "function") {
+    void Promise.resolve(chromeApi.alarms.get(alarmName))
+      .then((existing) => {
+        if (!existing) {
+          chromeApi.alarms.create(alarmName, {
+            periodInMinutes: COOKIE_SYNC_REFRESH_MINUTES,
+          });
+        }
+      })
+      .catch(() => {
+        chromeApi.alarms.create(alarmName, {
+          periodInMinutes: COOKIE_SYNC_REFRESH_MINUTES,
+        });
+      });
+    return;
+  }
   chromeApi.alarms.create(alarmName, {
     periodInMinutes: COOKIE_SYNC_REFRESH_MINUTES,
   });
@@ -209,12 +226,18 @@ function filterCookiesForDomains(
   );
 }
 
-function hasAllCookieNames(
+function hasRequiredCookieNames(
   cookies: chrome.cookies.Cookie[],
   requiredNames: readonly string[],
+  matchMode: "all" | "any" = "all",
 ): boolean {
+  if (requiredNames.length === 0) {
+    return cookies.length > 0;
+  }
   const have = new Set(cookies.map((cookie) => cookie.name));
-  return requiredNames.every((required) => have.has(required));
+  return matchMode === "any"
+    ? requiredNames.some((required) => have.has(required))
+    : requiredNames.every((required) => have.has(required));
 }
 
 declare const __OBC_BROWSER_TARGET__: string | undefined;
@@ -231,30 +254,35 @@ async function readCookiesFromStore(
   const storeQuery: chrome.cookies.GetAllDetails = storeId === undefined ? {} : { storeId };
   try {
     const allCookies = await chromeApi.cookies.getAll(storeQuery);
-    return filterCookiesForDomains(allCookies, siteDomains);
-  } catch {
-    // Defensive fallback for engines that reject an unfiltered getAll.
-    const merged = new Map<string, chrome.cookies.Cookie>();
-    for (const siteDomain of siteDomains) {
-      try {
-        const cookies = await chromeApi.cookies.getAll({
-          ...storeQuery,
-          domain: siteDomain,
-        });
-        for (const cookie of cookies) {
-          merged.set(`${cookie.domain}|${cookie.name}|${cookie.path}`, cookie);
-        }
-      } catch {
-        // Ignore a single failed domain filter and try the remaining sites.
-      }
+    const filtered = filterCookiesForDomains(allCookies, siteDomains);
+    if (filtered.length > 0) {
+      return filtered;
     }
-    return filterCookiesForDomains([...merged.values()], siteDomains);
+  } catch {
+    // Fall through to domain-filtered queries.
   }
+  // Defensive fallback for engines/mocks that reject or return empty on unfiltered getAll.
+  const merged = new Map<string, chrome.cookies.Cookie>();
+  for (const siteDomain of siteDomains) {
+    try {
+      const cookies = await chromeApi.cookies.getAll({
+        ...storeQuery,
+        domain: siteDomain,
+      });
+      for (const cookie of cookies) {
+        merged.set(`${cookie.domain}|${cookie.name}|${cookie.path}`, cookie);
+      }
+    } catch {
+      // Ignore a single failed domain filter and try the remaining sites.
+    }
+  }
+  return filterCookiesForDomains([...merged.values()], siteDomains);
 }
 
 async function readCookiesForDomains(
   siteDomains: string[],
   requiredCookieNames: readonly string[] = [],
+  matchMode: "all" | "any" = "all",
 ): Promise<chrome.cookies.Cookie[]> {
   const chromeApi = getChromeApi();
   if (!chromeApi?.cookies?.getAll) {
@@ -263,8 +291,7 @@ async function readCookiesForDomains(
 
   const defaultCookies = await readCookiesFromStore(chromeApi, siteDomains);
   if (
-    requiredCookieNames.length === 0 ||
-    hasAllCookieNames(defaultCookies, requiredCookieNames) ||
+    hasRequiredCookieNames(defaultCookies, requiredCookieNames, matchMode) ||
     !isSafariBuild() ||
     !chromeApi.cookies.getAllCookieStores
   ) {
@@ -280,12 +307,12 @@ async function readCookiesForDomains(
   let completeStoreCookies: chrome.cookies.Cookie[] | null = null;
   for (const store of stores) {
     const storeCookies = await readCookiesFromStore(chromeApi, siteDomains, store.id);
-    if (!hasAllCookieNames(storeCookies, requiredCookieNames)) {
+    if (!hasRequiredCookieNames(storeCookies, requiredCookieNames, matchMode)) {
       continue;
     }
     if (completeStoreCookies) {
       console.debug(
-        "[openbiliclaw] Bilibili cookie sync skipped; multiple complete Safari cookie stores",
+        `[openbiliclaw] cookie sync skipped for ${siteDomains.join(",")}; multiple complete Safari cookie stores`,
       );
       return defaultCookies;
     }
@@ -328,9 +355,9 @@ export async function readBilibiliCookieHeader(): Promise<string | null> {
  * of truth for whether the current jar can actually fetch candidates.
  */
 export async function readDouyinCookieHeader(): Promise<string | null> {
-  const cookies = (await readCookiesForDomains(["douyin.com"])).filter(
-    (cookie) => cookie.name && cookie.value,
-  );
+  const cookies = (
+    await readCookiesForDomains(["douyin.com"], DOUYIN_AUTH_SIGNAL_COOKIE_NAMES, "any")
+  ).filter((cookie) => cookie.name && cookie.value);
   const have = new Set(cookies.map((c) => c.name));
   if (!DOUYIN_AUTH_SIGNAL_COOKIE_NAMES.some((name) => have.has(name))) {
     return null;
@@ -347,7 +374,7 @@ export async function readDouyinCookieHeader(): Promise<string | null> {
  * required names so we never push a useless logged-out jar.
  */
 export async function readXCookieHeader(): Promise<string | null> {
-  const cookies = (await readCookiesForDomains(["x.com"])).filter(
+  const cookies = (await readCookiesForDomains(["x.com"], REQUIRED_X_COOKIE_NAMES)).filter(
     (cookie) => cookie.name && cookie.value,
   );
   const have = new Set(cookies.map((c) => c.name));
@@ -367,9 +394,9 @@ export async function readXCookieHeader(): Promise<string | null> {
  * can use whatever the browser already has.
  */
 export async function readRedditCookieHeader(): Promise<string | null> {
-  const cookies = (await readCookiesForDomains(["reddit.com"])).filter(
-    (cookie) => cookie.name && cookie.value,
-  );
+  const cookies = (
+    await readCookiesForDomains(["reddit.com"], REQUIRED_REDDIT_COOKIE_NAMES)
+  ).filter((cookie) => cookie.name && cookie.value);
   const have = new Set(cookies.map((c) => c.name));
   for (const required of REQUIRED_REDDIT_COOKIE_NAMES) {
     if (!have.has(required)) {
@@ -387,7 +414,7 @@ export async function readRedditCookieHeader(): Promise<string | null> {
  * present when logged out.
  */
 export async function readXhsLoginState(): Promise<boolean> {
-  const cookies = await readCookiesForDomains(["xiaohongshu.com"]);
+  const cookies = await readCookiesForDomains(["xiaohongshu.com"], [XHS_LOGIN_COOKIE_NAME]);
   return cookies.some(
     (cookie) => cookie.name === XHS_LOGIN_COOKIE_NAME && String(cookie.value || "").trim() !== "",
   );
@@ -401,7 +428,7 @@ export async function readXhsLoginState(): Promise<boolean> {
  * visitors too.
  */
 export async function readZhihuLoginState(): Promise<boolean> {
-  const cookies = await readCookiesForDomains(["zhihu.com"]);
+  const cookies = await readCookiesForDomains(["zhihu.com"], [ZHIHU_LOGIN_COOKIE_NAME]);
   return cookies.some(
     (cookie) => cookie.name === ZHIHU_LOGIN_COOKIE_NAME && String(cookie.value || "").trim() !== "",
   );
@@ -409,7 +436,7 @@ export async function readZhihuLoginState(): Promise<boolean> {
 
 /** Return whether linux.do has the authenticated `_t` cookie. */
 export async function readLinuxdoLoginState(): Promise<boolean> {
-  const cookies = await readCookiesForDomains(["linux.do"]);
+  const cookies = await readCookiesForDomains(["linux.do"], [LINUXDO_LOGIN_COOKIE_NAME]);
   return cookies.some(
     (cookie) => cookie.name === LINUXDO_LOGIN_COOKIE_NAME && String(cookie.value || "").trim() !== "",
   );
@@ -417,23 +444,21 @@ export async function readLinuxdoLoginState(): Promise<boolean> {
 
 /** Return whether the V2EX session-cookie name is present without reading its value. */
 export async function readV2EXLoginState(): Promise<boolean> {
-  const cookies = await readCookiesForDomains(["v2ex.com"]);
+  const cookies = await readCookiesForDomains(["v2ex.com"], [V2EX_LOGIN_COOKIE_NAME]);
   return cookies.some((cookie) => cookie.name === V2EX_LOGIN_COOKIE_NAME);
 }
 
-/** Return only whether Instagram's authenticated session cookie exists. */
+/** Return only whether Instagram's authenticated session cookie exists without reading its value. */
 export async function readInstagramLoginState(): Promise<boolean> {
-  const chromeApi = getChromeApi();
-  if (!chromeApi?.cookies?.getAll) return false;
-  const cookies = await chromeApi.cookies.getAll({ domain: "instagram.com" });
+  const cookies = await readCookiesForDomains(["instagram.com"], [INSTAGRAM_LOGIN_COOKIE_NAME]);
   return cookies.some((cookie) => cookie.name === INSTAGRAM_LOGIN_COOKIE_NAME);
 }
 
 /** Return whether Weibo has an account session, excluding anonymous SUB. */
 export async function readWeiboLoginState(): Promise<boolean> {
-  const cookies = (await readCookiesForDomains(["weibo.com", "weibo.cn"])).filter(
-    (cookie) => String(cookie.value || "").trim() !== "",
-  );
+  const cookies = (
+    await readCookiesForDomains(["weibo.com", "weibo.cn"], WEIBO_LOGIN_COOKIE_NAMES)
+  ).filter((cookie) => String(cookie.value || "").trim() !== "");
   const names = new Set(cookies.map((cookie) => cookie.name));
   return WEIBO_LOGIN_COOKIE_NAMES.every((name) => names.has(name));
 }
@@ -656,9 +681,9 @@ export async function syncRedditCookieToBackend(
  * once a session cookie exists.
  */
 export async function readTiktokCookieHeader(): Promise<string | null> {
-  const cookies = (await readCookiesForDomains(["tiktok.com"])).filter(
-    (cookie) => cookie.name && cookie.value,
-  );
+  const cookies = (
+    await readCookiesForDomains(["tiktok.com"], TIKTOK_AUTH_COOKIE_NAMES, "any")
+  ).filter((cookie) => cookie.name && cookie.value);
   const have = new Set(cookies.map((c) => c.name));
   if (!TIKTOK_AUTH_COOKIE_NAMES.some((name) => have.has(name))) {
     return null;
@@ -1077,6 +1102,110 @@ function scheduleCookieSync(platform: CookieSyncPlatform, source: string): void 
 }
 
 /**
+ * Synchronously register chrome.cookies.onChanged at MV3 service worker top
+ * level so login/logout events wake a sleeping worker. Idempotent.
+ */
+export function registerCookieChangeListener(): void {
+  const chromeApi = getChromeApi();
+  if (!chromeApi?.cookies?.onChanged) return;
+  if (cookieChangeListenerRegistered) return;
+  cookieChangeListenerRegistered = true;
+
+  chromeApi.cookies.onChanged.addListener((changeInfo) => {
+    const domain = (changeInfo.cookie.domain || "").toLowerCase();
+    if (cookieDomainMatchesSite(domain, "bilibili.com")) {
+      if (!REQUIRED_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
+        // Many bilibili.com cookies churn for tracking. Only the
+        // session-bearing ones matter for our use case.
+        return;
+      }
+      scheduleCookieSync("bilibili", changeInfo.removed ? "logout" : "cookies-onchange");
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "douyin.com")) {
+      if (!IMPORTANT_DOUYIN_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
+        return;
+      }
+      scheduleCookieSync("douyin", changeInfo.removed ? "douyin-logout" : "douyin-cookies-onchange");
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "x.com")) {
+      if (!REQUIRED_X_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
+        // x.com sets dozens of analytics cookies; only auth_token / ct0
+        // moving means a login / logout / token refresh worth syncing.
+        return;
+      }
+      scheduleCookieSync("x", changeInfo.removed ? "x-logout" : "x-cookies-onchange");
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "reddit.com")) {
+      if (!REQUIRED_REDDIT_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
+        return;
+      }
+      scheduleCookieSync(
+        "reddit",
+        changeInfo.removed ? "reddit-logout" : "reddit-cookies-onchange",
+      );
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "tiktok.com")) {
+      if (!IMPORTANT_TIKTOK_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
+        return;
+      }
+      scheduleCookieSync(
+        "tiktok",
+        changeInfo.removed ? "tiktok-logout" : "tiktok-cookies-onchange",
+      );
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "xiaohongshu.com")) {
+      if (changeInfo.cookie.name !== XHS_LOGIN_COOKIE_NAME) {
+        return;
+      }
+      scheduleCookieSync("xhs", changeInfo.removed ? "xhs-logout" : "xhs-cookies-onchange");
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "zhihu.com")) {
+      if (changeInfo.cookie.name !== ZHIHU_LOGIN_COOKIE_NAME) {
+        return;
+      }
+      scheduleCookieSync("zhihu", changeInfo.removed ? "zhihu-logout" : "zhihu-cookies-onchange");
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "linux.do")) {
+      if (changeInfo.cookie.name !== LINUXDO_LOGIN_COOKIE_NAME) return;
+      scheduleCookieSync(
+        "linuxdo",
+        changeInfo.removed ? "linuxdo-logout" : "linuxdo-cookies-onchange",
+      );
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "v2ex.com")) {
+      if (changeInfo.cookie.name !== V2EX_LOGIN_COOKIE_NAME) {
+        return;
+      }
+      scheduleCookieSync("v2ex", changeInfo.removed ? "v2ex-logout" : "v2ex-cookies-onchange");
+      return;
+    }
+    if (cookieDomainMatchesSite(domain, "instagram.com")) {
+      if (changeInfo.cookie.name !== INSTAGRAM_LOGIN_COOKIE_NAME) return;
+      scheduleCookieSync(
+        "instagram",
+        changeInfo.removed ? "instagram-logout" : "instagram-cookies-onchange",
+      );
+      return;
+    }
+    if (
+      cookieDomainMatchesSite(domain, "weibo.com") ||
+      cookieDomainMatchesSite(domain, "weibo.cn")
+    ) {
+      if (!WEIBO_LOGIN_COOKIE_NAMES.includes(changeInfo.cookie.name)) return;
+      scheduleCookieSync("weibo", changeInfo.removed ? "weibo-logout" : "weibo-cookies-onchange");
+    }
+  });
+}
+
+/**
  * Wire up the listeners. Idempotent — safe to call from both
  * onInstalled and onStartup.
  */
@@ -1086,6 +1215,7 @@ export function startCookieSync(): void {
     // Service worker without the cookies permission — silently no-op.
     return;
   }
+  registerCookieChangeListener();
   if (cookieSyncStarted) {
     return;
   }
@@ -1109,112 +1239,20 @@ export function startCookieSync(): void {
   void syncInstagramLoginStateToBackend("startup");
   void syncWeiboLoginStateToBackend("startup");
 
-  // React to login / logout / refresh.
-  chromeApi.cookies.onChanged.addListener((changeInfo) => {
-    const domain = (changeInfo.cookie.domain || "").toLowerCase();
-    if (domain.endsWith("bilibili.com")) {
-      if (!REQUIRED_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
-        // Many bilibili.com cookies churn for tracking. Only the
-        // session-bearing ones matter for our use case.
-        return;
-      }
-      scheduleCookieSync("bilibili", changeInfo.removed ? "logout" : "cookies-onchange");
-      return;
-    }
-    if (domain.endsWith("douyin.com")) {
-      if (!IMPORTANT_DOUYIN_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
-        return;
-      }
-      scheduleCookieSync("douyin", changeInfo.removed ? "douyin-logout" : "douyin-cookies-onchange");
-      return;
-    }
-    if (domain.endsWith("x.com")) {
-      if (!REQUIRED_X_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
-        // x.com sets dozens of analytics cookies; only auth_token / ct0
-        // moving means a login / logout / token refresh worth syncing.
-        return;
-      }
-      scheduleCookieSync("x", changeInfo.removed ? "x-logout" : "x-cookies-onchange");
-      return;
-    }
-    if (domain.endsWith("reddit.com")) {
-      if (!REQUIRED_REDDIT_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
-        return;
-      }
-      scheduleCookieSync(
-        "reddit",
-        changeInfo.removed ? "reddit-logout" : "reddit-cookies-onchange",
-      );
-      return;
-    }
-    if (domain.endsWith("tiktok.com")) {
-      if (!IMPORTANT_TIKTOK_COOKIE_NAMES.includes(changeInfo.cookie.name)) {
-        return;
-      }
-      scheduleCookieSync(
-        "tiktok",
-        changeInfo.removed ? "tiktok-logout" : "tiktok-cookies-onchange",
-      );
-      return;
-    }
-    if (domain.endsWith("xiaohongshu.com")) {
-      if (changeInfo.cookie.name !== XHS_LOGIN_COOKIE_NAME) {
-        return;
-      }
-      scheduleCookieSync("xhs", changeInfo.removed ? "xhs-logout" : "xhs-cookies-onchange");
-      return;
-    }
-    if (domain.endsWith("zhihu.com")) {
-      if (changeInfo.cookie.name !== ZHIHU_LOGIN_COOKIE_NAME) {
-        return;
-      }
-      scheduleCookieSync("zhihu", changeInfo.removed ? "zhihu-logout" : "zhihu-cookies-onchange");
-      return;
-    }
-    if (domain.endsWith("linux.do")) {
-      if (changeInfo.cookie.name !== LINUXDO_LOGIN_COOKIE_NAME) return;
-      scheduleCookieSync(
-        "linuxdo",
-        changeInfo.removed ? "linuxdo-logout" : "linuxdo-cookies-onchange",
-      );
-      return;
-    }
-    if (domain.endsWith("v2ex.com")) {
-      if (changeInfo.cookie.name !== V2EX_LOGIN_COOKIE_NAME) {
-        return;
-      }
-      scheduleCookieSync("v2ex", changeInfo.removed ? "v2ex-logout" : "v2ex-cookies-onchange");
-      return;
-    }
-    if (domain.endsWith("instagram.com")) {
-      if (changeInfo.cookie.name !== INSTAGRAM_LOGIN_COOKIE_NAME) return;
-      scheduleCookieSync(
-        "instagram",
-        changeInfo.removed ? "instagram-logout" : "instagram-cookies-onchange",
-      );
-      return;
-    }
-    if (domain.endsWith("weibo.com") || domain.endsWith("weibo.cn")) {
-      if (!WEIBO_LOGIN_COOKIE_NAMES.includes(changeInfo.cookie.name)) return;
-      scheduleCookieSync("weibo", changeInfo.removed ? "weibo-logout" : "weibo-cookies-onchange");
-    }
-  });
-
   // Hourly belt-and-braces refresh in case onChanged drops events while
-  // the service worker is unloaded. Failed POSTs temporarily tighten the
-  // affected platform's alarm to a 1-minute retry until the backend
-  // accepts that platform's cookie.
-  scheduleHourlyCookieSync(BILI_COOKIE_SYNC_ALARM);
-  scheduleHourlyCookieSync(DY_COOKIE_SYNC_ALARM);
-  scheduleHourlyCookieSync(X_COOKIE_SYNC_ALARM);
-  scheduleHourlyCookieSync(REDDIT_COOKIE_SYNC_ALARM);
-  scheduleHourlyCookieSync(TIKTOK_COOKIE_SYNC_ALARM);
-  scheduleHourlyCookieSync(XHS_LOGIN_STATE_SYNC_ALARM);
-  scheduleHourlyCookieSync(ZHIHU_LOGIN_STATE_SYNC_ALARM);
-  scheduleHourlyCookieSync(LINUXDO_LOGIN_STATE_SYNC_ALARM);
-  scheduleHourlyCookieSync(V2EX_LOGIN_STATE_SYNC_ALARM);
-  scheduleHourlyCookieSync(INSTAGRAM_LOGIN_STATE_SYNC_ALARM);
-  scheduleHourlyCookieSync(WEIBO_LOGIN_STATE_SYNC_ALARM);
+  // the service worker is unloaded. Only create missing alarms so cold wakes
+  // do not reset active retry/hourly timers.
+  scheduleHourlyCookieSync(BILI_COOKIE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(DY_COOKIE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(X_COOKIE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(REDDIT_COOKIE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(TIKTOK_COOKIE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(XHS_LOGIN_STATE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(ZHIHU_LOGIN_STATE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(LINUXDO_LOGIN_STATE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(V2EX_LOGIN_STATE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(INSTAGRAM_LOGIN_STATE_SYNC_ALARM, true);
+  scheduleHourlyCookieSync(WEIBO_LOGIN_STATE_SYNC_ALARM, true);
 }
 
 /**

@@ -14,6 +14,7 @@ import { ASSET_PREFIX } from "../shared/asset-prefix.ts";
 import { authenticatedFetch } from "../shared/auth.ts";
 import { apiUrl } from "../shared/backend-endpoint.ts";
 import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
@@ -714,9 +715,12 @@ export async function handleLinuxdoTaskResult(
   }
 }
 
+let recoveryDeferred = false;
+const RECOVERY_MUTEX_MAX_WAIT_MS = 5_000;
+
 async function pollNextTask(): Promise<void> {
   await ensureLinuxdoTaskRecovery();
-  if (taskInFlight) return;
+  if (recoveryDeferred || taskInFlight) return;
   // Acquire before claiming from the backend. Otherwise another source can
   // own the shared task tab while this queue row is already leased, leaving it
   // invisible until stale-lease recovery.
@@ -731,10 +735,12 @@ async function pollNextTask(): Promise<void> {
   await beginLinuxdoTask(task, true);
 }
 
-async function recoverLinuxdoTaskRunner(): Promise<void> {
+async function recoverLinuxdoTaskRunner(maxWaitMs: number = RECOVERY_MUTEX_MAX_WAIT_MS): Promise<void> {
   // Acquire before the first await so cold-start recovery closes the shared
-  // claim gate synchronously. If another source briefly owns the slot, keep
-  // this recovery promise pending and retry instead of caching a false success.
+  // claim gate synchronously. If another source owns the slot, wait up to a
+  // bounded cap so startup recovery never deadlocks the service worker; if the
+  // cap expires, defer recovery to the next poll tick while keeping claims closed.
+  recoveryDeferred = false;
   let ownsMutex = tryAcquireDispatcherMutex("linuxdo");
   const storage = runnerStorageArea();
   if (!storage) {
@@ -752,9 +758,17 @@ async function recoverLinuxdoTaskRunner(): Promise<void> {
       // A transient storage read cannot prove that recovery has no work.
     }
   }
-  while (!ownsMutex) {
-    await new Promise((resolve) => setTimeout(resolve, RECOVERY_MUTEX_RETRY_MS));
+  const waitDeadline = Date.now() + Math.max(0, maxWaitMs);
+  while (!ownsMutex && Date.now() < waitDeadline) {
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(RECOVERY_MUTEX_RETRY_MS, Math.max(1, waitDeadline - Date.now()))),
+    );
     ownsMutex = tryAcquireDispatcherMutex("linuxdo");
+  }
+  if (!ownsMutex) {
+    recoveryDeferred = true;
+    recoveryPromise = null;
+    return;
   }
 
   let restoredRunner = false;
@@ -850,8 +864,8 @@ async function recoverLinuxdoTaskRunner(): Promise<void> {
 }
 
 /** Restore the runner-owned task before any alarm or kick can claim new work. */
-export function ensureLinuxdoTaskRecovery(): Promise<void> {
-  recoveryPromise ??= recoverLinuxdoTaskRunner();
+export function ensureLinuxdoTaskRecovery(options?: { maxWaitMs?: number }): Promise<void> {
+  recoveryPromise ??= recoverLinuxdoTaskRunner(options?.maxWaitMs);
   return recoveryPromise;
 }
 
@@ -864,6 +878,7 @@ export function resetLinuxdoTaskRuntimeForTest(): void {
   if (resultRetryTimeoutId !== null) clearTimeout(resultRetryTimeoutId);
   resultRetryTimeoutId = null;
   taskInFlight = false;
+  recoveryDeferred = false;
   contentScriptTabRestarts = 0;
   taskTabId = null;
   currentTask = null;
@@ -876,10 +891,7 @@ export function resetLinuxdoTaskRuntimeForTest(): void {
 }
 
 export function startLinuxdoTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, {
-    periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000,
-  });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleLinuxdoTaskAlarm(alarmName: string): Promise<void> {

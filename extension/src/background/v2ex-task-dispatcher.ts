@@ -11,9 +11,14 @@ import {
 } from "../content/v2ex/task-mode.ts";
 import { apiUrl } from "../shared/backend-endpoint.ts";
 import { authenticatedFetch } from "../shared/auth.ts";
+import {
+  refreshDispatcherMutex,
+  releaseDispatcherMutex,
+  tryAcquireDispatcherMutex,
+} from "./dispatcher-mutex.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 
-const MUTEX_STALE_MS = 6 * 60 * 1000;
 const POLL_INTERVAL_MS = 60_000;
 const POLL_ALARM_NAME = "openbiliclaw-v2ex-task-poll";
 const RESULT_RETRY_ALARM_NAME = "openbiliclaw-v2ex-result-retry";
@@ -33,39 +38,15 @@ const DEFAULT_SCOPES: readonly V2EXScope[] = [
 ];
 
 function tryAcquireMutex(): boolean {
-  const state = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (state.__OBC_DISPATCHER_MUTEX_HOLDER__) {
-    if (Date.now() - (state.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ || 0) <= MUTEX_STALE_MS) {
-      return false;
-    }
-  }
-  state.__OBC_DISPATCHER_MUTEX_HOLDER__ = "v2ex";
-  state.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
-  return true;
+  return tryAcquireDispatcherMutex("v2ex");
 }
 
 function refreshMutex(): void {
-  const state = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (state.__OBC_DISPATCHER_MUTEX_HOLDER__ === "v2ex") {
-    state.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
-  }
+  refreshDispatcherMutex("v2ex");
 }
 
 function releaseMutex(): void {
-  const state = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (state.__OBC_DISPATCHER_MUTEX_HOLDER__ === "v2ex") {
-    state.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    state.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = undefined;
-  }
+  releaseDispatcherMutex("v2ex");
 }
 
 export interface V2EXTask {
@@ -262,6 +243,10 @@ export async function postV2EXTaskResult(
         body,
       });
       if (response.ok) return;
+      if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+        // Explicit terminal 4xx rejection from backend — retrying forever cannot succeed.
+        return;
+      }
       lastFailure = `HTTP ${response.status}`;
     } catch (error) {
       lastFailure = String(error);
@@ -846,8 +831,14 @@ export function handleV2EXScopeResult(
   sender?: chrome.runtime.MessageSender,
 ): Promise<void> {
   const running = resultMutation.then(
-    () => applyV2EXScopeResult(result, sender),
-    () => applyV2EXScopeResult(result, sender),
+    async () => {
+      await ensureV2EXTaskRecovery();
+      await applyV2EXScopeResult(result, sender);
+    },
+    async () => {
+      await ensureV2EXTaskRecovery();
+      await applyV2EXScopeResult(result, sender);
+    },
   );
   resultMutation = running.catch(() => {});
   return running;
@@ -860,6 +851,8 @@ async function recoverPersistedTask(): Promise<void> {
     return;
   }
   if (!tryAcquireMutex()) {
+    // Allow subsequent alarms/polls to retry recovery once the mutex clears.
+    recoveryPromise = null;
     schedulePendingResultRetry();
     return;
   }
@@ -990,15 +983,12 @@ export function pollV2EXTaskOnce(
 }
 
 export function startV2EXTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, {
-    periodInMinutes: POLL_INTERVAL_MS / 60_000,
-  });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleV2EXTaskAlarm(alarmName: string): void {
   if (alarmName === RESULT_RETRY_ALARM_NAME) {
-    void retryPendingResult();
+    void ensureV2EXTaskRecovery().then(() => retryPendingResult());
     return;
   }
   if (alarmName === POLL_ALARM_NAME) void pollV2EXTaskOnce();

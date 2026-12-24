@@ -52,7 +52,16 @@ interface DislikeToggleState {
 const RETRACTION_SIGNAL_STRENGTH = 0.2;
 
 function sendEvent(event: BehaviorEvent): void {
-  chrome.runtime.sendMessage({ action: "BEHAVIOR_EVENT", data: event });
+  try {
+    const result = chrome.runtime.sendMessage({ action: "BEHAVIOR_EVENT", data: event }) as
+      | Promise<unknown>
+      | undefined;
+    if (result && typeof result.catch === "function") {
+      void result.catch(() => {});
+    }
+  } catch {
+    // Extension context may be invalidated during dev reload or SW restart.
+  }
 }
 
 function closestHref(element: Element): string | null {
@@ -294,6 +303,8 @@ export function startCollector(adapter: PlatformAdapter): void {
       const target = event.target as HTMLElement | null;
       const card = target?.closest(adapter.cardSelector);
       if (!card) return;
+      const related = event.relatedTarget as Node | null;
+      if (related && card.contains(related)) return;
       const timer = hoverTimers.get(card);
       if (timer !== undefined) {
         window.clearTimeout(timer);
@@ -493,6 +504,24 @@ export function startCollector(adapter: PlatformAdapter): void {
     sendSnapshot(reason);
   };
 
+  const handleUrlChange = (reason: string, candidateUrl?: string): void => {
+    const nextUrl = candidateUrl || window.location.href;
+    if (!nextUrl || nextUrl === currentUrl) return;
+    // Flush dwell BEFORE currentUrl is reassigned so the tracker
+    // sees the previous URL — the buildEvent adapter uses that URL
+    // to compose the click event.
+    dwellTracker.flush(reason);
+    cancelVideoAttachRetry();
+    currentUrl = nextUrl;
+    window.setTimeout(() => {
+      // Enter dwell before rebinding so a bind-time (autoplay) segment
+      // begin lands on the freshly-created session.
+      enterDwellIfTrackedPage(nextUrl);
+      maybeEmitUrlSearch(nextUrl);
+      rebindPageObservers(reason);
+    }, 0);
+  };
+
   const patchHistoryMethod = (methodName: "pushState" | "replaceState"): void => {
     const original = history[methodName];
     history[methodName] = function patched(
@@ -500,22 +529,7 @@ export function startCollector(adapter: PlatformAdapter): void {
       ...args: Parameters<History["pushState"]>
     ): ReturnType<History["pushState"]> {
       const result = original.apply(this, args);
-      const nextUrl = window.location.href;
-      if (nextUrl !== currentUrl) {
-        // Flush dwell BEFORE currentUrl is reassigned so the tracker
-        // sees the previous URL — the buildEvent adapter uses that URL
-        // to compose the click event.
-        dwellTracker.flush(`navigation:${methodName}`);
-        cancelVideoAttachRetry();
-        currentUrl = nextUrl;
-        window.setTimeout(() => {
-          // Enter dwell before rebinding so a bind-time (autoplay) segment
-          // begin lands on the freshly-created session.
-          enterDwellIfTrackedPage(nextUrl);
-          maybeEmitUrlSearch(nextUrl);
-          rebindPageObservers(`navigation:${methodName}`);
-        }, 0);
-      }
+      handleUrlChange(`navigation:${methodName}`);
       return result;
     };
   };
@@ -524,17 +538,52 @@ export function startCollector(adapter: PlatformAdapter): void {
     patchHistoryMethod("pushState");
     patchHistoryMethod("replaceState");
     window.addEventListener("popstate", () => {
-      const nextUrl = window.location.href;
-      if (nextUrl === currentUrl) return;
-      dwellTracker.flush("navigation:popstate");
-      cancelVideoAttachRetry();
-      currentUrl = nextUrl;
-      window.setTimeout(() => {
-        enterDwellIfTrackedPage(nextUrl);
-        maybeEmitUrlSearch(nextUrl);
-        rebindPageObservers("navigation:popstate");
-      }, 0);
+      handleUrlChange("navigation:popstate");
     });
+    window.addEventListener("hashchange", () => {
+      handleUrlChange("navigation:hashchange");
+    });
+    // Isolated-world history patches cannot intercept MAIN-world framework
+    // pushState/replaceState calls. Subscribe to the Navigation API when
+    // available and also accept background tabs.onUpdated URL pushes.
+    const nav = (window as unknown as {
+      navigation?: {
+        addEventListener?: (type: string, listener: (event: unknown) => void) => void;
+      };
+    }).navigation;
+    if (nav && typeof nav.addEventListener === "function") {
+      nav.addEventListener("navigate", (event: unknown) => {
+        const destUrl =
+          typeof (event as { destination?: { url?: unknown } })?.destination?.url === "string"
+            ? (event as { destination: { url: string } }).destination.url
+            : "";
+        if (destUrl && destUrl !== currentUrl) {
+          try {
+            const parsedDest = new URL(destUrl, window.location.href);
+            if (!window.location.origin || parsedDest.origin === window.location.origin) {
+              handleUrlChange("navigation:navigate", parsedDest.href);
+              return;
+            }
+          } catch {
+            // Fall through to checking live window.location.href.
+          }
+        }
+        queueMicrotask(() => handleUrlChange("navigation:navigate"));
+      });
+      nav.addEventListener("currententrychange", () => {
+        handleUrlChange("navigation:currententrychange");
+      });
+    }
+    if (typeof chrome !== "undefined" && chrome.runtime?.onMessage?.addListener) {
+      chrome.runtime.onMessage.addListener((message: unknown): boolean => {
+        if (typeof message !== "object" || message === null) return false;
+        const msg = message as { type?: unknown; url?: unknown };
+        if (msg.type === "OBC_TAB_URL_CHANGED" && typeof msg.url === "string" && msg.url) {
+          handleUrlChange("navigation:tab-updated", msg.url);
+        }
+        return false;
+      });
+    }
     // Final quick-exit signal when the user closes the tab.
     window.addEventListener("pagehide", () => {
       dwellTracker.flush("pagehide");

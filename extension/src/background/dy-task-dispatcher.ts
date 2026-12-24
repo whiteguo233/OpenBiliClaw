@@ -43,40 +43,11 @@ import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "..
 import { withTaskTabMarker } from "../shared/task-tab.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
 import { runtimeAssetCandidates } from "../shared/asset-prefix.ts";
+import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 
 const DY_TASK_MARKER = "openbiliclaw_dy_task";
-// Cross-source mutex via globalThis. Mirror of the helper inlined
-// in xhs-task-dispatcher; both dispatchers coordinate by writing to
-// the same field on globalThis. See dispatcher-mutex.ts for the
-// canonical reference (kept as documentation, not an import target).
-const _MUTEX_STALE_MS = 6 * 60 * 1000;
-function tryAcquireDispatcherMutex(label: string): boolean {
-  const g = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (g.__OBC_DISPATCHER_MUTEX_HOLDER__) {
-    if (Date.now() - (g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ ?? 0) > _MUTEX_STALE_MS) {
-      g.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    } else {
-      return false;
-    }
-  }
-  g.__OBC_DISPATCHER_MUTEX_HOLDER__ = label;
-  g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
-  return true;
-}
-function releaseDispatcherMutex(label: string): void {
-  const g = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (g.__OBC_DISPATCHER_MUTEX_HOLDER__ === label) {
-    g.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = undefined;
-  }
-}
 
 // buildScopeUrl is loaded lazily via dynamic import inside the
 // chrome-lifecycle code path (executeTask / navigateToCurrentScope).
@@ -507,7 +478,7 @@ async function postTaskResult(result: DyTaskResult): Promise<void> {
 
 export interface DyNativeSaveResultTransport {
   resolveUrl: (path: string) => Promise<string>;
-  fetch: (input: string, init: RequestInit) => Promise<unknown>;
+  fetch: (input: string, init: RequestInit) => Promise<{ ok?: boolean; status?: number }>;
 }
 
 const DY_NATIVE_SAVE_RESULT_TRANSPORT: DyNativeSaveResultTransport = {
@@ -517,16 +488,19 @@ const DY_NATIVE_SAVE_RESULT_TRANSPORT: DyNativeSaveResultTransport = {
 
 export async function postDyNativeSaveResult(
   result: NativeSaveResult,
+  signal?: AbortSignal,
   transport: DyNativeSaveResultTransport = DY_NATIVE_SAVE_RESULT_TRANSPORT,
 ): Promise<void> {
-  try {
-    await transport.fetch(await transport.resolveUrl("/sources/dy/task-result"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(result),
-    });
-  } catch {
-    // Backend transient unavailability should not crash the service worker.
+  const response = await transport.fetch(await transport.resolveUrl("/sources/dy/task-result"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(result),
+    signal,
+  });
+  if (response?.ok !== true) {
+    throw new Error(
+      `Douyin native-save result was not acknowledged (HTTP ${response?.status ?? "unknown"})`,
+    );
   }
 }
 
@@ -534,9 +508,9 @@ export interface DyNativeSaveDispatchDependencies {
   run: (
     task: NativeSaveTask,
     platformSlug: "dy",
-    postResult: (result: NativeSaveResult) => Promise<void>,
+    postResult: (result: NativeSaveResult, signal?: AbortSignal) => Promise<void>,
   ) => Promise<void>;
-  postResult: (result: NativeSaveResult) => Promise<void>;
+  postResult: (result: NativeSaveResult, signal?: AbortSignal) => Promise<void>;
 }
 
 /** Behavior seam used by executeTask and tests to keep native-result closure explicit. */
@@ -960,11 +934,12 @@ function sendScopeExecuteMessage(): void {
   if (!progress || !taskTabId) return;
   const scope = progress.scopes[progress.current_scope_idx];
   if (!scope) return;
+  const expectedTaskId = progress.task_id;
   void chrome.tabs
     .sendMessage(taskTabId, {
       action: "DY_SCOPE_EXECUTE",
       data: {
-        task_id: progress.task_id,
+        task_id: expectedTaskId,
         scope,
         max_items_per_scope: progress.max_items_per_scope,
         max_scroll_rounds: progress.max_scroll_rounds,
@@ -977,8 +952,9 @@ function sendScopeExecuteMessage(): void {
       // still advances; this is what we'd see if the user landed
       // on a Douyin login wall or risk-control page where our
       // content script isn't allowed to register.
+      if (!progress || progress.task_id !== expectedTaskId) return;
       void handleDyScopeResult({
-        task_id: progress!.task_id,
+        task_id: expectedTaskId,
         scope,
         items: [],
         scope_count: 0,
@@ -992,11 +968,12 @@ function sendSearchExecuteMessage(resumeAfterNavigation: boolean = false): void 
   if (!searchProgress || !taskTabId) return;
   const keyword = searchProgress.keywords[searchProgress.current_keyword_idx];
   if (!keyword) return;
+  const expectedTaskId = searchProgress.task_id;
   void chrome.tabs
     .sendMessage(taskTabId, {
       action: "DY_SEARCH_EXECUTE",
       data: {
-        task_id: searchProgress.task_id,
+        task_id: expectedTaskId,
         keyword,
         max_items: searchProgress.max_items_per_keyword,
         debug_inject_status: _lastInjectStatus,
@@ -1004,11 +981,12 @@ function sendSearchExecuteMessage(resumeAfterNavigation: boolean = false): void 
       },
     })
     .catch((err) => {
+      if (!searchProgress || searchProgress.task_id !== expectedTaskId) return;
       void handleDySearchResult({
-        task_id: searchProgress!.task_id,
+        task_id: expectedTaskId,
         keyword,
         items: [],
-        scope_count: searchProgress!.accumulated_count,
+        scope_count: searchProgress.accumulated_count,
         status: "failed",
         error: `sendMessage_failed: ${String(err)}`,
       });
@@ -1108,11 +1086,12 @@ function sendHotExecuteMessage(resumeAfterNavigation = false): void {
   const hotItem = hotProgress.hot_items[hotProgress.current_hot_idx];
   if (!hotItem) return;
   const seedAwemeId = (hotItem.seed_aweme_id ?? hotItem.group_id ?? "").trim();
-  void chrome.tabs
+    const expectedHotTaskId = hotProgress.task_id;
+    void chrome.tabs
     .sendMessage(taskTabId, {
       action: "DY_HOT_EXECUTE",
       data: {
-        task_id: hotProgress.task_id,
+        task_id: expectedHotTaskId,
         sentence_id: hotItem.sentence_id,
         word: hotItem.word ?? "",
         ...(seedAwemeId ? { seed_aweme_id: seedAwemeId } : {}),
@@ -1125,12 +1104,13 @@ function sendHotExecuteMessage(resumeAfterNavigation = false): void {
       },
     })
     .catch((err) => {
+      if (!hotProgress || hotProgress.task_id !== expectedHotTaskId) return;
       void handleDyHotResult({
-        task_id: hotProgress!.task_id,
+        task_id: expectedHotTaskId,
         sentence_id: hotItem.sentence_id,
         word: hotItem.word ?? "",
         items: [],
-        scope_count: hotProgress!.accumulated_count,
+        scope_count: hotProgress.accumulated_count,
         status: "failed",
         error: `sendMessage_failed: ${String(err)}`,
       });
@@ -1139,20 +1119,22 @@ function sendHotExecuteMessage(resumeAfterNavigation = false): void {
 
 function sendFeedExecuteMessage(): void {
   if (!feedProgress || !taskTabId) return;
+  const expectedFeedTaskId = feedProgress.task_id;
   void chrome.tabs
     .sendMessage(taskTabId, {
       action: "DY_FEED_EXECUTE",
       data: {
-        task_id: feedProgress.task_id,
+        task_id: expectedFeedTaskId,
         max_items: feedProgress.max_items,
         debug_inject_status: _lastInjectStatus,
       },
     })
     .catch((err) => {
+      if (!feedProgress || feedProgress.task_id !== expectedFeedTaskId) return;
       void handleDyFeedResult({
-        task_id: feedProgress!.task_id,
+        task_id: expectedFeedTaskId,
         items: [],
-        scope_count: feedProgress!.accumulated_count,
+        scope_count: feedProgress.accumulated_count,
         status: "failed",
         error: `sendMessage_failed: ${String(err)}`,
       });
@@ -1240,10 +1222,13 @@ function navigateToCurrentHot(): void {
 
 function navigateToFeed(): void {
   if (!feedProgress || taskTabId === null) return;
-  chrome.tabs.update(taskTabId, { url: buildDyDiscoveryPageUrl("feed") }, () => {
-    onTabReady(taskTabId!, () => {
-      void injectFetchTapInto(taskTabId!).then(() => {
-        sendFeedExecuteMessage();
+  const expectedTabId = taskTabId;
+  chrome.tabs.update(expectedTabId, { url: buildDyDiscoveryPageUrl("feed") }, () => {
+    if (taskTabId !== expectedTabId || !feedProgress) return;
+    onTabReady(expectedTabId, () => {
+      if (taskTabId !== expectedTabId || !feedProgress) return;
+      void injectFetchTapInto(expectedTabId).then(() => {
+        if (taskTabId === expectedTabId && feedProgress) sendFeedExecuteMessage();
       });
     }, { fallbackMs: 8_000 });
   });
@@ -1564,9 +1549,11 @@ export async function executeTask(
   // requested sub-tab (clickToScope), staying inside Douyin's SPA
   // session the whole time. No more chrome.tabs.update between
   // scopes; fetch-tap stays installed across SPA routes.
-  onTabReady(taskTabId, () => {
-    void injectFetchTapInto(taskTabId!).then(() => {
-      sendScopeExecuteMessage();
+  const expectedTabId = taskTabId;
+  onTabReady(expectedTabId, () => {
+    if (taskTabId !== expectedTabId || !progress) return;
+    void injectFetchTapInto(expectedTabId).then(() => {
+      if (taskTabId === expectedTabId && progress) sendScopeExecuteMessage();
     });
   });
   return "accepted";
@@ -1995,10 +1982,7 @@ export function pollDyTaskOnce(
  * the result would be a torrent of redundant pollNextTask invocations.
  */
 export function startDyTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, {
-    periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000,
-  });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 /**

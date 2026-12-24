@@ -57,9 +57,10 @@ test("xhs task native_save union and dispatcher close through the exact authenti
   assert.deepEqual(calls, [[nativeTask, "xhs"], result]);
 
   const requests: unknown[] = [];
-  await postXhsNativeSaveResult(result, {
+  const controller = new AbortController();
+  await postXhsNativeSaveResult(result, controller.signal, {
     resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
-    fetch: async (input, init) => { requests.push([input, init]); },
+    fetch: async (input, init) => { requests.push([input, init]); return { ok: true, status: 200 }; },
   });
   assert.deepEqual(requests, [[
     "http://127.0.0.1:8420/api/sources/xhs/task-result",
@@ -67,8 +68,16 @@ test("xhs task native_save union and dispatcher close through the exact authenti
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(result),
+      signal: controller.signal,
     },
   ]]);
+  await assert.rejects(
+    postXhsNativeSaveResult(result, controller.signal, {
+      resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
+      fetch: async () => ({ ok: false, status: 503 }),
+    }),
+    /not acknowledged/,
+  );
 });
 
 test("buildTaskUrl encodes keyword search URL", () => {

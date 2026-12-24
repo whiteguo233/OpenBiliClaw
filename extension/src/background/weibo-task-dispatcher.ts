@@ -5,6 +5,7 @@ import { WEIBO_TASK_TAB_URL } from "../content/weibo/task-mode.ts";
 import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
 import { apiUrl } from "../shared/backend-endpoint.ts";
 import { authenticatedFetch } from "../shared/auth.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 
 const POLL_ALARM_NAME = "openbiliclaw-weibo-task-poll";
@@ -36,6 +37,7 @@ export function computeWeiboTaskTimeoutMs(_task: WeiboTask): number {
 }
 
 let taskInFlight = false;
+let pollInFlight: Promise<void> | null = null;
 let taskTabId: number | null = null;
 let taskTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let currentTask: WeiboTask | null = null;
@@ -130,8 +132,11 @@ function sendExecuteMessage(): void {
   });
 }
 
-export async function executeWeiboTask(task: WeiboTask): Promise<void> {
-  if (taskInFlight || !tryAcquireDispatcherMutex("weibo")) return;
+export async function executeWeiboTask(
+  task: WeiboTask,
+  mutexAlreadyHeld: boolean = false,
+): Promise<boolean> {
+  if (taskInFlight || (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("weibo"))) return false;
   taskInFlight = true;
   currentTask = task;
   try {
@@ -140,15 +145,16 @@ export async function executeWeiboTask(task: WeiboTask): Promise<void> {
   } catch {
     await postTaskResult({ task_id: task.id, claim_token: task.claim_token, status: "failed", items: [], scope_counts: {}, error: "tab_create_failed" });
     cleanupTask();
-    return;
+    return true;
   }
   if (taskTabId === null) {
     await postTaskResult({ task_id: task.id, claim_token: task.claim_token, status: "failed", items: [], scope_counts: {}, error: "tab_id_unknown" });
     cleanupTask();
-    return;
+    return true;
   }
   armTaskTimeout(task);
   onTabReady(taskTabId, sendExecuteMessage);
+  return true;
 }
 
 export async function handleWeiboTaskResult(result: WeiboTaskResult): Promise<void> {
@@ -158,14 +164,31 @@ export async function handleWeiboTaskResult(result: WeiboTaskResult): Promise<vo
 }
 
 async function pollNextTask(): Promise<void> {
-  if (taskInFlight) return;
-  const task = await fetchNextTask();
-  if (task) await executeWeiboTask(task);
+  if (pollInFlight) return pollInFlight;
+  const running = (async () => {
+    if (taskInFlight) return;
+    if (!tryAcquireDispatcherMutex("weibo")) return;
+    let releaseOnExit = true;
+    try {
+      const task = await fetchNextTask();
+      if (!task) return;
+      const accepted = await executeWeiboTask(task, true);
+      if (accepted) {
+        releaseOnExit = false;
+      }
+    } finally {
+      if (releaseOnExit) releaseDispatcherMutex("weibo");
+    }
+  })();
+  pollInFlight = running;
+  void running.finally(() => {
+    if (pollInFlight === running) pollInFlight = null;
+  });
+  return running;
 }
 
 export function startWeiboTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: DEFAULT_POLL_INTERVAL_MINUTES });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MINUTES);
 }
 
 export function handleWeiboTaskAlarm(alarmName: string): void {

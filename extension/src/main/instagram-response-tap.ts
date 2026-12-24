@@ -541,9 +541,9 @@ if (isInstagramTaskTabLocation()) {
     }
   });
 
-  const originalFetch = window.fetch.bind(window);
+  const originalFetch = window.fetch;
   window.fetch = async (...args: Parameters<typeof fetch>): Promise<Response> => {
-    const response = await originalFetch(...args);
+    const response = await originalFetch.call(window, ...args);
     void inspectResponse(response);
     return response;
   };

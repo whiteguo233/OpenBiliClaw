@@ -974,6 +974,7 @@ function parseInitialStateText(text: string): unknown | null {
 // scoped.
 let cachedMainWorldState: unknown = null;
 const STATE_BRIDGE_SOURCE = "obc-xhs-state";
+const STATE_BRIDGE_REPLAY_REQUEST = "obc-xhs-state-replay-request";
 
 interface StateBridgeMessage {
   source?: string;
@@ -994,8 +995,21 @@ export function ingestMainWorldStateMessage(data: unknown): boolean {
 if (typeof window !== "undefined") {
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
+    const expectedOrigin = window.location?.origin;
+    if (expectedOrigin && expectedOrigin !== "null" && event.origin !== expectedOrigin) return;
     ingestMainWorldStateMessage(event.data);
   });
+  // Request replay in case the document_start MAIN-world bridge emitted
+  // __INITIAL_STATE__ before this document_idle content script loaded.
+  try {
+    const origin = window.location?.origin;
+    window.postMessage(
+      { source: STATE_BRIDGE_REPLAY_REQUEST },
+      origin && origin !== "null" ? origin : "*",
+    );
+  } catch {
+    // Best effort.
+  }
 }
 
 /** Test-only: reset cache between unit tests. */

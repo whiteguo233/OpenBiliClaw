@@ -697,10 +697,9 @@ export async function runNativeSaveTask(
         if (!isAllowedNativeSavePageUrl(task.platform, observedTabUrl(task, loadedTab))) {
           throw new Error("native-save task tab left its allow-listed platform");
         }
-        if (mutexAcquired) {
-          releaseDispatcherMutex(owner);
-          mutexAcquired = false;
-        }
+        // Keep the cross-source mutex held until NATIVE_SAVE_EXECUTE and any
+        // reload-based verification complete (released in finally) so sibling
+        // dispatchers cannot open active tabs that steal focus from the save.
         runtimeListenerRegistrationAttempted = true;
         chrome.runtime.onMessage.addListener(listener);
         const mutationExecution = await executeBeforeDeadline(

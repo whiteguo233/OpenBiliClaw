@@ -457,6 +457,7 @@ test("installFetchTap wraps target.fetch and posts captured items via callback",
   await fakeWindow.fetch(
     "https://www.douyin.com/aweme/v1/web/aweme/favorite/?count=18&sec_user_id=abc",
   );
+  await new Promise((r) => setTimeout(r, 0));
 
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.scope, "dy_like");
@@ -513,6 +514,7 @@ test("installFetchTap posts parsed search responses through optional search call
   await fakeWindow.fetch(
     "https://www.douyin.com/aweme/v1/web/general/search/single/?keyword=%E7%8C%AB",
   );
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(calls.length, 1);
   assert.equal((calls[0]!.items[0] as { aweme_id: string }).aweme_id, "search-tap-1");
 });
@@ -613,6 +615,7 @@ test("installFetchTap passively posts feed responses through optional search cal
   );
   await fakeWindow.fetch("https://www.douyin.com/aweme/v1/web/tab/feed/?count=10");
   await fakeWindow.fetch("https://www.douyin.com/aweme/v2/web/module/feed/?count=20");
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(calls.length, 2);
   assert.equal(calls[0]!.scope, "dy_feed");
   assert.equal((calls[0]!.items[0] as { scope: string }).scope, "dy_feed");
@@ -634,6 +637,7 @@ test("installFetchTap reports a parsed empty feed response as observed", async (
   );
 
   await fakeWindow.fetch("https://www.douyin.com/aweme/v2/web/module/feed/?count=20");
+  await new Promise((r) => setTimeout(r, 0));
 
   assert.deepEqual(calls, [{ items: [], scope: "dy_feed" }]);
 });
@@ -741,6 +745,7 @@ test("installFetchTap passively posts related responses through optional search 
   await fakeWindow.fetch(
     "https://www.douyin.com/aweme/v1/web/aweme/related/?aweme_id=seed&count=10",
   );
+  await new Promise((r) => setTimeout(r, 0));
   assert.equal(calls.length, 1);
   assert.equal((calls[0]!.items[0] as { scope: string }).scope, "dy_hot");
   assert.equal((calls[0]!.items[0] as { aweme_id: string }).aweme_id, "hot-passive-1");
@@ -811,6 +816,7 @@ test("fetch and XHR taps install only one wrapper per page Window", async () => 
   assert.equal(fakeWindow.fetch, wrappedFetch);
   assert.equal(FakeXMLHttpRequest.prototype.open, wrappedOpen);
   await fakeWindow.fetch("https://www.douyin.com/aweme/v1/web/aweme/post/?count=18");
+  await new Promise((r) => setTimeout(r, 0));
 
   const xhr = new FakeXMLHttpRequest();
   xhr.open("GET", "https://www.douyin.com/aweme/v1/web/aweme/post/?count=18");

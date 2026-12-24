@@ -134,6 +134,7 @@ import {
   parseCognitionUpdateId,
 } from "./notifications.js";
 import {
+  registerCookieChangeListener,
   startCookieSync,
   handleCookieSyncAlarm,
   handleCookieSyncRuntimeEvent,
@@ -489,6 +490,8 @@ async function refreshInitBadge(): Promise<void> {
   }
 }
 
+let wsForceSessionRefresh = false;
+
 async function connectRuntimeStream(): Promise<void> {
   if (runtimeSocket !== null || runtimeConnectInFlight) return;
   runtimeConnectInFlight = true;
@@ -500,21 +503,33 @@ async function connectRuntimeStream(): Promise<void> {
       return;
     }
 
+    let socket: WebSocket;
     try {
+      if (wsForceSessionRefresh) {
+        wsForceSessionRefresh = false;
+        await ensureSession({ force: true });
+      }
       const url = await wsUrl("/runtime-stream?client=background", await ensureSession());
-      runtimeSocket = new WebSocket(url);
+      socket = new WebSocket(url);
+      runtimeSocket = socket;
     } catch {
       setBackendBadge(false);
       scheduleWsReconnect();
       return;
     }
 
-    runtimeSocket.onopen = () => {
+    let opened = false;
+
+    socket.onopen = () => {
+      if (runtimeSocket !== socket) return;
+      opened = true;
+      wsForceSessionRefresh = false;
       setBackendBadge(true);
       void refreshInitBadge();
     };
 
-    runtimeSocket.onmessage = (msg) => {
+    socket.onmessage = (msg) => {
+      if (runtimeSocket !== socket) return;
       try {
         const payload = JSON.parse(String(msg.data)) as Record<string, unknown>;
         void handleRuntimeEvent(payload).catch((err) => {
@@ -528,13 +543,20 @@ async function connectRuntimeStream(): Promise<void> {
       }
     };
 
-    runtimeSocket.onclose = () => {
+    socket.onclose = (event) => {
+      if (runtimeSocket !== socket) return;
       runtimeSocket = null;
+      const closeCode = typeof event?.code === "number" ? event.code : 0;
+      if (!opened || closeCode === 1008 || closeCode === 4401 || closeCode === 4403) {
+        // Handshake 401/403 or revoked session: force a device-key refresh before next reconnect.
+        wsForceSessionRefresh = true;
+      }
       scheduleWsReconnect();
     };
 
-    runtimeSocket.onerror = () => {
-      runtimeSocket?.close();
+    socket.onerror = () => {
+      if (runtimeSocket !== socket) return;
+      socket.close();
     };
   } finally {
     runtimeConnectInFlight = false;
@@ -572,9 +594,18 @@ async function flushEvents(): Promise<void> {
 
     if (!response.ok) {
       console.warn("[OpenBiliClaw] Backend returned", response.status);
-      // Keep INFLIGHT_KEY intact. The next alarm or worker restart retries the
-      // exact same event IDs; merging into the capped live buffer could evict
-      // an older fact.
+      // Permanent 4xx client errors (400/413/422 etc., excluding 401/408/429)
+      // can never succeed on retry; drop the poison batch so it does not cause
+      // permanent head-of-line blocking for all future events.
+      if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 401 &&
+        response.status !== 408 &&
+        response.status !== 429
+      ) {
+        await completeInflightEvents();
+      }
       return;
     }
     let uninitialized = false;
@@ -620,43 +651,80 @@ function ensureFlushAlarm(): void {
   // Safari 18+ exposes chrome.alarms, but guard defensively so a browser
   // without it degrades to WS-driven flushing instead of crashing the worker.
   if (typeof chrome === "undefined" || !chrome.alarms?.create) return;
-  chrome.alarms.create(FLUSH_ALARM_NAME, {
-    periodInMinutes: BUFFER_FLUSH_INTERVAL / 60_000,
-  });
+  const createAlarm = (): void => {
+    chrome.alarms.create(FLUSH_ALARM_NAME, {
+      periodInMinutes: BUFFER_FLUSH_INTERVAL / 60_000,
+    });
+  };
+  if (typeof chrome.alarms.get === "function") {
+    void Promise.resolve(chrome.alarms.get(FLUSH_ALARM_NAME))
+      .then((existing) => {
+        if (!existing) createAlarm();
+      })
+      .catch(createAlarm);
+    return;
+  }
+  createAlarm();
 }
 
 function startPlatformTaskPolling(): void {
-  startXhsTaskPolling();
-  startDyTaskPolling();
-  startYtTaskPolling();
-  startZhihuTaskPolling();
-  startWeiboTaskPolling();
-  startRedditTaskPolling();
-  startLinuxdoTaskPolling();
-  startV2EXTaskPolling();
-  startInstagramTaskPolling();
-  startXTaskPolling();
-  startBiliTaskPolling();
-  startTiktokTaskPolling();
+  try { startXhsTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start xhs task polling:", err); }
+  try { startDyTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start dy task polling:", err); }
+  try { startYtTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start yt task polling:", err); }
+  try { startZhihuTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start zhihu task polling:", err); }
+  try { startWeiboTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start weibo task polling:", err); }
+  try { startRedditTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start reddit task polling:", err); }
+  try { startLinuxdoTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start linuxdo task polling:", err); }
+  try { startV2EXTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start v2ex task polling:", err); }
+  try { startInstagramTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start instagram task polling:", err); }
+  try { startXTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start x task polling:", err); }
+  try { startBiliTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start bili task polling:", err); }
+  try { startTiktokTaskPolling(); } catch (err) { console.warn("[OpenBiliClaw] Failed to start tiktok task polling:", err); }
 }
 
+let startupRecoveryInFlight: Promise<void> | null = null;
+
 async function startServiceWorkerAfterRecovery(): Promise<void> {
-  // MV3 workers can stop between tab creation and cleanup. Source-owned recovery
-  // rows close the polling gate before a new task tab can be claimed; recovery
-  // never scans or closes arbitrary Reddit/X/Linux.do tabs.
-  await ensureSession();
-  // Runtime-stream health must not be held hostage by a runner waiting for the
-  // shared task mutex. Every task wake still awaits its source recovery barrier.
-  const runtimeStreamReady = connectRuntimeStream();
-  await ensureLinuxdoTaskRecovery();
-  await ensureNativeSaveTaskRecovery();
-  await ensureV2EXTaskRecovery();
-  await ensureInstagramTaskRecovery();
-  await ensureDyTaskRecovery();
-  await ensureTiktokTaskRecovery();
-  await runtimeStreamReady;
-  startPlatformTaskPolling();
-  startCookieSync();
+  if (startupRecoveryInFlight) return startupRecoveryInFlight;
+  startupRecoveryInFlight = (async () => {
+    // MV3 workers can stop between tab creation and cleanup. Source-owned recovery
+    // rows close the polling gate before a new task tab can be claimed; recovery
+    // never scans or closes arbitrary Reddit/X/Linux.do tabs.
+    try {
+      await ensureSession();
+    } catch (err) {
+      console.warn("[OpenBiliClaw] Session bootstrap failed:", err);
+    }
+    // Runtime-stream health must not be held hostage by a runner waiting for the
+    // shared task mutex. Every task wake still awaits its source recovery barrier.
+    const runtimeStreamReady = connectRuntimeStream().catch((err) => {
+      console.warn("[OpenBiliClaw] Runtime stream startup failed:", err);
+    });
+    try { await ensureLinuxdoTaskRecovery(); } catch (err) {
+      console.warn("[OpenBiliClaw] Linux.do task recovery failed:", err);
+    }
+    try { await ensureNativeSaveTaskRecovery(); } catch (err) {
+      console.warn("[OpenBiliClaw] Native-save task recovery failed:", err);
+    }
+    try { await ensureV2EXTaskRecovery(); } catch (err) {
+      console.warn("[OpenBiliClaw] V2EX task recovery failed:", err);
+    }
+    try { await ensureInstagramTaskRecovery(); } catch (err) {
+      console.warn("[OpenBiliClaw] Instagram task recovery failed:", err);
+    }
+    try { await ensureDyTaskRecovery(); } catch (err) {
+      console.warn("[OpenBiliClaw] Douyin task recovery failed:", err);
+    }
+    try { await ensureTiktokTaskRecovery(); } catch (err) {
+      console.warn("[OpenBiliClaw] TikTok task recovery failed:", err);
+    }
+    await runtimeStreamReady;
+    startPlatformTaskPolling();
+    startCookieSync();
+  })().finally(() => {
+    startupRecoveryInFlight = null;
+  });
+  return startupRecoveryInFlight;
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -979,6 +1047,23 @@ if (typeof chrome !== "undefined" && chrome.notifications?.onClicked) {
     }
     void openExtensionUi(chrome, { tab: "profile" });
     void chrome.notifications.clear(notificationId);
+  });
+}
+
+// Register cookie-change and SPA URL-change listeners synchronously at top
+// level so MV3 wakes the worker on login/logout and forwards tab URL updates
+// to content scripts whose isolated-world history patch cannot see MAIN-world
+// SPA pushState/replaceState transitions.
+registerCookieChangeListener();
+if (typeof chrome !== "undefined" && chrome.tabs?.onUpdated?.addListener) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (typeof changeInfo.url === "string" && changeInfo.url) {
+      void chrome.tabs
+        .sendMessage(tabId, { type: "OBC_TAB_URL_CHANGED", url: changeInfo.url })
+        .catch(() => {
+          // Tab has no OpenBiliClaw content script attached; ignore.
+        });
+    }
   });
 }
 

@@ -248,8 +248,22 @@ export function buildYouTubeUrl(videoId) {
   return `https://www.youtube.com/watch?v=${normalizeText(videoId)}`;
 }
 
+export function sanitizeExternalUrl(rawUrl) {
+  const value = normalizeText(rawUrl);
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 export function buildContentUrl(item) {
-  if (item?.content_url) return item.content_url;
+  if (item?.content_url) return sanitizeExternalUrl(item.content_url);
   const platform = normalizeSourcePlatform(item?.source_platform, item?.content_url);
   const vid = normalizeText(item?.content_id || item?.bvid);
   if (!vid) return "";

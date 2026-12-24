@@ -19,6 +19,8 @@ import {
   releaseDispatcherMutex,
   tryAcquireDispatcherMutex,
 } from "./dispatcher-mutex.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
+import { createTaskTab } from "./task-tab.ts";
 
 const OWNER = "instagram";
 const POLL_ALARM = "openbiliclaw-instagram-task-poll";
@@ -736,7 +738,7 @@ export async function executeInstagramTaskInTab(
 async function startPersistedTaskTab(): Promise<InstagramTaskExecutionDisposition> {
   if (!state || state.pendingResult) return "declined";
   try {
-    const tab = await chrome.tabs.create({ url: instagramTaskUrl(state.task), active: false });
+    const tab = await createTaskTab({ url: instagramTaskUrl(state.task), active: false });
     state.tabId = tab.id ?? null;
     await persistState();
   } catch {
@@ -1004,8 +1006,7 @@ export function pollInstagramTaskNow(): void {
 }
 
 export function startInstagramTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM, { periodInMinutes: POLL_INTERVAL_MINUTES });
+  ensurePeriodicAlarm(POLL_ALARM, POLL_INTERVAL_MINUTES);
 }
 
 export function handleInstagramTaskAlarm(name: string): void {

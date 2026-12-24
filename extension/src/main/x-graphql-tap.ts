@@ -54,6 +54,7 @@ export interface CapturedXRequest {
   url: string;
   requestBody: string;
   responseBody: string;
+  responseStatus?: number;
 }
 
 /** Parsed engagement signal posted to the content script. */
@@ -218,9 +219,17 @@ function variablesFromUrl(url: string): unknown {
  * capture or no target id is recoverable. Pure — no DOM, no side effects.
  */
 export function parseXMutation(captured: CapturedXRequest): XEngagement | null {
-  const { url, requestBody, responseBody } = captured;
+  const { url, requestBody, responseBody, responseStatus } = captured;
+  if (
+    typeof responseStatus === "number" &&
+    Number.isFinite(responseStatus) &&
+    (responseStatus < 200 || responseStatus >= 300)
+  ) {
+    return null;
+  }
   const type = classifyXResponseUrl(url);
   if (!type) return null;
+  if (hasGraphqlErrors(responseBody)) return null;
 
   // Follow is a REST form-encoded POST carrying user_id (no tweet_id).
   if (type === "follow") {
@@ -366,16 +375,25 @@ export function installXTap(target: Window): () => void {
       if (url && classifyXResponseUrl(url)) {
         const requestBody = requestBodyFromInit(init);
         void result
-          .then((resp) => {
+          .then(async (resp) => {
+            if (!resp.ok) return null;
             // Clone so the page's own consumer reads the body untouched.
+            let responseBody = "";
             try {
-              return resp.clone().text();
+              responseBody = await resp.clone().text();
             } catch {
-              return "";
+              responseBody = "";
             }
+            return { responseBody, responseStatus: resp.status };
           })
-          .then((responseBody) => {
-            const engagement = parseXMutation({ url, requestBody, responseBody });
+          .then((captured) => {
+            if (!captured) return;
+            const engagement = parseXMutation({
+              url,
+              requestBody,
+              responseBody: captured.responseBody,
+              responseStatus: captured.responseStatus,
+            });
             if (engagement) emit(target, engagement);
           })
           .catch(() => {
@@ -423,18 +441,27 @@ export function installXTap(target: Window): () => void {
       const requestBody = typeof body === "string" ? body : "";
       this.addEventListener("load", () => {
         try {
+          const responseStatus = Number(this.status);
+          if (Number.isFinite(responseStatus) && responseStatus > 0 && (responseStatus < 200 || responseStatus >= 300)) {
+            return;
+          }
           let responseBody = "";
           if (this.responseType === "" || this.responseType === "text") {
             responseBody = this.responseText ?? "";
           } else if (this.responseType === "json" && this.response) {
             responseBody = JSON.stringify(this.response);
           }
-          const engagement = parseXMutation({ url, requestBody, responseBody });
+          const engagement = parseXMutation({
+            url,
+            requestBody,
+            responseBody,
+            ...(Number.isFinite(responseStatus) && responseStatus > 0 ? { responseStatus } : {}),
+          });
           if (engagement) emit(target, engagement);
         } catch {
           // never throw inside the XHR listener
         }
-      });
+      }, { once: true });
     }
     // Forward UNCHANGED.
     return originalSend.call(this, body ?? null);
