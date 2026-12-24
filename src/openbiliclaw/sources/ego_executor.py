@@ -243,6 +243,7 @@ class EgoLiteWorkflowSession:
         self._serial = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
         self._writer: asyncio.StreamWriter | None = None
+        self._write_lock = asyncio.Lock()
         self._reader_task: asyncio.Task[None] | None = None
         self._guards: set[asyncio.Task[None]] = set()
         self._process: asyncio.subprocess.Process | None = None
@@ -425,11 +426,16 @@ class EgoLiteWorkflowSession:
         approved = await self.executor.policy.authorize(
             self.plan, message, interactive=self.interactive
         )
-        if self._writer is not None and not self._writer.is_closing():
-            self._writer.write(
-                json.dumps({"id": message["id"], "authorized": approved}).encode() + b"\n"
-            )
-            await self._writer.drain()
+        async with self._write_lock:
+            is_closing = getattr(self._writer, "is_closing", None)
+            if self._writer is not None and not (callable(is_closing) and is_closing()):
+                try:
+                    self._writer.write(
+                        json.dumps({"id": message["id"], "authorized": approved}).encode() + b"\n"
+                    )
+                    await self._writer.drain()
+                except (OSError, ConnectionError):
+                    logger.debug("Ego authorize write dropped after connection closed")
 
     async def command(self, operation: str, **arguments: Any) -> Any:
         if self._writer is None:
@@ -438,11 +444,16 @@ class EgoLiteWorkflowSession:
         serial = self._serial
         future = asyncio.get_running_loop().create_future()
         self._pending[serial] = future
-        self._writer.write(
-            json.dumps({"id": serial, "operation": operation, "arguments": arguments}).encode()
-            + b"\n"
-        )
-        await self._writer.drain()
+        async with self._write_lock:
+            is_closing = getattr(self._writer, "is_closing", None)
+            if self._writer is None or (callable(is_closing) and is_closing()):
+                self._pending.pop(serial, None)
+                raise _error("ego_connection_closed")
+            self._writer.write(
+                json.dumps({"id": serial, "operation": operation, "arguments": arguments}).encode()
+                + b"\n"
+            )
+            await self._writer.drain()
         try:
             async with asyncio.timeout(32):
                 return await future

@@ -268,3 +268,4 @@ guided init 与 CLI init 的用户名解析按优先级取值：**令牌 `/v0/me
 - `extension/tests/bangumi-identity.test.ts`：`CHOBITS_UID` 解析、`/user/<username>` 提取（本人专属选择器与登出空值）、匿名首页路人头像不泄漏进用户名的回归（真实 E2E DOM 场景）、桥消息过滤，及双 manifest 的 host/content-script 注册契约。后端侧另有 uid↔username 不一致丢弃、uid-only 权威解析、自定义 slug 404 保持 uid-only、API 失败降级四条 `-k bangumi_identity` 测试。
 
 完整设计与验收边界见 [Bangumi 来源 Spec](../plans/2026-07-17-bangumi-source-spec.md)。
+- 补充契约：`bangumi_collection_to_event()` 统一经 `build_event()` 生成规范事件、严格校验 `tags` 为 `list` 类型，且 `fetch_bangumi_public_collection_events()` 通过 `max_pages` 护栏限制最大翻页数。

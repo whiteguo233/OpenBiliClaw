@@ -229,3 +229,6 @@ Go helper 的 flags 和 stdout JSONL 是 Python supervisor 的内部 protocol v1
   `openbiliclaw tailnet build-helper`。
 - Docker：首版镜像不内置 helper。容器用户继续使用 LAN、Caddy 公网 HTTPS 或自管 TLS；
   不要仅设置 `[tailnet].enabled=true` 并假定镜像内已有可执行文件。
+- 停机时序对齐：`cmd/openbiliclaw-tailnet` 的 `shutdownTimeout` 为 `2s`（早于 Python supervisor
+  `3s` 强杀上限），优雅停机超时后主动调用 `httpServer.Close()` 断开活跃连接，确保 `listener.Close()`
+  与 `tsnet.Server.Close()` 完整执行。

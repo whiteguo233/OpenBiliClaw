@@ -36,6 +36,6 @@ EXPOSE 8443
 # Healthcheck hits a certificate-independent endpoint over TLS so a valid
 # user-supplied cert does not require a local CA/CRL file just to become healthy.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import os,ssl,urllib.request,sys; port=os.environ.get('LISTEN_PORT','8443'); ctx=ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE; sys.exit(0 if urllib.request.urlopen(f'https://127.0.0.1:{port}/healthz', context=ctx, timeout=4).status==200 else 1)"
+  CMD python -c "import os,ssl,urllib.request,sys; port=os.environ.get('LISTEN_PORT','8443'); ctx=ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE; opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx)); sys.exit(0 if opener.open(f'https://127.0.0.1:{port}/healthz', timeout=4).status==200 else 1)"
 
 CMD ["python", "/app/openbiliclaw_tls_proxy.py"]

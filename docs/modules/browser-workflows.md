@@ -399,3 +399,10 @@ producer 只有在带租约完成记录成功后写一次 discovery 转移事件
 `source_alerts.record_transition()` 只写状态转移，`alert_events()` 读取最近 500 条，
 `diagnostics_snapshot()` 合并旧诊断，`relay_alerts()` 由 API 生命周期跨进程转发。
 成功恢复不改变来源份额；多任务来源保留其他未恢复任务的提醒。接口与 cursor 见 [API](api.md#异常报警与恢复历史)。
+
+### 传输、编码与安全边界加固
+
+- `sources/link_ingest.py` 复用 `SafeWebTransport` 执行 DNS pinning、公网 IP 校验与逐跳重定向 SSRF 防护，并按 `platforms.requires_overseas_network` 路由代理；`sources/llm_extractor.py` 仅放行 `http`/`https` 协议 URL。
+- `sources/browser.py` 在 CDP `goto` 前校验 `http(s)` 与公网 IP 并关闭新建的临时 `BrowserContext`。
+- `sources/ego_host.mjs` 启用 `connection.setEncoding('utf8')` 防止多字节分片损坏；`sources/ego_executor.py` 为 `_writer` 写入/drain 加 `asyncio.Lock`；`sources/ego_setup.py` 使用 `asyncio.shield` 安全卸载 DMG（不盲目 `-force`）。
+- `sources/workflow_service.py` 在 `_browser_fetch_result` 中优雅回退处理非默认端口工作流 URL；`sources/workflow_store.py` 改为按 DB 实例一次性幂等建表，不再每次实例化调用 `executescript()`。

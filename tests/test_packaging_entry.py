@@ -1298,10 +1298,12 @@ def test_view_runtime_logs_macos_opens_terminal_with_command(
 
     entry._view_runtime_logs(log)
 
+    import shlex
+
     helper = tmp_path / "logs" / "view-logs.command"
     assert helper.exists()
     body = helper.read_text(encoding="utf-8")
-    assert 'tail -n 200 -f "' in body and str(log) in body
+    assert f"tail -n 200 -f {shlex.quote(str(log))}" in body
     # Launched as a document via `open -a Terminal` (no osascript / Apple Events).
     assert calls and calls[0][:3] == ["open", "-a", "Terminal"]
     assert calls[0][-1] == str(helper)

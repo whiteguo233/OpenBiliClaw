@@ -661,7 +661,21 @@ class EgoSetupManager:
                 raise
             finally:
                 if attached or mount.is_mount():
-                    await _command("/usr/bin/hdiutil", "detach", str(mount), timeout=30)
+                    detach_task = asyncio.ensure_future(
+                        _command("/usr/bin/hdiutil", "detach", str(mount), timeout=30)
+                    )
+                    try:
+                        await asyncio.shield(detach_task)
+                    except asyncio.CancelledError:
+                        with suppress(Exception):
+                            await detach_task
+                        raise
+                    except Exception:
+                        logger.warning(
+                            "Failed to detach Ego installer DMG cleanly: %s",
+                            mount,
+                            exc_info=True,
+                        )
 
     async def _cached_installer(self, temporary: Path) -> Path:
         """Cache complete official downloads atomically; never cache a partial body.

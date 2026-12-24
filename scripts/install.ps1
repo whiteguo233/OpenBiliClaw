@@ -152,30 +152,45 @@ function Get-PythonExe {
     foreach ($candidate in @('python', 'python3', 'py')) {
         $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
         if ($cmd) {
-            try {
-                if ($candidate -eq 'py') {
-                    $version = & $cmd -3.11 -c 'import sys; print(sys.version_info[0], sys.version_info[1])' 2>$null
-                    if (-not $version) {
-                        $version = & $cmd -3 -c 'import sys; print(sys.version_info[0], sys.version_info[1])' 2>$null
-                    }
-                } else {
-                    $version = & $cmd -c 'import sys; print(sys.version_info[0], sys.version_info[1])' 2>$null
-                }
-            } catch {
-                continue
+            $probeAttempts = if ($candidate -eq 'py') {
+                @(
+                    @('-3.11', '-c', 'import sys; print(sys.version_info[0], sys.version_info[1], sys.executable)'),
+                    @('-3', '-c', 'import sys; print(sys.version_info[0], sys.version_info[1], sys.executable)')
+                )
+            } else {
+                @(
+                    @('-c', 'import sys; print(sys.version_info[0], sys.version_info[1], sys.executable)')
+                )
             }
-            if (-not $version) { continue }
-            # Python prints 'major minor' (whitespace-separated) — using
-            # print(major, minor) instead of an f-string avoids a PS 5.1
-            # quoting bug where inner double-quotes / { } get stripped
-            # before reaching python.exe, which would yield SyntaxError
-            # on the Python side and falsely trigger "Python 3.11+ is
-            # required."
-            $parts = $version.Trim() -split '\s+'
-            if ($parts.Count -lt 2) { continue }
-            $major = [int]$parts[0]; $minor = [int]$parts[1]
-            if (($major -gt 3) -or ($major -eq 3 -and $minor -ge 11)) {
-                return $cmd.Path
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                foreach ($probeArgs in $probeAttempts) {
+                    $version = $null
+                    try {
+                        $version = & $cmd @probeArgs 2>$null
+                    } catch {
+                        continue
+                    }
+                    if ($LASTEXITCODE -ne 0 -or -not $version) { continue }
+                    $line = ($version | Select-Object -First 1).ToString().Trim()
+                    # Python prints 'major minor executable' (whitespace-separated) — using
+                    # print(...) instead of an f-string avoids a PS 5.1 quoting bug where
+                    # inner double-quotes / { } get stripped before reaching python.exe.
+                    $parts = $line -split '\s+', 3
+                    if ($parts.Count -lt 2) { continue }
+                    $major = [int]$parts[0]; $minor = [int]$parts[1]
+                    if (($major -gt 3) -or ($major -eq 3 -and $minor -ge 11)) {
+                        # Resolve the real python.exe path from sys.executable so `py -3.11`
+                        # never drops `-3.11` and falls back to an older default interpreter.
+                        if ($parts.Count -ge 3 -and $parts[2] -and (Test-Path -LiteralPath $parts[2].Trim())) {
+                            return $parts[2].Trim()
+                        }
+                        return $cmd.Path
+                    }
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
         }
     }
@@ -222,10 +237,12 @@ function Test-UserDataOnlyRoot([string]$Path) {
 
 function Invoke-GitClone([string]$CloneRepoUrl, [string]$CloneBranch, [string]$Destination) {
     $cloneStderrLog = [IO.Path]::GetTempFileName()
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
         # Windows PowerShell 5.1 treats native stderr as a terminating error
         # when $ErrorActionPreference is Stop. Git writes normal clone progress
-        # to stderr, so capture it before inspecting LASTEXITCODE (issue #177).
+        # to stderr, so switch locally to Continue and inspect LASTEXITCODE (issue #177).
         git clone --branch $CloneBranch --depth 1 $CloneRepoUrl $Destination 2> $cloneStderrLog | Out-Host
         $cloneExitCode = $LASTEXITCODE
         if ($cloneExitCode -ne 0 -and (Test-Path -LiteralPath $cloneStderrLog)) {
@@ -234,6 +251,7 @@ function Invoke-GitClone([string]$CloneRepoUrl, [string]$CloneBranch, [string]$D
         }
         return [int]$cloneExitCode
     } finally {
+        $ErrorActionPreference = $prevEap
         Remove-Item -LiteralPath $cloneStderrLog -Force -ErrorAction SilentlyContinue
     }
 }
@@ -299,8 +317,15 @@ function Ensure-Checkout {
                             git cat-file -e "HEAD:$lf" 2>$null
                             if ($LASTEXITCODE -eq 0) { git checkout HEAD -- $lf 2>$null | Out-Null }
                         }
-                        git pull --ff-only --quiet origin $Branch
-                        if ($LASTEXITCODE -eq 0) {
+                        $prevPullEap = $ErrorActionPreference
+                        $ErrorActionPreference = 'Continue'
+                        try {
+                            git pull --ff-only --quiet origin $Branch 2>&1 | Out-Null
+                            $pullRc = $LASTEXITCODE
+                        } finally {
+                            $ErrorActionPreference = $prevPullEap
+                        }
+                        if ($pullRc -eq 0) {
                             Log-OK "✓ Updated to $((git rev-parse --short HEAD).Trim())"
                         } else {
                             Log-Warn 'git pull failed after resetting lockfiles; keeping current checkout.'
@@ -323,12 +348,26 @@ function Ensure-Checkout {
                     Log-Warn '──────────────────────────────────────────────────────────────'
                     if ($env:FORCE_UPDATE -eq '1') {
                         Log-Info 'FORCE_UPDATE=1 -> stashing local changes and updating…'
-                        git stash push -u -m 'install.ps1 auto-stash before update' 2>$null | Out-Null
-                        git pull --ff-only --quiet origin $Branch
-                        if ($LASTEXITCODE -eq 0) {
+                        $prevPullEap = $ErrorActionPreference
+                        $ErrorActionPreference = 'Continue'
+                        try {
+                            git stash push -u -m 'install.ps1 auto-stash before update' 2>$null | Out-Null
+                            git pull --ff-only --quiet origin $Branch 2>&1 | Out-Null
+                            $pullRc = $LASTEXITCODE
+                        } finally {
+                            $ErrorActionPreference = $prevPullEap
+                        }
+                        if ($pullRc -eq 0) {
                             Log-OK "✓ Updated to $((git rev-parse --short HEAD).Trim())"
-                            git stash pop 2>$null | Out-Null
-                            if ($LASTEXITCODE -ne 0) {
+                            $prevPopEap = $ErrorActionPreference
+                            $ErrorActionPreference = 'Continue'
+                            try {
+                                git stash pop 2>$null | Out-Null
+                                $popRc = $LASTEXITCODE
+                            } finally {
+                                $ErrorActionPreference = $prevPopEap
+                            }
+                            if ($popRc -ne 0) {
                                 Log-Warn "  Your edits are saved in git stash but auto-restore hit a conflict — run 'cd $InstallDir; git stash pop' to resolve."
                             }
                         } else {
@@ -338,8 +377,15 @@ function Ensure-Checkout {
                     return
                 }
                 Log-Info "Updating existing checkout: $behind commits behind origin/$Branch — pulling…"
-                git pull --ff-only --quiet origin $Branch
-                if ($LASTEXITCODE -eq 0) {
+                $prevPullEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    git pull --ff-only --quiet origin $Branch 2>&1 | Out-Null
+                    $pullRc = $LASTEXITCODE
+                } finally {
+                    $ErrorActionPreference = $prevPullEap
+                }
+                if ($pullRc -eq 0) {
                     $sha = (git rev-parse --short HEAD).Trim()
                     Log-OK "✓ Updated to $sha"
                 } else {
@@ -403,8 +449,17 @@ function Invoke-Bootstrap([string]$PythonExe) {
     $script:BootstrapLog = [IO.Path]::GetTempFileName()
     Log-Info "Running bootstrap: $PythonExe $bootstrap $($bootstrapArgs -join ' ')"
 
-    & $PythonExe $bootstrap @bootstrapArgs 2>&1 | Tee-Object -FilePath $script:BootstrapLog
-    $rc = $LASTEXITCODE
+    # Windows PowerShell 5.1 turns any native stderr line piped through `2>&1`
+    # into a terminating ErrorRecord when $ErrorActionPreference is 'Stop'.
+    # Temporarily relax to 'Continue' and check $LASTEXITCODE explicitly.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $PythonExe $bootstrap @bootstrapArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $script:BootstrapLog
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     if ($rc -ne 0) {
         Log-Err "Bootstrap exited with code $rc."
         Log-Err "The log above contains [bootstrap] lines and BOOTSTRAP_STATUS JSON events; the 'error' event tells you which step failed."

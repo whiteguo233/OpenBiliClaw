@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from html import unescape
 from typing import TYPE_CHECKING, Any
 
+from openbiliclaw.sources._schema_once import ensure_schema_once
 from openbiliclaw.sources.event_format import build_event
 
 if TYPE_CHECKING:
@@ -303,6 +304,8 @@ def v2ex_bootstrap_items_to_events(
         published_at = _text(item.get("published_at"), limit=80)
         if published_at:
             metadata["published_at"] = published_at
+        observed_at = _text(item.get("observed_at") or item.get("timestamp"), limit=80)
+        metadata["timestamp"] = observed_at or datetime.now(UTC).isoformat()
 
         events.append(
             build_event(
@@ -397,51 +400,61 @@ class V2EXFavoriteSnapshotStore:
         self._ensure_tables()
 
     def _ensure_tables(self) -> None:
-        self._db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS v2ex_favorite_snapshot_items (
-                username_key TEXT NOT NULL,
-                username TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                item_key TEXT NOT NULL,
-                item_json TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1,
-                missing_streak INTEGER NOT NULL DEFAULT 0,
-                generation INTEGER NOT NULL DEFAULT 1,
-                first_seen_at TEXT NOT NULL,
-                last_seen_at TEXT NOT NULL,
-                last_missing_at TEXT NOT NULL DEFAULT '',
-                retracted_at TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (username_key, scope, item_key)
-            );
-            CREATE INDEX IF NOT EXISTS idx_v2ex_favorite_snapshot_active
-                ON v2ex_favorite_snapshot_items (username_key, scope, active);
-
-            CREATE TABLE IF NOT EXISTS v2ex_favorite_snapshot_runs (
-                task_id TEXT NOT NULL,
-                username_key TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                observed_at TEXT NOT NULL,
-                item_count INTEGER NOT NULL,
-                PRIMARY KEY (task_id, scope)
-            );
-
-            CREATE TABLE IF NOT EXISTS v2ex_favorite_snapshot_effects (
-                effect_key TEXT PRIMARY KEY,
-                task_id TEXT NOT NULL,
-                username_key TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                item_key TEXT NOT NULL,
-                action TEXT NOT NULL,
-                generation INTEGER NOT NULL,
-                item_json TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL,
-                emitted_at TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_v2ex_snapshot_effects_task
-                ON v2ex_favorite_snapshot_effects (task_id, scope, status);
-            """
+        ensure_schema_once(
+            self._db,
+            "v2ex_favorite_snapshots",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_favorite_snapshot_items (
+                    username_key TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    item_json TEXT NOT NULL,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    missing_streak INTEGER NOT NULL DEFAULT 0,
+                    generation INTEGER NOT NULL DEFAULT 1,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    last_missing_at TEXT NOT NULL DEFAULT '',
+                    retracted_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (username_key, scope, item_key)
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_v2ex_favorite_snapshot_active
+                    ON v2ex_favorite_snapshot_items (username_key, scope, active)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_favorite_snapshot_runs (
+                    task_id TEXT NOT NULL,
+                    username_key TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    item_count INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, scope)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_favorite_snapshot_effects (
+                    effect_key TEXT PRIMARY KEY,
+                    task_id TEXT NOT NULL,
+                    username_key TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    generation INTEGER NOT NULL,
+                    item_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    emitted_at TEXT NOT NULL DEFAULT ''
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_v2ex_snapshot_effects_task
+                    ON v2ex_favorite_snapshot_effects (task_id, scope, status)
+                """,
+            ),
         )
 
     @staticmethod
@@ -715,27 +728,49 @@ def _merge_v2ex_result_payload(
     debug: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     merged_items: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen_index: dict[str, int] = {}
+
+    def _absorb_item(item: dict[str, Any]) -> bool:
+        key = v2ex_bootstrap_item_key(item)
+        if not key:
+            return False
+        existing_idx = seen_index.get(key)
+        if existing_idx is None:
+            if _text(item.get("scope"), limit=64) == "public_replies":
+                excerpts = _reply_excerpts(item)
+                if excerpts:
+                    item = dict(item)
+                    item["reply_excerpts"] = excerpts
+            seen_index[key] = len(merged_items)
+            merged_items.append(item)
+            return True
+        if _text(item.get("scope"), limit=64) == "public_replies":
+            existing_item = merged_items[existing_idx]
+            existing_excerpts = _reply_excerpts(existing_item)
+            changed = False
+            for excerpt in _reply_excerpts(item):
+                if excerpt not in existing_excerpts and len(existing_excerpts) < 3:
+                    existing_excerpts.append(excerpt)
+                    changed = True
+            if changed:
+                updated = dict(existing_item)
+                updated["reply_excerpts"] = existing_excerpts
+                merged_items[existing_idx] = updated
+                return True
+        return False
+
     for raw_item in current.get("items") or []:
         item = _sanitize_item(raw_item)
         if not item:
             continue
-        key = v2ex_bootstrap_item_key(item)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        merged_items.append(item)
+        _absorb_item(item)
     added: list[dict[str, Any]] = []
     for raw_item in items or []:
         item = _sanitize_item(raw_item)
         if not item:
             continue
-        key = v2ex_bootstrap_item_key(item)
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        merged_items.append(item)
-        added.append(item)
+        if _absorb_item(item):
+            added.append(item)
 
     merged: dict[str, Any] = {}
     if merged_items:
@@ -765,21 +800,27 @@ class V2EXTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS v2ex_tasks (
-                id TEXT PRIMARY KEY,
-                type TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status TEXT NOT NULL DEFAULT 'pending',
-                result_json TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP,
-                claimed_at TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_v2ex_tasks_status
-                ON v2ex_tasks (status, created_at);
-            """
+        ensure_schema_once(
+            self._db,
+            "v2ex_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_tasks (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result_json TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    claimed_at TIMESTAMP
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_v2ex_tasks_status
+                    ON v2ex_tasks (status, created_at)
+                """,
+            ),
         )
 
     def enqueue_with_id(
@@ -962,14 +1003,18 @@ class V2EXTaskQueue:
     def fail(self, task_id: str, *, error: str = "", debug: dict[str, Any] | None = None) -> bool:
         from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
 
-        payload: dict[str, Any] = {"error": _text(error, limit=240)}
-        if isinstance(debug, dict):
-            payload["debug"] = debug
+        clean_debug = _sanitize_debug(debug) if isinstance(debug, dict) else {}
+
+        def _mutate(current: dict[str, Any]) -> dict[str, Any]:
+            merged, _ = _merge_v2ex_result_payload(current, debug=clean_debug or None)
+            merged["error"] = _text(error, limit=240)
+            return merged
+
         mutated, _ = mutate_unstaged_result(
             self._db,
             table="v2ex_tasks",
             task_id=task_id,
-            mutate=lambda _current: payload,
+            mutate=_mutate,
             terminal_status="failed",
         )
         return mutated

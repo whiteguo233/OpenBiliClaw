@@ -169,4 +169,4 @@ openbiliclaw init --yes-v2ex
 | `V2EXIdentityResolution` / `resolve_v2ex_identity_state()` | 无网络解析身份阶梯、冲突和私有 bootstrap 能力 |
 | `V2EXNodeAffinityStore` | 按 resolved identity 保存 Node 证据、快照 effect 并提供召回排序 |
 
-后续补齐项必须沿 [平台来源接入契约](../platform-source-integration.md) 扩展，并同步更新隐私说明、商店文案、真实浏览器 E2E 和发布检查清单。
+后续补齐项必须沿 [平台来源接入契约](../platform-source-integration.md) 扩展，并同步更新隐私说明、商店文案、真实浏览器 E2E 和发布检查清单。`V2EXTaskQueue` / `V2EXFavoriteSnapshotStore` / `V2EXNodeAffinityStore` 已改为按 DB 实例一次性幂等建表（无 `executescript()`）；`_merge_v2ex_result_payload()` 保留同主题多条回复（最多 3 条 `reply_excerpts`），`fail()` 经 `_sanitize_debug()` 清洗并保留已有结果；`identity_keys.dedup_key()` 已补齐 V2EX topic/node 规范键并在正向快照事件写入观测 `timestamp` 以支持撤销折减。

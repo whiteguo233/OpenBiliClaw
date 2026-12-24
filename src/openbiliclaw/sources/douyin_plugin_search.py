@@ -10,12 +10,15 @@ the same small client protocol used by ``DouyinDirectStrategy``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 from urllib import error, request
+
+import httpx
 
 from openbiliclaw.sources.dy_tasks import DyTaskQueue
 
@@ -156,7 +159,7 @@ class DouyinPluginSearchClient:
         self._daily_feed_budget = _normalize_daily_budget(
             daily_feed_budget if daily_feed_budget is not None else daily_budget
         )
-        self._kick = kick or kick_douyin_task_dispatcher
+        self._kick: Callable[[], Any] = kick or kick_douyin_task_dispatcher_async
         # Hot-seed rotation state: sentence_id -> monotonic timestamp of last
         # use. Filters recently-seeded hot terms so consecutive hot runs don't
         # re-pick the same top term and yield only dedupe-absorbed repeats.
@@ -297,7 +300,7 @@ class DouyinPluginSearchClient:
             return []
 
         with suppress(Exception):
-            self._kick()
+            await self._invoke_kick()
 
         result, outcome = await self._wait_for_task(queue, task_id)
         videos = [v for v in result.get("videos", []) if isinstance(v, dict)]
@@ -394,7 +397,7 @@ class DouyinPluginSearchClient:
             return []
 
         with suppress(Exception):
-            self._kick()
+            await self._invoke_kick()
 
         result, outcome = await self._wait_for_task(queue, task_id)
         videos = [v for v in result.get("videos", []) if isinstance(v, dict)]
@@ -425,7 +428,7 @@ class DouyinPluginSearchClient:
             return []
 
         with suppress(Exception):
-            self._kick()
+            await self._invoke_kick()
 
         result, outcome = await self._wait_for_task(queue, task_id)
         videos = [v for v in result.get("videos", []) if isinstance(v, dict)]
@@ -492,6 +495,11 @@ class DouyinPluginSearchClient:
             return {}, "failed"
         return result, outcome
 
+    async def _invoke_kick(self) -> None:
+        result = self._kick()
+        if inspect.isawaitable(result):
+            await result
+
     def _expire_stale_discovery_tasks(self, queue: DyTaskQueue) -> None:
         expire = getattr(queue, "expire_stale_pending", None)
         if not callable(expire):
@@ -505,8 +513,7 @@ class DouyinPluginSearchClient:
                 logger.info("douyin plugin expired %d stale pending discovery task(s)", expired)
 
 
-def kick_douyin_task_dispatcher() -> None:
-    """Best-effort wake-up on the configured local API port."""
+def _resolve_local_api_port() -> int:
     daemon_port = 8420
     with suppress(Exception):
         from openbiliclaw.config import load_config
@@ -514,13 +521,29 @@ def kick_douyin_task_dispatcher() -> None:
         configured_port = int(load_config().api.port)
         if 1 <= configured_port <= 65535:
             daemon_port = configured_port
+    return daemon_port
+
+
+async def kick_douyin_task_dispatcher_async() -> None:
+    """Best-effort async wake-up on the configured local API port (no proxy)."""
+    daemon_port = await asyncio.to_thread(_resolve_local_api_port)
+    url = f"http://127.0.0.1:{daemon_port}/api/sources/dy/kick"
+    with suppress(httpx.HTTPError, TimeoutError, OSError):
+        async with httpx.AsyncClient(trust_env=False, timeout=1.0) as client:
+            await client.post(url, content=b"")
+
+
+def kick_douyin_task_dispatcher() -> None:
+    """Best-effort synchronous wake-up on the configured local API port (no proxy)."""
+    daemon_port = _resolve_local_api_port()
     req = request.Request(
         f"http://127.0.0.1:{daemon_port}/api/sources/dy/kick",
         method="POST",
         data=b"",
     )
+    opener = request.build_opener(request.ProxyHandler({}))
     with suppress(error.URLError, TimeoutError, OSError):
-        request.urlopen(req, timeout=1.0).close()
+        opener.open(req, timeout=1.0).close()
 
 
 def _hot_term_sentence_id(term: dict[str, object]) -> str:

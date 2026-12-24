@@ -42,11 +42,11 @@ services:
       - /bin/sh
       - -ec
       - |
-        if ! curl --fail --silent http://127.0.0.1:8420/api/auth/status |
+        if ! curl --noproxy '*' --fail --silent http://127.0.0.1:8420/api/auth/status |
           grep -q '"enabled":true'; then
           echo "Waiting for the OpenBiliClaw Web password gate to be enabled..."
         fi
-        until curl --fail --silent http://127.0.0.1:8420/api/auth/status |
+        until curl --noproxy '*' --fail --silent http://127.0.0.1:8420/api/auth/status |
           grep -q '"enabled":true'; do
           sleep 5
         done
@@ -60,7 +60,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          curl --fail --silent --show-error
+          curl --noproxy '*' --fail --silent --show-error
           --resolve "$${OPENBILICLAW_DOMAIN}:443:127.0.0.1"
           "https://$${OPENBILICLAW_DOMAIN}/api/health" >/dev/null
       interval: 30s

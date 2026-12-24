@@ -10,10 +10,11 @@ environment variable first, ``data/tiktok_cookie.json`` as the fallback.
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from openbiliclaw.sources.secret_store import SecretJsonStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -35,6 +36,7 @@ class TiktokCookieManager:
     def __init__(self, data_dir: Path) -> None:
         self._data_dir = data_dir
         self._cookie_path = data_dir / "tiktok_cookie.json"
+        self._store = SecretJsonStore(self._cookie_path)
 
     @property
     def cookie_path(self) -> Path:
@@ -42,32 +44,22 @@ class TiktokCookieManager:
 
     def set_cookie(self, cookie: str, *, source: str = "unknown") -> None:
         normalized = cookie.strip()
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._cookie_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "cookie": normalized,
-                    "source": source.strip() or "unknown",
-                },
-                f,
-                ensure_ascii=False,
-            )
+        self._store.save(
+            {
+                "cookie": normalized,
+                "source": source.strip() or "unknown",
+            }
+        )
 
     def load_cookie(self) -> str:
-        if not self._cookie_path.exists():
-            return ""
-        with open(self._cookie_path, encoding="utf-8") as f:
-            payload = json.load(f)
-        if not isinstance(payload, dict):
+        payload = self._store.load()
+        if payload is None:
             return ""
         return str(payload.get("cookie", "") or "").strip()
 
     def load_record(self) -> TiktokCookieRecord | None:
-        if not self._cookie_path.exists():
-            return None
-        with open(self._cookie_path, encoding="utf-8") as f:
-            payload = json.load(f)
-        if not isinstance(payload, dict):
+        payload = self._store.load()
+        if payload is None:
             return None
         cookie = str(payload.get("cookie", "") or "").strip()
         if not cookie:
@@ -78,8 +70,7 @@ class TiktokCookieManager:
         )
 
     def clear_cookie(self) -> None:
-        if self._cookie_path.exists():
-            self._cookie_path.unlink()
+        self._store.clear()
 
 
 def resolve_tiktok_cookie(

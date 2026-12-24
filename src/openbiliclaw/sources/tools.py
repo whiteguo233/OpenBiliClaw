@@ -52,23 +52,29 @@ class SourceToolDispatcher:
         Returns:
             Result message suitable for feeding back to the LLM.
         """
-        name = str(tool_call.get("name", ""))
+        name = str(tool_call.get("name", "")).strip()
         args = tool_call.get("arguments", {})
+        normalized_args: Any = args
         if isinstance(args, dict):
-            if (
-                name == "create_source"
-                and str(args.get("source_type", "web")).strip().lower() == "web"
-            ):
-                return _WEB_APPROVAL_REQUIRED
+            normalized_args = dict(args)
+            if name == "create_source":
+                raw_source_type = args.get("source_type")
+                source_type = (
+                    "web"
+                    if raw_source_type is None
+                    else (str(raw_source_type).strip().lower() or "web")
+                )
+                normalized_args["source_type"] = source_type
+                if source_type == "web":
+                    return _WEB_APPROVAL_REQUIRED
             if name == "toggle_source":
-                recipe_id = str(args.get("id", ""))
+                recipe_id = str(args.get("id", "")).strip()
+                normalized_args["id"] = recipe_id
                 if any(
-                    row["id"] == recipe_id and row["source_type"] == "web"
+                    str(row.get("id", "")).strip() == recipe_id
+                    and str(row.get("source_type", "")).strip().lower() == "web"
                     for row in self._database.get_all_recipes()
                 ):
                     return _WEB_APPROVAL_REQUIRED
-        result = self._registry.dispatch_sync(
-            str(tool_call.get("name", "")),
-            tool_call.get("arguments", {}),
-        )
+        result = self._registry.dispatch_sync(name, normalized_args)
         return result.content

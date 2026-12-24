@@ -226,31 +226,43 @@ class WeiboTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS weibo_tasks (
-                id TEXT PRIMARY KEY,
-                type TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status TEXT NOT NULL DEFAULT 'pending',
-                result_json TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP,
-                claimed_at TIMESTAMP,
-                claim_token TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_weibo_tasks_status
-                ON weibo_tasks (status, created_at);
-            CREATE INDEX IF NOT EXISTS idx_weibo_tasks_type_created
-                ON weibo_tasks (type, created_at);
-            """
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        def _migrate_columns(conn: Any) -> None:
+            columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(weibo_tasks)")}
+            if "claim_token" not in columns:
+                conn.execute(
+                    "ALTER TABLE weibo_tasks ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''"
+                )
+
+        ensure_schema_once(
+            self._db,
+            "weibo_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS weibo_tasks (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result_json TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    claimed_at TIMESTAMP,
+                    claim_token TEXT NOT NULL DEFAULT ''
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_weibo_tasks_status
+                    ON weibo_tasks (status, created_at)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_weibo_tasks_type_created
+                    ON weibo_tasks (type, created_at)
+                """,
+            ),
+            post_init=_migrate_columns,
         )
-        columns = {str(row[1]) for row in self._db.conn.execute("PRAGMA table_info(weibo_tasks)")}
-        if "claim_token" not in columns:
-            self._db.conn.execute(
-                "ALTER TABLE weibo_tasks ADD COLUMN claim_token TEXT NOT NULL DEFAULT ''"
-            )
-        self._db.conn.commit()
 
     def enqueue_with_id(
         self,

@@ -324,4 +324,4 @@ PYTHONPATH=src python scripts/smoke_tiktok_pipeline.py --config /path/to/config.
 | 正式服务调度 | `RuntimeContext` 启动和热重载把 `sources.tiktok.enabled` 传给 `SourceIncrementalSync`。仍要求全局与 TikTok 的 incremental 开关、来源 enabled、画像 ready 和扩展在线；默认不自动开启。 |
 | 非空增量与去重 | 两轮非空 fixture 通过正常 API/任务/事件入口：旧收藏不重复、新收藏进入 generic 画像消费路径。该回归不冒充真实账号或模型生成画像。 |
 
-用户明确同意没有网页历史时跳过；实时三项采集已完整得到 0/0/0 的明确空态。空账号不合成画像，站内收藏及非空画像的真实状态见 [最新台账](../platform-source-acceptance.tiktok.md)。
+用户明确同意没有网页历史时跳过；实时三项采集已完整得到 0/0/0 的明确空态。空账号不合成画像，站内收藏及非空画像的真实状态见 [最新台账](../platform-source-acceptance.tiktok.md)。`TiktokWebIdentity` 已对共享 `curl_cffi.Session` 加 `threading.RLock`、`close()` 回收探测会话并在 `invalidate()` 时清空 `msToken` 与轮换 `device_id`；`TiktokCookieManager` 接入 `SecretJsonStore`（`0o600` 原子写 + 损坏 JSON 安全回退）；`TiktokTaskQueue` 改为按 DB 实例一次性幂等建表。

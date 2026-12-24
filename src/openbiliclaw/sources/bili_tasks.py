@@ -14,6 +14,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from openbiliclaw.sources._schema_once import ensure_schema_once
+
 if TYPE_CHECKING:
     from openbiliclaw.storage.database import Database
 
@@ -82,21 +84,28 @@ class BiliTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS bili_tasks (
-                id           TEXT PRIMARY KEY,
-                type         TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status       TEXT NOT NULL DEFAULT 'pending',
-                result_json  TEXT,
-                created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                claimed_at   TIMESTAMP,
-                completed_at TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_bili_tasks_status
-                ON bili_tasks (status, created_at);
-        """)
-        self._db.conn.commit()
+        ensure_schema_once(
+            self._db,
+            "bili_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS bili_tasks (
+                    id           TEXT PRIMARY KEY,
+                    type         TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status       TEXT NOT NULL DEFAULT 'pending',
+                    result_json  TEXT,
+                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    claimed_at   TIMESTAMP,
+                    completed_at TIMESTAMP
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_bili_tasks_status
+                    ON bili_tasks (status, created_at)
+                """,
+            ),
+        )
 
     def enqueue(
         self,
@@ -155,7 +164,7 @@ class BiliTaskQueue:
                 """
                 SELECT * FROM bili_tasks
                 WHERE status = 'pending'
-                   OR (status = 'in_progress' AND claimed_at <= ?)
+                   OR (status = 'in_progress' AND (claimed_at IS NULL OR claimed_at <= ?))
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
@@ -235,31 +244,51 @@ class BiliTaskQueue:
     ) -> list[dict[str, Any]]:
         """Merge a partial/final result and optionally mark the task complete."""
 
-        row = self.get(task_id)
-        current: dict[str, Any] = {}
-        if row and row.get("result_json"):
-            try:
-                parsed = json.loads(str(row["result_json"]))
-                if isinstance(parsed, dict):
-                    current = parsed
-            except json.JSONDecodeError:
-                current = {}
+        conn = self._db.open_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, result_json FROM bili_tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return []
+            if str(row["status"] or "").strip() in {"completed", "failed"}:
+                conn.commit()
+                return []
+            current: dict[str, Any] = {}
+            if row["result_json"]:
+                try:
+                    parsed = json.loads(str(row["result_json"]))
+                    if isinstance(parsed, dict):
+                        current = parsed
+                except json.JSONDecodeError:
+                    current = {}
 
-        merged, added = _merge_bili_result_payload(current, videos=videos, debug=debug)
-        result = json.dumps(merged, ensure_ascii=False)
-        if complete:
-            self._db.conn.execute(
-                "UPDATE bili_tasks SET status = 'completed', result_json = ?, "
-                "completed_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (result, task_id),
-            )
-        else:
-            self._db.conn.execute(
-                "UPDATE bili_tasks SET result_json = ? WHERE id = ?",
-                (result, task_id),
-            )
-        self._db.conn.commit()
-        return added
+            merged, added = _merge_bili_result_payload(current, videos=videos, debug=debug)
+            result = json.dumps(merged, ensure_ascii=False)
+            if complete:
+                conn.execute(
+                    "UPDATE bili_tasks SET status = 'completed', result_json = ?, "
+                    "completed_at = CURRENT_TIMESTAMP WHERE id = ? "
+                    "AND status NOT IN ('completed', 'failed')",
+                    (result, task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE bili_tasks SET result_json = ? WHERE id = ? "
+                    "AND status NOT IN ('completed', 'failed')",
+                    (result, task_id),
+                )
+            conn.commit()
+            return added
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def fail(
         self,
@@ -267,18 +296,43 @@ class BiliTaskQueue:
         *,
         error: str = "",
         debug: dict[str, Any] | None = None,
-    ) -> None:
-        """Mark a task as failed."""
+    ) -> bool:
+        """Mark a non-terminal task as failed while preserving prior partial data."""
 
-        result_payload: dict[str, Any] = {"error": error}
-        if debug is not None:
-            result_payload["debug"] = debug
-        self._db.conn.execute(
-            "UPDATE bili_tasks SET status = 'failed', result_json = ?, "
-            "completed_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (json.dumps(result_payload, ensure_ascii=False), task_id),
-        )
-        self._db.conn.commit()
+        conn = self._db.open_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, result_json FROM bili_tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None or str(row["status"] or "").strip() in {"completed", "failed"}:
+                conn.commit()
+                return False
+            current: dict[str, Any] = {}
+            if row["result_json"]:
+                try:
+                    parsed = json.loads(str(row["result_json"]))
+                    if isinstance(parsed, dict):
+                        current = parsed
+                except json.JSONDecodeError:
+                    current = {}
+            merged, _ = _merge_bili_result_payload(current, debug=debug)
+            merged["error"] = error
+            cursor = conn.execute(
+                "UPDATE bili_tasks SET status = 'failed', result_json = ?, "
+                "completed_at = CURRENT_TIMESTAMP WHERE id = ? "
+                "AND status NOT IN ('completed', 'failed')",
+                (json.dumps(merged, ensure_ascii=False), task_id),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0) == 1
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def source_keyword_id_from_bili_task(payload_json: str | None) -> int | None:

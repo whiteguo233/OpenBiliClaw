@@ -29,7 +29,9 @@ import atexit
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -797,7 +799,8 @@ def _view_runtime_logs(log_path: Path) -> None:
             # "Application Support". Fall back to the default app if Terminal
             # can't be launched (return code checked, unlike the old Popen).
             helper = log_path.parent / "view-logs.command"
-            helper.write_text(f'#!/bin/bash\ntail -n 200 -f "{log_path}"\n', encoding="utf-8")
+            quoted_log_path = shlex.quote(str(log_path))
+            helper.write_text(f"#!/bin/bash\ntail -n 200 -f {quoted_log_path}\n", encoding="utf-8")
             helper.chmod(0o755)
             opened = subprocess.run(  # noqa: S603
                 ["open", "-a", "Terminal", str(helper)],  # noqa: S607
@@ -915,6 +918,9 @@ def _should_use_tray() -> bool:
     return True
 
 
+_ACTIVE_TRAY_STOP_CALLBACKS: list[Any] = []
+
+
 def _run_server_in_tray(
     server: Any,
     host: str,
@@ -932,28 +938,6 @@ def _run_server_in_tray(
     browser_host = "127.0.0.1" if host == "0.0.0.0" else host  # noqa: S104
     web_url = f"http://{browser_host}:{port}/web/"
     log_path = project_root / "logs" / "desktop.log"
-
-    def _serve() -> None:
-        # A daemon thread dying silently leaves the tray up with a dead backend
-        # ("后端已退出" and no clue) — the __main__ crash handler only sees the
-        # main thread. Persist the traceback so the failure is diagnosable.
-        try:
-            if listener_sockets:
-                server.run(sockets=listener_sockets)
-            else:
-                server.run()
-        except Exception:
-            import traceback
-
-            with suppress(Exception):
-                (project_root / "logs" / "crash.log").write_text(
-                    traceback.format_exc(), encoding="utf-8"
-                )
-            print("[OpenBiliClaw] 后端服务线程异常退出,详见 logs/crash.log")
-            traceback.print_exc()
-
-    server_thread = threading.Thread(target=_serve, name="obc-uvicorn", daemon=True)
-    server_thread.start()
 
     def _open_web(icon: Any, item: Any) -> None:
         with suppress(Exception):
@@ -974,12 +958,46 @@ def _run_server_in_tray(
         pystray.MenuItem("退出 OpenBiliClaw", _quit),
     )
     icon = pystray.Icon("OpenBiliClaw", _tray_icon_image(), "OpenBiliClaw", menu)
+    stop_cb = lambda: _quit(icon, None)  # noqa: E731
+    _ACTIVE_TRAY_STOP_CALLBACKS.append(stop_cb)
+
+    def _serve() -> None:
+        # A daemon thread dying silently (including SystemExit) leaves the tray
+        # up with a dead backend. Catch BaseException, persist non-zero crashes,
+        # and stop the tray icon so the main thread unwinds cleanly.
+        try:
+            if listener_sockets:
+                server.run(sockets=listener_sockets)
+            else:
+                server.run()
+        except BaseException as exc:
+            if not isinstance(exc, SystemExit) or exc.code not in (None, 0):
+                import traceback
+
+                with suppress(Exception):
+                    (project_root / "logs" / "crash.log").write_text(
+                        traceback.format_exc(), encoding="utf-8"
+                    )
+                print("[OpenBiliClaw] 后端服务线程异常退出,详见 logs/crash.log")
+                traceback.print_exc()
+        finally:
+            server.should_exit = True
+            with suppress(Exception):
+                icon.visible = False
+            with suppress(Exception):
+                icon.stop()
+
+    server_thread = threading.Thread(target=_serve, name="obc-uvicorn", daemon=True)
+    server_thread.start()
+
     # Backend is assembled and the tray icon is about to appear → drop the boot
     # splash now, handing visual feedback over to the tray with no perceptible gap.
     _close_splash()
     try:
-        icon.run()  # blocks on the main thread until _quit calls icon.stop()
+        icon.run()  # blocks on the main thread until _quit or _serve calls icon.stop()
     finally:
+        with suppress(ValueError):
+            _ACTIVE_TRAY_STOP_CALLBACKS.remove(stop_cb)
         server.should_exit = True
         # Stop the ollama daemon we started so it (and its model runner) don't
         # linger as orphans after quit; a user-managed ollama is left untouched.
@@ -1246,6 +1264,7 @@ def main() -> None:
     seeded = _seed_default_config(project_root, bundled_resources)
     if seeded:
         from dataclasses import replace
+
         from openbiliclaw.config import load_config_with_diagnostics, save_config
         from openbiliclaw.runtime.sponsored_bundle import installed_runtime_command
 
@@ -1461,64 +1480,83 @@ def main() -> None:
         create_wildcard_listener_sockets,
     )
 
-    listener_sockets = create_wildcard_listener_sockets(host, port)
-    tailnet_supervisor = _start_packaged_tailnet(runtime_config, host, port)
+    listener_sockets: list[Any] | None = None
+    tailnet_supervisor: Any = None
+    child_supervisor: ChildProcessSupervisor | None = None
+    previous_sigterm: Any = None
 
-    children: list[ManagedChild] = []
-    if worker_requested:
-        children.extend(
-            [
-                ManagedChild(
-                    "full-worker",
-                    lambda: _spawn_backend_child(
-                        "openbiliclaw.worker",
-                        env=backend_child_env(app, OPENBILICLAW_FULL_WORKER="1"),
-                    ),
-                ),
-                ManagedChild(
-                    "discovery-worker",
-                    lambda: _spawn_backend_child(
-                        "openbiliclaw.discovery_worker",
-                        env=backend_child_env(
-                            app, OPENBILICLAW_DISCOVERY_WORKER="1", OPENBILICLAW_FULL_WORKER="1"
-                        ),
-                    ),
-                ),
-                ManagedChild(
-                    "recommendation-server",
-                    lambda: _spawn_backend_child(
-                        "openbiliclaw.recommendation_server",
-                        env=backend_child_env(
-                            app, OPENBILICLAW_RECOMMENDATION_ONLY="1", OPENBILICLAW_FULL_WORKER="1"
-                        ),
-                    ),
-                ),
-            ]
-        )
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        server.should_exit = True
+        for cb in list(_ACTIVE_TRAY_STOP_CALLBACKS):
+            with suppress(Exception):
+                cb()
 
-    # The image proxy is always a dedicated child, even in the legacy
-    # single-API-process fallback, so image work cannot stall API serving.
-    # It prefers OPENBILICLAW_IMAGE_SERVICE_PORT but binds the next free port
-    # when that one is taken, publishing the real port to this handoff file.
-    # ``openbiliclaw start`` does the same; both must read it back, because the
-    # child is the same module in both install modes.
-    image_service_port_file = port_file_path(
-        runtime_config.logging.directory_path
-        if runtime_config is not None
-        else project_root / "logs"
-    )
-    clear_published_port(image_service_port_file)
-    children.append(
-        ManagedChild(
-            "image-service",
-            lambda: _spawn_backend_child("openbiliclaw.image_service", env=backend_child_env(app)),
-        )
-    )
-    child_supervisor = ChildProcessSupervisor(
-        children, config_generation_provider=lambda: backend_config_generation(app)
-    )
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        with suppress(OSError, ValueError):
+            previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
+        listener_sockets = create_wildcard_listener_sockets(host, port)
+        tailnet_supervisor = _start_packaged_tailnet(runtime_config, host, port)
+
+        children: list[ManagedChild] = []
+        if worker_requested:
+            children.extend(
+                [
+                    ManagedChild(
+                        "full-worker",
+                        lambda: _spawn_backend_child(
+                            "openbiliclaw.worker",
+                            env=backend_child_env(app, OPENBILICLAW_FULL_WORKER="1"),
+                        ),
+                    ),
+                    ManagedChild(
+                        "discovery-worker",
+                        lambda: _spawn_backend_child(
+                            "openbiliclaw.discovery_worker",
+                            env=backend_child_env(
+                                app, OPENBILICLAW_DISCOVERY_WORKER="1", OPENBILICLAW_FULL_WORKER="1"
+                            ),
+                        ),
+                    ),
+                    ManagedChild(
+                        "recommendation-server",
+                        lambda: _spawn_backend_child(
+                            "openbiliclaw.recommendation_server",
+                            env=backend_child_env(
+                                app,
+                                OPENBILICLAW_RECOMMENDATION_ONLY="1",
+                                OPENBILICLAW_FULL_WORKER="1",
+                            ),
+                        ),
+                    ),
+                ]
+            )
+
+        # The image proxy is always a dedicated child, even in the legacy
+        # single-API-process fallback, so image work cannot stall API serving.
+        # It prefers OPENBILICLAW_IMAGE_SERVICE_PORT but binds the next free port
+        # when that one is taken, publishing the real port to this handoff file.
+        # ``openbiliclaw start`` does the same; both must read it back, because the
+        # child is the same module in both install modes.
+        image_service_port_file = port_file_path(
+            runtime_config.logging.directory_path
+            if runtime_config is not None
+            else project_root / "logs"
+        )
+        clear_published_port(image_service_port_file)
+        children.append(
+            ManagedChild(
+                "image-service",
+                lambda: _spawn_backend_child(
+                    "openbiliclaw.image_service", env=backend_child_env(app)
+                ),
+            )
+        )
+        child_supervisor = ChildProcessSupervisor(
+            children, config_generation_provider=lambda: backend_config_generation(app)
+        )
+
         child_supervisor.start()
         published_image_port = await_published_port(image_service_port_file)
         if published_image_port is None:
@@ -1547,10 +1585,23 @@ def main() -> None:
             else:
                 server.run()
     finally:
-        child_supervisor.stop()
+        if (
+            previous_sigterm is not None
+            and hasattr(signal, "SIGTERM")
+            and threading.current_thread() is threading.main_thread()
+        ):
+            with suppress(OSError, ValueError):
+                signal.signal(signal.SIGTERM, previous_sigterm)
+        if child_supervisor is not None:
+            child_supervisor.stop()
         if tailnet_supervisor is not None:
             tailnet_supervisor.stop()
-        close_listener_sockets(listener_sockets)
+        with suppress(Exception):
+            from openbiliclaw.runtime.ollama_supervisor import stop_managed_ollama
+
+            stop_managed_ollama()
+        if listener_sockets:
+            close_listener_sockets(listener_sockets)
         migration_guard.release()
 
 
@@ -1560,6 +1611,17 @@ if __name__ == "__main__":
     # exe whose files Setup/Uninstall overwrite/delete). Never closed; Windows
     # releases it automatically on process exit. See _acquire_installer_mutex.
     _installer_mutex = _acquire_installer_mutex()
+
+    if (
+        getattr(sys, "frozen", False)
+        and len(sys.argv) >= 2
+        and sys.argv[1] == "--openbiliclaw-rdt-cli"
+    ):
+        _close_splash()
+        from rdt_cli.cli import cli as rdt_cli_main
+
+        rdt_cli_main.main(args=sys.argv[2:], prog_name="rdt", standalone_mode=True)
+        raise SystemExit(0)
 
     # Frozen desktop child processes are re-executions of the same packaged
     # executable.  Route them to the requested backend module before the normal

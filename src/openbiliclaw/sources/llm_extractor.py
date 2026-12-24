@@ -10,7 +10,7 @@ import json
 import logging
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.saved_sync.identity import make_item_key
@@ -50,6 +50,41 @@ _EXTRACTION_SYSTEM_PROMPT = """\
 ]
 </output_schema>
 """
+
+
+def _sanitize_extracted_url(raw_url: str, *, base_url: str = "") -> str:
+    """Resolve and validate an LLM-extracted URL, allowing only http(s) URLs."""
+    candidate = raw_url.strip()
+    if not candidate:
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in candidate):
+        logger.warning("Rejected LLM-extracted URL containing control characters")
+        return ""
+    try:
+        raw_parts = urlsplit(candidate)
+    except ValueError:
+        logger.warning("Rejected malformed LLM-extracted URL: %.120s", candidate)
+        return ""
+    if raw_parts.scheme and raw_parts.scheme.lower() not in {"http", "https"}:
+        logger.warning("Rejected non-HTTP(S) LLM-extracted URL scheme: %s", raw_parts.scheme)
+        return ""
+    resolved = candidate
+    if base_url:
+        try:
+            resolved = urljoin(base_url, candidate)
+        except ValueError:
+            logger.warning("Failed to resolve LLM-extracted URL against base_url")
+            return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in resolved):
+        return ""
+    try:
+        final_parts = urlsplit(resolved)
+    except ValueError:
+        return ""
+    if final_parts.scheme.lower() not in {"http", "https"} or not final_parts.hostname:
+        logger.warning("Rejected non-HTTP(S) resolved URL: %.120s", resolved)
+        return ""
+    return resolved
 
 
 async def extract_content_from_page(
@@ -120,10 +155,10 @@ async def extract_content_from_page(
             continue
 
         content_id = str(item.get("content_id") or "").strip()
-        content_url = str(item.get("url") or "").strip()
-        if content_url and base_url:
-            with suppress(ValueError):
-                content_url = urljoin(base_url, content_url)
+        content_url = _sanitize_extracted_url(
+            str(item.get("url") or ""),
+            base_url=base_url,
+        )
 
         # Generic web pages have no platform-wide native ID. A model may
         # shorten rust-17 and garden-17 to the same "17", or choose a different
