@@ -39,7 +39,7 @@ async def test_play_info_honors_quality_before_codec(
             {},
         ]
     )
-    monkeypatch.setattr(client, "_get_json", request)
+    monkeypatch.setattr(client, "_get_raw_data", request)
     monkeypatch.setattr(client, "_get_wbi_keys", AsyncMock(return_value=("a" * 32, "b" * 32)))
     try:
         result = await client.get_play_info(

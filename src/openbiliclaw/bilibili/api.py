@@ -1078,12 +1078,12 @@ class BilibiliAPIClient:
 
         pages_data: list[dict[str, Any]] = []
         try:
-            pages_raw = await self._get_json(
+            pages_raw = await self._get_raw_data(
                 "/x/player/pagelist",
                 params={"bvid": bvid},
             )
             if isinstance(pages_raw, list):
-                pages_data = [dict(item) for item in pages_raw]
+                pages_data = [dict(item) for item in pages_raw if isinstance(item, dict)]
         except BilibiliAPIError:
             logger.debug("pagelist fetch failed for bvid=%s", bvid, exc_info=True)
 
@@ -1768,7 +1768,7 @@ class BilibiliAPIClient:
                     return
                 members: dict[str, str] = {}
                 for page in range(1, 6):
-                    payload: object = await self._get_json(
+                    payload: object = await self._get_raw_data(
                         "/x/relation/tag", params={"tagid": -10, "pn": page, "ps": 50}
                     )
                     if self._cookie != cookie:
