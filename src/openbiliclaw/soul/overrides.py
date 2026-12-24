@@ -491,6 +491,14 @@ def apply_overrides(profile: OnionProfile, overrides: ProfileOverrides) -> Onion
         elif polarity == "dislikes":
             result.interest.dislikes = _apply_interest_edit(result.interest.dislikes, interest_edit)
 
+    dislikes_edit = overrides.interest_edits.get("dislikes")
+    if dislikes_edit is not None:
+        # Lets the capped prompt views keep what the user added by hand.
+        added = [n for dom in dislikes_edit.add_domains for n in (dom.domain, *dom.specifics)]
+        for list_edit in dislikes_edit.specific_edits.values():
+            added.extend(list_edit.add)
+        result._manual_dislikes = frozenset(map(_norm, added))  # type: ignore[attr-defined]
+
     for path, scalar_pin in overrides.scalar_pins.items():
         _set_scalar_field(result, path, scalar_pin.value)
 

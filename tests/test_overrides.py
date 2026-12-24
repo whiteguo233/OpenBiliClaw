@@ -24,6 +24,10 @@ from openbiliclaw.soul.profile import (
     SurfaceLayer,
     ValuesLayer,
 )
+from openbiliclaw.soul.profile_views import (
+    build_profile_summary,
+    build_query_generation_profile_summary,
+)
 
 
 def _sample_profile() -> OnionProfile:
@@ -295,3 +299,30 @@ def test_apply_edit_interest_specific_add_then_remove_clears_override() -> None:
     ov, _ = apply_edit(ov, target="likes", op="remove", value="自托管", parent="科技")
 
     assert "likes" not in ov.interest_edits
+
+
+@pytest.mark.parametrize("prior", [63, 64, 127, 128])
+def test_manual_dislikes_survive_prompt_view_caps(prior: int) -> None:
+    profile = OnionProfile()
+    profile.interest.dislikes = [InterestDomain(domain=f"prior-{i}") for i in range(prior)]
+    ov, _ = apply_edit(ProfileOverrides(), target="dislikes", op="add", value="手动领域")
+    ov, _ = apply_edit(
+        ov, target="dislikes", op="add", value="手动子项", parent=f"prior-{prior - 1}"
+    )
+    effective = apply_overrides(profile, ov)
+
+    def embedding_lookup(text: str) -> list[float]:
+        # Manual entries look identical to prior-0, so diversity alone would drop them.
+        index = int(text.removeprefix("prior-")) if text.startswith("prior-") else 0
+        return [1.0 if i == index else 0.0 for i in range(128)]
+
+    for summary in (
+        build_profile_summary(effective),
+        build_query_generation_profile_summary(effective),
+        build_query_generation_profile_summary(effective, embedding_lookup=embedding_lookup),
+    ):
+        assert {"手动领域", "手动子项"} <= set(summary["disliked_topics"])
+
+    ov, _ = apply_edit(ov, target="dislikes", op="remove", value="手动领域")
+    summary = build_profile_summary(apply_overrides(profile, ov))
+    assert "手动领域" not in summary["disliked_topics"]
