@@ -321,8 +321,12 @@ class DirectorRuntime:
         if plan is None:
             return {}
         # A crash cannot cause a committed screen to become mutable again:
-        # canonical consumed identities are removed on every subsequent read.
-        screens = tuple(screen for screen in plan.screens if not (set(screen.card_refs) & consumed))
+        # canonical consumed identities and empty drafts are removed on every read.
+        screens = tuple(
+            screen
+            for screen in plan.screens
+            if screen.card_refs and not (set(screen.card_refs) & consumed)
+        )
         if not screens:
             return {}
         return plan.model_copy(
@@ -356,7 +360,18 @@ class DirectorRuntime:
                     break
             else:
                 raise StoreConflict("runtime_stream_capacity")
+        # Cancel any in-flight background preplan for this stream before taking
+        # the stream lock so foreground generation never blocks behind or races
+        # against speculative planning.
+        pending_preplan = self._tasks.get(stream_ref)
+        if pending_preplan is not None and not pending_preplan.done():
+            pending_preplan.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending_preplan
         async with self._locks.setdefault(stream_ref, asyncio.Lock()):
+            from openbiliclaw.sources.platforms import normalize_source_platform
+
+            normalized_scope = normalize_source_platform(source_platform)
             direction = (
                 explicit_intent.strip()
                 or "结合当前兴趣与实际反馈，安排有衔接、适度探索的一屏内容。"
@@ -370,7 +385,7 @@ class DirectorRuntime:
                 direction_ref="direction_" + digest(direction)[:24],
                 direction=direction,
                 target_count=limit,
-                source_platform=source_platform,
+                source_platform=normalized_scope,
                 request_digest=digest(
                     {"excluded_keys": sorted(excluded_keys), "intent_text": explicit_intent}
                 ),
@@ -384,7 +399,7 @@ class DirectorRuntime:
                 snapshot = await self.engine.load_director_candidates(
                     profile,
                     limit=self.config.director.max_candidates,
-                    source_platform=source_platform,
+                    source_platform=normalized_scope,
                     excluded_keys=excluded_keys | frozenset(claim.excluded_item_keys),
                 )
                 request = await asyncio.to_thread(
@@ -473,13 +488,34 @@ class DirectorRuntime:
                     await asyncio.to_thread(self.store.abandon, claim, "no_legal_candidates")
                     return None
                 by_ref = {card.ref: card for card in request.cards}
-                raw_by_key = {str(row.get("item_key", "")): row for row in snapshot.source_rows}
+                raw_by_key: dict[str, dict[str, Any]] = {}
+                raw_by_bvid: dict[str, dict[str, Any]] = {}
+                for row in snapshot.source_rows:
+                    row_dict = dict(row)
+                    row_key = str(row_dict.get("item_key") or "").strip()
+                    if row_key:
+                        raw_by_key[row_key] = row_dict
+                    row_bvid = str(row_dict.get("bvid") or "").strip()
+                    if row_bvid:
+                        raw_by_bvid[row_bvid] = row_dict
                 items: list[dict[str, Any]] = []
                 fingerprints: dict[str, str] = {}
                 for ref in selected_refs:
-                    card = by_ref[ref]
-                    raw = dict(raw_by_key[card.item_key])
-                    fingerprints[card.item_key] = candidate_fingerprint(raw)
+                    card = by_ref.get(ref)
+                    if card is None:
+                        continue
+                    source_row = raw_by_key.get(card.item_key)
+                    if source_row is None and ":" in card.item_key:
+                        source_row = raw_by_bvid.get(card.item_key.split(":", 1)[1])
+                    if source_row is None:
+                        continue
+                    raw = dict(source_row)
+                    # Compute fingerprint against the unmutated DB row so
+                    # legacy rows with blank item_key match store.commit's
+                    # candidate_fingerprint(latest).
+                    fingerprints[card.item_key] = candidate_fingerprint(source_row)
+                    if not str(raw.get("item_key") or "").strip():
+                        raw["item_key"] = card.item_key
                     raw.update(
                         {
                             "expression": str(raw.get("pool_expression", "")),
@@ -489,37 +525,55 @@ class DirectorRuntime:
                         }
                     )
                     items.append(raw)
+                if not items:
+                    await asyncio.to_thread(self.store.abandon, claim, "no_legal_candidates")
+                    return None
                 if self._closed:
                     raise StoreConflict("runtime_closed")
+                is_shadow = self.config.director.mode == "shadow"
                 # STAY is tied to the previously committed direction, never a
                 # newly invented Agent direction even when draft contents change.
                 if claim.intent == "STAY":
                     direction_ref, chosen_direction = claim.direction_ref, claim.direction
-                    root = (
-                        await self.restore(stream_ref, claim.root_batch_ref)
-                        if self.config.director.strategy != "jev_recurrent"
-                        else None
-                    )
-                    plan_id = root.plan_id if root else None
-                    plan_revision = root.plan_revision if root else None
-                    slot_seq = root.slot_seq if root else None
-                remaining = self._remaining_plan(result.horizon, set(selected_refs))
-                if claim.intent == "STAY":
-                    # Reshuffling this direction must not consume the next
-                    # screen in the original rolling plan. Remove only newly
-                    # consumed collisions, preserving unaffected future drafts.
-                    original = None
-                    if (
-                        stored
-                        and stored.plan
-                        and stored.expires_at > time.time()
-                        and stored.runtime_epoch == claim.runtime_epoch
-                    ):
-                        with suppress(ValueError):
-                            original = HorizonPlan.model_validate_json(json.dumps(stored.plan))
-                            if original.expires_at <= time.time():
-                                original = None
-                    remaining = self._remaining_plan(original, set(selected_refs))
+                    if is_shadow:
+                        plan_id, plan_revision, slot_seq = None, None, None
+                    else:
+                        root = (
+                            await self.restore(stream_ref, claim.root_batch_ref)
+                            if self.config.director.strategy != "jev_recurrent"
+                            else None
+                        )
+                        plan_id = root.plan_id if root else None
+                        plan_revision = root.plan_revision if root else None
+                        slot_seq = root.slot_seq if root else None
+                commit_expected_plan_revision: int | None
+                commit_plan_update: dict[str, Any] | None
+                remaining: dict[str, Any] = {}
+                if is_shadow or (
+                    self.config.director.strategy == "jev_recurrent" and stored is None
+                ):
+                    commit_expected_plan_revision = None
+                    commit_plan_update = None
+                else:
+                    remaining = self._remaining_plan(result.horizon, set(selected_refs))
+                    if claim.intent == "STAY":
+                        # Reshuffling this direction must not consume the next
+                        # screen in the original rolling plan. Remove only newly
+                        # consumed collisions, preserving unaffected future drafts.
+                        original = None
+                        if (
+                            stored
+                            and stored.plan
+                            and stored.expires_at > time.time()
+                            and stored.runtime_epoch == claim.runtime_epoch
+                        ):
+                            with suppress(ValueError):
+                                original = HorizonPlan.model_validate_json(json.dumps(stored.plan))
+                                if original.expires_at <= time.time():
+                                    original = None
+                        remaining = self._remaining_plan(original, set(selected_refs))
+                    commit_expected_plan_revision = stored_revision
+                    commit_plan_update = remaining
                 batch = await asyncio.to_thread(
                     self.store.commit,
                     claim,
@@ -534,17 +588,19 @@ class DirectorRuntime:
                     slot_seq=slot_seq,
                     direction_ref=direction_ref,
                     direction=chosen_direction,
-                    expected_plan_revision=stored_revision,
-                    plan_update=remaining,
+                    expected_plan_revision=commit_expected_plan_revision,
+                    plan_update=commit_plan_update,
                     plan_ttl_seconds=self.config.director.plan_ttl_seconds,
                     xhs_self_nickname=self.engine._xhs_self_nickname(),
                     latest_disliked_topics=latest_disliked_topics,
                 )
-                if self.config.director.strategy != "jev_recurrent" and (
-                    not remaining or result.replan_required
+                if (
+                    not is_shadow
+                    and self.config.director.strategy != "jev_recurrent"
+                    and (not remaining or result.replan_required)
                 ):
                     self._schedule_plan(
-                        profile, stream_ref, source_platform, limit, explicit_intent
+                        profile, stream_ref, normalized_scope, limit, explicit_intent
                     )
                 return batch
             except BaseException:
@@ -579,39 +635,40 @@ class DirectorRuntime:
         self, profile: SoulProfile, stream: str, scope: str, limit: int, intent: str
     ) -> None:
         try:
-            session = await asyncio.to_thread(self.store.session, stream)
-            snapshot = await self.engine.load_director_candidates(
-                profile, limit=self.config.director.max_candidates, source_platform=scope
-            )
-            # Planning has no generation claim, lease or reservation.
-            request = self._build_request(
-                session,
-                snapshot,
-                request_id="planning_" + str(time.time_ns()),
-                target_count=limit,
-                direction_ref="direction_" + digest(intent or "current")[:24],
-                direction=intent or "结合当前兴趣与实际反馈安排接下来的几屏",
-                explicit_intent=intent,
-                profile=profile,
-            )
-            stored = await asyncio.to_thread(self.store.load_plan, stream, include_stale=True)
-            result = await self.planner.plan(
-                request,
-                horizon_screens=self.config.director.planning_horizon_screens,
-                ttl_seconds=self.config.director.plan_ttl_seconds,
-                budget_seconds=self.config.director.planning_budget_seconds,
-                background=True,
-            )
-            if result.plan is not None and not self._closed:
-                await asyncio.to_thread(
-                    self.store.save_plan,
-                    stream,
-                    result.plan.model_dump(mode="json"),
-                    expected_revision=stored.revision if stored else 0,
-                    expected_state_revision=session.state_revision,
-                    expected_runtime_epoch=session.runtime_epoch,
-                    ttl_seconds=self.config.director.plan_ttl_seconds,
+            async with self._locks.setdefault(stream, asyncio.Lock()):
+                session = await asyncio.to_thread(self.store.session, stream)
+                snapshot = await self.engine.load_director_candidates(
+                    profile, limit=self.config.director.max_candidates, source_platform=scope
                 )
+                # Planning has no generation claim, lease or reservation.
+                request = self._build_request(
+                    session,
+                    snapshot,
+                    request_id="planning_" + str(time.time_ns()),
+                    target_count=limit,
+                    direction_ref="direction_" + digest(intent or "current")[:24],
+                    direction=intent or "结合当前兴趣与实际反馈安排接下来的几屏",
+                    explicit_intent=intent,
+                    profile=profile,
+                )
+                stored = await asyncio.to_thread(self.store.load_plan, stream, include_stale=True)
+                result = await self.planner.plan(
+                    request,
+                    horizon_screens=self.config.director.planning_horizon_screens,
+                    ttl_seconds=self.config.director.plan_ttl_seconds,
+                    budget_seconds=self.config.director.planning_budget_seconds,
+                    background=True,
+                )
+                if result.plan is not None and not self._closed:
+                    await asyncio.to_thread(
+                        self.store.save_plan,
+                        stream,
+                        result.plan.model_dump(mode="json"),
+                        expected_revision=stored.revision if stored else 0,
+                        expected_state_revision=session.state_revision,
+                        expected_runtime_epoch=session.runtime_epoch,
+                        ttl_seconds=self.config.director.plan_ttl_seconds,
+                    )
         except asyncio.CancelledError:
             raise
         except StoreConflict:

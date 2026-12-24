@@ -26,6 +26,7 @@ from openbiliclaw.recommendation.director.models import (
     canonical_json,
     digest,
 )
+from openbiliclaw.sources.platforms import normalize_source_platform, source_family
 
 if TYPE_CHECKING:
     import sqlite3
@@ -587,7 +588,7 @@ class DirectorStore:
                 direction_ref=direction_ref,
                 direction=direction,
                 target_count=target_count,
-                source_platform=source_platform,
+                source_platform=normalize_source_platform(source_platform),
                 root_batch_ref=root,
                 parent_batch_ref=parent,
                 patch_seq=patch_seq,
@@ -785,8 +786,19 @@ class DirectorStore:
                     raise StoreConflict("candidate_identity_changed")
                 if item_key in keys or item_key in claim.excluded_item_keys:
                     raise StoreConflict("duplicate_or_replacement_item")
-                if claim.source_platform and latest.get("source_platform") != claim.source_platform:
-                    raise StoreConflict("candidate_scope_changed")
+                if claim.source_platform:
+                    expected_scope = normalize_source_platform(claim.source_platform)
+                    latest_family = source_family(
+                        str(latest.get("source") or ""),
+                        str(latest.get("source_platform") or ""),
+                    )
+                    latest_source_id = str(latest.get("source_id") or "").strip().lower()
+                    if (
+                        expected_scope
+                        and expected_scope != latest_family
+                        and expected_scope != latest_source_id
+                    ):
+                        raise StoreConflict("candidate_scope_changed")
                 if candidate_fingerprints is not None and candidate_fingerprints.get(
                     item_key
                 ) != candidate_fingerprint(latest):
@@ -892,21 +904,33 @@ class DirectorStore:
                 "WHERE stream_ref = ? AND request_id = ?",
                 (batch_ref, claim.stream_ref, claim.request_id),
             )
+            # When committing with an empty plan_update (including when no plan
+            # row exists yet), bump state_revision so any stale background
+            # preplan referencing consumed items is rejected by save_plan CAS.
+            bump_state_revision = int(plan_update_json is not None and not plan_update)
+            next_state_revision = int(row["state_revision"]) + bump_state_revision
             conn.execute(
                 "UPDATE director_streams SET latest_batch_ref = ?, committed_batch_seq = ?, "
-                "experience_step_seq = ? WHERE stream_ref = ?",
-                (batch_ref, sequence, step, claim.stream_ref),
+                "experience_step_seq = ?, state_revision = ? WHERE stream_ref = ?",
+                (batch_ref, sequence, step, next_state_revision, claim.stream_ref),
             )
             if plan_update_json is not None and (plan_update or expected_plan_revision):
                 expires_at = 0.0
+                effective_plan_json = plan_update_json
                 if plan_update:
                     raw_expiry = plan_update.get("expires_at", time.time() + plan_ttl_seconds)
                     if isinstance(raw_expiry, bool) or not isinstance(raw_expiry, (float, int)):
                         raise ValueError("invalid plan expiry")
                     expires_at = float(raw_expiry)
-                    if not math.isfinite(expires_at) or expires_at <= time.time():
-                        raise StoreConflict("plan_expired")
-                    expires_at = min(expires_at, time.time() + plan_ttl_seconds)
+                    if not math.isfinite(expires_at):
+                        raise ValueError("invalid plan expiry")
+                    if expires_at <= time.time():
+                        # Near-TTL expiry must not roll back an already valid
+                        # screen; write a tombstone so the next request replans.
+                        expires_at = 0.0
+                        effective_plan_json = "{}"
+                    else:
+                        expires_at = min(expires_at, time.time() + plan_ttl_seconds)
                 conn.execute(
                     "INSERT INTO director_plans VALUES (?, ?, ?, ?, ?, ?) "
                     "ON CONFLICT(stream_ref) DO UPDATE SET revision=excluded.revision, "
@@ -916,9 +940,9 @@ class DirectorStore:
                         claim.stream_ref,
                         int(expected_plan_revision or 0) + 1,
                         claim.runtime_epoch,
-                        claim.state_revision,
+                        next_state_revision,
                         expires_at,
-                        plan_update_json,
+                        effective_plan_json,
                     ),
                 )
             return batch

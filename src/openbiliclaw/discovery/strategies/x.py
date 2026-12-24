@@ -28,8 +28,10 @@ client is injected by the runtime on the enabled path.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -191,21 +193,51 @@ class XSearchStrategy:
         if not keywords:
             return []
 
-        seen: set[str] = set()
-        results: list[DiscoveredContent] = []
+        target_limit = max(1, int(limit))
+        per_keyword_limit = (
+            target_limit
+            if len(keywords) == 1
+            else min(target_limit, max(2, math.ceil(target_limit / len(keywords)) + 2))
+        )
+        buckets: list[list[DiscoveredContent]] = []
         for keyword in keywords:
             # P1.8 yield provenance: the id of the word currently being searched
             # (unified planner injection). ``None`` when unmapped / not injected.
             keyword_id = keyword_ids.get(keyword) if keyword_ids else None
-            raw = await self.client.search(keyword, limit=limit, product=self.product)
-            for content in _normalize_raw(raw, source_strategy=SEARCH_STRATEGY_TAG):
+            try:
+                raw = await self.client.search(
+                    keyword, limit=per_keyword_limit, product=self.product
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("XSearchStrategy search failed for keyword %r: %s", keyword, exc)
+                continue
+            normalized = _normalize_raw(raw, source_strategy=SEARCH_STRATEGY_TAG)
+            for content in normalized:
+                content.source_keyword_id = keyword_id
+            if normalized:
+                buckets.append(normalized)
+
+        seen: set[str] = set()
+        results: list[DiscoveredContent] = []
+        cursor = 0
+        while len(results) < target_limit and buckets:
+            progressed = False
+            for bucket in buckets:
+                if cursor >= len(bucket):
+                    continue
+                progressed = True
+                content = bucket[cursor]
                 if content.content_id in seen:
                     continue
-                content.source_keyword_id = keyword_id
                 seen.add(content.content_id)
                 results.append(content)
-                if len(results) >= limit:
-                    return results
+                if len(results) >= target_limit:
+                    break
+            if not progressed:
+                break
+            cursor += 1
         return results
 
     async def _generate_keywords(self, profile: SoulProfile) -> list[str]:

@@ -1,5 +1,13 @@
 # 推荐导演：三策略与屏级运行时
 
+## 审计稳定性修复（2026-12，待发布）
+
+| 修复项 | 接口与行为 |
+|---|---|
+| 前台与后台预排并发同步 | `DirectorRuntime.generate()` 在获取 `_locks[stream_ref]` 前取消同流在途 `_plan_ahead` 任务，`_plan_ahead()` 统一持有 `_locks[stream_ref]`；`DirectorStore.commit()` 在空 `plan_update` 提交场景递增 `state_revision`，阻止旧预排写回已消费卡片。 |
+| 平台 Scope 与缺失键兜底 | `DirectorStore.begin/commit` 对 `source_platform` 统一归一化并按 `source_family` / `source_id` 校验，消除别名/旧行/自定义 Web 源的 409 `candidate_scope_changed`；`load_director_candidates` 与 `DirectorRuntime.generate` 兜底缺失/漂移 `item_key`，不再抛出 `KeyError` 500。 |
+| Shadow、空屏、TTL 与 JSON 围栏 | `shadow` 模式不再写入 `director_plans`、不调度后台预排，且 `STAY+shadow` 不回绑旧 `plan_id`；`_remaining_plan` 过滤空 `ScreenDraft`；`DirectorStore.commit` 遇临期过期 `plan_update` 降级写 tombstone 而不回滚当前合法屏；`HorizonPlanner` 解析前剥离 JSON Markdown 围栏；厌恶短语校验与 `RecommendationEngine` 对齐完整 `body_text`。 |
+
 ## Provider 结构统一（2026-11-06，应用待发布）
 
 | 已实现能力 | 公共接口与行为 |

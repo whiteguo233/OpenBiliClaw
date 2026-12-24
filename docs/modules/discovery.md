@@ -1,5 +1,15 @@
 # 内容发现引擎
 
+## 审计稳定性修复（2026-12，待发布）
+
+| 修复项 | 接口与行为 |
+|---|---|
+| 候选管线租约与退化收敛 | `DiscoveryCandidatePipeline.__post_init__` 仅按 `_STALE_EVAL_CLAIM_MINUTES`（30 分钟）回收过期 `evaluating` 租约，不再以 `max_age_minutes=0` 打断同库并发 `discovery_worker`；`complete_claim` 对存储重 grounding 回退为 `evaluated` 的低分/已看行显式落库拒绝态，避免滞留 `evaluated`。 |
+| 候选超采与正文纳入 | `ContentDiscoveryEngine.produce_candidates()` 尊重调用方 `limit`，不再硬截断至 `backfill_target_count`；`sparse-json` 对象键控结果同时补齐 `id` 与 `content_id`；embedding 预过滤、MMR 预热、`learned_scorer` 与 `semantic_filter` 均纳入 `body_text`；`_load_cached_backfill` 补齐 `franchise_key`。 |
+| 语义过滤隔离与异步落盘 | `semantic_filter` 复核标记（`semantic_filter_review`）收窄至单条候选，不再一票关闭整批过滤或降级 `eval_prefilter_mode`；审计表建表、索引与清理经线程与锁重试短事务执行，不阻塞事件循环。 |
+| Jev grounding 与时效复审对齐 | `JevContentEvaluator` 保持全文可见供相关性评估，同时对时效 grounding 与硬状态候选项对齐存储 400 字 `description` 投影；`evaluate_temporal_eligibility` 对带 `temporal_next_review_at` 的 `breaking`/`current`/`versioned` + `mode="none"` 正确返回 `review_due`。 |
+| Inspiration 与多源策略修复 | `_slug_for_term` 对含非 ASCII 词追加稳定短哈希避免碰撞，并补齐 `"x"` 风格词表；`ParallelInspirationProvider._rpc` 补齐 SSE EOF 尾事件解析；`_zhihu_preview` 按 `question_id`/`answer_id` 构造正确 URL；`_youtube_text` 防御非 dict `runs`；`_extract_mcporter_text` 兼容双引号 Node-inspect；`build_platform_source_backends` 消除对 `api.runtime_context` 的反向依赖（支持工厂注入）；`XSearchStrategy` 改为跨词轮询交错采集并隔离单词异常；`DouyinDiscoveryService` 经 `ephemeral_strategies` 运行，不再原地覆写共享引擎策略注册表；`x_normalize` 在 `articleTitle`/`text` 为空时回退 `articleText` 提取标题与 hashtag。 |
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |

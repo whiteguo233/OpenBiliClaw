@@ -85,12 +85,22 @@ class DouyinDiscoveryService:
         strategy = self._build_strategy(opts)
 
         if opts.cache and self._discovery_engine is not None:
-            self._discovery_engine.register_strategy(strategy)
-            raw_items = await self._discovery_engine.discover(
-                profile,
-                strategies=[strategy.name],
-                limit=limit,
-            )
+            from openbiliclaw.llm.task_options import call_accepts_keyword
+
+            discover_fn = self._discovery_engine.discover
+            if call_accepts_keyword(discover_fn, "ephemeral_strategies"):
+                raw_items = await discover_fn(
+                    profile,
+                    strategies=[strategy.name],
+                    limit=limit,
+                    ephemeral_strategies=[strategy],
+                )
+            else:
+                raw_items = await discover_fn(
+                    profile,
+                    strategies=[strategy.name],
+                    limit=limit,
+                )
             items = _douyin_items(raw_items)
             return DouyinDiscoveryResult(
                 items=items,

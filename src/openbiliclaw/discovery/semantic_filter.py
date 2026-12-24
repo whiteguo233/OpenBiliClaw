@@ -7,13 +7,15 @@ content, learns a dislike, substitutes evaluator metadata, or owns a provider.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.config import validate_director_routes
 from openbiliclaw.decision.models import (
@@ -141,6 +143,7 @@ class JevSemanticFilter:
         self.provider = provider
         self.model = model
         self.database = database
+        self._audit_schema_ready_db_id: int | None = None
         if config.mode not in {"off", "shadow", "enforce"}:
             raise ValueError("Invalid semantic filter mode")
         if config.mode == "enforce" and (
@@ -149,6 +152,14 @@ class JevSemanticFilter:
             or model in {"jev-latest", "jev-preview"}
         ):
             raise ValueError("Semantic filter enforcement requires pinned-model calibration")
+
+    @staticmethod
+    def _candidate_description(content: DiscoveredContent) -> str:
+        description = (content.description or "").strip()
+        body_text = (content.body_text or "").strip()
+        if description and body_text and body_text != description:
+            return f"{description}\n{body_text}"[:1000]
+        return (description or body_text)[:1000]
 
     @property
     def mode(self) -> str:
@@ -183,7 +194,11 @@ class JevSemanticFilter:
                 would_filter=False,
                 suppressed=False,
                 reason="budget_exhausted",
-                calibration=calibration or self.mode == "shadow",
+                calibration=(
+                    calibration
+                    or self.mode == "shadow"
+                    or bool(getattr(content, "semantic_filter_review", False))
+                ),
                 exploration=(
                     "explore" in content.source_strategy.lower()
                     or "explore" in source_context.lower()
@@ -217,7 +232,7 @@ class JevSemanticFilter:
                             {
                                 "candidate_ref": f"c{index}",
                                 "title": contents[index].title[:200],
-                                "description": contents[index].description[:1000],
+                                "description": self._candidate_description(contents[index]),
                                 "tags": [tag[:80] for tag in contents[index].tags[:10]],
                             }
                             for index in indices
@@ -290,74 +305,126 @@ class JevSemanticFilter:
                     actual_model=actual_model,
                     refusal_score=score,
                     would_filter=would_filter,
-                    suppressed=would_filter and self.mode == "enforce" and not calibration,
+                    suppressed=(
+                        would_filter and self.mode == "enforce" and not decisions[index].calibration
+                    ),
                     reason=reason,
                 )
-        persisted = self._record(decisions)
+        persisted = await asyncio.to_thread(self._record, decisions)
         if not persisted:
             decisions = [
                 replace(row, suppressed=False, reason="audit_unavailable") for row in decisions
             ]
         return SemanticFilterBatch(tuple(decisions), persisted)
 
+    def _run_audit_write(self, database: Database, operation: Any) -> None:
+        """Execute one audit write with transient SQLite lock retries."""
+        open_connection = getattr(database, "open_connection", None)
+        attempts = 5
+        while True:
+            connection: sqlite3.Connection | None = None
+            owned = False
+            try:
+                if callable(open_connection):
+                    connection = open_connection()
+                    owned = True
+                    connection.execute("BEGIN IMMEDIATE")
+                    operation(connection)
+                    connection.commit()
+                else:
+                    connection = database.conn
+                    with connection:
+                        operation(connection)
+                return
+            except sqlite3.OperationalError as exc:
+                if connection is not None and connection.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        connection.rollback()
+                if "database is locked" not in str(exc).lower() or attempts <= 1:
+                    raise
+                attempts -= 1
+                time.sleep(0.05)
+            except Exception:
+                if connection is not None and connection.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        connection.rollback()
+                raise
+            finally:
+                if owned and connection is not None:
+                    connection.close()
+
+    def _ensure_audit_schema(self, connection: sqlite3.Connection, db_id: int) -> None:
+        if self._audit_schema_ready_db_id == db_id:
+            return
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS discovery_semantic_filter_audit (
+            decision_id TEXT PRIMARY KEY, cohort_id TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            candidate_hash TEXT NOT NULL, input_digest TEXT NOT NULL,
+            model TEXT NOT NULL, actual_model TEXT, mode TEXT NOT NULL,
+            schema_version TEXT NOT NULL,
+            calibration_tag TEXT NOT NULL, threshold REAL NOT NULL,
+            refusal_score REAL, would_filter INTEGER NOT NULL,
+            suppressed INTEGER NOT NULL, reason TEXT NOT NULL,
+            calibration INTEGER NOT NULL, exploration INTEGER NOT NULL,
+            llm_score REAL, admission_threshold REAL, admission_result INTEGER)"""
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_discovery_semantic_filter_audit_created_at "
+            "ON discovery_semantic_filter_audit(created_at DESC, decision_id DESC)"
+        )
+
     def _record(self, decisions: Sequence[SemanticFilterDecision]) -> bool:
         database = self.database
         if database is None:
             return False
+        db_id = id(database)
+        rows = [
+            (
+                row.decision_id,
+                row.cohort_id,
+                row.candidate_hash,
+                row.input_digest,
+                row.model,
+                row.actual_model,
+                row.mode,
+                _SCHEMA,
+                self.config.calibration_tag,
+                row.threshold,
+                row.refusal_score,
+                int(row.would_filter),
+                int(row.suppressed),
+                row.reason,
+                int(row.calibration),
+                int(row.exploration),
+            )
+            for row in decisions
+        ]
+
+        def _write(connection: sqlite3.Connection) -> None:
+            self._ensure_audit_schema(connection, db_id)
+            connection.executemany(
+                """INSERT INTO discovery_semantic_filter_audit (
+                decision_id, cohort_id, candidate_hash, input_digest, model, actual_model, mode,
+                schema_version, calibration_tag, threshold, refusal_score,
+                would_filter, suppressed, reason, calibration, exploration
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                rows,
+            )
+            connection.execute(
+                "DELETE FROM discovery_semantic_filter_audit WHERE created_at < datetime('now', ?)",
+                (f"-{_AUDIT_RETENTION_DAYS} days",),
+            )
+            connection.execute(
+                """DELETE FROM discovery_semantic_filter_audit WHERE decision_id IN (
+                SELECT decision_id FROM discovery_semantic_filter_audit
+                ORDER BY created_at DESC, decision_id DESC LIMIT -1 OFFSET ?)""",
+                (_AUDIT_MAX_ROWS,),
+            )
+
         try:
-            with database.conn as connection:
-                connection.execute(
-                    """CREATE TABLE IF NOT EXISTS discovery_semantic_filter_audit (
-                    decision_id TEXT PRIMARY KEY, cohort_id TEXT NOT NULL,
-                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                    candidate_hash TEXT NOT NULL, input_digest TEXT NOT NULL,
-                    model TEXT NOT NULL, actual_model TEXT, mode TEXT NOT NULL,
-                    schema_version TEXT NOT NULL,
-                    calibration_tag TEXT NOT NULL, threshold REAL NOT NULL,
-                    refusal_score REAL, would_filter INTEGER NOT NULL,
-                    suppressed INTEGER NOT NULL, reason TEXT NOT NULL,
-                    calibration INTEGER NOT NULL, exploration INTEGER NOT NULL,
-                    llm_score REAL, admission_threshold REAL, admission_result INTEGER)"""
-                )
-                connection.executemany(
-                    """INSERT INTO discovery_semantic_filter_audit (
-                    decision_id, cohort_id, candidate_hash, input_digest, model, actual_model, mode,
-                    schema_version, calibration_tag, threshold, refusal_score,
-                    would_filter, suppressed, reason, calibration, exploration
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    [
-                        (
-                            row.decision_id,
-                            row.cohort_id,
-                            row.candidate_hash,
-                            row.input_digest,
-                            row.model,
-                            row.actual_model,
-                            row.mode,
-                            _SCHEMA,
-                            self.config.calibration_tag,
-                            row.threshold,
-                            row.refusal_score,
-                            int(row.would_filter),
-                            int(row.suppressed),
-                            row.reason,
-                            int(row.calibration),
-                            int(row.exploration),
-                        )
-                        for row in decisions
-                    ],
-                )
-                connection.execute(
-                    "DELETE FROM discovery_semantic_filter_audit "
-                    "WHERE created_at < datetime('now', ?)",
-                    (f"-{_AUDIT_RETENTION_DAYS} days",),
-                )
-                connection.execute(
-                    """DELETE FROM discovery_semantic_filter_audit WHERE decision_id IN (
-                    SELECT decision_id FROM discovery_semantic_filter_audit
-                    ORDER BY created_at DESC, decision_id DESC LIMIT -1 OFFSET ?)""",
-                    (_AUDIT_MAX_ROWS,),
-                )
+            self._run_audit_write(database, _write)
+            self._audit_schema_ready_db_id = db_id
             return True
         except Exception:
             logger.warning("Semantic filter audit unavailable; retaining complete candidate wave")
@@ -373,28 +440,31 @@ class JevSemanticFilter:
         """Join actual LLM labels only; suppression/budget failure is never a zero label."""
         if not batch.persisted or self.database is None:
             return
+        updates = [
+            (
+                llm_scores[row.content_index],
+                admission_thresholds[row.content_index],
+                int(llm_scores[row.content_index] >= admission_thresholds[row.content_index]),
+                row.decision_id,
+            )
+            for row in batch.decisions
+            if row.content_index in llm_scores
+            and row.content_index in admission_thresholds
+            and _valid_label(llm_scores[row.content_index])
+            and _valid_label(admission_thresholds[row.content_index])
+        ]
+        if not updates:
+            return
+
+        def _write(connection: sqlite3.Connection) -> None:
+            connection.executemany(
+                """UPDATE discovery_semantic_filter_audit SET llm_score=?,
+                admission_threshold=?, admission_result=? WHERE decision_id=?""",
+                updates,
+            )
+
         try:
-            with self.database.conn as connection:
-                connection.executemany(
-                    """UPDATE discovery_semantic_filter_audit SET llm_score=?,
-                    admission_threshold=?, admission_result=? WHERE decision_id=?""",
-                    [
-                        (
-                            llm_scores[row.content_index],
-                            admission_thresholds[row.content_index],
-                            int(
-                                llm_scores[row.content_index]
-                                >= admission_thresholds[row.content_index]
-                            ),
-                            row.decision_id,
-                        )
-                        for row in batch.decisions
-                        if row.content_index in llm_scores
-                        and row.content_index in admission_thresholds
-                        and _valid_label(llm_scores[row.content_index])
-                        and _valid_label(admission_thresholds[row.content_index])
-                    ],
-                )
+            self._run_audit_write(self.database, _write)
         except Exception:
             logger.warning("Semantic filter label audit unavailable; evidence remains unlabeled")
 

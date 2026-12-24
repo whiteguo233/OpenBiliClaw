@@ -44,9 +44,15 @@ class LearnedBatchResult:
 
 
 def _content_text(item: Mapping[str, Any]) -> str:
-    title = str(item.get("title") or "")
-    description = str(item.get("description") or "")
-    return f"{title} {description}".strip()
+    title = str(item.get("title") or "").strip()
+    description = str(item.get("description") or "").strip()
+    body_text = str(item.get("body_text") or "").strip()
+    parts = [title]
+    if description:
+        parts.append(description)
+    if body_text and body_text != description:
+        parts.append(body_text)
+    return " ".join(part for part in parts if part).strip()
 
 
 def _as_float_vector(value: Any) -> list[float]:
