@@ -444,7 +444,9 @@ def _probe_tiktok_sync(
                 message=f"TikTok 登录态探测失败（网络 / 代理 / 风控）：{exc}",
             )
     finally:
-        identity.close()
+        close_fn = getattr(identity, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     if response.gated:
         return TiktokAuthStatus(

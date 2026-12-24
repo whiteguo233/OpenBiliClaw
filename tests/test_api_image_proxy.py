@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from openbiliclaw.api.app import create_app
 from openbiliclaw.runtime.image_cache import image_cache_key
@@ -138,12 +140,22 @@ def client() -> TestClient:
     return TestClient(app)
 
 
+def _tiny_image_bytes(fmt: str) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (1, 1), color=(12, 34, 56)).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+_SAMPLE_JPEG = _tiny_image_bytes("JPEG")
+_SAMPLE_WEBP = _tiny_image_bytes("WEBP")
+
+
 def test_bilibili_image_success(client: TestClient, fake_httpx: FakeHTTPX) -> None:
     fake_httpx.add(
         "https://i1.hdslb.com/bfs/archive/demo.jpg",
         status_code=200,
-        headers={"content-type": "image/jpeg", "content-length": "4"},
-        chunks=[b"demo"],
+        headers={"content-type": "image/jpeg", "content-length": str(len(_SAMPLE_JPEG))},
+        chunks=[_SAMPLE_JPEG],
     )
     resp = client.get(
         "/api/image-proxy",
@@ -153,7 +165,23 @@ def test_bilibili_image_success(client: TestClient, fake_httpx: FakeHTTPX) -> No
     assert resp.headers["content-type"].startswith("image/jpeg")
     assert resp.headers["cache-control"] == "public, max-age=86400"
     assert resp.headers["x-content-type-options"] == "nosniff"
-    assert resp.content == b"demo"
+    assert resp.content == _SAMPLE_JPEG
+
+
+def test_image_proxy_rejects_undecodable_payload_as_400(
+    client: TestClient, fake_httpx: FakeHTTPX
+) -> None:
+    fake_httpx.add(
+        "https://i1.hdslb.com/bfs/archive/fake-svg.jpg",
+        status_code=200,
+        headers={"content-type": "image/jpeg"},
+        chunks=[b"<svg onload=alert(1)></svg>"],
+    )
+    resp = client.get(
+        "/api/image-proxy",
+        params={"url": "https://i1.hdslb.com/bfs/archive/fake-svg.jpg"},
+    )
+    assert resp.status_code == 400
 
 
 def test_image_proxy_serves_cache_first_on_second_request(
@@ -166,14 +194,14 @@ def test_image_proxy_serves_cache_first_on_second_request(
     fake_httpx.add(
         url,
         status_code=200,
-        headers={"content-type": "image/jpeg", "content-length": "4"},
-        chunks=[b"demo"],
+        headers={"content-type": "image/jpeg", "content-length": str(len(_SAMPLE_JPEG))},
+        chunks=[_SAMPLE_JPEG],
     )
 
     first = client.get("/api/image-proxy", params={"url": url})
     assert first.status_code == 200
     assert first.headers.get("x-image-cache") == "miss"
-    assert first.content == b"demo"
+    assert first.content == _SAMPLE_JPEG
 
     # Drop the upstream entirely: a second request must NOT re-fetch — if it did,
     # the fake returns 404 and the proxy would 404 (no cache fallback for <500).
@@ -182,7 +210,7 @@ def test_image_proxy_serves_cache_first_on_second_request(
     second = client.get("/api/image-proxy", params={"url": url})
     assert second.status_code == 200
     assert second.headers.get("x-image-cache") == "hit"
-    assert second.content == b"demo"
+    assert second.content == _SAMPLE_JPEG
 
 
 def test_xhscdn_image_success(client: TestClient, fake_httpx: FakeHTTPX) -> None:
@@ -190,14 +218,14 @@ def test_xhscdn_image_success(client: TestClient, fake_httpx: FakeHTTPX) -> None
         "https://sns-webpic-qc.xhscdn.com/demo.jpg",
         status_code=200,
         headers={"content-type": "image/webp"},
-        chunks=[b"webp"],
+        chunks=[_SAMPLE_WEBP],
     )
     resp = client.get(
         "/api/image-proxy",
         params={"url": "https://sns-webpic-qc.xhscdn.com/demo.jpg"},
     )
     assert resp.status_code == 200
-    assert resp.content == b"webp"
+    assert resp.content == _SAMPLE_WEBP
 
 
 @pytest.mark.parametrize(
@@ -351,7 +379,7 @@ async def test_api_proxy_and_refresh_prefetch_share_app_coordinator(
     async def fake_fetch(url: str, *, priority: str = "foreground") -> ImageFetchResult:
         calls.append(("fetch", url))
         assert priority == "foreground"
-        return ImageFetchResult(b"api", "image/jpeg", cache_hit=False, stored=True)
+        return ImageFetchResult(_SAMPLE_JPEG, "image/jpeg", cache_hit=False, stored=True)
 
     async def fake_prefetch(url: str) -> bool:
         calls.append(("prefetch", url))

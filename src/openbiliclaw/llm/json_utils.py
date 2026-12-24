@@ -114,7 +114,7 @@ def extract_llm_json_list(
     direct = _coerce_candidate_list(
         parsed,
         wrapper_keys=keys,
-        allow_singleton=allow_singleton,
+        allow_singleton=False,
         item_predicate=item_predicate,
     )
     if direct is not None:
@@ -124,7 +124,7 @@ def extract_llm_json_list(
         candidate = _coerce_candidate_list(
             parse_llm_json_tolerant(snippet),
             wrapper_keys=keys,
-            allow_singleton=allow_singleton,
+            allow_singleton=False,
             item_predicate=item_predicate,
         )
         if candidate is not None:
@@ -135,6 +135,14 @@ def extract_llm_json_list(
         return jsonl_candidate
 
     if allow_singleton:
+        singleton = _coerce_candidate_list(
+            parsed,
+            wrapper_keys=keys,
+            allow_singleton=True,
+            item_predicate=item_predicate,
+        )
+        if singleton is not None:
+            return singleton
         for snippet in reversed(_extract_json_object_snippets(content)):
             candidate = _coerce_candidate_list(
                 parse_llm_json_tolerant(snippet),

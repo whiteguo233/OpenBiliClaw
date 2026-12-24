@@ -8134,11 +8134,21 @@ def create_app(
                 host,
                 cache_id,
             )
-        proxy_data, proxy_content_type = await asyncio.to_thread(
-            render_cover_for_display,
-            result.data,
-            result.content_type,
-        )
+        try:
+            proxy_data, proxy_content_type = await asyncio.to_thread(
+                render_cover_for_display,
+                result.data,
+                result.content_type,
+            )
+        except CoverFetchError as exc:
+            host, cache_id = image_log_identity(url)
+            logger.debug(
+                "image-proxy RENDER FAIL status=%d host=%s cache=%s",
+                exc.status_code,
+                host,
+                cache_id,
+            )
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
         safe_media_type = _validate_proxy_image_media_type(proxy_content_type)
         return Response(
             content=proxy_data,
