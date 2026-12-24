@@ -322,14 +322,26 @@ export function createSavedSyncTaskTracker(options = {}) {
       delay ?? (isVisible() ? visibleDelayMs : hiddenDelayMs),
     );
   };
+function isTerminalSavedSyncClientError(error) {
+  const status = Number(error?.status ?? error?.response?.status);
+  if (Number.isFinite(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) {
+    return true;
+  }
+  const message = String(error?.message || "");
+  const match = /\b(40[0-79]|4[1-9]\d)\b/.exec(message);
+  return Boolean(match && Number(match[1]) !== 408 && Number(match[1]) !== 429);
+}
+
   const tick = async (entry) => {
     if (!active.has(entry.taskId) || entry.polling) return;
     entry.polling = true;
+    let shouldRequeue = true;
     try {
       const next = await poll(entry.taskId);
       if (!active.has(entry.taskId)) return;
       if (next && typeof next === "object") entry.task = sanitizeSavedSyncTask(next);
       if (terminal(entry.task)) {
+        shouldRequeue = false;
         active.delete(entry.taskId);
         entry.callbacks.onTerminal?.(entry.task);
         return;
@@ -342,10 +354,16 @@ export function createSavedSyncTaskTracker(options = {}) {
     } catch (error) {
       if (!active.has(entry.taskId)) return;
       entry.callbacks.onPollError?.(error, entry.task);
+      if (isTerminalSavedSyncClientError(error)) {
+        shouldRequeue = false;
+        active.delete(entry.taskId);
+        entry.callbacks.onAbandon?.(error, entry.task);
+        return;
+      }
     } finally {
       entry.polling = false;
     }
-    queue(entry);
+    if (shouldRequeue) queue(entry);
   };
   const api = {
     has(taskId) { return active.has(safeSyncText(taskId, 64)); },
@@ -440,6 +458,11 @@ export function createSavedTaskCoordinator(options = {}) {
         callbacks.onPollError?.(error, progressTask);
         options.onPollError?.(error, progressTask);
       },
+      onAbandon(error, progressTask) {
+        release(taskId);
+        callbacks.onAbandon?.(error, progressTask);
+        options.onAbandon?.(error, progressTask);
+      },
     });
   };
   return {
@@ -466,10 +489,8 @@ export function createSavedTaskCoordinator(options = {}) {
           .then((task) => track(task, itemKeys, callbacks))
           .catch((error) => {
             if (disposed) return;
-            track({
-              task_id: taskId,
-              items: itemKeys.map((item_key) => ({ item_key, status: "syncing" })),
-            }, itemKeys, callbacks);
+            // Never forge a synthetic "syncing" task that locks buttons or loops on 4xx.
+            release(taskId);
             callbacks.onPollError?.(error);
           })
           .finally(() => recovering.delete(taskId));

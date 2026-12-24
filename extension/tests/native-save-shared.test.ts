@@ -155,7 +155,28 @@ test("native save result sanitizer emits only backend allow-listed status and co
 test("native save content runtime allows the matching hostname and executes once per task ID", async () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
   const originalLocation = (globalThis as { location?: unknown }).location;
-  const listeners: Array<(message: unknown) => unknown> = [];
+  type MessageListener = (
+    message: unknown,
+    sender: unknown,
+    sendResponse: (response?: unknown) => void,
+  ) => boolean;
+  const invokeListener = (
+    listener: MessageListener,
+    message: unknown,
+  ): { ret: boolean; response: Promise<unknown>; syncResponse: { called: boolean; value: unknown } } => {
+    const syncResponse: { called: boolean; value: unknown } = { called: false, value: undefined };
+    let resolveResponse!: (value: unknown) => void;
+    const response = new Promise<unknown>((resolve) => { resolveResponse = resolve; });
+    const ret = listener(message, {}, (value?: unknown) => {
+      syncResponse.called = true;
+      syncResponse.value = value;
+      resolveResponse(value);
+    });
+    assert.equal(typeof ret, "boolean", "onMessage listener must return synchronous boolean");
+    if (!ret && !syncResponse.called) resolveResponse(undefined);
+    return { ret, response, syncResponse };
+  };
+  const listeners: MessageListener[] = [];
   const emitted: unknown[] = [];
   (globalThis as { location?: unknown }).location = {
     hostname: "www.reddit.com",
@@ -163,7 +184,7 @@ test("native save content runtime allows the matching hostname and executes once
   };
   (globalThis as { chrome?: unknown }).chrome = {
     runtime: {
-      onMessage: { addListener: (listener: (message: unknown) => unknown) => listeners.push(listener) },
+      onMessage: { addListener: (listener: MessageListener) => listeners.push(listener) },
       sendMessage: async (message: unknown) => emitted.push(message),
     },
   };
@@ -174,9 +195,18 @@ test("native save content runtime allows the matching hostname and executes once
       executions += 1;
       return { status: "synced" };
     });
+    // Non-matching message returns synchronous false and does not call sendResponse.
+    const unrelated = invokeListener(listeners[0], { type: "OTHER_MESSAGE" });
+    assert.equal(unrelated.ret, false);
+    assert.equal(unrelated.syncResponse.called, false);
+
     const execute = { type: "NATIVE_SAVE_EXECUTE", task: validTask };
-    assert.equal(await listeners[0](execute), true);
-    assert.equal(await listeners[0](execute), true);
+    const first = invokeListener(listeners[0], execute);
+    assert.equal(first.ret, true);
+    assert.equal(await first.response, true);
+    const second = invokeListener(listeners[0], execute);
+    assert.equal(second.ret, true);
+    assert.equal(await second.response, true);
     assert.equal(executions, 1);
     const expected = {
       type: "NATIVE_SAVE_RESULT",
@@ -191,8 +221,10 @@ test("native save content runtime allows the matching hostname and executes once
     };
     assert.equal(typeof expected.document_instance_id, "string");
     assert.deepEqual(emitted, [expected, expected]);
-    const ready = await listeners[0]({ type: "NATIVE_SAVE_READY", platform: "reddit" });
-    assert.deepEqual(ready, {
+    const ready = invokeListener(listeners[0], { type: "NATIVE_SAVE_READY", platform: "reddit" });
+    assert.equal(ready.ret, false);
+    assert.equal(ready.syncResponse.called, true);
+    assert.deepEqual(ready.syncResponse.value, {
       ready: true,
       document_instance_id: expected.document_instance_id,
     });
@@ -205,12 +237,17 @@ test("native save content runtime allows the matching hostname and executes once
 test("native save content runtime shares one in-flight outcome across duplicate executes", async () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
   const originalLocation = (globalThis as { location?: unknown }).location;
-  const listeners: Array<(message: unknown) => Promise<boolean>> = [];
+  type MessageListener = (
+    message: unknown,
+    sender: unknown,
+    sendResponse: (response?: unknown) => void,
+  ) => boolean;
+  const listeners: MessageListener[] = [];
   const emitted: unknown[] = [];
   (globalThis as { location?: unknown }).location = { hostname: "www.reddit.com", href: validTask.content_url };
   (globalThis as { chrome?: unknown }).chrome = {
     runtime: {
-      onMessage: { addListener: (listener: (message: unknown) => Promise<boolean>) => listeners.push(listener) },
+      onMessage: { addListener: (listener: MessageListener) => listeners.push(listener) },
       sendMessage: async (message: unknown) => emitted.push(message),
     },
   };
@@ -224,8 +261,12 @@ test("native save content runtime shares one in-flight outcome across duplicate 
       return executorResult;
     });
     const execute = { type: "NATIVE_SAVE_EXECUTE", task: validTask };
-    const first = listeners[0](execute);
-    const duplicate = listeners[0](execute);
+    const first = new Promise<unknown>((resolve) => {
+      assert.equal(listeners[0](execute, {}, resolve), true);
+    });
+    const duplicate = new Promise<unknown>((resolve) => {
+      assert.equal(listeners[0](execute, {}, resolve), true);
+    });
     resolveExecutor({ status: "synced" });
     assert.deepEqual(await Promise.all([first, duplicate]), [true, true]);
     assert.equal(executions, 1);
@@ -240,7 +281,12 @@ test("native save content runtime shares one in-flight outcome across duplicate 
 test("native save content runtime routes persisted confirmation to a read-only verifier", async () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
   const originalLocation = (globalThis as { location?: unknown }).location;
-  const listeners: Array<(message: unknown) => Promise<boolean>> = [];
+  type MessageListener = (
+    message: unknown,
+    sender: unknown,
+    sendResponse: (response?: unknown) => void,
+  ) => boolean;
+  const listeners: MessageListener[] = [];
   const emitted: unknown[] = [];
   (globalThis as { location?: unknown }).location = {
     hostname: "www.reddit.com",
@@ -248,7 +294,7 @@ test("native save content runtime routes persisted confirmation to a read-only v
   };
   (globalThis as { chrome?: unknown }).chrome = {
     runtime: {
-      onMessage: { addListener: (listener: (message: unknown) => Promise<boolean>) => listeners.push(listener) },
+      onMessage: { addListener: (listener: MessageListener) => listeners.push(listener) },
       sendMessage: async (message: unknown) => emitted.push(message),
     },
   };
@@ -263,20 +309,25 @@ test("native save content runtime routes persisted confirmation to a read-only v
       async () => { mutations += 1; return { status: "synced" }; },
       async () => { verifications += 1; return { status: "already_synced" }; },
     );
-    assert.equal(await listeners[0]({
-      type: "NATIVE_SAVE_EXECUTE",
-      task: validTask,
-      execution_id: "verification-phase-1",
-      verification_only: true,
-    }), true);
+    const verified = await new Promise<unknown>((resolve) => {
+      assert.equal(listeners[0]({
+        type: "NATIVE_SAVE_EXECUTE",
+        task: validTask,
+        execution_id: "verification-phase-1",
+        verification_only: true,
+      }, {}, resolve), true);
+    });
+    assert.equal(verified, true);
     assert.equal(mutations, 0);
     assert.equal(verifications, 1);
     assert.equal((emitted[0] as { status?: unknown }).status, "already_synced");
-    assert.equal(await listeners[0]({
+    let invalidResponded = false;
+    assert.equal(listeners[0]({
       type: "NATIVE_SAVE_EXECUTE",
       task: validTask,
       verification_only: "yes",
-    }), false);
+    }, {}, () => { invalidResponded = true; }), false);
+    assert.equal(invalidResponded, false);
   } finally {
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
     (globalThis as { location?: unknown }).location = originalLocation;
@@ -286,11 +337,16 @@ test("native save content runtime routes persisted confirmation to a read-only v
 test("native save content runtime evicts the oldest completed outcome after 256 task IDs", async () => {
   const originalChrome = (globalThis as { chrome?: unknown }).chrome;
   const originalLocation = (globalThis as { location?: unknown }).location;
-  const listeners: Array<(message: unknown) => Promise<boolean>> = [];
+  type MessageListener = (
+    message: unknown,
+    sender: unknown,
+    sendResponse: (response?: unknown) => void,
+  ) => boolean;
+  const listeners: MessageListener[] = [];
   (globalThis as { location?: unknown }).location = { hostname: "www.reddit.com", href: validTask.content_url };
   (globalThis as { chrome?: unknown }).chrome = {
     runtime: {
-      onMessage: { addListener: (listener: (message: unknown) => Promise<boolean>) => listeners.push(listener) },
+      onMessage: { addListener: (listener: MessageListener) => listeners.push(listener) },
       sendMessage: async () => {},
     },
   };
@@ -306,9 +362,13 @@ test("native save content runtime evicts the oldest completed outcome after 256 
       id: `123e4567-e89b-42d3-a456-${index.toString(16).padStart(12, "0")}`,
     });
     for (let index = 0; index < 257; index += 1) {
-      await listeners[0]({ type: "NATIVE_SAVE_EXECUTE", task: taskAt(index) });
+      await new Promise<unknown>((resolve) => {
+        assert.equal(listeners[0]({ type: "NATIVE_SAVE_EXECUTE", task: taskAt(index) }, {}, resolve), true);
+      });
     }
-    await listeners[0]({ type: "NATIVE_SAVE_EXECUTE", task: taskAt(0) });
+    await new Promise<unknown>((resolve) => {
+      assert.equal(listeners[0]({ type: "NATIVE_SAVE_EXECUTE", task: taskAt(0) }, {}, resolve), true);
+    });
     assert.equal(executions, 258);
   } finally {
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
@@ -346,16 +406,14 @@ test("native save docs identify seven executors and current Zhihu target semanti
   assert.doesNotMatch(savedSyncModule, /扩展 executor 尚未实现/);
 });
 
-test("README prose reports all six extension platforms and current Zhihu global favorite", () => {
+test("README prose reports local-first saves with 7-platform native sync", () => {
   const readme = readFileSync(resolve("../README.md"), "utf8");
   const readmeEn = readFileSync(resolve("../README_EN.md"), "utf8");
-  assert.match(readme, /Reddit\/X、YouTube、小红书、抖音与知乎原生保存 executor 已 6\/6 接入.*fixture.*知乎.*全局.*知乎收藏/);
   assert.doesNotMatch(readme, /扩展只负责同步 x\.com cookie \+ 捕获互动/);
-  assert.match(readmeEn, /Reddit\/X, YouTube, Xiaohongshu, Douyin, and Zhihu native-save executors are wired 6\/6.*fixture-tested.*Zhihu.*global.*知乎收藏/i);
   assert.doesNotMatch(readmeEn, /extension only syncs the x\.com cookie and captures engagement/i);
 
   const coreFeatures = readme.match(/## ✨ 核心特性([\s\S]*?)\n## /)?.[1] ?? "";
   const keyFeatures = readmeEn.match(/## ✨ Key Features([\s\S]*?)\n## /)?.[1] ?? "";
-  assert.match(coreFeatures, /2026-07-14.*七平台.*synced\/already_synced/);
-  assert.match(keyFeatures, /2026-07-14.*seven platforms.*synced\/already_synced/i);
+  assert.match(coreFeatures, /本地 SQLite.*自动同步默认关闭.*7 个平台/);
+  assert.match(keyFeatures, /SQLite first.*auto-sync is off by default.*Bilibili \+ 6 platforms/i);
 });

@@ -27,6 +27,7 @@
  */
 
 const POST_MESSAGE_SOURCE = "obc-xhs-state";
+export const XHS_STATE_REPLAY_REQUEST = "obc-xhs-state-replay-request";
 
 // Vue 3 reactive trees mark refs with __v_isRef and stash the underlying
 // value in _rawValue / _value. Vue's reactivity machinery also creates
@@ -147,57 +148,69 @@ function buildMinimalSnapshot(rawState: unknown): Record<string, unknown> | null
   return Object.keys(userOut).length > 0 ? { user: userOut } : null;
 }
 
-function approximateByteSize(value: unknown): number {
-  try {
-    return JSON.stringify(value).length;
-  } catch {
-    return Number.POSITIVE_INFINITY;
-  }
+let lastSnapshotJson = "";
+let lastSnapshot: Record<string, unknown> | null = null;
+
+function bridgeTargetOrigin(): string {
+  const origin = window.location?.origin;
+  return origin && origin !== "null" ? origin : "*";
 }
 
-let lastSnapshotJson = "";
-
-function emitOnce(): void {
-  const win = window as Window & { __INITIAL_STATE__?: unknown };
-  const raw = win.__INITIAL_STATE__;
-  if (!raw) return;
-
-  let snapshot = buildStateSnapshot(raw);
-  if (snapshot === null) return;
-
-  // Size-cap the payload — fall back to minimal subset on overrun.
-  if (approximateByteSize(snapshot) > MAX_SNAPSHOT_BYTES) {
-    const minimal = buildMinimalSnapshot(raw);
-    if (minimal === null) return;
-    snapshot = minimal;
-  }
-
-  // Skip re-emit when nothing changed (popstate fires twice / SPA route
-  // updates that don't affect the user subtree don't need to re-post).
-  const json = JSON.stringify(snapshot);
-  if (json === lastSnapshotJson) return;
-  lastSnapshotJson = json;
-
+function postSnapshot(snapshot: Record<string, unknown>): void {
   try {
     window.postMessage(
       { source: POST_MESSAGE_SOURCE, state: snapshot },
-      "*",
+      bridgeTargetOrigin(),
     );
   } catch {
     // structuredClone failure (rare after our own clone above) — swallow.
   }
 }
 
+function emitOnce(force = false): boolean {
+  const win = window as Window & { __INITIAL_STATE__?: unknown };
+  const raw = win.__INITIAL_STATE__;
+  if (!raw) return false;
+
+  let snapshot = buildStateSnapshot(raw);
+  if (snapshot === null) return false;
+
+  let json: string;
+  try {
+    json = JSON.stringify(snapshot);
+  } catch {
+    json = "";
+  }
+  // Size-cap the payload — fall back to minimal subset on overrun.
+  if (!json || json.length > MAX_SNAPSHOT_BYTES) {
+    const minimal = buildMinimalSnapshot(raw);
+    if (minimal === null) return false;
+    snapshot = minimal;
+    try {
+      json = JSON.stringify(snapshot);
+    } catch {
+      return false;
+    }
+  }
+
+  // Skip re-emit when nothing changed unless an explicit replay was requested.
+  if (!force && json === lastSnapshotJson) return true;
+  lastSnapshotJson = json;
+  lastSnapshot = snapshot;
+
+  postSnapshot(snapshot);
+  return true;
+}
+
 // Poll early because XHS assigns __INITIAL_STATE__ after the Vue app
 // mounts, which can be several hundred ms after document_start. After
 // the first successful emit the polling stops; subsequent state changes
-// fire via popstate / visibilitychange.
+// fire via popstate / visibilitychange / throttled click / replay request.
 function startPolling(): void {
   let attempts = 0;
   const tick = (): void => {
     attempts += 1;
-    emitOnce();
-    if (attempts >= 60) return; // 60 * 250ms = 15s budget
+    if (emitOnce() || attempts >= 60) return; // stop on first emit or 15s budget
     window.setTimeout(tick, 250);
   };
   tick();
@@ -247,7 +260,10 @@ function readNoteTimeFromWindow(target: Window, noteId: string): number | undefi
 
 function isAllowedNoteUrl(rawUrl: string): boolean {
   try {
-    return new URL(rawUrl, location.origin).hostname.endsWith("xiaohongshu.com");
+    const parsed = new URL(rawUrl, location.origin);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com");
   } catch {
     return false;
   }
@@ -266,7 +282,7 @@ function answerNoteTimeRequest(data: NoteTimeRequest): void {
           note_id: noteId,
           published_at: publishedAt,
         },
-        "*",
+        bridgeTargetOrigin(),
       );
     } catch {
       // postMessage is best effort.
@@ -312,18 +328,39 @@ function answerNoteTimeRequest(data: NoteTimeRequest): void {
 
 if (typeof window !== "undefined") {
   startPolling();
-  window.addEventListener("popstate", emitOnce);
+  window.addEventListener("popstate", () => { emitOnce(); });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") emitOnce();
   });
-  // Re-emit on user interaction so SPA route changes that don't fire
-  // popstate (Vue Router push) still bring the snapshot up to date.
-  // Throttled in emitOnce by lastSnapshotJson check.
-  window.addEventListener("click", emitOnce, { passive: true });
+  // Throttled click re-emit so SPA route changes that don't fire popstate
+  // bring the snapshot up to date without serializing on every single click.
+  let clickEmitTimer: number | null = null;
+  window.addEventListener(
+    "click",
+    () => {
+      if (clickEmitTimer !== null) return;
+      clickEmitTimer = window.setTimeout(() => {
+        clickEmitTimer = null;
+        emitOnce();
+      }, 300);
+    },
+    { passive: true },
+  );
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
-    const data = event.data as NoteTimeRequest | null;
-    if (!data || data.source !== NOTE_TIME_REQUEST_SOURCE) return;
+    const expectedOrigin = window.location?.origin;
+    if (expectedOrigin && expectedOrigin !== "null" && event.origin !== expectedOrigin) return;
+    const data = event.data as (NoteTimeRequest & { source?: string }) | null;
+    if (!data) return;
+    if (data.source === XHS_STATE_REPLAY_REQUEST) {
+      if (lastSnapshot !== null) {
+        postSnapshot(lastSnapshot);
+      } else {
+        emitOnce(true);
+      }
+      return;
+    }
+    if (data.source !== NOTE_TIME_REQUEST_SOURCE) return;
     answerNoteTimeRequest(data);
   });
 

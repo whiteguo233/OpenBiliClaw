@@ -121,9 +121,10 @@ test("dy task native_save union and dispatcher close through the exact authentic
   assert.deepEqual(calls, [[nativeTask, "dy"], result]);
 
   const requests: unknown[] = [];
-  await postDyNativeSaveResult(result, {
+  const controller = new AbortController();
+  await postDyNativeSaveResult(result, controller.signal, {
     resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
-    fetch: async (input, init) => { requests.push([input, init]); },
+    fetch: async (input, init) => { requests.push([input, init]); return { ok: true, status: 200 }; },
   });
   assert.deepEqual(requests, [[
     "http://127.0.0.1:8420/api/sources/dy/task-result",
@@ -131,8 +132,16 @@ test("dy task native_save union and dispatcher close through the exact authentic
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(result),
+      signal: controller.signal,
     },
   ]]);
+  await assert.rejects(
+    postDyNativeSaveResult(result, controller.signal, {
+      resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
+      fetch: async () => ({ ok: false, status: 500 }),
+    }),
+    /not acknowledged/,
+  );
 });
 
 test("buildDyTaskUrl routes bootstrap_profile to the douyin home", () => {

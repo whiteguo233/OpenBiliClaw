@@ -53,6 +53,10 @@ const PAGE_SCRIPTS_BY_HOST: Array<{ hostSuffixes: string[]; scripts: string[] }>
     scripts: ["main/dy-fetch-tap.js"],
   },
   {
+    hostSuffixes: ["instagram.com"],
+    scripts: ["main/instagram-response-tap.js"],
+  },
+  {
     hostSuffixes: ["x.com", "twitter.com"],
     scripts: ["main/x-graphql-tap.js"],
   },

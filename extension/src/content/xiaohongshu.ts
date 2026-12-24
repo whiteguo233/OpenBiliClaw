@@ -73,24 +73,34 @@ interface TokenPair {
 const tokenBuffer = new Map<string, string>();
 let tokenFlushTimer: number | null = null;
 
-function flushTokensNow(): void {
+function flushTokensNow(drainAll = false): void {
   if (tokenFlushTimer !== null) {
     window.clearTimeout(tokenFlushTimer);
     tokenFlushTimer = null;
   }
-  if (tokenBuffer.size === 0) return;
-  const pairs: TokenPair[] = [];
-  for (const [note_id, xsec_token] of tokenBuffer) {
-    pairs.push({ note_id, xsec_token });
-    if (pairs.length >= TOKEN_BATCH_MAX) break;
+  while (tokenBuffer.size > 0) {
+    const pairs: TokenPair[] = [];
+    for (const [note_id, xsec_token] of tokenBuffer) {
+      pairs.push({ note_id, xsec_token });
+      if (pairs.length >= TOKEN_BATCH_MAX) break;
+    }
+    for (const { note_id } of pairs) tokenBuffer.delete(note_id);
+    try {
+      chrome.runtime.sendMessage({ action: "XHS_TOKENS_OBSERVED", data: { pairs } });
+    } catch {
+      // Extension context may be invalidated during navigation; stop draining.
+      break;
+    }
+    if (!drainAll) {
+      if (tokenBuffer.size > 0) scheduleTokenFlush();
+      break;
+    }
   }
-  for (const { note_id } of pairs) tokenBuffer.delete(note_id);
-  chrome.runtime.sendMessage({ action: "XHS_TOKENS_OBSERVED", data: { pairs } });
 }
 
 function scheduleTokenFlush(): void {
   if (tokenFlushTimer !== null) window.clearTimeout(tokenFlushTimer);
-  tokenFlushTimer = window.setTimeout(flushTokensNow, TOKEN_FLUSH_DEBOUNCE_MS);
+  tokenFlushTimer = window.setTimeout(() => flushTokensNow(false), TOKEN_FLUSH_DEBOUNCE_MS);
 }
 
 window.addEventListener("message", (event) => {
@@ -145,10 +155,10 @@ window.addEventListener("message", (event) => {
 // task-executor tearing down the tab), flush any buffered tokens
 // synchronously. Without this, task-executor tabs lose every token
 // they collected because the debounced flush never fires in time.
-window.addEventListener("pagehide", flushTokensNow);
-window.addEventListener("beforeunload", flushTokensNow);
+window.addEventListener("pagehide", () => flushTokensNow(true));
+window.addEventListener("beforeunload", () => flushTokensNow(true));
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") flushTokensNow();
+  if (document.visibilityState === "hidden") flushTokensNow(true);
 });
 
 const PASSIVE_SCROLL_DEBOUNCE_MS = 500;

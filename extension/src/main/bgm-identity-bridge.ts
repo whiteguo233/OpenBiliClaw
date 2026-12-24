@@ -16,6 +16,7 @@
  */
 
 export const BGM_IDENTITY_MESSAGE_SOURCE = "obc-bgm-identity";
+export const BGM_IDENTITY_REPLAY_REQUEST = "obc-bgm-identity-replay-request";
 
 /** Parse a CHOBITS_UID-shaped value into a positive uid, or 0. */
 export function parseChobitsUid(value: unknown): number {
@@ -31,18 +32,28 @@ export function parseChobitsUid(value: unknown): number {
 
 let lastPostedUid = 0;
 
-function emitOnce(): void {
+function targetOrigin(): string {
+  const origin = window.location?.origin;
+  return origin && origin !== "null" ? origin : "*";
+}
+
+function postUid(uid: number): void {
+  try {
+    window.postMessage({ source: BGM_IDENTITY_MESSAGE_SOURCE, uid }, targetOrigin());
+  } catch {
+    // postMessage of a plain number payload should never throw; swallow.
+  }
+}
+
+function emitOnce(force = false): void {
   const win = window as Window & { CHOBITS_UID?: unknown };
   const uid = parseChobitsUid(win.CHOBITS_UID);
   // Only report a logged-in uid: a 0 must never overwrite a previously
   // known identity in the backend, and posting it adds nothing.
-  if (uid <= 0 || uid === lastPostedUid) return;
+  if (uid <= 0) return;
+  if (!force && uid === lastPostedUid) return;
   lastPostedUid = uid;
-  try {
-    window.postMessage({ source: BGM_IDENTITY_MESSAGE_SOURCE, uid }, "*");
-  } catch {
-    // postMessage of a plain number payload should never throw; swallow.
-  }
+  postUid(uid);
 }
 
 // Bangumi sets CHOBITS_UID in an inline <head> script, so it is present
@@ -60,4 +71,16 @@ function startPolling(): void {
 
 if (typeof window !== "undefined") {
   startPolling();
+  window.addEventListener("message", (event: MessageEvent) => {
+    if (event.source !== window) return;
+    const expectedOrigin = window.location?.origin;
+    if (expectedOrigin && expectedOrigin !== "null" && event.origin !== expectedOrigin) return;
+    const data = event.data as { source?: unknown } | null;
+    if (!data || data.source !== BGM_IDENTITY_REPLAY_REQUEST) return;
+    if (lastPostedUid > 0) {
+      postUid(lastPostedUid);
+    } else {
+      emitOnce(true);
+    }
+  });
 }

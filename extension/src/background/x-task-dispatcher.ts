@@ -1,6 +1,7 @@
 import { apiUrl } from "../shared/backend-endpoint.ts";
 import { authenticatedFetch } from "../shared/auth.ts";
 import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "../shared/native-save.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
@@ -22,15 +23,15 @@ async function fetchNextTask(): Promise<NativeSaveTask | null> {
   }
 }
 
-async function postTaskResult(result: NativeSaveResult): Promise<void> {
-  try {
-    await authenticatedFetch(await apiUrl("/sources/x/task-result"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(result),
-    });
-  } catch {
-    // Backend transient unavailability should not crash the service worker.
+async function postTaskResult(result: NativeSaveResult, signal?: AbortSignal): Promise<void> {
+  const response = await authenticatedFetch(await apiUrl("/sources/x/task-result"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(result),
+    signal,
+  });
+  if (response.ok !== true) {
+    throw new Error(`X native-save result was not acknowledged (HTTP ${response.status})`);
   }
 }
 
@@ -51,8 +52,7 @@ async function pollNextTask(): Promise<void> {
 }
 
 export function startXTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000 });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleXTaskAlarm(alarmName: string): Promise<void> {

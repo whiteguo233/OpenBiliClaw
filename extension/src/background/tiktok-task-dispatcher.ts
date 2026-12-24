@@ -49,6 +49,7 @@ import {
   ensureNativeSaveTaskRecovery,
   runNativeSaveTask,
 } from "./native-save-task-runner.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 
 const TIKTOK_TASK_MARKER = "openbiliclaw_tiktok_task";
@@ -932,19 +933,30 @@ const TIKTOK_NATIVE_SAVE_RESULT_TRANSPORT: TiktokNativeSaveResultTransport = {
 
 export async function postTiktokNativeSaveResult(
   result: NativeSaveResult,
+  signal?: AbortSignal,
   transport: TiktokNativeSaveResultTransport = TIKTOK_NATIVE_SAVE_RESULT_TRANSPORT,
 ): Promise<void> {
-  // Shared runner sees a real ACK/error; an HTTP failure is never success.
-  await postTiktokTaskResult(result, { ...transport, sleep: delay });
+  // Shared runner owns retry & abort budget; throw on any non-2xx response.
+  const response = await transport.fetch(await transport.resolveUrl("/sources/tiktok/task-result"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(result),
+    signal,
+  });
+  if (response?.ok !== true) {
+    throw new Error(
+      `TikTok native-save result was not acknowledged (HTTP ${response?.status ?? "unknown"})`,
+    );
+  }
 }
 
 export interface TiktokNativeSaveDispatchDependencies {
   run: (
     task: NativeSaveTask,
     platformSlug: "tiktok",
-    postResult: (result: NativeSaveResult) => Promise<void>,
+    postResult: (result: NativeSaveResult, signal?: AbortSignal) => Promise<void>,
   ) => Promise<void>;
-  postResult: (result: NativeSaveResult) => Promise<void>;
+  postResult: (result: NativeSaveResult, signal?: AbortSignal) => Promise<void>;
 }
 
 /** Behavior seam used by executeTask and tests to keep native-result closure explicit. */
@@ -1250,10 +1262,7 @@ export function pollTiktokTaskOnce(
  * second listener here.
  */
 export function startTiktokTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, {
-    periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000,
-  });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleTiktokTaskAlarm(alarmName: string): void {

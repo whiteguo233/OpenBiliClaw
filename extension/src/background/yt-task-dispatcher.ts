@@ -23,39 +23,11 @@ import { authenticatedFetch } from "../shared/auth.ts";
 import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "../shared/native-save.ts";
 import { withTaskTabMarker } from "../shared/task-tab.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
+import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 
 const YT_TASK_MARKER = "openbiliclaw_yt_task";
-
-// Cross-source mutex — same field as xhs/dy dispatchers so all three
-// cooperate on a single long-running task slot.
-const _MUTEX_STALE_MS = 6 * 60 * 1000;
-function tryAcquireDispatcherMutex(label: string): boolean {
-  const g = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (g.__OBC_DISPATCHER_MUTEX_HOLDER__) {
-    if (Date.now() - (g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ ?? 0) > _MUTEX_STALE_MS) {
-      g.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    } else {
-      return false;
-    }
-  }
-  g.__OBC_DISPATCHER_MUTEX_HOLDER__ = label;
-  g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = Date.now();
-  return true;
-}
-function releaseDispatcherMutex(label: string): void {
-  const g = globalThis as unknown as {
-    __OBC_DISPATCHER_MUTEX_HOLDER__?: string;
-    __OBC_DISPATCHER_MUTEX_HELD_SINCE__?: number;
-  };
-  if (g.__OBC_DISPATCHER_MUTEX_HOLDER__ === label) {
-    g.__OBC_DISPATCHER_MUTEX_HOLDER__ = undefined;
-    g.__OBC_DISPATCHER_MUTEX_HELD_SINCE__ = undefined;
-  }
-}
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const POLL_ALARM_NAME = "openbiliclaw-yt-task-poll";
@@ -399,12 +371,14 @@ function sendScopeExecuteMessage(): void {
   if (!progress || taskTabId === null) return;
   const scope = progress.scopes[progress.current_scope_idx];
   if (!scope) return;
+  const expectedTaskId = progress.task_id;
+  const expectedTabId = taskTabId;
 
   void chrome.tabs
-    .sendMessage(taskTabId, {
+    .sendMessage(expectedTabId, {
       action: "YT_SCOPE_EXECUTE",
       data: {
-        task_id: progress.task_id,
+        task_id: expectedTaskId,
         scope,
         max_items_per_scope: progress.max_items_per_scope,
         max_scroll_rounds: progress.max_scroll_rounds,
@@ -413,7 +387,7 @@ function sendScopeExecuteMessage(): void {
     .catch(() => {
       // Content script not ready or wrong URL — synthesise empty result.
       void handleYtScopeResult({
-        task_id: progress!.task_id,
+        task_id: expectedTaskId,
         scope,
         items: [],
         scope_count: 0,
@@ -427,9 +401,11 @@ function navigateToCurrentScope(): void {
   if (!progress || taskTabId === null) return;
   const scope = progress.scopes[progress.current_scope_idx];
   if (!scope) return;
+  const expectedTabId = taskTabId;
   const url = withTaskTabMarker(YT_SCOPE_URLS[scope], YT_TASK_MARKER);
-  chrome.tabs.update(taskTabId, { url }, () => {
-    onTabReady(taskTabId!, sendScopeExecuteMessage, { fallbackMs: 10_000 });
+  chrome.tabs.update(expectedTabId, { url }, () => {
+    if (taskTabId !== expectedTabId || !progress) return;
+    onTabReady(expectedTabId, sendScopeExecuteMessage, { fallbackMs: 10_000 });
   });
 }
 
@@ -437,19 +413,22 @@ function navigateToCurrentScope(): void {
 // Main task executor
 // ---------------------------------------------------------------------------
 
-export async function executeTask(task: YtTask): Promise<void> {
+export async function executeTask(
+  task: YtTask,
+  mutexAlreadyHeld: boolean = false,
+): Promise<boolean> {
   if (task.type === "native_save") {
-    if (taskInFlight) return;
+    if (taskInFlight) return false;
     taskInFlight = true;
     try {
       await runNativeSaveTask(task, "yt", postYtNativeSaveResult);
     } finally {
       taskInFlight = false;
     }
-    return;
+    return true;
   }
-  if (taskInFlight) return;
-  if (!tryAcquireDispatcherMutex("yt")) return;
+  if (taskInFlight) return false;
+  if (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("yt")) return false;
 
   taskInFlight = true;
   currentTask = task;
@@ -473,18 +452,19 @@ export async function executeTask(task: YtTask): Promise<void> {
   } catch {
     await postTaskResult({ task_id: task.id, status: "failed", error: "tab_create_failed" });
     cleanupTask();
-    return;
+    return true;
   }
 
   taskTabId = tab.id ?? null;
   if (taskTabId === null) {
     await postTaskResult({ task_id: task.id, status: "failed", error: "tab_id_unknown" });
     cleanupTask();
-    return;
+    return true;
   }
 
   await armTaskTimeout(task);
   onTabReady(taskTabId, sendScopeExecuteMessage, { fallbackMs: 12_000 });
+  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -547,13 +527,38 @@ async function recoverInterruptedYtTask(): Promise<void> {
   await settleYtTaskTimeout("service_worker_restart");
 }
 
+let pollInFlight: Promise<void> | null = null;
+
 async function pollNextTask(): Promise<void> {
-  await ensureNativeSaveTaskRecovery();
-  await recoverInterruptedYtTask();
-  if (taskInFlight) return;
-  const task = await fetchNextTask();
-  if (!task) return;
-  await executeTask(task);
+  if (pollInFlight) return pollInFlight;
+  const running = (async () => {
+    await ensureNativeSaveTaskRecovery();
+    await recoverInterruptedYtTask();
+    if (taskInFlight) return;
+    if (!tryAcquireDispatcherMutex("yt")) return;
+    let releaseOnExit = true;
+    try {
+      const task = await fetchNextTask();
+      if (!task) return;
+      if (task.type === "native_save") {
+        releaseDispatcherMutex("yt");
+        releaseOnExit = false;
+        await executeTask(task, false);
+        return;
+      }
+      const accepted = await executeTask(task, true);
+      if (accepted) {
+        releaseOnExit = false;
+      }
+    } finally {
+      if (releaseOnExit) releaseDispatcherMutex("yt");
+    }
+  })();
+  pollInFlight = running;
+  void running.finally(() => {
+    if (pollInFlight === running) pollInFlight = null;
+  });
+  return running;
 }
 
 function pollNextTaskBestEffort(): void {
@@ -563,8 +568,7 @@ function pollNextTaskBestEffort(): void {
 }
 
 export function startYtTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000 });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleYtTaskAlarm(alarmName: string): void {

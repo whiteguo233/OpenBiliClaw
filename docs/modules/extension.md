@@ -1,5 +1,15 @@
 # 浏览器插件模块
 
+## 2026 全面审计稳定性、跨端与契约修复（待发布）
+
+| 修复域 | 关键行为与约束 |
+|---|---|
+| Native-Save 与消息通道 | 统一 `postXhsNativeSaveResult` / `postDyNativeSaveResult` / `postTiktokNativeSaveResult`（及 X / Reddit 回调）为 `(result, signal?, transport?)` 并校验 `response.ok`、透传 `AbortSignal` 与对齐 2 参接口；`native-save/runtime.ts` 改为同步 `onMessage` 监听器，满足 Chrome MV3 与 Firefox/Safari 通道契约；`native-save-task-runner.ts` 延迟释放跨源互斥锁直至执行与重载校验全部结束。 |
+| 真实浏览器 SPA 路由与 MAIN-World Tap | `content/kernel.ts` 接入 `window.navigation` `navigate` 事件并配合 `service-worker.ts` 顶层 `tabs.onUpdated` 推送 `OBC_TAB_URL_CHANGED`，驱动 `handleUrlChange` 及时 flush `dwellTracker` 与重绑 `<video>`；`main/dy-fetch-tap.ts` 使用 `originalFetch.call(target, ...)` 修复严格模式 `Illegal invocation`、改为异步克隆不阻塞原站 `fetch`、避免主动采集自拦截、支持 XHR `responseType === "json"` 并校验 `scope` 白名单；`main/x-graphql-tap.ts` 校验 HTTP 2xx 与 GraphQL `errors`；`main/bgm-identity-bridge.ts` 与 `main/xhs-state-bridge.ts` 补齐 replay 握手；`content/xiaohongshu.ts` 循环排空全部 `xsec_token` 批次。 |
+| MV3 调度器与后台保活 | 12 平台调度器统一复用 `dispatcher-mutex.ts`（36m 租约）并采用 `pollInFlight` + 先抢锁再 `GET /next-task`；新增 `background/alarms.ts` 幂等创建周期 Alarm；`service-worker.ts` 顶层同步注册 `cookies.onChanged` 与 `tabs.onUpdated`、按平台隔离启动恢复链、WS `onclose` 比对实例引用并在鉴权失败时强制刷新会话、4xx 毒丸批次清出 `INFLIGHT_KEY`；`cookie-sync.ts` 全平台采用前导点安全域名匹配与 Safari 多 Store 探测；修复 `linuxdo` 有界恢复等待与 `finally` 哨兵清理、`v2ex` 恢复屏障、`instagram` `createTaskTab` 与 `TASK_TAB_MARKERS`、`xhs`/`dy` 空值防护及 `auth.ts` 5xx 会话保护。 |
+| Safari 完整性与构建门禁 | `manifest.safari.json` 与 `safari-page-injector.ts` 补齐 Instagram 注册；`build.mjs` 清理 `popup/shared` 后拷贝，且仅向扩展上下文（`background/`、`content/`、`popup/safari-compat.js`）注入 `safariCompatBanner` 而不再污染宿主 `main/*.js`；`verify-build-assets.mjs` 新增三端 manifest 平台一致性与 `popup.html` 静态引用校验；`tests/audit26-extension-fixes.test.ts` 新增静态守护禁止 `onMessage.addListener(async ...)`、未绑定 `originalFetch(` 与内联互斥锁。 |
+| Popup 契约与安全 | `popup-api.js` 透传 `reset_cognition`、`streamChatTurn` 鉴权并处理 `event: error`/提前 EOF、`normalizeSavedItemInput` 提供非空平台默认 `content_type`；`popup-helpers.js` `buildContentUrl` 强制 `http(s):` 白名单；`popup.js` 离线画像编辑补 `finally` 恢复控件并对任务摘要 `task_status` 防御转义；`popup-saved-sync.js` 4xx 停止轮询不伪造 `syncing`；`popup-stream.js` `connect()` 并发保护与全量异常兜底；`popup-device-auth.js` 共享刷新解耦单调用方 `signal` 并监听 `storage.onChanged`。 |
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |

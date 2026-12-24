@@ -150,12 +150,12 @@ type TaggedXhr = XMLHttpRequest & { __obcXhsUrl?: string };
  * import ``extractTokenPairs`` without triggering browser-only code.
  */
 function installSniffer(): void {
-  const originalFetch = window.fetch.bind(window);
+  const originalFetch = window.fetch;
   window.fetch = async function wrappedFetch(
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> {
-    const response = await originalFetch(input, init);
+    const response = await originalFetch.call(window, input, init);
     try {
       const url =
         typeof input === "string"

@@ -111,22 +111,30 @@ test("tiktok task native_save union closes through the exact authenticated resul
   const requests: Array<[string, RequestInit]> = [];
   const state = installChromeMock();
   try {
-  await postTiktokNativeSaveResult(result, {
-    resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
-    fetch: async (input, init) => { requests.push([input, init]); return { ok: true, status: 200 }; },
-  });
-  assert.ok(requests[0]?.[1].signal instanceof AbortSignal);
-  assert.deepEqual(requests.map(([url, init]) => {
-    const { signal: _signal, ...rest } = init;
-    return [url, rest];
-  }), [[
-    "http://127.0.0.1:8420/api/sources/tiktok/task-result",
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(result),
-    },
-  ]]);
+    const controller = new AbortController();
+    await postTiktokNativeSaveResult(result, controller.signal, {
+      resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
+      fetch: async (input, init) => { requests.push([input, init]); return { ok: true, status: 200 }; },
+    });
+    assert.equal(requests[0]?.[1].signal, controller.signal);
+    assert.deepEqual(requests.map(([url, init]) => {
+      const { signal: _signal, ...rest } = init;
+      return [url, rest];
+    }), [[
+      "http://127.0.0.1:8420/api/sources/tiktok/task-result",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(result),
+      },
+    ]]);
+    await assert.rejects(
+      postTiktokNativeSaveResult(result, controller.signal, {
+        resolveUrl: async (path) => `http://127.0.0.1:8420/api${path}`,
+        fetch: async () => ({ ok: false, status: 502 }),
+      }),
+      /not acknowledged/,
+    );
   } finally { state.restore(); }
 });
 

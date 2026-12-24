@@ -128,33 +128,50 @@ export function createRuntimeStreamClient({
     };
   }
 
+  let connectSeq = 0;
+
   function connect() {
     if (stopped || typeof WebSocketImpl !== "function") {
       return;
+    }
+    const mySeq = ++connectSeq;
+    if (socket) {
+      try {
+        socket.close?.();
+      } catch {
+        // Ignore close failure on stale socket.
+      }
+      socket = null;
     }
     if (backendUrl != null) {
       // Synchronous path preserves tests that drive the client with an
       // explicit backendUrl and a fake WebSocket constructor — they
       // expect socket creation on the same tick as connect().
-      attachSocket(new WebSocketImpl(createRuntimeStreamUrl(backendUrl)));
+      try {
+        attachSocket(new WebSocketImpl(createRuntimeStreamUrl(backendUrl)));
+      } catch {
+        scheduleReconnect();
+      }
       return;
     }
     void (async () => {
-      let resolved;
       try {
-        resolved = await resolveBackendUrl();
+        const resolved = await resolveBackendUrl();
+        if (stopped || mySeq !== connectSeq) return;
+        const token = await resolveSessionToken();
+        if (stopped || mySeq !== connectSeq) return;
+        attachSocket(new WebSocketImpl(createRuntimeStreamUrl(resolved, token)));
       } catch {
-        scheduleReconnect();
-        return;
+        if (!stopped && mySeq === connectSeq) {
+          scheduleReconnect();
+        }
       }
-      const token = await resolveSessionToken();
-      if (stopped) return;
-      attachSocket(new WebSocketImpl(createRuntimeStreamUrl(resolved, token)));
     })();
   }
 
   function disconnect() {
     stopped = true;
+    connectSeq += 1;
     statusGeneration += 1;
     pendingStatus = null;
     if (reconnectTimer != null) {

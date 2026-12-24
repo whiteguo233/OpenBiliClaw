@@ -173,14 +173,17 @@ test("popup saved identity canonicalizes Weibo aliases and exact host boundaries
   }).source_platform, "web");
 });
 
-test("save payload normalization does not force unknown text content to video", () => {
-  assert.equal(normalizeSavedItemInput({
+test("save payload normalization uses a non-empty platform default without forcing text to video", () => {
+  const twitterNormalized = normalizeSavedItemInput({
     item_key: "twitter:url:0123456789abcdef01234567",
     source_platform: "twitter",
     content_id: "",
     content_url: "https://x.com/openai/status/1900000000000000001",
     content_type: "",
-  }).content_type, "");
+  });
+  assert.equal(twitterNormalized.content_type, "tweet");
+  assert.notEqual(twitterNormalized.content_type, "");
+  assert.notEqual(twitterNormalized.content_type, "video");
   assert.equal(normalizeSavedItemInput({
     id: 77,
     bvid: "youtube:yt-1",

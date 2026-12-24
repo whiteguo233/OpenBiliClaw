@@ -15,6 +15,7 @@
  */
 
 const BGM_IDENTITY_MESSAGE_SOURCE = "obc-bgm-identity";
+const BGM_IDENTITY_REPLAY_REQUEST = "obc-bgm-identity-replay-request";
 
 // Own-user nav anchors — ONLY regions that exclusively render the logged-in
 // user's own links: the header identity badge (idBadgerNeue) and the classic
@@ -44,7 +45,14 @@ export function usernameFromProfileHref(href: string, baseUrl: string): string {
     return "";
   }
   const host = parsed.hostname.toLowerCase();
-  if (!host.endsWith("bgm.tv") && !host.endsWith("bangumi.tv")) return "";
+  if (
+    host !== "bgm.tv" &&
+    !host.endsWith(".bgm.tv") &&
+    host !== "bangumi.tv" &&
+    !host.endsWith(".bangumi.tv")
+  ) {
+    return "";
+  }
   const match = /^\/user\/([^/?#]+)/.exec(parsed.pathname);
   if (!match) return "";
   let segment = "";
@@ -118,9 +126,22 @@ function reportIdentity(uid: number): void {
 function installBridgeListener(): void {
   window.addEventListener("message", (event: MessageEvent) => {
     if (event.source !== window) return;
+    const expectedOrigin = window.location?.origin;
+    if (expectedOrigin && expectedOrigin !== "null" && event.origin !== expectedOrigin) return;
     const uid = uidFromBridgeMessage(event.data);
     if (uid > 0) reportIdentity(uid);
   });
+  // Request replay in case the MAIN-world bridge (especially on Safari
+  // document_start injection) already posted CHOBITS_UID before document_idle.
+  try {
+    const origin = window.location?.origin;
+    window.postMessage(
+      { source: BGM_IDENTITY_REPLAY_REQUEST },
+      origin && origin !== "null" ? origin : "*",
+    );
+  } catch {
+    // Best effort.
+  }
 }
 
 if (typeof window !== "undefined" && typeof chrome !== "undefined" && chrome.runtime?.id) {

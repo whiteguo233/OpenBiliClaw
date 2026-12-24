@@ -154,11 +154,10 @@ test("parseXMutation: reply CreateTweet carries the reply body text on success",
   assert.equal(out?.text, "great thread, thanks for sharing");
 });
 
-test("parseXMutation: reply body is dropped when the response carries GraphQL errors", () => {
-  // Invariant 7b: HTTP 2xx but a GraphQL business error means the reply did
-  // not actually post — the comment event still fires (existing timing) but
-  // the body text is NOT attached.
-  const out = parseXMutation({
+test("parseXMutation: returns null when response carries GraphQL errors or non-2xx HTTP status", () => {
+  // Invariant 7b: network/GraphQL error means the mutation did not succeed;
+  // do not fabricate engagement events from failed requests.
+  const gqlError = parseXMutation({
     url: "https://x.com/i/api/graphql/q/CreateTweet",
     requestBody: JSON.stringify({
       variables: {
@@ -167,10 +166,17 @@ test("parseXMutation: reply body is dropped when the response carries GraphQL er
       },
     }),
     responseBody: JSON.stringify({ errors: [{ message: "Rate limited" }] }),
+    responseStatus: 200,
   });
-  assert.equal(out?.type, "comment");
-  assert.equal(out?.tweet_id, "1790000000000000020");
-  assert.equal(out?.text, undefined);
+  assert.equal(gqlError, null);
+
+  const httpError = parseXMutation({
+    url: "https://x.com/i/api/graphql/q/FavoriteTweet",
+    requestBody: JSON.stringify({ variables: { tweet_id: "1790000000000000099" } }),
+    responseBody: JSON.stringify({ data: {} }),
+    responseStatus: 429,
+  });
+  assert.equal(httpError, null);
 });
 
 test("parseXMutation: reply with no tweet_text stays a bare comment (no regression)", () => {
