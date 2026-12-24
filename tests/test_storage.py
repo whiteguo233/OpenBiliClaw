@@ -2520,6 +2520,10 @@ class TestDatabase:
                 "UPDATE discovery_candidates SET style_key = ? WHERE candidate_key = ?",
                 ("lifestyle", "xhs:legacy-note"),
             )
+            # Simulate upgrading from a pre-current schema version so the
+            # schema_version-gated one-time backfill executes on initialize().
+            db.conn.execute("DELETE FROM schema_version")
+            db.conn.execute("INSERT INTO schema_version (version) VALUES (7)")
             db.conn.commit()
             db.close()
 
@@ -6727,22 +6731,34 @@ class TestDatabaseMaintenance:
         assert report.error == ""
 
     def test_create_database_backup_copies_db_and_wal(self, tmp_path: Path) -> None:
-        from openbiliclaw.storage.maintenance import create_database_backup
-
-        db_path = tmp_path / "openbiliclaw.db"
-        db_path.write_text("db", encoding="utf-8")
-        wal_path = tmp_path / "openbiliclaw.db-wal"
-        wal_path.write_text("wal", encoding="utf-8")
-
-        backup = create_database_backup(
-            db_path,
-            tmp_path / "backups",
-            timestamp="20260315-020000",
+        from openbiliclaw.storage.maintenance import (
+            check_database_integrity,
+            create_database_backup,
         )
 
-        assert backup.db_backup.read_text(encoding="utf-8") == "db"
-        assert backup.wal_backup is not None
-        assert backup.wal_backup.read_text(encoding="utf-8") == "wal"
+        db_path = tmp_path / "openbiliclaw.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        conn.execute("INSERT INTO items (id, label) VALUES (1, 'from-wal')")
+        conn.commit()
+        try:
+            backup = create_database_backup(
+                db_path,
+                tmp_path / "backups",
+                timestamp="20260315-020000",
+            )
+        finally:
+            conn.close()
+
+        assert backup.db_backup.is_file()
+        assert backup.wal_backup is None
+        assert check_database_integrity(backup.db_backup).healthy is True
+        verify = sqlite3.connect(backup.db_backup)
+        try:
+            assert verify.execute("SELECT id, label FROM items").fetchall() == [(1, "from-wal")]
+        finally:
+            verify.close()
 
     @pytest.mark.skipif(os.name != "posix", reason="regression covers POSIX SQLite locks")
     def test_scheduled_backup_before_runtime_connection_preserves_wal_locking(

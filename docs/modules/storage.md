@@ -1,5 +1,17 @@
 # 存储层
 
+## 事务安全、并发初始化与在线维护加固（2026-12-24）
+
+| 能力 / 公共 API | 合同 |
+|---|---|
+| `Database.write_tx(busy_timeout_ms=None, enforce_foreign_keys=True)` | 统一短连接 `BEGIN IMMEDIATE` 原子写事务上下文（含瞬时锁重试与异常自动 `rollback()`）；`replace_user_visual_clusters`、`upsert/backfill/apply_inspiration_axis_*`、`mark_items_seen`、`mark_keyframes_fetched`、`update_danmaku_*`、`discard_native_sync_task` 等多步写均收口至该上下文 |
+| `Database._ensure_fresh_read()` | 仅对隐式事务执行 `rollback()` 以刷新 WAL 视图，绝不静默 `commit()` 残留的失败写事务 |
+| `Database.initialize()` 跨进程锁与 `schema_version` 门控 | 通过跨进程 + 进程内初始化锁串行化建表与迁移；`_ensure_discovery_keywords_table` 先查 `sqlite_master` 索引定义一致即跳过重建；`_migrate_card_settlements_to_wave_2` 与 `_ensure_content_identity_columns` 纳入 `BEGIN IMMEDIATE` 事务；一次性历史回填（含 `_normalize_legacy_style_keys`）受 `schema_version < _SCHEMA_VERSION` 门控 |
+| `Database.conn` 线程连接回收与安全 `close()` | 追踪每个线程连接的 `Thread` 弱引用，自动回收已退出短命线程的孤儿连接并防范 `thread_id` 复用污染；`close()` 先在 `_worker_init_lock` 保护下排空执行器再安静关闭连接 |
+| 隔离读缓存、UTC 查询、评分保留与 `IN` 分片 | `_isolated_database()` 使用独立 `_seen_state_cache` 且缓存键包含 `(MAX(last_event_id), COUNT(*))`；`llm_usage` / `profile_update_ledger` 窗口比较统一 UTC；`cache_content` / `enqueue_discovery_candidates` 重发现不以默认 `0` 覆盖已有非零 `rating_score`/`rating_count`/`source_rank`；大 `IN (...)` 列表按 450 分片 |
+| `storage/maintenance.py` 在线备份与原子修复 | `create_database_backup()` 改用 SQLite Online Backup API（`Connection.backup()`）+ 临时文件 `os.replace()`；`repair_database()` 校验后同目录 `os.replace()` 原子替换并同步清理 `-wal`/`-shm`、捕获 `OSError`；`check_database_integrity()` 使用只读 URI（`mode=ro`）避免新建空库；`list_database_holders()` 在无 `lsof`/Windows 环境回退至跨平台排他锁检测；`rotate_database_backups()` 按日/周分组、尊重 `now` 参数并支持含 `-` 的库名 |
+| `storage/x_health.py` 与 `storage/metadata_repair.py` | `XSourceHealthStore` 补齐写事务 `rollback()`、多进程 `duplicate column name` 幂等与非 `XClientError` 异常过滤；`repair_metadata()` 在 `BEGIN IMMEDIATE` 内按 `rowid + bvid + source_platform` 校验回写，修复 `published_at` 时同步重算 `temporal_*` 字段 |
+
 ## Jev 矛盾证据停放（2026-11-06）
 
 | 已实现能力 / 公共 API | 合同 |

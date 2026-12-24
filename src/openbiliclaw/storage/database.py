@@ -20,17 +20,20 @@ import math
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 import unicodedata
+import weakref
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from uuid import UUID
 
@@ -912,9 +915,67 @@ def _display_interest_label(value: object) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip())
 
 
-def _chunks(values: Sequence[str], size: int) -> list[list[str]]:
+_T = TypeVar("_T")
+
+
+def _chunks(values: Sequence[_T], size: int) -> list[list[_T]]:
     chunk_size = max(1, int(size))
     return [list(values[index : index + chunk_size]) for index in range(0, len(values), chunk_size)]
+
+
+_INIT_PROCESS_LOCKS_GUARD = threading.Lock()
+_INIT_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextmanager
+def _acquire_init_file_lock(db_path: Path) -> Iterator[None]:
+    """Serialize Database.initialize() across threads and OS processes."""
+    raw = str(db_path)
+    if raw == ":memory:" or raw.startswith("file::memory:"):
+        yield
+        return
+    resolved_key = str(db_path.resolve())
+    with _INIT_PROCESS_LOCKS_GUARD:
+        thread_lock = _INIT_PROCESS_LOCKS.get(resolved_key)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _INIT_PROCESS_LOCKS[resolved_key] = thread_lock
+
+    lock_path = db_path.parent / f".{db_path.name}.init.lock"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with thread_lock:
+        handle = lock_path.open("a+b")
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                deadline = time.monotonic() + 30.0
+                while True:
+                    try:
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    with suppress(OSError):
+                        handle.seek(0)
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    with suppress(OSError):
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
 
 
 # Legacy adapter/empty-pool default mirrors recommendation.delight and is
@@ -2157,6 +2218,7 @@ class Database:
         self._connection_registry_lock = threading.RLock()
         self._connection_owner_thread_id: int | None = None
         self._connections_by_thread: dict[int, sqlite3.Connection] = {}
+        self._connection_threads: dict[int, weakref.ref[threading.Thread]] = {}
         self._admission_min_score = _DEFAULT_ADMISSION_MIN_SCORE
         # RuntimeContext updates this immutable policy when configuration is
         # applied. None preserves the historical platform-neutral pool gate.
@@ -2191,7 +2253,7 @@ class Database:
         # the newest ledger event id and share them with isolated workers.
         self._seen_state_lock = threading.Lock()
         self._seen_state_cache: dict[
-            int,
+            tuple[int, int],
             tuple[frozenset[str], frozenset[str]],
         ] = {}
 
@@ -2367,91 +2429,177 @@ class Database:
             return True
         return decision.eligible
 
+    def _read_schema_version(self) -> int:
+        """Return the highest persisted schema_version, or 0 if not yet initialized."""
+        if self._conn is None:
+            return 0
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version'"
+        ).fetchone()
+        if exists is None:
+            return 0
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM schema_version"
+        ).fetchone()
+        return int(row["v"]) if row is not None else 0
+
     def initialize(self) -> None:
         """Initialize the database and run migrations if needed."""
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        # Preserve the long-lived facade connection's legacy schema semantics:
-        # foreign-key enforcement has historically been enabled only for
-        # explicit transaction connections.  Turning it on here would
-        # make unrelated recommendation writes fail after this concurrency fix.
-        self._conn = self._new_connection(enforce_foreign_keys=False)
-        owner_thread_id = threading.get_ident()
-        with self._connection_registry_lock:
-            self._connection_owner_thread_id = owner_thread_id
-            self._connections_by_thread = {owner_thread_id: self._conn}
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._ensure_event_source_columns()
-        self._ensure_event_satisfaction_columns()
-        self._ensure_event_ingest_key_column()
-        self._ensure_recommendation_feedback_columns()
-        self._ensure_content_cache_runtime_columns()
-        self._ensure_content_cache_relevance_columns()
-        self._ensure_content_cache_temporal_columns()
-        self._ensure_content_cache_topic_columns()
-        self._ensure_content_cache_pool_copy_columns()
-        self._ensure_content_cache_delight_columns()
-        self._ensure_content_cache_keyframe_columns()
-        self._ensure_content_cache_danmaku_columns()
-        self._ensure_content_cache_multisource_columns()
-        self._ensure_content_identity_columns()
-        self._ensure_seen_items_ledger()
-        self._ensure_recommendation_read_indexes()
-        self._ensure_source_recipes_table()
-        self._ensure_web_source_tables()
-        from openbiliclaw.sources.custom_sources import ensure_custom_source_schema
+        with _acquire_init_file_lock(self._db_path):
+            # Preserve the long-lived facade connection's legacy schema semantics:
+            # foreign-key enforcement has historically been enabled only for
+            # explicit transaction connections.  Turning it on here would
+            # make unrelated recommendation writes fail after this concurrency fix.
+            self._conn = self._new_connection(enforce_foreign_keys=False)
+            owner_thread = threading.current_thread()
+            owner_thread_id = threading.get_ident()
+            with self._connection_registry_lock:
+                self._connection_owner_thread_id = owner_thread_id
+                self._connections_by_thread = {owner_thread_id: self._conn}
+                self._connection_threads = {owner_thread_id: weakref.ref(owner_thread)}
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            stored_version = self._read_schema_version()
+            self._conn.executescript(_SCHEMA_SQL)
+            self._ensure_event_source_columns()
+            self._ensure_event_satisfaction_columns()
+            self._ensure_event_ingest_key_column()
+            self._ensure_recommendation_feedback_columns()
+            self._ensure_content_cache_runtime_columns()
+            self._ensure_content_cache_relevance_columns()
+            self._ensure_content_cache_temporal_columns()
+            self._ensure_content_cache_topic_columns()
+            self._ensure_content_cache_pool_copy_columns()
+            self._ensure_content_cache_delight_columns()
+            self._ensure_content_cache_keyframe_columns()
+            self._ensure_content_cache_danmaku_columns()
+            self._ensure_content_cache_multisource_columns()
+            self._ensure_content_identity_columns()
+            self._ensure_seen_items_ledger()
+            self._ensure_recommendation_read_indexes()
+            self._ensure_source_recipes_table()
+            self._ensure_web_source_tables()
+            from openbiliclaw.sources.custom_sources import ensure_custom_source_schema
 
-        ensure_custom_source_schema(self.conn)
-        self._ensure_xhs_observed_urls_table()
-        self._ensure_discovery_candidate_columns()
-        self._normalize_legacy_style_keys()
-        self._ensure_llm_usage_cache_columns()
-        self._ensure_chat_turns_table()
-        self._ensure_chat_sessions_table()
-        self._ensure_agent_tasks_table()
-        self._ensure_profile_update_ledger_table()
-        self._ensure_confusions_table()
-        self._ensure_watch_later_table()
-        self._ensure_discovery_keywords_table()
-        self._ensure_favorites_table()
-        self._ensure_saved_sync_tables()
-        self._ensure_content_history_tables()
-        self._ensure_user_visual_clusters_table()
-        self._ensure_auth_state_table()
-        self._ensure_init_runs_table()
-        self.reset_stale_discovery_candidate_evaluations()
-        self.suppress_low_score_pool_items()
-        self.suppress_low_confidence_recommendations()
+            ensure_custom_source_schema(self.conn)
+            self._ensure_xhs_observed_urls_table()
+            self._ensure_discovery_candidate_columns()
+            if stored_version < _SCHEMA_VERSION:
+                self._normalize_legacy_style_keys()
+            self._ensure_llm_usage_cache_columns()
+            self._ensure_chat_turns_table()
+            self._ensure_chat_sessions_table()
+            self._ensure_agent_tasks_table()
+            self._ensure_profile_update_ledger_table()
+            self._ensure_confusions_table()
+            self._ensure_watch_later_table()
+            self._ensure_discovery_keywords_table()
+            self._ensure_favorites_table()
+            self._ensure_saved_sync_tables()
+            self._ensure_content_history_tables()
+            self._ensure_user_visual_clusters_table()
+            self._ensure_auth_state_table()
+            self._ensure_init_runs_table()
+            self.reset_stale_discovery_candidate_evaluations()
+            self.suppress_low_score_pool_items()
+            self.suppress_low_confidence_recommendations()
 
-        # Set schema version
-        self._conn.execute(
-            "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
-            (_SCHEMA_VERSION,),
-        )
-        self._conn.commit()
+            # Set schema version
+            if stored_version < _SCHEMA_VERSION:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO schema_version (version) VALUES (?)",
+                    (_SCHEMA_VERSION,),
+                )
+            if self._conn.in_transaction:
+                self._conn.commit()
         logger.info("Database initialized at %s", self._db_path)
+
+    @staticmethod
+    def _close_connection_quietly(connection: sqlite3.Connection) -> None:
+        with suppress(sqlite3.Error):
+            if connection.in_transaction:
+                connection.rollback()
+        with suppress(sqlite3.Error):
+            connection.close()
+
+    def _collect_dead_thread_connections_locked(
+        self,
+        *,
+        current_thread_id: int,
+    ) -> list[sqlite3.Connection]:
+        """Remove connections owned by dead threads (caller holds _connection_registry_lock)."""
+        stale: list[sqlite3.Connection] = []
+        primary = self._conn
+        for tid in list(self._connections_by_thread):
+            if tid == current_thread_id:
+                continue
+            ref = self._connection_threads.get(tid)
+            thread = ref() if ref is not None else None
+            if thread is not None and thread.is_alive():
+                continue
+            conn = self._connections_by_thread.get(tid)
+            if conn is None or conn is primary:
+                continue
+            self._connections_by_thread.pop(tid, None)
+            self._connection_threads.pop(tid, None)
+            stale.append(conn)
+        return stale
 
     @property
     def conn(self) -> sqlite3.Connection:
         primary = self._conn
         if primary is None:
             raise RuntimeError("Database not initialized. Call initialize() first.")
+        current_thread = threading.current_thread()
         thread_id = threading.get_ident()
+        stale_connections: list[sqlite3.Connection] = []
         with self._connection_registry_lock:
+            # Reclaim connections from exited short-lived worker threads so they
+            # never leak file descriptors or pin WAL read-marks.
+            if len(self._connections_by_thread) > 1:
+                stale_connections.extend(
+                    self._collect_dead_thread_connections_locked(current_thread_id=thread_id)
+                )
             # Lightweight wrappers used by isolated reads and a few tests bind
             # ``_conn`` directly instead of calling ``initialize``.  The first
             # accessor becomes that connection's owning thread.
             if self._connection_owner_thread_id is None:
                 self._connection_owner_thread_id = thread_id
                 self._connections_by_thread[thread_id] = primary
-                return primary
-            if thread_id == self._connection_owner_thread_id:
-                return primary
-            connection = self._connections_by_thread.get(thread_id)
-            if connection is None:
-                connection = self._new_connection(enforce_foreign_keys=False)
-                self._connections_by_thread[thread_id] = connection
-            return connection
+                self._connection_threads[thread_id] = weakref.ref(current_thread)
+                result = primary
+            elif thread_id == self._connection_owner_thread_id:
+                owner_ref = self._connection_threads.get(thread_id)
+                owner_thread = owner_ref() if owner_ref is not None else None
+                if owner_thread is None or owner_thread is current_thread:
+                    self._connection_threads[thread_id] = weakref.ref(current_thread)
+                    result = primary
+                else:
+                    # OS reused the owner thread_id after the original owner died.
+                    connection = self._new_connection(enforce_foreign_keys=False)
+                    self._connections_by_thread[thread_id] = connection
+                    self._connection_threads[thread_id] = weakref.ref(current_thread)
+                    result = connection
+            else:
+                existing_conn: sqlite3.Connection | None = self._connections_by_thread.get(
+                    thread_id
+                )
+                stored_ref = self._connection_threads.get(thread_id)
+                stored_thread = stored_ref() if stored_ref is not None else None
+                if existing_conn is not None and stored_thread is not current_thread:
+                    # OS reused thread_id: discard orphan connection so the new
+                    # thread never inherits a stale snapshot or dirty transaction.
+                    if existing_conn is not primary:
+                        stale_connections.append(existing_conn)
+                    existing_conn = None
+                if existing_conn is None:
+                    existing_conn = self._new_connection(enforce_foreign_keys=False)
+                    self._connections_by_thread[thread_id] = existing_conn
+                    self._connection_threads[thread_id] = weakref.ref(current_thread)
+                result = existing_conn
+        for stale in stale_connections:
+            self._close_connection_quietly(stale)
+        return result
 
     def _new_connection(
         self,
@@ -2636,8 +2784,10 @@ class Database:
         isolated._delight_disliked_topics = self._delight_disliked_topics
         isolated._publication_date_preference = self._publication_date_preference
         isolated._source_publication_date_preferences = self._source_publication_date_preferences
-        isolated._seen_state_lock = self._seen_state_lock
-        isolated._seen_state_cache = self._seen_state_cache
+        # Isolated read snapshots must keep their own seen-state cache so a
+        # stale BEGIN snapshot can never poison the process-shared cache.
+        isolated._seen_state_lock = threading.Lock()
+        isolated._seen_state_cache = {}
         return isolated
 
     def load_pool_serve_snapshot(
@@ -2887,13 +3037,46 @@ class Database:
     def _ensure_fresh_read(self) -> None:
         """Close any implicit transaction so the next SELECT sees the latest WAL state.
 
-        When a CLI command (a separate process) writes to the same database,
-        this server process may still hold a stale read snapshot inside an
-        implicit transaction.  Committing closes that transaction so the next
-        query starts a new one against the current WAL head.
+        Rolling back (rather than committing) ends any stale read snapshot AND
+        ensures an uncommitted partial/failed write left on the connection is
+        never silently committed to disk.
         """
         if self.conn.in_transaction and not self._preserve_read_transaction:
-            self.conn.commit()
+            self.conn.rollback()
+
+    @contextmanager
+    def write_tx(
+        self,
+        *,
+        busy_timeout_ms: int | None = None,
+        enforce_foreign_keys: bool = True,
+    ) -> Iterator[sqlite3.Connection]:
+        """Run an atomic multi-statement write inside BEGIN IMMEDIATE on a dedicated connection."""
+        if self._conn is None:
+            raise RuntimeError("Database not initialized. Call initialize() first.")
+        conn = self._new_connection(enforce_foreign_keys=enforce_foreign_keys)
+        try:
+            if busy_timeout_ms is not None:
+                conn.execute(f"PRAGMA busy_timeout = {max(0, int(busy_timeout_ms))}")
+            attempts = _LOCK_RETRY_ATTEMPTS
+            while True:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "database is locked" not in str(exc).lower() or attempts <= 1:
+                        raise
+                    attempts -= 1
+                    time.sleep(_LOCK_RETRY_SLEEP_SECONDS)
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+        finally:
+            conn.close()
 
     def _execute_write(
         self,
@@ -3332,31 +3515,28 @@ class Database:
                 continue
         if not event_ids:
             return 0
-        conn = self.open_connection()
-        try:
-            placeholders = ", ".join("?" for _ in event_ids)
-            rows = conn.execute(
-                f"SELECT id, metadata FROM events WHERE id IN ({placeholders})",
-                event_ids,
-            ).fetchall()
+        with self.write_tx() as conn:
             marked = 0
-            for row in rows:
-                try:
-                    metadata = json.loads(row["metadata"]) if row["metadata"] else {}
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if not isinstance(metadata, dict):
-                    continue
-                patched = apply_confusion_discount(metadata)
-                conn.execute(
-                    "UPDATE events SET metadata = ? WHERE id = ?",
-                    (json.dumps(patched, ensure_ascii=False), row["id"]),
-                )
-                marked += 1
-            conn.commit()
+            for chunk in _chunks(event_ids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id, metadata FROM events WHERE id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    try:
+                        metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if not isinstance(metadata, dict):
+                        continue
+                    patched = apply_confusion_discount(metadata)
+                    conn.execute(
+                        "UPDATE events SET metadata = ? WHERE id = ?",
+                        (json.dumps(patched, ensure_ascii=False), row["id"]),
+                    )
+                    marked += 1
             return marked
-        finally:
-            conn.close()
 
     def latest_retraction_time_for(self, url: str, action: str) -> datetime | None:
         """Return the newest stored retraction time for this identity + action.
@@ -4796,7 +4976,7 @@ class Database:
         ``source_refs`` is returned decoded back into a list.
         """
         self._ensure_fresh_read()
-        clauses = ["timestamp >= datetime('now', '-' || ? || ' day', 'localtime')"]
+        clauses = ["timestamp >= datetime('now', '-' || ? || ' day')"]
         params: list[Any] = [max(1, int(days))]
         if write_point:
             clauses.append("write_point = ?")
@@ -4849,7 +5029,7 @@ class Database:
             row = self.conn.execute(
                 f"""SELECT COUNT(*) AS c FROM profile_update_ledger
                     WHERE gate_verdict IN ({placeholders})
-                      AND timestamp >= datetime('now', '-' || ? || ' day', 'localtime')""",
+                      AND timestamp >= datetime('now', '-' || ? || ' day')""",
                 (*valid, int(days)),
             ).fetchone()
             return int(row["c"]) if row else 0
@@ -5867,7 +6047,7 @@ class Database:
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_cny), 0) AS cost_cny
             FROM llm_usage
-            WHERE timestamp >= datetime('now', '-' || ? || ' day', 'localtime')
+            WHERE timestamp >= datetime('now', '-' || ? || ' day')
             GROUP BY day
             ORDER BY day DESC
             """,
@@ -5890,7 +6070,7 @@ class Database:
                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
                    COALESCE(SUM(estimated_cost_cny), 0) AS cost_cny
             FROM llm_usage
-            WHERE timestamp >= datetime('now', '-' || ? || ' day', 'localtime')
+            WHERE timestamp >= datetime('now', '-' || ? || ' day')
             GROUP BY provider, model
             ORDER BY cost_cny DESC
             """,
@@ -5924,7 +6104,7 @@ class Database:
                    COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
                    COALESCE(SUM(estimated_cost_cny), 0) AS cost_cny
             FROM llm_usage
-            WHERE timestamp >= datetime('now', '-' || ? || ' day', 'localtime')
+            WHERE timestamp >= datetime('now', '-' || ? || ' day')
             GROUP BY caller
             ORDER BY cost_cny DESC
             """,
@@ -5943,7 +6123,7 @@ class Database:
                    COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
                    COALESCE(SUM(estimated_cost_cny), 0) AS cost_cny
             FROM llm_usage
-            WHERE timestamp >= datetime('now', '-' || ? || ' day', 'localtime')
+            WHERE timestamp >= datetime('now', '-' || ? || ' day')
             """,
             (max(1, int(days)),),
         )
@@ -6894,9 +7074,18 @@ class Database:
                     excluded.source_keyword_id,
                     content_cache.source_keyword_id
                 ),
-                rating_score = excluded.rating_score,
-                rating_count = excluded.rating_count,
-                source_rank = excluded.source_rank
+                rating_score = CASE
+                    WHEN excluded.rating_score > 0 THEN excluded.rating_score
+                    ELSE COALESCE(content_cache.rating_score, 0.0)
+                END,
+                rating_count = CASE
+                    WHEN excluded.rating_count > 0 THEN excluded.rating_count
+                    ELSE COALESCE(content_cache.rating_count, 0)
+                END,
+                source_rank = CASE
+                    WHEN excluded.source_rank > 0 THEN excluded.source_rank
+                    ELSE COALESCE(content_cache.source_rank, 0)
+                END
             """,
             _cache_write_params,
         )
@@ -7123,16 +7312,28 @@ class Database:
                         THEN COALESCE(NULLIF(?, ''), published_label, '')
                         ELSE COALESCE(published_label, '')
                     END,
-                    rating_score = ?,
-                    rating_count = ?,
-                    source_rank = ?
+                    rating_score = CASE
+                        WHEN ? > 0 THEN ?
+                        ELSE COALESCE(rating_score, 0.0)
+                    END,
+                    rating_count = CASE
+                        WHEN ? > 0 THEN ?
+                        ELSE COALESCE(rating_count, 0)
+                    END,
+                    source_rank = CASE
+                        WHEN ? > 0 THEN ?
+                        ELSE COALESCE(source_rank, 0)
+                    END
                 WHERE candidate_key = ?
                 """,
                 (
                     published.published_at,
                     published.published_label,
                     float(self._candidate_value(candidate, "rating_score", 0.0) or 0.0),
+                    float(self._candidate_value(candidate, "rating_score", 0.0) or 0.0),
                     max(0, int(self._candidate_value(candidate, "rating_count", 0) or 0)),
+                    max(0, int(self._candidate_value(candidate, "rating_count", 0) or 0)),
+                    max(0, int(self._candidate_value(candidate, "source_rank", 0) or 0)),
                     max(0, int(self._candidate_value(candidate, "source_rank", 0) or 0)),
                     candidate_key,
                 ),
@@ -11281,16 +11482,21 @@ class Database:
         if not clean_bvids:
             return 0
 
-        placeholders = ", ".join("?" for _ in clean_bvids)
-        self._execute_write(
-            f"""
-            UPDATE content_cache
-            SET pool_status = 'suppressed'
-            WHERE bvid IN ({placeholders})
-            """,
-            clean_bvids,
-        )
-        return len(clean_bvids)
+        with self.write_tx() as conn:
+            updated = 0
+            for chunk in _chunks(clean_bvids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE content_cache
+                    SET pool_status = 'suppressed'
+                    WHERE bvid IN ({placeholders})
+                      AND COALESCE(pool_status, 'fresh') = 'fresh'
+                    """,
+                    chunk,
+                )
+                updated += int(cursor.rowcount or 0)
+        return updated
 
     def trim_topic_group_overflow(self, *, max_per_group: int) -> int:
         """Suppress fresh items where any single ``topic_group`` exceeds *max_per_group*.
@@ -11374,15 +11580,20 @@ class Database:
         if not clean_bvids:
             return 0
 
-        placeholders = ", ".join("?" for _ in clean_bvids)
-        self._execute_write(
-            f"""
-            UPDATE content_cache
-            SET pool_status = 'suppressed'
-            WHERE bvid IN ({placeholders})
-            """,
-            clean_bvids,
-        )
+        with self.write_tx() as conn:
+            updated = 0
+            for chunk in _chunks(clean_bvids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE content_cache
+                    SET pool_status = 'suppressed'
+                    WHERE bvid IN ({placeholders})
+                      AND COALESCE(pool_status, 'fresh') = 'fresh'
+                    """,
+                    chunk,
+                )
+                updated += int(cursor.rowcount or 0)
 
         # Top 10 most-trimmed groups so the log line stays readable.
         # Demoted to DEBUG: this runs once per minute from the refresh
@@ -11395,11 +11606,11 @@ class Database:
             "[diversity] trim_topic_group_overflow: cap=%d, dropped=%d items "
             "across %d over-cap groups, top: %s",
             max_per_group,
-            len(clean_bvids),
+            updated,
             len(drops_per_group),
             ", ".join(f"{g}:{c}" for g, c in top),
         )
-        return len(clean_bvids)
+        return updated
 
     def trim_pool_to_target_count(
         self,
@@ -11481,15 +11692,20 @@ class Database:
         if not clean_bvids:
             return 0
 
-        placeholders = ", ".join("?" for _ in clean_bvids)
-        self._execute_write(
-            f"""
-            UPDATE content_cache
-            SET pool_status = 'suppressed'
-            WHERE bvid IN ({placeholders})
-            """,
-            clean_bvids,
-        )
+        with self.write_tx() as conn:
+            updated = 0
+            for chunk in _chunks(clean_bvids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE content_cache
+                    SET pool_status = 'suppressed'
+                    WHERE bvid IN ({placeholders})
+                      AND COALESCE(pool_status, 'fresh') = 'fresh'
+                    """,
+                    chunk,
+                )
+                updated += int(cursor.rowcount or 0)
         # v0.3.31+: log per-source breakdown so operators see whether the
         # quota guard is biting (e.g. "explore overflowing 80%" → fix the
         # discovery cycle, not the recommender).
@@ -11505,10 +11721,10 @@ class Database:
             "suppressed=%d, by-source: %s",
             target,
             len(rows),
-            len(clean_bvids),
+            updated,
             breakdown or "(none)",
         )
-        return len(clean_bvids)
+        return updated
 
     def trim_pool_source_overflow(self, *, source_share_quotas: dict[str, int]) -> int:
         """Suppress fresh rows that exceed platform-family pool quotas.
@@ -11549,15 +11765,20 @@ class Database:
         if not clean_bvids:
             return 0
 
-        placeholders = ", ".join("?" for _ in clean_bvids)
-        self._execute_write(
-            f"""
-            UPDATE content_cache
-            SET pool_status = 'suppressed'
-            WHERE bvid IN ({placeholders})
-            """,
-            clean_bvids,
-        )
+        with self.write_tx() as conn:
+            updated = 0
+            for chunk in _chunks(clean_bvids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE content_cache
+                    SET pool_status = 'suppressed'
+                    WHERE bvid IN ({placeholders})
+                      AND COALESCE(pool_status, 'fresh') = 'fresh'
+                    """,
+                    chunk,
+                )
+                updated += int(cursor.rowcount or 0)
         per_source: dict[str, int] = defaultdict(int)
         for row in overflow_rows:
             family = _pool_row_source_family(row)
@@ -11567,10 +11788,10 @@ class Database:
         )
         logger.info(
             "[diversity] trim_pool_source_overflow: suppressed=%d, by-source: %s",
-            len(clean_bvids),
+            updated,
             breakdown or "(none)",
         )
-        return len(clean_bvids)
+        return updated
 
     def reactivate_under_quota_pool_sources(
         self,
@@ -11667,16 +11888,21 @@ class Database:
         if not selected_bvids:
             return 0
 
-        placeholders = ", ".join("?" for _ in selected_bvids)
-        self._execute_write(
-            f"""
-            UPDATE content_cache
-            SET pool_status = 'fresh'
-            WHERE bvid IN ({placeholders})
-            """,
-            selected_bvids,
-        )
-        return len(selected_bvids)
+        with self.write_tx() as conn:
+            updated = 0
+            for chunk in _chunks(selected_bvids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE content_cache
+                    SET pool_status = 'fresh'
+                    WHERE bvid IN ({placeholders})
+                      AND COALESCE(pool_status, 'fresh') = 'suppressed'
+                    """,
+                    chunk,
+                )
+                updated += int(cursor.rowcount or 0)
+        return updated
 
     @staticmethod
     def _balance_pool_rows(rows: list[dict[str, Any]], *, limit: int) -> list[dict[str, Any]]:
@@ -11848,29 +12074,26 @@ class Database:
         if not rows:
             return 0
         added = 0
-        for item_key, content_id in sorted(rows):
-            cursor = self.conn.execute(
-                """
-                INSERT INTO seen_items (
-                    item_key,
-                    source_platform,
-                    content_id,
-                    first_event_id,
-                    last_event_id,
-                    first_seen_at,
-                    last_seen_at
+        with self.write_tx() as conn:
+            for item_key, content_id in sorted(rows):
+                cursor = conn.execute(
+                    """
+                    INSERT INTO seen_items (
+                        item_key,
+                        source_platform,
+                        content_id,
+                        first_event_id,
+                        last_event_id,
+                        first_seen_at,
+                        last_seen_at
+                    )
+                    VALUES (?, ?, ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ON CONFLICT(item_key) DO NOTHING
+                    """,
+                    (item_key, platform, content_id),
                 )
-                VALUES (?, ?, ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                ON CONFLICT(item_key) DO NOTHING
-                """,
-                (item_key, platform, content_id),
-            )
-            added += int(cursor.rowcount or 0)
-        self.conn.commit()
+                added += int(cursor.rowcount or 0)
         if added:
-            # The seen-state cache is keyed on MAX(last_event_id), which
-            # snapshot rows deliberately leave at 0 — without this the new
-            # identities would stay invisible until the next real event.
             self._invalidate_seen_state_cache()
         return added
 
@@ -11893,11 +12116,15 @@ class Database:
     ) -> tuple[set[str], set[str]]:
         """Materialize canonical seen keys and BVIDs from the durable ledger."""
         latest_row = conn.execute(
-            "SELECT COALESCE(MAX(last_event_id), 0) AS latest_id FROM seen_items"
+            "SELECT COALESCE(MAX(last_event_id), 0) AS latest_id, COUNT(*) AS row_count "
+            "FROM seen_items"
         ).fetchone()
-        latest_id = int(latest_row["latest_id"] if latest_row else 0)
+        cache_key = (
+            int(latest_row["latest_id"] if latest_row else 0),
+            int(latest_row["row_count"] if latest_row else 0),
+        )
         with self._seen_state_lock:
-            cached = self._seen_state_cache.get(latest_id)
+            cached = self._seen_state_cache.get(cache_key)
         if cached is not None:
             cached_keys, cached_bvids = cached
             return set(cached_keys), set(cached_bvids)
@@ -11920,7 +12147,7 @@ class Database:
         seen_keys.update(seen_bvids)
         with self._seen_state_lock:
             self._seen_state_cache.clear()
-            self._seen_state_cache[latest_id] = (
+            self._seen_state_cache[cache_key] = (
                 frozenset(seen_keys),
                 frozenset(seen_bvids),
             )
@@ -14095,24 +14322,44 @@ class Database:
         return result, total, has_more, next_position
 
     def close(self) -> None:
-        """Close owned workers, then every thread-affine SQLite connection."""
-        for attribute in ("_maintenance_executor", "_serve_executor"):
-            executor = getattr(self, attribute)
-            if executor is None:
-                continue
+        """Close owned workers, then every thread-affine SQLite connection safely."""
+        executors_to_close: list[ThreadPoolExecutor] = []
+        with self._worker_init_lock:
+            for attribute in ("_maintenance_executor", "_serve_executor"):
+                executor = getattr(self, attribute)
+                if executor is None:
+                    continue
+                setattr(self, attribute, None)
+                executors_to_close.append(executor)
+        for executor in executors_to_close:
             executor.shutdown(wait=True, cancel_futures=True)
-            setattr(self, attribute, None)
+
+        current_thread = threading.current_thread()
         with self._connection_registry_lock:
             primary = self._conn
-            connections = list(self._connections_by_thread.values())
-            if primary is not None:
-                connections.append(primary)
+            entries = list(self._connections_by_thread.items())
+            thread_refs = dict(self._connection_threads)
             self._connections_by_thread = {}
+            self._connection_threads = {}
             self._connection_owner_thread_id = None
             self._conn = None
-        unique_connections = {id(connection): connection for connection in connections}
-        for connection in unique_connections.values():
-            connection.close()
+
+        seen_ids: set[int] = set()
+        for tid, connection in entries:
+            conn_id = id(connection)
+            if conn_id in seen_ids:
+                continue
+            seen_ids.add(conn_id)
+            ref = thread_refs.get(tid)
+            owner = ref() if ref is not None else None
+            if owner is None or owner is current_thread or not owner.is_alive():
+                self._close_connection_quietly(connection)
+            else:
+                # Another live external thread owns this connection; close quietly
+                # without surfacing cross-thread teardown races.
+                self._close_connection_quietly(connection)
+        if primary is not None and id(primary) not in seen_ids:
+            self._close_connection_quietly(primary)
 
     def _ensure_llm_usage_cache_columns(self) -> None:
         """Backfill v0.3.28+ prompt-cache columns on existing llm_usage tables."""
@@ -14533,25 +14780,25 @@ class Database:
         key = (bvid or "").strip()
         if not key:
             return
-        self.conn.execute(
-            """
-            UPDATE content_cache
-            SET keyframes_fetched_at = CURRENT_TIMESTAMP,
-                keyframe_count = ?,
-                keyframe_embedding_fingerprint = ?,
-                keyframe_embedding_dimension = ?,
-                keyframe_sampling_signature = ?
-            WHERE bvid = ?
-            """,
-            (
-                max(0, int(keyframe_count)),
-                str(embedding_fingerprint or "").strip(),
-                max(0, int(embedding_dimension)),
-                str(sampling_signature or "").strip(),
-                key,
-            ),
-        )
-        self.conn.commit()
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE content_cache
+                SET keyframes_fetched_at = CURRENT_TIMESTAMP,
+                    keyframe_count = ?,
+                    keyframe_embedding_fingerprint = ?,
+                    keyframe_embedding_dimension = ?,
+                    keyframe_sampling_signature = ?
+                WHERE bvid = ?
+                """,
+                (
+                    max(0, int(keyframe_count)),
+                    str(embedding_fingerprint or "").strip(),
+                    max(0, int(embedding_dimension)),
+                    str(sampling_signature or "").strip(),
+                    key,
+                ),
+            )
 
     def _ensure_content_cache_danmaku_columns(self) -> None:
         """Add danmaku-text enrichment fields for existing databases.
@@ -14660,23 +14907,23 @@ class Database:
         key = (bvid or "").strip()
         if not key:
             return
-        self.conn.execute(
-            """
-            UPDATE content_cache
-            SET danmaku_text = ?,
-                danmaku_fetched_at = CURRENT_TIMESTAMP,
-                danmaku_embedding_fingerprint = ?,
-                danmaku_embedding_dimension = ?
-            WHERE bvid = ?
-            """,
-            (
-                danmaku_text or "",
-                str(embedding_fingerprint or "").strip(),
-                max(0, int(embedding_dimension)),
-                key,
-            ),
-        )
-        self.conn.commit()
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE content_cache
+                SET danmaku_text = ?,
+                    danmaku_fetched_at = CURRENT_TIMESTAMP,
+                    danmaku_embedding_fingerprint = ?,
+                    danmaku_embedding_dimension = ?
+                WHERE bvid = ?
+                """,
+                (
+                    danmaku_text or "",
+                    str(embedding_fingerprint or "").strip(),
+                    max(0, int(embedding_dimension)),
+                    key,
+                ),
+            )
 
     def update_danmaku_embedding_provenance(
         self,
@@ -14689,20 +14936,20 @@ class Database:
         key = (bvid or "").strip()
         if not key:
             return
-        self.conn.execute(
-            """
-            UPDATE content_cache
-            SET danmaku_embedding_fingerprint = ?,
-                danmaku_embedding_dimension = ?
-            WHERE bvid = ? AND COALESCE(danmaku_text, '') != ''
-            """,
-            (
-                str(embedding_fingerprint or "").strip(),
-                max(0, int(embedding_dimension)),
-                key,
-            ),
-        )
-        self.conn.commit()
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE content_cache
+                SET danmaku_embedding_fingerprint = ?,
+                    danmaku_embedding_dimension = ?
+                WHERE bvid = ? AND COALESCE(danmaku_text, '') != ''
+                """,
+                (
+                    str(embedding_fingerprint or "").strip(),
+                    max(0, int(embedding_dimension)),
+                    key,
+                ),
+            )
 
     def get_danmaku_texts_for(self, bvids: list[str]) -> dict[str, str]:
         """Map bvid → stored danmaku text for the given ids (empty ones omitted)."""
@@ -14780,84 +15027,94 @@ class Database:
         allowing legacy rows to remain blank until a current runtime starts and
         repairs them here.
         """
-        cache_columns = {
-            str(row["name"])
-            for row in self.conn.execute("PRAGMA table_info(content_cache)").fetchall()
-        }
-        if "item_key" not in cache_columns:
-            self.conn.execute(
-                "ALTER TABLE content_cache ADD COLUMN item_key TEXT NOT NULL DEFAULT ''"
-            )
+        if self.conn.in_transaction:
+            self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cache_columns = {
+                str(row["name"])
+                for row in self.conn.execute("PRAGMA table_info(content_cache)").fetchall()
+            }
+            if "item_key" not in cache_columns:
+                self.conn.execute(
+                    "ALTER TABLE content_cache ADD COLUMN item_key TEXT NOT NULL DEFAULT ''"
+                )
 
-        cache_rows = self.conn.execute(
-            """
-            SELECT bvid, item_key, source_platform, content_id, content_url
-            FROM content_cache
-            WHERE item_key = ''
-            """
-        ).fetchall()
-        identity_index = self.conn.execute(
-            """
-            SELECT sql
-            FROM sqlite_master
-            WHERE type = 'index' AND name = 'idx_content_cache_item_key'
-            """
-        ).fetchone()
-        index_sql = str(identity_index["sql"] or "") if identity_index is not None else ""
-        normalized_index_sql = " ".join(index_sql.lower().split())
-        expected_partial_predicate = "where item_key != ''"
-        index_needs_rebuild = identity_index is not None and not normalized_index_sql.endswith(
-            expected_partial_predicate
-        )
-        # Drop the uniqueness guard while blank identities are expanded. A
-        # blank legacy row can normalize to an identity already held by a
-        # current row; consolidation below must see both rows before the guard
-        # is restored.
-        if cache_rows or index_needs_rebuild:
-            self.conn.execute("DROP INDEX IF EXISTS idx_content_cache_item_key")
-        for row in cache_rows:
-            storage_key = str(row["bvid"] or "").strip()
-            source_platform = str(row["source_platform"] or "").strip()
-            platform = canonical_source_platform(source_platform or "bilibili")
-            content_id = str(row["content_id"] or "").strip()
-            if not source_platform:
-                content_id = storage_key
-            item_key = make_item_key(
-                platform,
-                content_id or storage_key,
-                str(row["content_url"] or ""),
+            cache_rows = self.conn.execute(
+                """
+                SELECT bvid, item_key, source_platform, content_id, content_url
+                FROM content_cache
+                WHERE item_key = ''
+                """
+            ).fetchall()
+            identity_index = self.conn.execute(
+                """
+                SELECT sql
+                FROM sqlite_master
+                WHERE type = 'index' AND name = 'idx_content_cache_item_key'
+                """
+            ).fetchone()
+            index_sql = str(identity_index["sql"] or "") if identity_index is not None else ""
+            normalized_index_sql = " ".join(index_sql.lower().split())
+            expected_partial_predicate = "where item_key != ''"
+            index_needs_rebuild = identity_index is not None and not normalized_index_sql.endswith(
+                expected_partial_predicate
             )
-            self.conn.execute(
-                "UPDATE content_cache SET item_key = ? WHERE bvid = ?",
-                (item_key, storage_key),
-            )
+            # Drop the uniqueness guard while blank identities are expanded. A
+            # blank legacy row can normalize to an identity already held by a
+            # current row; consolidation below must see both rows before the guard
+            # is restored.
+            if cache_rows or index_needs_rebuild:
+                self.conn.execute("DROP INDEX IF EXISTS idx_content_cache_item_key")
+            for row in cache_rows:
+                storage_key = str(row["bvid"] or "").strip()
+                source_platform = str(row["source_platform"] or "").strip()
+                platform = canonical_source_platform(source_platform or "bilibili")
+                content_id = str(row["content_id"] or "").strip()
+                if not source_platform:
+                    content_id = storage_key
+                item_key = make_item_key(
+                    platform,
+                    content_id or storage_key,
+                    str(row["content_url"] or ""),
+                )
+                self.conn.execute(
+                    "UPDATE content_cache SET item_key = ? WHERE bvid = ?",
+                    (item_key, storage_key),
+                )
 
-        recommendation_columns = {
-            str(row["name"])
-            for row in self.conn.execute("PRAGMA table_info(recommendations)").fetchall()
-        }
-        if "item_key" not in recommendation_columns:
+            recommendation_columns = {
+                str(row["name"])
+                for row in self.conn.execute("PRAGMA table_info(recommendations)").fetchall()
+            }
+            if "item_key" not in recommendation_columns:
+                self.conn.execute(
+                    "ALTER TABLE recommendations ADD COLUMN item_key TEXT NOT NULL DEFAULT ''"
+                )
+            self._consolidate_content_identity_duplicates()
             self.conn.execute(
-                "ALTER TABLE recommendations ADD COLUMN item_key TEXT NOT NULL DEFAULT ''"
+                """
+                UPDATE recommendations AS r
+                SET item_key = COALESCE(
+                    (SELECT c.item_key FROM content_cache AS c WHERE c.bvid = r.bvid),
+                    ''
+                )
+                WHERE r.item_key = ''
+                """
             )
-        self._consolidate_content_identity_duplicates()
-        self.conn.execute(
-            """
-            UPDATE recommendations AS r
-            SET item_key = COALESCE(
-                (SELECT c.item_key FROM content_cache AS c WHERE c.bvid = r.bvid),
-                ''
-            )
-            WHERE r.item_key = ''
-            """
-        )
-        self.conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_content_cache_item_key
-            ON content_cache (item_key)
-            WHERE item_key != ''
-            """
-        )
+            if identity_index is None or cache_rows or index_needs_rebuild:
+                self.conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_content_cache_item_key
+                    ON content_cache (item_key)
+                    WHERE item_key != ''
+                    """
+                )
+            self.conn.commit()
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
         if cache_rows:
             logger.info(
                 "Repaired %d legacy content-cache row(s) with blank canonical identity",
@@ -15190,28 +15447,28 @@ class Database:
 
             member_bvids = [str(member["bvid"]) for member in members]
             self._redirect_legacy_saved_identity(member_bvids, item_key)
-            placeholders = ", ".join("?" for _ in member_bvids)
-            self.conn.execute(
-                f"""
-                UPDATE recommendations
-                SET bvid = ?, item_key = ?
-                WHERE bvid IN ({placeholders}) OR item_key = ?
-                """,
-                [keeper_bvid, item_key, *member_bvids, item_key],
-            )
+            for chunk in _chunks(member_bvids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                self.conn.execute(
+                    f"""
+                    UPDATE recommendations
+                    SET bvid = ?, item_key = ?
+                    WHERE bvid IN ({placeholders}) OR item_key = ?
+                    """,
+                    [keeper_bvid, item_key, *chunk, item_key],
+                )
             removed_bvids = [bvid for bvid in member_bvids if bvid != keeper_bvid]
-            if removed_bvids:
-                removed_placeholders = ", ".join("?" for _ in removed_bvids)
+            for chunk in _chunks(removed_bvids, 450):
+                removed_placeholders = ", ".join("?" for _ in chunk)
                 self.conn.execute(
                     f"DELETE FROM content_cache WHERE bvid IN ({removed_placeholders})",
-                    removed_bvids,
+                    chunk,
                 )
 
     def _redirect_legacy_saved_identity(self, storage_keys: list[str], item_key: str) -> None:
         """Preserve legacy saved-list identity before duplicate cache rows are removed."""
         if not storage_keys:
             return
-        placeholders = ", ".join("?" for _ in storage_keys)
         for table_name in ("watch_later", "favorites"):
             exists = self.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -15220,10 +15477,12 @@ class Database:
             if exists is None:
                 continue
             self._ensure_legacy_saved_item_key_column(table_name)
-            self.conn.execute(
-                f"UPDATE {table_name} SET item_key = ? WHERE bvid IN ({placeholders})",
-                [item_key, *storage_keys],
-            )
+            for chunk in _chunks(storage_keys, 450):
+                placeholders = ", ".join("?" for _ in chunk)
+                self.conn.execute(
+                    f"UPDATE {table_name} SET item_key = ? WHERE bvid IN ({placeholders})",
+                    [item_key, *chunk],
+                )
 
     def _ensure_discovery_candidate_columns(self) -> None:
         """Backfill discovery-candidate lifecycle columns for existing databases."""
@@ -15551,9 +15810,18 @@ class Database:
         if settlement_columns == target_columns:
             return
 
-        rows = [dict(row) for row in self.conn.execute("SELECT * FROM card_settlements")]
+        if self.conn.in_transaction:
+            self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
         try:
+            settlement_columns = {
+                str(row["name"])
+                for row in self.conn.execute("PRAGMA table_info(card_settlements)").fetchall()
+            }
+            if settlement_columns == target_columns:
+                self.conn.commit()
+                return
+            rows = [dict(row) for row in self.conn.execute("SELECT * FROM card_settlements")]
             self.conn.execute("DROP TABLE IF EXISTS card_settlements_wave_2")
             self.conn.execute(
                 """
@@ -15769,13 +16037,43 @@ class Database:
         for name, definition in _DISCOVERY_KEYWORD_METADATA_COLUMNS.items():
             if name not in column_names:
                 self.conn.execute(f"ALTER TABLE discovery_keywords ADD COLUMN {name} {definition}")
+        inflight_index = self.conn.execute(
+            """
+            SELECT sql
+            FROM sqlite_master
+            WHERE type = 'index' AND name = 'uq_discovery_keywords_inflight'
+            """
+        ).fetchone()
+        existing_inflight_sql = (
+            " ".join(str(inflight_index["sql"] or "").lower().split())
+            if inflight_index is not None
+            else ""
+        )
+        expected_inflight_sql = (
+            "create unique index uq_discovery_keywords_inflight "
+            "on discovery_keywords (platform, keyword, profile_kw_digest, keyword_kind) "
+            "where status in ('pending', 'claimed', 'executing')"
+        )
+        if existing_inflight_sql != expected_inflight_sql:
+            if self.conn.in_transaction:
+                self.conn.commit()
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if inflight_index is not None:
+                    self.conn.execute("DROP INDEX IF EXISTS uq_discovery_keywords_inflight")
+                self.conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_discovery_keywords_inflight
+                        ON discovery_keywords (platform, keyword, profile_kw_digest, keyword_kind)
+                        WHERE status IN ('pending', 'claimed', 'executing')
+                    """
+                )
+                self.conn.commit()
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
         self.conn.executescript("""
-            -- Partial uniqueness: only the in-flight triplet is unique, so
-            -- used/expired history never blocks re-generating the same word.
-            DROP INDEX IF EXISTS uq_discovery_keywords_inflight;
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_discovery_keywords_inflight
-                ON discovery_keywords (platform, keyword, profile_kw_digest, keyword_kind)
-                WHERE status IN ('pending', 'claimed', 'executing');
             CREATE INDEX IF NOT EXISTS idx_discovery_keywords_status_digest
                 ON discovery_keywords (platform, keyword_kind, status, profile_kw_digest);
             CREATE INDEX IF NOT EXISTS idx_discovery_keywords_status_used
@@ -16517,8 +16815,8 @@ class Database:
                     if keyword_key:
                         kept_keys.add(keyword_key)
 
-            if expired_ids:
-                placeholders = ", ".join("?" for _ in expired_ids)
+            for chunk in _chunks(expired_ids, 450):
+                placeholders = ", ".join("?" for _ in chunk)
                 conn.execute(
                     f"""
                     UPDATE discovery_keywords
@@ -16528,7 +16826,7 @@ class Database:
                       AND keyword_kind = ?
                       AND status = 'pending'
                     """,
-                    (*expired_ids, platform_key, kind),
+                    (*chunk, platform_key, kind),
                 )
             conn.commit()
         except Exception:
@@ -17163,105 +17461,105 @@ class Database:
         """Insert or merge reusable keyword-inspiration axes."""
 
         affected_interests: set[str] = set()
-        for axis in axes:
-            if not axis.axis_id or not axis.interest_label or not axis.axis_label:
-                continue
-            existing = self.conn.execute(
-                "SELECT * FROM discovery_inspiration_axis WHERE axis_id = ?",
-                (axis.axis_id,),
-            ).fetchone()
-            last_refreshed_at = axis.last_refreshed_at or axis.created_at
-            if existing is None:
-                self.conn.execute(
-                    """
-                    INSERT INTO discovery_inspiration_axis (
-                        axis_id, interest_label, interest_id, axis_label, axis_kind,
-                        example_terms, evidence_refs, source, time_sensitive,
-                        freshness_ttl_days, yield_score, admissions, use_count, status,
-                        created_at, last_used_at, last_refreshed_at
+        with self.write_tx() as conn:
+            for axis in axes:
+                if not axis.axis_id or not axis.interest_label or not axis.axis_label:
+                    continue
+                existing = conn.execute(
+                    "SELECT * FROM discovery_inspiration_axis WHERE axis_id = ?",
+                    (axis.axis_id,),
+                ).fetchone()
+                last_refreshed_at = axis.last_refreshed_at or axis.created_at
+                if existing is None:
+                    conn.execute(
+                        """
+                        INSERT INTO discovery_inspiration_axis (
+                            axis_id, interest_label, interest_id, axis_label, axis_kind,
+                            example_terms, evidence_refs, source, time_sensitive,
+                            freshness_ttl_days, yield_score, admissions, use_count, status,
+                            created_at, last_used_at, last_refreshed_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            axis.axis_id,
+                            axis.interest_label,
+                            axis.interest_id,
+                            axis.axis_label,
+                            axis.axis_kind,
+                            _json_array(axis.example_terms),
+                            _json_array(axis.evidence_refs),
+                            axis.source,
+                            int(axis.time_sensitive),
+                            axis.freshness_ttl_days,
+                            axis.yield_score,
+                            axis.admissions,
+                            axis.use_count + (1 if bump_usage else 0),
+                            axis.status,
+                            axis.created_at,
+                            axis.last_used_at,
+                            last_refreshed_at,
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        axis.axis_id,
-                        axis.interest_label,
-                        axis.interest_id,
-                        axis.axis_label,
-                        axis.axis_kind,
-                        _json_array(axis.example_terms),
-                        _json_array(axis.evidence_refs),
-                        axis.source,
-                        int(axis.time_sensitive),
-                        axis.freshness_ttl_days,
-                        axis.yield_score,
-                        axis.admissions,
-                        axis.use_count + (1 if bump_usage else 0),
-                        axis.status,
-                        axis.created_at,
-                        axis.last_used_at,
-                        last_refreshed_at,
-                    ),
-                )
-            else:
-                # No resurrection: a retired axis keeps merging evidence but its
-                # status never flips back — a proven-bad axis must not return via
-                # the LLM re-proposing the same label. ``stale`` MAY be revived by
-                # a fresh upsert (deliberate asymmetry: a topic can come back).
-                existing_status = str(existing["status"] or "active")
-                next_status = (
-                    existing_status
-                    if existing_status == "retired"
-                    else (axis.status or existing_status)
-                )
-                use_count = _metric_int(existing["use_count"]) + (1 if bump_usage else 0)
-                last_used_at = (
-                    axis.last_used_at or _optional_text(existing["last_used_at"])
-                    if bump_usage
-                    else _optional_text(existing["last_used_at"])
-                )
-                self.conn.execute(
-                    """
-                    UPDATE discovery_inspiration_axis
-                    SET interest_label = ?,
-                        interest_id = ?,
-                        axis_label = ?,
-                        axis_kind = ?,
-                        example_terms = ?,
-                        evidence_refs = ?,
-                        source = ?,
-                        time_sensitive = ?,
-                        freshness_ttl_days = ?,
-                        yield_score = ?,
-                        admissions = ?,
-                        use_count = ?,
-                        status = ?,
-                        last_used_at = ?,
-                        last_refreshed_at = ?
-                    WHERE axis_id = ?
-                    """,
-                    (
-                        axis.interest_label,
-                        axis.interest_id or str(existing["interest_id"] or ""),
-                        axis.axis_label,
-                        axis.axis_kind,
-                        _json_array_union(existing["example_terms"], axis.example_terms),
-                        _json_array_union(existing["evidence_refs"], axis.evidence_refs),
-                        axis.source or str(existing["source"] or ""),
-                        int(axis.time_sensitive),
-                        axis.freshness_ttl_days,
-                        max(_metric_float(existing["yield_score"]), axis.yield_score),
-                        max(_metric_int(existing["admissions"]), axis.admissions),
-                        use_count,
-                        next_status,
-                        last_used_at,
-                        last_refreshed_at,
-                        axis.axis_id,
-                    ),
-                )
-            affected_interests.add(axis.interest_label)
-        self.conn.commit()
-        for interest_label in sorted(affected_interests):
-            self._enforce_inspiration_axis_active_cap(interest_label)
+                else:
+                    # No resurrection: a retired axis keeps merging evidence but its
+                    # status never flips back — a proven-bad axis must not return via
+                    # the LLM re-proposing the same label. ``stale`` MAY be revived by
+                    # a fresh upsert (deliberate asymmetry: a topic can come back).
+                    existing_status = str(existing["status"] or "active")
+                    next_status = (
+                        existing_status
+                        if existing_status == "retired"
+                        else (axis.status or existing_status)
+                    )
+                    use_count = _metric_int(existing["use_count"]) + (1 if bump_usage else 0)
+                    last_used_at = (
+                        axis.last_used_at or _optional_text(existing["last_used_at"])
+                        if bump_usage
+                        else _optional_text(existing["last_used_at"])
+                    )
+                    conn.execute(
+                        """
+                        UPDATE discovery_inspiration_axis
+                        SET interest_label = ?,
+                            interest_id = ?,
+                            axis_label = ?,
+                            axis_kind = ?,
+                            example_terms = ?,
+                            evidence_refs = ?,
+                            source = ?,
+                            time_sensitive = ?,
+                            freshness_ttl_days = ?,
+                            yield_score = ?,
+                            admissions = ?,
+                            use_count = ?,
+                            status = ?,
+                            last_used_at = ?,
+                            last_refreshed_at = ?
+                        WHERE axis_id = ?
+                        """,
+                        (
+                            axis.interest_label,
+                            axis.interest_id or str(existing["interest_id"] or ""),
+                            axis.axis_label,
+                            axis.axis_kind,
+                            _json_array_union(existing["example_terms"], axis.example_terms),
+                            _json_array_union(existing["evidence_refs"], axis.evidence_refs),
+                            axis.source or str(existing["source"] or ""),
+                            int(axis.time_sensitive),
+                            axis.freshness_ttl_days,
+                            max(_metric_float(existing["yield_score"]), axis.yield_score),
+                            max(_metric_int(existing["admissions"]), axis.admissions),
+                            use_count,
+                            next_status,
+                            last_used_at,
+                            last_refreshed_at,
+                            axis.axis_id,
+                        ),
+                    )
+                affected_interests.add(axis.interest_label)
+            for interest_label in sorted(affected_interests):
+                self._enforce_inspiration_axis_active_cap(interest_label, conn=conn)
 
     def backfill_inspiration_axis_yield(
         self,
@@ -17296,51 +17594,51 @@ class Database:
         backfilled_at = now_utc.isoformat()
         prior = _INSPIRATION_AXIS_EXPLORATION_PRIOR
 
-        axis_rows = self.conn.execute("SELECT axis_id FROM discovery_inspiration_axis").fetchall()
-        known_axis_ids = {str(row["axis_id"]) for row in axis_rows}
+        with self.write_tx() as conn:
+            axis_rows = conn.execute("SELECT axis_id FROM discovery_inspiration_axis").fetchall()
+            known_axis_ids = {str(row["axis_id"]) for row in axis_rows}
 
-        uses: dict[str, int] = {}
-        admissions: dict[str, int] = {}
-        keyword_rows = self.conn.execute(
-            """
-            SELECT angle_id, angle_label, source_interest, status,
-                   COALESCE(yield_count, 0) AS yield_count
-            FROM discovery_keywords
-            WHERE created_at >= ?
-              AND (COALESCE(angle_id, '') != '' OR COALESCE(angle_label, '') != '')
-            """,
-            (since,),
-        ).fetchall()
-        for row in keyword_rows:
-            axis_id = _attribute_inspiration_axis_id(
-                angle_id=str(row["angle_id"] or ""),
-                source_interest=str(row["source_interest"] or ""),
-                angle_label=str(row["angle_label"] or ""),
-                known_axis_ids=known_axis_ids,
-            )
-            if axis_id is None or axis_id not in known_axis_ids:
-                continue
-            admissions[axis_id] = admissions.get(axis_id, 0) + _metric_int(row["yield_count"])
-            if str(row["status"] or "") in _INSPIRATION_CONSUMED_KEYWORD_STATUSES:
-                uses[axis_id] = uses.get(axis_id, 0) + 1
-
-        for row in axis_rows:
-            axis_id = str(row["axis_id"])
-            window_uses = uses.get(axis_id, 0)
-            axis_admissions = admissions.get(axis_id, 0)
-            yield_score = (axis_admissions + prior) / (window_uses + 1.0)
-            self.conn.execute(
+            uses: dict[str, int] = {}
+            admissions: dict[str, int] = {}
+            keyword_rows = conn.execute(
                 """
-                UPDATE discovery_inspiration_axis
-                SET window_uses = ?,
-                    admissions = ?,
-                    yield_score = ?,
-                    yield_backfilled_at = ?
-                WHERE axis_id = ?
+                SELECT angle_id, angle_label, source_interest, status,
+                       COALESCE(yield_count, 0) AS yield_count
+                FROM discovery_keywords
+                WHERE created_at >= ?
+                  AND (COALESCE(angle_id, '') != '' OR COALESCE(angle_label, '') != '')
                 """,
-                (window_uses, axis_admissions, yield_score, backfilled_at, axis_id),
-            )
-        self.conn.commit()
+                (since,),
+            ).fetchall()
+            for row in keyword_rows:
+                axis_id = _attribute_inspiration_axis_id(
+                    angle_id=str(row["angle_id"] or ""),
+                    source_interest=str(row["source_interest"] or ""),
+                    angle_label=str(row["angle_label"] or ""),
+                    known_axis_ids=known_axis_ids,
+                )
+                if axis_id is None or axis_id not in known_axis_ids:
+                    continue
+                admissions[axis_id] = admissions.get(axis_id, 0) + _metric_int(row["yield_count"])
+                if str(row["status"] or "") in _INSPIRATION_CONSUMED_KEYWORD_STATUSES:
+                    uses[axis_id] = uses.get(axis_id, 0) + 1
+
+            for row in axis_rows:
+                axis_id = str(row["axis_id"])
+                window_uses = uses.get(axis_id, 0)
+                axis_admissions = admissions.get(axis_id, 0)
+                yield_score = (axis_admissions + prior) / (window_uses + 1.0)
+                conn.execute(
+                    """
+                    UPDATE discovery_inspiration_axis
+                    SET window_uses = ?,
+                        admissions = ?,
+                        yield_score = ?,
+                        yield_backfilled_at = ?
+                    WHERE axis_id = ?
+                    """,
+                    (window_uses, axis_admissions, yield_score, backfilled_at, axis_id),
+                )
         return {
             "axes": len(axis_rows),
             "attributed_axes": len(set(uses) | set(admissions)),
@@ -17372,49 +17670,49 @@ class Database:
         now_utc = _axis_now_utc(now)
         purge_cutoff = now_utc - timedelta(days=_INSPIRATION_AXIS_PURGE_AFTER_DAYS)
 
-        staled_ids: list[str] = []
-        active_rows = self.conn.execute(
-            "SELECT * FROM discovery_inspiration_axis WHERE status = 'active'"
-        ).fetchall()
-        for row in active_rows:
-            if _axis_is_time_expired(row, now_utc):
-                staled_ids.append(str(row["axis_id"]))
-        if staled_ids:
-            self.conn.executemany(
-                "UPDATE discovery_inspiration_axis SET status = 'stale' WHERE axis_id = ?",
-                [(axis_id,) for axis_id in staled_ids],
-            )
+        with self.write_tx() as conn:
+            staled_ids: list[str] = []
+            active_rows = conn.execute(
+                "SELECT * FROM discovery_inspiration_axis WHERE status = 'active'"
+            ).fetchall()
+            for row in active_rows:
+                if _axis_is_time_expired(row, now_utc):
+                    staled_ids.append(str(row["axis_id"]))
+            if staled_ids:
+                conn.executemany(
+                    "UPDATE discovery_inspiration_axis SET status = 'stale' WHERE axis_id = ?",
+                    [(axis_id,) for axis_id in staled_ids],
+                )
 
-        retired = self.conn.execute(
-            """
-            UPDATE discovery_inspiration_axis
-            SET status = 'retired'
-            WHERE status = 'active'
-              AND window_uses >= ?
-              AND yield_score < ?
-            """,
-            (
-                _INSPIRATION_AXIS_RETIRE_MIN_WINDOW_USES,
-                _INSPIRATION_AXIS_RETIRE_YIELD_SCORE,
-            ),
-        ).rowcount
+            retired = conn.execute(
+                """
+                UPDATE discovery_inspiration_axis
+                SET status = 'retired'
+                WHERE status = 'active'
+                  AND window_uses >= ?
+                  AND yield_score < ?
+                """,
+                (
+                    _INSPIRATION_AXIS_RETIRE_MIN_WINDOW_USES,
+                    _INSPIRATION_AXIS_RETIRE_YIELD_SCORE,
+                ),
+            ).rowcount
 
-        purged_ids: list[str] = []
-        inactive_rows = self.conn.execute(
-            "SELECT axis_id, last_refreshed_at FROM discovery_inspiration_axis "
-            "WHERE status IN ('stale', 'retired')"
-        ).fetchall()
-        for row in inactive_rows:
-            refreshed_at = _parse_axis_datetime(row["last_refreshed_at"])
-            if refreshed_at is not None and refreshed_at < purge_cutoff:
-                purged_ids.append(str(row["axis_id"]))
-        if purged_ids:
-            self.conn.executemany(
-                "DELETE FROM discovery_inspiration_axis WHERE axis_id = ?",
-                [(axis_id,) for axis_id in purged_ids],
-            )
+            purged_ids: list[str] = []
+            inactive_rows = conn.execute(
+                "SELECT axis_id, last_refreshed_at FROM discovery_inspiration_axis "
+                "WHERE status IN ('stale', 'retired')"
+            ).fetchall()
+            for row in inactive_rows:
+                refreshed_at = _parse_axis_datetime(row["last_refreshed_at"])
+                if refreshed_at is not None and refreshed_at < purge_cutoff:
+                    purged_ids.append(str(row["axis_id"]))
+            if purged_ids:
+                conn.executemany(
+                    "DELETE FROM discovery_inspiration_axis WHERE axis_id = ?",
+                    [(axis_id,) for axis_id in purged_ids],
+                )
 
-        self.conn.commit()
         return {
             "staled": len(staled_ids),
             "retired": max(0, int(retired)),
@@ -17502,25 +17800,33 @@ class Database:
         )
         return [self._row_to_discovery_inspiration_axis(row) for row in ranked[:bounded_limit]]
 
-    def _enforce_inspiration_axis_active_cap(self, interest_label: str) -> None:
-        rows = self.conn.execute(
-            """
-            SELECT *
-            FROM discovery_inspiration_axis
-            WHERE interest_label = ?
-              AND status = 'active'
-            """,
-            (interest_label,),
-        ).fetchall()
-        if len(rows) <= _INSPIRATION_AXIS_ACTIVE_CAP:
+    def _enforce_inspiration_axis_active_cap(
+        self,
+        interest_label: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        if conn is not None:
+            rows = conn.execute(
+                """
+                SELECT *
+                FROM discovery_inspiration_axis
+                WHERE interest_label = ?
+                  AND status = 'active'
+                """,
+                (interest_label,),
+            ).fetchall()
+            if len(rows) <= _INSPIRATION_AXIS_ACTIVE_CAP:
+                return
+            ranked = sorted(rows, key=_axis_cap_sort_key)
+            stale_ids = [str(row["axis_id"]) for row in ranked[_INSPIRATION_AXIS_ACTIVE_CAP:]]
+            conn.executemany(
+                "UPDATE discovery_inspiration_axis SET status = 'stale' WHERE axis_id = ?",
+                [(axis_id,) for axis_id in stale_ids],
+            )
             return
-        ranked = sorted(rows, key=_axis_cap_sort_key)
-        stale_ids = [str(row["axis_id"]) for row in ranked[_INSPIRATION_AXIS_ACTIVE_CAP:]]
-        self.conn.executemany(
-            "UPDATE discovery_inspiration_axis SET status = 'stale' WHERE axis_id = ?",
-            [(axis_id,) for axis_id in stale_ids],
-        )
-        self.conn.commit()
+        with self.write_tx() as tx_conn:
+            self._enforce_inspiration_axis_active_cap(interest_label, conn=tx_conn)
 
     def upsert_discovery_inspiration_seed(
         self,
@@ -18275,33 +18581,35 @@ class Database:
         """
         import json
 
-        cur = self.conn.cursor()
-        cur.execute("DELETE FROM user_visual_clusters")
-        for c in clusters:
-            polarity = str(c.get("polarity", "")).strip()
-            if polarity not in {"pos", "neg"}:
-                continue
-            vec = c.get("centroid")
-            if not isinstance(vec, list) or not vec:
-                continue
-            cur.execute(
-                "INSERT INTO user_visual_clusters "
-                "(polarity, centroid, member_count, embedding_fingerprint, embedding_dimension) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (
-                    polarity,
-                    json.dumps([float(x) for x in vec]),
-                    int(c.get("member_count", 0) or 0),
-                    str(c.get("embedding_fingerprint", embedding_fingerprint) or "").strip(),
-                    max(
-                        0,
-                        int(
-                            c.get("embedding_dimension", embedding_dimension) or embedding_dimension
+        with self.write_tx() as conn:
+            cur = conn.cursor()
+            cur.execute("DELETE FROM user_visual_clusters")
+            for c in clusters:
+                polarity = str(c.get("polarity", "")).strip()
+                if polarity not in {"pos", "neg"}:
+                    continue
+                vec = c.get("centroid")
+                if not isinstance(vec, list) or not vec:
+                    continue
+                cur.execute(
+                    "INSERT INTO user_visual_clusters "
+                    "(polarity, centroid, member_count, "
+                    "embedding_fingerprint, embedding_dimension) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        polarity,
+                        json.dumps([float(x) for x in vec]),
+                        int(c.get("member_count", 0) or 0),
+                        str(c.get("embedding_fingerprint", embedding_fingerprint) or "").strip(),
+                        max(
+                            0,
+                            int(
+                                c.get("embedding_dimension", embedding_dimension)
+                                or embedding_dimension
+                            ),
                         ),
                     ),
-                ),
-            )
-        self.conn.commit()
+                )
 
     def get_user_visual_profile_state(self) -> dict[str, Any]:
         """Return the last visual-profile rebuild receipt, if present."""
@@ -19173,22 +19481,52 @@ class Database:
                 i.content_id,
                 i.content_url,
                 i.content_type,
-                COALESCE(NULLIF(i.title, ''), (
-                    SELECT cc.title FROM content_cache cc
-                    WHERE cc.bvid = i.content_id OR cc.content_id = i.content_id
-                    LIMIT 1
-                ), i.title) AS title,
-                COALESCE(NULLIF(i.author_name, ''), (
-                    SELECT COALESCE(NULLIF(cc.up_name, ''), cc.author_name)
-                    FROM content_cache cc
-                    WHERE cc.bvid = i.content_id OR cc.content_id = i.content_id
-                    LIMIT 1
-                ), i.author_name) AS author_name,
-                COALESCE(NULLIF(i.cover_url, ''), (
-                    SELECT cc.cover_url FROM content_cache cc
-                    WHERE cc.bvid = i.content_id OR cc.content_id = i.content_id
-                    LIMIT 1
-                ), '') AS cover_url,
+                COALESCE(
+                    NULLIF(i.title, ''),
+                    (SELECT cc.title FROM content_cache cc WHERE cc.item_key = i.item_key LIMIT 1),
+                    (
+                        SELECT cc.title FROM content_cache cc
+                        WHERE (cc.bvid = i.content_id OR cc.content_id = i.content_id)
+                          AND normalize_source_platform(cc.source_platform)
+                              = normalize_source_platform(i.source_platform)
+                        LIMIT 1
+                    ),
+                    i.title
+                ) AS title,
+                COALESCE(
+                    NULLIF(i.author_name, ''),
+                    (
+                        SELECT COALESCE(NULLIF(cc.up_name, ''), cc.author_name)
+                        FROM content_cache cc
+                        WHERE cc.item_key = i.item_key
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT COALESCE(NULLIF(cc.up_name, ''), cc.author_name)
+                        FROM content_cache cc
+                        WHERE (cc.bvid = i.content_id OR cc.content_id = i.content_id)
+                          AND normalize_source_platform(cc.source_platform)
+                              = normalize_source_platform(i.source_platform)
+                        LIMIT 1
+                    ),
+                    i.author_name
+                ) AS author_name,
+                COALESCE(
+                    NULLIF(i.cover_url, ''),
+                    (
+                        SELECT cc.cover_url FROM content_cache cc
+                        WHERE cc.item_key = i.item_key
+                        LIMIT 1
+                    ),
+                    (
+                        SELECT cc.cover_url FROM content_cache cc
+                        WHERE (cc.bvid = i.content_id OR cc.content_id = i.content_id)
+                          AND normalize_source_platform(cc.source_platform)
+                              = normalize_source_platform(i.source_platform)
+                        LIMIT 1
+                    ),
+                    ''
+                ) AS cover_url,
                 i.created_at,
                 i.updated_at,
                 m.note,
@@ -19340,7 +19678,7 @@ class Database:
                 """,
                 (f"-{CONTENT_HISTORY_RETENTION_DAYS} days",),
             )
-            direct_bilibili_clause = "bvid = ? OR" if legacy_bvid is not None else ""
+            direct_bilibili_clause = "bvid = ? OR" if legacy_bvid else ""
             legacy_params = (legacy_bvid, normalized_key) if legacy_bvid else (normalized_key,)
             legacy_cursor = conn.execute(
                 f"""
@@ -19560,37 +19898,44 @@ class Database:
         cleaned_keys = list(dict.fromkeys(key.strip() for key in raw_keys if key.strip()))
         if raw_keys and not cleaned_keys:
             raise ValueError("item_keys must contain at least one non-blank key")
-        params: list[Any] = [normalized_kind]
-        item_filter = ""
-        if cleaned_keys:
-            placeholders = ", ".join("?" for _ in cleaned_keys)
-            item_filter = f" AND m.item_key IN ({placeholders})"
-            params.extend(cleaned_keys)
-
-        conn = self.open_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                """
-                SELECT m.item_key
-                FROM saved_memberships AS m
-                LEFT JOIN native_save_states AS n
-                  ON n.list_kind = m.list_kind AND n.item_key = m.item_key
-                WHERE m.list_kind = ?
-                  AND (
-                      n.status IS NULL
-                      OR (n.status = 'pending' AND n.task_id = '')
-                      OR n.status IN (
-                          'login_required', 'rate_limited',
-                          'extension_required', 'failed'
+        with self.write_tx() as conn:
+            key_batches: list[list[str] | None] = (
+                list(_chunks(cleaned_keys, 450)) if cleaned_keys else [None]
+            )
+            matched_rows: list[tuple[str, str]] = []
+            for batch in key_batches:
+                params: list[Any] = [normalized_kind]
+                item_filter = ""
+                if batch is not None:
+                    placeholders = ", ".join("?" for _ in batch)
+                    item_filter = f" AND m.item_key IN ({placeholders})"
+                    params.extend(batch)
+                rows = conn.execute(
+                    """
+                    SELECT m.item_key, m.added_at
+                    FROM saved_memberships AS m
+                    LEFT JOIN native_save_states AS n
+                      ON n.list_kind = m.list_kind AND n.item_key = m.item_key
+                    WHERE m.list_kind = ?
+                      AND (
+                          n.status IS NULL
+                          OR (n.status = 'pending' AND n.task_id = '')
+                          OR n.status IN (
+                              'login_required', 'rate_limited',
+                              'extension_required', 'failed'
+                          )
                       )
-                  )
-                """
-                + item_filter
-                + " ORDER BY m.added_at DESC, m.item_key ASC",
-                params,
-            ).fetchall()
-            claimed_keys = [str(row["item_key"]) for row in rows]
+                    """
+                    + item_filter
+                    + " ORDER BY m.added_at DESC, m.item_key ASC",
+                    params,
+                ).fetchall()
+                matched_rows.extend(
+                    (str(row["item_key"]), str(row["added_at"] or "")) for row in rows
+                )
+            matched_rows.sort(key=lambda item: item[0])
+            matched_rows.sort(key=lambda item: item[1], reverse=True)
+            claimed_keys = list(dict.fromkeys(item_key for item_key, _ in matched_rows))
             for item_key in claimed_keys:
                 conn.execute(
                     """
@@ -19618,13 +19963,7 @@ class Database:
                     """,
                     (normalized_kind, item_key, normalized_kind, normalized_task_id),
                 )
-            conn.commit()
             return claimed_keys
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def create_native_sync_task_snapshot(
         self,
@@ -19859,11 +20198,12 @@ class Database:
     def discard_native_sync_task(self, task_id: str) -> bool:
         """Delete an unreturned task ledger after task-starter registration fails."""
         normalized_task_id = self._native_task_id(task_id)
-        cursor = self._execute_write(
-            "DELETE FROM native_save_tasks WHERE task_id = ?",
-            (normalized_task_id,),
-        )
-        return int(cursor.rowcount or 0) > 0
+        with self.write_tx(enforce_foreign_keys=True) as conn:
+            cursor = conn.execute(
+                "DELETE FROM native_save_tasks WHERE task_id = ?",
+                (normalized_task_id,),
+            )
+            return int(cursor.rowcount or 0) > 0
 
     def release_native_sync_task(self, task_id: str) -> int:
         """Release pending ownership when a task could not be registered."""
@@ -19892,66 +20232,64 @@ class Database:
         cleaned_keys = list(dict.fromkeys(key.strip() for key in raw_keys if key.strip()))
         if raw_keys and not cleaned_keys:
             raise ValueError("item_keys must contain at least one non-blank key")
-        item_filter = ""
-        params: list[Any] = [normalized_kind]
-        if cleaned_keys:
-            placeholders = ", ".join("?" for _ in cleaned_keys)
-            item_filter = f" AND item_key IN ({placeholders})"
-            params.extend(cleaned_keys)
         age = max(0, int(stale_after_seconds))
         cutoff = f"-{age} seconds"
-        params.extend((cutoff, cutoff))
-        where_sql = (
-            """
-            WHERE list_kind = ? AND status = 'pending' AND task_id != ''
-            """
-            + item_filter
-            + """
-              AND (
-                  (task_started_at IS NULL AND task_claimed_at IS NOT NULL
-                   AND task_claimed_at <= datetime('now', ?))
-                  OR
-                  (task_started_at IS NOT NULL
-                   AND (task_heartbeat_at IS NULL
-                        OR task_heartbeat_at <= datetime('now', ?)))
-              )
-            """
+        key_batches: list[list[str] | None] = (
+            list(_chunks(cleaned_keys, 450)) if cleaned_keys else [None]
         )
-        conn = self.open_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                "SELECT task_id, item_key FROM native_save_states " + where_sql,
-                params,
-            ).fetchall()
-            for row in rows:
-                conn.execute(
+        released = 0
+        with self.write_tx() as conn:
+            for batch in key_batches:
+                params: list[Any] = [normalized_kind]
+                item_filter = ""
+                if batch is not None:
+                    placeholders = ", ".join("?" for _ in batch)
+                    item_filter = f" AND item_key IN ({placeholders})"
+                    params.extend(batch)
+                params.extend((cutoff, cutoff))
+                where_sql = (
                     """
-                    UPDATE native_save_task_items
-                    SET status = 'failed', is_live = 0,
-                        last_error_code = 'interrupted',
-                        last_error_message = 'Native save was interrupted',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE task_id = ? AND item_key = ? AND is_live = 1
-                    """,
-                    (str(row["task_id"]), str(row["item_key"])),
+                    WHERE list_kind = ? AND status = 'pending' AND task_id != ''
+                    """
+                    + item_filter
+                    + """
+                      AND (
+                          (task_started_at IS NULL AND task_claimed_at IS NOT NULL
+                           AND task_claimed_at <= datetime('now', ?))
+                          OR
+                          (task_started_at IS NOT NULL
+                           AND (task_heartbeat_at IS NULL
+                                OR task_heartbeat_at <= datetime('now', ?)))
+                      )
+                    """
                 )
-            cursor = conn.execute(
-                """
-                UPDATE native_save_states
-                SET task_id = '', execution_id = '', task_claimed_at = NULL,
-                    task_started_at = NULL, task_heartbeat_at = NULL, task_runner_id = ''
-                """
-                + where_sql,
-                params,
-            )
-            conn.commit()
-            return int(cursor.rowcount or 0)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                rows = conn.execute(
+                    "SELECT task_id, item_key FROM native_save_states " + where_sql,
+                    params,
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        """
+                        UPDATE native_save_task_items
+                        SET status = 'failed', is_live = 0,
+                            last_error_code = 'interrupted',
+                            last_error_message = 'Native save was interrupted',
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE task_id = ? AND item_key = ? AND is_live = 1
+                        """,
+                        (str(row["task_id"]), str(row["item_key"])),
+                    )
+                cursor = conn.execute(
+                    """
+                    UPDATE native_save_states
+                    SET task_id = '', execution_id = '', task_claimed_at = NULL,
+                        task_started_at = NULL, task_heartbeat_at = NULL, task_runner_id = ''
+                    """
+                    + where_sql,
+                    params,
+                )
+                released += int(cursor.rowcount or 0)
+        return released
 
     def release_stale_pending_native_sync_task(
         self,
@@ -20428,60 +20766,59 @@ class Database:
         cleaned_keys = list(dict.fromkeys(key.strip() for key in raw_keys if key.strip()))
         if raw_keys and not cleaned_keys:
             raise ValueError("item_keys must contain at least one non-blank key")
-        item_filter = ""
-        params: list[Any] = [normalized_kind]
-        if cleaned_keys:
-            placeholders = ", ".join("?" for _ in cleaned_keys)
-            item_filter = f" AND item_key IN ({placeholders})"
-            params.extend(cleaned_keys)
         age = max(0, int(stale_after_seconds))
-        params.append(f"-{age} seconds")
-        where_sql = (
-            """
-            WHERE list_kind = ? AND status = 'syncing'
-            """
-            + item_filter
-            + """
-              AND last_attempt_at IS NOT NULL
-              AND last_attempt_at <= datetime('now', ?)
-            """
+        cutoff = f"-{age} seconds"
+        key_batches: list[list[str] | None] = (
+            list(_chunks(cleaned_keys, 450)) if cleaned_keys else [None]
         )
-        conn = self.open_connection()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            rows = conn.execute(
-                "SELECT task_id, item_key FROM native_save_states " + where_sql,
-                params,
-            ).fetchall()
-            for row in rows:
-                conn.execute(
+        recovered = 0
+        with self.write_tx() as conn:
+            for batch in key_batches:
+                params: list[Any] = [normalized_kind]
+                item_filter = ""
+                if batch is not None:
+                    placeholders = ", ".join("?" for _ in batch)
+                    item_filter = f" AND item_key IN ({placeholders})"
+                    params.extend(batch)
+                params.append(cutoff)
+                where_sql = (
                     """
-                    UPDATE native_save_task_items
-                    SET status = 'failed', is_live = 0,
-                        last_error_code = 'interrupted',
-                        last_error_message = 'Native save was interrupted',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE task_id = ? AND item_key = ? AND is_live = 1
-                    """,
-                    (str(row["task_id"]), str(row["item_key"])),
+                    WHERE list_kind = ? AND status = 'syncing'
+                    """
+                    + item_filter
+                    + """
+                      AND last_attempt_at IS NOT NULL
+                      AND last_attempt_at <= datetime('now', ?)
+                    """
                 )
-            cursor = conn.execute(
-                """
-                UPDATE native_save_states
-                SET status = 'failed', execution_id = '', task_runner_id = '',
-                    last_error_code = 'interrupted',
-                    last_error_message = 'Native save was interrupted'
-                """
-                + where_sql,
-                params,
-            )
-            conn.commit()
-            return int(cursor.rowcount or 0)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                rows = conn.execute(
+                    "SELECT task_id, item_key FROM native_save_states " + where_sql,
+                    params,
+                ).fetchall()
+                for row in rows:
+                    conn.execute(
+                        """
+                        UPDATE native_save_task_items
+                        SET status = 'failed', is_live = 0,
+                            last_error_code = 'interrupted',
+                            last_error_message = 'Native save was interrupted',
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE task_id = ? AND item_key = ? AND is_live = 1
+                        """,
+                        (str(row["task_id"]), str(row["item_key"])),
+                    )
+                cursor = conn.execute(
+                    """
+                    UPDATE native_save_states
+                    SET status = 'failed', execution_id = '', task_runner_id = '',
+                        last_error_code = 'interrupted',
+                        last_error_message = 'Native save was interrupted'
+                    """
+                    + where_sql,
+                    params,
+                )
+                recovered += int(cursor.rowcount or 0)
+        return recovered
 
     def list_native_sync_eligible(
         self,
@@ -20490,36 +20827,47 @@ class Database:
     ) -> list[dict[str, Any]]:
         """List memberships eligible for an initial sync or a manual retry."""
         normalized_kind = self._saved_list_kind(list_kind)
-        params: list[Any] = [normalized_kind]
-        item_filter = ""
-        if item_keys:
-            cleaned_keys = [item_key.strip() for item_key in item_keys]
-            placeholders = ", ".join("?" for _ in cleaned_keys)
-            item_filter = f" AND m.item_key IN ({placeholders})"
-            params.extend(cleaned_keys)
+        cleaned_keys = (
+            list(dict.fromkeys(item_key.strip() for item_key in item_keys)) if item_keys else []
+        )
+        key_batches: list[list[str] | None] = (
+            list(_chunks(cleaned_keys, 450)) if cleaned_keys else [None]
+        )
         self._ensure_fresh_read()
-        rows = self.conn.execute(
-            self._saved_membership_select()
-            + """
-            WHERE m.list_kind = ?
-              AND (
-                  n.status IS NULL
-                  OR (n.status = 'pending' AND n.task_id = '')
-                  OR n.status IN (
-                      'login_required', 'rate_limited',
-                      'extension_required', 'failed'
+        collected: list[dict[str, Any]] = []
+        for batch in key_batches:
+            params: list[Any] = [normalized_kind]
+            item_filter = ""
+            if batch is not None:
+                placeholders = ", ".join("?" for _ in batch)
+                item_filter = f" AND m.item_key IN ({placeholders})"
+                params.extend(batch)
+            rows = self.conn.execute(
+                self._saved_membership_select()
+                + """
+                WHERE m.list_kind = ?
+                  AND (
+                      n.status IS NULL
+                      OR (n.status = 'pending' AND n.task_id = '')
+                      OR n.status IN (
+                          'login_required', 'rate_limited',
+                          'extension_required', 'failed'
+                      )
+                      OR (
+                          n.status = 'unsupported'
+                          AND n.last_error_code = 'unsupported_adapter_missing'
+                      )
                   )
-                  OR (
-                      n.status = 'unsupported'
-                      AND n.last_error_code = 'unsupported_adapter_missing'
-                  )
-              )
-            """
-            + item_filter
-            + " ORDER BY m.added_at DESC, m.item_key ASC",
-            params,
-        ).fetchall()
-        return [dict(row) for row in rows]
+                """
+                + item_filter
+                + " ORDER BY m.added_at DESC, m.item_key ASC",
+                params,
+            ).fetchall()
+            collected.extend(dict(row) for row in rows)
+        if len(key_batches) > 1:
+            collected.sort(key=lambda row: str(row.get("item_key") or ""))
+            collected.sort(key=lambda row: str(row.get("added_at") or ""), reverse=True)
+        return collected
 
     def list_native_save_states_by_task(self, task_id: str) -> list[dict[str, Any]]:
         """Return task states in snapshot order, with legacy-order fallback."""
@@ -22265,16 +22613,19 @@ class Database:
         unique = list(dict.fromkeys(str(key) for key in item_keys if str(key)))
         if not unique:
             return set()
-        placeholders = ", ".join("?" for _ in unique)
         self._ensure_fresh_read()
-        rows = self.conn.execute(
-            f"""
-            SELECT item_key FROM web_source_seen
-            WHERE recipe_id = ? AND item_key IN ({placeholders})
-            """,
-            (recipe_id, *unique),
-        ).fetchall()
-        return {str(row["item_key"]) for row in rows}
+        seen: set[str] = set()
+        for chunk in _chunks(unique, 450):
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"""
+                SELECT item_key FROM web_source_seen
+                WHERE recipe_id = ? AND item_key IN ({placeholders})
+                """,
+                (recipe_id, *chunk),
+            ).fetchall()
+            seen.update(str(row["item_key"]) for row in rows)
+        return seen
 
     @staticmethod
     def _row_to_recipe(row: Any) -> dict[str, Any]:
