@@ -8991,25 +8991,38 @@ def create_app(
             return denied
         from openbiliclaw.api.source_auth.probe_cache import LIVE_PROBES
         from openbiliclaw.api.source_auth.staged import clear_staged_bilibili_cookie
+        from openbiliclaw.api.source_auth.write import _BILIBILI_CONFIG_WRITE_LOCK
         from openbiliclaw.bilibili.auth import AuthManager
-        from openbiliclaw.config import _default_config_path, load_config, save_config
+        from openbiliclaw.config import (
+            load_config,
+            load_config_with_diagnostics,
+            save_config,
+        )
 
         async with _CONFIG_SAVE_LOCK:
-            cfg = load_config()
-            active_cfg = _pin_active_runtime_config(cfg)
-            AuthManager(active_cfg.data_path).clear_cookie()
-            with suppress(Exception):
-                clear_staged_bilibili_cookie(active_runtime_data_path)
-            had_config_cookie = bool(str(getattr(cfg.bilibili, "cookie", "") or "").strip())
-            cfg.bilibili.cookie = ""
-            config_path = _default_config_path()
-            if had_config_cookie and config_path.exists():
-                save_config(cfg, config_path)
-            last_good_bili = getattr(config_last_good, "bilibili", None)
-            if last_good_bili is not None:
-                last_good_bili.cookie = ""
-            with suppress(Exception):
-                LIVE_PROBES.clear("bilibili")
+            with _BILIBILI_CONFIG_WRITE_LOCK:
+                cfg = load_config()
+                active_cfg = _pin_active_runtime_config(cfg)
+                AuthManager(active_cfg.data_path).clear_cookie()
+                with suppress(Exception):
+                    clear_staged_bilibili_cookie(active_runtime_data_path)
+                cfg.bilibili.cookie = ""
+                explicit_config_path = os.environ.get("OPENBILICLAW_CONFIG", "").strip() or None
+                disk_cfg, diagnostics = load_config_with_diagnostics(
+                    explicit_config_path,
+                    ensure_default_file=False,
+                )
+                if diagnostics.config_path is not None and diagnostics.config_path.exists():
+                    if disk_cfg.data_path != active_cfg.data_path:
+                        AuthManager(disk_cfg.data_path).clear_cookie()
+                    if str(getattr(disk_cfg.bilibili, "cookie", "") or "").strip():
+                        disk_cfg.bilibili.cookie = ""
+                        save_config(disk_cfg, diagnostics.config_path)
+                last_good_bili = getattr(config_last_good, "bilibili", None)
+                if last_good_bili is not None:
+                    last_good_bili.cookie = ""
+                with suppress(Exception):
+                    LIVE_PROBES.clear("bilibili")
 
         if getattr(ctx, "bilibili_client", None) is not None:
             with suppress(Exception):
@@ -24430,6 +24443,19 @@ def create_app(
         if "decision" in update:
             from openbiliclaw.config import update_decision_config
 
+            decision_data = update["decision"]
+            if isinstance(decision_data, dict):
+                providers_data = decision_data.get("providers")
+                if isinstance(providers_data, dict):
+                    jev_data = providers_data.get("jev")
+                    if isinstance(jev_data, dict) and "api_key_env" in jev_data:
+                        new_jev_env = str(jev_data["api_key_env"] or "").strip()
+                        current_jev_env = str(cfg.decision.providers.jev.api_key_env or "").strip()
+                        _require_local_system_field(
+                            "decision.providers.jev.api_key_env",
+                            new_jev_env,
+                            current_jev_env,
+                        )
             try:
                 cfg.decision = update_decision_config(cfg.decision, update["decision"])
             except ConfigError as exc:

@@ -368,6 +368,70 @@ def test_tls_proxy_ws_relay_drains_ssl_pending_without_select_stall(
     assert bytes(backend_sock.received) == b"hello-ssl-pending"
 
 
+def test_tls_proxy_trusted_proxy_end_to_end_login_csrf_ws_and_remote_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With trusted_proxies=['127.0.0.1'], tls_proxy's preserved https Origin +
+    X-Forwarded-Proto: https + X-Forwarded-For keeps same-origin login/CSRF/WS
+    working while denying trusted-local bypass for remote peers."""
+    app, _db, _cfg_path = _build_auth_app(
+        tmp_path,
+        monkeypatch,
+        enabled=True,
+        trust_loopback=True,
+        config_mutator=lambda cfg: setattr(cfg.api.auth, "trusted_proxies", ["127.0.0.1"]),
+    )
+    lan_host = "192.168.1.10:8443"
+    lan_origin = f"https://{lan_host}"
+    forwarded_remote = {
+        "Host": lan_host,
+        "Origin": lan_origin,
+        "X-Forwarded-For": "192.168.1.55",
+        "X-Forwarded-Proto": "https",
+    }
+    # Simulate traffic arriving from tls_proxy on 127.0.0.1 for remote client 192.168.1.55.
+    with TestClient(app, client=("127.0.0.1", 5000), base_url=f"http://{lan_host}") as proxied:
+        # 1. Remote peer through trusted proxy must NOT inherit trusted-local bypass.
+        assert proxied.get("/api/favorites/BV1AUDIT", headers=forwarded_remote).status_code == 401
+        assert (
+            proxied.post(
+                "/api/auth/admin",
+                json={"enabled": False},
+                headers=forwarded_remote,
+            ).status_code
+            == 403
+        )
+        # 2. Same-origin HTTPS login succeeds and sets Secure session cookie.
+        login = proxied.post(
+            "/api/auth/login",
+            json={"password": "hunter2"},
+            headers=forwarded_remote,
+        )
+        assert login.status_code == 200
+        assert login.json() == {"ok": True}
+        set_cookie = login.headers.get("set-cookie", "")
+        assert "Secure" in set_cookie or "secure" in set_cookie.lower()
+        session_cookie = login.cookies.get(ac.COOKIE_NAME)
+        assert session_cookie
+        # Relay the browser's Secure cookie across the internal proxy HTTP hop,
+        # matching how tls_proxy forwards the client's Cookie header.
+        authed_forwarded = {
+            **forwarded_remote,
+            "Cookie": f"{ac.COOKIE_NAME}={session_cookie}",
+        }
+        # 3. Cookie CSRF write with preserved https Origin + X-OBC-Auth succeeds.
+        fav = proxied.post(
+            "/api/favorites",
+            json={"bvid": "BV1AUDIT"},
+            headers={**authed_forwarded, "X-OBC-Auth": "1"},
+        )
+        assert fav.status_code == 200
+        # 4. Same-origin HTTPS WebSocket handshake with session cookie succeeds.
+        with proxied.websocket_connect("/api/runtime-stream", headers=authed_forwarded):
+            pass
+
+
 def test_migration_request_blocks_when_trust_loopback_disabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -723,6 +787,7 @@ def test_put_config_forbids_remote_modification_of_system_paths_and_env_vars(
             {"sources": {"tiktok": {"cookie_env": "OPENAI_API_KEY"}}},
             {"sources": {"twitter": {"cookie_env": "OPENAI_API_KEY"}}},
             {"sources": {"v2ex": {"token_env": "OPENAI_API_KEY"}}},
+            {"decision": {"providers": {"jev": {"api_key_env": "OPENAI_API_KEY"}}}},
         ]
         for payload in forbidden_payloads:
             resp = remote.put("/api/config", json=payload, headers=csrf_headers)
@@ -931,6 +996,50 @@ def test_delete_bilibili_auth_session_clears_config_toml_cookie(
 
         # Neither config.toml nor data/bilibili_cookie.json still holds the cookie.
         assert load_config(config_path).bilibili.cookie == ""
+        assert AuthManager(cfg.data_path).load_cookie() == ""
+        assert local.post("/api/bilibili/auth/export", json={}).status_code == 401
+
+
+def test_delete_bilibili_auth_session_respects_openbiliclaw_config_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openbiliclaw.bilibili.auth import AuthManager
+
+    project_root = tmp_path / "project-root"
+    project_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(project_root))
+
+    custom_dir = tmp_path / "custom-cfg-dir"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    custom_cfg_path = custom_dir / "custom-config.toml"
+    cookie = "SESSDATA=custom-secret; bili_jct=csrf; DedeUserID=67890"
+    cfg = Config()
+    cfg.data_dir = str(tmp_path / "custom-data")
+    cfg.scheduler.enabled = False
+    cfg.llm.default_provider = "ollama"
+    cfg.llm.ollama.model = "llama3"
+    cfg.api.auth.enabled = False
+    cfg.bilibili.cookie = cookie
+    save_config(cfg, custom_cfg_path)
+    monkeypatch.setenv("OPENBILICLAW_CONFIG", str(custom_cfg_path))
+    AuthManager(cfg.data_path).set_cookie(cookie)
+
+    db = Database(tmp_path / "custom-data" / "audit26-custom.db")
+    db.initialize()
+    app = create_app(
+        memory_manager=SimpleNamespace(
+            load_discovery_runtime_state=lambda: {},
+            load_cognition_updates=lambda: [],
+        ),
+        database=db,
+        soul_engine=SimpleNamespace(get_profile=lambda: None),
+    )
+
+    with TestClient(app, client=("127.0.0.1", 5000), base_url=_LOOPBACK_ORIGIN) as local:
+        deleted = local.delete("/api/bilibili/auth/session")
+        assert deleted.status_code == 200
+        assert load_config(custom_cfg_path).bilibili.cookie == ""
         assert AuthManager(cfg.data_path).load_cookie() == ""
         assert local.post("/api/bilibili/auth/export", json={}).status_code == 401
 

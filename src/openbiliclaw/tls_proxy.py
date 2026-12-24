@@ -850,7 +850,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             for value in self.headers.get_all("Connection", [])
             for token in value.split(",")
         }
-        forwarded_origin = _rewrite_origin(origin, host_header) if origin else None
+        # Preserve the validated HTTPS (or extension) Origin unchanged so the
+        # backend's trusted-proxy ``AuthGate.effective()`` (which reads our
+        # ``X-Forwarded-Proto: https`` header) matches ``same_origin()`` for
+        # login, Cookie CSRF, and WebSocket handshakes.
+        forwarded_origin = origin.strip() if origin else None
 
         conn: HTTPConnection | None = None
         try:

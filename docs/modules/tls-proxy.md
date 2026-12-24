@@ -36,9 +36,9 @@ LAN 场景。两者不应同时启用。
 
 ```text
 TLS client
-  → parse Host + Origin / reject foreign Web origin
-  → terminate TLS
-  → rewrite validated Web Origin https→http for backend same-origin contract
+  → parse Host + Origin / validate SAN Host & reject foreign Web origin
+  → terminate TLS (worker thread with handshake timeout)
+  → strip spoofed forwarding headers; inject real peer X-Forwarded-For + X-Forwarded-Proto: https; preserve validated HTTPS/extension Origin
   → forward to connectable API host (0.0.0.0→127.0.0.1, ::→::1)
   → strip hop-by-hop response headers / preserve duplicates / Secure cookies
   → TLS client
