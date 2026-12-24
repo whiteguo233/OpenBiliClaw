@@ -1037,3 +1037,144 @@ def test_packaging_iss_install_ps1_docker_and_tailnet_hardening() -> None:
     tailnet_go = (REPO_ROOT / "cmd/openbiliclaw-tailnet/main.go").read_text(encoding="utf-8")
     assert "shutdownTimeout    = 2 * time.Second" in tailnet_go
     assert "httpServer.Close()" in tailnet_go
+
+
+@pytest.mark.asyncio
+async def test_safe_web_transport_decompresses_gzip_and_deflate_and_blocks_zip_bombs() -> None:
+    import gzip
+    import zlib
+
+    from openbiliclaw.sources.web_public import SafeWebTransport, WebFetchError
+
+    class _ChunkedStream(httpx.AsyncByteStream):
+        def __init__(self, payload: bytes, chunk_size: int = 32) -> None:
+            self._payload = payload
+            self._chunk_size = chunk_size
+
+        async def __aiter__(self):  # type: ignore[override]
+            for idx in range(0, len(self._payload), self._chunk_size):
+                yield self._payload[idx : idx + self._chunk_size]
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _public_resolver(_host: str, _port: int) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    html_body = b"<html><head><title>Gzipped Public Page</title></head><body>ok</body></html>"
+    gzipped = gzip.compress(html_body)
+    deflated = zlib.compress(html_body)
+    zip_bomb = gzip.compress(b"A" * (2 * 1024 * 1024))
+    assert len(zip_bomb) < 4096
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/gzip":
+            return httpx.Response(
+                200,
+                stream=_ChunkedStream(gzipped, chunk_size=17),
+                headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"},
+            )
+        if request.url.path == "/deflate":
+            return httpx.Response(
+                200,
+                stream=_ChunkedStream(deflated, chunk_size=19),
+                headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "deflate"},
+            )
+        if request.url.path == "/bomb":
+            return httpx.Response(
+                200,
+                stream=_ChunkedStream(zip_bomb, chunk_size=256),
+                headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"},
+            )
+        return httpx.Response(
+            200,
+            stream=_ChunkedStream(b"br-bytes"),
+            headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "br"},
+        )
+
+    async with SafeWebTransport(
+        allowed_origins={"https://example.com"},
+        transport=httpx.MockTransport(handler),
+        resolver=_public_resolver,
+        respect_robots=False,
+    ) as client:
+        ok_gzip = await client.fetch("https://example.com/gzip", expected="html", max_bytes=4096)
+        assert ok_gzip.body == html_body
+
+        ok_deflate = await client.fetch(
+            "https://example.com/deflate", expected="html", max_bytes=4096
+        )
+        assert ok_deflate.body == html_body
+
+        with pytest.raises(WebFetchError) as bomb_err:
+            await client.fetch("https://example.com/bomb", expected="html", max_bytes=4096)
+        assert bomb_err.value.code == "response_too_large"
+
+        truncated = await client.fetch(
+            "https://example.com/bomb",
+            expected="html",
+            max_bytes=4096,
+            truncate_on_limit=True,
+        )
+        assert len(truncated.body) == 4096
+        assert truncated.body == b"A" * 4096
+
+        with pytest.raises(WebFetchError) as br_err:
+            await client.fetch("https://example.com/br", expected="html", max_bytes=4096)
+        assert br_err.value.code == "unsupported_content_encoding"
+
+
+@pytest.mark.asyncio
+async def test_link_ingestor_handles_forced_gzip_public_html(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gzip
+
+    from openbiliclaw.sources.link_ingest import LinkIngestor
+    from openbiliclaw.sources.web_public import SafeWebTransport
+
+    class _RawStream(httpx.AsyncByteStream):
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def __aiter__(self):  # type: ignore[override]
+            yield self._data
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _public_resolver(_host: str, _port: int) -> tuple[str, ...]:
+        return ("93.184.216.34",)
+
+    page_html = (
+        b"<!doctype html><html><head>"
+        b"<title>Forced Gzip Bilibili Page</title>"
+        b'<meta name="description" content="Compressed public HTML summary">'
+        b"</head><body><main><p>Hello from forced gzip CDN.</p></main></body></html>"
+    )
+    gzipped_page = gzip.compress(page_html)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            stream=_RawStream(gzipped_page),
+            headers={"Content-Type": "text/html; charset=utf-8", "Content-Encoding": "gzip"},
+        )
+
+    ingestor = LinkIngestor(bilibili_client=None)
+    monkeypatch.setattr(
+        ingestor,
+        "_new_safe_transport",
+        lambda: SafeWebTransport(
+            allow_any_public_origin=True,
+            transport=httpx.MockTransport(handler),
+            resolver=_public_resolver,
+            respect_robots=False,
+        ),
+    )
+    result = await ingestor.ingest("https://www.bilibili.com/video/BV1GJ411x7h7")
+    assert len(result.links) == 1
+    item = result.links[0]
+    assert item.status == "ok"
+    assert "Forced Gzip Bilibili Page" in item.title
+    assert "Compressed public HTML summary" in item.summary or "forced gzip CDN" in item.summary

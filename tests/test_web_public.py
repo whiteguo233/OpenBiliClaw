@@ -739,7 +739,7 @@ async def test_transport_rejects_content_encoding_before_stream_iteration() -> N
         return httpx.Response(
             200,
             stream=stream,
-            headers={"Content-Type": "application/rss+xml", "Content-Encoding": "gzip"},
+            headers={"Content-Type": "application/rss+xml", "Content-Encoding": "br"},
         )
 
     async with SafeWebTransport(
