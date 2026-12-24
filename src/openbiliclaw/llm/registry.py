@@ -491,7 +491,7 @@ def _build_dedicated_embedding_provider(
         from .sponsored_profiles import EMBEDDING_MODEL
 
         if candidate == requested_name and (
-            emb_cfg.model != EMBEDDING_MODEL
+            emb_cfg.model.strip() not in {"", EMBEDDING_MODEL}
             or emb_cfg.api_key
             or emb_cfg.base_url
             or emb_cfg.multimodal_enabled
@@ -660,10 +660,11 @@ def _build_dedicated_embedding_provider(
     if candidate == "openrouter":
         # OpenRouter requires an explicit ``<vendor>/<model>`` slug — no
         # safe default since routing depends on it. Refuse to construct
-        # without one rather than 404 at first embed call.
+        # without one (or as a fallback with a foreign default) rather than
+        # 404 at first embed call.
         if not api_key:
             return None
-        if candidate == requested_name and not emb_cfg.model.strip():
+        if candidate != requested_name or not emb_cfg.model.strip():
             return None
         # Pass through optional attribution headers from [llm.openrouter]
         # so the embedding traffic shows up under the same OpenRouter
@@ -952,6 +953,7 @@ def _maybe_gemini_provider(config: Config, overrides: dict[str, LLMProvider]) ->
     return GeminiProvider(
         api_key=api_key,
         model=config.llm.gemini.model or "gemini-2.5-flash",
+        base_url=config.llm.gemini.base_url,
         timeout=float(config.llm.timeout),
         proxy=_outbound_proxy(config.llm.gemini.base_url),
         trust_env=_outbound_trust_env(config.llm.gemini.base_url),

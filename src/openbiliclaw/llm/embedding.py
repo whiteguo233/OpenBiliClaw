@@ -340,13 +340,28 @@ def keyframe_embedding_cache_key(
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
-    """Compute cosine similarity between two vectors (pure Python)."""
-    dot = sum(x * y for x, y in zip(a, b, strict=False))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(x * x for x in b))
-    if norm_a == 0 or norm_b == 0:
+    """Compute cosine similarity between two equal-dimension vectors (pure Python).
+
+    Returns ``0.0`` when vectors are empty, differ in dimension, have zero norm,
+    or contain any non-finite component.
+    """
+    if not a or not b or len(a) != len(b):
         return 0.0
-    return dot / (norm_a * norm_b)
+    dot = 0.0
+    norm_a_sq = 0.0
+    norm_b_sq = 0.0
+    for x, y in zip(a, b, strict=True):
+        if not (math.isfinite(x) and math.isfinite(y)):
+            return 0.0
+        dot += x * y
+        norm_a_sq += x * x
+        norm_b_sq += y * y
+    norm_a = math.sqrt(norm_a_sq)
+    norm_b = math.sqrt(norm_b_sq)
+    if norm_a == 0.0 or norm_b == 0.0 or not (math.isfinite(norm_a) and math.isfinite(norm_b)):
+        return 0.0
+    result = dot / (norm_a * norm_b)
+    return result if math.isfinite(result) else 0.0
 
 
 class EmbeddingCache:
@@ -483,17 +498,19 @@ class EmbeddingCache:
         )
 
     def _meta_get(self, key: str) -> str | None:
-        row = self.conn.execute(
-            "SELECT value FROM embedding_cache_meta WHERE key = ?", (key,)
-        ).fetchone()
-        return str(row[0]) if row else None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM embedding_cache_meta WHERE key = ?", (key,)
+            ).fetchone()
+            return str(row[0]) if row else None
 
     def _meta_set(self, key: str, value: str) -> None:
-        self.conn.execute(
-            "INSERT OR REPLACE INTO embedding_cache_meta (key, value) VALUES (?, ?)",
-            (key, value),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO embedding_cache_meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+            self.conn.commit()
 
     def get(self, key: str, model: str = "") -> list[float] | None:
         with self._lock:
@@ -513,24 +530,27 @@ class EmbeddingCache:
                     return None
                 resolved_model = str(row[1] or "")
                 row = (row[0],)
-        if row is None:
-            return None
-        vector = decode_embedding_vector_payload(row[0])
-        if vector is None:
-            return None
-        if resolved_model:
-            self._active_models.add(resolved_model)
-            self._bump_access(key, resolved_model)
-        return vector
+            if row is None:
+                return None
+            vector = decode_embedding_vector_payload(row[0])
+            if vector is None:
+                return None
+            if resolved_model:
+                self._active_models.add(resolved_model)
+                self._bump_access(key, resolved_model)
+            return vector
 
     def put(self, key: str, vector: list[float], model: str = "") -> None:
-        blob = encode_embedding_vector_blob(vector)
+        coerced = _coerce_embedding_vector(vector)
+        if not coerced:
+            raise ValueError("EmbeddingCache.put requires a non-empty finite float vector")
+        blob = encode_embedding_vector_blob(coerced)
         with self._lock:
             self.conn.execute(
                 """INSERT OR REPLACE INTO embedding_cache
                    (text_key, model, vector, encoding, dimension)
                    VALUES (?, ?, ?, ?, ?)""",
-                (key, model, blob, _ENCODING_OBLV_FLOAT32, len(vector)),
+                (key, model, blob, _ENCODING_OBLV_FLOAT32, len(coerced)),
             )
             self.conn.commit()
             self._active_models.add(model)
@@ -548,25 +568,34 @@ class EmbeddingCache:
         """
         if not entries:
             return
+        rows: list[tuple[str, str, bytes, int, int]] = []
+        valid_models: list[str] = []
+        for key, vector, model in entries:
+            coerced = _coerce_embedding_vector(vector)
+            if not coerced:
+                continue
+            rows.append(
+                (
+                    key,
+                    model,
+                    encode_embedding_vector_blob(coerced),
+                    _ENCODING_OBLV_FLOAT32,
+                    len(coerced),
+                )
+            )
+            valid_models.append(model)
+        if not rows:
+            return
         with self._lock:
             self.conn.executemany(
                 """INSERT OR REPLACE INTO embedding_cache
                    (text_key, model, vector, encoding, dimension)
                    VALUES (?, ?, ?, ?, ?)""",
-                [
-                    (
-                        key,
-                        model,
-                        encode_embedding_vector_blob(vector),
-                        _ENCODING_OBLV_FLOAT32,
-                        len(vector),
-                    )
-                    for key, vector, model in entries
-                ],
+                rows,
             )
             self.conn.commit()
-            self._active_models.update(model for _, _, model in entries)
-            self._write_count += len(entries)
+            self._active_models.update(valid_models)
+            self._write_count += len(rows)
             if self._max_bytes > 0:
                 self._enforce_capacity()
 
@@ -596,7 +625,8 @@ class EmbeddingCache:
         when the byte budget is exceeded.
         """
         if model:
-            self._active_models.add(model)
+            with self._lock:
+                self._active_models.add(model)
 
     def active_models(self) -> set[str]:
         """Copy of the models currently treated as active by this cache."""
@@ -622,23 +652,27 @@ class EmbeddingCache:
     def prepare_for_runtime(
         self,
         *,
-        max_bytes: int = 0,
-        high_watermark: float = 0.9,
-        low_watermark: float = 0.7,
+        max_bytes: int | None = None,
+        high_watermark: float | None = None,
+        low_watermark: float | None = None,
     ) -> dict[str, object]:
         """One-time runtime preparation: migrate legacy rows + enforce budget.
 
         Runs once per process per database file. Encoding migration converts
         legacy JSON rows to blobs in small committed batches (resumable and
         idempotent — progress is the ``encoding`` column itself), then the
-        capacity policy is applied. Any failure is logged and never disables
-        the cache.
+        capacity policy is applied. Passing ``None`` for capacity parameters
+        preserves the cache's existing policy instead of resetting it to 0.
         """
-        self.set_capacity_policy(
-            max_bytes=max_bytes,
-            high_watermark=high_watermark,
-            low_watermark=low_watermark,
-        )
+        if max_bytes is not None or high_watermark is not None or low_watermark is not None:
+            with self._lock:
+                self.set_capacity_policy(
+                    max_bytes=self._max_bytes if max_bytes is None else max_bytes,
+                    high_watermark=(
+                        self._high_watermark if high_watermark is None else high_watermark
+                    ),
+                    low_watermark=self._low_watermark if low_watermark is None else low_watermark,
+                )
         report: dict[str, object] = {}
         with _PREPARED_DB_PATHS_LOCK:
             first_time = str(self._db_path.resolve()) not in _PREPARED_DB_PATHS
@@ -709,7 +743,8 @@ class EmbeddingCache:
             "skipped_corrupt": skipped_corrupt,
             "remaining": int(remaining or 0),
         }
-        self._meta_set("encoding_migration_last", json.dumps(report))
+        with self._lock:
+            self._meta_set("encoding_migration_last", json.dumps(report))
         logger.info("Embedding L2 encoding migration: %s", report)
         return report
 
@@ -836,9 +871,9 @@ class EmbeddingCache:
                 "stage2_active_evicted": stage2_deleted,
                 "before_bytes": total,
                 "after_bytes": self._stored_bytes(),
+                "completed_at": int(time.time()),
             }
-        report["completed_at"] = int(time.time())
-        self._meta_set("last_maintenance_report", json.dumps(report))
+            self._meta_set("last_maintenance_report", json.dumps(report))
         logger.info("Embedding L2 capacity maintenance: %s", report)
         return report
 
@@ -863,13 +898,13 @@ class EmbeddingCache:
         ``dry_run=True`` only reports what would be deleted. Physical space is
         reclaimed only after :meth:`compact`.
         """
-        active = set(active_models or self._active_models)
         report: dict[str, object] = {
             "deleted_rows": 0,
             "freed_bytes": 0,
             "dry_run": dry_run,
         }
         with self._lock:
+            active = set(active_models if active_models is not None else self._active_models)
             if active:
                 placeholders = ",".join("?" for _ in active)
                 where = f"model NOT IN ({placeholders})"
@@ -894,8 +929,8 @@ class EmbeddingCache:
 
     def stats(self, active_models: set[str] | None = None) -> dict[str, object]:
         """Diagnostics: rows, payload bytes, file/WAL sizes, namespace view."""
-        active = set(active_models or self._active_models)
         with self._lock:
+            active = set(active_models if active_models is not None else self._active_models)
             total_rows = self.count()
             stored_bytes = self._stored_bytes()
             file_bytes = self._db_path.stat().st_size if self._db_path.exists() else 0
@@ -1045,23 +1080,36 @@ class EmbeddingCache:
                 with suppress(OSError):
                     tmp_path.unlink()
 
+    _MAX_ACCESS_BUMP_ENTRIES = 10_000
+
     def _bump_access(self, key: str, model: str) -> None:
         """Refresh ``last_accessed_at`` at most once per minute per key."""
         now = time.time()
-        last = self._access_bump.get((key, model))
-        if last is not None and now - last < _ACCESS_BUMP_INTERVAL_SECONDS:
-            return
-        try:
-            self.conn.execute(
-                """UPDATE embedding_cache SET last_accessed_at = unixepoch()
-                   WHERE text_key = ? AND model = ?""",
-                (key, model),
-            )
-            self.conn.commit()
-        except Exception:
-            logger.debug("Embedding L2 access-time bump failed", exc_info=True)
-            return
-        self._access_bump[(key, model)] = now
+        with self._lock:
+            last = self._access_bump.get((key, model))
+            if last is not None and now - last < _ACCESS_BUMP_INTERVAL_SECONDS:
+                return
+            try:
+                self.conn.execute(
+                    """UPDATE embedding_cache SET last_accessed_at = unixepoch()
+                       WHERE text_key = ? AND model = ?""",
+                    (key, model),
+                )
+                self.conn.commit()
+            except Exception:
+                logger.debug("Embedding L2 access-time bump failed", exc_info=True)
+                return
+            if (
+                len(self._access_bump) >= self._MAX_ACCESS_BUMP_ENTRIES
+                and (key, model) not in self._access_bump
+            ):
+                cutoff = now - _ACCESS_BUMP_INTERVAL_SECONDS
+                stale = [k for k, ts in self._access_bump.items() if ts < cutoff]
+                for stale_key in stale:
+                    self._access_bump.pop(stale_key, None)
+                while len(self._access_bump) >= self._MAX_ACCESS_BUMP_ENTRIES:
+                    self._access_bump.pop(next(iter(self._access_bump)))
+            self._access_bump[(key, model)] = now
 
     def close(self) -> None:
         """Close the persistent cache connection idempotently."""
@@ -1105,9 +1153,9 @@ class EmbeddingService:
         logical_provider: str = "",
         endpoint: str = "",
         output_dimensionality: int = 0,
-        cache_max_bytes: int = 0,
-        cache_high_watermark: float = 0.9,
-        cache_low_watermark: float = 0.7,
+        cache_max_bytes: int | None = None,
+        cache_high_watermark: float | None = None,
+        cache_low_watermark: float | None = None,
         breaker_failure_threshold: int = 3,
         breaker_cooldown_seconds: float = 60.0,
     ) -> None:
@@ -1258,6 +1306,17 @@ class EmbeddingService:
             return False
         return callable(getattr(provider, "embed_image", None))
 
+    def _put_l1(self, key: str, vector: list[float]) -> None:
+        if self._cache_size <= 0:
+            return
+        if key in self._l1_cache:
+            self._l1_cache[key] = vector
+            self._l1_cache.move_to_end(key)
+            return
+        while len(self._l1_cache) >= self._cache_size:
+            self._l1_cache.popitem(last=False)
+        self._l1_cache[key] = vector
+
     def _lookup_cache_key(self, key: str) -> list[float]:
         if not key:
             return []
@@ -1270,20 +1329,21 @@ class EmbeddingService:
         if self._l2_cache is not None:
             persisted = self._l2_cache.get(key, model=self._l2_cache_model)
             if persisted is not None:
-                self._l1_cache[key] = persisted
+                self._put_l1(key, persisted)
                 if persisted:
                     self._embedding_dimension = len(persisted)
                 return persisted
         return []
 
     def _store_vector(self, key: str, vector: list[float]) -> None:
-        if len(self._l1_cache) >= self._cache_size and key not in self._l1_cache:
-            self._l1_cache.popitem(last=False)
-        self._l1_cache[key] = vector
-        self._embedding_dimension = len(vector)
+        coerced = _coerce_embedding_vector(vector)
+        if not coerced:
+            return
+        self._put_l1(key, coerced)
+        self._embedding_dimension = len(coerced)
         if self._l2_cache is not None:
             try:
-                self._l2_cache.put(key, vector, model=self._l2_cache_model)
+                self._l2_cache.put(key, coerced, model=self._l2_cache_model)
             except Exception:
                 logger.debug("L2 cache write failed", exc_info=True)
 
@@ -1394,20 +1454,13 @@ class EmbeddingService:
         # L3: API call (throttled — see __init__ semaphore comment)
         async with self._provider_semaphore:
             try:
-                vector = await self._provider.embed(key, model=self._model)
+                raw_vector = await self._provider.embed(key, model=self._model)
             except Exception:
                 self._register_embedding_failure()
                 return []
 
-        # Never cache an empty vector. Empty means the provider failed
-        # transparently (e.g. swallowed timeout) and returned ``[]``;
-        # caching that pins the text to "no embedding" forever even
-        # after the upstream issue is fixed. v0.3.31 had ~170 keys
-        # poisoned this way before this guard existed — top user
-        # interests like 游戏攻略 / 洛克王国 / 金铲铲之战 were affected
-        # and the cascade silently zero'd every embedding-derived
-        # similarity signal for the most relevant content. Treat empty as a
-        # breaker failure so repeated dead-end responses also cool down.
+        # Never cache an empty or non-finite vector (CLAUDE.md Rule #2).
+        vector = _coerce_embedding_vector(raw_vector) or []
         if not vector:
             self._register_embedding_failure()
             return []
@@ -1430,8 +1483,8 @@ class EmbeddingService:
         """Embed and cache the complete normalized document text.
 
         This mirrors :meth:`embed` but deliberately keeps the full summary in
-        both the provider request and cache key.  Empty provider results are
-        never cached, so a transient failure remains retryable.
+        both the provider request and cache key.  Empty or non-finite provider
+        results are never cached, so a transient failure remains retryable.
         """
         key = text.strip().lower()
         if not key:
@@ -1443,10 +1496,11 @@ class EmbeddingService:
             return []
         async with self._provider_semaphore:
             try:
-                vector = await self._provider.embed(key, model=self._model)
+                raw_vector = await self._provider.embed(key, model=self._model)
             except Exception:
                 self._register_embedding_failure()
                 return []
+        vector = _coerce_embedding_vector(raw_vector) or []
         if not vector:
             self._register_embedding_failure()
             return []
@@ -1571,6 +1625,19 @@ class EmbeddingService:
         """Clear the embedding cache."""
         self._l1_cache.clear()
 
+    async def aclose(self) -> None:
+        """Release persistent L2 cache and owned provider HTTP resources."""
+        if self._l2_cache is not None:
+            with suppress(Exception):
+                self._l2_cache.close()
+        close_fn = getattr(self._provider, "aclose", None)
+        if callable(close_fn):
+            from .sponsored_router import is_shared_sponsored_provider
+
+            if not is_shared_sponsored_provider(self._provider):
+                with suppress(Exception):
+                    await close_fn()
+
 
 def _coerce_embedding_vector(value: object) -> list[float] | None:
     if not isinstance(value, list):
@@ -1579,5 +1646,8 @@ def _coerce_embedding_vector(value: object) -> list[float] | None:
     for item in value:
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             return None
-        vector.append(float(item))
+        fval = float(item)
+        if not math.isfinite(fval):
+            return None
+        vector.append(fval)
     return vector

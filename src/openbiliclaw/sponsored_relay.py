@@ -94,6 +94,8 @@ def create_relay(
             return JSONResponse(store.session(device), headers={"Cache-Control": "no-store"})
         except RelayLimitError:
             return failure("RATE_LIMITED", 429)
+        except sqlite3.Error:
+            return failure("UPSTREAM_ERROR", 503)
         except (RelayDeniedError, TimeoutError, ValueError):
             return failure("AUTH_FAILED", 401)
 
@@ -126,6 +128,8 @@ def create_relay(
                 return failure("UNSUPPORTED_TASK")
         except RelayLimitError:
             return failure("RATE_LIMITED", 429)
+        except sqlite3.Error:
+            return failure("UPSTREAM_ERROR", 503)
         except RelayDeniedError:
             return failure("AUTH_FAILED", 401)
         except SponsoredError as exc:
@@ -140,14 +144,22 @@ def create_relay(
         await permits.acquire()
         active[device] = active.get(device, 0) + 1
         try:
+            # Reserve against the validated request max_tokens (capped by the
+            # contract ceiling) instead of unconditionally billing 32768 tokens
+            # on every chat call. Embeddings emit no text tokens (output=1).
+            if contract.operation.startswith("embedding"):
+                reserved_output_tokens = 1
+            else:
+                raw_max_tokens = message["input"].get("max_tokens")
+                if type(raw_max_tokens) is int and raw_max_tokens > 0:
+                    reserved_output_tokens = min(raw_max_tokens, contract.max_output_tokens)
+                else:
+                    reserved_output_tokens = contract.max_output_tokens
             # UTF-8 byte length plus fixed prompt/output bounds deliberately
             # over-reserves. Do not trust client usage or refund uncertain calls.
             store.reserve(
                 device,
-                len(body)
-                + len(contract.system_prompt.encode())
-                + contract.max_output_tokens
-                + 1024,
+                len(body) + len(contract.system_prompt.encode()) + reserved_output_tokens + 1024,
                 # Pinned Rust HttpUpstream retries non-stream requests up to
                 # three times. An ambiguous failure may still consume quota.
                 attempts=1 if message["stream"] else 3,

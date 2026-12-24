@@ -873,7 +873,7 @@ class SponsoredProvider:
         from .sponsored_tasks import validate_task_input
 
         if contract.operation != "consolidation":
-            from .sponsored_operations import validate_operation_input
+            from .sponsored_operations import OperationLimitError, validate_operation_input
 
             try:
                 data = dict(payload)
@@ -884,6 +884,8 @@ class SponsoredProvider:
                     data, contract.operation, max_tokens=contract.max_output_tokens
                 )
                 return text
+            except OperationLimitError as exc:
+                raise SponsoredRequestTooLargeError(str(exc), task_id=contract.task_id) from exc
             except (TypeError, ValueError, KeyError) as exc:
                 raise SponsoredContractMismatchError("invalid fixed SDK operation input") from exc
         if (

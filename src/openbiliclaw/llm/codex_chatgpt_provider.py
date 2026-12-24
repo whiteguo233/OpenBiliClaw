@@ -353,7 +353,17 @@ class CodexChatGPTProvider(LLMProvider):
         input_mentions_json = False
         for msg in messages:
             role = str(msg.get("role") or "").strip()
-            content = str(msg.get("content") or "")
+            raw_content: Any = msg.get("content")
+            if isinstance(raw_content, list):
+                # Never str() multimodal content lists (which would dump Base64
+                # image payloads into input_text). Extract only text blocks.
+                content = "\n".join(
+                    str(part.get("text") or "")
+                    for part in raw_content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+            else:
+                content = str(raw_content or "")
             if role == "system" and not instructions:
                 instructions = content
                 continue

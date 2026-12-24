@@ -21,11 +21,13 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
 
+from .base import LLMProviderError
+
 SESSION_SECONDS = 300
 PROOF_SECONDS = 60
 
 
-class RelayDeniedError(ValueError):
+class RelayDeniedError(LLMProviderError, ValueError):
     """Stable rejection without echoing credentials or request data."""
 
 

@@ -105,6 +105,7 @@ class GeminiProvider(LLMProvider):
         )
         http_options: dict[str, Any] = {"timeout": int(timeout * 1000)}
         normalized_base_url = (base_url or "").strip()
+        self.base_url = normalized_base_url
         if normalized_base_url:
             http_options["base_url"] = normalized_base_url.rstrip("/") + "/"
         # google-genai passes these args to its underlying httpx clients.
@@ -165,10 +166,20 @@ class GeminiProvider(LLMProvider):
 
         usage = None
         if response.usage_metadata is not None:
+            prompt_tokens = int(getattr(response.usage_metadata, "prompt_token_count", 0) or 0)
+            candidates_tokens = int(
+                getattr(response.usage_metadata, "candidates_token_count", 0) or 0
+            )
+            thoughts_tokens = int(getattr(response.usage_metadata, "thoughts_token_count", 0) or 0)
+            completion_tokens = candidates_tokens + thoughts_tokens
+            total_tokens = int(
+                getattr(response.usage_metadata, "total_token_count", 0)
+                or (prompt_tokens + completion_tokens)
+            )
             usage = {
-                "prompt_tokens": response.usage_metadata.prompt_token_count or 0,
-                "completion_tokens": response.usage_metadata.candidates_token_count or 0,
-                "total_tokens": response.usage_metadata.total_token_count or 0,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
             }
             # Gemini exposes cached_content_token_count when a previously
             # uploaded explicit cache (Context Caching API) was used.
@@ -279,22 +290,27 @@ class GeminiProvider(LLMProvider):
             return LLMTimeoutError("gemini request timed out")
 
         status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        numeric_status: int | None = None
+        if isinstance(status_code, int) and not isinstance(status_code, bool):
+            numeric_status = status_code
+        elif isinstance(status_code, str) and status_code.strip().isdigit():
+            numeric_status = int(status_code.strip())
         message = (getattr(exc, "message", None) or str(exc)).lower()
-        if status_code == 429 or "rate limit" in message or "resource_exhausted" in message:
+        if numeric_status == 429 or "rate limit" in message or "resource_exhausted" in message:
             return LLMRateLimitError("gemini rate limit exceeded")
         # Gemini reports a bad key as 401 UNAUTHENTICATED, but also as 400
         # INVALID_ARGUMENT with "API key not valid" — key off both.
-        if status_code == 401 or "api key not valid" in message or "unauthenticated" in message:
+        if numeric_status == 401 or "api key not valid" in message or "unauthenticated" in message:
             logger.warning("gemini rejected our credentials: %s", exc)
             return LLMAuthError(
-                f"gemini authentication failed: HTTP {status_code or 401}: {exc}",
+                f"gemini authentication failed: HTTP {numeric_status or status_code or 401}: {exc}",
                 provider_name="gemini",
-                endpoint="",
+                endpoint=self.base_url,
             )
         if (errors is not None and isinstance(exc, errors.ServerError)) or (
-            status_code and int(status_code) >= 500
+            numeric_status is not None and numeric_status >= 500
         ):
-            return LLMProviderError(f"gemini server error: {status_code}")
+            return LLMProviderError(f"gemini server error: {numeric_status or status_code}")
         return LLMProviderError(f"gemini request failed: {exc}")
 
     def _is_retryable(self, exc: LLMProviderError) -> bool:
@@ -377,12 +393,31 @@ class GeminiProvider(LLMProvider):
         )
         return self._embedding_values(response)
 
-    def _render_messages(self, messages: list[dict[str, str]]) -> str:
+    async def aclose(self) -> None:
+        """Close underlying google-genai HTTP client pools idempotently."""
+        aio = getattr(self._client, "aio", None)
+        aio_close = getattr(aio, "aclose", None)
+        if callable(aio_close):
+            await aio_close()
+        sync_close = getattr(self._client, "close", None)
+        if callable(sync_close):
+            sync_close()
+
+    def _render_messages(self, messages: list[dict[str, Any]]) -> str:
         chunks: list[str] = []
         for message in messages:
-            content = message["content"].strip()
+            raw_content = message.get("content", "")
+            if isinstance(raw_content, list):
+                text_parts = [
+                    str(part.get("text") or "").strip()
+                    for part in raw_content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                content = "\n".join(part for part in text_parts if part)
+            else:
+                content = str(raw_content or "").strip()
             if not content:
                 continue
-            role = message["role"].upper()
+            role = str(message.get("role") or "user").upper()
             chunks.append(f"[{role}]\n{content}")
         return "\n\n".join(chunks)

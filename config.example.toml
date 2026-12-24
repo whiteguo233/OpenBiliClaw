@@ -344,6 +344,10 @@ cache_low_watermark = 0.7
 runtime_path = ""
 # 可选的已验证 HTTPS 中继；留空沿用发行版默认。
 relay_url = ""
+# 兼容升级字段（新配置请优先通过 [llm.instances.*] 与 [llm.embedding] 管理）
+embedding_mode = "cloud"
+fallback_to_other_free_model = true
+fallback_to_user_provider = false
 notify_on_fallback = true
 request_timeout_seconds = 1200.0
 
@@ -1041,6 +1045,12 @@ unmanaged_max_age_days = 30
 preference_prompt_view = "legacy"
 awareness_prompt_view = "compact-v1"
 insight_prompt_view = "legacy"
+# 态势门控模式："shadow"（默认，仅记录评估不拦截）| "enforce"（达观察门槛后启用）| "off"
+posture_gate_mode = "shadow"
+# 跳过 shadow 观察门槛强制切换 enforce（有风险，默认关闭）
+posture_gate_force_enforce = false
+# 话题生命周期序列化模式："off" | "shadow" | "on"
+topic_lifecycle_serialization = "off"
 
 # Cognition-cycle prompt/output budgets (issue #169). The defaults are sized
 # for 256k-class providers. Small-context local models (e.g. qwen3.8-27B on a

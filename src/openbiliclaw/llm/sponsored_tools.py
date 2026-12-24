@@ -136,7 +136,19 @@ def tool_messages(
                 function = call.get("function", call)
                 arguments = function.get("arguments", {})
                 if isinstance(arguments, str):
-                    arguments = json.loads(arguments)
+                    raw_arguments = arguments.strip()
+                    if not raw_arguments:
+                        arguments = {}
+                    else:
+                        try:
+                            parsed_args = json.loads(raw_arguments)
+                            arguments = (
+                                parsed_args
+                                if isinstance(parsed_args, dict)
+                                else {"_raw": arguments}
+                            )
+                        except (ValueError, RecursionError):
+                            arguments = {"_raw": arguments}
                 name = str(function.get("name") or "")
                 call_names[str(call.get("id") or "")] = name
                 tagged = json.dumps({"name": name, "arguments": arguments}, ensure_ascii=False)

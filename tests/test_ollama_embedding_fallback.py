@@ -27,11 +27,12 @@ def install_transport(monkeypatch, handler):
     real_client = httpx.AsyncClient
     transport = httpx.MockTransport(handler)
 
-    def client(**kwargs):
-        kwargs.setdefault("transport", transport)
-        return real_client(**kwargs)
+    class _MockAsyncClient(real_client):  # type: ignore[valid-type, misc]
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("transport", transport)
+            super().__init__(*args, **kwargs)
 
-    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setattr(httpx, "AsyncClient", _MockAsyncClient)
     return transport
 
 

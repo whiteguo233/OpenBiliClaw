@@ -106,7 +106,14 @@ class SponsoredChatAdapter(LLMProvider):
     def _provider(self, model: str | None) -> SponsoredProvider:
         if model and model != self._model:
             raise LLMProviderError("请编辑实例模型，或在调用链中选择另一个免费实例")
-        provider = shared_sponsored_provider(model=self._model, settings=self._settings)
+        from .relay_auth import RelayDeniedError
+
+        try:
+            provider = shared_sponsored_provider(model=self._model, settings=self._settings)
+        except RelayDeniedError as exc:
+            raise LLMAuthError(
+                f"免费中继设备凭据不可用：{exc}", provider_name="siliconflow_free"
+            ) from exc
         if provider is None:
             raise LLMProviderError("免费模型组件尚未就绪，请准备组件或更新安装包后重试")
         return provider
@@ -114,8 +121,8 @@ class SponsoredChatAdapter(LLMProvider):
     @staticmethod
     def _raise(exc: SponsoredError) -> NoReturn:
         # Contract/security errors must never silently switch providers.
-        if exc.code == "RATE_LIMITED":
-            raise LLMRateLimitError("硅基流动免费实例被限流，请稍后重试") from exc
+        if exc.code in {"RATE_LIMITED", "QUOTA_EXCEEDED", "BALANCE_LOW"}:
+            raise LLMRateLimitError(f"硅基流动免费实例暂不可用（{exc.code}），请稍后重试") from exc
         if exc.code == "AUTH_FAILED":
             raise LLMAuthError(
                 "免费方案凭据不可用，请更新版本或选择其他实例", provider_name="siliconflow_free"
