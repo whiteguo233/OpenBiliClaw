@@ -50,8 +50,22 @@ _CRL_FILE: str = "/certs/ca.crl"
 _CA_FILE: str = "/certs/ca.crt"
 _AUTO_GEN: bool = False
 _SAN_NAMES: list[str] = []
+_ALLOWED_HOST_NAMES: frozenset[str] = frozenset()
 
-_EXTENSION_SCHEMES = frozenset({"chrome-extension", "moz-extension"})
+_MAX_REQUEST_BODY_BYTES: int = 64 * 1024 * 1024
+_TLS_HANDSHAKE_TIMEOUT: float = 10.0
+_REQUEST_TIMEOUT: float = 60.0
+
+_EXTENSION_SCHEMES = frozenset({"chrome-extension", "moz-extension", "safari-web-extension"})
+_FORWARDED_STRIP_HEADERS = frozenset(
+    {
+        "x-forwarded-for",
+        "x-real-ip",
+        "forwarded",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+    }
+)
 _HOP_BY_HOP_HEADERS = frozenset(
     {
         "connection",
@@ -71,6 +85,18 @@ _PRIVATE_KEY_PATHS = frozenset({"/ca.key", "/srv.key", "/certs/ca.key", "/certs/
 class _TlsProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    handshake_timeout: float = _TLS_HANDSHAKE_TIMEOUT
+    request_timeout: float = _REQUEST_TIMEOUT
+
+    def finish_request(self, request: Any, client_address: Any) -> None:
+        if isinstance(request, ssl.SSLSocket):
+            request.settimeout(self.handshake_timeout)
+            try:
+                request.do_handshake()
+            except (ssl.SSLError, TimeoutError, OSError):
+                return
+            request.settimeout(self.request_timeout)
+        super().finish_request(request, client_address)
 
 
 class _TlsProxyServerV6(_TlsProxyServer):
@@ -82,9 +108,12 @@ def _atomic_create_file(path: str, data: bytes, mode: int) -> None:
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", dir=directory)
+    fd_owned = True
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as handle:
+        handle = os.fdopen(fd, "wb")
+        fd_owned = False
+        with handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -93,8 +122,9 @@ def _atomic_create_file(path: str, data: bytes, mode: int) -> None:
         # overwrite a user-supplied key or certificate.
         os.link(temporary, path)
     finally:
-        with suppress(OSError):
-            os.close(fd)
+        if fd_owned:
+            with suppress(OSError):
+                os.close(fd)
         with suppress(FileNotFoundError):
             os.unlink(temporary)
 
@@ -203,6 +233,54 @@ def _extension_origin_allowed(origin: str) -> bool:
         and not parsed.fragment
         and parsed.netloc == parsed.hostname
     )
+
+
+def _is_loopback_name(host: str) -> bool:
+    if host.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_allowed(
+    host_header: str | None,
+    *,
+    allowed_hosts: Iterable[str] = (),
+    peer_ip: str | None = None,
+) -> bool:
+    """Validate that *host_header* is a well-formed authority matching configured SANs.
+
+    When *peer_ip* is non-loopback, loopback Host names (``localhost``/``127.0.0.1``/``::1``)
+    are also rejected so a remote peer cannot spoof a loopback Host header.
+    """
+    authority = _parse_authority(host_header, default_port=443)
+    if authority is None:
+        return False
+    hostname = authority[0]
+    allowed_set = {item.casefold() for item in allowed_hosts if item}
+    if allowed_set and hostname.casefold() not in allowed_set:
+        return False
+    if peer_ip:
+        normalized_peer = peer_ip.strip()
+        if (
+            normalized_peer
+            and not _is_loopback_name(normalized_peer)
+            and _is_loopback_name(hostname)
+        ):
+            return False
+    return True
+
+
+def _resolve_allowed_hosts() -> frozenset[str]:
+    names: set[str] = set()
+    try:
+        names.update(name.casefold() for name in _certificate_sans(_CERT_FILE))
+    except RuntimeError:
+        names.update({"localhost", "127.0.0.1"})
+    names.update(name.casefold() for name in _SAN_NAMES)
+    return frozenset(names)
 
 
 def _origin_allowed(origin: str | None, host_header: str | None = None) -> bool:
@@ -484,6 +562,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body and self.command != "HEAD":
             self.wfile.write(body)
 
+    def _peer_ip(self) -> str:
+        addr = getattr(self, "client_address", None)
+        if not addr:
+            return ""
+        raw = str(addr[0]).strip()
+        if "%" in raw:
+            raw = raw.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(raw)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                return str(ip.ipv4_mapped)
+            return str(ip)
+        except ValueError:
+            return raw
+
     def _request_body(self) -> tuple[bytes | None, bool]:
         if self.headers.get_all("Transfer-Encoding"):
             self._reply(
@@ -506,7 +599,31 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if length < 0:
             self._reply(400, b"invalid Content-Length")
             return None, False
-        return self.rfile.read(length), True
+        if length > _MAX_REQUEST_BODY_BYTES:
+            self.close_connection = True
+            self._reply(
+                413,
+                b"request body too large",
+                (("Content-Type", "text/plain; charset=utf-8"), ("Connection", "close")),
+            )
+            return None, False
+        if length == 0:
+            return b"", True
+        chunks = bytearray()
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 65536))
+            if not chunk:
+                self.close_connection = True
+                self._reply(
+                    400,
+                    b"incomplete request body",
+                    (("Content-Type", "text/plain; charset=utf-8"), ("Connection", "close")),
+                )
+                return None, False
+            chunks.extend(chunk)
+            remaining -= len(chunk)
+        return bytes(chunks), True
 
     def _forward_request(
         self,
@@ -521,6 +638,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         connection_tokens = _connection_tokens(raw_headers)
         stripped = (
             set(_HOP_BY_HOP_HEADERS)
+            | _FORWARDED_STRIP_HEADERS
             | connection_tokens
             | {
                 "host",
@@ -533,6 +651,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if name.casefold() not in stripped:
                 conn.putheader(name, value)
         conn.putheader("Host", host_header)
+        peer_ip = self._peer_ip()
+        if peer_ip:
+            conn.putheader("X-Forwarded-For", peer_ip)
+        conn.putheader("X-Forwarded-Proto", "https")
         if forwarded_origin is not None:
             conn.putheader("Origin", forwarded_origin)
         if body is not None:
@@ -566,6 +688,38 @@ class ProxyHandler(BaseHTTPRequestHandler):
             result.extend((("Connection", "Upgrade"), ("Upgrade", "websocket")))
         return result
 
+    @staticmethod
+    def _drain_buffered_reader(reader: Any, sock: Any) -> bytes:
+        if reader is None or sock is None or not hasattr(reader, "read1"):
+            return b""
+        previous_timeout = sock.gettimeout()
+        drained = bytearray()
+        try:
+            sock.settimeout(0.0)
+            while True:
+                try:
+                    chunk = reader.read1(65536)
+                except (BlockingIOError, ssl.SSLWantReadError, TimeoutError, OSError):
+                    break
+                if not chunk:
+                    break
+                drained.extend(chunk)
+        finally:
+            with suppress(OSError):
+                sock.settimeout(previous_timeout)
+        return bytes(drained)
+
+    def _flush_upgraded_buffers(self, conn: HTTPConnection, response: HTTPResponse) -> None:
+        backend = conn.sock
+        if backend is None:
+            return
+        client_buffered = self._drain_buffered_reader(getattr(self, "rfile", None), self.connection)
+        if client_buffered:
+            backend.sendall(client_buffered)
+        backend_buffered = self._drain_buffered_reader(getattr(response, "fp", None), backend)
+        if backend_buffered:
+            self.connection.sendall(backend_buffered)
+
     def _relay_ws(self, conn: HTTPConnection) -> None:
         """Relay bytes bidirectionally after a successful WebSocket upgrade."""
         client = self.connection
@@ -574,6 +728,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         try:
             while True:
+                did_pending = False
+                for source, destination in ((client, backend), (backend, client)):
+                    pending_fn = getattr(source, "pending", None)
+                    while callable(pending_fn) and pending_fn() > 0:
+                        data = source.recv(min(65536, int(pending_fn())))
+                        if not data:
+                            return
+                        destination.sendall(data)
+                        did_pending = True
+                if did_pending:
+                    continue
                 readable, _, _ = select.select([client, backend], [], [], 60)
                 if not readable:
                     return
@@ -653,6 +818,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._reply(400, b"invalid Host")
             return
         host_header = host_values[0]
+        if not _host_allowed(
+            host_header,
+            allowed_hosts=_ALLOWED_HOST_NAMES,
+            peer_ip=self._peer_ip(),
+        ):
+            self._reply(
+                421,
+                b"host not allowed",
+                (("Content-Type", "text/plain; charset=utf-8"),),
+            )
+            return
         origins = self.headers.get_all("Origin", [])
         if len(origins) > 1:
             self._reply(400, b"invalid Origin")
@@ -696,6 +872,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         preserve_content_length=False,
                     ),
                 )
+                self._flush_upgraded_buffers(conn, response)
                 self._relay_ws_and_close(conn)
                 return
 
@@ -755,10 +932,13 @@ def create_tls_proxy_server(
     ca_file: str = "",
     auto_gen_certs: bool = False,
     san_names: list[str] | None = None,
+    handshake_timeout: float = _TLS_HANDSHAKE_TIMEOUT,
+    request_timeout: float = _REQUEST_TIMEOUT,
 ) -> ThreadingHTTPServer:
     """Synchronously validate certificates, load TLS, bind, and return a server."""
     global _HOST, _PORT, _BACKEND_HOST, _BACKEND_PORT
     global _CERT_DIR, _CERT_FILE, _KEY_FILE, _CRL_FILE, _CA_FILE, _AUTO_GEN, _SAN_NAMES
+    global _ALLOWED_HOST_NAMES
 
     if isinstance(port, bool) or not 1 <= port <= 65535:
         raise ValueError("TLS listen port must be in 1..65535")
@@ -784,16 +964,23 @@ def create_tls_proxy_server(
     _SAN_NAMES = normalized_sans
 
     _ensure_certs()
+    _ALLOWED_HOST_NAMES = _resolve_allowed_hosts()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certfile=_CERT_FILE, keyfile=_KEY_FILE)
 
     server_type: type[_TlsProxyServer] = _TlsProxyServerV6 if ":" in host else _TlsProxyServer
     server = server_type((host, port), ProxyHandler, bind_and_activate=False)
+    server.handshake_timeout = handshake_timeout
+    server.request_timeout = request_timeout
     try:
         server.server_bind()
         server.server_activate()
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+        server.socket = context.wrap_socket(
+            server.socket,
+            server_side=True,
+            do_handshake_on_connect=False,
+        )
     except Exception:
         server.server_close()
         raise

@@ -6,7 +6,7 @@ import {
   saveItem,
 } from "../api.js";
 import { openContentUrl } from "../app-launch.js";
-import { buildContentUrl, getCoverImageAttrs } from "../view-models.js";
+import { buildContentUrl, getCoverImageAttrs, sanitizeExternalUrl } from "../view-models.js";
 
 const PAGE_SIZE = 12;
 const SECTIONS = [
@@ -147,10 +147,13 @@ function formatTime(value) {
 }
 
 function itemUrl(item) {
-  return String(item.content_url || buildContentUrl({
-    ...item,
-    bvid: item.content_id,
-  }) || "").trim();
+  const raw = item.content_url
+    ? sanitizeExternalUrl(item.content_url)
+    : buildContentUrl({
+      ...item,
+      bvid: item.content_id,
+    });
+  return sanitizeExternalUrl(raw);
 }
 
 function historyCardHtml(item, category, index) {

@@ -18,7 +18,7 @@
 | Web 匿名来源契约 | Web 没有账号或可选凭据；legacy `no_auth` 与独立 discovery health 分开，未运行不冒充 ready | ✅ 见 [Web 的接入](#web-的接入) |
 | 显式验证动作 | `POST /api/sources/{slug}/verify`，所有已注册来源共享三态结果 | ✅ |
 | 并发安全的本地状态读取 | X 健康表首建单飞，读写使用短生命周期 SQLite connection；状态轮询不共享 connection | ✅ |
-| 统一凭据写入 | `POST /api/sources/{slug}/credential`，写入即校验，7 条老端点转发 | ✅ |
+| 统一凭据写入 | `POST /api/sources/{slug}/credential`，写入即校验，7 条老端点转发；B 站写入 `config.toml` 时在模块写锁与 `_CONFIG_SAVE_LOCK` 内串行执行并同步 `config_last_good`；`DELETE /api/bilibili/auth/session` 同步清空 `data/bilibili_cookie.json`、`config.toml` 与 `LIVE_PROBES` | ✅ |
 | 表单描述符 | `forms.py` 下发每平台表单形态，三端零 per-platform 分支 | ✅ |
 | 三端共享渲染 | `web/shared/source-status.js`，desktop / popup / setup 引导页共用 | ✅ |
 | 证据强度可见 | 状态标签与色调由 `auth` 驱动；`verify_method` 渲染成独立徽章，非纯色编码 | ✅ |

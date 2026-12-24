@@ -474,7 +474,7 @@ def origin_allowed_for_bearer(origin: str | None, allowed: Iterable[str]) -> boo
     return any(origin_string(parse_origin(entry)) == target for entry in allowed)
 
 
-_EXT_SCHEMES = ("chrome-extension://", "moz-extension://")
+_EXT_SCHEMES = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
 
 
 def is_extension_origin(origin: str | None) -> bool:
@@ -482,7 +482,7 @@ def is_extension_origin(origin: str | None) -> bool:
     if not origin:
         return False
     normalized = origin.lower()
-    return normalized.startswith(_EXT_SCHEMES[0]) or normalized.startswith(_EXT_SCHEMES[1])
+    return any(normalized.startswith(prefix) for prefix in _EXT_SCHEMES)
 
 
 def header_present(headers: Mapping[str, str], names: Iterable[str] = _FORWARD_HEADERS) -> bool:

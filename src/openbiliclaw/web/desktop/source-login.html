@@ -29,9 +29,11 @@ const draftId=new URLSearchParams(location.search).get('draft_id');
 const status=document.querySelector('#status'),screen=document.querySelector('#screen'),fields=document.querySelector('#fields');
 const base=`${prefix}/api/custom-sources/drafts/${encodeURIComponent(draftId||'')}`;
 const reopen=document.querySelector('#reopen');
-let lastImage='',busy=false,closed=!draftId,resumePending=false;
+let lastImage='',busy=false,closed=!draftId,resumePending=false,pollTimer=null;
 const operations=[];
-async function request(path,body){const r=await fetch(base+path,{method:body===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});if(!r.ok){let message='操作失败';try{message=(await r.json()).detail||message}catch{}if(r.status===401)message='请先在此浏览器登录 OpenBiliClaw，再重新打开来源登录。';const error=new Error(message);error.status=r.status;throw error}return r}
+function stopPolling(){if(pollTimer!==null){if(typeof clearInterval==='function')clearInterval(pollTimer);pollTimer=null}}
+function authHeaders(hasBody){const headers={'X-OBC-Auth':'1'};try{const token=sessionStorage.getItem('openbiliclaw.session_token');if(token)headers.Authorization=`Bearer ${token}`}catch{}if(hasBody)headers['Content-Type']='application/json';return headers}
+async function request(path,body){const hasBody=body!==undefined;const r=await fetch(base+path,{method:hasBody?'POST':'GET',credentials:'same-origin',cache:'no-store',headers:authHeaders(hasBody),body:hasBody?JSON.stringify(body):undefined});if(!r.ok){let message='操作失败';try{const parsed=await r.json();message=parsed.detail||parsed.error||message}catch{}if(r.status===401||r.status===403){closed=true;stopPolling();screen.hidden=true;message=r.status===401?'请先在此浏览器登录 OpenBiliClaw，再重新打开来源登录。':'权限验证失败，请刷新页面或重新登录后再试。'}const error=new Error(message);error.status=r.status;throw error}return r}
 function loginOrigins(snapshot){return snapshot.suggested_login_origins??snapshot.blocked_navigation_origins??[]}
 function renderOrigins(origins){const container=document.querySelector('#login-origins');container.replaceChildren();for(const origin of origins||[]){const button=document.createElement('button');button.textContent=`允许此登录或验证页面：${origin}`;button.addEventListener('click',()=>operate(()=>open(origin)));container.append(button)}}
 function render(snapshot){renderOrigins(loginOrigins(snapshot));const selected=fields.value;fields.replaceChildren();for(const e of snapshot.elements||[]){if(e.tag?.toLowerCase()!=='input'||!e.selector||['hidden','submit','button'].includes(e.type))continue;const option=document.createElement('option');option.value=e.selector;option.textContent=e.text||e.selector;fields.append(option)}if([...fields.options].some(o=>o.value===selected))fields.value=selected}
@@ -46,7 +48,8 @@ async function drain(){
   while(operations.length){
     const operation=operations.shift();
     try{await operation.fn()}catch(error){
-      if(error.status===409){closed=true;reopen.hidden=false;screen.hidden=true;status.textContent=`${error.message}。请重新打开登录窗口后继续。`}
+      if(error.status===401||error.status===403){closed=true;stopPolling();reopen.hidden=true;screen.hidden=true;status.textContent=error.message}
+      else if(error.status===409){closed=true;reopen.hidden=false;screen.hidden=true;status.textContent=`${error.message}。请重新打开登录窗口后继续。`}
       else status.textContent=error.message;
     }finally{operation.resolve()}
   }
@@ -60,5 +63,6 @@ document.querySelector('#refresh').addEventListener('click',()=>operate(async()=
 reopen.addEventListener('click',()=>operate(open));
 document.querySelector('#resume').addEventListener('click',()=>{if(resumePending)return;resumePending=true;document.querySelector('#resume').disabled=true;void operate(async()=>{closed=true;status.textContent='正在试跑…';let result;try{result=await(await request('/resume',{})).json()}catch(error){closed=false;try{await open()}catch{}throw error}status.textContent=result.status==='ready'?(result.requires_activation===true?'试跑成功，请返回聊天确认更新。':'试跑成功。已有来源已恢复；新来源请返回聊天确认启用。'):result.detail||'仍需完成网站验证。';if(result.status!=='ready'){closed=false;await open()}}).finally(()=>{resumePending=false;document.querySelector('#resume').disabled=false})});
 async function open(loginOrigin=''){if(!draftId)throw new Error('缺少来源草稿 ID');const draft=await(await request('')).json();renderOrigins(draft.suggested_login_origins);const snapshot=await(await request('/takeover',loginOrigin?{login_origin:loginOrigin}:{})).json();render(snapshot);closed=false;reopen.hidden=true;status.textContent=loginOrigins(snapshot).length?'网站需要打开登录或验证页面，请确认下方地址后继续。':'请在网站画面完成登录或验证。';await screenshot()}
-await operate(open);setInterval(()=>void operate(screenshot,{background:true}),4000);
+if(typeof window!=='undefined'&&typeof window.addEventListener==='function'){window.addEventListener('pagehide',()=>{closed=true;stopPolling();if(lastImage){URL.revokeObjectURL(lastImage);lastImage=''}})}
+pollTimer=setInterval(()=>void operate(screenshot,{background:true}),4000);await operate(open);
 </script></html>

@@ -386,6 +386,10 @@
     let desktopBackendSessionInFlight = false;
     let desktopLastHydratedAt = 0;
     let desktopRuntimeReconnectTimer = null;
+    let desktopRuntimeReconnectAttempts = 0;
+    const DESKTOP_WS_RECONNECT_BASE_MS = 1500;
+    const DESKTOP_WS_RECONNECT_MAX_MS = 30000;
+    let sourceStatusPollTimer = null;
 
     function debounceAsync(fn, delayMs = 1000) {
       let timer = null;
@@ -1258,6 +1262,24 @@
       }
     }
 
+    function stopAllDesktopPollingTimers() {
+      if (sourceStatusPollTimer !== null) {
+        window.clearInterval(sourceStatusPollTimer);
+        sourceStatusPollTimer = null;
+      }
+      if (chatHistoryRefreshTimer !== null) {
+        window.clearInterval(chatHistoryRefreshTimer);
+        chatHistoryRefreshTimer = null;
+      }
+      if (_delightAutoTimer !== null) {
+        window.clearInterval(_delightAutoTimer);
+        _delightAutoTimer = null;
+      }
+      if (typeof stopDiagnosticsAlertFeed === "function") {
+        stopDiagnosticsAlertFeed();
+      }
+    }
+
     function handleAuthRequired(httpStatus, details) {
       if (httpStatus !== 401 || !["auth_required", "auth_setup_required"].includes(details?.error)) return;
       // Confirm that the main backend actually needs a login. A downstream
@@ -1265,6 +1287,10 @@
       fetchAuthStatus().then((status) => {
         if (status.authenticated !== false) return;
         setSessionToken("");
+        if (typeof pauseDesktopBackendSession === "function") {
+          pauseDesktopBackendSession();
+        }
+        stopAllDesktopPollingTimers();
         showLoginOverlay(undefined, Boolean(status.setup_required));
       }).catch(() => {});
     }
@@ -4468,9 +4494,24 @@ ${savedCardFeedbackBarHtml(listKind)}
       return Promise.race([Promise.all(pending), new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
     }
 
+    function sanitizeExternalUrl(raw) {
+      if (typeof globalThis.OpenBiliClawUrlSanitizer?.sanitizeExternalUrl === "function") {
+        return globalThis.OpenBiliClawUrlSanitizer.sanitizeExternalUrl(raw);
+      }
+      const text = String(raw == null ? "" : raw).trim();
+      if (!text || /[\u0000-\u001f\u007f]/.test(text)) return "";
+      try {
+        const parsed = new URL(text);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+        return parsed.toString();
+      } catch {
+        return "";
+      }
+    }
+
     function contentUrl(item) {
       const platform = item.platform || item.source_platform;
-      if (item.content_url) return item.content_url;
+      if (item.content_url) return sanitizeExternalUrl(item.content_url);
       if (platform === "web") return "";
       if (platform === "bilibili" && item.bvid) return `https://www.bilibili.com/video/${encodeURIComponent(item.bvid)}`;
       if (platform === "youtube" && item.content_id) return `https://www.youtube.com/watch?v=${encodeURIComponent(item.content_id)}`;
@@ -4677,7 +4718,8 @@ ${savedCardFeedbackBarHtml(listKind)}
           return undefined;
         });
       }
-      window.open(url, "_blank", "noopener,noreferrer");
+      const safeUrl = sanitizeExternalUrl(url);
+      if (safeUrl) window.open(safeUrl, "_blank", "noopener,noreferrer");
     }
 
     function contentHistoryFocusToken(token) {
@@ -6501,7 +6543,9 @@ ${cardFeedbackBarHtml()}`;
           bvid: String(bvid),
           title: item.title || "有一条值得通知你的推荐",
           reason: item.reason || item.expression || "这条推荐达到了通知阈值。",
-          content_url: item.content_url || (item.bvid ? `https://www.bilibili.com/video/${encodeURIComponent(item.bvid)}` : "")
+          content_url: item.content_url
+            ? sanitizeExternalUrl(item.content_url)
+            : (item.bvid ? `https://www.bilibili.com/video/${encodeURIComponent(item.bvid)}` : "")
         };
       }
       const domain = item.domain || item.name || item.title;
@@ -6662,8 +6706,9 @@ ${cardFeedbackBarHtml()}`;
         }
         if (messageType(msg) === "notification") {
           el.classList.add("is-notification");
-          const viewAction = msg.content_url
-            ? `<a class="small-btn" data-notification-msg="view" href="${escapeHtml(msg.content_url)}" target="_blank" rel="noopener noreferrer">去看看</a>`
+          const safeNotificationUrl = sanitizeExternalUrl(msg.content_url);
+          const viewAction = safeNotificationUrl
+            ? `<a class="small-btn" data-notification-msg="view" href="${escapeHtml(safeNotificationUrl)}" target="_blank" rel="noopener noreferrer">去看看</a>`
             : `<button class="small-btn" data-notification-msg="view" type="button">去看看</button>`;
           el.innerHTML = `<p class="eyebrow">待通知候选</p><h3>${escapeHtml(msg.title)}</h3><p class="video-meta">${escapeHtml(msg.reason)}</p><div class="message-note">这类消息来自后端挑出的高置信推荐，用于插件通知；标记已通知后不会反复出现。</div><div class="message-card-actions"><div class="card-feedback-icons" aria-label="通知候选状态"><button class="feedback-icon-btn" data-notification-msg="dismiss" type="button" aria-label="标记已通知" title="标记已通知"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg></button></div><div class="message-primary-actions">${viewAction}</div></div>`;
           el.querySelectorAll("[data-notification-msg]").forEach((btn) => {
@@ -7297,7 +7342,8 @@ ${cardFeedbackBarHtml()}`;
 
     function delightContentUrl(delight) {
       if (!delight) return "";
-      return delight.content_url || (delight.bvid ? `https://www.bilibili.com/video/${encodeURIComponent(delight.bvid)}` : "");
+      if (delight.content_url) return sanitizeExternalUrl(delight.content_url);
+      return delight.bvid ? `https://www.bilibili.com/video/${encodeURIComponent(delight.bvid)}` : "";
     }
 
     function ensureDelightThumbAnchor() {
@@ -7456,7 +7502,8 @@ ${cardFeedbackBarHtml()}`;
         // 否则点了只弹 toast 却什么都不开（field report 2026-07-07）。封面缩略图
         // 已是带 href 的 <a> 靠原生导航打开，openUrl=false 不重复开、避免双开。
         // window.open 在点击手势的同步栈内调用，不会被拦截。
-        if (openUrl && url) window.open(url, "_blank", "noopener,noreferrer");
+        const safeDelightUrl = sanitizeExternalUrl(url);
+        if (openUrl && safeDelightUrl) window.open(safeDelightUrl, "_blank", "noopener,noreferrer");
         trackRecommendationClick(delight);
         // 浏览过即已读：上报 view 让后端标记 delight_notified，下次重灌不再出现。
         // fire-and-forget，不阻塞打开内容；当场卡片仍保留。
@@ -10712,7 +10759,10 @@ ${cardFeedbackBarHtml()}`;
       root: $("#customSourceManager"),
       request: (path, options) => requestJsonStrict(path, { timeoutMs: 45000, ...options }),
       baseUrl: () => new URL(getApiBase(), window.location.href).href,
-      openUrl: (url) => window.open(url, "_blank", "noopener,noreferrer"),
+      openUrl: (url) => {
+        const safe = sanitizeExternalUrl(url);
+        if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+      },
       onChat: () => openChatPage(),
       onChange(items) { customSourceItems = items; renderShareOverview(); void refreshSourceAttention(); },
     });
@@ -10811,8 +10861,8 @@ ${cardFeedbackBarHtml()}`;
     // tab). Runtime events make the normal update immediate; this visible-page
     // poll catches missed events / reconnect gaps and also keeps the dashboard
     // warning current when the source settings list is closed.
-    setInterval(() => {
-      if (document.hidden) return;
+    sourceStatusPollTimer = window.setInterval(() => {
+      if (document.hidden || _authOverlayShown) return;
       void renderSourcesStatus();
       void refreshSourceAttention();
     }, 30000);
@@ -12652,15 +12702,22 @@ ${cardFeedbackBarHtml()}`;
     }
 
     function scheduleDesktopRuntimeReconnect() {
-      if (document.hidden || desktopRuntimeReconnectTimer !== null) return;
+      if (document.hidden || _authOverlayShown || desktopRuntimeReconnectTimer !== null) return;
+      const attempt = Math.min(desktopRuntimeReconnectAttempts, 6);
+      const baseDelay = Math.min(
+        DESKTOP_WS_RECONNECT_BASE_MS * (2 ** attempt),
+        DESKTOP_WS_RECONNECT_MAX_MS
+      );
+      const jitter = Math.floor(Math.random() * Math.min(1000, Math.floor(baseDelay * 0.25)));
+      desktopRuntimeReconnectAttempts += 1;
       desktopRuntimeReconnectTimer = window.setTimeout(() => {
         desktopRuntimeReconnectTimer = null;
         connectRuntimeStream();
-      }, 3000);
+      }, baseDelay + jitter);
     }
 
     function connectRuntimeStream() {
-      if (document.hidden) return;
+      if (document.hidden || _authOverlayShown) return;
       if (desktopRuntimeReconnectTimer !== null) {
         window.clearTimeout(desktopRuntimeReconnectTimer);
         desktopRuntimeReconnectTimer = null;
@@ -12673,6 +12730,7 @@ ${cardFeedbackBarHtml()}`;
         const socket = new WebSocket(getRuntimeStreamUrl());
         state.runtimeSocket = socket;
         socket.addEventListener("open", () => {
+          desktopRuntimeReconnectAttempts = 0;
           $("#statusLabel").textContent = "实时连接正常";
           restartDesktopFailedRecoveries();
           scheduleDesktopPendingConfirmationRefresh();
@@ -12703,6 +12761,11 @@ ${cardFeedbackBarHtml()}`;
         socket.addEventListener("close", (event) => {
           if (state.runtimeSocket === socket) {
             state.runtimeSocket = null;
+            if (event.code === 4401) {
+              $("#statusLabel").textContent = "需要重新登录";
+              handleAuthRequired(401, { error: "auth_required" });
+              return;
+            }
             $("#statusLabel").textContent = "实时流重连中";
             console.info("runtime-stream closed; reconnect scheduled", {
               code: event.code,

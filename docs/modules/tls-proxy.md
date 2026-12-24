@@ -18,9 +18,11 @@ LAN 场景。两者不应同时启用。
 | 能力 | 状态 | 约束 |
 |---|---|---|
 | 同步启动准备 | ✅ | 证书检查、SSL context、socket bind 全部成功后才启动后台线程 |
-| HTTP/1.1 转发 | ✅ | GET/POST/PUT/PATCH/DELETE/OPTIONS/HEAD；请求 chunked body 拒绝 |
-| WebSocket | ✅ | 真实 Upgrade 握手后双向 raw relay；隧道结束即关闭连接，不回到 HTTP keep-alive 解析 |
-| Origin/Host 防护 | ✅ | HTTPS Web Origin 与 Host host+port 精确匹配；Chrome/Firefox 扩展 scheme |
+| HTTP/1.1 转发 | ✅ | GET/POST/PUT/PATCH/DELETE/OPTIONS/HEAD；请求 chunked body 拒绝；请求体受最大字节上限约束（超限 `413` 并关闭连接） |
+| 转发头与 Host 校验 | ✅ | 剥离客户端伪造的 `X-Forwarded-For`/`X-Real-IP`/`Forwarded`/`X-Forwarded-Proto`/`X-Forwarded-Host`，强制写入真实对端 IP 的 `X-Forwarded-For` 与 `X-Forwarded-Proto: https`；校验 `Host` 命中证书/配置 SAN 且拒绝非回环对端伪造回环 `Host`（`421`） |
+| 握手隔离与防冻死 | ✅ | 监听 socket 使用 `do_handshake_on_connect=False`，在工作线程设置握手超时后显式执行 `do_handshake()`，单连接 0 字节挂起不阻塞主 accept 线程 |
+| WebSocket | ✅ | 真实 Upgrade 握手后先排空 `rfile`/`HTTPResponse.fp` 预读缓冲，再双向 raw relay 并处理 `SSLSocket.pending()`；隧道结束即关闭连接，不回到 HTTP keep-alive 解析 |
+| Origin/Host 防护 | ✅ | HTTPS Web Origin 与 Host host+port 精确匹配；Chrome / Firefox / Safari（`safari-web-extension://`）扩展 scheme |
 | Cookie 加固 | ✅ | 保留重复 `Set-Cookie`，TLS 出口补 `Secure` |
 | 本地 CA | ✅ | 显式 opt-in 自动生成；证书下载仅公开 `ca.crt` / `ca.crl` |
 | 健康检查 | ✅ | `GET/HEAD /healthz` 不依赖 CA/CRL 下载文件且不返回秘密；其他方法 405 并关闭连接 |
