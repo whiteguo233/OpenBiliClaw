@@ -4,6 +4,16 @@
 
 ## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
+- **待发布修复（全项目代码审计 P0/P1 与结构治理）**：系统性修复后端、前端、浏览器扩展及构建运维链路上的高危安全、并发事务、状态持久化与协议边界问题，并同步更新全部受影响模块文档与 8 套专项回归测试：
+  - **API、安全、TLS 代理与 Web（`api/`、`tls_proxy.py`、`auth_core.py`、`logging_setup.py`、`web/`）**：`tls_proxy` 剥离并重写客户端伪造转发头、校验 SAN `Host`、握手工作线程超时防慢速 DoS、64 MiB 请求体上限、修复 FD 泄漏与 WS 缓冲排空，并在 `trusted_proxies` 下保留经校验的原始 `Origin`；`/api/image-proxy` 双路径强制光栅白名单与 `CSP: sandbox` + `nosniff`；新增共享 `url-sanitizer.js` 全端拦截 `javascript:`/`data:` 并修复 `agent-chat.js` XSS 与前端鉴权/重连；`PUT /api/config` 在 `base_url` 变更时清旧 `api_key`、锁保护防 TOCTOU 并禁止远程修改 `*_env`/高危系统路径；`DELETE /api/bilibili/auth/session` 遵守 `OPENBILICLAW_CONFIG` 并加双锁同步清配置与凭据；收紧 WS Cookie CSWSH、`Origin: null`、QR poll CSRF、迁移端点 `trust_loopback` 与 `safari-web-extension://` 支持；日志清理仅删常规 `*.log*`；7 处 `on_event` 迁至 `lifespan`，高耗操作切入 `to_thread`。
+  - **存储、收藏同步与评测（`storage/`、`saved_sync/`、`eval/`）**：修复 SQLite 只读连接刷新事务（`rollback()` + `write_tx()`）、跨进程初始化锁与 schema 只读 fast-path、线程 GC 后孤儿连接回收与 `close()` 中断重试、`Connection.backup()` + 同目录原子替换维护修复；`saved_sync` 统一扩展适配器超时与单平台串行/取消计数；`eval` 改用 AST + tokenize 精确修改连续参数并在模块重载失败时可靠触发回滚。
+  - **灵魂与记忆（`soul/`、`memory/`）**：修复并发读写与生命周期竞态、`memory/json_state.py` 与 `discovery` 运行态 3-way merge 防旧快照覆盖、对话学习队列与兴趣写回一致性、偏好/洞察/混淆/巩固/推测链路边界校验。
+  - **发现、推荐与编排器（`discovery/`、`recommendation/`）**：修复候选管道、语义预筛（含 shadow 降级与 review 绕过及 post-commit schema 缓存）、Jev 评估器、时效/学习打分、抖音/X 规范化与 Director 规划/存储/并发运行时缺陷。
+  - **配置、LLM 与内置中转（`config.py`、`llm/`、`sponsored_*`、`published_time.py`）**：加固配置原子持久化与校验、中转会话与配额一致性、各 Provider（OpenAI/Claude/Gemini/Ollama/Codex）错误处理与并发门控、Embedding 校验与回退、JSON 提取与发布时间解析。
+  - **运行时、Agent、蓝鱼、OpenClaw 与 CLI（`runtime/`、`agent/`、`fish/`、`openclaw/`、`cli.py`）**：加固事件驱动调度与 worker 生命周期、候选评估协调器、自动更新器、Agent 工具循环、蓝鱼实验室、OpenClaw 桥接与 CLI 入口的并发和异常处理。
+  - **多源接入、B 站与打包运维（`sources/`、`bilibili/`、`packaging/`、`Dockerfile`、`docker-compose*.yml`、`scripts/install.ps1`、`cmd/openbiliclaw-tailnet/`）**：`llm_extractor` 严格过滤非 `http(s)` URL；`link_ingest`/`web_public` 接入 `SafeWebTransport` DNS pinning 逐跳防 SSRF；`reddit_tasks` 移除进程内 `CliRunner` 改用受超时约束的隔离 `rdt` 子进程；统一 `SecretJsonStore`（`0o600` 原子写入）与 `ensure_schema_once` 清除 `executescript()` 残留；修复 B 站 API 限频/WBI 签名/搜索退避/游标防死循环与各源任务租约回收及 `claim_token` 校验；容器切非 root、本机端口绑定、Windows 安装脚本与打包入口清理逻辑加固、Tailnet 服务补齐关闭超时。
+  - **浏览器扩展（`extension/`）**：修复 native-save 运行时、MV3 Service Worker 休眠/alarm 与互斥锁、Safari manifest 与页面注入、多平台任务分发器（B 站/抖音/小红书/YouTube/知乎/X/Reddit/TikTok/V2EX/微博/Linux.do/Instagram）、响应嗅探桥接与 Popup 鉴权/流/同步缺陷，并补齐 Chrome/Firefox/Safari 资源构建与校验回归。
+
 - **蓝鱼实验室（待发布）**：手动预览无需等待补池，单次请求不能越过已保存的只预览设置。账号和计划在发送前复核，跨进程互斥，发送先记账、丢回执不重发。修正通知误转公开回复和面板刷新丢结果。[行为与验证范围](modules/fish.md)
 
 
