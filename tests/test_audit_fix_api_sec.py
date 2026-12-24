@@ -1231,3 +1231,196 @@ assert.match(desktopCode, /event\\.code === 4401/);
         check=False,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def _send_raw_tls_request(port: int, payload: bytes) -> bytes:
+    with (
+        socket.create_connection(("127.0.0.1", port), timeout=5) as raw_sock,
+        _unverified_tls_context().wrap_socket(raw_sock, server_hostname="127.0.0.1") as tls_sock,
+    ):
+        tls_sock.settimeout(2.0)
+        tls_sock.sendall(payload)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                data = tls_sock.recv(65536)
+            except TimeoutError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+def test_tls_proxy_early_rejections_close_connection_and_prevent_request_smuggling(
+    tmp_path: Path,
+) -> None:
+    _HeaderCaptureHandler.captured_headers.clear()
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderCaptureHandler)
+    proxy = tls_proxy.create_tls_proxy_server(
+        host="127.0.0.1",
+        port=_free_port(),
+        backend_host="127.0.0.1",
+        backend_port=backend.server_port,
+        cert_dir=str(tmp_path / "certs"),
+        auto_gen_certs=True,
+        san_names=["127.0.0.1"],
+    )
+    smuggled = (
+        f"GET /smuggled HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{proxy.server_port}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode()
+    host = f"127.0.0.1:{proxy.server_port}"
+    cases: list[tuple[str, bytes, bytes]] = [
+        (
+            "origin_null_403",
+            (
+                f"POST /api/auth/login HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Origin: null\r\n"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 403 ",
+        ),
+        (
+            "host_not_allowed_421",
+            (
+                f"POST /api/auth/login HTTP/1.1\r\n"
+                f"Host: evil.example:{proxy.server_port}\r\n"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 421 ",
+        ),
+        (
+            "invalid_host_400",
+            (
+                f"POST /api/auth/login HTTP/1.1\r\n"
+                f"Host: bad host\r\n"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 400 ",
+        ),
+        (
+            "duplicate_origin_400",
+            (
+                f"POST /api/auth/login HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Origin: https://{host}\r\n"
+                f"Origin: https://{host}\r\n"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 400 ",
+        ),
+        (
+            "ca_crt_405",
+            (
+                f"POST /ca.crt HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 405 ",
+        ),
+        (
+            "ca_crl_405",
+            (
+                f"POST /ca.crl HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 405 ",
+        ),
+        (
+            "private_key_404",
+            (
+                f"POST /srv.key HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 404 ",
+        ),
+        (
+            "healthz_get_with_body_200_closed",
+            (
+                f"GET /healthz HTTP/1.1\r\nHost: {host}\r\nContent-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 200 ",
+        ),
+        (
+            "chunked_501",
+            (
+                f"POST /api/auth/login HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Transfer-Encoding: chunked\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 501 ",
+        ),
+        (
+            "invalid_content_length_400",
+            (
+                f"POST /api/auth/login HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Content-Length: not-a-number\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 400 ",
+        ),
+        (
+            "unknown_method_501",
+            (
+                f"TRACE /api/health HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Content-Length: {len(smuggled)}\r\n\r\n"
+            ).encode()
+            + smuggled,
+            b"HTTP/1.1 501 ",
+        ),
+    ]
+
+    with _serving(backend), _serving(proxy):
+        for label, payload, expected_prefix in cases:
+            raw_resp = _send_raw_tls_request(proxy.server_port, payload)
+            assert raw_resp.startswith(expected_prefix), (
+                f"{label}: expected {expected_prefix!r}, got {raw_resp!r}"
+            )
+            header_block = raw_resp.split(b"\r\n\r\n", 1)[0].lower()
+            assert b"connection: close" in header_block, f"{label}: missing Connection: close"
+            assert raw_resp.count(b"HTTP/1.1 ") == 1, (
+                f"{label}: smuggled follow-up response detected: {raw_resp!r}"
+            )
+    assert _HeaderCaptureHandler.captured_headers == []
+
+
+def test_tls_proxy_keepalive_rejected_login_does_not_echo_plaintext_password(
+    tmp_path: Path,
+) -> None:
+    _HeaderCaptureHandler.captured_headers.clear()
+    backend = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderCaptureHandler)
+    proxy = tls_proxy.create_tls_proxy_server(
+        host="127.0.0.1",
+        port=_free_port(),
+        backend_host="127.0.0.1",
+        backend_port=backend.server_port,
+        cert_dir=str(tmp_path / "certs"),
+        auto_gen_certs=True,
+        san_names=["127.0.0.1"],
+    )
+    secret_password = "e2e-strong-pass-no-echo-2026!"
+    with _serving(backend), _serving(proxy):
+        base_url = f"https://127.0.0.1:{proxy.server_port}"
+        with httpx.Client(verify=False, base_url=base_url, timeout=5.0) as client:
+            first = client.post(
+                "/api/auth/login",
+                headers={"Origin": "null"},
+                json={"password": secret_password},
+            )
+            assert first.status_code == 403
+            assert first.headers.get("connection", "").lower() == "close"
+            assert secret_password not in first.text
+
+            second = client.get("/api/health")
+            assert second.status_code == 200
+            assert secret_password not in second.text

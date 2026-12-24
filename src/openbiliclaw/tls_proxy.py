@@ -562,6 +562,59 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if body and self.command != "HEAD":
             self.wfile.write(body)
 
+    def _reply_and_close(
+        self,
+        code: int,
+        body: bytes = b"",
+        headers: Iterable[tuple[str, str]] = (),
+        *,
+        content_length: int | None = None,
+    ) -> None:
+        """Send a response and terminate the HTTP/1.1 connection.
+
+        Must be used by every branch that replies without fully consuming the
+        request body so unread payload bytes cannot be parsed as a smuggled
+        follow-up request on a keep-alive socket.
+        """
+        self.close_connection = True
+        filtered = [(name, value) for name, value in headers if name.casefold() != "connection"]
+        filtered.append(("Connection", "close"))
+        self._reply(code, body, filtered, content_length=content_length)
+
+    def _has_unconsumed_request_body(self) -> bool:
+        if self.headers.get_all("Transfer-Encoding"):
+            return True
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            return False
+        if len(lengths) > 1:
+            return True
+        return lengths[0].strip() != "0"
+
+    def _reply_local(
+        self,
+        code: int,
+        body: bytes = b"",
+        headers: Iterable[tuple[str, str]] = (),
+        *,
+        content_length: int | None = None,
+    ) -> None:
+        """Reply from a proxy-local endpoint, closing if any request body was sent."""
+        if self._has_unconsumed_request_body():
+            self._reply_and_close(code, body, headers, content_length=content_length)
+            return
+        self._reply(code, body, headers, content_length=content_length)
+
+    def send_error(
+        self,
+        code: int,
+        message: str | None = None,
+        explain: str | None = None,
+    ) -> None:
+        """Ensure stdlib error responses (e.g. 501 unknown method) also close the socket."""
+        self.close_connection = True
+        super().send_error(code, message, explain)
+
     def _peer_ip(self) -> str:
         addr = getattr(self, "client_address", None)
         if not addr:
@@ -579,7 +632,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _request_body(self) -> tuple[bytes | None, bool]:
         if self.headers.get_all("Transfer-Encoding"):
-            self._reply(
+            self._reply_and_close(
                 501,
                 b"chunked request bodies are not supported",
                 (("Content-Type", "text/plain; charset=utf-8"),),
@@ -587,24 +640,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return None, False
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) > 1:
-            self._reply(400, b"invalid Content-Length")
+            self._reply_and_close(400, b"invalid Content-Length")
             return None, False
         if not lengths:
             return None, True
         try:
             length = int(lengths[0])
         except ValueError:
-            self._reply(400, b"invalid Content-Length")
+            self._reply_and_close(400, b"invalid Content-Length")
             return None, False
         if length < 0:
-            self._reply(400, b"invalid Content-Length")
+            self._reply_and_close(400, b"invalid Content-Length")
             return None, False
         if length > _MAX_REQUEST_BODY_BYTES:
-            self.close_connection = True
-            self._reply(
+            self._reply_and_close(
                 413,
                 b"request body too large",
-                (("Content-Type", "text/plain; charset=utf-8"), ("Connection", "close")),
+                (("Content-Type", "text/plain; charset=utf-8"),),
             )
             return None, False
         if length == 0:
@@ -614,11 +666,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
         while remaining > 0:
             chunk = self.rfile.read(min(remaining, 65536))
             if not chunk:
-                self.close_connection = True
-                self._reply(
+                self._reply_and_close(
                     400,
                     b"incomplete request body",
-                    (("Content-Type", "text/plain; charset=utf-8"), ("Connection", "close")),
+                    (("Content-Type", "text/plain; charset=utf-8"),),
                 )
                 return None, False
             chunks.extend(chunk)
@@ -760,51 +811,43 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _serve_ca_certificate(self) -> None:
         if self.command not in ("GET", "HEAD"):
-            self._reply(405, b"method not allowed", (("Allow", "GET, HEAD"),))
+            self._reply_and_close(405, b"method not allowed", (("Allow", "GET, HEAD"),))
             return
         try:
             with open(_CA_FILE, "rb") as handle:
                 certificate = x509.load_pem_x509_certificate(handle.read())
         except (OSError, ValueError):
-            self._reply(404, b"not found")
+            self._reply_local(404, b"not found")
             return
         # Re-serialize the parsed public certificate. Even a misconfigured file
         # containing a cert followed by private-key PEM blocks can never leak
         # the trailing secret bytes through this endpoint.
         data = certificate.public_bytes(serialization.Encoding.PEM)
-        self._reply(200, data, (("Content-Type", "application/x-x509-ca-cert"),))
+        self._reply_local(200, data, (("Content-Type", "application/x-x509-ca-cert"),))
 
     def _serve_crl(self) -> None:
         if self.command not in ("GET", "HEAD"):
-            self._reply(405, b"method not allowed", (("Allow", "GET, HEAD"),))
+            self._reply_and_close(405, b"method not allowed", (("Allow", "GET, HEAD"),))
             return
         try:
             with open(_CRL_FILE, "rb") as handle:
                 crl = x509.load_pem_x509_crl(handle.read())
         except (OSError, ValueError):
-            self._reply(404, b"not found")
+            self._reply_local(404, b"not found")
             return
         data = crl.public_bytes(serialization.Encoding.PEM)
-        self._reply(200, data, (("Content-Type", "application/pkix-crl"),))
+        self._reply_local(200, data, (("Content-Type", "application/pkix-crl"),))
 
     def _handle(self) -> None:
         request_path = urlsplit(self.path).path
         if _private_key_path(request_path):
-            self._reply(404, b"not found")
+            self._reply_and_close(404, b"not found")
             return
         if request_path == "/healthz":
             if self.command not in ("GET", "HEAD"):
-                # Do not leave an unread POST body in the HTTP/1.1 input buffer.
-                # Closing makes the method rejection unambiguous and prevents the
-                # body bytes from being parsed as a subsequent request line.
-                self.close_connection = True
-                self._reply(
-                    405,
-                    b"method not allowed",
-                    (("Allow", "GET, HEAD"), ("Connection", "close")),
-                )
+                self._reply_and_close(405, b"method not allowed", (("Allow", "GET, HEAD"),))
                 return
-            self._reply(200, b"ok", (("Content-Type", "text/plain; charset=utf-8"),))
+            self._reply_local(200, b"ok", (("Content-Type", "text/plain; charset=utf-8"),))
             return
         if request_path == "/ca.crt":
             self._serve_ca_certificate()
@@ -815,7 +858,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         host_values = self.headers.get_all("Host", [])
         if len(host_values) != 1 or _parse_authority(host_values[0], default_port=443) is None:
-            self._reply(400, b"invalid Host")
+            self._reply_and_close(400, b"invalid Host")
             return
         host_header = host_values[0]
         if not _host_allowed(
@@ -823,7 +866,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             allowed_hosts=_ALLOWED_HOST_NAMES,
             peer_ip=self._peer_ip(),
         ):
-            self._reply(
+            self._reply_and_close(
                 421,
                 b"host not allowed",
                 (("Content-Type", "text/plain; charset=utf-8"),),
@@ -831,11 +874,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         origins = self.headers.get_all("Origin", [])
         if len(origins) > 1:
-            self._reply(400, b"invalid Origin")
+            self._reply_and_close(400, b"invalid Origin")
             return
         origin = origins[0] if origins else None
         if not _origin_allowed(origin, host_header):
-            self._reply(
+            self._reply_and_close(
                 403,
                 b"origin not allowed",
                 (("Content-Type", "text/plain; charset=utf-8"),),

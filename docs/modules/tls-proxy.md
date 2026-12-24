@@ -18,7 +18,7 @@ LAN 场景。两者不应同时启用。
 | 能力 | 状态 | 约束 |
 |---|---|---|
 | 同步启动准备 | ✅ | 证书检查、SSL context、socket bind 全部成功后才启动后台线程 |
-| HTTP/1.1 转发 | ✅ | GET/POST/PUT/PATCH/DELETE/OPTIONS/HEAD；请求 chunked body 拒绝；请求体受最大字节上限约束（超限 `413` 并关闭连接） |
+| HTTP/1.1 转发 | ✅ | GET/POST/PUT/PATCH/DELETE/OPTIONS/HEAD；请求 chunked body 拒绝；请求体受最大字节上限约束（超限 `413` 并关闭连接）；所有未完整消费请求体即提前拒绝的分支（含 Host/Origin/方法/私钥路径/非法 Content-Length/未知方法 `send_error` 及携带未消费请求体的本地端点）统一返回 `Connection: close` 并关闭连接，防止 Keep-Alive 失步与 HTTP Request Smuggling |
 | 转发头与 Host 校验 | ✅ | 剥离客户端伪造的 `X-Forwarded-For`/`X-Real-IP`/`Forwarded`/`X-Forwarded-Proto`/`X-Forwarded-Host`，强制写入真实对端 IP 的 `X-Forwarded-For` 与 `X-Forwarded-Proto: https`；校验 `Host` 命中证书/配置 SAN 且拒绝非回环对端伪造回环 `Host`（`421`） |
 | 握手隔离与防冻死 | ✅ | 监听 socket 使用 `do_handshake_on_connect=False`，在工作线程设置握手超时后显式执行 `do_handshake()`，单连接 0 字节挂起不阻塞主 accept 线程 |
 | WebSocket | ✅ | 真实 Upgrade 握手后先排空 `rfile`/`HTTPResponse.fp` 预读缓冲，再双向 raw relay 并处理 `SSLSocket.pending()`；隧道结束即关闭连接，不回到 HTTP keep-alive 解析 |
