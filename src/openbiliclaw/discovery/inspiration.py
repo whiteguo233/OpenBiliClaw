@@ -111,6 +111,7 @@ _PLATFORM_STYLE_MARKERS: dict[str, tuple[str, ...]] = {
         "explained",
     ),
     "twitter": ("thread", "debate", "reaction", "analysis", "breaking", "takeaways"),
+    "x": ("thread", "debate", "reaction", "analysis", "breaking", "takeaways"),
     "zhihu": ("为什么", "如何看待", "经验", "分析", "讨论", "方法", "复盘"),
     "v2ex": ("讨论", "经验", "折腾", "求助", "实测", "方案", "开源"),
     "github": (
@@ -1432,7 +1433,11 @@ def _slug_for_term(term: str) -> str:
     if term in _KNOWN_SLUGS:
         return _KNOWN_SLUGS[term]
     ascii_slug = re.sub(r"[^0-9A-Za-z]+", "-", term).strip("-").lower()
+    has_non_ascii = any(ord(ch) > 127 for ch in term)
     if ascii_slug:
+        if has_non_ascii:
+            digest = hashlib.sha1(term.encode("utf-8")).hexdigest()[:8]
+            return f"{ascii_slug}-{digest}"
         return ascii_slug
     digest = hashlib.sha1(term.encode("utf-8")).hexdigest()[:10]
     return f"term-{digest}"

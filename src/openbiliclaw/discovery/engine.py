@@ -456,6 +456,7 @@ def _parse_batch_evaluation_payload(raw: str) -> list[dict[str, Any]] | None:
                 item = dict(value)
                 identifier = str(key).strip()
                 if identifier:
+                    item.setdefault("id", identifier)
                     item.setdefault("content_id", identifier)
                     if identifier.startswith("BV"):
                         item.setdefault("bvid", identifier)
@@ -1389,7 +1390,15 @@ class ContentDiscoveryEngine:
 
     @staticmethod
     def _embedding_prefilter_content_text(content: DiscoveredContent) -> str:
-        return f"{content.title} {content.description or ''}".strip()
+        title = (content.title or "").strip()
+        description = (content.description or "").strip()
+        body_text = (content.body_text or "").strip()
+        parts = [title]
+        if description:
+            parts.append(description)
+        if body_text and body_text != description:
+            parts.append(body_text)
+        return " ".join(part for part in parts if part).strip()
 
     def _embedding_prefilter_interest_labels(self, profile: SoulProfile) -> list[str]:
         labels: list[str] = []
@@ -1995,6 +2004,7 @@ class ContentDiscoveryEngine:
         pool_snapshot: Any | None = None,
         keywords: list[str] | None = None,
         keyword_ids: dict[str, int] | None = None,
+        ephemeral_strategies: Sequence[DiscoveryStrategy] | None = None,
     ) -> list[DiscoveredContent]:
         """Run discovery with selected (or all) strategies.
 
@@ -2029,9 +2039,12 @@ class ContentDiscoveryEngine:
         Returns:
             Combined, deduplicated, and scored list of discovered content.
         """
-        active = self._strategies
+        pool_strategies = (
+            list(ephemeral_strategies) if ephemeral_strategies is not None else self._strategies
+        )
+        active = pool_strategies
         if strategies:
-            active = [s for s in self._strategies if s.name in strategies]
+            active = [s for s in pool_strategies if s.name in strategies]
 
         if not active:
             return []
@@ -2089,16 +2102,20 @@ class ContentDiscoveryEngine:
         pool_snapshot: Any | None = None,
         keywords: list[str] | None = None,
         keyword_ids: dict[str, int] | None = None,
+        ephemeral_strategies: Sequence[DiscoveryStrategy] | None = None,
     ) -> list[DiscoveredContent]:
         """Fetch raw candidates without LLM evaluation or content_cache writes."""
 
-        active = self._strategies
+        pool_strategies = (
+            list(ephemeral_strategies) if ephemeral_strategies is not None else self._strategies
+        )
+        active = pool_strategies
         if strategies:
-            active = [s for s in self._strategies if s.name in strategies]
+            active = [s for s in pool_strategies if s.name in strategies]
         if not active:
             return []
 
-        effective_limit = max(1, min(limit, self._backfill_target_count))
+        effective_limit = max(1, int(limit))
         token = _RAW_CANDIDATE_MODE.set(True)
         try:
             raw_results = await self._run_strategies(
@@ -2732,22 +2749,21 @@ class ContentDiscoveryEngine:
             # relabel Jev decisions as LLM truth or run uncalibrated model rejection.
             prefilter_mode = "off"
         semantic_batch = SemanticFilterBatch()
-        calibration = (
-            eval_scorer in {"shadow", "learned"}
-            or prefilter_mode == "shadow"
-            or any(content.semantic_filter_review for content in eval_contents)
-        )
+        batch_calibration = eval_scorer in {"shadow", "learned"} or prefilter_mode == "shadow"
         if semantic_active and semantic_filter is not None:
-            calibration = calibration or semantic_filter.mode == "shadow"
-            # Freeze BEFORE either model rejection. Every labeled cohort member
-            # bypasses both model refusals while deterministic hard gates remain.
+            semantic_calibration = batch_calibration or semantic_filter.mode == "shadow"
+            # Freeze BEFORE either model rejection. Per-item review flags stay
+            # scoped to those candidates instead of disabling enforcement for
+            # the entire batch.
             semantic_batch = await semantic_filter.evaluate(
                 eval_contents,
                 profile,
                 source_context=source_context,
-                calibration=calibration,
+                calibration=semantic_calibration,
             )
-        if (eval_scorer in {"shadow", "learned"} or calibration) and prefilter_mode == "enforce":
+        if (
+            eval_scorer in {"shadow", "learned"} or batch_calibration
+        ) and prefilter_mode == "enforce":
             logger.info("eval prefilter enforce treated as shadow during learned calibration")
             prefilter_mode = "shadow"
         filtered_local_indices: set[int] = set()
@@ -3132,7 +3148,8 @@ class ContentDiscoveryEngine:
             persisted=shadow_persisted,
         )
         if semantic_filter is not None:
-            semantic_filter.complete(
+            await asyncio.to_thread(
+                semantic_filter.complete,
                 semantic_batch,
                 llm_scores=raw_model_scores,
                 admission_thresholds={
@@ -4724,6 +4741,7 @@ class ContentDiscoveryEngine:
                     topic_key=str(row.get("topic_key", "")),
                     topic_group=str(row.get("topic_group", "")),
                     style_key=str(row.get("style_key", "")),
+                    franchise_key=str(row.get("franchise_key", "") or ""),
                     description=str(row.get("description", "")),
                     published_at=str(row.get("published_at", "") or ""),
                     published_label=str(row.get("published_label", "") or ""),
@@ -5575,7 +5593,8 @@ class ContentDiscoveryEngine:
         embedding_service = self._embedding_service
 
         async def _warm(item: DiscoveredContent) -> None:
-            text = (f"{item.title or ''} {(item.description or '')[:160]}").strip()[:200]
+            body = (item.description or "").strip() or (item.body_text or "").strip()
+            text = (f"{item.title or ''} {body[:160]}").strip()[:200]
             if not text:
                 return
             try:

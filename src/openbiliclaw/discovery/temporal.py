@@ -591,10 +591,7 @@ def evaluate_temporal_eligibility(
     if (
         evidence_complete is not True
         or confidence < TEMPORAL_CONFIDENCE_FULL
-        or scope != "core"
         or normalized_class == "unknown"
-        or not isinstance(temporal_evidence, str)
-        or not temporal_evidence.strip()
     ):
         return neutral
     if not isinstance(temporal_validity_mode, str) or (
@@ -604,6 +601,34 @@ def evaluate_temporal_eligibility(
     if not isinstance(temporal_scope, str) or temporal_scope.strip().lower() not in TEMPORAL_SCOPES:
         return neutral
     if not isinstance(temporal_state, str) or temporal_state.strip().lower() not in TEMPORAL_STATES:
+        return neutral
+
+    # Time-sensitive classes (breaking/current/versioned) are allowed by
+    # parse_temporal_evaluation to carry mode="none", scope="none",
+    # state="unknown", and schedule_temporal_evaluation assigns them a
+    # deterministic temporal_next_review_at clock. Honor that scheduled review
+    # clock here so those rows do not stay eligible forever.
+    if mode == "none":
+        if (
+            normalized_class not in TEMPORAL_REVIEW_INTERVALS
+            or scope != "none"
+            or state != "unknown"
+        ):
+            return neutral
+        evaluated = _aware_datetime(temporal_evaluated_at)
+        review_at = _aware_datetime(temporal_next_review_at)
+        if evaluated is None or review_at is None or review_at < evaluated:
+            return neutral
+        return TemporalEligibilityDecision(
+            disposition="review_due" if effective_now >= review_at else "eligible",
+            temporal_class=normalized_class,
+            temporal_confidence=confidence,
+            temporal_validity_mode=mode,
+            temporal_state=state,
+            trigger_at=_utc_text(review_at),
+        )
+
+    if scope != "core" or not isinstance(temporal_evidence, str) or not temporal_evidence.strip():
         return neutral
     if mode not in _ALLOWED_VALIDITY_MODES_BY_CLASS.get(normalized_class, frozenset()):
         return neutral

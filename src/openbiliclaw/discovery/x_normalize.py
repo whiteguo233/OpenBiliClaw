@@ -135,8 +135,11 @@ def normalize_tweet(
     # body_text: long-form note_tweet wins, else the full tweet text.
     body_text = article_text or text
 
-    # title: a note's own title wins; otherwise the (truncated) first line.
-    title = _truncate(article_title) if article_title else _truncate(_first_line(text))
+    # title: a note's own title wins; otherwise the (truncated) first line of
+    # tweet text, falling back to article_text when tweet text is empty.
+    title = (
+        _truncate(article_title) if article_title else _truncate(_first_line(text or article_text))
+    )
 
     # content_type: note_tweet long-form OR a thread-marked head → "thread".
     is_thread = bool(article_text) or _looks_like_thread(text)
@@ -152,7 +155,10 @@ def normalize_tweet(
     bookmark_count = _as_int(metrics.get("bookmarks"))
 
     cover_url = _first_media_url(raw.get("media"))
-    tags = _extract_hashtags(text)
+    hashtag_source = (
+        f"{text}\n{article_text}".strip() if (text and article_text) else (text or article_text)
+    )
+    tags = _extract_hashtags(hashtag_source)
     published = normalize_published_time()
     for field in ("createdAtISO", "createdAt", "createdAtLocal"):
         candidate = normalize_published_time(raw.get(field))

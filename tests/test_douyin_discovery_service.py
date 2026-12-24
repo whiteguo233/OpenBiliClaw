@@ -107,7 +107,7 @@ async def test_service_uses_discovery_engine_when_cache_enabled() -> None:
     assert result.cached is True
     assert result.source_counts == {"dy-direct-search": 1}
     assert engine.calls == [(["douyin_direct"], 7)]
-    assert engine.registered
+    assert not engine.registered
 
 
 @pytest.mark.asyncio
