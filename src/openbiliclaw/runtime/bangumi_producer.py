@@ -510,7 +510,10 @@ class BangumiDiscoveryProducer:
         )
 
     def _ensure_tables(self) -> None:
-        self.database.conn.executescript(
+        conn = self.database.conn
+        if getattr(self, "_tables_initialized_conn", None) is conn:
+            return
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS bangumi_discovery_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -520,9 +523,17 @@ class BangumiDiscoveryProducer:
                 reason TEXT NOT NULL DEFAULT 'ok',
                 error_code TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_bangumi_runs_mode_created
-                ON bangumi_discovery_runs(mode, created_at);
+                ON bangumi_discovery_runs(mode, created_at)
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS bangumi_discovery_state (
                 state_key TEXT PRIMARY KEY,
                 cursor INTEGER NOT NULL DEFAULT 0,
@@ -530,21 +541,21 @@ class BangumiDiscoveryProducer:
                 cooldown_until TEXT NOT NULL DEFAULT '',
                 note TEXT NOT NULL DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
+            )
             """
         )
         # ``note`` is a later addition (token-rejection marker). CREATE TABLE IF
         # NOT EXISTS never adds a column to a pre-existing table, so migrate old
         # databases idempotently.
         columns = {
-            str(row[1])
-            for row in self.database.conn.execute("PRAGMA table_info(bangumi_discovery_state)")
+            str(row[1]) for row in conn.execute("PRAGMA table_info(bangumi_discovery_state)")
         }
         if "note" not in columns:
-            self.database.conn.execute(
+            conn.execute(
                 "ALTER TABLE bangumi_discovery_state ADD COLUMN note TEXT NOT NULL DEFAULT ''"
             )
-        self.database.conn.commit()
+        conn.commit()
+        self._tables_initialized_conn = conn
 
     def _skip(self, reason: str) -> dict[str, object]:
         if reason != self._last_skip_reason:

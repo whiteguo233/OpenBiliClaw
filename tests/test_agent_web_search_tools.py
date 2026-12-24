@@ -95,7 +95,7 @@ async def test_builder_never_reads_local_context(monkeypatch: pytest.MonkeyPatch
     assert registry
 
 
-@pytest.mark.parametrize("limit, expected", [(0, 1), (-9, 1), (2, 2), (999, 5)])
+@pytest.mark.parametrize("limit, expected", [(1, 1), (2, 2), (5, 5)])
 async def test_limit_is_enforced_on_request_and_response(
     monkeypatch: pytest.MonkeyPatch, limit: int, expected: int
 ) -> None:
@@ -111,6 +111,20 @@ async def test_limit_is_enforced_on_request_and_response(
     assert len(output["results"]) == expected
     assert output["truncated"]
     assert all("---" not in row["snippet"] for row in output["results"])
+
+
+@pytest.mark.parametrize("bad_limit", [0, -9, 999])
+async def test_out_of_range_limit_rejected_by_schema(
+    monkeypatch: pytest.MonkeyPatch, bad_limit: int
+) -> None:
+    def unexpected(_: httpx.Request) -> httpx.Response:
+        raise AssertionError("Out-of-range limit must be rejected by JSON Schema")
+
+    result = await _registry(monkeypatch, unexpected).dispatch(
+        "search_web", {"query": "python", "limit": bad_limit}
+    )
+    assert not result.ok
+    assert result.error == "invalid_arguments"
 
 
 @pytest.mark.parametrize("arguments", [{}, {"query": " "}, {"query": "a" * 501}, {"query": 1}])

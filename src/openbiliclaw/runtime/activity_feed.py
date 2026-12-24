@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 
@@ -41,15 +41,18 @@ def _is_false(value: object) -> bool:
 def _parse_timestamp(value: object) -> datetime:
     text = _normalize_text(value)
     if not text:
-        return datetime.min
+        return datetime.min.replace(tzinfo=UTC)
     normalized = text.replace("Z", "+00:00")
     try:
-        return datetime.fromisoformat(normalized)
+        parsed = datetime.fromisoformat(normalized)
     except ValueError:
         try:
-            return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+            parsed = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
         except ValueError:
-            return datetime.min
+            return datetime.min.replace(tzinfo=UTC)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
 
 
 @dataclass(slots=True)

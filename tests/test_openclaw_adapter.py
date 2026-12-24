@@ -2393,7 +2393,7 @@ async def test_chat_writes_durable_turn_and_can_replay_completed_turn() -> None:
 
     first = await adapter.chat(ChatRequest(message="聊聊城市观察", session="openclaw"))
     second = await adapter.chat(
-        ChatRequest(message="这条不会重复生成", session="openclaw", turn_id=first.turn_id)
+        ChatRequest(message="聊聊城市观察", session="openclaw", turn_id=first.turn_id)
     )
     history = await adapter.get_chat_history(session="openclaw")
 
@@ -2402,6 +2402,13 @@ async def test_chat_writes_durable_turn_and_can_replay_completed_turn() -> None:
     assert second.reply == first.reply
     assert second.turn_id == first.turn_id
     assert len(history.items) == 1
+
+    with pytest.raises(AdapterValidationError):
+        await adapter.chat(
+            ChatRequest(
+                message="不同内容不能复用 turn_id", session="openclaw", turn_id=first.turn_id
+            )
+        )
 
 
 @pytest.mark.asyncio

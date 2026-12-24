@@ -26,6 +26,8 @@ import hashlib
 import json
 import os
 import shutil
+import stat
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,13 +98,34 @@ def _load_seed_manifest(seed_dir: Path) -> dict[str, Any]:
     return data
 
 
+def _safe_subpath(base: Path, raw_rel: object) -> Path:
+    """Resolve ``raw_rel`` strictly inside ``base`` without traversal or symlinks."""
+    if not isinstance(raw_rel, str) or not raw_rel.strip():
+        raise ValueError(f"invalid relative path: {raw_rel!r}")
+    rel_path = Path(raw_rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"path traversal rejected: {raw_rel!r}")
+    base_resolved = base.resolve()
+    candidate = base / rel_path
+    # Check intermediate components that already exist for symlinks.
+    probe = base
+    for part in rel_path.parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise ValueError(f"symlink rejected: {raw_rel!r}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(base_resolved):
+        raise ValueError(f"path escapes base directory: {raw_rel!r}")
+    return candidate
+
+
 def _model_already_present(target_models: Path, seed: dict[str, Any]) -> bool:
-    manifest_dst = target_models / seed["manifest"]
-    if not manifest_dst.is_file():
+    manifest_dst = _safe_subpath(target_models, seed["manifest"])
+    if manifest_dst.is_symlink() or not manifest_dst.is_file():
         return False
     for blob in seed["blobs"]:
         dst = target_models / "blobs" / _digest_to_filename(blob["digest"])
-        if not dst.is_file() or dst.stat().st_size != int(blob["size"]):
+        if dst.is_symlink() or not dst.is_file() or dst.stat().st_size != int(blob["size"]):
             return False
     return True
 
@@ -137,11 +160,13 @@ def seed_embedding_model(seed_dir: Path, target_models_dir: Path) -> SeedResult:
                 for blob in seed["blobs"]:
                     digest = blob["digest"]
                     fname = _digest_to_filename(digest)
-                    src = seed_dir / blob["file"]
+                    src = _safe_subpath(seed_dir, blob["file"])
                     dst = blobs_dir / fname
+                    if dst.is_symlink():
+                        return SeedResult("failed", f"target blob is a symlink: {dst}")
                     if dst.is_file() and dst.stat().st_size == int(blob["size"]):
                         continue  # content-addressed => already good, reuse
-                    if not src.is_file():
+                    if src.is_symlink() or not src.is_file():
                         return SeedResult("failed", f"seed blob missing: {src}")
                     tmp = blobs_dir / f".tmp-{fname}-{os.getpid()}"
                     our_tmp.append(tmp)
@@ -154,9 +179,11 @@ def seed_embedding_model(seed_dir: Path, target_models_dir: Path) -> SeedResult:
                     copied += 1
 
                 # Manifest LAST — this is the "model installed" commit marker.
-                manifest_dst = target_models / seed["manifest"]
+                manifest_dst = _safe_subpath(target_models, seed["manifest"])
                 manifest_dst.parent.mkdir(parents=True, exist_ok=True)
-                manifest_src = seed_dir / seed["manifest"]
+                manifest_src = _safe_subpath(seed_dir, seed["manifest"])
+                if manifest_src.is_symlink() or not manifest_src.is_file():
+                    return SeedResult("failed", f"seed manifest missing: {manifest_src}")
                 mtmp = manifest_dst.parent / f".tmp-{manifest_dst.name}-{os.getpid()}"
                 our_tmp.append(mtmp)
                 shutil.copy2(manifest_src, mtmp)
@@ -168,30 +195,67 @@ def seed_embedding_model(seed_dir: Path, target_models_dir: Path) -> SeedResult:
                         tmp.unlink()
 
             return SeedResult("seeded", f"{seed['model']}:{seed['tag']} seeded", copied)
-    except (OSError, TimeoutError) as exc:
+    except (OSError, TimeoutError, ValueError) as exc:
         return SeedResult("failed", f"{type(exc).__name__}: {exc}")
 
 
 # ─────────────────────────── effective model dir ───────────────────────────
 
 
-def _is_usable_ascii_dir(path: Path) -> bool:
+def _validate_owned_non_symlink_dir(path: Path, *, expected_uid: int) -> bool:
+    """Verify ``path`` is a real directory (not symlink) owned by ``expected_uid``."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    return st.st_uid == expected_uid
+
+
+def _is_usable_ascii_dir(path: Path, *, check_posix_owner: bool = False) -> bool:
     """True if ``path`` is pure-ASCII and we can create + write inside it.
 
     Ollama's llama-server cannot load models from non-ASCII paths (the CJK
     username bug); and a bundled seed target must be writable by the current
-    user without admin.
+    user without admin. On shared locations such as ``/var/tmp``, verify
+    non-symlink ownership before writing.
     """
     if not str(path).isascii():
         return False
     try:
-        path.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
+        if os.name == "posix" and check_posix_owner:
+            expected_uid = os.getuid()
+            parent = path.parent
+            if parent.exists() or parent.is_symlink():
+                if not _validate_owned_non_symlink_dir(parent, expected_uid=expected_uid):
+                    return False
+            else:
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not _validate_owned_non_symlink_dir(parent, expected_uid=expected_uid):
+                    return False
+            if path.exists() or path.is_symlink():
+                if not _validate_owned_non_symlink_dir(path, expected_uid=expected_uid):
+                    return False
+            else:
+                path.mkdir(mode=0o700, exist_ok=True)
+                if not _validate_owned_non_symlink_dir(path, expected_uid=expected_uid):
+                    return False
+        else:
+            if path.is_symlink():
+                return False
+            path.mkdir(parents=True, exist_ok=True)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    path.chmod(0o700)
+        fd, probe_name = tempfile.mkstemp(prefix=".obc-write-probe-", dir=path)
+        probe = Path(probe_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write("ok")
+        finally:
             with contextlib.suppress(OSError):
-                path.chmod(0o700)
-        probe = path / ".obc-write-probe"
-        probe.write_text("ok")
-        probe.unlink()
+                probe.unlink()
         return True
     except OSError:
         return False
@@ -229,7 +293,8 @@ def effective_embedding_models_dir(
         candidates.append(Path("/var/tmp") / f"openbiliclaw-{effective_uid}" / "ollama-models")
 
     for cand in candidates:
-        if _is_usable_ascii_dir(cand):
+        is_shared_tmp = str(cand).startswith("/var/tmp/") or str(cand).startswith("/tmp/")
+        if _is_usable_ascii_dir(cand, check_posix_owner=is_shared_tmp):
             return cand
 
     if not for_bundled:

@@ -69,6 +69,7 @@ class DialogueExecutionCoordinator:
 
     _condition: asyncio.Condition = field(default_factory=asyncio.Condition, init=False)
     _paused: bool = field(default=False, init=False)
+    _pause_count: int = field(default=0, init=False)
     _active: bool = field(default=False, init=False)
 
     @property
@@ -118,11 +119,12 @@ class DialogueExecutionCoordinator:
     async def pause_and_drain(self, *, timeout: float) -> None:
         """Pause new admission and wait for the current lease owner to finish.
 
-        Timeout resumes the old lane before propagating, which prevents callers
-        from publishing a new RuntimeContext while an old dialogue can still
-        write history or post-reply side effects.
+        Timeout releases only this caller's pause count and resumes the lane
+        when no sibling pauser remains, preventing concurrent callers from
+        accidentally unpausing each other's handoff barrier.
         """
         async with self._condition:
+            self._pause_count += 1
             self._paused = True
             self._condition.notify_all()
 
@@ -137,9 +139,11 @@ class DialogueExecutionCoordinator:
             raise
 
     async def resume(self) -> None:
-        """Resume queued executions against the resolver's current runtime."""
+        """Resume queued executions once all active pause holders have released."""
         async with self._condition:
-            self._paused = False
+            self._pause_count = max(0, self._pause_count - 1)
+            if self._pause_count == 0:
+                self._paused = False
             self._condition.notify_all()
 
 
@@ -158,6 +162,7 @@ class DurableChatReplyScheduler:
     retry_base_seconds: float = 1.0
     retry_max_seconds: float = 30.0
     recovery_batch_size: int = 500
+    max_consecutive_failures: int = 8
     _queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue, init=False)
     _scheduled: set[str] = field(default_factory=set, init=False)
     _attempts: dict[str, int] = field(default_factory=dict, init=False)
@@ -289,14 +294,41 @@ class DurableChatReplyScheduler:
                         break
                     except Exception as exc:
                         self._last_error = self._error_code(exc)
+                        attempts = self._attempts.get(turn_id, 0) + 1
+                        if (
+                            self.max_consecutive_failures > 0
+                            and attempts >= self.max_consecutive_failures
+                        ):
+                            logger.error(
+                                "durable chat reply exhausted %d attempts turn_id=%s kind=%s; "
+                                "marking failed to avoid head-of-line blocking",
+                                attempts,
+                                turn_id,
+                                self._last_error,
+                            )
+                            terminal = TerminalChatReplyError(
+                                "回复连续多次失败，请稍后重试发送。",
+                                code=self._last_error or "retry_exhausted",
+                            )
+                            try:
+                                self._fail_terminal(turn_id, terminal)
+                            except Exception as write_exc:
+                                self._last_error = self._error_code(write_exc)
+                                logger.exception(
+                                    "retry-exhausted terminal CAS failed for %s", turn_id
+                                )
+                                await self._backoff(turn_id)
+                                continue
+                            self._finish(turn_id, error_code=terminal.code)
+                            break
                         logger.warning(
-                            "durable chat reply deferred turn_id=%s kind=%s",
+                            "durable chat reply deferred turn_id=%s kind=%s (attempt=%d)",
                             turn_id,
                             self._last_error,
+                            attempts,
                         )
-                        # Strict durable order: the oldest pending turn retries
-                        # in place after bounded backoff. Later rowids may not
-                        # overtake shared SocraticDialogue history.
+                        # Strict durable order: transient errors retry in place
+                        # after bounded backoff up to max_consecutive_failures.
                         await self._backoff(turn_id)
                         continue
                     self._finish(turn_id)

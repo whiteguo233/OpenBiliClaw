@@ -77,6 +77,7 @@ async def test_notes_can_be_created_queried_updated_and_deleted_without_touching
                 "key": "早餐",
                 "expected_value": "早上喝咖啡",
             },
+            approved=True,
         )
     ).ok
     reloaded = _memory(tmp_path)
@@ -112,6 +113,7 @@ async def test_stale_edits_and_approved_deletions_fail_instead_of_overwriting(
                 "expected_value": "旧计划",
                 **extra,
             },
+            approved=tool == "delete_memory",
         )
         assert not result.ok and "memory_conflict" in result.content
     assert memory.list_agent_notes()[0]["value"] == "新计划"
@@ -169,7 +171,7 @@ async def test_atomic_save_failure_keeps_disk_and_memory_unchanged(
             "delete_memory",
             {"layer": "preference", "key": "saved", "expected_value": "原值"},
         )
-    result = await registry.dispatch(tool, args)
+    result = await registry.dispatch(tool, args, approved=tool == "delete_memory")
     assert not result.ok and "simulated disk replacement failure" in result.content
     assert layer.data == before_memory
     assert layer.storage_path.read_bytes() == before_file
@@ -394,6 +396,6 @@ async def test_system_layer_and_non_agent_namespace_records_cannot_be_edited(
             },
         ),
     ):
-        result = await registry.dispatch(tool, args)
+        result = await registry.dispatch(tool, args, approved=tool == "delete_memory")
         assert not result.ok
     assert layer.data["agent_notes"]["system_entry"]["value"] == "系统事实"

@@ -643,8 +643,14 @@ async def test_read_loop_guard_does_not_block_other_progress(case: str) -> None:
             system_instruction="s", user_message="检查项目。"
         )
     ]
-    assert len(executed) == 3
-    assert llm.calls[-1]["tools"]
+    if case == "error":
+        # Repeated identical failures must trip the non-progress circuit breaker
+        # after two identical failing rounds instead of looping indefinitely.
+        assert len(executed) == 2
+        assert llm.calls[-1]["tools"] == []
+    else:
+        assert len(executed) == 3
+        assert llm.calls[-1]["tools"]
 
 
 def test_http_stream_and_persisted_turn_use_the_sanitized_reply(tmp_path: Path) -> None:

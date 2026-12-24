@@ -245,11 +245,56 @@ def managed_models_dir() -> str | None:
     return None
 
 
-def _ollama_start_serve_background() -> bool:
+def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Stop a spawned Ollama process tree with SIGTERM -> SIGKILL escalation."""
+    import signal
+    import subprocess
+
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        from openbiliclaw.proc import no_window_kwargs
+
+        subprocess.run(  # noqa: S603
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],  # noqa: S607
+            capture_output=True,
+            check=False,
+            **no_window_kwargs(),
+        )
+        with suppress(Exception):
+            proc.wait(timeout=5)
+        return
+
+    pgid: int | None = None
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        pgid = os.getpgid(proc.pid)
+    with suppress(ProcessLookupError, PermissionError, OSError):
+        if pgid is not None:
+            os.killpg(pgid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            if pgid is not None:
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                proc.kill()
+        with suppress(Exception):
+            proc.wait(timeout=2)
+
+
+def _ollama_start_serve_background(*, models_dir: str | None = None) -> bool:
     """Start ``ollama serve`` detached, waiting up to 15s for health."""
     import shutil
     import subprocess
     import time
+
+    global _managed_daemon, _managed_generation
+    with _supervisor_lock:
+        _managed_generation += 1
+        _watchdog_stop_event.clear()
 
     if _ollama_is_running():
         embedding_progress.report_ollama_phase("ready")
@@ -261,12 +306,17 @@ def _ollama_start_serve_background() -> bool:
         embedding_progress.report_ollama_phase("down")
         return False
 
+    effective_models_dir = (
+        os.path.abspath(os.path.expanduser(models_dir)) if models_dir else managed_models_dir()
+    )
     log_file = _managed_ollama_log_file()
     try:
         env = os.environ.copy()
         env.setdefault("OLLAMA_KEEP_ALIVE", _DEFAULT_OLLAMA_KEEP_ALIVE)
-        if models_dir := managed_models_dir():
-            env.setdefault("OLLAMA_MODELS", models_dir)
+        if models_dir:
+            env["OLLAMA_MODELS"] = effective_models_dir or models_dir
+        elif effective_models_dir:
+            env.setdefault("OLLAMA_MODELS", effective_models_dir)
         stdout = log_file if log_file is not None else subprocess.DEVNULL
         stderr = subprocess.STDOUT if log_file is not None else subprocess.DEVNULL
         if os.name == "nt":
@@ -306,8 +356,10 @@ def _ollama_start_serve_background() -> bool:
     # Remember the daemon WE started so it can be cleanly stopped on exit (and
     # its model runner / llama-server child with it) instead of being orphaned.
     # Record the launch spec so restart routing reuses the default endpoint.
-    global _managed_daemon
-    _managed_daemon = _ManagedDaemon(proc, _DEFAULT_OLLAMA_ENDPOINT, managed_models_dir(), log_file)
+    with _supervisor_lock:
+        _managed_daemon = _ManagedDaemon(
+            proc, _DEFAULT_OLLAMA_ENDPOINT, effective_models_dir, log_file
+        )
 
     for _ in range(30):
         if _ollama_is_running():
@@ -315,7 +367,18 @@ def _ollama_start_serve_background() -> bool:
             reset_watchdog_backoff()
             start_ollama_watchdog()
             return True
+        if proc.poll() is not None:
+            break
         time.sleep(0.5)
+    # Startup timed out or exited early: kill the child so we never leak an orphan.
+    with _supervisor_lock:
+        if _managed_daemon is not None and _managed_daemon.proc is proc:
+            _managed_daemon = None
+    with suppress(Exception):
+        _terminate_process_tree(proc)
+    if log_file is not None:
+        with suppress(Exception):
+            log_file.close()
     embedding_progress.report_ollama_phase("down")
     return False
 
@@ -346,13 +409,17 @@ def start_managed_ollama_at(models_dir: str, host: str) -> bool:
     base_url = host if host.startswith("http") else f"http://{host}"
     hostport = base_url.removeprefix("http://").removeprefix("https://")
     abs_models_dir = os.path.abspath(os.path.expanduser(models_dir))
-    global _managed_daemon
+    global _managed_daemon, _managed_generation
+    with _supervisor_lock:
+        _managed_generation += 1
+        _watchdog_stop_event.clear()
     if _ollama_is_running(base_url):
         # The private port is dedicated to OpenBiliClaw, so a daemon already
         # answering here at boot is a force-quit orphan of ours: record it
         # (proc=None → adopted, not signalable) so the watchdog can recover it
         # after it dies. We still never signal a process we don't own.
-        _managed_daemon = _ManagedDaemon(None, base_url, abs_models_dir)
+        with _supervisor_lock:
+            _managed_daemon = _ManagedDaemon(None, base_url, abs_models_dir)
         embedding_progress.report_ollama_phase("ready")
         reset_watchdog_backoff()
         start_ollama_watchdog()
@@ -403,7 +470,8 @@ def start_managed_ollama_at(models_dir: str, host: str) -> bool:
         embedding_progress.report_ollama_phase("down")
         return False
 
-    _managed_daemon = _ManagedDaemon(proc, base_url, abs_models_dir, log_file)
+    with _supervisor_lock:
+        _managed_daemon = _ManagedDaemon(proc, base_url, abs_models_dir, log_file)
 
     for _ in range(30):
         if _ollama_is_running(base_url):
@@ -411,7 +479,17 @@ def start_managed_ollama_at(models_dir: str, host: str) -> bool:
             reset_watchdog_backoff()
             start_ollama_watchdog()
             return True
+        if proc.poll() is not None:
+            break
         time.sleep(0.5)
+    with _supervisor_lock:
+        if _managed_daemon is not None and _managed_daemon.proc is proc:
+            _managed_daemon = None
+    with suppress(Exception):
+        _terminate_process_tree(proc)
+    if log_file is not None:
+        with suppress(Exception):
+            log_file.close()
     embedding_progress.report_ollama_phase("down")
     return False
 
@@ -435,7 +513,7 @@ def restart_managed_ollama_with_models_dir(models_dir: str) -> tuple[bool, str]:
         return (False, "external_ollama")
     os.makedirs(target, exist_ok=True)
     stop_managed_ollama()
-    ok = _ollama_start_serve_background()
+    ok = _ollama_start_serve_background(models_dir=target)
     return (ok, "" if ok else "start_failed")
 
 
@@ -497,9 +575,11 @@ def ensure_managed_ollama(endpoint: str) -> bool:
 
 # Injectable seams so tests drive iterations synchronously with a fake clock.
 _watchdog_thread: threading.Thread | None = None
+_watchdog_stop_event = threading.Event()
 _watchdog_failures = 0
 _watchdog_gave_up = False
 _restart_in_progress = False
+_managed_generation = 0
 
 _WATCHDOG_BACKOFF_BASE_SECONDS = 5.0
 _WATCHDOG_BACKOFF_CAP_SECONDS = 300.0
@@ -534,6 +614,7 @@ def _watchdog_tick() -> None:
     global _watchdog_failures, _watchdog_gave_up, _managed_daemon
     with _supervisor_lock:
         record = _managed_daemon
+        generation = _managed_generation
         if record is None or _watchdog_gave_up or _restart_in_progress:
             return
     if _watchdog_probe(record.base_url):
@@ -545,6 +626,9 @@ def _watchdog_tick() -> None:
         # Our process is alive but one probe failed — likely transient load;
         # do not restart-kill a living daemon on a single missed probe.
         return
+    with _supervisor_lock:
+        if _managed_generation != generation or _managed_daemon is None:
+            return
     ok, reason = restart_managed_ollama()
     if ok:
         reset_watchdog_backoff()
@@ -590,15 +674,10 @@ def start_ollama_watchdog(interval_seconds: float = 30.0) -> None:
     with _supervisor_lock:
         if _watchdog_thread is not None and _watchdog_thread.is_alive():
             return
+        _watchdog_stop_event.clear()
 
         def _loop() -> None:
-            import time
-
-            while True:
-                # Real sleep on purpose: tests drive iterations by calling
-                # _watchdog_tick() directly; patching the _watchdog_sleep seam
-                # must not turn this loop into a hot spin.
-                time.sleep(interval_seconds)
+            while not _watchdog_stop_event.wait(interval_seconds):
                 try:
                     _watchdog_tick()
                 except Exception as exc:  # noqa: BLE001 — the watchdog must survive anything
@@ -619,9 +698,18 @@ def stop_managed_ollama() -> bool:
     rather than lingering as a resource-leaking orphan. Returns True when a
     managed daemon was actually stopped.
     """
-    global _managed_daemon
-    record = _managed_daemon
-    _managed_daemon = None
+    global _managed_daemon, _managed_generation, _watchdog_thread
+    with _supervisor_lock:
+        _managed_generation += 1
+        _watchdog_stop_event.set()
+        record = _managed_daemon
+        _managed_daemon = None
+        watchdog = _watchdog_thread
+        _watchdog_thread = None
+
+    if watchdog is not None and watchdog is not threading.current_thread() and watchdog.is_alive():
+        watchdog.join(timeout=1.0)
+
     if record is not None:
         log_file = getattr(record, "log_file", None)
         if log_file is not None:
@@ -631,28 +719,8 @@ def stop_managed_ollama() -> bool:
     if proc is None or proc.poll() is not None:
         return False
 
-    import signal
-    import subprocess
-
     try:
-        if os.name == "nt":
-            # terminate() reaches only `ollama serve`; the model runner is a
-            # child process, so use taskkill /T to take down the whole tree.
-            from openbiliclaw.proc import no_window_kwargs
-
-            subprocess.run(  # noqa: S603
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],  # noqa: S607
-                capture_output=True,
-                check=False,
-                **no_window_kwargs(),
-            )
-        else:
-            # Started with start_new_session=True → it leads its own process
-            # group; signal the group so the runner children stop too.
-            with suppress(ProcessLookupError, PermissionError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        with suppress(Exception):
-            proc.wait(timeout=5)
+        _terminate_process_tree(proc)
         return True
     except Exception as exc:  # noqa: BLE001 — best-effort shutdown, never raise on exit
         console.print(f"[yellow]停止托管 ollama 失败: {exc}[/yellow]")

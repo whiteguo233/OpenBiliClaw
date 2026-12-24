@@ -31,8 +31,12 @@ def build_launch_spec(config: Config) -> LaunchSpec:
     """Build the stable backend command embedded in OS autostart entries."""
     del config  # The signature stays manager-friendly as config-driven fields grow.
     working_dir = _project_root()
+    if getattr(sys, "frozen", False):
+        argv = [sys.executable]
+    else:
+        argv = [sys.executable, "-m", "openbiliclaw.cli", "start"]
     return LaunchSpec(
-        argv=[sys.executable, "-m", "openbiliclaw.cli", "start"],
+        argv=argv,
         working_dir=working_dir,
         env={
             "OPENBILICLAW_PROJECT_ROOT": str(working_dir),

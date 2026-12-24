@@ -54,11 +54,19 @@ def test_render_cache_is_bounded_and_evicts_oldest(monkeypatch) -> None:
     assert not image_cache._render_cache  # oversize entry was not admitted
 
 
-def test_invalid_image_and_small_cover_preserve_original() -> None:
-    assert _resize_cover_for_mobile(b"not an image", "image/jpeg") == (
-        b"not an image",
-        "image/jpeg",
-    )
+def test_invalid_image_rejected_and_small_cover_preserved() -> None:
+    import pytest
+
+    from openbiliclaw.runtime.image_cache import CoverFetchError
+
+    with pytest.raises(CoverFetchError) as exc_info:
+        _resize_cover_for_mobile(b"not an image", "image/jpeg")
+    assert exc_info.value.status_code == 400
+
+    with pytest.raises(CoverFetchError) as svg_exc:
+        _resize_cover_for_mobile(b"<svg><script>alert(1)</script></svg>", "image/svg+xml")
+    assert svg_exc.value.status_code == 400
+
     source = BytesIO()
     Image.new("RGB", (100, 50)).save(source, format="PNG")
     assert _resize_cover_for_mobile(source.getvalue(), "image/png") == (

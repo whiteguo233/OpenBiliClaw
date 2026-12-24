@@ -64,6 +64,42 @@ APPROVAL_STATUSES: frozenset[str] = frozenset(
 
 DEFAULT_APPROVAL_TTL_HOURS = 24
 
+_ACTIVE_GRANTS_LOCK = threading.Lock()
+# Maps approval_id -> (tool_name, canonical_args_json, content_fingerprint)
+_ACTIVE_EXECUTING_GRANTS: dict[str, tuple[str, str, str]] = {}
+
+
+def _canonical_arguments_json(arguments: dict[str, Any]) -> str:
+    return json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def lookup_active_executing_approval(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> tuple[bool, str]:
+    """Return ``(authorized, content_fingerprint)`` for a live executing approval."""
+    normalized_name = str(tool_name).strip()
+    canonical_args = _canonical_arguments_json(arguments)
+    with _ACTIVE_GRANTS_LOCK:
+        for granted_tool, granted_args, fingerprint in _ACTIVE_EXECUTING_GRANTS.values():
+            if granted_tool == normalized_name and granted_args == canonical_args:
+                return True, fingerprint
+    return False, ""
+
+
+def _register_executing_grant(record: ApprovalRecord) -> None:
+    with _ACTIVE_GRANTS_LOCK:
+        _ACTIVE_EXECUTING_GRANTS[record.approval_id] = (
+            record.tool_name.strip(),
+            _canonical_arguments_json(record.arguments),
+            record.content_fingerprint,
+        )
+
+
+def _release_executing_grant(approval_id: str) -> None:
+    with _ACTIVE_GRANTS_LOCK:
+        _ACTIVE_EXECUTING_GRANTS.pop(approval_id.strip(), None)
+
 
 class ApprovalConflictError(RuntimeError):
     """Raised when a state transition is not allowed from the current status."""
@@ -96,6 +132,7 @@ class ApprovalRecord:
     expires_at: str = ""
     result: str = ""
     error: str = ""
+    content_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for JSON transport / persistence."""
@@ -156,6 +193,7 @@ class ApprovalStore:
         session: str = "",
         session_id: str = "",
         turn_id: str = "",
+        content_fingerprint: str = "",
     ) -> ApprovalRecord:
         """Register one pending approval for a hard-write tool call."""
         name = str(tool_name).strip()
@@ -175,6 +213,7 @@ class ApprovalStore:
             created_at=now.isoformat(),
             updated_at=now.isoformat(),
             expires_at=(now + self._ttl).isoformat(),
+            content_fingerprint=str(content_fingerprint or ""),
         )
         with self._lock:
             self._expire_stale_locked(now)
@@ -257,12 +296,14 @@ class ApprovalStore:
         with self._lock:
             record = self._require_locked(approval_id)
             if record.status == "executing":
+                _register_executing_grant(record)
                 return record
             if record.status != "approved":
                 raise ApprovalConflictError(record.approval_id, record.status, "mark_executing")
             record.status = "executing"
             record.updated_at = self._now().isoformat()
             self._save_locked()
+            _register_executing_grant(record)
             return record
 
     def mark_executed(
@@ -288,6 +329,7 @@ class ApprovalStore:
             record.executed_at = self._now().isoformat()
             record.updated_at = record.executed_at
             self._save_locked()
+            _release_executing_grant(record.approval_id)
             return record
 
     def _require_locked(self, approval_id: str) -> ApprovalRecord:
@@ -359,10 +401,10 @@ class ApprovalStore:
         tmp_path = self._path.with_suffix(self._path.suffix + ".tmp")
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=1),
-                encoding="utf-8",
-            )
+            with tmp_path.open("w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=1)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(tmp_path, self._path)
         except OSError:
             logger.warning("Approval store persist failed: %s", self._path, exc_info=True)

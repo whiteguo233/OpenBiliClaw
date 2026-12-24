@@ -97,25 +97,36 @@ class PresenceTracker:
         # overwrite a newer disconnect. Do not involve SQLite's write lane.
         self._last_shared_publish_at = now
         path = self._shared_path
+        descriptor: int | None = None
         temporary_path: Path | None = None
         try:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             descriptor, temporary_name = tempfile.mkstemp(prefix=".presence-", dir=path.parent)
             temporary_path = Path(temporary_name)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            if os.name != "nt":
+                os.fchmod(descriptor, 0o600)
+            fd = descriptor
+            descriptor = None
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(
                     {
                         "version": 1,
                         "active_count": self._active_count,
                         "updated_at": self._wall_now(),
+                        "monotonic_at": now,
+                        "pid": os.getpid(),
                     },
                     handle,
                     separators=(",", ":"),
                 )
             os.replace(temporary_path, path)
+            temporary_path = None
         except OSError:
             logger.warning("Unable to publish extension presence", exc_info=True)
         finally:
+            if descriptor is not None:
+                with suppress(OSError):
+                    os.close(descriptor)
             if temporary_path is not None:
                 with suppress(OSError):
                     temporary_path.unlink()
@@ -134,6 +145,17 @@ class PresenceTracker:
             if isinstance(updated_at, bool) or not isinstance(updated_at, (int, float)):
                 return False
             age = self._wall_now() - updated_at
+            if age < 0:
+                # Wall clock stepped backward (NTP skew): fall back to monotonic
+                # elapsed time when the same process wrote the lease.
+                monotonic_at = data.get("monotonic_at")
+                if (
+                    data.get("pid") == os.getpid()
+                    and not isinstance(monotonic_at, bool)
+                    and isinstance(monotonic_at, (int, float))
+                    and math.isfinite(monotonic_at)
+                ):
+                    age = self._now() - float(monotonic_at)
             if not math.isfinite(age) or age < 0:
                 return False
             if count > 0:

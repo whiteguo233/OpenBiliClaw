@@ -188,57 +188,75 @@ class CandidateEvalCoordinator:
         self.notify("startup")
         try:
             while not self._stopping:
-                await self._commit_finished_workers()
-                if self._stopping:
-                    break
+                try:
+                    await self._commit_finished_workers()
+                    if self._stopping:
+                        break
 
-                await self._settle_supply_task()
-                await self._settle_post_commit_task()
-                if self.work_allowed is not None and not bool(self.work_allowed()):
-                    self.state = "paused"
-                    await self._wait_for_activity(self.safety_wake_seconds)
-                    continue
-                now = self.time_fn()
-                if self._paused:
-                    self.state = "paused"
-                    await self._wait_for_activity(self.safety_wake_seconds)
-                    continue
-                if self._backoff_until > now:
-                    self.state = "backoff"
-                    await self._wait_for_activity(
-                        min(self.safety_wake_seconds, self._backoff_until - now)
-                    )
-                    continue
-                self._backoff_until = 0.0
-
-                await self._refresh_evaluation_context()
-                self._run_pre_admit_hook()
-                snapshot = self._snapshot()
-                self._admit_evaluated(snapshot)
-                snapshot = self._snapshot()
-                if self._projected_inventory(snapshot) >= snapshot.target:
-                    self.state = "idle"
-                else:
-                    coalescing_wait = self._fill_open_slots()
-                    snapshot = self._snapshot()
-                    if not self._workers and snapshot.pending_eval <= 0:
-                        supply_cooldown_remaining = self._supply_cooldown_until - now
-                        if supply_cooldown_remaining > 0:
-                            self.state = "supply_cooldown"
-                            await self._wait_for_activity(
-                                min(self.safety_wake_seconds, supply_cooldown_remaining)
-                            )
-                            continue
-                        self._request_supply("candidate_supply")
-                        self.state = "waiting_supply" if self._supply_task else "idle"
-                    elif self._workers:
-                        self.state = "running"
-                    elif coalescing_wait is not None and coalescing_wait > 0:
-                        self.state = "coalescing"
+                    await self._settle_supply_task()
+                    await self._settle_post_commit_task()
+                    if self.work_allowed is not None and not bool(self.work_allowed()):
+                        self.state = "paused"
+                        await self._wait_for_activity(self.safety_wake_seconds)
+                        continue
+                    now = self.time_fn()
+                    if self._paused:
+                        self.state = "paused"
+                        await self._wait_for_activity(self.safety_wake_seconds)
+                        continue
+                    if self._backoff_until > now:
+                        self.state = "backoff"
                         await self._wait_for_activity(
-                            min(self.safety_wake_seconds, coalescing_wait)
+                            min(self.safety_wake_seconds, self._backoff_until - now)
                         )
                         continue
+                    self._backoff_until = 0.0
+
+                    await self._refresh_evaluation_context()
+                    self._run_pre_admit_hook()
+                    snapshot = self._snapshot()
+                    self._admit_evaluated(snapshot)
+                    snapshot = self._snapshot()
+                    if self._projected_inventory(snapshot) >= snapshot.target:
+                        self.state = "idle"
+                    else:
+                        coalescing_wait = self._fill_open_slots()
+                        snapshot = self._snapshot()
+                        if not self._workers and snapshot.pending_eval <= 0:
+                            supply_cooldown_remaining = self._supply_cooldown_until - now
+                            if supply_cooldown_remaining > 0:
+                                self.state = "supply_cooldown"
+                                await self._wait_for_activity(
+                                    min(self.safety_wake_seconds, supply_cooldown_remaining)
+                                )
+                                continue
+                            self._request_supply("candidate_supply")
+                            self.state = "waiting_supply" if self._supply_task else "idle"
+                        elif self._workers:
+                            self.state = "running"
+                        elif coalescing_wait is not None and coalescing_wait > 0:
+                            self.state = "coalescing"
+                            await self._wait_for_activity(
+                                min(self.safety_wake_seconds, coalescing_wait)
+                            )
+                            continue
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    delay = _TRANSIENT_BACKOFF_SECONDS[
+                        min(self._transient_streak, len(_TRANSIENT_BACKOFF_SECONDS) - 1)
+                    ]
+                    self._transient_streak += 1
+                    self.last_error = str(exc)
+                    self._backoff_until = max(self._backoff_until, self.time_fn() + delay)
+                    self.state = "backoff"
+                    logger.exception(
+                        "candidate evaluation tick failed; backing off %.0fs: %s",
+                        delay,
+                        exc,
+                    )
+                    await self._wait_for_activity(min(self.safety_wake_seconds, delay))
+                    continue
 
                 await self._wait_for_activity(self.safety_wake_seconds)
         finally:
@@ -411,6 +429,15 @@ class CandidateEvalCoordinator:
             claim = self._workers.pop(task)
             try:
                 outcome = task.result()
+            except asyncio.CancelledError:
+                self._release_once(claim, reason="evaluation cancelled")
+                continue
+            except Exception as exc:
+                self._release_once(claim, reason=str(exc))
+                self._record_failure(exc)
+                continue
+
+            try:
                 snapshot = self._snapshot()
                 admission_headroom = max(
                     0,
@@ -424,7 +451,7 @@ class CandidateEvalCoordinator:
                 )
             except asyncio.CancelledError:
                 self._release_once(claim, reason="evaluation cancelled")
-                continue
+                raise
             except Exception as exc:
                 self._release_once(claim, reason=str(exc))
                 self._record_failure(exc)

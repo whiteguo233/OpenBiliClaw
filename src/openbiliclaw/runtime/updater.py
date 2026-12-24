@@ -17,14 +17,17 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import IO
 from urllib.parse import unquote, urlparse, urlunparse
 
 import httpx
@@ -94,9 +97,78 @@ class _BackendTagSelection:
     tag: str = ""
     version: tuple[int, ...] = (0,)
     version_text: str = ""
+    prerelease: bool = False
+    prerelease_key: tuple[tuple[int, int, str], ...] = ()
     ignored_prerelease_version: tuple[int, ...] | None = None
     error_reason: str = ""
     error_detail: str = ""
+
+    @property
+    def sort_key(self) -> tuple[object, ...]:
+        return (self.version, 0 if self.prerelease else 1, self.prerelease_key)
+
+
+class _CrossProcessUpdateLock:
+    """Non-blocking cross-process file lock preventing concurrent git updates."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._handle: IO[str] | None = None
+
+    def acquire(self) -> bool:
+        try:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self.lock_path.open("a+", encoding="utf-8")
+        except OSError:
+            return False
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            handle.seek(0)
+            handle.truncate()
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
+        except OSError:
+            with suppress(OSError):
+                handle.close()
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is None:
+            return
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                with suppress(OSError):
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                with suppress(OSError):
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            with suppress(OSError):
+                handle.close()
+
+
+def _update_lock_path(root: Path) -> Path:
+    git_entry = root / ".git"
+    if git_entry.is_dir():
+        return git_entry / "openbiliclaw-update.lock"
+    return root / ".openbiliclaw-update.lock"
 
 
 def _project_root() -> Path:
@@ -137,15 +209,40 @@ def detect_install_mode() -> str:
 
 
 def _parse_version(v: str) -> tuple[int, ...]:
-    """Parse a version string like 'v0.2.1' or '0.2.1' into a comparable tuple."""
-    v = v.strip().lstrip("vV")
+    """Parse a version string like 'v0.2.1' or '0.2.1-rc.1' into a numeric tuple."""
+    raw = v.strip()
+    if raw.startswith(_BACKEND_TAG_PREFIX):
+        raw = raw.removeprefix(_BACKEND_TAG_PREFIX)
+    elif raw.startswith(_DESKTOP_TAG_PREFIX):
+        raw = raw.removeprefix(_DESKTOP_TAG_PREFIX)
+    else:
+        raw = raw.lstrip("vV")
+    core = raw.split("+", 1)[0].split("-", 1)[0]
     parts: list[int] = []
-    for seg in v.split("."):
+    for seg in core.split("."):
         try:
             parts.append(int(seg))
         except ValueError:
             break
     return tuple(parts) or (0,)
+
+
+def _parse_version_sort_key(v: str) -> tuple[object, ...]:
+    """Parse a version string into a SemVer-comparable sort key."""
+    raw = v.strip()
+    if raw.startswith(_BACKEND_TAG_PREFIX):
+        raw = raw.removeprefix(_BACKEND_TAG_PREFIX)
+    elif raw.startswith(_DESKTOP_TAG_PREFIX):
+        raw = raw.removeprefix(_DESKTOP_TAG_PREFIX)
+    else:
+        raw = raw.lstrip("vV")
+    match = _VERSION_RE.match(raw)
+    if match is not None:
+        version = tuple(int(part) for part in match.group("version").split("."))
+        suffix = match.group("prerelease") or ""
+        prerelease = bool(suffix)
+        return (version, 0 if prerelease else 1, _prerelease_sort_key(suffix) if prerelease else ())
+    return (_parse_version(raw), 1, ())
 
 
 def _parse_backend_candidate(
@@ -257,6 +354,19 @@ def _redact_remote_url(remote_url: str) -> str:
     return remote_url
 
 
+def _is_secure_remote_url(url: str) -> bool:
+    """Return True only for authenticated/encrypted git remotes (HTTPS or SSH)."""
+    text = url.strip()
+    if not text:
+        return False
+    lower = text.lower()
+    if "://" in lower:
+        scheme = lower.partition("://")[0]
+        return scheme in {"https", "ssh", "git+ssh"}
+    head, sep, tail = text.partition(":")
+    return bool(sep and "/" not in head and len(head) > 1 and tail.lstrip("/"))
+
+
 def _canonicalize_remote_url(url: str) -> str:
     """Reduce equivalent git remote spellings to one comparable form.
 
@@ -266,6 +376,10 @@ def _canonicalize_remote_url(url: str) -> str:
     owner/repo case-insensitively). Exact-string matching used to reject
     every clone made without the ``.git`` suffix, permanently blocking
     auto-update on otherwise-legitimate installs.
+
+    Plaintext ``http://`` and unauthenticated ``git://`` URLs are intentionally
+    NOT stripped to match HTTPS/SSH remotes so MITM-vulnerable transports can
+    never pass the allowlist.
 
     Mirror/proxy wrappers (``https://mirror.example/https://github.com/...``)
     intentionally do NOT canonicalize to the wrapped GitHub URL — trusting
@@ -278,7 +392,7 @@ def _canonicalize_remote_url(url: str) -> str:
         return ""
     if "://" in text:
         scheme, _, rest = text.partition("://")
-        if scheme in {"http", "https", "ssh", "git", "git+ssh"}:
+        if scheme in {"https", "ssh", "git+ssh"}:
             head, slash, tail = rest.partition("/")
             host = head.rsplit("@", 1)[-1]
             if scheme in {"ssh", "git+ssh"} and host in {
@@ -385,6 +499,8 @@ def _select_latest_candidate_from_tag_names(
             tag=latest.tag,
             version=latest.version,
             version_text=latest.version_text,
+            prerelease=latest.prerelease,
+            prerelease_key=latest.prerelease_key,
             ignored_prerelease_version=ignored.version if ignored else None,
         )
     return _BackendTagSelection(
@@ -524,6 +640,7 @@ class AutoUpdateService:
     allow_prerelease: bool = False
     allowed_remotes: Sequence[str] = DEFAULT_ALLOWED_REMOTES
     event_publisher: Callable[[dict[str, object]], Awaitable[object]] | None = None
+    restart_callback: Callable[[], Awaitable[object] | object] | None = None
     _last_check_at: datetime | None = field(default=None, repr=False)
     _latest_remote_version: str = field(default="", repr=False)
     _latest_tag: str = field(default="", repr=False)
@@ -537,6 +654,7 @@ class AutoUpdateService:
     # tell them *which* remote was rejected.
     _guard_detail: str = field(default="", repr=False)
     _apply_task: asyncio.Task[None] | None = field(default=None, repr=False)
+    _active_file_lock: _CrossProcessUpdateLock | None = field(default=None, repr=False)
 
     # --- public API -----------------------------------------------------------
 
@@ -625,6 +743,7 @@ class AutoUpdateService:
         self._last_check_at = datetime.now(tz=UTC)
         current = openbiliclaw.__version__
         current_parsed = _parse_version(current)
+        current_sort_key = _parse_version_sort_key(current)
         # Frozen bundles update by downloading a newer installer, so they track
         # ``desktop-v*`` installer tags; git checkouts track ``backend-v*``
         # source tags. The two are not always released in lockstep.
@@ -656,7 +775,7 @@ class AutoUpdateService:
                 logger.info("Auto-update check found no_backend_tag_yet")
             return self.get_update_status()
 
-        if selection.version <= current_parsed:
+        if selection.sort_key <= current_sort_key:
             self._state = "up_to_date"
             self._reason = "prerelease_ignored" if ignored_newer_prerelease else "none"
             self._update_error = ""
@@ -756,10 +875,30 @@ class AutoUpdateService:
                     accepted=False,
                 )
 
+            file_lock = _CrossProcessUpdateLock(_update_lock_path(_project_root()))
+            if not file_lock.acquire():
+                self._state = "applying"
+                self._reason = "already_applying"
+                return 409, self._apply_response(
+                    state="applying",
+                    reason="already_applying",
+                    accepted=False,
+                )
+
             self._state = "applying"
             self._reason = "none"
             self._update_error = ""
-            self._apply_task = asyncio.create_task(self._apply_update_to_tag(target_tag))
+            self._active_file_lock = file_lock
+
+            async def _run_guarded_apply() -> None:
+                try:
+                    await self._apply_update_to_tag(target_tag)
+                finally:
+                    file_lock.release()
+                    if self._active_file_lock is file_lock:
+                        self._active_file_lock = None
+
+            self._apply_task = asyncio.create_task(_run_guarded_apply())
             _PROCESS_APPLY_TASK = self._apply_task
             return 202, self._apply_response(
                 state="applying",
@@ -1036,9 +1175,24 @@ class AutoUpdateService:
         if not remote_urls or effective.returncode != 0 or all_effective.returncode != 0:
             return await self._refuse_unreadable_origin(root, configured)
 
-        allowed = {_canonicalize_remote_url(item) for item in self.allowed_remotes}
+        allowed = {
+            _canonicalize_remote_url(item)
+            for item in self.allowed_remotes
+            if _is_secure_remote_url(item)
+        }
         for remote_url in remote_urls:
             redacted = _redact_remote_url(remote_url)
+            if not _is_secure_remote_url(remote_url):
+                logger.warning(
+                    "Auto-update apply refused: insecure remote transport %r "
+                    "(only https/ssh allowed)",
+                    redacted,
+                )
+                self._guard_detail = (
+                    f"origin 远端 {redacted} 使用不安全的明文协议(仅允许 https:// 或 SSH);"
+                    f"请切换为:git remote set-url origin {DEFAULT_ALLOWED_REMOTES[0]}"
+                )
+                return "untrusted_remote"
             if _remote_has_credentials(remote_url):
                 logger.warning("Auto-update apply refused: remote URL embeds credentials")
                 self._guard_detail = (
@@ -1189,9 +1343,27 @@ class AutoUpdateService:
         )
         return "origin_remote_unusable"
 
+    async def _rollback_git_head(self, root: Path, previous_head: str) -> None:
+        """Best-effort rollback to ``previous_head`` when post-merge sync fails."""
+        if not previous_head:
+            return
+        try:
+            reset = await self._run_git(["reset", "--hard", previous_head], root, timeout=60)
+            if reset.returncode != 0:
+                logger.error(
+                    "Auto-update git rollback to %s failed: %s",
+                    previous_head,
+                    reset.stderr.strip() or reset.stdout.strip(),
+                )
+            else:
+                logger.warning("Auto-update rolled back git HEAD to %s", previous_head)
+        except Exception:
+            logger.exception("Auto-update git rollback to %s raised an exception", previous_head)
+
     async def _apply_update_to_tag(self, tag: str) -> None:
         """Fast-forward to *tag*, reinstall dependencies, and restart."""
         root = _project_root()
+        previous_head = ""
         try:
             # Drop the local uv.lock rewrite (stale-lock releases make uv sync
             # dirty it on install) so --ff-only is not refused for "local
@@ -1203,6 +1375,10 @@ class AutoUpdateService:
                     detail=_process_failure_detail("git checkout uv.lock failed", checkout),
                 )
                 return
+
+            head_probe = await self._run_git(["rev-parse", "HEAD"], root)
+            if head_probe.returncode == 0:
+                previous_head = head_probe.stdout.strip()
 
             merge = await self._run_git(["merge", "--ff-only", tag], root, timeout=120)
             if merge.returncode != 0:
@@ -1218,6 +1394,7 @@ class AutoUpdateService:
             except FileNotFoundError as exc:
                 missing = Path(str(exc.filename or "dependency tool")).name
                 logger.exception("Auto-update dependency tool is unavailable: %s", missing)
+                await self._rollback_git_head(root, previous_head)
                 await self._mark_apply_failed(
                     "dependency_sync_failed",
                     detail=f"依赖同步工具不可用({missing});请重新运行安装器修复运行环境",
@@ -1225,6 +1402,7 @@ class AutoUpdateService:
                 return
             except subprocess.TimeoutExpired:
                 logger.exception("Auto-update dependency sync timed out after 300 seconds")
+                await self._rollback_git_head(root, previous_head)
                 await self._mark_apply_failed(
                     "dependency_sync_failed",
                     detail=(
@@ -1241,6 +1419,7 @@ class AutoUpdateService:
                     install_cmd,
                     output,
                 )
+                await self._rollback_git_head(root, previous_head)
                 await self._mark_apply_failed(
                     "dependency_sync_failed",
                     detail=(
@@ -1263,6 +1442,7 @@ class AutoUpdateService:
                     timeout=300,
                 )
                 if reconcile.returncode != 0:
+                    await self._rollback_git_head(root, previous_head)
                     await self._mark_apply_failed(
                         "sponsored_runtime_update_failed",
                         detail="免费模型组件更新失败，原组件已保留；请重试更新",
@@ -1280,7 +1460,15 @@ class AutoUpdateService:
             )
             try:
                 logger.info("Auto-update applied; restarting process for %s", tag)
-                self._restart_process()
+                if self.restart_callback is not None:
+                    result = self.restart_callback()
+                    if hasattr(result, "__await__"):
+                        await result
+                else:
+                    if self._active_file_lock is not None:
+                        self._active_file_lock.release()
+                        self._active_file_lock = None
+                    self._restart_process()
             except Exception as exc:
                 detail = _describe_exc(exc)
                 logger.error("Auto-update restart failed: %s", detail)
@@ -1449,10 +1637,51 @@ class AutoUpdateService:
         return Path(command[0]).name if command else "unknown"
 
     @staticmethod
+    def _resolve_restart_module() -> str:
+        """Preserve the active OpenBiliClaw module entrypoint across restarts."""
+        main_mod = sys.modules.get("__main__")
+        spec = getattr(main_mod, "__spec__", None)
+        spec_name = getattr(spec, "name", "") if spec is not None else ""
+        if isinstance(spec_name, str) and spec_name.startswith("openbiliclaw."):
+            return spec_name.removesuffix(".__main__")
+        argv0 = sys.argv[0] if sys.argv else ""
+        normalized_argv0 = argv0.replace("\\", "/").lower()
+        if "/openbiliclaw/worker/" in normalized_argv0 or normalized_argv0.endswith(
+            "worker/main.py"
+        ):
+            return "openbiliclaw.worker"
+        if "/openbiliclaw/discovery_worker.py" in normalized_argv0:
+            return "openbiliclaw.discovery_worker"
+        return "openbiliclaw.cli"
+
+    @staticmethod
     def _restart_process() -> None:
-        """Restart the git-install CLI through a cross-platform module entry."""
+        """Restart the current git-install entrypoint cleanly.
+
+        When running as a supervised worker (or when explicitly opted into
+        supervisor-managed exit), signal graceful termination so shutdown hooks
+        flush SQLite WAL and stop child processes before the supervisor respawns
+        the updated code. Otherwise re-exec the active module entrypoint instead
+        of hardcoding ``openbiliclaw.cli``.
+        """
         from openbiliclaw.runtime.autostart.guards import build_restart_env
 
-        argv = [sys.executable, "-m", "openbiliclaw.cli", *sys.argv[1:]]
+        module = AutoUpdateService._resolve_restart_module()
+        supervised_exit = os.environ.get("OPENBILICLAW_SUPERVISED_EXIT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if supervised_exit or module.startswith("openbiliclaw.worker"):
+            logger.info(
+                "Auto-update requesting graceful shutdown for supervisor restart (module=%s)",
+                module,
+            )
+            if os.name != "nt" and hasattr(signal, "SIGTERM"):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+            sys.exit(0)
+
+        argv = [sys.executable, "-m", module, *sys.argv[1:]]
         logger.info("Restarting process: %s", argv)
         os.execve(sys.executable, argv, build_restart_env())
