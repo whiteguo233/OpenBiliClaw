@@ -11,6 +11,8 @@
 // If the page is still visible this long after navigating to the scheme URL,
 // assume the app didn't launch and fall back to the web URL. Long enough for
 // a slow app cold-start to background us, short enough not to strand the user.
+import { sanitizeExternalUrl } from "./view-models.js";
+
 const APP_LAUNCH_FALLBACK_MS = 1600;
 
 function safeParseUrl(url) {
@@ -158,8 +160,10 @@ function launchAppThenFallback(schemeUrl, webUrl) {
     const hidden = document.hidden;
     cleanup();
     if (hidden) return;
-    const opened = window.open(webUrl, "_blank");
-    if (!opened) showWebFallbackToast(webUrl);
+    const safeWebUrl = sanitizeExternalUrl(webUrl);
+    if (!safeWebUrl) return;
+    const opened = window.open(safeWebUrl, "_blank", "noopener,noreferrer");
+    if (!opened) showWebFallbackToast(safeWebUrl);
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("pagehide", cleanup);
@@ -173,6 +177,8 @@ function launchAppThenFallback(schemeUrl, webUrl) {
 // user the app didn't launch and offers the web page via a real tap, which
 // carries fresh user activation so the new tab is never popup-blocked.
 function showWebFallbackToast(webUrl) {
+  const safeWebUrl = sanitizeExternalUrl(webUrl);
+  if (!safeWebUrl) return;
   const existing = document.getElementById("obc-app-launch-toast");
   if (existing) existing.remove();
   const bar = document.createElement("div");
@@ -187,9 +193,9 @@ function showWebFallbackToast(webUrl) {
   text.style.cssText = "flex:1;";
   const link = document.createElement("a");
   link.textContent = "打开网页版";
-  link.href = webUrl;
+  link.href = safeWebUrl;
   link.target = "_blank";
-  link.rel = "noopener";
+  link.rel = "noopener noreferrer";
   link.style.cssText =
     "color:#7ec8ff;font-weight:600;text-decoration:none;white-space:nowrap;";
   const close = document.createElement("button");
@@ -213,11 +219,12 @@ function showWebFallbackToast(webUrl) {
  * native app first, fall back to web; anything else → new-tab web page.
  */
 export function openContentUrl(url) {
-  if (!url) return;
-  const deepLink = isMobilePlatform() ? buildAppDeepLink(url) : "";
+  const safeUrl = sanitizeExternalUrl(url);
+  if (!safeUrl) return;
+  const deepLink = isMobilePlatform() ? buildAppDeepLink(safeUrl) : "";
   if (deepLink) {
-    launchAppThenFallback(deepLink, url);
+    launchAppThenFallback(deepLink, safeUrl);
   } else {
-    window.open(url, "_blank");
+    window.open(safeUrl, "_blank", "noopener,noreferrer");
   }
 }

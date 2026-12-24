@@ -52,7 +52,7 @@ def _save_runtime_config(
     config.api.auth.password_hash = "api-auth-password-hash-must-not-export"
     config.api.auth.session_secret = "api-auth-session-secret-must-not-export"
     config.api.auth.session_ttl_hours = 36
-    config.api.auth.trust_loopback = False
+    config.api.auth.trust_loopback = True
     config.api.auth.trusted_proxies = ["127.0.0.1"]
     config.api.auth.allowed_bearer_origins = ["https://target.example"]
     config.api.auth.extension_access_enabled = True
@@ -193,7 +193,7 @@ def test_migration_api_is_local_only_and_stages_without_live_replacement(
         normalized = load_config(migration_root / marker["stage_dir"] / "normalized-config.toml")
         assert normalized.api.auth.password_hash == "api-auth-password-hash-must-not-export"
         assert normalized.api.auth.session_ttl_hours == 36
-        assert normalized.api.auth.trust_loopback is False
+        assert normalized.api.auth.trust_loopback is True
         assert normalized.api.auth.trusted_proxies == ["127.0.0.1"]
         assert normalized.api.auth.allowed_bearer_origins == ["https://target.example"]
         assert normalized.api.auth.extension_token_ttl_hours == 48

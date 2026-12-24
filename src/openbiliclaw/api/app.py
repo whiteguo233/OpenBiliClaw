@@ -443,6 +443,51 @@ _SQLITE_SIGNED_INTEGER_MAX = (1 << 63) - 1
 _CONTENT_HISTORY_CURSOR_VERSION = 1
 _CONTENT_HISTORY_CURSOR_MAX_LENGTH = 32768
 _CONTENT_HISTORY_CURSOR_ITEM_KEY_MAX_LENGTH = 2048
+_ALLOWED_IMAGE_PROXY_MEDIA_TYPES = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/avif",
+    }
+)
+_IMAGE_PROXY_CSP = "default-src 'none'; sandbox"
+
+
+def _validate_proxy_image_media_type(content_type: str | None) -> str:
+    """Enforce a strict raster image media-type allowlist for ``/api/image-proxy``."""
+    raw = str(content_type or "").split(";", 1)[0].strip().lower()
+    if raw == "image/jpg":
+        raw = "image/jpeg"
+    if raw not in _ALLOWED_IMAGE_PROXY_MEDIA_TYPES:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported image media type",
+        )
+    return raw
+
+
+async def _close_llm_registry_clients(registry: Any) -> None:
+    """Best-effort close of an ``LLMRegistry`` and its provider HTTP clients."""
+    if registry is None:
+        return
+    reg_close = getattr(registry, "aclose", None)
+    if callable(reg_close):
+        with suppress(Exception):
+            await reg_close()
+        return
+    providers_map = getattr(registry, "_providers", None)
+    if isinstance(providers_map, dict):
+        seen_ids: set[int] = set()
+        for provider_obj in list(providers_map.values()):
+            if id(provider_obj) in seen_ids:
+                continue
+            seen_ids.add(id(provider_obj))
+            p_close = getattr(provider_obj, "aclose", None)
+            if callable(p_close):
+                with suppress(Exception):
+                    await p_close()
 
 
 def _instagram_login_failure_code(value: object) -> str:
@@ -2296,7 +2341,26 @@ def create_app(
     from openbiliclaw.config import load_config
     from openbiliclaw.llm.registry import RegistryBuildError
 
-    app = FastAPI(title="OpenBiliClaw API", default_response_class=JSONResponse)
+    _owns_database = database is None
+    _startup_hooks: list[Callable[[], Awaitable[None]]] = []
+    _shutdown_hooks: list[Callable[[], Awaitable[None]]] = []
+
+    @asynccontextmanager
+    async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        for hook in _startup_hooks:
+            await hook()
+        try:
+            yield
+        finally:
+            for hook in reversed(_shutdown_hooks):
+                with suppress(Exception):
+                    await hook()
+
+    app = FastAPI(
+        title="OpenBiliClaw API",
+        default_response_class=JSONResponse,
+        lifespan=_app_lifespan,
+    )
 
     # GZip middleware: only compress responses ≥ 500 bytes.
     # ``minimum_size=0`` was previously used as a sledgehammer workaround
@@ -2309,12 +2373,6 @@ def create_app(
     from starlette.middleware.gzip import GZipMiddleware
 
     app.add_middleware(GZipMiddleware, minimum_size=500)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
 
     # ── Build RuntimeContext ────────────────────────────────────────
     config = load_config()
@@ -2872,7 +2930,7 @@ def create_app(
             was_enabled = auth.enabled
             if enabled:
                 if password and password.strip():
-                    auth.password_hash = _ac.hash_password(password)
+                    auth.password_hash = await asyncio.to_thread(_ac.hash_password, password)
                 if not auth.password_hash.strip():
                     return JSONResponse(
                         {"ok": False, "error": "password_required"}, status_code=400
@@ -2928,7 +2986,10 @@ def create_app(
             effective = _load().api.auth
             shadowed = effective.enabled != cfg.api.auth.enabled
             if enabled and password and password.strip():
-                shadowed = shadowed or not _ac.verify_password(password, effective.password_hash)
+                verified_effective = await asyncio.to_thread(
+                    _ac.verify_password, password, effective.password_hash
+                )
+                shadowed = shadowed or not verified_effective
             if enabled and ttl is not None:
                 shadowed = shadowed or effective.session_ttl_hours != cfg.api.auth.session_ttl_hours
             if shadowed:
@@ -3024,7 +3085,6 @@ def create_app(
             and str(getattr(ctx, "degraded_reason", "")) == "llm_registry_unavailable"
         )
 
-    @app.middleware("http")
     async def _degraded_mode_guard(request: Request, call_next: Any) -> Any:
         if not bool(getattr(ctx, "degraded", False)):
             return await call_next(request)
@@ -3330,7 +3390,6 @@ def create_app(
             and (segments[4] in ("kick", "task-result"))
         )
 
-    @app.middleware("http")
     async def _init_active_write_guard(request: Request, call_next: Any) -> Any:
         if request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
             path = request.url.path
@@ -3458,10 +3517,23 @@ def create_app(
                 headers=response_headers,
             )
 
+    # Register middleware from innermost to outermost (Starlette executes LIFO):
+    # GZipMiddleware -> proxy_recommendation_api -> _init_active_write_guard
+    # -> _degraded_mode_guard -> auth_guard -> CORSMiddleware.
+    # This guarantees that /api/recommendations/* respects degraded/init guards
+    # AND every short-circuit response (401/403/409/502/503) carries CORS headers.
+    app.middleware("http")(_init_active_write_guard)
+    app.middleware("http")(_degraded_mode_guard)
     # Check the original browser request before proxying it. In particular,
     # the TCP hop's loopback peer does not establish that the browser was local.
     app.middleware("http")(
         make_auth_middleware(_get_auth_gate, recommendation_proxy_token=recommendation_child_token)
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
     )
 
     def _schedule_post_feedback_tasks() -> None:
@@ -3722,6 +3794,13 @@ def create_app(
                 if progress is not None:
                     progress("正在等待对话学习任务结束并重建运行时配置。")
                 await ctx.rebuild_from_config(_pin_active_runtime_config(new_config))
+                stale_bridge_adapter = getattr(app.state, "agent_bridge_adapter", None)
+                if stale_bridge_adapter is not None:
+                    app.state.agent_bridge_adapter = None
+                    bridge_close = getattr(stale_bridge_adapter, "aclose", None)
+                    if callable(bridge_close):
+                        with suppress(Exception):
+                            await bridge_close()
                 if callable(after_rebuild):
                     after_rebuild()
                 if progress is not None:
@@ -7691,7 +7770,9 @@ def create_app(
                         and is_loopback(endpoint)
                         and may_manage_ollama_endpoint(endpoint)
                     )
-                    if not may_manage or not ensure_managed_ollama(endpoint):
+                    if not may_manage or not await asyncio.to_thread(
+                        ensure_managed_ollama, endpoint
+                    ):
                         return False
                     # Re-diagnose now that the daemon is up: a missing/broken
                     # model falls through to the auto-pull below.
@@ -7813,7 +7894,7 @@ def create_app(
                             },
                             status_code=409,
                         )
-                    if not ensure_managed_ollama(endpoint):
+                    if not await asyncio.to_thread(ensure_managed_ollama, endpoint):
                         return JSONResponse(
                             {"error": "not_running", "detail": detail},
                             status_code=409,
@@ -7838,7 +7919,9 @@ def create_app(
                             {"error": "manual_fix_required", "detail": manual_detail},
                             status_code=409,
                         )
-                    restarted, reason = restart_managed_ollama_with_models_dir(models_dir)
+                    restarted, reason = await asyncio.to_thread(
+                        restart_managed_ollama_with_models_dir, models_dir
+                    )
                     if not restarted and reason == "external_ollama":
                         return JSONResponse(
                             {
@@ -7890,7 +7973,7 @@ def create_app(
                         )
                         provider_error_restarted = True
                         if may_manage and actions < _max_embedding_repair_actions:
-                            restarted, _reason = restart_managed_ollama()
+                            restarted, _reason = await asyncio.to_thread(restart_managed_ollama)
                             if restarted:
                                 actions += 1
                                 continue
@@ -7996,11 +8079,15 @@ def create_app(
                     params={"url": url},
                 )
                 if upstream.status_code == 200:
+                    safe_media_type = _validate_proxy_image_media_type(
+                        upstream.headers.get("content-type", "")
+                    )
                     return Response(
                         content=upstream.content,
-                        media_type=upstream.headers.get("content-type", "image/*"),
+                        media_type=safe_media_type,
                         headers={
                             "Cache-Control": "public, max-age=86400",
+                            "Content-Security-Policy": _IMAGE_PROXY_CSP,
                             "X-Content-Type-Options": "nosniff",
                             "X-Image-Cache": upstream.headers.get(
                                 "X-Image-Cache",
@@ -8052,11 +8139,13 @@ def create_app(
             result.data,
             result.content_type,
         )
+        safe_media_type = _validate_proxy_image_media_type(proxy_content_type)
         return Response(
             content=proxy_data,
-            media_type=proxy_content_type,
+            media_type=safe_media_type,
             headers={
                 "Cache-Control": "public, max-age=86400",
+                "Content-Security-Policy": _IMAGE_PROXY_CSP,
                 "X-Content-Type-Options": "nosniff",
                 "X-Image-Cache": "hit" if result.cache_hit else "miss",
             },
@@ -8900,11 +8989,47 @@ def create_app(
         denied = _bilibili_credential_gate(request)
         if denied is not None:
             return denied
+        from openbiliclaw.api.source_auth.probe_cache import LIVE_PROBES
+        from openbiliclaw.api.source_auth.staged import clear_staged_bilibili_cookie
+        from openbiliclaw.api.source_auth.write import _BILIBILI_CONFIG_WRITE_LOCK
         from openbiliclaw.bilibili.auth import AuthManager
-        from openbiliclaw.config import load_config
+        from openbiliclaw.config import (
+            load_config,
+            load_config_with_diagnostics,
+            save_config,
+        )
 
-        cfg = _pin_active_runtime_config(load_config())
-        AuthManager(cfg.data_path).clear_cookie()
+        async with _CONFIG_SAVE_LOCK:
+            with _BILIBILI_CONFIG_WRITE_LOCK:
+                cfg = load_config()
+                active_cfg = _pin_active_runtime_config(cfg)
+                AuthManager(active_cfg.data_path).clear_cookie()
+                with suppress(Exception):
+                    clear_staged_bilibili_cookie(active_runtime_data_path)
+                cfg.bilibili.cookie = ""
+                explicit_config_path = os.environ.get("OPENBILICLAW_CONFIG", "").strip() or None
+                disk_cfg, diagnostics = load_config_with_diagnostics(
+                    explicit_config_path,
+                    ensure_default_file=False,
+                )
+                if diagnostics.config_path is not None and diagnostics.config_path.exists():
+                    if disk_cfg.data_path != active_cfg.data_path:
+                        AuthManager(disk_cfg.data_path).clear_cookie()
+                    if str(getattr(disk_cfg.bilibili, "cookie", "") or "").strip():
+                        disk_cfg.bilibili.cookie = ""
+                        save_config(disk_cfg, diagnostics.config_path)
+                last_good_bili = getattr(config_last_good, "bilibili", None)
+                if last_good_bili is not None:
+                    last_good_bili.cookie = ""
+                with suppress(Exception):
+                    LIVE_PROBES.clear("bilibili")
+
+        if getattr(ctx, "bilibili_client", None) is not None:
+            with suppress(Exception):
+                await _rebuild_runtime_with_lane_handoff(
+                    load_config(),
+                    run_post_reload_llm_work=False,
+                )
         return {"ok": True}
 
     # ── Blue Fish Lab ────────────────────────────────────────────────────
@@ -9743,7 +9868,6 @@ def create_app(
                 ctx.presence.on_disconnect()
             await unsubscribe(queue)
 
-    @app.on_event("startup")
     async def startup_refresh_loop() -> None:
         if (
             recommendation_transport_enabled()
@@ -9804,7 +9928,8 @@ def create_app(
             recover_event_owner_synchronously=False,
         )
 
-    @app.on_event("shutdown")
+    _startup_hooks.append(startup_refresh_loop)
+
     async def shutdown_refresh_loop() -> None:
         # Durable stream producers outlive their HTTP subscribers, but remain
         # app-owned so shutdown leaves no task using a closed runtime.
@@ -9833,7 +9958,12 @@ def create_app(
         if feedback_scheduler is not None:
             with suppress(Exception):
                 await feedback_scheduler.close()
+        event_recovery_task = getattr(app.state, "event_recovery_task", None)
         app.state.event_recovery_task = None
+        if event_recovery_task is not None and not event_recovery_task.done():
+            event_recovery_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await event_recovery_task
         refresh_task = getattr(app.state, "refresh_task", None)
         if refresh_task is not None:
             refresh_task.cancel()
@@ -9849,6 +9979,18 @@ def create_app(
             auto_update_task.cancel()
             with suppress(asyncio.CancelledError):
                 await auto_update_task
+        task_registry = getattr(ctx, "task_registry", None)
+        cancel_all = getattr(task_registry, "cancel_all", None)
+        if callable(cancel_all):
+            with suppress(Exception):
+                result = cancel_all()
+                if inspect.isawaitable(result):
+                    await result
+        pending_ff = [task for task in list(_fire_and_forget_tasks) if not task.done()]
+        for task in pending_ff:
+            task.cancel()
+        if pending_ff:
+            await asyncio.gather(*pending_ff, return_exceptions=True)
         # Producers are stopped before their shared image lane. This prevents a
         # refresh tick from enqueueing new prefetch work during coordinator
         # shutdown; close then cancels both active and already-queued fetches.
@@ -9865,16 +10007,45 @@ def create_app(
         if settlement_queue is not None:
             with suppress(Exception):
                 await settlement_queue.shutdown(timeout=30)
-        bangumi_client = getattr(ctx, "bangumi_client", None)
-        close_bangumi = getattr(bangumi_client, "aclose", None)
-        if callable(close_bangumi):
-            with suppress(Exception):
-                await close_bangumi()
-        v2ex_client = getattr(ctx, "v2ex_client", None)
-        close_v2ex = getattr(v2ex_client, "aclose", None)
-        if callable(close_v2ex):
-            with suppress(Exception):
-                await close_v2ex()
+        for attr_name in (
+            "bilibili_client",
+            "bangumi_client",
+            "github_client",
+            "v2ex_client",
+            "weibo_client",
+        ):
+            client_obj = getattr(ctx, attr_name, None)
+            close_client = getattr(client_obj, "aclose", None)
+            if callable(close_client):
+                with suppress(Exception):
+                    await close_client()
+        account_sync_svc = getattr(ctx, "account_sync_service", None)
+        if account_sync_svc is not None:
+            sync_close = getattr(account_sync_svc, "aclose", None)
+            if callable(sync_close):
+                with suppress(Exception):
+                    await sync_close()
+            else:
+                x_client = getattr(account_sync_svc, "_x_client", None)
+                x_close = getattr(x_client, "aclose", None)
+                if callable(x_close):
+                    with suppress(Exception):
+                        await x_close()
+        await _close_llm_registry_clients(getattr(ctx, "llm_registry", None))
+        bridge_adapter = getattr(app.state, "agent_bridge_adapter", None)
+        app.state.agent_bridge_adapter = None
+        if bridge_adapter is not None:
+            bridge_close = getattr(bridge_adapter, "aclose", None)
+            if callable(bridge_close):
+                with suppress(Exception):
+                    await bridge_close()
+        if _owns_database:
+            db_close = getattr(getattr(ctx, "database", None), "close", None)
+            if callable(db_close):
+                with suppress(Exception):
+                    db_close()
+
+    _shutdown_hooks.append(shutdown_refresh_loop)
 
     @app.get("/api/profile-summary", response_model=ProfileSummaryResponse)
     async def profile_summary(
@@ -19035,15 +19206,31 @@ def create_app(
         text = str(value or "").strip() if kind == "cookie" else ""
         unchanged = bool(text) and text == current_credential(slug, cfg=cfg)
 
-        written = persist_credential(
-            slug,
-            kind,
-            payload,
-            cfg=cfg,
-            database=ctx.database,
-            source=source,
-            token_sink=lambda urls: _backfill_xhs_tokens(ctx.database, urls),
-        )
+        if slug == "bilibili":
+            async with _CONFIG_SAVE_LOCK:
+                written = persist_credential(
+                    slug,
+                    kind,
+                    payload,
+                    cfg=cfg,
+                    database=ctx.database,
+                    source=source,
+                    token_sink=lambda urls: _backfill_xhs_tokens(ctx.database, urls),
+                )
+                if written.persisted:
+                    last_good_bili = getattr(config_last_good, "bilibili", None)
+                    if last_good_bili is not None:
+                        last_good_bili.cookie = text
+        else:
+            written = persist_credential(
+                slug,
+                kind,
+                payload,
+                cfg=cfg,
+                database=ctx.database,
+                source=source,
+                token_sink=lambda urls: _backfill_xhs_tokens(ctx.database, urls),
+            )
 
         # The candidate is now the stored credential, so its verdict finally
         # describes something real and may be recorded (the gate deliberately
@@ -22432,18 +22619,13 @@ def create_app(
         )
 
     def _migration_request_allowed(request: Request) -> bool:
-        """Require real loopback transport plus same-origin browser intent."""
+        """Require trusted loopback (honoring ``trust_loopback``) plus same-origin intent."""
         from openbiliclaw import auth_core
 
         gate = _get_auth_gate()
         if auth_core.is_extension_origin(request.headers.get("origin")):
             return False
-        client_ip, local_transport = gate.resolve_client(request)
-        return (
-            request.headers.get("x-obc-auth") == "1"
-            and auth_core.is_trusted_local(client_ip, local_transport)
-            and gate._origin_safe_for_local(request)
-        )
+        return request.headers.get("x-obc-auth") == "1" and gate.is_trusted_local(request)
 
     def _tailnet_bootstrap_request_allowed(request: Request) -> bool:
         """Allow write-only enrollment secrets only from this PC's two settings UIs."""
@@ -22955,6 +23137,17 @@ def create_app(
                             detail=f"duplicate normalized LLM instance ID: {instance_id}",
                         )
                     existing = current_instances.get(instance_id)
+                    original_base_url = (
+                        str(getattr(existing, "base_url", "") or "").strip().rstrip("/")
+                        if existing is not None
+                        else ""
+                    )
+                    original_provider_type = (
+                        str(getattr(existing, "provider_type", "") or "").strip().lower()
+                        if existing is not None
+                        else ""
+                    )
+                    explicit_api_key = False
                     target = (
                         LLMInstanceConfig(
                             **{
@@ -22993,11 +23186,27 @@ def create_app(
                         if field_name not in raw_instance:
                             continue
                         new_value = str(raw_instance[field_name])
-                        if field_name == "api_key" and "*" in new_value:
-                            continue
+                        if field_name == "api_key":
+                            if "*" in new_value:
+                                continue
+                            if new_value.strip():
+                                explicit_api_key = True
                         if field_name in {"provider_type", "auth_mode", "api_flavor"}:
                             new_value = new_value.strip().lower()
                         setattr(target, field_name, new_value)
+                    if existing is not None and not explicit_api_key:
+                        new_base_url = (
+                            str(getattr(target, "base_url", "") or "").strip().rstrip("/")
+                        )
+                        new_provider_type = (
+                            str(getattr(target, "provider_type", "") or "").strip().lower()
+                        )
+                        if (
+                            new_base_url != original_base_url
+                            or new_provider_type != original_provider_type
+                        ):
+                            # Never send a stored plaintext key to a different base_url/provider.
+                            target.api_key = ""
                     if "enabled" in raw_instance:
                         target.enabled = _as_bool(raw_instance["enabled"])
                     if "num_ctx" in raw_instance:
@@ -23208,6 +23417,10 @@ def create_app(
                     continue
                 pdata = llm_data[provider_name]
                 skipped_fields: list[str] = []
+                original_base_url = (
+                    str(getattr(provider_cfg, "base_url", "") or "").strip().rstrip("/")
+                )
+                explicit_api_key = False
                 for field_name in (
                     "api_key",
                     "model",
@@ -23234,7 +23447,12 @@ def create_app(
                         ):
                             skipped_fields.append(f"{field_name}=empty_skip")
                             continue
+                        if field_name == "api_key" and new_value.strip():
+                            explicit_api_key = True
                         setattr(provider_cfg, field_name, new_value)
+                new_base_url = str(getattr(provider_cfg, "base_url", "") or "").strip().rstrip("/")
+                if new_base_url != original_base_url and not explicit_api_key:
+                    provider_cfg.api_key = ""
                 if skipped_fields:
                     logger.debug(
                         "Config LLM update: provider %s skipped fields: %s",
@@ -23243,6 +23461,8 @@ def create_app(
                     )
         if "embedding" in llm_data and isinstance(llm_data["embedding"], dict):
             emb = llm_data["embedding"]
+            original_emb_base_url = str(cfg.llm.embedding.base_url or "").strip().rstrip("/")
+            explicit_emb_api_key = False
             if "provider" in emb:
                 if str(emb["provider"]) != cfg.llm.embedding.provider:
                     # Credentials never follow a provider switch to a new endpoint.
@@ -23262,11 +23482,16 @@ def create_app(
                 if "*" not in new_key and (
                     new_key.strip() or not cfg.llm.embedding.api_key.strip()
                 ):
+                    if new_key.strip():
+                        explicit_emb_api_key = True
                     cfg.llm.embedding.api_key = new_key
             if "base_url" in emb:
                 new_base_url = str(emb["base_url"])
                 if new_base_url.strip() or not cfg.llm.embedding.base_url.strip():
                     cfg.llm.embedding.base_url = new_base_url
+            new_emb_base_url = str(cfg.llm.embedding.base_url or "").strip().rstrip("/")
+            if new_emb_base_url != original_emb_base_url and not explicit_emb_api_key:
+                cfg.llm.embedding.api_key = ""
             if "output_dimensionality" in emb:
                 try:
                     cfg.llm.embedding.output_dimensionality = max(
@@ -23499,6 +23724,7 @@ def create_app(
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
 
+        provider_obj: Any = None
         try:
             if provider == "ollama":
                 base_url = (
@@ -23507,7 +23733,7 @@ def create_app(
                 )
                 if not base_url.rstrip("/").endswith("/v1"):
                     base_url = base_url.rstrip("/") + "/v1"
-                provider_obj: Any = OpenAIProvider(
+                provider_obj = OpenAIProvider(
                     api_key=api_key or "ollama",
                     model=model or "__model_discovery__",
                     base_url=base_url,
@@ -23547,6 +23773,11 @@ def create_app(
                 error=_safe_model_discovery_error(exc, api_key),
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
+        finally:
+            close_provider = getattr(provider_obj, "aclose", None)
+            if callable(close_provider):
+                with suppress(Exception):
+                    await close_provider()
 
     async def _probe_llm_config(
         cfg: Any,
@@ -23611,6 +23842,7 @@ def create_app(
             )
         provider = ""
         model = ""
+        registry: Any = None
         try:
             registry = (
                 build_llm_registry(cfg, fallback_order=[target_instance])
@@ -23728,6 +23960,8 @@ def create_app(
                 error=str(exc),
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
+        finally:
+            await _close_llm_registry_clients(registry)
 
     async def _probe_embedding_config(cfg: Any) -> ConfigServiceProbeResponse:
         from openbiliclaw.llm.base import LLMRegistry
@@ -23755,6 +23989,7 @@ def create_app(
                 model=model,
                 error="Embedding provider is not configured.",
             )
+        service: Any = None
         try:
             service = build_embedding_service(cfg, LLMRegistry())
             if service is None:
@@ -23807,6 +24042,11 @@ def create_app(
                 error=str(exc),
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
+        finally:
+            close_service = getattr(service, "aclose", None)
+            if callable(close_service):
+                with suppress(Exception):
+                    await close_service()
 
     async def _probe_network_proxy(mode: str, proxy: str) -> ConfigServiceProbeResponse:
         """Probe the submitted overseas routing policy without saving config.
@@ -24153,6 +24393,24 @@ def create_app(
         )
 
         cfg = load_config()
+        is_local_caller = _get_auth_gate().is_trusted_local(request)
+        bili_cookie_changed_in_request = False
+
+        def _require_local_system_field(
+            field_name: str, new_value: str, current_value: str
+        ) -> None:
+            if not is_local_caller and new_value != current_value:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "local_only",
+                        "field": field_name,
+                        "message": (
+                            f"字段 {field_name} 涉及本机系统路径或环境变量，仅允许在本机修改。"
+                        ),
+                    },
+                )
+
         from pathlib import Path as _ConfigPath
 
         active_data_path = _active_runtime_data_path()
@@ -24179,10 +24437,25 @@ def create_app(
         if "language" in update:
             cfg.language = _validated_config_language(update["language"])
         if "data_dir" in update:
-            cfg.data_dir = str(update["data_dir"])
+            new_data_dir = str(update["data_dir"])
+            _require_local_system_field("data_dir", new_data_dir, str(cfg.data_dir))
+            cfg.data_dir = new_data_dir
         if "decision" in update:
             from openbiliclaw.config import update_decision_config
 
+            decision_data = update["decision"]
+            if isinstance(decision_data, dict):
+                providers_data = decision_data.get("providers")
+                if isinstance(providers_data, dict):
+                    jev_data = providers_data.get("jev")
+                    if isinstance(jev_data, dict) and "api_key_env" in jev_data:
+                        new_jev_env = str(jev_data["api_key_env"] or "").strip()
+                        current_jev_env = str(cfg.decision.providers.jev.api_key_env or "").strip()
+                        _require_local_system_field(
+                            "decision.providers.jev.api_key_env",
+                            new_jev_env,
+                            current_jev_env,
+                        )
             try:
                 cfg.decision = update_decision_config(cfg.decision, update["decision"])
             except ConfigError as exc:
@@ -24427,8 +24700,15 @@ def create_app(
 
                         pending_credential_writes.append(("bilibili", _note_bilibili))
                     cfg.bilibili.cookie = new_cookie
+                    bili_cookie_changed_in_request = True
             if "browser_executable" in bdata:
-                cfg.bilibili.browser_executable = str(bdata["browser_executable"])
+                new_browser_exec = str(bdata["browser_executable"])
+                _require_local_system_field(
+                    "bilibili.browser_executable",
+                    new_browser_exec,
+                    str(cfg.bilibili.browser_executable),
+                )
+                cfg.bilibili.browser_executable = new_browser_exec
             if "browser_headed" in bdata:
                 cfg.bilibili.browser_headed = _as_bool(bdata["browser_headed"])
 
@@ -24484,6 +24764,11 @@ def create_app(
                         # field keeps the current name rather than wiping it.
                         new_env = str(dy_data["cookie_env"]).strip()
                         if new_env:
+                            _require_local_system_field(
+                                "sources.douyin.cookie_env",
+                                new_env,
+                                str(cfg.sources.douyin.cookie_env),
+                            )
                             cfg.sources.douyin.cookie_env = new_env
                     if "cookie" in dy_data:
                         # Manual paste from the settings pages. Routed to
@@ -24570,6 +24855,11 @@ def create_app(
                     if "cookie_env" in tt_data:
                         new_env = str(tt_data["cookie_env"]).strip()
                         if new_env:
+                            _require_local_system_field(
+                                "sources.tiktok.cookie_env",
+                                new_env,
+                                str(cfg.sources.tiktok.cookie_env),
+                            )
                             cfg.sources.tiktok.cookie_env = new_env
                     for str_key in ("region", "tz_name"):
                         # Empty geo values would gate every request; ignore
@@ -24630,6 +24920,11 @@ def create_app(
                     if "cookie_env" in tw_data:
                         new_env = str(tw_data["cookie_env"]).strip()
                         if new_env:
+                            _require_local_system_field(
+                                "sources.twitter.cookie_env",
+                                new_env,
+                                str(cfg.sources.twitter.cookie_env),
+                            )
                             cfg.sources.twitter.cookie_env = new_env
                     if "cookie" in tw_data:
                         # Manual paste — routed to data/x_cookie.json like the
@@ -25318,6 +25613,11 @@ def create_app(
                             raise HTTPException(
                                 status_code=400, detail="V2EX token_env 不是合法环境变量名"
                             )
+                        _require_local_system_field(
+                            "sources.v2ex.token_env",
+                            token_env,
+                            str(v2ex_cfg.token_env),
+                        )
                         v2ex_cfg.token_env = token_env
                     if "access_token" in v2ex_data and not _is_masked_echo(
                         str(v2ex_data["access_token"] or "").strip()
@@ -25975,14 +26275,27 @@ def create_app(
         if "storage" in update:
             stdata = update["storage"]
             if "db_path" in stdata:
-                cfg.storage.db_path = str(stdata["db_path"])
+                new_db_path = str(stdata["db_path"])
+                _require_local_system_field(
+                    "storage.db_path",
+                    new_db_path,
+                    str(cfg.storage.db_path),
+                )
+                cfg.storage.db_path = new_db_path
 
         # Apply logging updates
         if "logging" in update:
             ldata = update["logging"]
             for key in ("level", "file_level", "directory", "filename"):
                 if key in ldata:
-                    setattr(cfg.logging, key, str(ldata[key]))
+                    new_val = str(ldata[key])
+                    if key in {"directory", "filename"}:
+                        _require_local_system_field(
+                            f"logging.{key}",
+                            new_val,
+                            str(getattr(cfg.logging, key, "")),
+                        )
+                    setattr(cfg.logging, key, new_val)
             for key in (
                 "max_file_size_mb",
                 "backup_count",
@@ -26151,6 +26464,56 @@ def create_app(
                         "message": f"couldn't snapshot config, refusing to risk overwrite: {exc}",
                     },
                 )
+
+            # Re-read under _CONFIG_SAVE_LOCK and merge only sections touched
+            # by this request so concurrent writers (/api/auth/admin, autostart,
+            # extension Bilibili cookie sync, or parallel PUT /api/config calls
+            # updating disjoint sections) are never clobbered by a stale copy
+            # loaded before external credential probes ran.
+            fresh_cfg = load_config()
+            if fresh_cfg is not cfg:
+                for section_key in (
+                    "language",
+                    "data_dir",
+                    "decision",
+                    "tailnet",
+                    "llm",
+                    "scheduler",
+                    "discovery",
+                    "saved_sync",
+                    "storage",
+                    "logging",
+                    "network",
+                    "soul",
+                ):
+                    if section_key in update:
+                        setattr(fresh_cfg, section_key, getattr(cfg, section_key))
+                if "bilibili" in update and isinstance(update["bilibili"], dict):
+                    bdata_merge = update["bilibili"]
+                    if "auth_method" in bdata_merge:
+                        fresh_cfg.bilibili.auth_method = cfg.bilibili.auth_method
+                    if bili_cookie_changed_in_request:
+                        fresh_cfg.bilibili.cookie = cfg.bilibili.cookie
+                    if "browser_executable" in bdata_merge:
+                        fresh_cfg.bilibili.browser_executable = cfg.bilibili.browser_executable
+                    if "browser_headed" in bdata_merge:
+                        fresh_cfg.bilibili.browser_headed = cfg.bilibili.browser_headed
+                if "sources" in update and isinstance(update["sources"], dict):
+                    sources_merge = update["sources"]
+                    if "browser" in sources_merge and isinstance(sources_merge["browser"], dict):
+                        if "cdp_url" in sources_merge["browser"]:
+                            fresh_cfg.sources.browser_cdp_url = cfg.sources.browser_cdp_url
+                        if "headed" in sources_merge["browser"]:
+                            fresh_cfg.sources.browser_headed = cfg.sources.browser_headed
+                    for src_key in sources_merge:
+                        if src_key != "browser" and hasattr(fresh_cfg.sources, src_key):
+                            setattr(fresh_cfg.sources, src_key, getattr(cfg.sources, src_key))
+                for field in reset_fields:
+                    target = _RESETTABLE_CONFIG_FIELDS[field]
+                    section = getattr(fresh_cfg, target[0])
+                    subsection = getattr(section, target[1])
+                    setattr(subsection, target[2], "")
+                cfg = fresh_cfg
 
             saved_path = save_config(cfg)
             logger.info("Configuration saved to %s", saved_path)
@@ -26463,7 +26826,6 @@ def create_app(
     # caught inside the loop so it can never take the daemon down.
     if os.environ.get("OPENBILICLAW_FISH_LOOP_DISABLED", "").strip() != "1":
 
-        @app.on_event("startup")
         async def startup_blue_fish_loop() -> None:
             try:
                 from openbiliclaw.fish.engine import run_fish_loop
@@ -26490,12 +26852,14 @@ def create_app(
             except Exception:  # noqa: BLE001 - never block startup for a lab loop
                 logger.warning("Blue Fish loop failed to start", exc_info=True)
 
-        @app.on_event("shutdown")
         async def shutdown_blue_fish_loop() -> None:
             task = getattr(app.state, "fish_task", None)
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+
+        _startup_hooks.append(startup_blue_fish_loop)
+        _shutdown_hooks.append(shutdown_blue_fish_loop)
 
     return app

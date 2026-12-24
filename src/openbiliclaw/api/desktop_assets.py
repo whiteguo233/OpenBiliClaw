@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 # Source files remain independent for the mobile UI, extension, and development
 # fixtures. This manifest must match the desktop HTML's dependency order.
 DESKTOP_SCRIPTS = (
+    "/shared/url-sanitizer.js",
     "/web/assets/js/mobile-qr.js",
     "/shared/mobile-connection.js",
     "/web/assets/js/pending-actions.js",

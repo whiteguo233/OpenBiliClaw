@@ -1,5 +1,11 @@
 # 通用 Web 来源
 
+## 移动与共享前端外链协议校验（2026-12-24）
+
+| 已实现功能 | 公共接口与行为 |
+| --- | --- |
+| `sanitizeExternalUrl()` | 共享模块 `web/shared/url-sanitizer.js` 与移动 `web/js/view-models.js` 统一仅放行 `http:`/`https:` URL，拒绝 `javascript:`/`data:` 及控制字符混淆；`web/js/app-launch.js`、`web/js/views/history.js` 与桌面/Setup 入口共用该边界，且所有 `window.open` 与回退外链统一附带 `noopener,noreferrer`。 |
+
 ## 手机画像完整性（2026-11-11，待发布）
 
 | 已实现功能 | 公共接口与行为 |

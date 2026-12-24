@@ -698,7 +698,7 @@
     const suggestions = Array.isArray(payload.suggestions) ? payload.suggestions : [];
     const parts = [
       `<div class="agent-task-summary" data-task-id="${escapeHtml(taskId)}">`,
-      `<div class="agent-task-summary-head"><span>后台任务${agentTaskStatusLabel(status)}</span>`,
+      `<div class="agent-task-summary-head"><span>后台任务${escapeHtml(agentTaskStatusLabel(status))}</span>`,
       taskId
         ? `<button type="button" class="agent-btn agent-btn-ghost" data-agent-task-open="${escapeHtml(taskId)}">查看任务</button>`
         : "",

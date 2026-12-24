@@ -21,7 +21,7 @@
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
-| 总开关 | ✅ | `[api.auth].enabled=false` 时只有可信本机可以访问私有 HTTP/WS；远程返回 `401 auth_setup_required` / WS `4401`。`true` 且无密码视为配置错误（blocking）。公开健康探针和静态登录壳保留。迁移的四个端点在关闭密码时仍交给自身更严格的真实 loopback + 同源 + X-OBC-Auth 检查，远程保持403，确保 trust_loopback=false 时本机恢复不被锁死。 |
+| 总开关 | ✅ | `[api.auth].enabled=false` 时只有可信本机可以访问私有 HTTP/WS；远程返回 `401 auth_setup_required` / WS `4401`。`true` 且无密码视为配置错误（blocking）。公开健康探针和静态登录壳保留。迁移的四个端点强制 `gate.is_trusted_local(request)`（遵守 `trust_loopback`）+ 非扩展源 + `X-OBC-Auth: 1`，远程与 `trust_loopback=false` 均返回 `403`。 |
 | 独立推荐进程 | ✅ | 主 API 对原始推荐请求鉴权并检查 CSRF，随后用随机启动凭据向独立进程证明请求已获授权。受管理的进程在 Unix socket 和回环 TCP 上都要求该凭据，外部提供的同名请求头会被替换。密码保存、禁用和撤销立即作用于推荐 API。 |
 | B 站凭据接口特权化 | ✅ | `POST /api/bilibili/auth/import`、`POST /api/bilibili/auth/export`、`DELETE /api/bilibili/auth/session` 无论门禁开关都要求 trusted-local 或已认证会话：门禁关闭时远程调用在中间件返回 `401 auth_setup_required`，杜绝默认部署（0.0.0.0 + 门禁关闭）下局域网零鉴权导出登录 Cookie 接管账号（issue #299）。移动 App 远程使用这三接口前需先开启密码门禁并登录。 |
 | 配置写 / 探测接口特权化 | ✅ | `PUT /api/config`、`POST /api/config/probe-service`、`POST /api/config/discover-models` 同样无论门禁开关都要求 trusted-local 或已认证会话（与 B 站凭据接口共用 `_local_or_authenticated_gate`）。门禁关闭时远程调用在中间件返回 `401 auth_setup_required`，堵住默认部署下篡改 `llm.*.base_url` 劫持 LLM 流量（连带泄露存储的 API Key）与植入 `bilibili.browser_executable` 任意执行（issue #300）；probe / discover 不写盘也会把存储的 Key 发往提交的 base_url，故一并收口。桌面 / 移动 Web 与扩展在门禁关闭时跨设备改设置会被拒，需先开启门禁。 |
@@ -32,17 +32,17 @@
 | 记住登录 | ✅ | `session_ttl_hours=0`（默认）签发无 `exp` token + 超长 cookie `Max-Age`，关浏览器 / 重启后端都不失效。 |
 | HttpOnly cookie 凭据 | ✅ | 默认下发 `obc_session`（`HttpOnly; Path=/; SameSite=Lax`，host-only，`Secure` 仅当对外协议为 HTTPS），同源 fetch / `<img>` / WebSocket 自动携带；前端永不持有 token。 |
 | 跨源 Bearer 逃生通道 | ✅ | 仅当 Origin 命中 `allowed_bearer_origins` 且 `ttl>0`，登录才在 body 返回 token（`sessionStorage`）；同源 / 缺 Origin 一律 cookie-only（后端不变量）。 |
-| CSRF 防护 | ✅ | cookie 鉴权的非安全方法（POST/PUT/PATCH/DELETE）强制 `Origin==Host`（`same_origin()`）+ 头 `X-OBC-Auth: 1`；普通安全方法读取豁免，但十一个 state-changing GET `/next-task` claim routes（B 站 / XHS / 抖音 / YouTube / X / 知乎 / Reddit / Linux.do / V2EX / 微博 / Instagram）与 `/api/recommendations` 在精确路径集合中强制 `X-OBC-Auth`，因为领取会 claim+lock / serve 会 bootstrap 写推荐历史；Bearer / 可信本机豁免；WebSocket 握手按 `same_origin` 校验。`tests/test_api_auth.py` 对「已注册的 claim 路由集合」与 `_CSRF_GET_EXACT` 做集合相等断言，新增来源漏登记会直接失败。 |
+| CSRF 防护 | ✅ | cookie 鉴权的非安全方法（POST/PUT/PATCH/DELETE）强制 `Origin==Host`（`same_origin()`）+ 头 `X-OBC-Auth: 1`；普通安全方法读取豁免，但所有 state-changing GET `/next-task` claim routes、`/api/recommendations` 以及二维码登录轮询 `/api/bilibili/auth/qrcode/poll`、`/api/fish/account/qrcode/poll` 在精确路径集合 `_CSRF_GET_EXACT` 中强制 `X-OBC-Auth`；`POST /api/auth/login` 拒绝 `Origin: null`（沙箱 iframe）；Bearer / 可信本机豁免；WebSocket 握手对 Cookie 会话先做 `same_origin`（CSWSH）校验再验签。`tests/test_api_auth.py` 对「已注册的 claim 路由集合」与 `_CSRF_GET_EXACT` 做集合相等断言，新增来源漏登记会直接失败。 |
 | 撤销纪元 | ✅ | `auth_epoch` 存 SQLite `auth_state` 单行，跨进程事务原子自增、验签实时读。改密 / `--logout-all` / `--rotate-secret` / `POST /api/auth/logout?all=true` 都通过它撤销所有设备。 |
-| 改密即撤销（全通道） | ✅ | `password_fingerprint`（`HMAC(session_secret,"pw:"+明文)` 或 `"ph:"+hash`）在启动 / 重载时比对，变化即 `auth_epoch += 1`；scrypt 随机盐不会造成误撤销，永不过期登录跨重启不被误撤销。 |
+| 改密即撤销（全通道） | ✅ | `password_fingerprint`（`HMAC(session_secret,"pw:"+明文)` 或 `"ph:"+hash`）在启动 / 重载时比对，变化即 `auth_epoch += 1`；scrypt 哈希与校验在 `async` 路由中下沉至 `asyncio.to_thread` 避免阻塞事件循环。 |
 | 登录失败限流 | ✅ | 进程内按真实客户端 IP 计数，15 分钟内失败 ≥5 次锁 15 分钟，`POST /api/auth/login` 返回 429。可信本机不计入。 |
-| WebSocket 门禁 | ✅ | http 中间件不覆盖 ws scope，故 `/api/runtime-stream` 在 `accept()` 前用 `authorize_websocket()` 校验（CSWSH：Origin==Host 或允许的 Bearer origin + token）；连接建立后**每次发送前 + 15s 看门狗**重读 `auth_epoch`，撤销即关闭已建立连接。 |
+| WebSocket 门禁 | ✅ | http 中间件不覆盖 ws scope，故 `/api/runtime-stream` 在 `accept()` 前用 `authorize_websocket()` 校验：当 Token 来自 `obc_session` Cookie 时必须先通过 `same_origin`（CSWSH）校验再放行，跨源仅允许 `allowed_bearer_origins` 或扩展源携带显式 Bearer/query Token；连接建立后**每次发送前 + 15s 看门狗**重读 `auth_epoch`，撤销即关闭已建立连接。 |
 | 撤销 / 损坏 fail-closed | ✅ | 启动指纹 reconcile 失败 → `AuthGate.reconcile_ok=False`，所有非本机 token 鉴权 fail-closed 直至下次成功；`auth_epoch` 行损坏（非整数）→ `get_auth_epoch` 抛错而非视作 0，中间件 fail-closed，避免复活旧 token。 |
 | 秘密不外泄 | ✅ | `session_secret` / `password_hash` 永不经 `GET /api/config` 返回（即便 `reveal_keys=true`）。 |
 | env-managed 写保护 | ✅ | `load_config` 给 env 优先级，故 `save_config` 若把内存 Config 整段 `[api.auth]` 写回，会把 env 值烤成陈旧字面量。**保护下沉到 `save_config`**：凡有 `OPENBILICLAW_API_AUTH_*` 在场，被覆盖字段改用磁盘原值渲染、磁盘无值则省略整行——覆盖启动 secret 生成 / `PUT /api/config` / cookie 同步等所有写路径，而非仅 admin / CLI。 |
 | config.local 遮蔽检测 | ✅ | `config.local.toml` 合并盖在 `config.toml` 之上（local 胜），写 `config.toml` 的改动会被它悄悄盖回。`/api/auth/admin` 在 `_save` 后重载有效合并配置校验改动确已生效，被遮蔽则回滚并 `409 shadowed`；CLI `set-password` 写盘前用 `config_local_auth_keys()` 检测并拒绝。 |
 | 撤销判定（指纹漂移） | ✅ | `revoke_and_set_fingerprint` 在事务内 CAS 比对指纹：除 enabled 开关 / 显式改密的 `force_bump` 外，新指纹 ≠ 已存即 bump，堵住「后台 `set-password` 改盘上 hash → admin 无密码热发布却不撤销」窗口；首次写入（无既存指纹）不 bump。 |
-| 扩展 origin 独立路径 | ✅ | `is_extension_origin()` 识别 `chrome-extension://` / `moz-extension://`，`pick_token()` 和登录端点对扩展 origin 走独立分支，不依赖 `allowed_bearer_origins`。 |
+| 扩展 origin 独立路径 | ✅ | `is_extension_origin()` 识别 `chrome-extension://` / `moz-extension://` / `safari-web-extension://`，`pick_token()` 和登录端点对扩展 origin 走独立分支，不依赖 `allowed_bearer_origins`。 |
 | 设备密钥摘要 | ✅ | `extension_access_keys` 只保存 `key_id:sha256(secret)`；完整高熵密钥只由 CLI 显示一次。总开关 `extension_access_enabled=false` 默认关闭。 |
 | 短会话交换 | ✅ | 限流的 `POST /api/auth/extension-token` 验证设备密钥后签发 `1..168h` 会话；错误不泄露 key ID 是否存在。 |
 | 传输边界 | ✅ | 普通扩展 HTTP 使用 `Authorization: Bearer`，URL 不含 token；仅 WebSocket 和图片代理允许扩展 Origin 携带短会话 query token。popup saved/config 请求的单个 Abort deadline 覆盖初次短会话交换、401 强制换票与受保护请求，认证 fetch 接收同一 AbortSignal。 |

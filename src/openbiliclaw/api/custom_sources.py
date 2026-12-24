@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +17,7 @@ from openbiliclaw.sources.workflow_executors import BrowserWorkflowExecutionErro
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from openbiliclaw.sources.workflow_service import WorkflowService
 
@@ -72,7 +72,6 @@ def create_custom_sources_router(
     database_factory: Callable[[], Any] | None = None,
 ) -> APIRouter:
     """Share live runtime dependencies; takeover handles stay inside this API worker."""
-    router = APIRouter(prefix="/api/custom-sources")
     sessions: dict[str, Any] = {}
     expiry: dict[str, asyncio.Task[None]] = {}
     admission = asyncio.Lock()
@@ -83,7 +82,6 @@ def create_custom_sources_router(
     alert_relay_task: asyncio.Task[None] | None = None
     alert_relay_start_lock = asyncio.Lock()
 
-    @router.on_event("startup")
     async def start_alert_relay() -> None:
         nonlocal alert_relay_task
         if event_publisher is None:
@@ -137,7 +135,6 @@ def create_custom_sources_router(
                 prepare_ego_runtime(manager), name="ego_deployment_prepare"
             )
 
-    @router.on_event("startup")
     async def prepare_deployed_ego() -> None:
         # Only actual desktop/CLI server entry points opt in. Constructing an
         # app for inspection, an embedded consumer or a worker never installs.
@@ -165,6 +162,42 @@ def create_custom_sources_router(
                 setup_state="failed", detail=f"Ego Lite 准备失败：{type(exc).__name__}"
             )
             logger.warning("Managed Ego Lite preparation could not start (%s)", type(exc).__name__)
+
+    async def close(draft_id: str) -> None:
+        timer = expiry.pop(draft_id, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+        session = sessions.pop(draft_id, None)
+        if session is not None:
+            await session.close()
+
+    async def shutdown() -> None:
+        if alert_relay_task is not None:
+            alert_relay_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await alert_relay_task
+        if ego_prepare_task is not None and not ego_prepare_task.done():
+            ego_prepare_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await ego_prepare_task
+        if install_task is not None and not install_task.done():
+            install_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await install_task
+        async with admission:
+            for draft_id in list(sessions):
+                await close(draft_id)
+
+    @asynccontextmanager
+    async def _router_lifespan(_app: Any) -> AsyncIterator[None]:
+        await start_alert_relay()
+        await prepare_deployed_ego()
+        try:
+            yield
+        finally:
+            await shutdown()
+
+    router = APIRouter(prefix="/api/custom-sources", lifespan=_router_lifespan)
 
     @router.post("/executors/ego/prepare", status_code=202)
     async def prepare_ego() -> dict[str, Any]:
@@ -224,17 +257,10 @@ def create_custom_sources_router(
             install_task = asyncio.create_task(install_runtime())
         return dict(installation)
 
-    async def close(draft_id: str) -> None:
-        timer = expiry.pop(draft_id, None)
-        if timer is not None and timer is not asyncio.current_task():
-            timer.cancel()
-        session = sessions.pop(draft_id, None)
-        if session is not None:
-            await session.close()
-
     async def expire(draft_id: str) -> None:
         await asyncio.sleep(15 * 60)
-        await close(draft_id)
+        async with admission:
+            await close(draft_id)
 
     def service() -> WorkflowService:
         return service_factory()
@@ -430,23 +456,6 @@ def create_custom_sources_router(
                 # Re-login resumes the already approved workflow and source policy.
                 manager.store.publish(draft_id, draft["source_id"])
             return public_draft(draft)
-
-    @router.on_event("shutdown")
-    async def shutdown() -> None:
-        if alert_relay_task is not None:
-            alert_relay_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await alert_relay_task
-        if ego_prepare_task is not None and not ego_prepare_task.done():
-            ego_prepare_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await ego_prepare_task
-        if install_task is not None and not install_task.done():
-            install_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await install_task
-        for draft_id in list(sessions):
-            await close(draft_id)
 
     return router
 
