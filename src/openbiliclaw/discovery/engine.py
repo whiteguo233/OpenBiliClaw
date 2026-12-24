@@ -2751,7 +2751,7 @@ class ContentDiscoveryEngine:
         semantic_batch = SemanticFilterBatch()
         batch_calibration = eval_scorer in {"shadow", "learned"} or prefilter_mode == "shadow"
         if semantic_active and semantic_filter is not None:
-            semantic_calibration = batch_calibration or semantic_filter.mode == "shadow"
+            batch_calibration = batch_calibration or semantic_filter.mode == "shadow"
             # Freeze BEFORE either model rejection. Per-item review flags stay
             # scoped to those candidates instead of disabling enforcement for
             # the entire batch.
@@ -2759,7 +2759,7 @@ class ContentDiscoveryEngine:
                 eval_contents,
                 profile,
                 source_context=source_context,
-                calibration=semantic_calibration,
+                calibration=batch_calibration,
             )
         if (
             eval_scorer in {"shadow", "learned"} or batch_calibration
@@ -2807,6 +2807,14 @@ class ContentDiscoveryEngine:
                     len(uncached_indices),
                 )
             elif prefilter_mode == "enforce":
+                # Candidates explicitly re-queued for full semantic-filter review
+                # must never be dropped by the embedding prefilter before the LLM.
+                prefiltered_scores = {
+                    local_index: prefilter_score
+                    for local_index, prefilter_score in prefiltered_scores.items()
+                    if not prefilter_contents[local_index].semantic_filter_review
+                }
+                would_filter_count = len(prefiltered_scores)
                 if (
                     len(prefilter_contents) > 1
                     and would_filter_count / len(prefilter_contents) > 0.5

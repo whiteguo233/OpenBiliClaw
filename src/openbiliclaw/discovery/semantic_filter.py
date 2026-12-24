@@ -373,7 +373,6 @@ class JevSemanticFilter:
             "CREATE INDEX IF NOT EXISTS idx_discovery_semantic_filter_audit_created_at "
             "ON discovery_semantic_filter_audit(created_at DESC, decision_id DESC)"
         )
-        self._audit_schema_ready_db_id = db_id
 
     def _record(self, decisions: Sequence[SemanticFilterDecision]) -> bool:
         database = self.database
@@ -425,6 +424,7 @@ class JevSemanticFilter:
 
         try:
             self._run_audit_write(database, _write)
+            self._audit_schema_ready_db_id = db_id
             return True
         except Exception:
             logger.warning("Semantic filter audit unavailable; retaining complete candidate wave")

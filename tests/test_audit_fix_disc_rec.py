@@ -398,6 +398,171 @@ async def test_semantic_filter_review_flag_scoped_per_item_and_audit_off_loop(
     db.close()
 
 
+@pytest.mark.asyncio
+async def test_semantic_filter_shadow_downgrades_prefilter_and_review_bypasses_prefilter(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "sem_prefilter_interact.db")
+    db.initialize()
+
+    class _FakeEmbedding:
+        async def embed(self, text: str) -> list[float]:
+            if "Offtopic" in text or "LowSim" in text:
+                return [0.0, 1.0]
+            return [1.0, 0.0]
+
+    class _ScoringLLM:
+        def __init__(self) -> None:
+            self.seen_inputs: list[str] = []
+
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            user_input = str(kwargs.get("user_input", ""))
+            self.seen_inputs.append(user_input)
+            parsed_ids = ["0", "1", "2"]
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {
+                            "id": idx,
+                            "score": 0.75,
+                            "reason": "ok",
+                            "topic_group": "tech",
+                            "style_key": "deep_dive",
+                        }
+                        for idx in parsed_ids
+                    ]
+                )
+            )
+
+    # 1a) semantic_filter.mode="shadow" must downgrade eval_prefilter_mode="enforce"
+    #     to "shadow" so every candidate reaches LLM for complete shadow labels.
+    shadow_sf = JevSemanticFilter(
+        SemanticFilterConfig(mode="shadow", refusal_threshold=0.8),
+        _AlwaysRefuseProvider(score=0.95),
+        model="jev-1.13.0",
+        database=db,
+    )
+    llm_shadow = _ScoringLLM()
+    engine_shadow = ContentDiscoveryEngine(
+        llm_service=llm_shadow,  # type: ignore[arg-type]
+        database=db,
+        embedding_service=_FakeEmbedding(),  # type: ignore[arg-type]
+        semantic_filter=shadow_sf,
+        eval_prefilter_mode="enforce",
+    )
+    items_shadow = [
+        DiscoveredContent(
+            bvid="BVSH1", content_id="BVSH1", title="Match Rust", source_strategy="search"
+        ),
+        DiscoveredContent(
+            bvid="BVSH2", content_id="BVSH2", title="Offtopic A", source_strategy="search"
+        ),
+        DiscoveredContent(
+            bvid="BVSH3", content_id="BVSH3", title="Match Rust 2", source_strategy="search"
+        ),
+    ]
+    await engine_shadow.evaluate_content_batch(items_shadow, _profile())
+    assert len(llm_shadow.seen_inputs) == 1
+    assert "Offtopic A" in llm_shadow.seen_inputs[0]
+
+    # 1b) In eval_prefilter_mode="enforce", a candidate with semantic_filter_review=True
+    #     (e.g. re-queued for full review) bypasses embedding prefilter even with
+    #     0 similarity, while a normal low-similarity item is still filtered out.
+    llm_enforce = _ScoringLLM()
+    engine_enforce = ContentDiscoveryEngine(
+        llm_service=llm_enforce,  # type: ignore[arg-type]
+        database=db,
+        embedding_service=_FakeEmbedding(),  # type: ignore[arg-type]
+        semantic_filter=None,
+        eval_prefilter_mode="enforce",
+    )
+    items_enforce = [
+        DiscoveredContent(
+            bvid="BVEN1",
+            content_id="BVEN1",
+            title="Match Rust",
+            source_strategy="search",
+        ),
+        DiscoveredContent(
+            bvid="BVEN2",
+            content_id="BVEN2",
+            title="Reviewed LowSim",
+            source_strategy="search",
+            semantic_filter_review=True,
+        ),
+        DiscoveredContent(
+            bvid="BVEN3",
+            content_id="BVEN3",
+            title="Normal LowSim",
+            source_strategy="search",
+        ),
+    ]
+    await engine_enforce.evaluate_content_batch(items_enforce, _profile())
+    assert len(llm_enforce.seen_inputs) == 1
+    assert "Reviewed LowSim" in llm_enforce.seen_inputs[0]
+    assert "Normal LowSim" not in llm_enforce.seen_inputs[0]
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_semantic_filter_audit_retry_recreates_table_after_first_attempt_rollback(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db = Database(tmp_path / "sem_rollback_retry.db")
+    db.initialize()
+    sf = JevSemanticFilter(
+        SemanticFilterConfig(mode="shadow", refusal_threshold=0.8),
+        _AlwaysRefuseProvider(score=0.2),
+        model="jev-1.13.0",
+        database=db,
+    )
+
+    real_open = db.open_connection
+    attempt_counter = {"n": 0}
+
+    class _FlakyConnWrapper:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
+
+        @property
+        def in_transaction(self) -> bool:
+            return self._inner.in_transaction
+
+        def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+            return self._inner.execute(sql, params)
+
+        def executemany(self, sql: str, seq: Any) -> sqlite3.Cursor:
+            attempt_counter["n"] += 1
+            if attempt_counter["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.executemany(sql, seq)
+
+        def commit(self) -> None:
+            self._inner.commit()
+
+        def rollback(self) -> None:
+            self._inner.rollback()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    db.open_connection = lambda: _FlakyConnWrapper(real_open())  # type: ignore[method-assign,assignment]
+    batch = await sf.evaluate(
+        [DiscoveredContent(bvid="BVRETRY1", content_id="BVRETRY1", title="Retry test")],
+        _profile(),
+    )
+    assert attempt_counter["n"] == 2
+    assert batch.persisted is True
+    assert sf._audit_schema_ready_db_id == id(db)
+    count = (
+        real_open().execute("SELECT COUNT(*) FROM discovery_semantic_filter_audit").fetchone()[0]
+    )
+    assert count == 1
+    db.close()
+
+
 # ---------------------------------------------------------------------------
 # 3. Discovery jev_evaluator.py
 # ---------------------------------------------------------------------------
