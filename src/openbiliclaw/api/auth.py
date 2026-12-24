@@ -15,6 +15,7 @@ import contextlib
 import logging
 import os
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -67,6 +68,7 @@ _CSRF_GET_EXACT = frozenset(
     }
 )
 _CSRF_GET_PREFIXES = ("/api/chat/turns/",)  # GET /api/chat/turns/{id} resumes a pending turn
+_LOGIN_HASH_SLOTS = threading.BoundedSemaphore(4)
 _NEVER_EXPIRE_MAX_AGE = 10 * 365 * 24 * 3600  # ~10 years for "remember login"
 
 
@@ -93,29 +95,63 @@ class _RateLimiter:
         self._lockout = lockout
         self._failures: dict[str, list[float]] = {}
         self._locked_until: dict[str, float] = {}
+        self._inflight: dict[str, int] = {}
+        self._lock = threading.RLock()
 
     def is_locked(self, key: str, *, now: float | None = None) -> bool:
-        moment = time.time() if now is None else now
-        until = self._locked_until.get(key)
-        if until is None:
-            return False
-        if moment >= until:
-            self._locked_until.pop(key, None)
-            self._failures.pop(key, None)
-            return False
-        return True
+        with self._lock:
+            moment = time.time() if now is None else now
+            until = self._locked_until.get(key)
+            if until is None:
+                return False
+            if moment >= until:
+                self._locked_until.pop(key, None)
+                self._failures.pop(key, None)
+                return False
+            return True
+
+    def try_begin(self, key: str) -> bool:
+        """Reserve one attempt before yielding to expensive verification."""
+        with self._lock:
+            moment = time.time()
+            if self.is_locked(key, now=moment):
+                return False
+            events = [t for t in self._failures.get(key, []) if moment - t < self._window]
+            if events:
+                self._failures[key] = events
+            else:
+                self._failures.pop(key, None)
+            pending = self._inflight.get(key, 0)
+            if len(events) + pending >= self._max:
+                return False
+            self._inflight[key] = pending + 1
+            return True
+
+    def finish(self, key: str, *, success: bool | None) -> None:
+        with self._lock:
+            pending = self._inflight.get(key, 0)
+            if pending > 1:
+                self._inflight[key] = pending - 1
+            else:
+                self._inflight.pop(key, None)
+            if success is True:
+                self.reset(key)
+            elif success is False:
+                self.record_failure(key)
 
     def record_failure(self, key: str, *, now: float | None = None) -> None:
-        moment = time.time() if now is None else now
-        events = [t for t in self._failures.get(key, []) if moment - t < self._window]
-        events.append(moment)
-        self._failures[key] = events
-        if len(events) >= self._max:
-            self._locked_until[key] = moment + self._lockout
+        with self._lock:
+            moment = time.time() if now is None else now
+            events = [t for t in self._failures.get(key, []) if moment - t < self._window]
+            events.append(moment)
+            self._failures[key] = events
+            if len(events) >= self._max:
+                self._locked_until[key] = moment + self._lockout
 
     def reset(self, key: str) -> None:
-        self._failures.pop(key, None)
-        self._locked_until.pop(key, None)
+        with self._lock:
+            self._failures.pop(key, None)
+            self._locked_until.pop(key, None)
 
 
 class AuthGate:
@@ -569,8 +605,11 @@ def register_auth_routes(app: FastAPI, get_gate: GateGetter) -> None:
         except Exception:
             body = {}
         key = str(body.get("key", "")) if isinstance(body, dict) else ""
-        if not auth_core.verify_extension_access_key(key, gate.auth.extension_access_keys):
-            gate.rate.record_failure(rate_key)
+        if not gate.rate.try_begin(rate_key):
+            return JSONResponse({"error": "locked"}, status_code=429)
+        verified = auth_core.verify_extension_access_key(key, gate.auth.extension_access_keys)
+        gate.rate.finish(rate_key, success=verified)
+        if not verified:
             return JSONResponse({"error": "invalid_device_key"}, status_code=401)
 
         try:
@@ -602,13 +641,29 @@ def register_auth_routes(app: FastAPI, get_gate: GateGetter) -> None:
         except Exception:
             body = {}
         password = str(body.get("password", "")) if isinstance(body, dict) else ""
-        password_ok = bool(gate.auth.password_hash) and await asyncio.to_thread(
-            auth_core.verify_password, password, gate.auth.password_hash
-        )
+        if not gate.rate.try_begin(rate_key):
+            return JSONResponse({"ok": False, "error": "locked"}, status_code=429)
+        if not _LOGIN_HASH_SLOTS.acquire(blocking=False):
+            gate.rate.finish(rate_key, success=None)
+            return JSONResponse({"ok": False, "error": "busy"}, status_code=429)
+
+        async def verify_attempt() -> bool:
+            password_ok: bool | None = None
+            try:
+                password_ok = bool(gate.auth.password_hash) and await asyncio.to_thread(
+                    auth_core.verify_password, password, gate.auth.password_hash
+                )
+                return password_ok
+            finally:
+                gate.rate.finish(rate_key, success=password_ok)
+                _LOGIN_HASH_SLOTS.release()
+
+        # A disconnected client must not release its slot while scrypt still
+        # runs on a worker thread. Shield the entire admission lifetime.
+        attempt = asyncio.create_task(verify_attempt())
+        password_ok = await asyncio.shield(attempt)
         if not password_ok:
-            gate.rate.record_failure(rate_key)
             return JSONResponse({"ok": False}, status_code=401)
-        gate.rate.reset(rate_key)
 
         try:
             epoch = gate.current_epoch()

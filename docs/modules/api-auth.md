@@ -35,7 +35,7 @@
 | CSRF 防护 | ✅ | cookie 鉴权的非安全方法（POST/PUT/PATCH/DELETE）强制 `Origin==Host`（`same_origin()`）+ 头 `X-OBC-Auth: 1`；普通安全方法读取豁免，但所有 state-changing GET `/next-task` claim routes、`/api/recommendations` 以及二维码登录轮询 `/api/bilibili/auth/qrcode/poll`、`/api/fish/account/qrcode/poll` 在精确路径集合 `_CSRF_GET_EXACT` 中强制 `X-OBC-Auth`；`POST /api/auth/login` 拒绝 `Origin: null`（沙箱 iframe）；Bearer / 可信本机豁免；WebSocket 握手对 Cookie 会话先做 `same_origin`（CSWSH）校验再验签。`tests/test_api_auth.py` 对「已注册的 claim 路由集合」与 `_CSRF_GET_EXACT` 做集合相等断言，新增来源漏登记会直接失败。 |
 | 撤销纪元 | ✅ | `auth_epoch` 存 SQLite `auth_state` 单行，跨进程事务原子自增、验签实时读。改密 / `--logout-all` / `--rotate-secret` / `POST /api/auth/logout?all=true` 都通过它撤销所有设备。 |
 | 改密即撤销（全通道） | ✅ | `password_fingerprint`（`HMAC(session_secret,"pw:"+明文)` 或 `"ph:"+hash`）在启动 / 重载时比对，变化即 `auth_epoch += 1`；scrypt 哈希与校验在 `async` 路由中下沉至 `asyncio.to_thread` 避免阻塞事件循环。 |
-| 登录失败限流 | ✅ | 进程内按真实客户端 IP 计数，15 分钟内失败 ≥5 次锁 15 分钟，`POST /api/auth/login` 返回 429。可信本机不计入。 |
+| 登录失败限流 | ✅ | 进程内按真实客户端 IP 计数，15 分钟内失败 ≥5 次锁 15 分钟；密码校验前预占每 IP 的剩余尝试额度（失败与在途合计最多 5），进程内最多 4 个 scrypt 校验。超限/忙返回 429，客户端断连不提前释放仍在执行的校验资源；可信本机 API bypass 和扩展权限语义不变。 |
 | WebSocket 门禁 | ✅ | http 中间件不覆盖 ws scope，故 `/api/runtime-stream` 在 `accept()` 前用 `authorize_websocket()` 校验：当 Token 来自 `obc_session` Cookie 时必须先通过 `same_origin`（CSWSH）校验再放行，跨源仅允许 `allowed_bearer_origins` 或扩展源携带显式 Bearer/query Token；连接建立后**每次发送前 + 15s 看门狗**重读 `auth_epoch`，撤销即关闭已建立连接。 |
 | 撤销 / 损坏 fail-closed | ✅ | 启动指纹 reconcile 失败 → `AuthGate.reconcile_ok=False`，所有非本机 token 鉴权 fail-closed 直至下次成功；`auth_epoch` 行损坏（非整数）→ `get_auth_epoch` 抛错而非视作 0，中间件 fail-closed，避免复活旧 token。 |
 | 秘密不外泄 | ✅ | `session_secret` / `password_hash` 永不经 `GET /api/config` 返回（即便 `reveal_keys=true`）。 |

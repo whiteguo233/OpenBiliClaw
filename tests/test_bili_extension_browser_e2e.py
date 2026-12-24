@@ -414,9 +414,29 @@ def _cleanup_bili_cooldown() -> None:
 
 
 @pytest.mark.integration
-def test_bili_extension_search_producer_to_rendered_dom_result(tmp_path: Path) -> None:
+@pytest.mark.parametrize("recover_after_restart", [False, True])
+def test_bili_extension_search_producer_to_rendered_dom_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recover_after_restart: bool
+) -> None:
     database = Database(tmp_path / "bili-extension-e2e.db")
     database.initialize()
+    # Fault injection is strictly local: the browser still performs the real
+    # anonymous upstream search, while candidate projection is withheld.
+    projection_blocked = threading.Event()
+    projection_failed = threading.Event()
+    if recover_after_restart:
+        import sqlite3
+
+        projection_blocked.set()
+        original_enqueue = database.enqueue_discovery_candidates
+
+        def controlled_projection(*args: Any, **kwargs: Any) -> int:
+            if projection_blocked.is_set():
+                projection_failed.set()
+                raise sqlite3.OperationalError("E2E injected candidate projection outage")
+            return original_enqueue(*args, **kwargs)
+
+        monkeypatch.setattr(database, "enqueue_discovery_candidates", controlled_projection)
     server, ctx = _start_backend(database)
     browser: _PlaywrightExtensionHandle | None = None
     bili_client = BilibiliAPIClient()
@@ -456,12 +476,30 @@ def test_bili_extension_search_producer_to_rendered_dom_result(tmp_path: Path) -
         assert row is not None
         task_id = str(row["id"])
 
+        if recover_after_restart:
+            assert projection_failed.wait(75), "browser never submitted its captured receipt"
+            receipt = _task_row(database, task_id)
+            assert receipt["status"] == "in_progress"
+            from openbiliclaw.sources.task_result_protocol import staged_terminal_status
+
+            assert staged_terminal_status(receipt["result_json"]) == "ok"
+            canonical = json.loads(str(receipt["result_json"]))["videos"]
+            assert canonical
+            browser.close()
+            browser = None
+            projection_blocked.clear()
+            browser = _start_playwright_extension(host=host, port=int(raw_port))
+            _wait_for_presence(ctx)
+            asyncio.run(kick())
+            print("restarted real extension; persisted staged receipt replayed without rescraping")
         final_row = _wait_for_task_completed(database, task_id)
         assert final_row["status"] == "completed", final_row
         payload = json.loads(str(final_row["result_json"]))
         videos = payload.get("videos")
         assert isinstance(videos, list)
         assert videos, payload
+        if recover_after_restart:
+            assert videos == canonical
         assert str(videos[0].get("bvid", "")).startswith("BV")
         assert str(videos[0].get("title", "")).strip()
         print(f"completed task={task_id} videos={len(videos)} first={videos[0]}")

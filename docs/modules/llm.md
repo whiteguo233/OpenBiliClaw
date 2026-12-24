@@ -771,7 +771,7 @@ fixed A1/A2/A、weighted B，并用同一 input digest 的完整历史 F 作为 
 
 执行点仍是 `LLMConcurrencyGate.slot()`：后台分支在 `_admit_background_call()` **之前**调用 `_reserve_daily_budget()`，因此被金额拒绝的请求不会顺带烧掉一次次数额度；交互分支只在 `stop` 模式下检查。预留写入共享 SQLite `background_llm_budget_reservations`（30 分钟 TTL），跨进程/热重载可见；`0` 或负数关闭 cap，`daily_budget_reserve_cny=0` 关闭预留但仍按已花金额拦截。
 
-`DailySpendLedger`（`llm/budget.py`）用 `local_day_window()`（`local_day.py`）把本地零点换算成 UTC 文本区间，查询落在 `idx_llm_usage_timestamp` 上，而不是无法走索引的 `date(timestamp,'localtime')`。读失败一律 fail-open 返回 0（新库、表未建、锁冲突都不能把估算变成全站 LLM 停机）；超限事件 `event_type='budget_exceeded'` 每天最多一条，`BEGIN IMMEDIATE` 内先查后插，跨进程不会重复。`ContinuousRefreshController._llm_budget_allowed()` 同时叠加 `_call_budget_allowed()` 与 `_daily_budget_allowed()`，在环路入口友好暂停并打 WARNING。
+`DailySpendLedger`（`llm/budget.py`）用 `local_day_window()`（`local_day.py`）把本地零点换算成 UTC 文本区间，查询落在 `idx_llm_usage_timestamp` 上，而不是无法走索引的 `date(timestamp,'localtime')`。读失败时仅展示未知估算；准入执行严格读与原子共享预留，pause/stop 所约束的可能收费/未知成本调用 fail-closed，不回退独立进程计数。明确全链仅内置签名免费实例或直接 sponsored 执行可在账本故障时继续（正常账本仍遵守预算策略）；含 BYOK fallback 的链视作可能收费；免费豁免在实际 registry dispatch 上再次 fence，避免在途请求遇到热切换后进入付费 adapter。warn 仅提醒。在途预留保持原 ledger 句柄，关闭预算/切换配置后仍能释放原预留。超限事件 `event_type='budget_exceeded'` 每天最多一条，`BEGIN IMMEDIATE` 内先查后插，跨进程不会重复。`ContinuousRefreshController._llm_budget_allowed()` 同时叠加 `_call_budget_allowed()` 与 `_daily_budget_allowed()`，在环路入口友好暂停并打 WARNING。
 
 金额来自静态价目表，因此有两个配套：
 
@@ -782,7 +782,7 @@ fixed A1/A2/A、weighted B，并用同一 input digest 的完整历史 F 作为 
 
 超调说明：准入检查的是**已发生花费 + 在途预留**；`scheduler.daily_budget_reserve_cny` 的 per-call 预留放在共享 SQLite `background_llm_budget_reservations`（30 分钟 TTL），并发/跨进程请求不再同时读到同一份余额。但预留是固定 worst-case，不是按本次 prompt 估算：并发 N 个请求各自可能超出自己的预留，极端情况下总超调可超过一个单次调用成本（长推理单次可达 ¥0.1–0.5 量级）。要做精确预扣需要预估 prompt token，收益不足以抵消误判，仍不实现。Embedding 请求不经过该 gate、也不写 `llm_usage`，因此每日上限目前只覆盖聊天 / 评估 / 生成类调用；embedding 费用仍在 `openbiliclaw cost` 之外。
 
-`status_payload()` / `/api/runtime-status` 暴露 `llm_daily_budget_cny`、`llm_daily_budget_on_exceed`、`llm_today_cost_cny`、`llm_daily_budget_state`（`disabled|ok|exceeded`）与 `llm_daily_budget_day`；桌面设置页与插件设置页各有一行“今日已花 / 上限”。
+`status_payload()` / `/api/runtime-status` 暴露 `llm_daily_budget_cny`、`llm_daily_budget_on_exceed`、`llm_today_cost_cny`、`llm_daily_budget_state`（`disabled|ok|exceeded|unavailable`）与 `llm_daily_budget_day`；桌面设置页与插件设置页各有一行“今日已花 / 上限”。
 
 #### 价格目录：按 provider / 模型 / 时刻解析（issue #353 后续）
 

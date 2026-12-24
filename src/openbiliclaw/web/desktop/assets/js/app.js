@@ -9715,6 +9715,12 @@ ${cardFeedbackBarHtml()}`;
       }
       const exceeded = runtime?.llm_daily_budget_state === "exceeded";
       const mode = runtime?.llm_daily_budget_on_exceed || "pause";
+      if (runtime?.llm_daily_budget_state === "unavailable") {
+        const action = mode === "warn" ? "仅提醒，继续调用" : mode === "stop" ? "暂停可能产生费用的调用" : "暂停可能产生费用的后台调用";
+        el.textContent = `今日费用账本暂不可用（上限 ¥${limit.toFixed(2)}），${action}。请修复本地数据库后重试。`;
+        el.classList.toggle("is-error", mode !== "warn");
+        return;
+      }
       const modeText = mode === "stop" ? "已停止全部 LLM 调用" : mode === "warn" ? "仅提醒，继续调用" : "已暂停自动补货/画像等后台调用";
       el.textContent = exceeded
         ? `今日（${day}）已花 ¥${spent.toFixed(4)} / 上限 ¥${limit.toFixed(2)}：${modeText}。调高上限或等本地零点重置。`

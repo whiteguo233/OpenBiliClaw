@@ -287,6 +287,18 @@ descriptor、CLI（适用时）、capability manifest、幂等测试和集成文
 
 ## 3. 系统架构
 
+B 站扩展 fallback 的任务数据流（主层级及候选 evaluator 不变）：
+
+```text
+Extension claim → opaque lease ID → SQLite canonical receipt
+                                      ↓ replay on failure
+                              idempotent candidate projection
+                                      ↓
+                              atomic task + keyword terminal
+```
+
+付费/未知成本的预算准入仍使用共享 SQLite 账本；pause/stop 在账本故障时拒绝受约束调用，不扩散到已确认的纯免费路径。
+
 免费服务预置为普通 LLM 实例与独立 Embedding Provider，使用现有调用链与选择入口。图片能力可选，BGE-M3 仅生成文本向量；受保护传输封装在 adapter 内。
 
 ```text

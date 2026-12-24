@@ -119,7 +119,8 @@ def test_bili_next_task_returns_pending_task_payload(
 
     assert response.status_code == 200
     body = response.json()
-    assert body["id"] == task_id
+    assert body["id"].split("~")[0] == task_id
+    assert body["id"].split("~")[1]
     assert body["type"] == "search"
     assert body["query"] == "机械键盘"
     assert body["limit"] == 10
@@ -149,10 +150,12 @@ def test_bili_task_result_enqueues_videos_into_discovery_candidates(
 
     monkeypatch.setattr("asyncio.create_task", _capture_task)
 
+    claimed_id = client.get("/api/sources/bili/next-task").json()["id"]
+    assert claimed_id.startswith(task_id + "~")
     response = client.post(
         "/api/sources/bili/task-result",
         json={
-            "task_id": task_id,
+            "task_id": claimed_id,
             "status": "ok",
             "videos": [
                 {
@@ -223,9 +226,11 @@ def test_bili_task_result_marks_keyword_used_on_terminal_ok(
         {"query": "机械键盘", "source_keyword_id": int(claimed["id"])},
     )
 
+    claimed_id = client.get("/api/sources/bili/next-task").json()["id"]
+    assert claimed_id.startswith(task_id + "~")
     response = client.post(
         "/api/sources/bili/task-result",
-        json={"task_id": task_id, "status": "ok", "videos": []},
+        json={"task_id": claimed_id, "status": "ok", "videos": []},
     )
 
     assert response.status_code == 200
@@ -249,10 +254,12 @@ def test_bili_recent_task_result_preserves_lane_provenance(
         },
     )
 
+    claimed_id = client.get("/api/sources/bili/next-task").json()["id"]
+    assert claimed_id.startswith(task_id + "~")
     response = client.post(
         "/api/sources/bili/task-result",
         json={
-            "task_id": task_id,
+            "task_id": claimed_id,
             "status": "ok",
             "videos": [{"bvid": "BVRECENT", "title": "刚刚发布"}],
         },
@@ -280,10 +287,12 @@ def test_bili_task_result_marks_failed_and_keyword_failed(
         {"query": "机械键盘", "source_keyword_id": int(claimed["id"])},
     )
 
+    claimed_id = client.get("/api/sources/bili/next-task").json()["id"]
+    assert claimed_id.startswith(task_id + "~")
     response = client.post(
         "/api/sources/bili/task-result",
         json={
-            "task_id": task_id,
+            "task_id": claimed_id,
             "status": "failed",
             "error": "search_page_failed",
             "debug": {"stage": "dom"},
@@ -314,3 +323,226 @@ def test_bili_kick_broadcasts_task_available(
     assert response.status_code == 200
     assert response.json() == {"ok": True}
     assert hub.events == [{"type": "bili_task_available", "source": "task_kick"}]
+
+
+@pytest.mark.parametrize("status", ["partial", "ok"])
+def test_bili_result_replays_after_projection_failure(bili_task_client, monkeypatch, status):
+    import sqlite3
+
+    client, db, _runtime, _hub = bili_task_client
+    task_id = _enqueue_bili_search_task(db)
+    wire_id = client.get("/api/sources/bili/next-task").json()["id"]
+    original = db.enqueue_discovery_candidates
+
+    def fail_write(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic projection failure")
+
+    monkeypatch.setattr(db, "enqueue_discovery_candidates", fail_write)
+    payload = {
+        "task_id": wire_id,
+        "status": status,
+        "videos": [{"bvid": "BVREPLAY", "title": "test recovery"}],
+    }
+    with pytest.raises(sqlite3.OperationalError):
+        client.post("/api/sources/bili/task-result", json=payload)
+    assert (
+        db.conn.execute("SELECT status FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[0]
+        == "in_progress"
+    )
+    monkeypatch.setattr(db, "enqueue_discovery_candidates", original)
+    assert client.post("/api/sources/bili/task-result", json=payload).json()["enqueued"] == 1
+    assert client.post("/api/sources/bili/task-result", json=payload).json()["enqueued"] == 0
+    assert (
+        db.conn.execute(
+            "SELECT COUNT(*) FROM discovery_candidates WHERE candidate_key='bilibili:BVREPLAY'"
+        ).fetchone()[0]
+        == 1
+    )
+    final = dict(payload, status="ok", videos=[])
+    assert client.post("/api/sources/bili/task-result", json=final).status_code == 200
+    assert (
+        db.conn.execute("SELECT status FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[0]
+        == "completed"
+    )
+
+
+def test_bili_staged_final_recovered_without_browser_rescrape(bili_task_client, monkeypatch):
+    import sqlite3
+
+    client, db, _runtime, _hub = bili_task_client
+    task_id = _enqueue_bili_search_task(db)
+    wire_id = client.get("/api/sources/bili/next-task").json()["id"]
+    original = db.enqueue_discovery_candidates
+
+    def fail_write(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic projection failure")
+
+    monkeypatch.setattr(db, "enqueue_discovery_candidates", fail_write)
+    with pytest.raises(sqlite3.OperationalError):
+        client.post(
+            "/api/sources/bili/task-result",
+            json={
+                "task_id": wire_id,
+                "status": "ok",
+                "videos": [{"bvid": "BVRECOVER", "title": "recover"}],
+            },
+        )
+    monkeypatch.setattr(db, "enqueue_discovery_candidates", original)
+    assert (
+        db.conn.execute("SELECT claimed_at FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[0]
+        is None
+    )
+    # The next poll replays locally and does not open another search tab.
+    assert client.get("/api/sources/bili/next-task").status_code == 204
+    assert (
+        db.conn.execute("SELECT status FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[0]
+        == "completed"
+    )
+    assert (
+        db.conn.execute(
+            "SELECT COUNT(*) FROM discovery_candidates WHERE candidate_key='bilibili:BVRECOVER'"
+        ).fetchone()[0]
+        == 1
+    )
+
+
+@pytest.mark.parametrize("stale_status", ["partial", "ok", "failed"])
+def test_bili_reclaim_fences_all_stale_callbacks(bili_task_client, stale_status):
+    client, db, _runtime, _hub = bili_task_client
+    task_id = _enqueue_bili_search_task(db)
+    first_id = client.get("/api/sources/bili/next-task").json()["id"]
+    db.conn.execute("UPDATE bili_tasks SET claimed_at='2000-01-01 00:00:00' WHERE id=?", (task_id,))
+    db.conn.commit()
+    current_id = client.get("/api/sources/bili/next-task").json()["id"]
+    assert first_id != current_id
+    stale = client.post(
+        "/api/sources/bili/task-result",
+        json={
+            "task_id": first_id,
+            "status": stale_status,
+            "videos": [{"bvid": "BVOLD", "title": "stale"}],
+        },
+    )
+    assert stale.status_code == 409
+    assert (
+        client.post(
+            "/api/sources/bili/task-result",
+            json={
+                "task_id": task_id,
+                "status": "ok",
+                "videos": [{"bvid": "BVOLD", "title": "unfenced"}],
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/sources/bili/task-result",
+            json={
+                "task_id": current_id,
+                "status": "ok",
+                "videos": [{"bvid": "BVNEW", "title": "new"}],
+            },
+        ).json()["enqueued"]
+        == 1
+    )
+    assert (
+        db.conn.execute("SELECT status FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[0]
+        == "completed"
+    )
+    assert (
+        db.conn.execute(
+            "SELECT COUNT(*) FROM discovery_candidates WHERE candidate_key='bilibili:BVOLD'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_bili_upgrade_reclaims_unfenced_inflight_tasks(bili_task_client):
+    client, db, _runtime, _hub = bili_task_client
+    task_id = _enqueue_bili_search_task(db)
+    db.conn.execute(
+        "UPDATE bili_tasks SET status='in_progress',claimed_at=CURRENT_TIMESTAMP WHERE id=?",
+        (task_id,),
+    )
+    db.conn.commit()
+    wire_id = client.get("/api/sources/bili/next-task").json()["id"]
+    assert wire_id.startswith(task_id + "~")
+    assert (
+        client.post(
+            "/api/sources/bili/task-result", json={"task_id": task_id, "status": "failed"}
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/sources/bili/task-result", json={"task_id": wire_id, "status": "empty"}
+        ).status_code
+        == 200
+    )
+
+
+def test_bili_actual_http_socket_recovers_projection(bili_task_client, monkeypatch):
+    import socket
+    import sqlite3
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+
+    test_client, db, _runtime, _hub = bili_task_client
+    task_id = _enqueue_bili_search_task(db)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(test_client.app, log_level="critical", access_log=False, lifespan="off")
+    )
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+    original = db.enqueue_discovery_candidates
+
+    def fail_write(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic projection unavailable")
+
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            wire_id = client.get("/api/sources/bili/next-task").json()["id"]
+            monkeypatch.setattr(db, "enqueue_discovery_candidates", fail_write)
+            payload = {
+                "task_id": wire_id,
+                "status": "ok",
+                "videos": [{"bvid": "BVSOCKET", "title": "socket recovery"}],
+            }
+            assert client.post("/api/sources/bili/task-result", json=payload).status_code == 500
+            assert (
+                db.conn.execute("SELECT status FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[
+                    0
+                ]
+                == "in_progress"
+            )
+            monkeypatch.setattr(db, "enqueue_discovery_candidates", original)
+            # A replay by the current lease succeeds without re-fetching.
+            assert (
+                client.post("/api/sources/bili/task-result", json=payload).json()["enqueued"] == 1
+            )
+            assert (
+                client.post("/api/sources/bili/task-result", json=payload).json()["enqueued"] == 0
+            )
+            assert (
+                db.conn.execute("SELECT status FROM bili_tasks WHERE id=?", (task_id,)).fetchone()[
+                    0
+                ]
+                == "completed"
+            )
+    finally:
+        server.should_exit = True
+        thread.join(10)
+        listener.close()
+    assert not thread.is_alive()

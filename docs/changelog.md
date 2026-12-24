@@ -4,6 +4,8 @@
 
 ## v0.3.242：B 站清单与推荐历史反馈（2026-12-20）
 
+- **待发布：故障恢复与预算准入**：B 站扩展搜索使用带租约的 opaque callback ID、先持久化 canonical receipt 再可重放候选入库、最终任务与关键词原子终结；旧扩展无需改协议字段，旧租约回传拒绝。登录尝试在 scrypt 前预占，进程内同时最多四次密码验证；访问权限模型不变。共享每日费用账本不可用时，pause/stop 拒绝其管辖的可能付费调用，确认仅走内置免费组件的请求仍可运行，warn 只提醒；界面区分未知账本与真实零花费。迁移成功后只清理事务私有临时锁，保留正式配置锁。
+
 - **待发布修复（全项目代码审计 P0/P1 与结构治理）**：系统性修复后端、前端、浏览器扩展及构建运维链路上的高危安全、并发事务、状态持久化与协议边界问题，并同步更新全部受影响模块文档与 8 套专项回归测试：
   - **API、安全、TLS 代理与 Web（`api/`、`tls_proxy.py`、`auth_core.py`、`logging_setup.py`、`web/`）**：`tls_proxy` 剥离并重写客户端伪造转发头、校验 SAN `Host`、握手工作线程超时防慢速 DoS、64 MiB 请求体上限、修复 FD 泄漏与 WS 缓冲排空，并在 `trusted_proxies` 下保留经校验的原始 `Origin`，所有未完整消费请求体即提前返回的分支统一 `Connection: close` 并关闭连接以彻底阻断 HTTP/1.1 Keep-Alive 失步与 Request Smuggling；`/api/image-proxy` 双路径强制光栅白名单与 `CSP: sandbox` + `nosniff`；新增共享 `url-sanitizer.js` 全端拦截 `javascript:`/`data:` 并修复 `agent-chat.js` XSS 与前端鉴权/重连；`PUT /api/config` 在 `base_url` 变更时清旧 `api_key`、锁保护防 TOCTOU 并禁止远程修改 `*_env`/高危系统路径；`DELETE /api/bilibili/auth/session` 遵守 `OPENBILICLAW_CONFIG` 并加双锁同步清配置与凭据；收紧 WS Cookie CSWSH、`Origin: null`、QR poll CSRF、迁移端点 `trust_loopback` 与 `safari-web-extension://` 支持；日志清理仅删常规 `*.log*`；7 处 `on_event` 迁至 `lifespan`，高耗操作切入 `to_thread`。
   - **存储、收藏同步与评测（`storage/`、`saved_sync/`、`eval/`）**：修复 SQLite 只读连接刷新事务（`rollback()` + `write_tx()`）、跨进程初始化锁与 schema 只读 fast-path、线程 GC 后孤儿连接回收与 `close()` 中断重试、`Connection.backup()` + 同目录原子替换维护修复；`saved_sync` 统一扩展适配器超时与单平台串行/取消计数；`eval` 改用 AST + tokenize 精确修改连续参数并在模块重载失败时可靠触发回滚。

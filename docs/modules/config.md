@@ -1,5 +1,9 @@
 # 配置参考
 
+## 每日预算账本故障语义（待发布）
+
+既有 scheduler 金额和预留配置字段不变。共享账本无法读取/预留时，pause/stop 的准入约束不再降级为各进程独立计数；仅已确认的内置免费调用在故障中可继续，warn 延续提醒模式。
+
 Instagram 与其它平台共用 `recommendation_date_preset/start/end/weight`，经 TOML、配置 API、桌面与插件日期表单往返；默认全部日期，候选仍走共享日期准入。
 
 > `[llm].concurrency` 缺省/非法值为 3；显式正数原样保留。后台容量为 `max(1, total-1)`（默认 2）；`candidate_eval_concurrency` 仍默认 3。

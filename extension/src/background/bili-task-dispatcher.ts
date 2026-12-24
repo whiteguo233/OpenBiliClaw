@@ -287,7 +287,9 @@ export async function executeTask(
 export async function handleBiliTaskResult(result: BiliTaskResult): Promise<void> {
   if (!taskInFlight || result.task_id !== currentTaskId) return;
   await postTaskResult(result);
-  if (result.status !== "partial") {
+  if (currentTaskId === result.task_id && result.status !== "partial") {
+    // A timeout can release this task during the POST; never close a newer
+    // task's tab when this older receipt finally returns.
     cleanupTask();
   }
 }

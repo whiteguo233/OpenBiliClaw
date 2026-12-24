@@ -1360,3 +1360,142 @@ def test_get_auth_plain_password_reads_env_then_config(tmp_path, monkeypatch) ->
     assert get_auth_plain_password() == "plainpw"
     monkeypatch.setenv("OPENBILICLAW_API_AUTH_PASSWORD", "envpw")
     assert get_auth_plain_password() == "envpw"  # env wins
+
+
+def test_parallel_login_admission_caps_real_scrypt(tmp_path, monkeypatch):
+    import httpx
+
+    app, _ = _build_app(tmp_path, monkeypatch)
+
+    async def run():
+        transport = httpx.ASGITransport(app=app, client=("192.168.1.50", 5000))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://localhost:8420"
+        ) as client:
+            results = await asyncio.gather(
+                *(client.post("/api/auth/login", json={"password": "wrong"}) for _ in range(12))
+            )
+            status = [result.status_code for result in results]
+            assert 1 <= status.count(401) <= 5
+            assert status.count(401) + status.count(429) == 12
+            for _ in range(5 - status.count(401)):
+                assert (
+                    await client.post("/api/auth/login", json={"password": "wrong"})
+                ).status_code == 401
+            assert (
+                await client.post("/api/auth/login", json={"password": "hunter2"})
+            ).status_code == 429
+
+    asyncio.run(run())
+
+
+def test_login_hash_slots_global_and_survive_client_cancellation(tmp_path, monkeypatch):
+    import httpx
+
+    app, _ = _build_app(tmp_path, monkeypatch)
+    from openbiliclaw.api import auth
+
+    entered = 0
+
+    async def run():
+        nonlocal entered
+        finish = asyncio.Event()
+        original = asyncio.to_thread
+
+        async def pause_verifier(fn, *args, **kwargs):
+            nonlocal entered
+            if fn is auth.auth_core.verify_password:
+                entered += 1
+                await finish.wait()
+                return False
+            return await original(fn, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", pause_verifier)
+        clients = [
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, client=(f"192.168.1.{i + 20}", 5000)),
+                base_url="http://localhost:8420",
+            )
+            for i in range(6)
+        ]
+        tasks = [
+            asyncio.create_task(c.post("/api/auth/login", json={"password": "wrong"}))
+            for c in clients[:4]
+        ]
+        try:
+            for _ in range(100):
+                if entered == 4:
+                    break
+                await asyncio.sleep(0.01)
+            assert entered == 4
+            tasks[0].cancel()
+            await asyncio.gather(tasks[0], return_exceptions=True)
+            assert (
+                await clients[4].post("/api/auth/login", json={"password": "wrong"})
+            ).status_code == 429
+            assert entered == 4
+            finish.set()
+            await asyncio.gather(*tasks[1:])
+            assert (
+                await clients[5].post("/api/auth/login", json={"password": "wrong"})
+            ).status_code == 401
+        finally:
+            finish.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*(c.aclose() for c in clients))
+
+    asyncio.run(run())
+
+
+def test_login_admission_real_http_socket(tmp_path, monkeypatch):
+    import socket
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+
+    app, _ = _build_app(tmp_path, monkeypatch)
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, log_level="critical", access_log=False, lifespan="off")
+    )
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+    thread.start()
+
+    async def run():
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{port}", trust_env=False
+        ) as client:
+            # Verify normal login and session issuance before exercising failure admission.
+            response = await client.post("/api/auth/login", json={"password": "hunter2"})
+            assert response.status_code == 200
+            assert response.cookies
+            responses = await asyncio.gather(
+                *(client.post("/api/auth/login", json={"password": "wrong"}) for _ in range(12))
+            )
+            status = [r.status_code for r in responses]
+            assert 1 <= status.count(401) <= 5
+            assert status.count(401) + status.count(429) == 12
+            for _ in range(5 - status.count(401)):
+                assert (
+                    await client.post("/api/auth/login", json={"password": "wrong"})
+                ).status_code == 401
+            assert (
+                await client.post("/api/auth/login", json={"password": "hunter2"})
+            ).status_code == 429
+
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started
+        asyncio.run(run())
+    finally:
+        server.should_exit = True
+        thread.join(10)
+        listener.close()
+    assert not thread.is_alive()

@@ -984,12 +984,18 @@ def apply_pending_migration(
             _atomic_write_json(journal_path, journal)
             from openbiliclaw.config import save_config
 
-            save_config(
-                candidate,
-                prepared_config,
-                autostart_authoritative=True,
-                preserve_override_provenance=False,
-            )
+            try:
+                save_config(
+                    candidate,
+                    prepared_config,
+                    autostart_authoritative=True,
+                    preserve_override_provenance=False,
+                )
+            finally:
+                # This temporary config is exclusive to the journaled migration
+                # under the runtime guard; unlike the active config it has no
+                # other writer. The config save has released the lock by here.
+                _remove_prepared_config_lock(prepared_config)
             _chmod_private(prepared_config)
             shutil.copytree(staged_data, prepared_data)
             _privatize_tree(prepared_data)
@@ -2280,6 +2286,11 @@ def _delete_migration_artifact(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def _remove_prepared_config_lock(prepared_config: Path) -> None:
+    """Delete only the lock belonging to a validated, migration-private path."""
+    prepared_config.with_name(f".{prepared_config.name}.lock").unlink(missing_ok=True)
+
+
 def _prune_old_migration_artifacts(
     *,
     target_config: Path,
@@ -2297,6 +2308,12 @@ def _prune_old_migration_artifacts(
         (target_data.parent, rf"{re.escape(target_data.name)}\.pre-import-[0-9a-f]{{12}}\.bak"),
         (target_data.parent, rf"{re.escape(target_data.name)}\.failed-import-[0-9a-f]{{12}}"),
         (target_config.parent, rf"\.{re.escape(target_config.name)}\.import-[0-9a-f]{{12}}"),
+        # This namespace is generated only under the migration runtime guard.
+        # Never remove the stable .config.toml.lock used by regular config writers.
+        (
+            target_config.parent,
+            rf"\.\.{re.escape(target_config.name)}\.import-[0-9a-f]{{12}}\.lock",
+        ),
         (target_data.parent, rf"\.{re.escape(target_data.name)}\.import-[0-9a-f]{{12}}"),
     )
     for parent, name_pattern in specifications:
@@ -2399,6 +2416,7 @@ def _recover_interrupted_apply(
     if journal_state == "preparing":
         try:
             paths.prepared_config.unlink(missing_ok=True)
+            _remove_prepared_config_lock(paths.prepared_config)
             if paths.prepared_data.exists():
                 shutil.rmtree(paths.prepared_data)
             _fsync_directory(paths.prepared_config.parent)
@@ -2657,6 +2675,7 @@ def _recover_interrupted_apply(
             record_step("rollback_data_restored")
 
         paths.prepared_config.unlink(missing_ok=True)
+        _remove_prepared_config_lock(paths.prepared_config)
         if paths.prepared_data.exists():
             shutil.rmtree(paths.prepared_data)
         _delete_migration_artifact(paths.failed_config)

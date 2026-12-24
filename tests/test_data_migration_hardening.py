@@ -421,6 +421,8 @@ def test_success_keeps_only_latest_rollback_copy(
     _clear_openbiliclaw_environment(monkeypatch)
     target_root = tmp_path / "target"
     target = _target_config(target_root)
+    stable_lock = target_root / ".config.toml.lock"
+    stable_lock_inode = stable_lock.stat().st_ino if stable_lock.exists() else None
     exports: list[migration.MigrationExport] = []
     try:
         for index in (1, 2):
@@ -435,6 +437,8 @@ def test_success_keeps_only_latest_rollback_copy(
         assert len(list(target_root.glob("data.pre-import-*.bak"))) == 1
         assert not list(target_root.glob("*.failed-import-*"))
         assert not list(target_root.glob(".*.import-*"))
+        if stable_lock_inode is not None:
+            assert stable_lock.stat().st_ino == stable_lock_inode
         with sqlite3.connect(target_root / "data" / "openbiliclaw.db") as connection:
             assert (
                 int(

@@ -37,8 +37,18 @@ async def test_saved_preview_never_permits_a_request_to_enable_writes(tmp_path, 
 
 
 @pytest.mark.parametrize("caller", ["fish.preview_reply", "fish.preview_notice"])
-async def test_preview_is_interactive_but_keeps_total_and_money_caps(caller):
-    gate = LLMConcurrencyGate(3, daily_budget_cny=0.1, daily_budget_reserve_cny=0.1)
+async def test_preview_is_interactive_but_keeps_total_and_money_caps(caller, tmp_path):
+    from openbiliclaw.llm.budget import DailySpendLedger
+    from openbiliclaw.storage.database import Database
+
+    db = Database(tmp_path / "budget.db")
+    db.initialize()
+    gate = LLMConcurrencyGate(
+        3,
+        daily_budget_cny=0.1,
+        daily_budget_reserve_cny=0.1,
+        daily_budget_ledger=DailySpendLedger(db._db_path),
+    )
     gate.update_inventory(available=0, target=20)
     assert gate.classify(caller) is LLMTrafficClass.INTERACTIVE
     assert gate.classify("fish.owner_notice") is LLMTrafficClass.MAINTENANCE

@@ -417,11 +417,39 @@ class LLMService:
 
     @asynccontextmanager
     async def _provider_slot(
-        self, *, caller: str, bypass_background: bool = False
+        self,
+        *,
+        caller: str,
+        bypass_background: bool = False,
+        guaranteed_free: bool = False,
     ) -> AsyncIterator[None]:
         gate = cast("LLMConcurrencyGate", self.concurrency_gate)
-        async with gate.slot(caller=caller, bypass_background=bypass_background):
-            yield
+        # A chain with any BYOK fallback is treated as potentially paid.
+        check = getattr(self.registry, "is_guaranteed_free_chain", None)
+        if not guaranteed_free and callable(check) and gate.daily_budget_cny > 0:
+            chain = self._resolve_module_chain(caller)
+            if chain is None:
+                override = self._resolve_module_override(caller)
+                if override is not None:
+                    chain = [override[0]]
+            guaranteed_free = bool(check(chain))
+        from .base import _FREE_ONLY_BUDGET_ROUTE
+
+        # Routes can be switched live during semaphore waits or when a free
+        # provider becomes unavailable. An exempt admission must never reach
+        # a possibly paid adapter, even after that routing change.
+        budget_fence = _FREE_ONLY_BUDGET_ROUTE.set(
+            _FREE_ONLY_BUDGET_ROUTE.get() or (guaranteed_free and gate.daily_budget_cny > 0)
+        )
+        try:
+            async with gate.slot(
+                caller=caller,
+                bypass_background=bypass_background,
+                guaranteed_free=guaranteed_free,
+            ):
+                yield
+        finally:
+            _FREE_ONLY_BUDGET_ROUTE.reset(budget_fence)
 
     @classmethod
     def _resolve_priority(cls, caller: str) -> int:
@@ -1064,7 +1092,9 @@ class LLMService:
         if contract is not None and provider is not None:
             try:
                 async with self._provider_slot(
-                    caller=caller, bypass_background=_BACKGROUND_ADMISSION_BYPASS.get()
+                    caller=caller,
+                    bypass_background=_BACKGROUND_ADMISSION_BYPASS.get(),
+                    guaranteed_free=True,
                 ):
                     response = await provider.execute_task(
                         caller=caller,

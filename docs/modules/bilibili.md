@@ -196,13 +196,19 @@ task_id = queue.enqueue_with_id(
     },
 )
 task = queue.next_pending()
-queue.merge_result(task_id, videos=[{"bvid": "BV...", "title": "..."}], complete=True)
+# 扩展只能回传领取时返回的 opaque ID；后端先 stage 再投影并终结。
+canonical = queue.stage_callback(
+    task_id, task["claim_token"], status="ok",
+    videos=[{"bvid": "BV...", "title": "..."}], debug=None, error="",
+)
+# 完成幂等候选入库后才调用 complete_projected_callback。
+
 ```
 
 任务端点：
 
-- `GET /api/sources/bili/next-task`：扩展领取最旧 pending B 站任务，领取后标记 `in_progress`。
-- `POST /api/sources/bili/task-result`：接收 `ok` / `partial` / `empty` / `failed` 结果；视频结果转换为 `DiscoveredContent` 后写入 `discovery_candidates`。任务 payload 带 `discovery_lane="recent"` 时，候选保存 `source_context="bili-extension-search:recent"` 与同名 raw provenance，但不改变策略、评分或 admission 阈值。
+- `GET /api/sources/bili/next-task`：扩展领取最旧 pending / 过期任务，领取后标记 `in_progress` 并创建新 claim token。响应 `id` 是 opaque `task_id~claim_token`，旧扩展原样回传兼容。已有 staged final 优先本地恢复，返回 204，不重开搜索页。
+- `POST /api/sources/bili/task-result`：接收 `ok` / `partial` / `empty` / `failed` 结果；先 fence 当前租约，再持久化 canonical partial/final payload，视频结果转换为 `DiscoveredContent` 后幂等写入 `discovery_candidates`。终态投影通过后任务与关键词同一 SQLite 事务终结；写入失败可重试或下一次 poll 恢复。过期的旧领取标识返回 409；升级前未带 token 的在飞任务立即可重领。任务 payload 带 `discovery_lane="recent"` 时，候选保存 `source_context="bili-extension-search:recent"` 与同名 raw provenance，但不改变策略、评分或 admission 阈值。
 - `POST /api/sources/bili/kick`：通过 runtime stream 广播 `bili_task_available`，让扩展可立即 poll。
 
 扩展侧协议：

@@ -265,3 +265,11 @@ test("executeTask retries Bili sendMessage until the content script listener is 
   await flush();
   assert.equal(state.removedTabs.length, 1);
 });
+
+test("Bili task callback ID remains opaque across old and fenced backends", () => {
+  for (const id of ["legacy-task", "stable-task~new-lease-token"]) {
+    const task = { id, type: "search" as const, query: "test" };
+    assert.equal(isValidBiliTask(task), true);
+    assert.equal(buildBiliExecuteMessageData(task).task_id, id);
+  }
+});

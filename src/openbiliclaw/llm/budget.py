@@ -194,9 +194,8 @@ class DailySpendLedger:
     def _window(self) -> tuple[str, str, str]:
         return local_day_window(self._now() if self._now is not None else None)
 
-    def spend_cny(self) -> float:
-        """Return today's estimated spend in CNY (0.0 when unreadable)."""
-
+    def spend_cny(self, *, strict: bool = False) -> float:
+        """Read estimated spend; admission requires strict (fail-closed) reads."""
         _, start_utc, end_utc = self._window()
         try:
             with closing(self._connect()) as connection:
@@ -206,7 +205,11 @@ class DailySpendLedger:
                     (start_utc, end_utc),
                 ).fetchone()
         except sqlite3.Error:
-            logger.warning("Daily spend ledger unavailable; treating spend as 0", exc_info=True)
+            if strict:
+                raise
+            logger.warning(
+                "Daily spend ledger unavailable; display estimate unknown", exc_info=True
+            )
             return 0.0
         return max(0.0, float(row[0] or 0.0)) if row else 0.0
 
@@ -279,7 +282,7 @@ class DailySpendLedger:
         except sqlite3.Error:
             logger.warning("Failed to release LLM budget reservation", exc_info=True)
 
-    def active_reserved_cny(self) -> float:
+    def active_reserved_cny(self, *, strict: bool = False) -> float:
         """Return the sum of unexpired reservations (0.0 when unreadable)."""
 
         now = time.time()
@@ -299,6 +302,8 @@ class DailySpendLedger:
                     connection.execute("ROLLBACK")
                     raise
         except sqlite3.Error:
+            if strict:
+                raise
             logger.warning("Daily reservation ledger unavailable", exc_info=True)
             return 0.0
         return max(0.0, float(row[0] or 0.0)) if row else 0.0

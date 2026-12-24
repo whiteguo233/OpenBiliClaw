@@ -249,7 +249,7 @@ def test_apply_background_budget_config_wires_daily_cap(tmp_path: Path) -> None:
     payload = gate.status_payload()
     assert payload["llm_daily_budget_cny"] == 3.5
     assert payload["llm_daily_budget_on_exceed"] == "warn"
-    assert payload["llm_daily_budget_state"] in {"ok", "exceeded"}
+    assert payload["llm_daily_budget_state"] == "unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -575,18 +575,25 @@ async def test_config_wiring_keeps_an_explicit_zero_reserve(tmp_path: Path) -> N
     )
     gate = LLMConcurrencyGate(2)
     apply_background_budget_config(gate, config)
-    async with gate.slot(caller="soul.insight"):
-        assert gate.daily_budget_snapshot()["llm_daily_budget_reserved_cny"] == pytest.approx(0.0)
+    assert gate.daily_budget_snapshot()["llm_daily_budget_state"] == "unavailable"
+    with pytest.raises(LLMDailyBudgetExceededError, match="ledger unavailable"):
+        async with gate.slot(caller="soul.insight"):
+            pass
+    async with gate.slot(caller="soul.insight", guaranteed_free=True):
+        pass
 
 
-async def test_missing_sqlite_tables_fall_back_instead_of_stopping(tmp_path: Path) -> None:
+async def test_missing_sqlite_tables_refuse_paid_calls(tmp_path: Path) -> None:
     gate = LLMConcurrencyGate(
         2,
         daily_budget_cny=1.0,
         daily_budget_reserve_cny=0.10,
         daily_budget_ledger=DailySpendLedger(tmp_path / "fresh.db"),
     )
-    async with gate.slot(caller="soul.insight"):
+    with pytest.raises(LLMDailyBudgetExceededError, match="ledger unavailable"):
+        async with gate.slot(caller="soul.insight"):
+            pass
+    async with gate.slot(caller="soul.insight", guaranteed_free=True):
         pass
 
 
@@ -686,3 +693,164 @@ def test_usage_recorder_accepts_huge_integer_multiplier() -> None:
     from openbiliclaw.llm.usage_recorder import UsageRecorder
 
     assert UsageRecorder(sink=None, cost_multiplier=10**400)._cost_multiplier == 1.0
+
+
+async def test_stop_ledger_fault_refuses_multiple_gate_instances(tmp_path: Path) -> None:
+    path = tmp_path / "uninitialized.db"
+    gates = [
+        LLMConcurrencyGate(
+            4,
+            daily_budget_cny=0.10,
+            daily_budget_on_exceed="stop",
+            daily_budget_ledger=DailySpendLedger(path),
+        )
+        for _ in range(2)
+    ]
+    for gate in gates:
+        with pytest.raises(LLMDailyBudgetExceededError, match="ledger unavailable"):
+            async with gate.slot(caller="soul.dialogue"):
+                pytest.fail("unknown-cost request admitted")
+        async with gate.slot(caller="soul.dialogue", guaranteed_free=True):
+            pass
+    # Once the shared database is valid, reservations resume and are exclusive.
+    database = Database(path)
+    database.initialize()
+    async with gates[0].slot(caller="soul.dialogue"):
+        with pytest.raises(LLMDailyBudgetExceededError, match="reserved in flight"):
+            async with gates[1].slot(caller="soul.dialogue"):
+                pytest.fail("shared budget exceeded")
+
+
+async def test_service_guaranteed_free_route_does_not_exempt_mixed_chain(tmp_path: Path) -> None:
+    from openbiliclaw.llm.base import LLMRegistry
+    from openbiliclaw.llm.service import LLMService
+    from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+    from openbiliclaw.memory.manager import MemoryManager
+
+    registry = LLMRegistry()
+    free = SponsoredChatAdapter()
+    registry.register(free, name="free", default=True)
+    # A fake unknown-cost provider is deliberately not dispatched.
+    registry.register(types.SimpleNamespace(name="paid"), name="paid")
+    registry.configure_chain(["free"])
+    gate = LLMConcurrencyGate(
+        4,
+        daily_budget_cny=0.10,
+        daily_budget_on_exceed="stop",
+        daily_budget_ledger=DailySpendLedger(tmp_path / "missing.db"),
+    )
+    memory = MemoryManager(tmp_path / "memory")
+    memory.initialize()
+    service = LLMService(registry=registry, memory=memory, concurrency_gate=gate)
+    async with service._provider_slot(caller="soul.dialogue"):
+        assert registry.get("free") is free
+        # Settings can change the default chain in place after admission.
+        registry.configure_chain(["paid"])
+        with pytest.raises(LLMDailyBudgetExceededError, match="route changed"):
+            registry.get()
+    registry.configure_chain(["free", "paid"])
+    with pytest.raises(LLMDailyBudgetExceededError, match="ledger unavailable"):
+        async with service._provider_slot(caller="soul.dialogue"):
+            pytest.fail("paid fallback was not fenced")
+
+
+async def test_reservation_releases_original_ledger_after_hot_disable(usage_db: Database) -> None:
+    ledger = DailySpendLedger(usage_db._db_path)
+    gate = LLMConcurrencyGate(
+        2,
+        daily_budget_cny=0.10,
+        daily_budget_on_exceed="stop",
+        daily_budget_ledger=ledger,
+    )
+    async with gate.slot(caller="soul.dialogue"):
+        assert ledger.active_reserved_cny(strict=True) == pytest.approx(0.10)
+        gate.configure_daily_budget(limit_cny=0, on_exceed="stop")
+        assert ledger.active_reserved_cny(strict=True) == pytest.approx(0.10)
+    assert ledger.active_reserved_cny(strict=True) == 0
+
+
+def test_os_process_shared_budget_failure_reservation_and_recovery(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    path = tmp_path / "isolated-usage.db"
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    script = """
+import asyncio, sys, time
+from pathlib import Path
+from openbiliclaw.llm.base import LLMDailyBudgetExceededError
+from openbiliclaw.llm.budget import DailySpendLedger
+from openbiliclaw.llm.concurrency import LLMConcurrencyGate
+
+async def main():
+    path, mode, ready, release = sys.argv[1:]
+    gate = LLMConcurrencyGate(
+        4, daily_budget_cny=.10, daily_budget_on_exceed="stop",
+        daily_budget_ledger=DailySpendLedger(path, timeout_seconds=.20),
+    )
+    try:
+        async with gate.slot(caller="soul.dialogue", guaranteed_free=(mode=="free")):
+            if mode == "hold":
+                Path(ready).touch()
+                for _ in range(500):
+                    if Path(release).exists():
+                        break
+                    await asyncio.sleep(.02)
+                else:
+                    raise RuntimeError("reservation fixture timeout")
+            print("ADMITTED", flush=True)
+    except LLMDailyBudgetExceededError as exc:
+        print("REFUSED ledger" if "ledger unavailable" in str(exc) else "REFUSED limit",
+              flush=True)
+asyncio.run(main())
+"""
+
+    def args(mode):
+        return [sys.executable, "-c", script, str(path), mode, str(ready), str(release)]
+
+    def run(mode, expected):
+        result = subprocess.run(args(mode), capture_output=True, text=True, timeout=30, check=True)
+        assert result.stdout.strip() == expected
+
+    workers = [
+        subprocess.Popen(args("normal"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(2)
+    ]
+    for worker in workers:
+        out, _err = worker.communicate(timeout=30)
+        assert worker.returncode == 0
+        assert out.strip() == "REFUSED ledger"
+    run("free", "ADMITTED")
+    database = Database(path)
+    database.initialize()
+    database.close()
+    holder = subprocess.Popen(
+        args("hold"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        for _ in range(500):
+            if ready.exists():
+                break
+            assert holder.poll() is None
+            time.sleep(0.02)
+        assert ready.exists()
+        run("normal", "REFUSED limit")
+        release.touch()
+        out, _err = holder.communicate(timeout=30)
+        assert holder.returncode == 0
+        assert out.strip() == "ADMITTED"
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+            holder.wait(timeout=5)
+    run("normal", "ADMITTED")
+    with sqlite3.connect(path, isolation_level=None) as blocker:
+        blocker.execute("BEGIN EXCLUSIVE")
+        try:
+            run("normal", "REFUSED ledger")
+            run("free", "ADMITTED")
+        finally:
+            blocker.execute("ROLLBACK")
+    run("normal", "ADMITTED")

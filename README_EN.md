@@ -424,6 +424,8 @@ See [Docker Deployment Guide](docs/docker-deployment.md) and [HTTPS Deployment G
 
 ## 🏛️ Architecture Overview
 
+Bilibili extension search fallback: claim a lease → persist a receipt → idempotent candidate projection → atomically settle task and keyword. A durable receipt is replayable after failure.
+
 Free-model releases: the local private build seals the SDK → the public repo receives five signed archives → Core verifies them → app-only releases can ship the identical archive, regardless of version number. [Reuse requirements](docs/modules/runtime.md#免费-sdk-按契约复用)
 
 ```text

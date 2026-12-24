@@ -10,11 +10,18 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
+import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.sources._schema_once import ensure_schema_once
+from openbiliclaw.sources.task_result_protocol import (
+    mutate_unstaged_result,
+    stage_terminal_result,
+    staged_terminal_status,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.storage.database import Database
@@ -84,6 +91,19 @@ class BiliTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
+        def migrate(conn: Any) -> None:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(bili_tasks)")}
+            if "claim_token" not in columns:
+                try:
+                    conn.execute("ALTER TABLE bili_tasks ADD COLUMN claim_token TEXT")
+                except sqlite3.OperationalError:
+                    # Another runtime process may have migrated between PRAGMA
+                    # and ALTER; only swallow a confirmed concurrent success.
+                    if "claim_token" not in {
+                        row[1] for row in conn.execute("PRAGMA table_info(bili_tasks)")
+                    }:
+                        raise
+
         ensure_schema_once(
             self._db,
             "bili_tasks",
@@ -97,7 +117,8 @@ class BiliTaskQueue:
                     result_json  TEXT,
                     created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     claimed_at   TIMESTAMP,
-                    completed_at TIMESTAMP
+                    completed_at TIMESTAMP,
+                    claim_token TEXT
                 )
                 """,
                 """
@@ -105,6 +126,7 @@ class BiliTaskQueue:
                     ON bili_tasks (status, created_at)
                 """,
             ),
+            post_init=migrate,
         )
 
     def enqueue(
@@ -164,7 +186,8 @@ class BiliTaskQueue:
                 """
                 SELECT * FROM bili_tasks
                 WHERE status = 'pending'
-                   OR (status = 'in_progress' AND (claimed_at IS NULL OR claimed_at <= ?))
+                   OR (status = 'in_progress' AND
+                       (claim_token IS NULL OR claimed_at IS NULL OR claimed_at <= ?))
                 ORDER BY created_at ASC
                 LIMIT 1
                 """,
@@ -175,9 +198,9 @@ class BiliTaskQueue:
                 return None
             task_id = str(row["id"])
             conn.execute(
-                "UPDATE bili_tasks SET status = 'in_progress', claimed_at = CURRENT_TIMESTAMP "
-                "WHERE id = ?",
-                (task_id,),
+                "UPDATE bili_tasks SET status = 'in_progress', claimed_at = CURRENT_TIMESTAMP, "
+                "claim_token = ? WHERE id = ?",
+                (secrets.token_urlsafe(24), task_id),
             )
             claimed = conn.execute("SELECT * FROM bili_tasks WHERE id = ?", (task_id,)).fetchone()
             conn.commit()
@@ -233,6 +256,107 @@ class BiliTaskQueue:
             (task_id,),
         ).fetchone()
         return dict(row) if row is not None else None
+
+    @staticmethod
+    def callback_id(task: dict[str, Any]) -> str:
+        """Expose the lease as an opaque ID, compatible with older extensions."""
+        return f"{task['id']}~{task['claim_token']}"
+
+    def stage_callback(
+        self,
+        task_id: str,
+        claim_token: str,
+        *,
+        status: str,
+        videos: list[dict[str, Any]],
+        debug: dict[str, Any] | None,
+        error: str,
+    ) -> dict[str, Any]:
+        """Persist canonical partial data or a final receipt before projection."""
+
+        def merge(current: dict[str, Any]) -> dict[str, Any]:
+            merged, _ = _merge_bili_result_payload(current, videos=videos, debug=debug)
+            if status == "failed":
+                merged["error"] = error
+            return merged
+
+        if status == "partial":
+            _changed, canonical = mutate_unstaged_result(
+                self._db,
+                table="bili_tasks",
+                task_id=task_id,
+                mutate=merge,
+                expected_claim_token=claim_token,
+            )
+            return canonical
+        return stage_terminal_result(
+            self._db,
+            table="bili_tasks",
+            task_id=task_id,
+            terminal_status=status,
+            merge=merge,
+            expected_claim_token=claim_token,
+        )
+
+    def release_projection_retry(self, task_id: str, claim_token: str) -> None:
+        """Allow the next poll to recover a durable receipt without waiting for lease expiry."""
+        conn = self._db.open_connection()
+        try:
+            conn.execute(
+                "UPDATE bili_tasks SET claimed_at=NULL WHERE id=? AND claim_token=? "
+                "AND status='in_progress'",
+                (task_id, claim_token),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def complete_projected_callback(self, task_id: str, claim_token: str) -> bool:
+        """Settle the keyword and task atomically after durable candidate projection."""
+        conn = self._db.open_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, result_json, payload_json, claim_token FROM bili_tasks WHERE id=?",
+                (task_id,),
+            ).fetchone()
+            if row is None or not secrets.compare_digest(
+                str(row["claim_token"] or ""), claim_token
+            ):
+                raise PermissionError("task_claim_conflict")
+            if row["status"] in {"completed", "failed"}:
+                conn.commit()
+                return False
+            status = staged_terminal_status(row["result_json"])
+            if not status:
+                conn.commit()
+                return False
+            keyword_id = source_keyword_id_from_bili_task(row["payload_json"])
+            if keyword_id is not None:
+                if status == "ok":
+                    conn.execute(
+                        "UPDATE discovery_keywords SET status='used',used_at=CURRENT_TIMESTAMP "
+                        "WHERE id=? AND status IN ('claimed','executing')",
+                        (keyword_id,),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE discovery_keywords SET status='failed',attempts=attempts+1 "
+                        "WHERE id=? AND status IN ('claimed','executing')",
+                        (keyword_id,),
+                    )
+            conn.execute(
+                "UPDATE bili_tasks SET status=?,completed_at=CURRENT_TIMESTAMP WHERE id=?",
+                ("failed" if status == "failed" else "completed", task_id),
+            )
+            conn.commit()
+            return True
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def merge_result(
         self,

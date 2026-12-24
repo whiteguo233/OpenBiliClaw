@@ -2874,6 +2874,11 @@ function renderDailyBudgetStatus(runtimeStatus) {
     el.textContent = `今日已花 ¥${spent.toFixed(4)}（未设上限；金额为本地估算，偏差大时用 llm.cost_multiplier 校准）`;
     return;
   }
+  if (runtimeStatus?.llm_daily_budget_state === "unavailable") {
+    const action = mode === "warn" ? "仅提醒，继续调用" : mode === "stop" ? "暂停可能产生费用的调用" : "暂停可能产生费用的后台调用";
+    el.textContent = `今日费用账本暂不可用（上限 ¥${limit.toFixed(2)}），${action}。请修复本地数据库后重试。`;
+    return;
+  }
   const modeText = exceeded
     ? mode === "stop" ? "已停止全部 LLM 调用" : mode === "warn" ? "仅提醒" : "已暂停后台自动调用"
     : "";

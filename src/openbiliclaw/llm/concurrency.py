@@ -496,7 +496,6 @@ class LLMConcurrencyGate:
             else "pause"
         )
         self._daily_budget_reserve_cny = max(0.0, float(daily_budget_reserve_cny))
-        self._daily_budget_reserved_cny = 0.0
         self._daily_spend_ledger = daily_budget_ledger
         self._daily_budget_warned_day: str | None = None
 
@@ -537,9 +536,8 @@ class LLMConcurrencyGate:
             on_exceed if on_exceed in {"pause", "stop", "warn"} else "pause"
         )
         self._daily_budget_reserve_cny = max(0.0, float(reserve_cny))
-        # Keep any in-flight process-local holds; they are released by their
-        # own slot() finally blocks. Resetting here would let a sibling call
-        # admit against headroom that is still held.
+        # In-flight reservations retain the ledger object that created them,
+        # even when hot reload replaces or disables this gate's ledger.
         if ledger is not None:
             self._daily_spend_ledger = ledger
         elif self._daily_budget_cny <= 0:
@@ -693,21 +691,21 @@ class LLMConcurrencyGate:
                 "llm_daily_budget_remaining_cny": 0.0,
             }
         spend = 0.0
-        reserved = self._daily_budget_reserved_cny
+        reserved = 0.0
         ledger = self._daily_spend_ledger
+        available = ledger is not None
         if ledger is not None:
             try:
-                spend = ledger.spend_cny()
+                spend = ledger.spend_cny(strict=True)
             except Exception:
-                logger.warning("Daily spend lookup failed; treating spend as 0", exc_info=True)
+                available = False
+                logger.warning("Daily spend lookup failed; estimate unavailable", exc_info=True)
             try:
-                # DB holds and a process-local fallback can coexist after a
-                # transient SQLite failure; both consume headroom.
-                reserved = ledger.active_reserved_cny() + self._daily_budget_reserved_cny
+                reserved = ledger.active_reserved_cny(strict=True)
             except Exception:
+                available = False
                 logger.warning(
-                    "Daily reservation lookup failed; using process-local value",
-                    exc_info=True,
+                    "Daily reservation lookup failed; estimate unavailable", exc_info=True
                 )
         day = local_day_window()[0]
         remaining = self._daily_budget_cny - spend - reserved
@@ -723,7 +721,9 @@ class LLMConcurrencyGate:
             "llm_daily_budget_cny": self._daily_budget_cny,
             "llm_daily_budget_on_exceed": mode,
             "llm_today_cost_cny": round(spend, 6),
-            "llm_daily_budget_state": "exceeded" if exceeded else "ok",
+            "llm_daily_budget_state": (
+                "unavailable" if not available else "exceeded" if exceeded else "ok"
+            ),
             "llm_daily_budget_day": day,
             "llm_daily_budget_reserved_cny": round(reserved, 6),
             "llm_daily_budget_remaining_cny": round(max(0.0, remaining), 6),
@@ -775,83 +775,51 @@ class LLMConcurrencyGate:
             day=str(snapshot["llm_daily_budget_day"]),
         )
 
-    def _reserve_daily_budget(self, *, caller: str) -> str | float:
-        """Reserve a worst-case slice of the daily cap before a provider call.
-
-        The reservation lives in the shared SQLite ledger when one is wired, so
-        sibling processes see it too; without a ledger it falls back to a
-        process-local counter. ``slot()`` releases it in a finally block. The
-        reservation is not a charge — the ``llm_usage`` row written after the
-        response remains the source of truth.
-        """
-
+    def _reserve_daily_budget(
+        self, *, caller: str, guaranteed_free: bool = False
+    ) -> tuple[DailySpendLedger, str] | None:
+        """Reserve against the shared ledger; paid/unknown calls fail closed."""
         if self._daily_budget_cny <= 0:
-            return 0.0
-        snapshot = self.daily_budget_snapshot()
-        raw_spend = snapshot["llm_today_cost_cny"]
-        spend = float(raw_spend) if isinstance(raw_spend, int | float) else 0.0
+            return None
         ledger = self._daily_spend_ledger
-        if ledger is not None:
-            try:
-                spend = ledger.spend_cny()
-            except Exception:
-                logger.warning("Daily spend lookup failed; using snapshot", exc_info=True)
-        day = str(snapshot["llm_daily_budget_day"])
-        if self._daily_budget_on_exceed == "warn":
-            if spend >= self._daily_budget_cny:
-                self._note_daily_budget_exceeded(spend=spend, day=day)
-            return 0.0
-        reserve = min(self._daily_budget_reserve_cny, self._daily_budget_cny)
-        if reserve <= 0:
-            # Explicit ``0`` disables reservation. Still refuse once accrued
-            # spend itself is at/over the cap.
-            if spend >= self._daily_budget_cny:
-                self._note_daily_budget_exceeded(spend=spend, day=day)
-                raise self._daily_budget_error(caller=caller, spend=spend, reserved=0.0)
-            return 0.0
-
-        if ledger is not None:
-            ledger_failed = False
-            try:
-                # Process-local fallback holds still consume headroom after
-                # SQLite recovers; subtract them from the DB-enforced limit.
-                token = ledger.try_reserve(
-                    amount_cny=reserve,
-                    limit_cny=self._daily_budget_cny - self._daily_budget_reserved_cny,
-                )
-            except Exception:
-                logger.warning(
-                    "Daily reservation ledger unavailable; falling back to "
-                    "the process-local counter",
-                    exc_info=True,
-                )
-                ledger_failed = True
-                token = None
-            if token is not None:
-                if token:
-                    return token
-                return ""
-            if not ledger_failed:
+        day = local_day_window()[0]
+        try:
+            if ledger is None:
+                raise RuntimeError("daily ledger not configured")
+            spend = ledger.spend_cny(strict=True)
+            if self._daily_budget_on_exceed == "warn":
                 if spend >= self._daily_budget_cny:
                     self._note_daily_budget_exceeded(spend=spend, day=day)
-                raise self._daily_budget_error(
-                    caller=caller,
-                    spend=spend,
-                    reserved=ledger.active_reserved_cny() + self._daily_budget_reserved_cny,
-                )
-            # SQLite failed; fall through to the process-local counter instead
-            # of turning an infrastructure hiccup into a false budget stop.
-
-        if spend + self._daily_budget_reserved_cny + reserve > self._daily_budget_cny + 1e-9:
+                return None
+            reserve = min(self._daily_budget_reserve_cny, self._daily_budget_cny)
+            if reserve <= 0:
+                if spend >= self._daily_budget_cny:
+                    self._note_daily_budget_exceeded(spend=spend, day=day)
+                    raise self._daily_budget_error(caller=caller, spend=spend, reserved=0.0)
+                return None
+            token = ledger.try_reserve(
+                amount_cny=reserve,
+                limit_cny=self._daily_budget_cny,
+            )
+            if token is not None:
+                return (ledger, token) if token else None
             if spend >= self._daily_budget_cny:
                 self._note_daily_budget_exceeded(spend=spend, day=day)
             raise self._daily_budget_error(
                 caller=caller,
                 spend=spend,
-                reserved=self._daily_budget_reserved_cny,
+                reserved=ledger.active_reserved_cny(),
             )
-        self._daily_budget_reserved_cny += reserve
-        return reserve
+        except LLMDailyBudgetExceededError:
+            raise
+        except Exception as exc:
+            logger.warning("Daily budget ledger unavailable", exc_info=True)
+            if self._daily_budget_on_exceed == "warn" or guaranteed_free:
+                return None
+            raise LLMDailyBudgetExceededError(
+                "Daily LLM budget ledger unavailable; paid or unknown-cost request refused. "
+                "Restore the shared usage database and retry."
+            ) from exc
 
     def _daily_budget_error(
         self,
@@ -869,16 +837,10 @@ class LLMConcurrencyGate:
             "or wait for the next local calendar day."
         )
 
-    def _release_daily_budget(self, reservation: str | float) -> None:
-        if isinstance(reservation, str):
-            ledger = self._daily_spend_ledger
-            if reservation and ledger is not None:
-                ledger.release(reservation)
-            return
-        if reservation > 0:
-            self._daily_budget_reserved_cny = max(
-                0.0, self._daily_budget_reserved_cny - reservation
-            )
+    def _release_daily_budget(self, reservation: tuple[DailySpendLedger, str] | None) -> None:
+        if reservation is not None:
+            ledger, token = reservation
+            ledger.release(token)
 
     def _note_daily_budget_exceeded(
         self,
@@ -958,7 +920,13 @@ class LLMConcurrencyGate:
         }[traffic]
 
     @asynccontextmanager
-    async def slot(self, *, caller: str, bypass_background: bool = False) -> AsyncIterator[None]:
+    async def slot(
+        self,
+        *,
+        caller: str,
+        bypass_background: bool = False,
+        guaranteed_free: bool = False,
+    ) -> AsyncIterator[None]:
         traffic = self.classify(caller)
         priority = self._priority(traffic)
         uses_background = traffic is not LLMTrafficClass.INTERACTIVE and not bypass_background
@@ -968,7 +936,9 @@ class LLMConcurrencyGate:
                 # not also burn a slot in the call-count window. Both checks
                 # run after slot acquisition so a queued or cancelled call
                 # never consumes budget.
-                reservation = self._reserve_daily_budget(caller=caller)
+                reservation = self._reserve_daily_budget(
+                    caller=caller, guaranteed_free=guaranteed_free
+                )
                 try:
                     # Counted and admitted for daemon/background LLM requests.
                     # Interactive user requests are deliberately excluded.
@@ -982,7 +952,9 @@ class LLMConcurrencyGate:
             # ``pause`` parks automation but keeps chat/settings alive, which
             # is the whole point of not killing the process (issue #353).
             if self._daily_budget_on_exceed == "stop" or caller.strip() in _FISH_PREVIEW_CALLERS:
-                reservation = self._reserve_daily_budget(caller=caller)
+                reservation = self._reserve_daily_budget(
+                    caller=caller, guaranteed_free=guaranteed_free
+                )
                 try:
                     yield
                 finally:

@@ -17140,19 +17140,6 @@ def create_app(
         except TypeError:
             return int(enqueue(writes))
 
-    def _mark_bili_task_keyword_terminal(payload_json: str | None, *, success: bool) -> None:
-        from openbiliclaw.sources.bili_tasks import source_keyword_id_from_bili_task
-
-        keyword_id = source_keyword_id_from_bili_task(payload_json)
-        if keyword_id is None:
-            return
-        method = "mark_keyword_used" if success else "mark_keyword_failed"
-        mark = getattr(ctx.database, method, None)
-        if not callable(mark):
-            return
-        with suppress(Exception):
-            mark(keyword_id)
-
     def _pick_best_xhs_url(database: Any, note_id: str, incoming: str) -> str:
         """Return the most share-worthy URL for a xhs note.
 
@@ -18225,87 +18212,119 @@ def create_app(
     if hasattr(ctx.database, "conn"):
         _bili_task_queue = BiliTaskQueue(ctx.database)
 
+    def _project_bili_callback(
+        task: dict[str, Any], canonical: dict[str, Any], claim_token: str
+    ) -> int:
+        """Replay all durable results; candidate keys deduplicate partial retries."""
+        from openbiliclaw.sources.task_result_protocol import (
+            parse_task_result,
+            staged_terminal_status,
+        )
+
+        if _bili_task_queue is None:
+            return 0
+        task_payload = parse_task_result(task.get("payload_json"))
+        videos = [item for item in canonical.get("videos", []) if isinstance(item, dict)]
+        enqueued = _cache_bili_search_videos(
+            ctx.database,
+            videos,
+            query=str(task_payload.get("query") or task_payload.get("keyword") or "").strip(),
+            source_keyword_id=source_keyword_id_from_bili_task(task.get("payload_json")),
+            discovery_lane=(
+                "recent"
+                if str(task_payload.get("discovery_lane") or "").strip().lower() == "recent"
+                else ""
+            ),
+        )
+        if staged_terminal_status(canonical):
+            _bili_task_queue.complete_projected_callback(str(task["id"]), claim_token)
+        return enqueued
+
     @app.get("/api/sources/bili/next-task")
-    def bili_next_task(response: Any = None) -> Any:
-        """Claim and return the oldest runnable Bilibili extension task."""
+    async def bili_next_task(response: Any = None) -> Any:
+        """Claim a runnable task; recover a staged final before handing out work."""
         from starlette.responses import Response
+
+        from openbiliclaw.sources.task_result_protocol import (
+            parse_task_result,
+            staged_terminal_status,
+        )
 
         if _bili_task_queue is None:
             return Response(status_code=204)
         task = _bili_task_queue.next_pending()
         if task is None:
             return Response(status_code=204)
-
-        import json as _json
-
-        payload = _json.loads(task["payload_json"]) if task.get("payload_json") else {}
+        canonical = parse_task_result(task.get("result_json"))
+        if canonical.get("videos") or staged_terminal_status(canonical):
+            try:
+                enqueued = _project_bili_callback(task, canonical, str(task["claim_token"]))
+            except Exception:
+                with suppress(Exception):
+                    _bili_task_queue.release_projection_retry(
+                        str(task["id"]), str(task["claim_token"])
+                    )
+                raise
+            if enqueued:
+                _notify_discovery_candidates_enqueued("bilibili")
+            if staged_terminal_status(canonical):
+                # The durable final is recovered without opening another search tab.
+                return Response(status_code=204)
+        payload = parse_task_result(task.get("payload_json"))
         return {
-            "id": task["id"],
-            "type": task["type"],
             **payload,
+            "id": _bili_task_queue.callback_id(task),
+            "type": task["type"],
         }
 
     @app.post("/api/sources/bili/task-result")
     async def bili_task_result(payload: dict[str, Any]) -> dict[str, Any]:
-        """Accept Bilibili extension search results and enqueue candidates."""
-
-        task_id = str(payload.get("task_id", "") or "").strip()
+        """Persist before projection; reject callbacks from superseded leases."""
+        wire_id = str(payload.get("task_id", "") or "").strip()
         status = str(payload.get("status", "") or "").strip()
-        videos = [video for video in payload.get("videos", []) if isinstance(video, dict)]
-        debug = payload.get("debug")
-        if not isinstance(debug, dict):
-            debug = None
-
-        if not task_id:
-            from fastapi import HTTPException
-
+        if not wire_id:
             raise HTTPException(status_code=422, detail="task_id is required")
-
+        if status not in {"partial", "ok", "empty", "failed"}:
+            raise HTTPException(status_code=422, detail="invalid task status")
         if _bili_task_queue is None:
             return {"ok": True, "enqueued": 0}
-
+        task_id, separator, claim_token = wire_id.partition("~")
+        if not separator or re.fullmatch(r"[A-Za-z0-9_-]{32}", claim_token) is None:
+            raise HTTPException(status_code=409, detail="task_claim_conflict")
         task = _bili_task_queue.get(task_id)
-        task_payload_json = str(task.get("payload_json") or "") if task else ""
-
-        if status in {"partial", "ok", "empty"}:
-            is_final = status in {"ok", "empty"}
-            added_videos = _bili_task_queue.merge_result(
+        if task is None:
+            raise HTTPException(status_code=409, detail="task_claim_conflict")
+        raw_videos = payload.get("videos")
+        videos = (
+            [video for video in raw_videos if isinstance(video, dict)]
+            if isinstance(raw_videos, list)
+            else []
+        )
+        debug = payload.get("debug")
+        try:
+            canonical = _bili_task_queue.stage_callback(
                 task_id,
-                videos=videos if videos else None,
-                debug=debug,
-                complete=is_final,
+                claim_token,
+                status=status,
+                videos=videos,
+                debug=debug if isinstance(debug, dict) else None,
+                error=str(payload.get("error", "") or ""),
             )
-            if is_final:
-                _mark_bili_task_keyword_terminal(task_payload_json, success=status == "ok")
-            task_payload: dict[str, Any] = {}
-            if task_payload_json:
-                with suppress(Exception):
-                    parsed = json.loads(task_payload_json)
-                    if isinstance(parsed, dict):
-                        task_payload = parsed
-            query = str(task_payload.get("query") or task_payload.get("keyword") or "").strip()
-            source_keyword_id = source_keyword_id_from_bili_task(task_payload_json)
-            discovery_lane = (
-                "recent"
-                if str(task_payload.get("discovery_lane") or "").strip().lower() == "recent"
-                else ""
-            )
-            enqueued = 0
-            if added_videos:
-                enqueued = _cache_bili_search_videos(
-                    ctx.database,
-                    added_videos,
-                    query=query,
-                    source_keyword_id=source_keyword_id,
-                    discovery_lane=discovery_lane,
-                )
-                if enqueued:
-                    _notify_discovery_candidates_enqueued("bilibili")
-            return {"ok": True, "enqueued": enqueued}
-
-        _bili_task_queue.fail(task_id, error=str(payload.get("error", "") or ""), debug=debug)
-        _mark_bili_task_keyword_terminal(task_payload_json, success=False)
-        return {"ok": True, "enqueued": 0}
+            if task["status"] in {"completed", "failed"}:
+                return {"ok": True, "enqueued": 0}
+            enqueued = _project_bili_callback(task, canonical, claim_token)
+        except (PermissionError, KeyError) as exc:
+            raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
+        except Exception:
+            # If persistence/projection is temporarily down, let the next poll
+            # immediately recover a durable receipt; a failed release still
+            # falls back to the ordinary 15-minute lease recovery.
+            with suppress(Exception):
+                _bili_task_queue.release_projection_retry(task_id, claim_token)
+            raise
+        if enqueued:
+            _notify_discovery_candidates_enqueued("bilibili")
+        return {"ok": True, "enqueued": enqueued}
 
     @app.post("/api/sources/bili/kick")
     async def bili_task_kick() -> dict[str, Any]:

@@ -13,6 +13,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -24,6 +25,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Free-only admission must remain fenced through the actual dispatch: the
+# default chain can be switched in place while a request waits on a semaphore.
+_FREE_ONLY_BUDGET_ROUTE: ContextVar[bool] = ContextVar("free_only_budget_route", default=False)
 
 
 @asynccontextmanager
@@ -988,7 +993,16 @@ class LLMRegistry:
         if target not in self._providers:
             available = ", ".join(self._providers.keys())
             raise KeyError(f"LLM provider '{target}' not found. Available: {available}")
-        return self._providers[target]
+        provider = self._providers[target]
+        if _FREE_ONLY_BUDGET_ROUTE.get():
+            from .sponsored_adapter import SponsoredChatAdapter
+
+            if not isinstance(provider, SponsoredChatAdapter):
+                raise LLMDailyBudgetExceededError(
+                    "LLM route changed after free-only budget admission; "
+                    "refusing possible paid dispatch. Retry with the current route."
+                )
+        return provider
 
     @property
     def available_providers(self) -> list[str]:
@@ -1759,6 +1773,15 @@ class LLMRegistry:
                     error=str(exc),
                 )
         return results
+
+    def is_guaranteed_free_chain(self, instance_ids: list[str] | None = None) -> bool:
+        """Only built-in signed sponsored instances qualify, never BYOK heuristics."""
+        from .sponsored_adapter import SponsoredChatAdapter
+
+        names = self._fallback_order() if instance_ids is None else instance_ids
+        return bool(names) and all(
+            isinstance(self._providers.get(name), SponsoredChatAdapter) for name in names
+        )
 
     def _fallback_order(self) -> list[str]:
         """Return the sequential CHAT-fallback provider order.

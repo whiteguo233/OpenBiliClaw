@@ -426,6 +426,8 @@ docker restart openbiliclaw-backend
 
 ## 🏛️ 架构概览
 
+B 站扩展搜索兜底：领取租约 → 持久化回执 → 幂等候选入库 → 原子结束任务与关键词；失败可按已有回执恢复。
+
 免费模型发行：本机私库编译并签名 → 主仓接收五个成品 → Core 核验 → 仅变更应用版本时复用同一份 SDK。[复用条件](docs/modules/runtime.md#免费-sdk-按契约复用)
 
 ```text
