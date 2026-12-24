@@ -943,13 +943,18 @@ class AvoidanceSpeculator:
         profile: OnionProfile,
         *,
         feedback_history: object | None,
+        generated_at: str = "",
     ) -> list[SpeculativeAvoidance]:
-        if not candidates:
+        if not candidates and not generated_at:
             return []
         generated: list[SpeculativeAvoidance] = []
 
         def _mutate(state: AvoidanceState) -> None:
             nonlocal generated
+            if generated_at:
+                state.last_generation_at = generated_at
+            if not candidates:
+                return
             slots = self._max_active - sum(1 for item in state.active if item.status == "active")
             if slots <= 0:
                 return
@@ -1137,12 +1142,18 @@ class AvoidanceSpeculator:
 
         if self._should_generate(state, now):
             pre_active_domains = {item.domain for item in state.active if item.status == "active"}
+            prev_last_generation_at = state.last_generation_at
             snapshot = await self._generate(profile, state, now, feedback_history=feedback_history)
             candidates = [
                 item
                 for item in snapshot.active
                 if item.status == "active" and item.domain not in pre_active_domains
             ]
+            generated_at = (
+                snapshot.last_generation_at
+                if snapshot.last_generation_at != prev_last_generation_at
+                else ""
+            )
             latest_feedback = self._latest_feedback_history(
                 feedback_history=feedback_history,
                 feedback_history_loader=feedback_history_loader,
@@ -1151,6 +1162,7 @@ class AvoidanceSpeculator:
                 candidates,
                 profile,
                 feedback_history=latest_feedback,
+                generated_at=generated_at,
             )
 
         if result.promoted:
@@ -1403,6 +1415,7 @@ class AvoidanceSpeculator:
         for candidate in selected_candidates:
             state.active.append(candidate)
             existing_domains.add(candidate.domain.lower())
-        if selected_candidates:
-            state.last_generation_at = now.isoformat()
+        # Stamp cooldown even when 0 candidates survive quality gate so every
+        # subsequent tick doesn't hammer the LLM in a tight loop.
+        state.last_generation_at = now.isoformat()
         return state

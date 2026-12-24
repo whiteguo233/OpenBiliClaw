@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING
+
+from openbiliclaw.memory.json_state import write_json_atomic, write_text_atomic
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -159,12 +160,10 @@ def sync_profile_files(profile: OnionProfile, data_dir: Path) -> None:
     md_path = memory_dir / "soul_profile.md"
 
     profile_dict = profile.to_dict()
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(profile_dict, f, ensure_ascii=False, indent=2)
+    write_json_atomic(json_path, profile_dict)
 
     md_content = render_profile_markdown(profile)
-    with open(md_path, "w", encoding="utf-8") as f:
-        f.write(md_content)
+    write_text_atomic(md_path, md_content)
 
     logger.debug("Synced profile files: %s, %s", json_path, md_path)
 

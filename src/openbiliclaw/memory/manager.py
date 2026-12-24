@@ -15,13 +15,15 @@ import asyncio
 import json
 import logging
 import os
-import uuid
-from contextlib import suppress
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from openbiliclaw.memory.json_state import update_json_state
+from openbiliclaw.memory.json_state import (
+    read_json_state,
+    update_json_state,
+    write_json_atomic,
+)
 from openbiliclaw.sources.event_format import default_signal_strength_for_event
 from openbiliclaw.storage.database import Database, EventInsertResult
 
@@ -69,6 +71,12 @@ _DISCOVERY_RUNTIME_TIMESTAMP_MAP_KEYS = (
     "probed_avoidance_domains",
     "probed_avoidance_axes",
 )
+_DISCOVERY_RUNTIME_HISTORY_CAP = 500
+_DISCOVERY_RUNTIME_MAP_CAP = 500
+_EXPLORATION_BUFFER_MAX_ENTRIES = 200
+_COGNITION_UPDATES_MAX_ITEMS = 200
+_INSIGHT_CANDIDATES_MAX_ITEMS = 300
+_INSIGHT_CANDIDATES_MAX_APPLIED = 100
 
 
 class MemoryLayer:
@@ -341,28 +349,18 @@ class MemoryManager:
 
         append_changelog(entry, self._data_dir)
 
-    def load_feedback_state(self) -> dict[str, object]:
-        """Load feedback-processing cursor state from disk.
-
-        ``unified_interest_line_migrated_at`` records the v1 direct-ingest
-        rollout. ``feedback_owner_version`` / ``feedback_owner_cutover_at``
-        fence that old ownership model from the v2 durable cursor owner. All
-        fields live beside the cursor so one atomic replace publishes the
-        ownership boundary and its watermark together.
-        """
-        default_state = {
+    def _default_feedback_state(self) -> dict[str, object]:
+        return {
             "last_processed_feedback_event_id": 0,
             "last_feedback_reanalyzed_at": "",
             "unified_interest_line_migrated_at": "",
             "feedback_owner_version": 0,
             "feedback_owner_cutover_at": "",
         }
-        if not self._feedback_state_path.exists():
-            return default_state
-        with open(self._feedback_state_path, encoding="utf-8") as file:
-            loaded = json.load(file)
+
+    def _normalize_feedback_state(self, loaded: object) -> dict[str, object]:
         if not isinstance(loaded, dict):
-            return default_state
+            return self._default_feedback_state()
         return {
             "last_processed_feedback_event_id": self._to_int(
                 loaded.get("last_processed_feedback_event_id", 0)
@@ -375,6 +373,21 @@ class MemoryManager:
             "feedback_owner_cutover_at": str(loaded.get("feedback_owner_cutover_at", "")),
         }
 
+    def load_feedback_state(self) -> dict[str, object]:
+        """Load feedback-processing cursor state from disk.
+
+        ``unified_interest_line_migrated_at`` records the v1 direct-ingest
+        rollout. ``feedback_owner_version`` / ``feedback_owner_cutover_at``
+        fence that old ownership model from the v2 durable cursor owner. All
+        fields live beside the cursor so one atomic replace publishes the
+        ownership boundary and its watermark together.
+        """
+        return read_json_state(
+            self._feedback_state_path,
+            default_factory=self._default_feedback_state,
+            normalize=self._normalize_feedback_state,
+        )
+
     def save_feedback_state(self, state: dict[str, object]) -> None:
         """Persist feedback-processing cursor state to disk.
 
@@ -383,55 +396,43 @@ class MemoryManager:
         defaulted away. The temp-file replace keeps the cursor and owner fence
         on one crash-safe publication boundary.
         """
-        self._feedback_state_path.parent.mkdir(parents=True, exist_ok=True)
-        preserved = self.load_feedback_state()
-        migrated_at = str(
-            state.get(
-                "unified_interest_line_migrated_at",
-                preserved.get("unified_interest_line_migrated_at", ""),
-            )
-        )
-        payload = {
-            "last_processed_feedback_event_id": self._to_int(
-                state.get("last_processed_feedback_event_id", 0)
-            ),
-            "last_feedback_reanalyzed_at": str(state.get("last_feedback_reanalyzed_at", "")),
-            "unified_interest_line_migrated_at": migrated_at,
-            "feedback_owner_version": self._to_int(
-                state.get(
-                    "feedback_owner_version",
-                    preserved.get("feedback_owner_version", 0),
-                )
-            ),
-            "feedback_owner_cutover_at": str(
-                state.get(
-                    "feedback_owner_cutover_at",
-                    preserved.get("feedback_owner_cutover_at", ""),
-                )
-            ),
-        }
-        # Unique tmp name per write: the feedback scheduler and other
-        # owners can save concurrently, and a shared ``*.tmp`` name raced —
-        # the loser hit FileNotFoundError when its os.replace ran after the
-        # winner had already renamed the tmp file away.
-        temporary_path = self._feedback_state_path.with_name(
-            f"{self._feedback_state_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        )
-        try:
-            with open(temporary_path, "w", encoding="utf-8") as file:
-                json.dump(payload, file, ensure_ascii=False, indent=2)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary_path, self._feedback_state_path)
-        finally:
-            # After a successful replace the tmp file is gone; on failure,
-            # remove the orphaned tmp so retries never inherit stale bytes.
-            with suppress(OSError):
-                temporary_path.unlink()
 
-    def load_account_sync_state(self) -> dict[str, object]:
-        """Load account-side sync cursor state from disk."""
-        default_state = {
+        def _mutate(preserved: dict[str, object]) -> dict[str, object]:
+            return {
+                "last_processed_feedback_event_id": self._to_int(
+                    state.get("last_processed_feedback_event_id", 0)
+                ),
+                "last_feedback_reanalyzed_at": str(state.get("last_feedback_reanalyzed_at", "")),
+                "unified_interest_line_migrated_at": str(
+                    state.get(
+                        "unified_interest_line_migrated_at",
+                        preserved.get("unified_interest_line_migrated_at", ""),
+                    )
+                ),
+                "feedback_owner_version": self._to_int(
+                    state.get(
+                        "feedback_owner_version",
+                        preserved.get("feedback_owner_version", 0),
+                    )
+                ),
+                "feedback_owner_cutover_at": str(
+                    state.get(
+                        "feedback_owner_cutover_at",
+                        preserved.get("feedback_owner_cutover_at", ""),
+                    )
+                ),
+            }
+
+        update_json_state(
+            self._feedback_state_path,
+            default_factory=self._default_feedback_state,
+            normalize=self._normalize_feedback_state,
+            serialize=self._normalize_feedback_state,
+            mutate=_mutate,
+        )
+
+    def _default_account_sync_state(self) -> dict[str, object]:
+        return {
             "last_history_view_at": 0,
             "last_history_bvid": "",
             "history_bvids_at_last_view_at": [],
@@ -446,12 +447,10 @@ class MemoryManager:
             "last_sync_error_kind": "",
             "last_sync_issues": [],
         }
-        if not self._account_sync_state_path.exists():
-            return default_state
-        with open(self._account_sync_state_path, encoding="utf-8") as file:
-            loaded = json.load(file)
+
+    def _normalize_account_sync_state(self, loaded: object) -> dict[str, object]:
         if not isinstance(loaded, dict):
-            return default_state
+            return self._default_account_sync_state()
         return {
             "last_history_view_at": self._to_int(loaded.get("last_history_view_at", 0)),
             "last_history_bvid": str(loaded.get("last_history_bvid", "")),
@@ -473,28 +472,18 @@ class MemoryManager:
             "last_sync_issues": self._as_sync_issue_list(loaded.get("last_sync_issues", [])),
         }
 
+    def load_account_sync_state(self) -> dict[str, object]:
+        """Load account-side sync cursor state from disk."""
+        return read_json_state(
+            self._account_sync_state_path,
+            default_factory=self._default_account_sync_state,
+            normalize=self._normalize_account_sync_state,
+        )
+
     def save_account_sync_state(self, state: dict[str, object]) -> None:
         """Persist account-side sync cursor state to disk."""
-        self._account_sync_state_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "last_history_view_at": self._to_int(state.get("last_history_view_at", 0)),
-            "last_history_bvid": str(state.get("last_history_bvid", "")),
-            "history_bvids_at_last_view_at": self._as_str_list(
-                state.get("history_bvids_at_last_view_at", [])
-            ),
-            "last_favorites_sync_at": str(state.get("last_favorites_sync_at", "")),
-            "favorite_signature": str(state.get("favorite_signature", "")),
-            "favorite_bvids": self._as_str_list(state.get("favorite_bvids", [])),
-            "last_following_sync_at": str(state.get("last_following_sync_at", "")),
-            "following_signature": str(state.get("following_signature", "")),
-            "following_mids": self._as_str_list(state.get("following_mids", [])),
-            "last_account_sync_at": str(state.get("last_account_sync_at", "")),
-            "last_sync_error": str(state.get("last_sync_error", "")),
-            "last_sync_error_kind": str(state.get("last_sync_error_kind", "")),
-            "last_sync_issues": self._as_sync_issue_list(state.get("last_sync_issues", [])),
-        }
-        with open(self._account_sync_state_path, "w", encoding="utf-8") as file:
-            json.dump(payload, file, ensure_ascii=False, indent=2)
+        payload = self._normalize_account_sync_state(state)
+        write_json_atomic(self._account_sync_state_path, payload)
 
     def load_source_bootstrap_state(self) -> dict[str, object]:
         """Load cross-task bootstrap dedupe state for extension sources."""
@@ -603,11 +592,11 @@ class MemoryManager:
 
     def load_discovery_runtime_state(self) -> dict[str, object]:
         """Load continuous-discovery runtime state from disk."""
-        if not self._discovery_runtime_state_path.exists():
-            return self._default_discovery_runtime_state()
-        with open(self._discovery_runtime_state_path, encoding="utf-8") as file:
-            loaded = json.load(file)
-        return self._normalize_discovery_runtime_state(loaded)
+        return read_json_state(
+            self._discovery_runtime_state_path,
+            default_factory=self._default_discovery_runtime_state,
+            normalize=self._normalize_discovery_runtime_state,
+        )
 
     def load_resolved_init_discovery_run(self) -> str:
         """Read the single durable first-pool recovery receipt, if present."""
@@ -666,9 +655,16 @@ class MemoryManager:
     def save_discovery_runtime_state(self, state: dict[str, object]) -> None:
         """Persist continuous-discovery runtime state to disk."""
         incoming = self._normalize_discovery_runtime_state(state)
+        explicit_probe_kind = "last_probe_kind" in state
+        explicit_exploration_buffer = "short_term_exploration_buffer" in state
 
         def _merge(latest: dict[str, object]) -> dict[str, object]:
-            return self._merge_discovery_runtime_state(latest=latest, incoming=incoming)
+            return self._merge_discovery_runtime_state(
+                latest=latest,
+                incoming=incoming,
+                explicit_probe_kind=explicit_probe_kind,
+                explicit_exploration_buffer=explicit_exploration_buffer,
+            )
 
         self.update_discovery_runtime_state(_merge)
 
@@ -677,7 +673,6 @@ class MemoryManager:
         mutator: Callable[[dict[str, object]], dict[str, object] | None],
     ) -> dict[str, object]:
         """Atomically update continuous-discovery runtime state from latest disk data."""
-        from openbiliclaw.memory.json_state import update_json_state
 
         def _mutate(state: dict[str, object]) -> dict[str, object]:
             result = mutator(state)
@@ -696,30 +691,48 @@ class MemoryManager:
         *,
         latest: dict[str, object],
         incoming: dict[str, object],
+        explicit_probe_kind: bool = True,
+        explicit_exploration_buffer: bool = True,
     ) -> dict[str, object]:
         merged = dict(incoming)
         for key in _DISCOVERY_RUNTIME_HISTORY_KEYS:
             merged[key] = self._merge_dict_records(
                 self._as_dict_list(latest.get(key, [])),
                 self._as_dict_list(incoming.get(key, [])),
+                max_items=_DISCOVERY_RUNTIME_HISTORY_CAP,
             )
 
-        merged["short_term_exploration_buffer"] = {
-            "entries": self._merge_dict_records(
-                self._exploration_entries(latest.get("short_term_exploration_buffer")),
+        # When the caller explicitly passes short_term_exploration_buffer, treat
+        # it as authoritative so popped/evicted entries are never resurrected
+        # from the prior disk snapshot. Only preserve latest when omitted.
+        if explicit_exploration_buffer:
+            buffer_entries = self._merge_dict_records(
+                [],
                 self._exploration_entries(incoming.get("short_term_exploration_buffer")),
+                max_items=_EXPLORATION_BUFFER_MAX_ENTRIES,
             )
-        }
+        else:
+            buffer_entries = self._merge_dict_records(
+                self._exploration_entries(latest.get("short_term_exploration_buffer")),
+                [],
+                max_items=_EXPLORATION_BUFFER_MAX_ENTRIES,
+            )
+        merged["short_term_exploration_buffer"] = {"entries": buffer_entries}
 
         for key in _DISCOVERY_RUNTIME_TIMESTAMP_MAP_KEYS:
             merged[key] = self._merge_timestamp_map(
                 self._as_str_map(latest.get(key, {})),
                 self._as_str_map(incoming.get(key, {})),
+                max_items=_DISCOVERY_RUNTIME_MAP_CAP,
             )
 
         latest_kind = str(latest.get("last_probe_kind", "")).strip()
         incoming_kind = str(incoming.get("last_probe_kind", "")).strip()
-        if latest_kind:
+        if explicit_probe_kind and not incoming_kind:
+            # Explicit empty string clears last_probe_kind instead of getting
+            # permanently stuck on the previous value.
+            merged["last_probe_kind"] = ""
+        elif latest_kind:
             merged["last_probe_kind"] = latest_kind
         elif incoming_kind:
             merged["last_probe_kind"] = incoming_kind
@@ -731,18 +744,25 @@ class MemoryManager:
         self,
         latest: dict[str, str],
         incoming: dict[str, str],
+        *,
+        max_items: int = _DISCOVERY_RUNTIME_MAP_CAP,
     ) -> dict[str, str]:
         merged = dict(latest)
         for key, timestamp in incoming.items():
             previous = merged.get(key)
             if previous is None or str(timestamp) > str(previous):
                 merged[key] = str(timestamp)
+        if max_items > 0 and len(merged) > max_items:
+            ranked = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
+            merged = dict(ranked[:max_items])
         return merged
 
     def _merge_dict_records(
         self,
         first: list[dict[str, object]],
         second: list[dict[str, object]],
+        *,
+        max_items: int = _DISCOVERY_RUNTIME_HISTORY_CAP,
     ) -> list[dict[str, object]]:
         records: list[dict[str, object]] = []
         seen: set[tuple[tuple[str, str], ...]] = set()
@@ -752,13 +772,18 @@ class MemoryManager:
                 continue
             seen.add(key)
             records.append(dict(item))
+        if max_items > 0 and len(records) > max_items:
+            records = records[-max_items:]
         return records
 
     def _normalize_exploration_buffer(self, raw: object) -> dict[str, object]:
         if not isinstance(raw, dict):
             return {"entries": []}
         payload = dict(raw)
-        payload["entries"] = self._as_dict_list(raw.get("entries", []))
+        entries = self._as_dict_list(raw.get("entries", []))
+        if len(entries) > _EXPLORATION_BUFFER_MAX_ENTRIES:
+            entries = entries[-_EXPLORATION_BUFFER_MAX_ENTRIES:]
+        payload["entries"] = entries
         return payload
 
     def _exploration_entries(self, raw: object) -> list[dict[str, object]]:
@@ -768,35 +793,48 @@ class MemoryManager:
 
     def load_insight_candidates(self) -> list[dict[str, object]]:
         """Load dialogue-derived insight candidates from disk."""
-        if not self._insight_candidates_path.exists():
-            return []
-        with open(self._insight_candidates_path, encoding="utf-8") as file:
-            loaded = json.load(file)
-        if not isinstance(loaded, list):
-            return []
-        return [item for item in loaded if isinstance(item, dict)]
+        return read_json_state(
+            self._insight_candidates_path,
+            default_factory=list,
+            normalize=lambda raw: (
+                [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+            ),
+        )
 
     def save_insight_candidates(self, candidates: list[dict[str, object]]) -> None:
-        """Persist dialogue-derived insight candidates to disk."""
-        self._insight_candidates_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._insight_candidates_path, "w", encoding="utf-8") as file:
-            json.dump(candidates, file, ensure_ascii=False, indent=2)
+        """Persist dialogue-derived insight candidates to disk (bounded & atomic)."""
+        valid = [dict(item) for item in candidates if isinstance(item, dict)]
+        pending = [item for item in valid if not item.get("applied")]
+        applied = [item for item in valid if item.get("applied")]
+        if len(applied) > _INSIGHT_CANDIDATES_MAX_APPLIED:
+            applied = sorted(
+                applied,
+                key=lambda item: str(item.get("updated_at") or item.get("created_at") or ""),
+            )[-_INSIGHT_CANDIDATES_MAX_APPLIED:]
+        combined = [*pending, *applied]
+        if len(combined) > _INSIGHT_CANDIDATES_MAX_ITEMS:
+            overflow = len(combined) - _INSIGHT_CANDIDATES_MAX_ITEMS
+            if overflow <= len(applied):
+                combined = [*pending, *applied[overflow:]]
+            else:
+                combined = pending[-_INSIGHT_CANDIDATES_MAX_ITEMS:]
+        write_json_atomic(self._insight_candidates_path, combined)
 
     def load_cognition_updates(self) -> list[dict[str, object]]:
         """Load cognition updates generated from preference/profile shifts."""
-        if not self._cognition_updates_path.exists():
-            return []
-        with open(self._cognition_updates_path, encoding="utf-8") as file:
-            loaded = json.load(file)
-        if not isinstance(loaded, list):
-            return []
-        return [item for item in loaded if isinstance(item, dict)]
+        return read_json_state(
+            self._cognition_updates_path,
+            default_factory=list,
+            normalize=lambda raw: (
+                [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+            ),
+        )
 
     def save_cognition_updates(self, updates: list[dict[str, object]]) -> None:
         """Persist cognition updates generated from preference/profile shifts."""
-        self._cognition_updates_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._cognition_updates_path, "w", encoding="utf-8") as file:
-            json.dump(updates, file, ensure_ascii=False, indent=2)
+        valid = [dict(item) for item in updates if isinstance(item, dict)]
+        bounded = valid[:_COGNITION_UPDATES_MAX_ITEMS]
+        write_json_atomic(self._cognition_updates_path, bounded)
 
     def load_profile_overrides(self) -> ProfileOverrides:
         """Load user-authored profile overrides from disk.
@@ -805,12 +843,17 @@ class MemoryManager:
         unreadable, so the effective profile equals the AI profile until the
         user makes their first edit (backward-compatible).
         """
+        from openbiliclaw.memory.json_state import _file_lock, _process_lock
         from openbiliclaw.soul.overrides import ProfileOverrides
 
         if not self._profile_overrides_path.exists():
             return ProfileOverrides()
         try:
-            with open(self._profile_overrides_path, encoding="utf-8") as file:
+            with (
+                _process_lock(self._profile_overrides_path),
+                _file_lock(self._profile_overrides_path),
+                open(self._profile_overrides_path, encoding="utf-8") as file,
+            ):
                 loaded = json.load(file)
         except (OSError, ValueError) as exc:
             # ValueError covers json.JSONDecodeError. A corrupt overrides file
@@ -827,9 +870,7 @@ class MemoryManager:
         via the same ``profile_updated`` channel used by every other
         profile-mutating path.
         """
-        self._profile_overrides_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._profile_overrides_path, "w", encoding="utf-8") as file:
-            json.dump(overrides.to_dict(), file, ensure_ascii=False, indent=2)
+        write_json_atomic(self._profile_overrides_path, overrides.to_dict())
         self._notify_profile_changed()
 
     def get_layer(self, name: str) -> MemoryLayer:

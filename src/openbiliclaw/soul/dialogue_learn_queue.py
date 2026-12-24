@@ -945,6 +945,19 @@ class DialogueSettlementQueue:
         if not self.worker_alive:
             self.start()
 
+        # Check queue capacity BEFORE allocating a sequence number or mutating
+        # the anchor registry (reserve/snapshot). Dropping after reserve would
+        # leave an unresolvable AnchorReserved head and leak reference counts.
+        if self._queue.qsize() >= self._max_depth and not completion:
+            self._dropped_jobs += 1
+            logger.warning(
+                "DialogueSettlementQueue reached max depth=%d; dropping "
+                "non-completion background job (kind=%s)",
+                self._max_depth,
+                parsed_kind.value,
+            )
+            return None
+
         sequence = self._next_sequence
         self._next_sequence += 1
         job_id = uuid4().hex
@@ -1025,15 +1038,6 @@ class DialogueSettlementQueue:
             sequence=sequence,
             completion=completion_future,
         )
-        if self._queue.qsize() >= self._max_depth and not completion:
-            self._dropped_jobs += 1
-            logger.warning(
-                "DialogueSettlementQueue reached max depth=%d; dropping "
-                "non-completion background job (kind=%s)",
-                self._max_depth,
-                parsed_kind.value,
-            )
-            return None
         self._queue.put_nowait(job)
         depth = self._queue.qsize()
         if depth >= _QUEUE_DEPTH_WARN:

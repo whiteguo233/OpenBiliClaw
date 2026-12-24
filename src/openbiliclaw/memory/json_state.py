@@ -17,6 +17,7 @@ T = TypeVar("T")
 _MISSING = object()
 _LOCKS: dict[Path, threading.RLock] = {}
 _LOCKS_GUARD = threading.Lock()
+_THREAD_FILE_LOCK_STATE = threading.local()
 
 
 def _process_lock(path: Path) -> threading.RLock:
@@ -29,13 +30,43 @@ def _process_lock(path: Path) -> threading.RLock:
         return lock
 
 
+def _thread_file_lock_depths() -> dict[Path, int]:
+    depths = getattr(_THREAD_FILE_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _THREAD_FILE_LOCK_STATE.depths = depths
+    return cast("dict[Path, int]", depths)
+
+
 @contextmanager
 def _file_lock(path: Path) -> Iterator[None]:
     lock_path = path.with_suffix(path.suffix + ".lock")
+    key = lock_path.resolve()
+    depths = _thread_file_lock_depths()
+    depth = depths.get(key, 0)
+    if depth > 0:
+        depths[key] = depth + 1
+        try:
+            yield
+        finally:
+            remaining = depths.get(key, 1) - 1
+            if remaining <= 0:
+                depths.pop(key, None)
+            else:
+                depths[key] = remaining
+        return
     with exclusive_file_lock(lock_path) as acquired:
         if not acquired:  # pragma: no cover - blocking mode always acquires
             raise RuntimeError(f"failed to acquire blocking lock: {lock_path}")
-        yield
+        depths[key] = 1
+        try:
+            yield
+        finally:
+            remaining = depths.get(key, 1) - 1
+            if remaining <= 0:
+                depths.pop(key, None)
+            else:
+                depths[key] = remaining
 
 
 @contextmanager
@@ -134,6 +165,34 @@ def _atomic_write_json(path: Path, payload: object) -> None:
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        _replace_with_retry(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def write_json_atomic(path: Path, payload: object) -> None:
+    """Persist ``payload`` as JSON to ``path`` under the path locks atomically."""
+    path = Path(path)
+    with _process_lock(path), _file_lock(path):
+        _atomic_write_json(path, payload)
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    """Persist UTF-8 ``content`` to ``path`` under the path locks atomically."""
+    path = Path(path)
+    with _process_lock(path), _file_lock(path):
+        _atomic_write_text(path, content)
 
 
 def update_json_state(

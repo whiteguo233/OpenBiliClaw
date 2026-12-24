@@ -559,7 +559,11 @@ class ConfusionManager:
             return confusion.status if confusion is not None else None
         current = now or datetime.now()
         if resolution == _RESOLUTION_REAL_INTEREST:
-            self._begin_replay(confusion, now=current)
+            # Keep held updates in ``held`` until ``replay_held_updates``
+            # actually submits them via ``begin_replay``. Stamping
+            # ``replaying`` + ``replay_submitted_at`` prematurely here would
+            # cause a process restart before the next replay pass to abandon
+            # them as ``applied_unverified``.
             terminal = "resolved"
         else:
             self._discard_all_held(confusion)
@@ -799,6 +803,28 @@ class ConfusionManager:
                 held_updates=[h.to_dict() for h in confusion.held_updates],
             )
 
+    def begin_replay(self, confusion_id: int, *, now: datetime | None = None) -> bool:
+        """Transition ``held`` updates → ``replaying`` with a submission receipt.
+
+        Must be called ONLY when the held-replay consumer is actually
+        submitting the replay for execution, so a restart prior to replay
+        never abandons unsubmitted held updates as ``applied_unverified``.
+        """
+        if self._db is None:
+            return False
+        confusion = self.get(confusion_id)
+        if confusion is None or confusion.status != "resolved":
+            return False
+        if not any(held.state == "held" for held in confusion.held_updates):
+            return False
+        current = now or datetime.now()
+        self._begin_replay(confusion, now=current)
+        self._db.update_confusion(
+            confusion_id,
+            held_updates=[h.to_dict() for h in confusion.held_updates],
+        )
+        return True
+
     def _begin_replay(self, confusion: Confusion, *, now: datetime) -> None:
         """Move ``held`` updates → ``replaying`` and persist the receipt.
 
@@ -816,18 +842,16 @@ class ConfusionManager:
             held.replay_attempts += 1
 
     def pending_replays(self) -> list[Confusion]:
-        """Resolved confusions with held updates still in ``replaying`` state.
+        """Resolved real-interest confusions with held updates awaiting replay.
 
-        These were flipped to ``replaying`` (with a receipt) by
-        :meth:`resolve` on a real-interest resolution but have not yet been
-        rebased into a preference analysis. The 12h held-replay consumer picks
-        them up, feeds the held topics as evidence, then calls
-        :meth:`mark_replay_applied`.
+        Includes items still in ``held`` (resolved as ``real_interest`` but not
+        yet submitted) as well as any un-receipted ``replaying`` items.
         """
         return [
             confusion
             for confusion in self._list(["resolved"])
-            if any(held.state == "replaying" for held in confusion.held_updates)
+            if confusion.resolution == _RESOLUTION_REAL_INTEREST
+            and any(held.state in {"held", "replaying"} for held in confusion.held_updates)
         ]
 
     def mark_replay_applied(self, confusion_id: int) -> None:
@@ -839,7 +863,7 @@ class ConfusionManager:
             return
         changed = False
         for held in confusion.held_updates:
-            if held.state == "replaying":
+            if held.state in {"held", "replaying"}:
                 held.state = "applied"
                 changed = True
         if changed:

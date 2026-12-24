@@ -677,9 +677,15 @@ def test_resolve_real_interest_begins_held_replay(tmp_path: Path) -> None:
     restored = mgr.get(cid)
     assert restored.status == "resolved"
     only = restored.held_updates[0]
-    assert only.state == "replaying"
-    assert only.replay_submitted_at  # receipt persisted in the same txn
-    assert only.batch_id
+    # resolve() must NOT prematurely stamp replay_submitted_at before replay
+    # actually runs; begin_replay() writes the submission receipt.
+    assert only.state == "held"
+    assert only.replay_submitted_at == ""
+    assert mgr.begin_replay(cid) is True
+    submitted = mgr.get(cid).held_updates[0]
+    assert submitted.state == "replaying"
+    assert submitted.replay_submitted_at
+    assert submitted.batch_id
 
 
 def test_resolve_proxy_discards_held(tmp_path: Path) -> None:
@@ -779,8 +785,9 @@ def test_recover_replaying_with_receipt_marks_applied_unverified(tmp_path: Path)
     cid = db.insert_confusion(topic="a", observation="x")
     held = HeldUpdate(held_id="h1", topic="a")
     db.update_confusion(cid, held_updates=[held.to_dict()])
-    mgr.resolve(cid, resolution="real_interest")  # → replaying + receipt
-    # Simulate crash: applied never ran. Recovery must NOT resubmit.
+    mgr.resolve(cid, resolution="real_interest")
+    mgr.begin_replay(cid)  # → replaying + receipt
+    # Simulate crash after replay submission: applied never ran. Recovery must NOT resubmit.
     touched = mgr.recover_replaying()
     assert cid in touched
     only = mgr.get(cid).held_updates[0]
