@@ -235,3 +235,4 @@ openbiliclaw discover --source weibo --limit 20 --force
 - `tests/test_weibo_contract.py` — capability-specific auth、任务桥、精确 mapping 与不适用能力的 exclusion nodeid
 - `tests/fixtures/weibo/*.redacted.json` — success、empty 与 schema-drift 的真实脱敏响应证据
 - `docs/platform-source-contract.weibo.toml` / `docs/platform-source-acceptance.weibo.md` — 可执行来源契约与验收台账
+- 安全与初始化加固：`WeiboTaskQueue` 改为按 DB 实例一次性幂等建表（无 `executescript()`）、通过 `task_result_protocol` 拒绝空 `claim_token` 绕过；`source_bootstrap.py` 已将 `weibo` 纳入 `seed_guided_init_attempts()` 与全平台 `in_progress` 过期租约回收；`identity_keys.py` 校验 X 域名后不再将微博 `/status/` URL 误归为 X 推文。

@@ -16,10 +16,19 @@ Two interchangeable backends:
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+from contextlib import suppress
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import Any
+from urllib.parse import urlsplit
+
+from openbiliclaw.sources.web_public import (
+    DNSResolver,
+    _is_global_address,
+    _system_resolver,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +69,44 @@ class PageSnapshot:
     anchors: list[tuple[str, str]] = field(default_factory=list)
 
 
+_BLOCKED_CDP_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+async def _validate_cdp_navigation_url(
+    url: str,
+    *,
+    resolver: DNSResolver | None = None,
+) -> str:
+    """Validate that a CDP navigation target is an http(s) public-IP URL."""
+    candidate = str(url or "").strip()
+    if not candidate or any(ord(char) < 32 or ord(char) == 127 for char in candidate):
+        raise ValueError(f"Unsupported CDP navigation URL: {candidate!r}")
+    parts = urlsplit(candidate)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"CDP navigation requires http(s) scheme, got: {scheme!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("CDP navigation rejects URLs with embedded credentials")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith(_BLOCKED_CDP_HOST_SUFFIXES):
+        raise ValueError(f"CDP navigation blocked non-public host: {host!r}")
+    port = parts.port or (443 if scheme == "https" else 80)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        dns_resolver = resolver or _system_resolver
+        try:
+            addresses = await dns_resolver(host, port)
+        except Exception as exc:
+            raise ValueError(f"CDP navigation DNS resolution failed for {host!r}") from exc
+        if not addresses or any(not _is_global_address(str(addr)) for addr in addresses):
+            raise ValueError(f"CDP navigation blocked non-public destination: {host!r}") from None
+    else:
+        if not _is_global_address(host):
+            raise ValueError(f"CDP navigation blocked non-public IP: {host!r}")
+    return candidate
+
+
 def _async_playwright() -> Any:
     """Lazily import ``playwright.async_api.async_playwright``.
 
@@ -93,8 +140,11 @@ class BrowserManager:
         executable: str = "",
         headed: bool = False,
         cdp_url: str = "",
+        *,
+        resolver: DNSResolver | None = None,
     ) -> None:
         self._cdp_url = cdp_url.strip()
+        self._resolver = resolver
 
         if not self._cdp_url:
             from openbiliclaw.bilibili.browser import BilibiliBrowser
@@ -154,25 +204,34 @@ class BrowserManager:
 
     async def _get_page_snapshot_cdp(self, url: str) -> PageSnapshot:
         """Connect to the running Chrome via CDP, navigate, return snapshot."""
+        safe_url = await _validate_cdp_navigation_url(url, resolver=self._resolver)
         async with _async_playwright() as pw:
             browser = await pw.chromium.connect_over_cdp(self._cdp_url)
             try:
+                created_context = not browser.contexts
                 context = browser.contexts[0] if browser.contexts else await browser.new_context()
-                page = await context.new_page()
                 try:
-                    await page.goto(url, wait_until="domcontentloaded")
+                    page = await context.new_page()
                     try:
-                        await page.wait_for_load_state("networkidle", timeout=5000)
-                    except Exception:
-                        # Many SPA feeds never go idle — DOMContentLoaded is enough
-                        # to give the JS extractor something to chew on.
-                        logger.debug("networkidle timeout for %s; proceeding", url)
-                    raw = await page.evaluate(_PAGE_SNAPSHOT_SCRIPT)
+                        await page.goto(safe_url, wait_until="domcontentloaded")
+                        try:
+                            await page.wait_for_load_state("networkidle", timeout=5000)
+                        except Exception:
+                            # Many SPA feeds never go idle — DOMContentLoaded is enough
+                            # to give the JS extractor something to chew on.
+                            logger.debug("networkidle timeout for %s; proceeding", safe_url)
+                        raw = await page.evaluate(_PAGE_SNAPSHOT_SCRIPT)
+                    finally:
+                        try:
+                            await page.close()
+                        except Exception:
+                            logger.debug("failed to close CDP page", exc_info=True)
                 finally:
-                    try:
-                        await page.close()
-                    except Exception:
-                        logger.debug("failed to close CDP page", exc_info=True)
+                    if created_context:
+                        close_ctx = getattr(context, "close", None)
+                        if callable(close_ctx):
+                            with suppress(Exception):
+                                await close_ctx()
             finally:
                 # ``close()`` on a CDP-connected browser only detaches — it
                 # does NOT terminate the host Chrome.

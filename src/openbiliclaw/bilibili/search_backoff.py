@@ -54,6 +54,10 @@ class SharedBackoff:
     # recovery probe; both anchor the half-window probe rhythm.
     activated_at: float = 0.0
     last_probe_at: float = 0.0
+    # Monotonic clear marker so a probe recovery in Process A propagates to
+    # Process B and prevents stale snapshots from resurrecting a cleared window.
+    cleared_at: float = 0.0
+    generation: int = 0
 
     def counters_fresh(self, now: float) -> bool:
         """Whether the persisted counters still belong to a live incident."""
@@ -89,17 +93,18 @@ def _state_path() -> Path | None:
         path: Path | None = _state_path_override
         return path
     if not _default_path_resolved:
-        _default_path_resolved = True
         try:
             from openbiliclaw.config import load_config
 
-            _resolved_default_path = load_config().data_path / _STATE_FILENAME
+            resolved = load_config().data_path / _STATE_FILENAME
         except Exception:
             logger.debug(
-                "bilibili search backoff: cannot resolve data dir — persistence disabled",
+                "bilibili search backoff: cannot resolve data dir — persistence disabled for now",
                 exc_info=True,
             )
-            _resolved_default_path = None
+            return None
+        _resolved_default_path = resolved
+        _default_path_resolved = True
     return _resolved_default_path
 
 
@@ -121,6 +126,8 @@ def _normalize(raw: Any) -> SharedBackoff:
         updated_at=max(0.0, _as_float(raw.get("updated_at"))),
         activated_at=max(0.0, _as_float(raw.get("activated_at"))),
         last_probe_at=max(0.0, _as_float(raw.get("last_probe_at"))),
+        cleared_at=max(0.0, _as_float(raw.get("cleared_at"))),
+        generation=max(0, int(_as_float(raw.get("generation")))),
     )
 
 
@@ -137,6 +144,8 @@ def _serialize(state: SharedBackoff) -> dict[str, object]:
         "updated_at": state.updated_at,
         "activated_at": state.activated_at,
         "last_probe_at": state.last_probe_at,
+        "cleared_at": state.cleared_at,
+        "generation": state.generation,
     }
 
 
@@ -173,26 +182,82 @@ def persist_shared_backoff(
     """
 
     def mutate(shared: SharedBackoff) -> SharedBackoff:
+        now = snapshot.updated_at if snapshot.updated_at > 0.0 else time.time()
         if clear:
-            return snapshot
+            cleared_at = max(shared.cleared_at, snapshot.cleared_at, now)
+            return SharedBackoff(
+                cooldown_until=0.0,
+                cooldown_level=0,
+                voucher_block_streak=0,
+                dom_fallback_until=0.0,
+                updated_at=now,
+                activated_at=0.0,
+                last_probe_at=0.0,
+                cleared_at=cleared_at,
+                generation=max(shared.generation, snapshot.generation) + 1,
+            )
+
+        # Ignore stale snapshots from an incident that was already cleared
+        # by another process, and never resurrect already-expired deadlines.
+        snapshot_is_pre_clear = (
+            shared.cleared_at > 0.0
+            and snapshot.activated_at > 0.0
+            and snapshot.activated_at <= shared.cleared_at
+        )
+        shared_cooldown = shared.cooldown_until if shared.cooldown_until > now else 0.0
+        snap_cooldown = (
+            0.0
+            if snapshot_is_pre_clear or snapshot.cooldown_until <= now
+            else snapshot.cooldown_until
+        )
+        merged_cooldown = max(shared_cooldown, snap_cooldown)
+
+        shared_fallback = shared.dom_fallback_until if shared.dom_fallback_until > now else 0.0
+        snap_fallback = (
+            0.0
+            if snapshot_is_pre_clear or snapshot.dom_fallback_until <= now
+            else snapshot.dom_fallback_until
+        )
+        merged_fallback = max(shared_fallback, snap_fallback)
+
         if reset_counters:
             level = snapshot.cooldown_level
             streak = snapshot.voucher_block_streak
-        elif shared.counters_fresh(snapshot.updated_at):
+        elif snapshot_is_pre_clear:
+            level = shared.cooldown_level
+            streak = shared.voucher_block_streak
+        elif shared.counters_fresh(now):
             level = max(shared.cooldown_level, snapshot.cooldown_level)
             streak = max(shared.voucher_block_streak, snapshot.voucher_block_streak)
         else:
             level = snapshot.cooldown_level
             streak = snapshot.voucher_block_streak
+
+        merged_activated = (
+            max(
+                shared.activated_at if shared_cooldown > 0.0 else 0.0,
+                snapshot.activated_at if snap_cooldown > 0.0 else 0.0,
+            )
+            if merged_cooldown > 0.0
+            else 0.0
+        )
+        merged_last_probe = (
+            max(
+                shared.last_probe_at if shared_cooldown > 0.0 else 0.0,
+                snapshot.last_probe_at if snap_cooldown > 0.0 else 0.0,
+            )
+            if merged_cooldown > 0.0
+            else 0.0
+        )
         return replace(
             shared,
-            cooldown_until=max(shared.cooldown_until, snapshot.cooldown_until),
+            cooldown_until=merged_cooldown,
             cooldown_level=level,
             voucher_block_streak=streak,
-            dom_fallback_until=max(shared.dom_fallback_until, snapshot.dom_fallback_until),
-            updated_at=snapshot.updated_at,
-            activated_at=max(shared.activated_at, snapshot.activated_at),
-            last_probe_at=max(shared.last_probe_at, snapshot.last_probe_at),
+            dom_fallback_until=merged_fallback,
+            updated_at=now,
+            activated_at=merged_activated,
+            last_probe_at=merged_last_probe,
         )
 
     path = _state_path()
@@ -210,6 +275,45 @@ def persist_shared_backoff(
         logger.debug(
             "bilibili search backoff: persist failed — in-process state only", exc_info=True
         )
+
+
+def try_consume_search_recovery_probe(now: float) -> tuple[bool, bool]:
+    """Atomically check and consume the shared recovery probe under one lock.
+
+    Returns ``(used_shared_store, claimed)``. When persistence is disabled or
+    fails, ``used_shared_store`` is ``False`` so the caller can fall back to
+    in-process probe tracking.
+    """
+    path = _state_path()
+    if path is None:
+        return False, False
+    claimed = False
+
+    def mutate(shared: SharedBackoff) -> SharedBackoff:
+        nonlocal claimed
+        due = shared.probe_due_at()
+        if due <= 0.0 or shared.cooldown_until <= now:
+            return shared
+        if now < due or shared.last_probe_at >= due:
+            return shared
+        claimed = True
+        return replace(shared, last_probe_at=max(shared.last_probe_at, now), updated_at=now)
+
+    try:
+        update_json_state(
+            path,
+            default_factory=SharedBackoff,
+            normalize=_normalize,
+            serialize=_serialize,
+            mutate=mutate,
+        )
+        return True, claimed
+    except Exception:
+        logger.debug(
+            "bilibili search backoff: atomic probe claim failed — in-process state only",
+            exc_info=True,
+        )
+        return False, False
 
 
 def mark_search_recovery_probe(now: float) -> None:

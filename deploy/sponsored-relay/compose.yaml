@@ -9,11 +9,11 @@ services:
       - /tmp:size=64m,mode=1777
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    pids_limit: 128
+    pids_limit: 512
     mem_limit: 1g
     environment:
       OBC_RELAY_STATE: /state/relay.db
-      OBC_RELAY_RUNTIME: /runtime/obc-sponsored-runtime --policy /runtime/sponsored-policy.json --data-dir /state/runtime
+      OBC_RELAY_RUNTIME: /runtime/obc-sponsored-runtime --policy /runtime/sponsored-policy.json --signature /runtime/sponsored-policy.sig --data-dir /state/runtime
     volumes:
       - state:/state
       - ${OBC_RELAY_SDK_DIR:?Set a verified Linux SDK directory}:/runtime:ro
@@ -21,7 +21,7 @@ services:
       - "80:80"
       - "443:443"
     healthcheck:
-      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8430/healthz', timeout=3)"]
+      test: [CMD, python, -c, "import urllib.request; opener=urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open('http://127.0.0.1:8430/healthz', timeout=3)"]
       interval: 30s
       timeout: 5s
       retries: 3

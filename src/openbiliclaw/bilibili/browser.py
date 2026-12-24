@@ -13,8 +13,10 @@ import logging
 import shutil
 import subprocess
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlparse
 
 from openbiliclaw.proc import no_window_kwargs
 
@@ -43,10 +45,12 @@ class BilibiliBrowser:
         executable: str = "",
         headed: bool = False,
         cookie: str = "",
+        timeout: float = 30.0,
     ) -> None:
         self._executable = executable or self._find_executable()
         self._headed = headed
         self._cookie = cookie
+        self._timeout = max(0.1, float(timeout))
         self._session_name = f"openbiliclaw-{uuid.uuid4().hex[:8]}"
 
     @staticmethod
@@ -100,11 +104,20 @@ class BilibiliBrowser:
         """Return the resolved executable name or path."""
         return self._executable
 
-    async def _run_command(self, *args: str) -> dict[str, Any]:
+    @staticmethod
+    def _validate_url(url: str) -> str:
+        candidate = str(url or "").strip()
+        parsed = urlparse(candidate)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise BrowserCommandError(f"Unsupported URL for agent-browser: {candidate!r}")
+        return candidate
+
+    async def _run_command(self, *args: str, timeout: float | None = None) -> dict[str, Any]:
         """Execute an agent-browser command and return the result.
 
         Args:
             *args: Command arguments.
+            timeout: Optional timeout in seconds (defaults to ``self._timeout``).
 
         Returns:
             Parsed JSON output from agent-browser.
@@ -121,18 +134,38 @@ class BilibiliBrowser:
             stderr=asyncio.subprocess.PIPE,
             **no_window_kwargs(),
         )
-        stdout, stderr = await proc.communicate()
+        effective_timeout = self._timeout if timeout is None else max(0.1, float(timeout))
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=effective_timeout,
+            )
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            kill = getattr(proc, "kill", None)
+            if callable(kill):
+                with suppress(ProcessLookupError, OSError):
+                    kill()
+            wait = getattr(proc, "wait", None)
+            if callable(wait):
+                with suppress(Exception):
+                    await wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            command = " ".join(cmd)
+            raise BrowserCommandError(
+                f"agent-browser command timed out after {effective_timeout:.1f}s: {command}"
+            ) from exc
 
         if proc.returncode != 0:
-            error_msg = stderr.decode().strip() if stderr else "Unknown error"
+            error_msg = stderr.decode(errors="replace").strip() if stderr else "Unknown error"
             logger.error("agent-browser error: %s", error_msg)
             command = " ".join(cmd)
             raise BrowserCommandError(f"agent-browser command failed: {command}: {error_msg}")
 
         try:
-            return cast("dict[str, Any]", json.loads(stdout.decode()))
+            return cast("dict[str, Any]", json.loads(stdout.decode(errors="replace")))
         except json.JSONDecodeError:
-            return {"output": stdout.decode()}
+            return {"output": stdout.decode(errors="replace")}
 
     async def navigate(self, url: str) -> dict[str, Any]:
         """Navigate to a URL.
@@ -143,12 +176,13 @@ class BilibiliBrowser:
         Returns:
             Page info.
         """
+        validated = self._validate_url(url)
         try:
-            return await self._run_command("open", url)
+            return await self._run_command("open", validated)
         except BrowserCommandError as exc:
             if "ERR_ABORTED" not in str(exc):
                 raise
-        return await self._run_command("open", url)
+        return await self._run_command("open", validated)
 
     async def get_page_content(self, url: str) -> str:
         """Get the text content of a page.
@@ -191,7 +225,8 @@ class BilibiliBrowser:
         Returns:
             Path to the saved screenshot.
         """
-        result = await self._run_command("screenshot", url, "-o", output_path)
+        validated = self._validate_url(url)
+        result = await self._run_command("screenshot", validated, "-o", output_path)
         return str(result.get("output", output_path))
 
     async def close(self) -> None:

@@ -1011,19 +1011,38 @@ class WorkflowService:
     def _browser_fetch_result(
         workflow: Mapping[str, Any], result: BrowserWorkflowResult, *, limit: int
     ) -> SourceFetchResult:
+        import hashlib
+
         from openbiliclaw.discovery.engine import DiscoveredContent
-        from openbiliclaw.sources.web_public import canonicalize_web_url, web_content_id
+        from openbiliclaw.sources.browser_workflow import (
+            BrowserWorkflowValidationError,
+            workflow_url,
+        )
+        from openbiliclaw.sources.web_public import (
+            WebFetchError,
+            canonicalize_web_url,
+            web_content_id,
+        )
 
         items = []
         for item in result.items[:limit]:
-            url = canonicalize_web_url(item.url)
+            try:
+                url = canonicalize_web_url(item.url)
+                content_id = web_content_id(url)
+            except (WebFetchError, ValueError):
+                try:
+                    url = workflow_url(item.url)
+                except (BrowserWorkflowValidationError, ValueError):
+                    continue
+                digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
+                content_id = f"url-{digest}"
             if _origin(url) != workflow["origin"]:
                 continue
             items.append(
                 DiscoveredContent(
                     title=item.title,
                     content_url=url,
-                    content_id=web_content_id(url),
+                    content_id=content_id,
                     source_platform="web",
                     source_strategy="web-workflow",
                     content_type="article",

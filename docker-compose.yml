@@ -90,7 +90,7 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8420:8420"
+      - "127.0.0.1:8420:8420"
     volumes:
       - openbiliclaw_config:/app/runtime
       - openbiliclaw_data:/app/runtime/data
@@ -99,7 +99,7 @@ services:
     # ``docker compose ps`` shows ``healthy`` only when /api/health
     # returns 200, not just when the container process is alive.
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8420/api/health', timeout=4).status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; opener=urllib.request.build_opener(urllib.request.ProxyHandler({})); sys.exit(0 if opener.open('http://127.0.0.1:8420/api/health', timeout=4).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -145,7 +145,7 @@ services:
       # your own srv.crt / srv.key in the certs volume.
       AUTO_GEN_CERTS: "${OPENBILICLAW_TLS_AUTO_GEN_CERTS:-1}"
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,ssl,urllib.request,sys; port=os.environ.get('LISTEN_PORT','8443'); ctx=ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE; sys.exit(0 if urllib.request.urlopen(f'https://127.0.0.1:{port}/healthz', context=ctx, timeout=4).status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import os,ssl,urllib.request,sys; port=os.environ.get('LISTEN_PORT','8443'); ctx=ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE; opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ctx)); sys.exit(0 if opener.open(f'https://127.0.0.1:{port}/healthz', timeout=4).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 10s

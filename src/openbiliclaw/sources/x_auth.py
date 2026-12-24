@@ -6,9 +6,10 @@ Mirrors :mod:`openbiliclaw.sources.douyin_auth`: the browser extension keeps
 
 from __future__ import annotations
 
-import json
 import os
 from typing import TYPE_CHECKING
+
+from openbiliclaw.sources.secret_store import SecretJsonStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -26,6 +27,7 @@ class XCookieManager:
     def __init__(self, data_dir: Path) -> None:
         self._data_dir = data_dir
         self._cookie_path = data_dir / _X_COOKIE_FILENAME
+        self._store = SecretJsonStore(self._cookie_path)
 
     @property
     def cookie_path(self) -> Path:
@@ -33,20 +35,13 @@ class XCookieManager:
 
     def set_cookie(self, cookie: str, *, source: str = "unknown") -> None:
         normalized = cookie.strip()
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._cookie_path, "w", encoding="utf-8") as f:
-            json.dump(
-                {"cookie": normalized, "source": source.strip() or "unknown"},
-                f,
-                ensure_ascii=False,
-            )
+        self._store.save(
+            {"cookie": normalized, "source": source.strip() or "unknown"},
+        )
 
     def load_cookie(self) -> str:
-        if not self._cookie_path.exists():
-            return ""
-        with open(self._cookie_path, encoding="utf-8") as f:
-            payload = json.load(f)
-        if not isinstance(payload, dict):
+        payload = self._store.load()
+        if payload is None:
             return ""
         return str(payload.get("cookie", "") or "").strip()
 

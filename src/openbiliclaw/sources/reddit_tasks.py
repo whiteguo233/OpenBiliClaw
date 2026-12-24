@@ -20,7 +20,6 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -31,6 +30,7 @@ from openbiliclaw.network import outbound_cli_environment
 from openbiliclaw.proc import no_window_kwargs
 from openbiliclaw.published_time import normalize_published_time
 from openbiliclaw.sources.event_format import SOURCE_REDDIT, build_event
+from openbiliclaw.sources.secret_store import SecretJsonStore
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -133,10 +133,7 @@ def sync_rdt_credential_from_cookie_header(
         "saved_at": now,
         "last_verified_at": None,
     }
-    credential_file.parent.mkdir(parents=True, exist_ok=True)
-    credential_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    with suppress(OSError):
-        credential_file.chmod(0o600)
+    SecretJsonStore(credential_file).save(payload, indent=2)
 
     return RedditCredentialSyncResult(
         ok=True,
@@ -150,11 +147,8 @@ def sync_rdt_credential_from_cookie_header(
 def rdt_credential_cookie_names() -> tuple[str, ...]:
     """Return cookie names currently present in rdt-cli's credential file."""
 
-    try:
-        data = json.loads(_rdt_credential_file().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return ()
-    if not isinstance(data, dict):
+    data = SecretJsonStore(_rdt_credential_file()).load()
+    if data is None:
         return ()
     cookies = data.get("cookies")
     if not isinstance(cookies, dict):
@@ -172,11 +166,8 @@ def rdt_credential_saved_at() -> str:
     file keeps exactly one reading family (invariant I1).
     """
 
-    try:
-        data = json.loads(_rdt_credential_file().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return ""
-    if not isinstance(data, dict):
+    data = SecretJsonStore(_rdt_credential_file()).load()
+    if data is None:
         return ""
     saved_at = _optional_float(data.get("saved_at"))
     if saved_at is None:
@@ -599,31 +590,43 @@ class RedditTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS reddit_tasks (
-                id           TEXT PRIMARY KEY,
-                type         TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status       TEXT NOT NULL DEFAULT 'pending',
-                result_json  TEXT,
-                created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP,
-                claimed_at   TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_reddit_tasks_status
-                ON reddit_tasks (status, created_at);
-            CREATE INDEX IF NOT EXISTS idx_reddit_tasks_type_created
-                ON reddit_tasks (type, created_at);
-            """
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        def _migrate_columns(conn: Any) -> None:
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(reddit_tasks)").fetchall()
+            }
+            if "claimed_at" not in columns:
+                conn.execute("ALTER TABLE reddit_tasks ADD COLUMN claimed_at TIMESTAMP")
+
+        ensure_schema_once(
+            self._db,
+            "reddit_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS reddit_tasks (
+                    id           TEXT PRIMARY KEY,
+                    type         TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status       TEXT NOT NULL DEFAULT 'pending',
+                    result_json  TEXT,
+                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    claimed_at   TIMESTAMP
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_reddit_tasks_status
+                    ON reddit_tasks (status, created_at)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_reddit_tasks_type_created
+                    ON reddit_tasks (type, created_at)
+                """,
+            ),
+            post_init=_migrate_columns,
         )
-        columns = {
-            str(row["name"])
-            for row in self._db.conn.execute("PRAGMA table_info(reddit_tasks)").fetchall()
-        }
-        if "claimed_at" not in columns:
-            self._db.conn.execute("ALTER TABLE reddit_tasks ADD COLUMN claimed_at TIMESTAMP")
-        self._db.conn.commit()
 
     def enqueue_with_id(
         self,
@@ -1122,12 +1125,9 @@ def _rdt_saved_credential_state() -> tuple[str, str]:
             "rdt 已安装但未同步 Reddit Cookie。"
             "请在已连接插件的浏览器登录 Reddit；插件会自动同步，也可运行 `rdt login`。",
         )
-    try:
-        data = json.loads(credential_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    data = SecretJsonStore(credential_file).load()
+    if data is None:
         return "invalid", "rdt credential 文件不可读，请等待插件重新同步或运行 `rdt login`。"
-    if not isinstance(data, dict):
-        return "invalid", "rdt credential 文件格式异常，请等待插件重新同步或运行 `rdt login`。"
     cookies = data.get("cookies")
     if not isinstance(cookies, dict) or not cookies:
         return (
@@ -1175,6 +1175,12 @@ def _rdt_credential_file() -> Path:
         return Path.home() / ".config" / "rdt-cli" / "credential.json"
 
 
+_RDT_CLI_BOOTSTRAP_CODE = (
+    "import sys; from rdt_cli.cli import cli; "
+    "cli.main(args=sys.argv[1:], prog_name='rdt', standalone_mode=True)"
+)
+
+
 def _subprocess_run(args: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     resolved_args = list(args)
     if resolved_args:
@@ -1182,7 +1188,7 @@ def _subprocess_run(args: list[str], *, timeout: float) -> subprocess.CompletedP
         if resolved:
             resolved_args[0] = resolved
         elif resolved_args[0] == "rdt" and _rdt_cli_module_available():
-            return _run_rdt_cli_in_process(resolved_args, timeout=timeout)
+            return _run_bundled_rdt_cli_subprocess(resolved_args, timeout=timeout)
     return subprocess.run(
         resolved_args,
         capture_output=True,
@@ -1196,33 +1202,34 @@ def _subprocess_run(args: list[str], *, timeout: float) -> subprocess.CompletedP
     )
 
 
-def _run_rdt_cli_in_process(
+def _run_bundled_rdt_cli_subprocess(
     args: list[str],
     *,
     timeout: float,
 ) -> subprocess.CompletedProcess[str]:
-    """Run bundled rdt-cli without requiring a console-script executable.
+    """Run bundled ``rdt_cli`` in an isolated subprocess with strict timeout and env.
 
-    PyInstaller desktop builds can bundle the ``rdt_cli`` Python package but do
-    not automatically expose the package's ``rdt`` console script on PATH. This
-    fallback keeps the command backend usable in frozen installers while normal
-    source / venv installs still prefer the real subprocess.
+    Never executes ``click.testing.CliRunner`` in-process, which would mutate
+    process-global ``sys.stdout``/``sys.stderr``/``os.environ`` and drop
+    ``timeout`` across concurrent backend threads.
     """
 
-    del timeout  # click commands are synchronous; caller-level timeouts apply to subprocess only.
-    from click.testing import CliRunner
-
-    try:
-        rdt_cli = importlib.import_module("rdt_cli.cli")
-        cli = cast("Any", rdt_cli).cli
-    except Exception as exc:
-        raise FileNotFoundError("rdt") from exc
-    result = CliRunner().invoke(cli, args[1:], env=outbound_cli_environment())
-    return subprocess.CompletedProcess(
-        args=args,
-        returncode=int(result.exit_code),
-        stdout=str(result.output or ""),
-        stderr=str(result.exception or "") if result.exception else "",
+    if not _rdt_cli_module_available():
+        raise FileNotFoundError("rdt")
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--openbiliclaw-rdt-cli", *args[1:]]
+    else:
+        cmd = [sys.executable, "-c", _RDT_CLI_BOOTSTRAP_CODE, *args[1:]]
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+        env=outbound_cli_environment(),
+        **no_window_kwargs(),
     )
 
 

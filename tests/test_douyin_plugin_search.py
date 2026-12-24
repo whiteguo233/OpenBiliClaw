@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from unittest.mock import Mock
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -96,8 +95,22 @@ async def test_default_dispatcher_wakeup_uses_configured_backend_port(
         "openbiliclaw.config.load_config",
         lambda: SimpleNamespace(api=SimpleNamespace(port=18420)),
     )
-    urlopen = Mock()
-    monkeypatch.setattr(dy_plugin_search.request, "urlopen", urlopen)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self._kwargs = kwargs
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **kwargs: Any) -> None:
+            calls.append((url, {**self._kwargs, **kwargs}))
+
+    monkeypatch.setattr(dy_plugin_search.httpx, "AsyncClient", _FakeAsyncClient)
     client = DouyinPluginSearchClient(
         database=database,
         direct_client=_FallbackClient(),
@@ -111,8 +124,9 @@ async def test_default_dispatcher_wakeup_uses_configured_backend_port(
     else:
         await client.get_recommend_feed(limit=1)
 
-    urlopen.assert_called_once()
-    assert urlopen.call_args.args[0].full_url == "http://127.0.0.1:18420/api/sources/dy/kick"
+    assert len(calls) == 1
+    assert calls[0][0] == "http://127.0.0.1:18420/api/sources/dy/kick"
+    assert calls[0][1]["trust_env"] is False
 
 
 @pytest.mark.parametrize("source", ["search", "hot", "feed"])

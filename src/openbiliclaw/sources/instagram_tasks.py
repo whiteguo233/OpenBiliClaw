@@ -783,26 +783,35 @@ class InstagramTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS instagram_tasks (
-                id TEXT PRIMARY KEY,
-                type TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status TEXT NOT NULL DEFAULT 'pending',
-                result_json TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP,
-                claimed_at TIMESTAMP,
-                claim_token TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_instagram_tasks_status
-                ON instagram_tasks (status, created_at);
-            CREATE INDEX IF NOT EXISTS idx_instagram_tasks_type_created
-                ON instagram_tasks (type, created_at);
-            """
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        ensure_schema_once(
+            self._db,
+            "instagram_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS instagram_tasks (
+                    id TEXT PRIMARY KEY,
+                    type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    result_json TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    claimed_at TIMESTAMP,
+                    claim_token TEXT NOT NULL DEFAULT ''
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_instagram_tasks_status
+                    ON instagram_tasks (status, created_at)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_instagram_tasks_type_created
+                    ON instagram_tasks (type, created_at)
+                """,
+            ),
         )
-        self._db.conn.commit()
 
     def enqueue_with_id(
         self,

@@ -147,3 +147,10 @@ Mac构建依赖必须使用静态链接的cryptography。2026-11-04的Intel runn
 ## 本地 SDK 输入分支
 
 五个 Rust 归档由私库在本机编译、封装后交付。公共仓的 `sdk-input/<commit>` 是纯数据分支，不运行其中的脚本。发布分支更新目录即可触发 `sponsored-runtime-smoke.yml`：先独立验签全部输入并审计锁文件，再在五个原生系统和两个 Linux 镜像验收。正常应用打包继续从同一组 SHA 固定的归档取件，不读取私库，不接收赞助 Key 或签名私钥。见 [交付命令](runtime.md#免费-sdk-按契约复用)。
+
+## 安全与运维加固
+
+- `packaging/entry.py`：日志查看脚本使用 `shlex.quote` 转义 `log_path` 防止 Shell 注入；主线程注册 `SIGTERM` 清理钩子并统一收口子进程/Tailnet/托管 Ollama/监听套接字回收；托盘服务线程捕获 `BaseException` 并调用 `icon.stop()` 避免僵死图标；支持 `--openbiliclaw-rdt-cli` 隔离受控子进程分发。
+- `packaging/openbiliclaw.iss`：增加 `[InstallDelete]` 清理升级残留的 `{app}\sponsored` 目录。
+- `scripts/install.ps1`：`Get-PythonExe` 返回真实 `sys.executable` 路径保留 `py -3.11` 选择，并在调用原生 stderr 命令时局部切换 `$ErrorActionPreference = 'Continue'` 后显式检查 `$LASTEXITCODE`。
+- 容器与中继部署：`Dockerfile` 切换非 root `USER openbiliclaw`、清理冗余 `/app/.sponsored` 并用 `ProxyHandler({})` 绕过代理健康检查；`docker-compose.yml` / `docker-compose.prebuilt.yml` 默认绑定 `127.0.0.1:8420:8420` 并对齐 `${OPENBILICLAW_VERSION:-latest}`；`docker-compose.https.yml` 为 `curl` 补充 `--noproxy '*'`；`deploy/sponsored-relay/compose.yaml` 补传 `--signature /runtime/sponsored-policy.sig` 并将 `pids_limit` 放宽至 `512`。

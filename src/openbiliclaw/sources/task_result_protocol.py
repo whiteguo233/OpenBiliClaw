@@ -24,8 +24,19 @@ _TASK_TABLES = frozenset(
         "weibo_tasks",
         "instagram_tasks",
         "tiktok_tasks",
+        "bili_tasks",
     }
 )
+
+
+def _verify_claim_token(row: Any, expected_claim_token: str | None) -> None:
+    """Enforce non-empty constant-time claim token matching when requested."""
+    if expected_claim_token is None:
+        return
+    actual = str(row["claim_token"] or "").strip()
+    expected = str(expected_claim_token or "").strip()
+    if not actual or not expected or not secrets.compare_digest(actual, expected):
+        raise PermissionError("task_claim_conflict")
 
 
 def parse_task_result(raw: object) -> dict[str, Any]:
@@ -76,11 +87,7 @@ def mutate_unstaged_result(
         ).fetchone()
         if row is None:
             raise KeyError(task_id)
-        if expected_claim_token is not None and not secrets.compare_digest(
-            str(row["claim_token"] or ""),
-            str(expected_claim_token or ""),
-        ):
-            raise PermissionError("task_claim_conflict")
+        _verify_claim_token(row, expected_claim_token)
         current = parse_task_result(row["result_json"])
         if str(row["status"] or "").strip() in {"completed", "failed"} or staged_terminal_status(
             current
@@ -144,11 +151,7 @@ def stage_terminal_result(
         ).fetchone()
         if row is None:
             raise KeyError(task_id)
-        if expected_claim_token is not None and not secrets.compare_digest(
-            str(row["claim_token"] or ""),
-            str(expected_claim_token or ""),
-        ):
-            raise PermissionError("task_claim_conflict")
+        _verify_claim_token(row, expected_claim_token)
         current = parse_task_result(row["result_json"])
         if str(row["status"] or "").strip() in {"completed", "failed"}:
             conn.commit()
@@ -195,16 +198,15 @@ def complete_staged_result(
         ).fetchone()
         if row is None:
             raise KeyError(task_id)
-        if expected_claim_token is not None and not secrets.compare_digest(
-            str(row["claim_token"] or ""),
-            str(expected_claim_token or ""),
-        ):
-            raise PermissionError("task_claim_conflict")
+        _verify_claim_token(row, expected_claim_token)
         status = str(row["status"] or "").strip()
         if status == "completed":
             conn.commit()
             return False
         if status == "failed":
+            if staged_terminal_status(row["result_json"]) == "failed":
+                conn.commit()
+                return False
             raise RuntimeError("failed task cannot be completed")
         terminal_marker = staged_terminal_status(row["result_json"])
         if not terminal_marker:

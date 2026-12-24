@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from openbiliclaw.discovery.engine import DiscoveredContent
-from openbiliclaw.sources.event_format import sanitize_comment_text
+from openbiliclaw.sources.event_format import build_event, sanitize_comment_text
 
 VALID_SUBJECT_TYPE_IDS = frozenset({1, 2, 3, 4, 6})
 # Bangumi's v0 API caps a page at 50 rows. Normal bootstrap targets request the
@@ -435,6 +435,12 @@ def bangumi_collection_to_event(
         return None
     title = str(subject.get("name_cn") or "").strip() or str(subject.get("name") or "").strip()
     rate = min(10, _non_negative_int(row.get("rate")))
+    raw_tags = row.get("tags")
+    collection_tags = (
+        [str(value).strip() for value in raw_tags if str(value or "").strip()][:20]
+        if isinstance(raw_tags, list)
+        else []
+    )
     metadata: dict[str, Any] = {
         "source_platform": "bangumi",
         "subject_id": str(subject_id),
@@ -445,9 +451,7 @@ def bangumi_collection_to_event(
         "collection_type": collection_type,
         "collection_status": collection_name,
         "user_rate": rate,
-        "collection_tags": [
-            str(value).strip() for value in (row.get("tags") or []) if str(value or "").strip()
-        ][:20],
+        "collection_tags": collection_tags,
         # Subject-level meta tags (TV / 剧场版 / …) when the collection row
         # carries embedded subject data; mirrors the discovery path's parse and
         # stays empty when the row omits subject or ships a drifted schema.
@@ -490,13 +494,13 @@ def bangumi_collection_to_event(
         strength = 0.60
         metadata["feedback_type"] = "dislike"
     metadata["signal_strength"] = strength
-    return {
-        "event_type": event_type,
-        "url": f"https://bgm.tv/subject/{subject_id}",
-        "title": title,
-        "context": "",
-        "metadata": metadata,
-    }
+    return build_event(
+        event_type=event_type,
+        source_platform="bangumi",
+        title=title,
+        url=f"https://bgm.tv/subject/{subject_id}",
+        metadata=metadata,
+    )
 
 
 @dataclass
@@ -517,6 +521,7 @@ async def fetch_bangumi_public_collection_events(
     subject_types: tuple[str, ...],
     limit: int,
     include_private: bool = False,
+    max_pages: int = 50,
 ) -> list[dict[str, Any]]:
     """Fetch a fair, bounded sample from one user's public collection.
 
@@ -544,11 +549,17 @@ async def fetch_bangumi_public_collection_events(
     page_size = min(BANGUMI_MAX_PAGE_SIZE, target)
     events: list[dict[str, Any]] = []
     seen_subjects: set[str] = set()
+    page_budget = max(1, int(max_pages))
+    pages_fetched = 0
     while scopes and len(events) < target:
         scope = scopes.popleft()
         # One paced request per drained-but-unexhausted lane; the buffered page
         # can feed several fair-share visits before another call is needed.
         if not scope.buffer and not scope.exhausted:
+            if pages_fetched >= page_budget:
+                scope.exhausted = True
+                continue
+            pages_fetched += 1
             page = await client.get_user_collections(
                 username,
                 collection_type=scope.collection_type,

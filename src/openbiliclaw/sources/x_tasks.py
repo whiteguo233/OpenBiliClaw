@@ -32,18 +32,28 @@ class XCreatorStore:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS x_creator_subscriptions (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                handle          TEXT NOT NULL UNIQUE,
-                added_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_fetched_at TIMESTAMP
-            );
-        """)
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        ensure_schema_once(
+            self._db,
+            "x_creator_subscriptions",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS x_creator_subscriptions (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    handle          TEXT NOT NULL UNIQUE,
+                    added_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_fetched_at TIMESTAMP
+                )
+                """,
+            ),
+        )
 
     def add(self, handle: str) -> None:
         """Add a subscription (idempotent on the normalized handle)."""
         normalized = normalize_handle(handle)
+        if not normalized:
+            raise ValueError("X handle cannot be empty")
         self._db.conn.execute(
             "INSERT OR IGNORE INTO x_creator_subscriptions (handle) VALUES (?)",
             (normalized,),

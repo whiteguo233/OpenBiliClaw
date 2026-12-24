@@ -52,7 +52,7 @@ services:
     # Multi-arch image (linux/amd64 + linux/arm64) published by
     # .github/workflows/release-docker.yml on every backend release.
     # Pin a specific version by replacing `latest` with e.g. `0.3.152`.
-    image: ghcr.io/whiteguo233/openbiliclaw-backend:latest
+    image: ghcr.io/whiteguo233/openbiliclaw-backend:${OPENBILICLAW_VERSION:-latest}
     container_name: openbiliclaw-backend
     depends_on:
       # service_started (not service_healthy) on purpose: the sidecar is
@@ -80,13 +80,13 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8420:8420"
+      - "127.0.0.1:8420:8420"
     volumes:
       - openbiliclaw_config:/app/runtime
       - openbiliclaw_data:/app/runtime/data
       - openbiliclaw_logs:/app/runtime/logs
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8420/api/health', timeout=4).status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; opener=urllib.request.build_opener(urllib.request.ProxyHandler({})); sys.exit(0 if opener.open('http://127.0.0.1:8420/api/health', timeout=4).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 20s

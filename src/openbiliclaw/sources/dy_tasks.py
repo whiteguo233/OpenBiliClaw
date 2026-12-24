@@ -421,26 +421,37 @@ class DyTaskQueue:
         return tuple(result)
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS dy_tasks (
-                id           TEXT PRIMARY KEY,
-                type         TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status       TEXT NOT NULL DEFAULT 'pending',
-                result_json  TEXT,
-                created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_dy_tasks_status
-                ON dy_tasks (status, created_at);
-        """)
-        columns = {
-            str(row["name"])
-            for row in self._db.conn.execute("PRAGMA table_info(dy_tasks)").fetchall()
-        }
-        if "claimed_at" not in columns:
-            self._db.conn.execute("ALTER TABLE dy_tasks ADD COLUMN claimed_at TIMESTAMP")
-            self._db.conn.commit()
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        def _migrate_columns(conn: Any) -> None:
+            columns = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(dy_tasks)").fetchall()
+            }
+            if "claimed_at" not in columns:
+                conn.execute("ALTER TABLE dy_tasks ADD COLUMN claimed_at TIMESTAMP")
+
+        ensure_schema_once(
+            self._db,
+            "dy_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS dy_tasks (
+                    id           TEXT PRIMARY KEY,
+                    type         TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status       TEXT NOT NULL DEFAULT 'pending',
+                    result_json  TEXT,
+                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_dy_tasks_status
+                    ON dy_tasks (status, created_at)
+                """,
+            ),
+            post_init=_migrate_columns,
+        )
 
     def enqueue(
         self,
