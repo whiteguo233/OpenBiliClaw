@@ -55,7 +55,7 @@ DISCOVERY_FIELD_TO_PARAM: dict[str, str] = {
 DISCOVERY_FIELD_TO_PIPELINE: dict[str, str] = {
     "trending.relevance": "discovery/engine.py:evaluate_content",
     "related_chain.relevance": "discovery/engine.py:evaluate_content",
-    "explore.novelty": "discovery/strategies/strategies.py:ExploreStrategy",
+    "explore.novelty": "discovery/strategies/explore.py:ExploreStrategy",
     "cross.diversity": "discovery/engine.py:_compress_topic_repeats",
 }
 
@@ -620,7 +620,7 @@ def _score_diversity(results: list[Any]) -> float:
 
     counts = Counter(labels)
     total = len(labels)
-    max_entropy = math.log(min(total, len(counts))) if len(counts) > 1 else 1.0
+    max_entropy = math.log(total) if total > 1 else 1.0
 
     entropy = -sum((c / total) * math.log(c / total) for c in counts.values() if c > 0)
     return _clamp(entropy / max_entropy if max_entropy > 0 else 0.0)
@@ -658,7 +658,7 @@ def _score_novelty(results: list[Any], persona: Any) -> float:
     novel_count = 0
     for item in results:
         topic = (getattr(item, "topic_key", "") or "").strip().lower()
-        if not topic or not any(k in topic or topic in k for k in known_topics):
+        if topic and not any(k in topic or topic in k for k in known_topics):
             novel_count += 1
 
     return _clamp(novel_count / len(results))
@@ -728,17 +728,20 @@ def _score_filter_precision(
 
     Returns F1 score, or 0.5 if no ground truth is available.
     """
-    if not isinstance(ground_truth, dict) or not results:
+    if not isinstance(ground_truth, dict) or not ground_truth:
         return 0.5
 
     labels: dict[str, float] = ground_truth
     tp = fp = fn = 0
+    seen_bvids: set[str] = set()
     for item in results:
-        bvid = getattr(item, "bvid", "")
-        predicted_score = getattr(item, "relevance_score", 0.0) or 0.0
+        bvid = str(getattr(item, "bvid", "") or "")
+        predicted_score = getattr(item, "relevance_score", 0.0)
+        predicted_score = 0.0 if predicted_score is None else float(predicted_score)
         gt_score = labels.get(bvid)
         if gt_score is None:
             continue
+        seen_bvids.add(bvid)
 
         predicted_positive = predicted_score >= 0.5
         actual_positive = gt_score >= 0.5
@@ -748,6 +751,11 @@ def _score_filter_precision(
         elif predicted_positive and not actual_positive:
             fp += 1
         elif not predicted_positive and actual_positive:
+            fn += 1
+
+    # Ground-truth positives filtered out before results are false negatives.
+    for bvid, gt_score in labels.items():
+        if bvid not in seen_bvids and gt_score >= 0.5:
             fn += 1
 
     if tp == 0:

@@ -7,13 +7,20 @@ Supports commit/rollback for safe experimentation.
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import io
 import json
 import logging
 import random
+import re
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 from openbiliclaw.eval.evaluator import FIELD_TO_PARAM, FieldScore
 from openbiliclaw.llm.sponsored_router import complete_project_task
@@ -167,16 +174,40 @@ class PromptOptimizer:
         prompt_params: list[PromptParam] | None = None,
         modifiable_files: list[str] | None = None,
         field_to_param: dict[str, str] | None = None,
+        agent_runner: Callable[[dict[str, Any], Path], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         self._llm = llm
         self._use_agent_sdk = use_agent_sdk and llm is None
         self._project_root = project_root or Path(".")
-        self._continuous = continuous_params or list(DEFAULT_CONTINUOUS_PARAMS)
-        self._prompts = prompt_params or list(DEFAULT_PROMPT_PARAMS)
-        self._modifiable_files = modifiable_files or list(MODIFIABLE_FILES)
-        self._field_to_param = field_to_param or dict(FIELD_TO_PARAM)
+        self._continuous = (
+            list(continuous_params)
+            if continuous_params is not None
+            else [
+                ContinuousParam(
+                    name=p.name,
+                    file_path=p.file_path,
+                    accessor=p.accessor,
+                    current=p.current,
+                    min_val=p.min_val,
+                    max_val=p.max_val,
+                    step=p.step,
+                )
+                for p in DEFAULT_CONTINUOUS_PARAMS
+            ]
+        )
+        self._prompts = (
+            list(prompt_params) if prompt_params is not None else list(DEFAULT_PROMPT_PARAMS)
+        )
+        self._modifiable_files = (
+            list(modifiable_files) if modifiable_files is not None else list(MODIFIABLE_FILES)
+        )
+        self._field_to_param = (
+            dict(field_to_param) if field_to_param is not None else dict(FIELD_TO_PARAM)
+        )
+        self._agent_runner = agent_runner
         self._pending_changes: list[ParamChange] = []
         self._backup: dict[str, str] = {}  # file_path → original content
+        self._continuous_backups: dict[str, float] = {}  # param_name → original current value
 
     async def exploit(
         self,
@@ -224,7 +255,11 @@ class PromptOptimizer:
         worst_fields: list[FieldScore],
     ) -> list[ParamChange]:
         """Use Claude Agent SDK to autonomously read files and propose fixes."""
-        from openbiliclaw.eval.agents import run_optimizer_agent
+        agent_runner = self._agent_runner
+        if agent_runner is None:
+            from openbiliclaw.eval.agents import run_optimizer_agent
+
+            agent_runner = run_optimizer_agent
 
         eval_data = {
             "worst_fields": [
@@ -239,7 +274,7 @@ class PromptOptimizer:
                 for f in worst_fields[:5]
             ],
         }
-        result = await run_optimizer_agent(eval_data, self._project_root)
+        result = await agent_runner(eval_data, self._project_root)
 
         changes: list[ParamChange] = []
         for c in result.get("changes", []):
@@ -300,7 +335,9 @@ class PromptOptimizer:
                 self._backup[change.file_path] = full_path.read_text(encoding="utf-8")
 
             if change.change_type == "continuous":
-                ok = self._apply_continuous_change(full_path, change)
+                param = self._find_continuous(change.param_name)
+                accessor = param.accessor if param is not None else ""
+                ok = self._apply_continuous_change(full_path, change, accessor=accessor)
             else:
                 # "prompt" and "pipeline" both use text replacement
                 ok = self._apply_prompt_change(full_path, change)
@@ -352,16 +389,22 @@ class PromptOptimizer:
         """Confirm changes — clear backups."""
         self._backup.clear()
         self._pending_changes.clear()
+        self._continuous_backups.clear()
         logger.info("Optimizer committed changes")
 
     def rollback(self) -> None:
-        """Rollback changes — restore from backups."""
+        """Rollback changes — restore files and ContinuousParam.current values."""
         for file_path, content in self._backup.items():
             full_path = self._project_root / file_path
             full_path.write_text(content, encoding="utf-8")
             logger.info("Rolled back %s", file_path)
+        for param_name, original_val in self._continuous_backups.items():
+            param = self._find_continuous(param_name)
+            if param is not None:
+                param.current = original_val
         self._backup.clear()
         self._pending_changes.clear()
+        self._continuous_backups.clear()
 
     def get_change_log(self) -> list[dict[str, str]]:
         """Return descriptions of pending changes."""
@@ -392,7 +435,7 @@ class PromptOptimizer:
     ) -> ParamChange | None:
         delta = random.choice([-param.step, param.step]) if direction == "random" else param.step
 
-        new_val = max(param.min_val, min(param.max_val, param.current + delta))
+        new_val = round(max(param.min_val, min(param.max_val, param.current + delta)), 10)
         if new_val == param.current:
             return None
 
@@ -404,6 +447,7 @@ class PromptOptimizer:
             description=f"{param.name}: {param.current:.3f} → {new_val:.3f}",
             file_path=param.file_path,
         )
+        self._continuous_backups.setdefault(param.name, param.current)
         param.current = new_val
         return change
 
@@ -547,66 +591,223 @@ class PromptOptimizer:
             return None
 
     @staticmethod
-    def _apply_continuous_change(path: Path, change: ParamChange) -> bool:
-        """Apply a continuous parameter change to a file."""
-        content = path.read_text(encoding="utf-8")
-        old_str = str(change.old_value)
-        new_str = str(change.new_value)
-        if old_str in content:
-            content = content.replace(old_str, new_str, 1)
-            path.write_text(content, encoding="utf-8")
+    def _write_if_valid_python(path: Path, new_content: str) -> bool:
+        """Validate Python syntax via ast.parse before writing to disk."""
+        if path.suffix == ".py":
+            try:
+                ast.parse(new_content)
+            except SyntaxError as exc:
+                logger.warning("Refusing to write invalid Python to %s: %s", path, exc)
+                return False
+        path.write_text(new_content, encoding="utf-8")
+        return True
+
+    @staticmethod
+    def _resolve_accessor_line_range(
+        content: str, scope_parts: list[str]
+    ) -> tuple[int, int] | None:
+        """Locate 1-based (start_line, end_line) for a dotted AST scope path."""
+        if not scope_parts:
+            return None
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return None
+
+        target_name = scope_parts[-1]
+        matched_node: ast.AST | None = None
+
+        def _walk(nodes: list[ast.stmt], depth: int) -> ast.AST | None:
+            for node in nodes:
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                    if node.name == scope_parts[depth]:
+                        if depth == len(scope_parts) - 1:
+                            return node
+                        found = _walk(node.body, depth + 1)
+                        if found is not None:
+                            return found
+                    found = _walk(node.body, depth)
+                    if found is not None:
+                        return found
+            return None
+
+        matched_node = _walk(tree.body, 0)
+        if matched_node is None:
+            # Fall back to any function/class whose name matches the deepest scope segment.
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                    and node.name == target_name
+                ):
+                    matched_node = node
+                    break
+        if matched_node is None:
+            return None
+        start_line = getattr(matched_node, "lineno", None)
+        end_line = getattr(matched_node, "end_lineno", None)
+        if isinstance(start_line, int) and isinstance(end_line, int):
+            return (start_line, end_line)
+        return None
+
+    @staticmethod
+    def _numeric_literal_matches(token_text: str, old_value: object) -> bool:
+        if token_text == str(old_value):
             return True
+        try:
+            return float(token_text) == float(str(old_value))
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _format_numeric_replacement(orig_token_text: str, new_value: object) -> str:
+        try:
+            num = float(str(new_value))
+        except ValueError:
+            return str(new_value)
+        if "." not in orig_token_text and "e" not in orig_token_text.lower() and num.is_integer():
+            return str(int(num))
+        return f"{round(num, 10):.10g}"
+
+    @staticmethod
+    def _replace_token_span(
+        content: str,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        replacement: str,
+    ) -> str:
+        lines = content.splitlines(keepends=True)
+        offsets: list[int] = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line))
+        start_idx = offsets[start[0] - 1] + start[1]
+        end_idx = offsets[end[0] - 1] + end[1]
+        return content[:start_idx] + replacement + content[end_idx:]
+
+    @staticmethod
+    def _apply_continuous_change(
+        path: Path,
+        change: ParamChange,
+        *,
+        accessor: str = "",
+    ) -> bool:
+        """Apply a continuous parameter change anchored to its AST scope & code tokens."""
+        content = path.read_text(encoding="utf-8")
+        parts = [p.strip() for p in accessor.split(".") if p.strip()] if accessor else []
+        scope_parts = parts[:-1]
+        leaf_name = parts[-1] if parts else ""
+
+        line_range: tuple[int, int] | None = None
+        if scope_parts:
+            line_range = PromptOptimizer._resolve_accessor_line_range(content, scope_parts)
+            if line_range is None:
+                # Scoped accessor did not resolve to any AST scope; refuse blind edits.
+                return False
+
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(content).readline))
+        except tokenize.TokenError:
+            return False
+
+        def _in_range(lineno: int) -> bool:
+            if line_range is None:
+                return True
+            return line_range[0] <= lineno <= line_range[1]
+
+        comparison_ops = {"=", ">=", "<=", ">", "<", ":"}
+        if leaf_name:
+            for idx, tok in enumerate(tokens):
+                if tok.type != tokenize.NAME or tok.string != leaf_name:
+                    continue
+                if not _in_range(tok.start[0]):
+                    continue
+                target_line = tok.start[0]
+                saw_op = False
+                for nxt in tokens[idx + 1 :]:
+                    if nxt.start[0] != target_line:
+                        break
+                    if nxt.type in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE):
+                        break
+                    if nxt.type == tokenize.OP and nxt.string in comparison_ops:
+                        saw_op = True
+                        continue
+                    if (
+                        saw_op
+                        and nxt.type == tokenize.NUMBER
+                        and PromptOptimizer._numeric_literal_matches(nxt.string, change.old_value)
+                    ):
+                        replacement = PromptOptimizer._format_numeric_replacement(
+                            nxt.string, change.new_value
+                        )
+                        updated = PromptOptimizer._replace_token_span(
+                            content, nxt.start, nxt.end, replacement
+                        )
+                        return PromptOptimizer._write_if_valid_python(path, updated)
+            return False
+
+        # No accessor provided: require a unique numeric code token match (never comments).
+        number_matches = [
+            tok
+            for tok in tokens
+            if tok.type == tokenize.NUMBER
+            and _in_range(tok.start[0])
+            and PromptOptimizer._numeric_literal_matches(tok.string, change.old_value)
+        ]
+        if len(number_matches) == 1:
+            tok = number_matches[0]
+            replacement = PromptOptimizer._format_numeric_replacement(tok.string, change.new_value)
+            updated = PromptOptimizer._replace_token_span(content, tok.start, tok.end, replacement)
+            return PromptOptimizer._write_if_valid_python(path, updated)
         return False
 
     @staticmethod
     def _apply_prompt_change(path: Path, change: ParamChange) -> bool:
-        """Apply a prompt text change to a file with fuzzy whitespace matching."""
+        """Apply a prompt text change to a file with safe fuzzy whitespace matching."""
         content = path.read_text(encoding="utf-8")
         old_text = str(change.old_value)
         new_text = str(change.new_value)
 
         # Exact match first
         if old_text in content:
-            content = content.replace(old_text, new_text, 1)
-            path.write_text(content, encoding="utf-8")
-            return True
+            updated = content.replace(old_text, new_text, 1)
+            return PromptOptimizer._write_if_valid_python(path, updated)
 
-        # Fuzzy: strip trailing whitespace per line and retry
-        def _normalize(s: str) -> str:
-            return "\n".join(line.rstrip() for line in s.splitlines())
+        # Fuzzy: strip trailing whitespace per line while preserving exact index mapping
+        def _normalize_with_map(s: str) -> tuple[str, list[int]]:
+            chars: list[str] = []
+            index_map: list[int] = []
+            pos = 0
+            for line in s.splitlines(keepends=True):
+                if line.endswith("\r\n"):
+                    body, newline = line[:-2], "\r\n"
+                elif line.endswith("\n"):
+                    body, newline = line[:-1], "\n"
+                else:
+                    body, newline = line, ""
+                stripped = body.rstrip()
+                for offset, ch in enumerate(stripped):
+                    chars.append(ch)
+                    index_map.append(pos + offset)
+                if newline:
+                    chars.append("\n")
+                    index_map.append(pos + len(body))
+                pos += len(line)
+            return "".join(chars), index_map
 
-        norm_content = _normalize(content)
-        norm_old = _normalize(old_text)
-        if norm_old in norm_content:
-            # Find the original span by matching normalized positions
+        norm_content, index_map = _normalize_with_map(content)
+        norm_old = "\n".join(line.rstrip() for line in old_text.splitlines())
+        if norm_old and norm_old in norm_content:
             start = norm_content.index(norm_old)
-            # Map back: count original chars up to the same line/col
-            orig_lines = content.splitlines(keepends=True)
-            norm_lines = norm_content.splitlines(keepends=True)
-            char_count = 0
-            norm_char_count = 0
-            orig_start = 0
-            for orig_line, norm_line in zip(orig_lines, norm_lines, strict=False):
-                if norm_char_count + len(norm_line) > start and norm_char_count <= start:
-                    offset_in_line = start - norm_char_count
-                    orig_start = char_count + offset_in_line
-                    break
-                char_count += len(orig_line)
-                norm_char_count += len(norm_line)
-
-            # Find the end by counting normalized old_text length in original
-            orig_end = orig_start
-            norm_remaining = len(norm_old)
-            for orig_line in content[orig_start:].splitlines(keepends=True):
-                if norm_remaining <= 0:
-                    break
-                orig_end += len(orig_line)
-                norm_remaining -= len(orig_line.rstrip()) + 1  # +1 for \n
-
-            content = content[:orig_start] + new_text + content[orig_end:]
-            path.write_text(content, encoding="utf-8")
-            logger.info("Applied change via fuzzy whitespace matching")
-            return True
+            end_norm_idx = start + len(norm_old) - 1
+            orig_start = index_map[start]
+            orig_end = index_map[end_norm_idx] + 1
+            # If the matched segment ends on a CRLF newline, include the \n byte too.
+            if content[orig_end - 1 : orig_end + 1] == "\r\n":
+                orig_end += 1
+            updated = content[:orig_start] + new_text + content[orig_end:]
+            if PromptOptimizer._write_if_valid_python(path, updated):
+                logger.info("Applied change via fuzzy whitespace matching")
+                return True
+            return False
 
         # Fuzzy: normalize Chinese/English punctuation
         def _normalize_punct(s: str) -> str:
@@ -620,28 +821,23 @@ class PromptOptimizer:
             )
 
         if _normalize_punct(old_text) in _normalize_punct(content):
-            # Find best matching substring
             np_content = _normalize_punct(content)
             np_old = _normalize_punct(old_text)
             idx = np_content.index(np_old)
-            # The character positions map 1:1 since we only replaced single chars
-            content = content[:idx] + new_text + content[idx + len(old_text) :]
-            path.write_text(content, encoding="utf-8")
-            logger.info("Applied change via punctuation normalization")
-            return True
+            updated = content[:idx] + new_text + content[idx + len(old_text) :]
+            if PromptOptimizer._write_if_valid_python(path, updated):
+                logger.info("Applied change via punctuation normalization")
+                return True
+            return False
 
         # Aggressive: collapse all whitespace to single space and try
-        import re as _re
-
         def _collapse(s: str) -> str:
-            return _re.sub(r"\s+", " ", s.strip())
+            return re.sub(r"\s+", " ", s.strip())
 
         collapsed_content = _collapse(content)
         collapsed_old = _collapse(old_text)
         if collapsed_old and collapsed_old in collapsed_content:
-            # Find the approximate location in original content
             idx = collapsed_content.index(collapsed_old)
-            # Map collapsed index back to original by counting non-whitespace chars
             orig_idx = 0
             collapsed_idx = 0
             for i, ch in enumerate(content):
@@ -653,7 +849,6 @@ class PromptOptimizer:
                         collapsed_idx += 1
                 else:
                     collapsed_idx += 1
-            # Find end similarly
             end_target = idx + len(collapsed_old)
             orig_end = orig_idx
             for i in range(orig_idx, len(content)):
@@ -669,10 +864,11 @@ class PromptOptimizer:
             else:
                 orig_end = len(content)
 
-            content = content[:orig_idx] + new_text + content[orig_end:]
-            path.write_text(content, encoding="utf-8")
-            logger.info("Applied change via aggressive whitespace collapse")
-            return True
+            updated = content[:orig_idx] + new_text + content[orig_end:]
+            if PromptOptimizer._write_if_valid_python(path, updated):
+                logger.info("Applied change via aggressive whitespace collapse")
+                return True
+            return False
 
         return False
 

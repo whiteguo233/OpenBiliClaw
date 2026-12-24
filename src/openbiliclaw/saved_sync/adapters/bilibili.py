@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, ClassVar
 
 from ...bilibili.api import (
@@ -23,6 +24,9 @@ class BilibiliNativeSaveAdapter:
     """Write Bilibili saved items to the authenticated user's account."""
 
     _RATE_LIMIT_CODES: ClassVar[frozenset[int]] = frozenset({-352, -412, -429, -509})
+    _BVID_URL_RE: ClassVar[re.Pattern[str]] = re.compile(
+        r"(?<![0-9A-Za-z])(BV[0-9A-Za-z]{10})(?![0-9A-Za-z])"
+    )
     _CAPABILITY: ClassVar[NativeSaveCapability] = NativeSaveCapability(
         platform="bilibili",
         supports_favorite=True,
@@ -37,18 +41,42 @@ class BilibiliNativeSaveAdapter:
     def capability(self) -> NativeSaveCapability:
         return self._CAPABILITY
 
+    @property
+    def timeout_seconds(self) -> float:
+        return 240.0
+
     def target_label(self, action: NativeSaveAction) -> str:
         if action == "watch_later":
             return "B站稍后再看"
         return "B站 OpenBiliClaw 收藏夹"
 
+    @classmethod
+    def _resolve_bvid(cls, item: SavedItemInput) -> str:
+        content_id = item.content_id.strip()
+        if content_id:
+            return content_id
+        url_match = cls._BVID_URL_RE.search(item.content_url.strip())
+        if url_match is not None:
+            return url_match.group(1)
+        return ""
+
     async def save(self, item: SavedItemInput, route: NativeSaveRoute) -> NativeSaveResult:
+        bvid = self._resolve_bvid(item)
+        if not bvid:
+            return NativeSaveResult(
+                item_key=item.item_key,
+                status="failed",
+                resolved_action=route.resolved_action,
+                resolved_target=route.resolved_target,
+                error_code="missing_content_id",
+                error_message="Bilibili item is missing a valid content ID",
+            )
         try:
             if route.resolved_action == "favorite":
                 folder = await self._client.ensure_favorite_folder("OpenBiliClaw")
-                await self._client.add_video_to_favorite(item.content_id, folder.media_id)
+                await self._client.add_video_to_favorite(bvid, folder.media_id)
             else:
-                await self._client.add_video_to_watch_later(item.content_id)
+                await self._client.add_video_to_watch_later(bvid)
         except BilibiliAuthExpiredError as exc:
             return self._failure_result(item, route, "login_required", exc.code)
         except BilibiliFavoriteDuplicateError as exc:

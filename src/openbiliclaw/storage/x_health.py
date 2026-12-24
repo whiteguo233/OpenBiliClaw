@@ -33,6 +33,7 @@ This module mirrors the lightweight, self-contained storage style of
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -201,32 +202,40 @@ class XSourceHealthStore:
                 str(row["name"])
                 for row in conn.execute("PRAGMA table_info(x_source_health)").fetchall()
             }
-            if "consecutive_rate_limits" not in columns:
-                conn.execute(
+            migrations = (
+                (
+                    "consecutive_rate_limits",
                     "ALTER TABLE x_source_health "
-                    "ADD COLUMN consecutive_rate_limits INTEGER NOT NULL DEFAULT 0"
-                )
-            if "last_success_credential" not in columns:
-                # Also not backfilled, for the same reason as
-                # ``last_success_at``: an old row records that *a* success
-                # happened, never which cookie earned it.
-                conn.execute(
+                    "ADD COLUMN consecutive_rate_limits INTEGER NOT NULL DEFAULT 0",
+                ),
+                (
+                    "last_success_credential",
                     "ALTER TABLE x_source_health "
-                    "ADD COLUMN last_success_credential TEXT NOT NULL DEFAULT ''"
-                )
-            if "last_success_at" not in columns:
-                # Deliberately NOT backfilled from ``updated_at``. Nothing in
-                # an existing row distinguishes "a fetch succeeded" from "the
-                # row was created"; guessing would recreate the false verdict.
-                conn.execute(
+                    "ADD COLUMN last_success_credential TEXT NOT NULL DEFAULT ''",
+                ),
+                (
+                    "last_success_at",
                     "ALTER TABLE x_source_health "
-                    "ADD COLUMN last_success_at TEXT NOT NULL DEFAULT ''"
-                )
-            conn.execute(
-                "INSERT OR IGNORE INTO x_source_health (key, state) VALUES (?, 'ok')",
-                (_ROW_KEY,),
+                    "ADD COLUMN last_success_at TEXT NOT NULL DEFAULT ''",
+                ),
             )
-            conn.commit()
+            try:
+                for col_name, ddl in migrations:
+                    if col_name not in columns:
+                        try:
+                            conn.execute(ddl)
+                        except sqlite3.OperationalError as exc:
+                            if "duplicate column name" not in str(exc).lower():
+                                raise
+                conn.execute(
+                    "INSERT OR IGNORE INTO x_source_health (key, state) VALUES (?, 'ok')",
+                    (_ROW_KEY,),
+                )
+                conn.commit()
+            except BaseException:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+                raise
 
     # ── reads ────────────────────────────────────────────────────────
 
@@ -307,30 +316,35 @@ class XSourceHealthStore:
         # platform succeeded once", so swapping in a brand-new cookie silently
         # inherited the previous verdict, timestamp and all.
         with self._connection() as conn:
-            conn.execute(
-                """
-                UPDATE x_source_health
-                   SET state = 'ok',
-                       consecutive_failures = 0,
-                       consecutive_rate_limits = 0,
-                       cooldown_until = '',
-                       detail = '',
-                       last_success_at = ?,
-                       last_success_credential = ?,
-                       feed_failures = CASE WHEN ? THEN 0 ELSE feed_failures END,
-                       feed_paused = CASE WHEN ? THEN 0 ELSE feed_paused END,
-                       updated_at = CURRENT_TIMESTAMP
-                 WHERE key = ?
-                """,
-                (
-                    _now().isoformat(),
-                    self._credential_fingerprint,
-                    1 if feed_clear else 0,
-                    1 if feed_clear else 0,
-                    _ROW_KEY,
-                ),
-            )
-            conn.commit()
+            try:
+                conn.execute(
+                    """
+                    UPDATE x_source_health
+                       SET state = 'ok',
+                           consecutive_failures = 0,
+                           consecutive_rate_limits = 0,
+                           cooldown_until = '',
+                           detail = '',
+                           last_success_at = ?,
+                           last_success_credential = ?,
+                           feed_failures = CASE WHEN ? THEN 0 ELSE feed_failures END,
+                           feed_paused = CASE WHEN ? THEN 0 ELSE feed_paused END,
+                           updated_at = CURRENT_TIMESTAMP
+                     WHERE key = ?
+                    """,
+                    (
+                        _now().isoformat(),
+                        self._credential_fingerprint,
+                        1 if feed_clear else 0,
+                        1 if feed_clear else 0,
+                        _ROW_KEY,
+                    ),
+                )
+                conn.commit()
+            except BaseException:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+                raise
 
     def clear_relogin_block(self) -> bool:
         """Clear a re-login block after a fresh valid cookie is synced.
@@ -353,98 +367,121 @@ class XSourceHealthStore:
         verified badge it has done nothing to earn.
         """
         with self._connection() as conn:
-            cursor = conn.execute(
-                """
-                UPDATE x_source_health
-                   SET state = 'ok',
-                       consecutive_failures = 0,
-                       consecutive_rate_limits = 0,
-                       feed_failures = 0,
-                       feed_paused = 0,
-                       cooldown_until = '',
-                       detail = '',
-                       last_success_at = '',
-                       last_success_credential = '',
-                       updated_at = CURRENT_TIMESTAMP
-                 WHERE key = ?
-                   AND state IN ('missing_cookie', 'expired_cookie', 'blocked')
-                """,
-                (_ROW_KEY,),
-            )
-            conn.commit()
-            return bool(cursor.rowcount)
+            try:
+                cursor = conn.execute(
+                    """
+                    UPDATE x_source_health
+                       SET state = 'ok',
+                           consecutive_failures = 0,
+                           consecutive_rate_limits = 0,
+                           feed_failures = 0,
+                           feed_paused = 0,
+                           cooldown_until = '',
+                           detail = '',
+                           last_success_at = '',
+                           last_success_credential = '',
+                           updated_at = CURRENT_TIMESTAMP
+                     WHERE key = ?
+                       AND state IN ('missing_cookie', 'expired_cookie', 'blocked')
+                    """,
+                    (_ROW_KEY,),
+                )
+                conn.commit()
+                return bool(cursor.rowcount)
+            except BaseException:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+                raise
 
     def record_error(self, exc: BaseException, *, strategy: str = "") -> str:
         """Map an error to a health state, persist it, and return the state."""
         state = health_state_for_error(exc)
+        if not isinstance(exc, XClientError):
+            logger.debug(
+                "Ignoring non-XClientError in XSourceHealthStore.record_error: %s",
+                type(exc).__name__,
+            )
+            return state
         cooldown_until = ""
         # Escalate the cooldown on CONSECUTIVE 429s; any other outcome (success
         # or a re-login error) resets the ladder back to the base step.
         new_rate_limits = 0
         is_feed = self._is_feed(strategy)
         with self._connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            raw = conn.execute(
-                """
-                SELECT consecutive_rate_limits, feed_failures, feed_paused
-                  FROM x_source_health
-                 WHERE key = ?
-                """,
-                (_ROW_KEY,),
-            ).fetchone()
-            previous_rate_limits = int(raw["consecutive_rate_limits"]) if raw is not None else 0
-            feed_failures = int(raw["feed_failures"]) if raw is not None else 0
-            feed_paused = bool(raw["feed_paused"]) if raw is not None else False
-            if state == RATE_LIMITED:
-                new_rate_limits = previous_rate_limits + 1
-                step = min(new_rate_limits - 1, len(_COOLDOWN_MULTIPLIERS) - 1)
-                cooldown_minutes = self._rate_limit_cooldown_minutes * _COOLDOWN_MULTIPLIERS[step]
-                cooldown_until = (_now() + timedelta(minutes=cooldown_minutes)).isoformat()
-                if new_rate_limits >= 2:
-                    logger.warning(
-                        "X source hit %d consecutive rate limits; escalating cooldown to %d min "
-                        "(resets on next successful fetch)",
-                        new_rate_limits,
-                        cooldown_minutes,
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                raw = conn.execute(
+                    """
+                    SELECT consecutive_rate_limits, feed_failures, feed_paused
+                      FROM x_source_health
+                     WHERE key = ?
+                    """,
+                    (_ROW_KEY,),
+                ).fetchone()
+                previous_rate_limits = int(raw["consecutive_rate_limits"]) if raw is not None else 0
+                feed_failures = int(raw["feed_failures"]) if raw is not None else 0
+                feed_paused = bool(raw["feed_paused"]) if raw is not None else False
+                if state == RATE_LIMITED:
+                    new_rate_limits = previous_rate_limits + 1
+                    step = min(new_rate_limits - 1, len(_COOLDOWN_MULTIPLIERS) - 1)
+                    cooldown_minutes = (
+                        self._rate_limit_cooldown_minutes * _COOLDOWN_MULTIPLIERS[step]
                     )
-            if is_feed:
-                feed_failures += 1
-            feed_paused = feed_paused or (is_feed and feed_failures >= self._feed_pause_after)
-            conn.execute(
-                """
-                UPDATE x_source_health
-                   SET state = ?,
-                       consecutive_failures = consecutive_failures + 1,
-                       consecutive_rate_limits = ?,
-                       feed_failures = ?,
-                       feed_paused = ?,
-                       cooldown_until = ?,
-                       detail = ?,
-                       updated_at = CURRENT_TIMESTAMP
-                 WHERE key = ?
-                """,
-                (
-                    state,
-                    new_rate_limits,
-                    feed_failures,
-                    1 if feed_paused else 0,
-                    cooldown_until,
-                    str(exc)[:500],
-                    _ROW_KEY,
-                ),
-            )
-            conn.commit()
+                    cooldown_until = (_now() + timedelta(minutes=cooldown_minutes)).isoformat()
+                    if new_rate_limits >= 2:
+                        logger.warning(
+                            "X source hit %d consecutive rate limits; "
+                            "escalating cooldown to %d min (resets on next successful fetch)",
+                            new_rate_limits,
+                            cooldown_minutes,
+                        )
+                if is_feed:
+                    feed_failures += 1
+                feed_paused = feed_paused or (is_feed and feed_failures >= self._feed_pause_after)
+                conn.execute(
+                    """
+                    UPDATE x_source_health
+                       SET state = ?,
+                           consecutive_failures = consecutive_failures + 1,
+                           consecutive_rate_limits = ?,
+                           feed_failures = ?,
+                           feed_paused = ?,
+                           cooldown_until = ?,
+                           detail = ?,
+                           updated_at = CURRENT_TIMESTAMP
+                     WHERE key = ?
+                    """,
+                    (
+                        state,
+                        new_rate_limits,
+                        feed_failures,
+                        1 if feed_paused else 0,
+                        cooldown_until,
+                        str(exc)[:500],
+                        _ROW_KEY,
+                    ),
+                )
+                conn.commit()
+            except BaseException:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+                raise
         return state
 
     def set_cooldown_until(self, value: str) -> None:
         """Override the cooldown timestamp (test seam / manual recovery)."""
         with self._connection() as conn:
-            conn.execute(
-                "UPDATE x_source_health SET cooldown_until = ?, updated_at = CURRENT_TIMESTAMP "
-                "WHERE key = ?",
-                (str(value or ""), _ROW_KEY),
-            )
-            conn.commit()
+            try:
+                conn.execute(
+                    "UPDATE x_source_health SET cooldown_until = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE key = ?",
+                    (str(value or ""), _ROW_KEY),
+                )
+                conn.commit()
+            except BaseException:
+                if getattr(conn, "in_transaction", False):
+                    conn.rollback()
+                raise
 
     @staticmethod
     def _is_feed(strategy: str) -> bool:

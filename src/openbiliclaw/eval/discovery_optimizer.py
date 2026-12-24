@@ -69,6 +69,8 @@ def create_discovery_optimizer(
     use_agent_sdk: bool = True,
 ) -> PromptOptimizer:
     """Create a PromptOptimizer configured for the discovery pipeline."""
+    from openbiliclaw.eval.agents import run_discovery_optimizer_agent
+
     return PromptOptimizer(
         llm=llm,
         use_agent_sdk=use_agent_sdk,
@@ -77,6 +79,7 @@ def create_discovery_optimizer(
         prompt_params=list(DISCOVERY_PROMPT_PARAMS),
         modifiable_files=list(DISCOVERY_MODIFIABLE_FILES),
         field_to_param=dict(DISCOVERY_FIELD_TO_PARAM),
+        agent_runner=run_discovery_optimizer_agent,
     )
 
 

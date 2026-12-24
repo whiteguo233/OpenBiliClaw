@@ -167,7 +167,14 @@ def _parse_verdicts(
             # Try fuzzy match (domain might be slightly rephrased)
             matched = _fuzzy_match_verdict(domain, verdict_map)
             if matched is not None:
-                result.append(matched)
+                result.append(
+                    ResonanceVerdict(
+                        domain=domain,
+                        would_click=matched.would_click,
+                        resonance_score=matched.resonance_score,
+                        reasoning=matched.reasoning,
+                    )
+                )
             else:
                 result.append(
                     ResonanceVerdict(

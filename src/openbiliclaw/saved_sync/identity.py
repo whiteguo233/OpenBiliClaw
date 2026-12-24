@@ -5,7 +5,17 @@ from urllib.parse import urlsplit, urlunsplit
 
 from openbiliclaw.sources.platforms import normalize_source_platform
 
-_LOCAL_ONLY_NATIVE_SAVE_PLATFORMS = frozenset({"github", "weibo", "instagram"})
+_LOCAL_ONLY_NATIVE_SAVE_PLATFORMS = frozenset(
+    {
+        "bangumi",
+        "github",
+        "instagram",
+        "linuxdo",
+        "v2ex",
+        "web",
+        "weibo",
+    }
+)
 
 
 def canonical_source_platform(value: str) -> str:
