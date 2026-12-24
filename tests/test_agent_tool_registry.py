@@ -293,6 +293,7 @@ class TestSourceToolsMigration:
                 "strategy": "search",
                 "query": "键盘",
             },
+            approved=True,
         )
         assert created.ok
         assert "小红书-键盘" in created.content

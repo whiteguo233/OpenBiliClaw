@@ -124,6 +124,7 @@ def check_time_and_quota(
     failure_streak: int = 0,
     last_failure_at: datetime | None = None,
     local_now: datetime | None = None,
+    check_daily_limit: bool = True,
 ) -> GateResult:
     """Cheap local preflight: avoid logging in just to discover a closed window."""
     if dry_run:
@@ -141,7 +142,7 @@ def check_time_and_quota(
                 f"最近连续失败 {failure_streak} 次，先暂停 "
                 f"{max(1, int(remaining.total_seconds() // 60))} 分钟再试。",
             )
-    if today_published >= config.daily_limit:
+    if check_daily_limit and today_published >= config.daily_limit:
         return GateResult(
             False,
             "daily_limit",

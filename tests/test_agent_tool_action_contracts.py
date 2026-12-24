@@ -39,10 +39,12 @@ async def test_listed_source_can_be_identified_for_toggle(database: Database) ->
     first = await registry.dispatch(
         "create_source",
         {"source_type": "bilibili", "name": "同名订阅", "strategy": "search", "query": "机械键盘"},
+        approved=True,
     )
     second = await registry.dispatch(
         "create_source",
         {"source_type": "bilibili", "name": "同名订阅", "strategy": "search", "query": "露营"},
+        approved=True,
     )
     assert first.ok, first.content
     assert second.ok, second.content
@@ -53,7 +55,9 @@ async def test_listed_source_can_be_identified_for_toggle(database: Database) ->
     for recipe in recipes:
         assert recipe["id"] in listed.content
         assert recipe["config"]["query"] in listed.content
-    result = await registry.dispatch("toggle_source", {"id": recipes[0]["id"], "enabled": False})
+    result = await registry.dispatch(
+        "toggle_source", {"id": recipes[0]["id"], "enabled": False}, approved=True
+    )
     assert result.ok
     assert not database.get_all_recipes()[0]["enabled"]
 

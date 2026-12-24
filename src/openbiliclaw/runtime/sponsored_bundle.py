@@ -7,6 +7,7 @@ versioned directories so failed downloads never overwrite a working runtime.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import platform
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -110,6 +112,16 @@ def _compatible_manifest(
     )
 
 
+def _read_regular_file_bounded(path: Path, *, max_bytes: int) -> bytes:
+    """Validate non-symlink regular file and size bound before reading bytes."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise BundleError("invalid bundle member")
+    if st.st_size > max_bytes:
+        raise BundleError("bundle member too large")
+    return path.read_bytes()
+
+
 def verify_bundle(
     directory: Path,
     *,
@@ -122,12 +134,14 @@ def verify_bundle(
     catalog = _catalog() if catalog is None else catalog
     target_platform = expected_platform or platform_id()
     try:
+        dir_stat = directory.lstat()
+        if stat.S_ISLNK(dir_stat.st_mode) or not stat.S_ISDIR(dir_stat.st_mode):
+            raise BundleError("invalid bundle directory")
         public_bytes = bytes.fromhex(str(catalog["public_key_hex"]))
         public = Ed25519PublicKey.from_public_bytes(public_bytes)
-        raw = (directory / "manifest.json").read_bytes()
-        if len(raw) > 65536:
-            raise BundleError("manifest too large")
-        public.verify((directory / "manifest.sig").read_bytes(), raw)
+        raw = _read_regular_file_bounded(directory / "manifest.json", max_bytes=65536)
+        manifest_sig = _read_regular_file_bounded(directory / "manifest.sig", max_bytes=4096)
+        public.verify(manifest_sig, raw)
         manifest = json.loads(raw)
         if not isinstance(manifest, dict):
             raise BundleError("invalid manifest")
@@ -159,7 +173,12 @@ def verify_bundle(
             raise BundleError("免费模型组件 SDK 契约或目录指纹不匹配")
         for name in names | {"manifest.json", "manifest.sig"}:
             path = directory / name
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_UNPACKED_BYTES:
+            st = path.lstat()
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISREG(st.st_mode)
+                or st.st_size > MAX_UNPACKED_BYTES
+            ):
                 raise BundleError("invalid bundle member")
             if (
                 name in names
@@ -360,13 +379,34 @@ def install_archive(archive: Path, *, catalog: dict[str, Any] | None = None) -> 
             raise BundleError("免费模型组件无法运行，已保留原组件") from exc
         identity = hashlib.sha256((temporary / "manifest.json").read_bytes()).hexdigest()
         destination = bundles / identity
-        if destination.exists():
-            verify_bundle(destination, catalog=catalog)
+
+        def _replace_corrupt_destination() -> None:
+            quarantine = Path(scratch) / "corrupt-existing"
+            try:
+                destination.rename(quarantine)
+            except FileNotFoundError:
+                pass
+            else:
+                shutil.rmtree(quarantine, ignore_errors=True)
+            temporary.rename(destination)
+
+        if destination.exists() or destination.is_symlink():
+            try:
+                verify_bundle(destination, catalog=catalog)
+            except BundleError:
+                _replace_corrupt_destination()
         else:
             try:
                 temporary.rename(destination)
-            except FileExistsError:
-                verify_bundle(destination, catalog=catalog)
+            except OSError as exc:
+                if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY} and not isinstance(
+                    exc, FileExistsError
+                ):
+                    raise
+                try:
+                    verify_bundle(destination, catalog=catalog)
+                except BundleError:
+                    _replace_corrupt_destination()
         pointer = Path(scratch) / "active"
         pointer.write_text(identity, encoding="ascii")
         os.replace(pointer, root / "active")

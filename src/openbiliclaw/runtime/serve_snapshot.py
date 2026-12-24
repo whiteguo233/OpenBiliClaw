@@ -79,6 +79,7 @@ def deserialize_snapshot(data: dict[str, Any]) -> PoolServeSnapshot:
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically replace a JSON file with 0600 permissions on POSIX."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor: int | None
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=".serve-snapshot-",
         suffix=".tmp",
@@ -88,13 +89,18 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     try:
         if os.name != "nt":
             os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        fd = descriptor
+        descriptor = None
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
             handle.flush()
         os.replace(temporary_path, path)
         if os.name != "nt":
             os.chmod(path, 0o600)
     finally:
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
         with contextlib.suppress(FileNotFoundError):
             temporary_path.unlink()
 

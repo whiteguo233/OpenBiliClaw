@@ -22,6 +22,7 @@ import math
 from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 
 from openbiliclaw.config import validate_runtime_config
 
@@ -47,15 +48,176 @@ _SENSITIVE_MARKERS = (
 )
 # Path/storage-like keys are out of scope for conversational writes: a bad
 # value strands the install (data_dir) or breaks file resolution.
-_PATH_MARKERS = ("dir", "path", "file", "database")
-_UPDATE_CONFIG_EXPLICIT_DENY = frozenset({"data_dir"})
+_PATH_MARKERS = ("dir", "directory", "path", "file", "filename", "database", "executable")
+_UPDATE_CONFIG_EXPLICIT_DENY = frozenset(
+    {
+        "data_dir",
+        "bilibili.browser_executable",
+        "api.auth.enabled",
+        "network.proxy",
+        "network.proxy_mode",
+        "logging.directory",
+        "logging.filename",
+    }
+)
+# Explicit allowlist of safe scalar config keys that may be mutated via chat.
+# Security-critical keys (auth, network proxy, base_url, executables, storage,
+# logging paths/budgets, credentials, env overrides, tls_proxy, tailnet) are
+# intentionally excluded by default-deny.
+_LLM_SAFE_PROVIDER_FIELDS = frozenset({"model", "reasoning_effort", "num_ctx"})
+_LLM_PROVIDER_NAMES = frozenset(
+    {
+        "openai",
+        "claude",
+        "gemini",
+        "deepseek",
+        "ollama",
+        "openrouter",
+        "openai_compatible",
+        "orcarouter",
+        "requesty",
+        "api_route",
+        "cheaperinference",
+        "opencode_go",
+    }
+)
+_UPDATE_CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "language",
+        # LLM routing/tunables (never api_key or base_url)
+        "llm.default_provider",
+        "llm.fallback_provider",
+        "llm.concurrency",
+        "llm.timeout",
+        "llm.cost_multiplier",
+        "llm.cost_aware_routing",
+        "llm.instance_routing",
+        "llm.embedding.provider",
+        "llm.embedding.model",
+        "llm.embedding.output_dimensionality",
+        "llm.embedding.similarity_threshold",
+        "llm.embedding.fallback_enabled",
+        # Scheduler tunables
+        "scheduler.enabled",
+        "scheduler.auto_update_enabled",
+        "scheduler.auto_update_check_interval_hours",
+        "scheduler.auto_update_allow_prerelease",
+        "scheduler.pool_target_count",
+        "scheduler.discovery_limit",
+        "scheduler.delight_queue_limit",
+        "scheduler.proactive_push_interval_seconds",
+        "scheduler.speculator_idle_interval_minutes",
+        "scheduler.profile_consolidation_enabled",
+        "scheduler.profile_consolidation_interval_hours",
+        "scheduler.profile_consolidation_like_target_upper",
+        "scheduler.profile_consolidation_like_target_soft",
+        "scheduler.profile_consolidation_archive_enabled",
+        "scheduler.speculation_interval_minutes",
+        "scheduler.speculation_ttl_days",
+        "scheduler.speculation_cooldown_days",
+        "scheduler.speculation_confirmation_threshold",
+        "scheduler.speculation_max_active",
+        "scheduler.speculation_max_primary_interests",
+        "scheduler.speculation_max_secondary_interests",
+        "scheduler.avoidance_speculation_interval_minutes",
+        "scheduler.avoidance_speculation_ttl_days",
+        "scheduler.avoidance_speculation_cooldown_days",
+        "scheduler.avoidance_speculation_confirmation_threshold",
+        "scheduler.avoidance_speculation_max_active",
+        "scheduler.feedback_batch_threshold",
+        "scheduler.unified_interest_line",
+        # Discovery tunables (never *_api_key)
+        "discovery.unified_keyword_planner_enabled",
+        "discovery.kw_cache_high",
+        "discovery.kw_cache_low",
+        "discovery.gen_batch",
+        "discovery.fetch_batch",
+        "discovery.history_window_size",
+        "discovery.history_window_hours",
+        "discovery.claim_lease_minutes",
+        "discovery.planner_poll_seconds",
+        "discovery.plan_ttl_hours",
+        "discovery.keyword_digest_grace_hours",
+        "discovery.inspiration_search_enabled",
+        "discovery.inspiration_replace_merged_keywords",
+        "discovery.inspiration_breadth",
+        "discovery.admission_min_score",
+        "discovery.candidate_eval_concurrency",
+        "discovery.eval_prefilter_mode",
+        "discovery.eval_scorer",
+        "discovery.multimodal_evaluation_enabled",
+        "discovery.visual_profile_enabled",
+        "discovery.keyframe_enabled",
+        "discovery.keyframe_max_frames",
+        "discovery.keyframe_fetch_limit",
+        "discovery.danmaku_enabled",
+        "discovery.danmaku_fetch_limit",
+        "discovery.danmaku_max_chars",
+        "discovery.multimodal_batch_size",
+        "discovery.multimodal_image_max_px",
+        "discovery.multimodal_image_quality",
+        "discovery.multimodal_image_timeout_seconds",
+        "discovery.semantic_filter.mode",
+        "discovery.semantic_filter.provider",
+        "discovery.semantic_filter.refusal_threshold",
+        "discovery.semantic_filter.max_candidates_per_cycle",
+        "discovery.semantic_filter.max_calls_per_cycle",
+        "discovery.semantic_filter.decision_budget_seconds",
+        # Soul / Agent / Saved Sync / Logging level
+        "soul.preference.satisfaction_filter_enabled",
+        "soul.preference_prompt_view",
+        "soul.awareness_prompt_view",
+        "soul.insight_prompt_view",
+        "soul.posture_gate_mode",
+        "soul.posture_gate_force_enforce",
+        "soul.topic_lifecycle_serialization",
+        "soul.awareness_event_batch_size",
+        "soul.insight_note_batch_size",
+        "soul.cognition_max_tokens",
+        "soul.reply_style",
+        "soul.dialogue_tone_prompt",
+        "agent.loop_enabled",
+        "agent.loop_max_steps",
+        "agent.tool_result_max_chars",
+        "agent.session_title_enabled",
+        "agent.task_max_steps",
+        "saved_sync.auto_sync_enabled",
+        "logging.level",
+        "logging.file_level",
+    }
+    | {
+        f"llm.{provider}.{field}"
+        for provider in _LLM_PROVIDER_NAMES
+        for field in _LLM_SAFE_PROVIDER_FIELDS
+    }
+)
 _MAX_OUTPUT_CHARS = 6000
 
 _MISSING = object()
 
 
+def _redact_url_userinfo(text: str) -> str:
+    """Mask embedded credentials in URL strings such as proxy URLs."""
+    stripped = text.strip()
+    if "://" not in stripped or "@" not in stripped:
+        return text
+    try:
+        parsed = urlsplit(stripped)
+    except ValueError:
+        return _REDACTED
+    if not (parsed.username or parsed.password):
+        return text
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"***:***@{host}"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
 def _redact(value: Any) -> Any:
-    """Recursively mask sensitive keys in a config mapping."""
+    """Recursively mask sensitive keys and URL credentials in a config mapping."""
     if isinstance(value, dict):
         redacted: dict[str, Any] = {}
         for key, item in value.items():
@@ -63,11 +225,15 @@ def _redact(value: Any) -> Any:
             lowered = key_text.lower()
             if item and any(marker in lowered for marker in _SENSITIVE_MARKERS):
                 redacted[key_text] = _REDACTED
+            elif isinstance(item, str) and ("proxy" in lowered or ("://" in item and "@" in item)):
+                redacted[key_text] = _redact_url_userinfo(item)
             else:
                 redacted[key_text] = _redact(item)
         return redacted
     if isinstance(value, list):
         return [_redact(item) for item in value]
+    if isinstance(value, str) and "://" in value and "@" in value:
+        return _redact_url_userinfo(value)
     return value
 
 
@@ -146,24 +312,46 @@ def _get_config(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     return truncate_text(payload, _MAX_OUTPUT_CHARS)
 
 
+def _is_known_restricted_key(key: str) -> bool:
+    """Return True when ``key`` matches an explicit high-risk category."""
+    if key in _UPDATE_CONFIG_EXPLICIT_DENY:
+        return True
+    segments = [segment.strip().lower() for segment in key.split(".")]
+    if not segments:
+        return False
+    if segments[0] in {"api", "storage", "network", "tls_proxy", "tailnet", "autostart"}:
+        return True
+    for segment in segments:
+        if any(marker in segment for marker in _SENSITIVE_MARKERS):
+            return True
+        if segment in {"base_url", "browser_executable", "cookie_env", "token_env"}:
+            return True
+        tokens = segment.replace("-", "_").split("_")
+        if any(marker in tokens for marker in _PATH_MARKERS):
+            return True
+    return False
+
+
 def _update_config_denial(key: str) -> str | None:
     """Return a refusal message when ``key`` is outside the writable whitelist."""
     segments = [segment.strip() for segment in key.split(".")]
     if any(not segment for segment in segments):
         return f"配置键格式应为「段.字段」（如 llm.default_provider），收到: {key or '（空）'}"
     if key in _UPDATE_CONFIG_EXPLICIT_DENY:
-        return f"配置项 {key} 会影响数据存储位置，不允许通过对话修改，请在设置页操作。"
+        return f"配置项 {key} 属于受保护的系统/安全配置，不允许通过对话修改，请在设置页操作。"
     for segment in segments:
         if segment.startswith("_"):
             return f"配置项 {key} 不是公开配置字段，不允许通过对话修改。"
         lowered = segment.lower()
         if any(marker in lowered for marker in _SENSITIVE_MARKERS):
             return f"配置项 {key} 属于密钥/凭据类敏感字段，一律不允许通过对话修改。"
-        # Token match ("data_dir" → {"data", "dir"}) so plain words like
-        # "profile" don't trip the "file" marker.
         tokens = lowered.replace("-", "_").split("_")
         if any(marker in tokens for marker in _PATH_MARKERS):
-            return f"配置项 {key} 涉及路径/存储位置，不允许通过对话修改，请在设置页操作。"
+            return (
+                f"配置项 {key} 涉及路径/存储或可执行文件位置，不允许通过对话修改，请在设置页操作。"
+            )
+    if key not in _UPDATE_CONFIG_ALLOWED_KEYS:
+        return f"配置项 {key} 不在对话可修改的安全白名单内，不允许通过对话修改，请在设置页操作。"
     return None
 
 
@@ -215,12 +403,14 @@ async def _update_config(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     raw_value = str(args.get("value") or "")
     reason = str(args.get("reason") or "").strip()
 
+    resolved = _resolve_config_leaf(config, key)
     denial = _update_config_denial(key)
     if denial is not None:
+        if resolved is None and not _is_known_restricted_key(key):
+            raise ValueError(f"配置项不存在: {key}。可用 get_config 查看当前配置结构。")
         logger.info("update_config refused (whitelist): %s", key)
         raise ValueError(denial)
 
-    resolved = _resolve_config_leaf(config, key)
     if resolved is None:
         raise ValueError(f"配置项不存在: {key}。可用 get_config 查看当前配置结构。")
     _owner, leaf, current = resolved

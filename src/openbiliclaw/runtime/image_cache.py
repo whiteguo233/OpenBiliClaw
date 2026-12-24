@@ -69,11 +69,24 @@ _render_cache: OrderedDict[tuple[bytes, str], tuple[bytes, str]] = OrderedDict()
 _render_cache_lock = Lock()
 
 
+def _normalize_raster_content_type(content_type: str) -> str:
+    """Validate and normalize a raster image MIME type against the explicit allowlist."""
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type not in ALLOWED_IMAGE_CONTENT_TYPES:
+        raise CoverFetchError(400, "Unsupported image content type")
+    return "image/jpeg" if media_type == "image/jpg" else media_type
+
+
 def render_cover_for_display(data: bytes, content_type: str) -> tuple[bytes, str]:
-    """Return a cached 640px cover rendition, bounded by both bytes and entries."""
-    if not data or "image" not in content_type:
-        return data, content_type
-    key = (hashlib.sha256(data).digest(), content_type)
+    """Return a cached 640px cover rendition, bounded by both bytes and entries.
+
+    Enforces the raster MIME allowlist and rejects payloads that Pillow cannot
+    decode so active formats such as SVG can never be passed through raw.
+    """
+    media_type = _normalize_raster_content_type(content_type)
+    if not data:
+        raise CoverFetchError(400, "Empty image payload")
+    key = (hashlib.sha256(data).digest(), media_type)
     with _render_cache_lock:
         cached = _render_cache.get(key)
         if cached is not None:
@@ -83,18 +96,20 @@ def render_cover_for_display(data: bytes, content_type: str) -> tuple[bytes, str
         from PIL import Image
 
         with Image.open(BytesIO(data)) as source:
+            source.load()
             image: Image.Image = source
             if image.width <= 640:
-                return data, content_type
+                return data, media_type
             image.thumbnail((640, 640), Image.Resampling.LANCZOS)
             if image.mode in {"RGBA", "P", "LA"}:
                 image = image.convert("RGB")
             out = BytesIO()
             image.save(out, format="JPEG", quality=80, optimize=True)
             rendered = (out.getvalue(), "image/jpeg")
-    except Exception:
-        # Invalid/unsupported originals keep their existing fallback behaviour.
-        return data, content_type
+    except CoverFetchError:
+        raise
+    except Exception as exc:
+        raise CoverFetchError(400, "Invalid or unsupported image payload") from exc
     if len(rendered[0]) <= _RENDER_CACHE_MAX_BYTES:
         with _render_cache_lock:
             _render_cache[key] = rendered
@@ -139,6 +154,17 @@ CONSUMED_POOL_STATUSES: frozenset[str] = frozenset(
 )
 
 _VALID_IMAGE_EXTS: frozenset[str] = frozenset({"jpeg", "jpg", "png", "webp", "avif", "gif"})
+_ORDERED_IMAGE_EXTS: tuple[str, ...] = ("jpeg", "jpg", "webp", "png", "avif", "gif")
+ALLOWED_IMAGE_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/avif",
+    }
+)
 _CONTENT_TYPE_BY_EXTENSION: dict[str, str] = {
     "jpeg": "image/jpeg",
     "jpg": "image/jpeg",
@@ -274,7 +300,7 @@ def cleanup_image_cache(
     referenced: set[str] = set()
     consumed = frozenset(consumed_statuses)
     if database is not None:
-        with suppress(Exception):
+        try:
             for cover_url, status, is_saved in database.iter_cover_lifecycle():
                 if not cover_url:
                     continue
@@ -286,6 +312,12 @@ def cleanup_image_cache(
                     needed.add(key)
                 else:
                     consumed_only.add(key)
+        except Exception:
+            logger.warning(
+                "image cache cleanup aborted: failed to read cover lifecycle from database",
+                exc_info=True,
+            )
+            return result
 
     def _unlink(path: Path) -> int | None:
         try:
@@ -497,8 +529,7 @@ def validate_image_url(url: str) -> None:
 
 def _validate_content_headers(headers: httpx.Headers) -> str:
     content_type = str(headers.get("content-type", "")).strip()
-    if not content_type.lower().startswith("image/"):
-        raise CoverFetchError(400, "Not an image")
+    media_type = _normalize_raster_content_type(content_type)
     content_length = headers.get("content-length")
     if content_length:
         try:
@@ -507,7 +538,7 @@ def _validate_content_headers(headers: httpx.Headers) -> str:
             raise CoverFetchError(502, "Invalid upstream content length") from exc
         if size > MAX_IMAGE_BYTES:
             raise CoverFetchError(413, "Image too large")
-    return content_type
+    return media_type
 
 
 async def _send_with_redirects(client: httpx.AsyncClient, url: httpx.URL) -> httpx.Response:
@@ -672,7 +703,10 @@ def save_image_bytes(url: str, data: bytes, content_type: str) -> bool:
 
 def is_cover_cached(url: str) -> bool:
     """True if a non-empty cached copy of this cover already exists on disk."""
-    for candidate in image_cache_dir().glob(f"{image_cache_key(url)}.*"):
+    directory = image_cache_dir()
+    key = image_cache_key(url)
+    for ext in _ORDERED_IMAGE_EXTS:
+        candidate = directory / f"{key}.{ext}"
         with suppress(OSError):
             if candidate.stat().st_size > 0:
                 return True
@@ -681,10 +715,10 @@ def is_cover_cached(url: str) -> bool:
 
 def cached_cover_bytes(url: str) -> tuple[bytes, str] | None:
     """Return cached cover bytes when a non-empty cached file exists."""
-    for candidate in image_cache_dir().glob(f"{image_cache_key(url)}.*"):
-        ext = candidate.suffix.lower().lstrip(".")
-        if ext not in _CONTENT_TYPE_BY_EXTENSION:
-            continue
+    directory = image_cache_dir()
+    key = image_cache_key(url)
+    for ext in _ORDERED_IMAGE_EXTS:
+        candidate = directory / f"{key}.{ext}"
         with suppress(OSError):
             data = candidate.read_bytes()
             if data:
@@ -771,8 +805,8 @@ def save_extension_cover(url: str, data_base64: str, content_type: str) -> bool:
             *image_log_identity(url),
         )
         return False
-    normalized_type = content_type.split(";")[0].strip().lower()
-    if not normalized_type.startswith("image/"):
+    normalized_type = content_type.split(";", 1)[0].strip().lower()
+    if normalized_type not in ALLOWED_IMAGE_CONTENT_TYPES:
         logger.debug(
             "extension cover rejected kind=content_type host=%s cache=%s",
             *image_log_identity(url),

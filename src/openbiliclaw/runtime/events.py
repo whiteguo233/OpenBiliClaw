@@ -12,11 +12,14 @@ from typing import Any
 class RuntimeEventHub:
     """Broadcast lightweight runtime events to interested subscribers."""
 
+    max_queue_size: int = 256
     _subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
 
     async def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
-        """Register one subscriber queue."""
-        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        """Register one bounded subscriber queue."""
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=max(1, int(self.max_queue_size))
+        )
         self._subscribers.add(queue)
         return queue
 

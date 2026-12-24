@@ -647,7 +647,7 @@ async def test_a_consumed_plan_is_not_replayed(tmp_path) -> None:
     plans.enqueue(_plan(bvid="BV1plan411c7"))
     engine, client, _llm, _store = _build(
         tmp_path,
-        config=FishConfig(enabled=True, dry_run=True),
+        config=FishConfig(enabled=True, dry_run=False, daily_limit=5),
         candidates=[_candidate(), _candidate(bvid="BV1plan411c7")],
         plan_store=plans,
     )
@@ -704,7 +704,7 @@ async def test_the_ledger_records_which_path_produced_the_action(tmp_path) -> No
     plans.enqueue(_plan())
     engine, _client, _llm, store = _build(
         tmp_path,
-        config=FishConfig(enabled=True, dry_run=True),
+        config=FishConfig(enabled=True, dry_run=False, daily_limit=5),
         candidates=[_candidate(), _candidate(bvid="BV1plan411c7")],
         plan_store=plans,
     )

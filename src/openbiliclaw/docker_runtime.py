@@ -28,6 +28,12 @@ _PROXY_KEYS = (
 )
 
 
+def _env_truthy(env: MutableMapping[str, str], name: str) -> bool:
+    """Parse boolean environment flags without treating '0'/'false'/'off' as truthy."""
+    raw = str(env.get(name, "")).strip().lower()
+    return bool(raw) and raw not in {"0", "false", "no", "off"}
+
+
 def bootstrap_runtime_root(
     *,
     runtime_root: Path,
@@ -62,7 +68,7 @@ def bootstrap_runtime_root(
     shutil.copyfile(template_path, config_path)
 
     resolved_env = env if env is not None else os.environ
-    if str(resolved_env.get("OPENBILICLAW_SEED_OLLAMA_DEFAULTS", "")).strip():
+    if _env_truthy(resolved_env, "OPENBILICLAW_SEED_OLLAMA_DEFAULTS"):
         ollama_base = (
             resolved_env.get("OPENBILICLAW_OLLAMA_BASE_URL", "").strip() or "http://ollama:11434/v1"
         )
@@ -102,11 +108,19 @@ def _set_toml_string(content: str, section: str, key: str, value: str) -> str:
     section_header = f"[{section}]"
 
     lines = content.splitlines()
+    trailing_newline = "\n" if content.endswith("\n") else ""
     in_section = False
+    section_start: int | None = None
+    section_end: int = len(lines)
     for index, raw_line in enumerate(lines):
         stripped = raw_line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
-            in_section = stripped == section_header
+            if in_section:
+                section_end = index
+                break
+            if stripped == section_header:
+                in_section = True
+                section_start = index
             continue
         if not in_section or stripped.startswith("#") or "=" not in stripped:
             continue
@@ -114,12 +128,17 @@ def _set_toml_string(content: str, section: str, key: str, value: str) -> str:
         if lhs == key:
             indent = raw_line[: len(raw_line) - len(raw_line.lstrip())]
             lines[index] = f"{indent}{new_line}"
-            trailing_newline = "\n" if content.endswith("\n") else ""
             return "\n".join(lines) + trailing_newline
 
-    # Section/key didn't exist: append a fresh block at the end.
+    if section_start is not None:
+        # Section already exists without the key: insert inside it so we never
+        # emit a duplicate [section] table header.
+        lines.insert(section_end, new_line)
+        return "\n".join(lines) + (trailing_newline or "\n")
+
+    # Section didn't exist: append a fresh block at the end.
     suffix: list[str] = []
-    if not content.endswith("\n"):
+    if content and not content.endswith("\n"):
         suffix.append("")
     suffix.append(section_header)
     suffix.append(new_line)
@@ -193,8 +212,13 @@ def is_running_in_container(env: MutableMapping[str, str] | None = None) -> bool
     that doesn't tolerate Clash's routing).
     """
     resolved_env = env if env is not None else os.environ
-    if str(resolved_env.get("OPENBILICLAW_IN_CONTAINER", "")).strip():
+    if _env_truthy(resolved_env, "OPENBILICLAW_IN_CONTAINER"):
         return True
+    if (
+        "OPENBILICLAW_IN_CONTAINER" in resolved_env
+        and str(resolved_env.get("OPENBILICLAW_IN_CONTAINER", "")).strip()
+    ):
+        return False
     # Docker writes /.dockerenv; Podman writes /run/.containerenv.
     return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
 

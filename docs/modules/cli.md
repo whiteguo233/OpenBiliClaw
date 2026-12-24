@@ -1,5 +1,14 @@
 # CLI 命令参考
 
+## 启动一致性与凭据保护加固（待发布）
+
+| 已实现功能 | 公共接口与行为 |
+| --- | --- |
+| `openbiliclaw start` | 与 `serve-api` 对齐接入 `_start_tls_proxy_if_enabled()`，并在退出 `finally` 中安全关闭 TLS 反代句柄；`_run_api_server()` 先安装 `SIGTERM` 清理钩子再启动外部 supervisor，并隔离各子进程停机异常。 |
+| 子进程日志 FD 清理 | `_spawn_background_child()` 在 `subprocess.Popen` 后立即关闭父进程日志句柄，消除重启 FD 泄漏与 Windows 日志锁定。 |
+| 凭据隐藏与脱敏 | `auth login` 与交互式引导粘贴 Cookie 使用 `hide_input=True` 禁止终端回显；`config-show` 对 `[network].proxy` URL 中的用户名/密码自动脱敏。 |
+| `docker_runtime.py` | 布尔环境变量解析不再将 `"0"`/`"false"` 误判为真；`_set_toml_string()` 在已存在表节内插入缺失键，不再追加重复 `[section]` 破坏 TOML 语法。 |
+
 ## 初步画像完整性（2026-11-11，待发布）
 
 | 已实现功能 | 公共接口与行为 |

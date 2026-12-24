@@ -119,6 +119,46 @@ class FishPlanStore:
             plans.append(plan)
             self._write(plans[-MAX_PLANS:])
 
+    def peek_fresh(self, *, now: datetime | None = None) -> FishPlan | None:
+        """Return the newest fresh plan without consuming it; prune expired plans."""
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        if not self._path.exists():
+            return None
+        with self._lock, exclusive_file_lock(self._path.with_suffix(".lock")):
+            plans = self._load()
+            fresh = [plan for plan in plans if self._is_fresh(plan, current)]
+            if len(fresh) != len(plans):
+                self._write(fresh)
+            return fresh[-1] if fresh else None
+
+    def consume(
+        self,
+        bvid: str,
+        *,
+        recommendation_id: int | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Remove one consumed plan by ``bvid`` (and optional ``recommendation_id``)."""
+        target_bvid = bvid.strip()
+        if not target_bvid or not self._path.exists():
+            return False
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        with self._lock, exclusive_file_lock(self._path.with_suffix(".lock")):
+            plans = [plan for plan in self._load() if self._is_fresh(plan, current)]
+            kept: list[FishPlan] = []
+            removed = False
+            for plan in plans:
+                matches = plan.bvid == target_bvid and (
+                    recommendation_id is None or plan.recommendation_id == recommendation_id
+                )
+                if matches and not removed:
+                    removed = True
+                    continue
+                kept.append(plan)
+            if removed or len(kept) != len(plans):
+                return self._write(kept) and removed
+            return False
+
     def take_fresh(self, *, now: datetime | None = None) -> FishPlan | None:
         """Pop the newest fresh plan; drop everything that expired."""
         current = (now or datetime.now(UTC)).astimezone(UTC)

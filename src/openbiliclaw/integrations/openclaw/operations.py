@@ -364,7 +364,7 @@ class OpenClawAdapter:
             raise AdapterValidationError(
                 "Director screens require 1–20 cards and intent up to 500 characters."
             )
-        scope = _source_scope(source_platform)
+        scope = _source_scope(source_platform, database=self.services.database)
         stream = f"{stream_ref}:{scope}" if scope else stream_ref
         try:
             profile = await self.services.soul_engine.get_profile()
@@ -398,7 +398,7 @@ class OpenClawAdapter:
         runtime = self._director()
         if runtime is None:
             raise AdapterValidationError("Recommendation director is disabled.")
-        scope = _source_scope(source_platform)
+        scope = _source_scope(source_platform, database=self.services.database)
         stream = f"{stream_ref}:{scope}" if scope else stream_ref
         latest_dislikes = getattr(self.services.soul_engine, "get_effective_disliked_topics", None)
         try:
@@ -1064,21 +1064,51 @@ class OpenClawAdapter:
 
             execute_write = getattr(self.services.database, "_execute_write", None)
             if callable(execute_write):
-                if request.response == "like":
-                    execute_write(
-                        "UPDATE content_cache SET feedback_type='like', "
-                        "feedback_at=CURRENT_TIMESTAMP, "
-                        "relevance_score=MAX(COALESCE(relevance_score, 0.5), 0.65) "
-                        "WHERE bvid = ? OR content_id = ? OR item_key = ?",
-                        (request.bvid, request.content_id or identifier, identifier),
-                    )
-                else:
-                    execute_write(
-                        "UPDATE content_cache SET pool_status='purged_by_dislike', "
-                        "feedback_type='dislike', feedback_at=CURRENT_TIMESTAMP "
-                        "WHERE bvid = ? OR content_id = ? OR item_key = ?",
-                        (request.bvid, request.content_id or identifier, identifier),
-                    )
+                clauses: list[str] = []
+                params: list[object] = []
+                bvid = str(request.bvid or "").strip()
+                content_id = str(request.content_id or "").strip()
+                platform = str(request.source_platform or "").strip()
+                if bvid:
+                    if platform:
+                        clauses.append("(bvid = ? AND source_platform = ?)")
+                        params.extend([bvid, platform])
+                    else:
+                        clauses.append("bvid = ?")
+                        params.append(bvid)
+                if content_id:
+                    if platform:
+                        clauses.append("(content_id = ? AND source_platform = ?)")
+                        params.extend([content_id, platform])
+                    elif ":" in content_id:
+                        clauses.append("item_key = ?")
+                        params.append(content_id)
+                    else:
+                        clauses.append("(content_id = ? AND source_platform = 'bilibili')")
+                        params.append(content_id)
+                if identifier and ":" in identifier:
+                    clauses.append("item_key = ?")
+                    params.append(identifier)
+                elif platform and identifier:
+                    clauses.append("item_key = ?")
+                    params.append(f"{platform}:{identifier}")
+                if clauses:
+                    where_sql = " OR ".join(clauses)
+                    if request.response == "like":
+                        execute_write(
+                            "UPDATE content_cache SET feedback_type='like', "
+                            "feedback_at=CURRENT_TIMESTAMP, "
+                            "relevance_score=MAX(COALESCE(relevance_score, 0.5), 0.65) "
+                            f"WHERE {where_sql}",
+                            tuple(params),
+                        )
+                    else:
+                        execute_write(
+                            "UPDATE content_cache SET pool_status='purged_by_dislike', "
+                            "feedback_type='dislike', feedback_at=CURRENT_TIMESTAMP "
+                            f"WHERE {where_sql}",
+                            tuple(params),
+                        )
             if request.response == "dislike":
                 marker = getattr(self.services.runtime_controller, "mark_delight_sent", None)
                 if not callable(marker):
@@ -1370,14 +1400,31 @@ class OpenClawAdapter:
         if durable and turn_id:
             try:
                 existing = get_turn_fn(turn_id)
-                if isinstance(existing, dict) and str(existing.get("status", "")) == "completed":
-                    return ChatResponse(
-                        reply=_as_text(existing.get("reply")),
-                        session=request.session,
-                        scope=request.scope,
-                        turn_id=turn_id,
-                        status="completed",
-                    )
+                if isinstance(existing, dict):
+                    existing_session = _as_text(existing.get("session"))
+                    existing_scope = _as_text(existing.get("scope"))
+                    existing_message = _as_text(existing.get("message"))
+                    if (
+                        existing_session != _as_text(request.session)
+                        or existing_scope != _as_text(request.scope)
+                        or existing_message != _as_text(request.message)
+                    ):
+                        raise AdapterValidationError(
+                            "turn_id was already used for a different session, scope, or message."
+                        )
+                    existing_status = _as_text(existing.get("status")).lower()
+                    if existing_status == "completed":
+                        return ChatResponse(
+                            reply=_as_text(existing.get("reply")),
+                            session=request.session,
+                            scope=request.scope,
+                            turn_id=turn_id,
+                            status="completed",
+                        )
+                    if existing_status == "pending":
+                        raise AdapterValidationError(
+                            "turn_id is already pending and cannot be re-entered concurrently."
+                        )
                 if existing is None:
                     create_turn_fn(
                         turn_id=turn_id,
@@ -1388,6 +1435,8 @@ class OpenClawAdapter:
                         subject_title=request.subject_title,
                         reply_to_turn_id=request.reply_to_turn_id,
                     )
+            except AdapterValidationError:
+                raise
             except Exception as exc:  # pragma: no cover - storage boundary
                 raise AdapterOperationError("Failed to persist chat turn.") from exc
         try:

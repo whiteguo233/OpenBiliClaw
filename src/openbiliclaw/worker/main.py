@@ -13,16 +13,17 @@ This package is the API/worker isolation worker entry point:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Coroutine
     from pathlib import Path
 
 import asyncio
 import contextlib
 import logging
 import os
+import signal
 import time
 
 from openbiliclaw.config import load_config
@@ -350,13 +351,41 @@ async def run_full_worker() -> None:
                 await heartbeat_task
 
 
+async def _run_with_graceful_shutdown(coro: Coroutine[Any, Any, None]) -> None:
+    """Run the worker coroutine and convert SIGTERM/SIGINT into task cancellation."""
+    task = asyncio.create_task(coro, name="worker_main")
+    loop = asyncio.get_running_loop()
+    installed_signals: list[signal.Signals] = []
+
+    def _request_shutdown(sig: signal.Signals) -> None:
+        logger.info("Background worker received %s; shutting down gracefully", sig.name)
+        if not task.done():
+            task.cancel()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_shutdown, sig)
+            installed_signals.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+            continue
+
+    try:
+        await task
+    except asyncio.CancelledError:
+        logger.info("Background worker shutdown complete")
+    finally:
+        for sig in installed_signals:
+            with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(sig)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
     try:
         if os.environ.get("OPENBILICLAW_FULL_WORKER", "").strip() == "1":
-            asyncio.run(run_full_worker())
+            asyncio.run(_run_with_graceful_shutdown(run_full_worker()))
         else:
-            asyncio.run(run_maintenance_worker())
+            asyncio.run(_run_with_graceful_shutdown(run_maintenance_worker()))
     except KeyboardInterrupt:
         logger.info("Background worker interrupted")
 

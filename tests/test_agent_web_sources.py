@@ -439,11 +439,13 @@ async def test_repeated_web_creation_preserves_disabled_subscription(tmp_path: P
     database = _database(tmp_path)
     registry = build_source_tool_registry(database)
     arguments = {"source_type": "web", "name": "Journal", "strategy": "feed", "url": FEED_URL}
-    assert (await registry.dispatch("create_source", arguments)).ok
+    assert (await registry.dispatch("create_source", arguments, approved=True)).ok
     original = database.get_all_recipes()[0]
     assert database.update_recipe(original["id"], enabled=False)
     # A retry may have a new display name; it must not undo the existing disabled state.
-    repeated = await registry.dispatch("create_source", {**arguments, "name": "Renamed by retry"})
+    repeated = await registry.dispatch(
+        "create_source", {**arguments, "name": "Renamed by retry"}, approved=True
+    )
     assert repeated.ok
     rows = database.get_all_recipes()
     assert len(rows) == 1
@@ -495,7 +497,7 @@ async def test_long_feed_samples_keep_complete_executable_creation_arguments(
     assert payload["status"] == "ready"
     arguments = payload["candidates"][0]["create_source_arguments"]
     assert arguments["url"] == FEED_URL
-    created = await registry.dispatch("create_source", arguments)
+    created = await registry.dispatch("create_source", arguments, approved=True)
     assert created.ok, created.content
     recipes = database.get_all_recipes()
     assert len(recipes) == 1
@@ -559,7 +561,7 @@ async def test_web_probe_respects_custom_agent_result_budget_without_cutting_jso
         assert candidate["sample_items"] == []
         arguments = candidate["create_source_arguments"]
         assert arguments["url"] == FEED_URL
-        created = await registry.dispatch("create_source", arguments)
+        created = await registry.dispatch("create_source", arguments, approved=True)
         assert created.ok, created.content
         assert is_compiled_public_web_recipe(database.get_all_recipes()[0])
 

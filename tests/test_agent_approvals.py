@@ -343,19 +343,22 @@ class TestLoopApprovalInterception:
         assert payload["type"] == "approval_request"
         assert payload["approval_id"] == approval_event.approval_id
 
-    async def test_without_gate_hard_write_executes_directly(self) -> None:
+    async def test_without_gate_hard_write_fails_closed(self) -> None:
         executed: list[dict[str, Any]] = []
         registry = ToolRegistry([_hard_write_tool(executed)])
         llm = FakeAgentLLM(
             [
                 LLMResponse(content="", tool_calls=[_hard_write_call()]),
-                LLMResponse(content="已禁用"),
+                LLMResponse(content="需要审批，未能执行"),
             ]
         )
-        loop = AgentLoop(llm, registry)  # legacy: no gate wired
+        loop = AgentLoop(llm, registry)  # no gate wired -> fail-closed
         events = await _collect(loop, system_instruction="s", user_message="u")
         assert [event.type for event in events] == ["tool_call", "tool_result", "final"]
-        assert executed == [{"id": "src-1"}]
+        assert executed == []
+        tool_result = next(event for event in events if event.type == "tool_result")
+        assert tool_result.ok is False
+        assert "审批" in tool_result.text
 
     async def test_read_and_soft_write_not_intercepted(self) -> None:
         store = ApprovalStore()

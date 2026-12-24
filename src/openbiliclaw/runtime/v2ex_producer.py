@@ -636,7 +636,10 @@ class V2EXDiscoveryProducer:
         return int(row[0] if row is not None else 0)
 
     def _ensure_tables(self) -> None:
-        self.database.conn.executescript(
+        conn = self.database.conn
+        if getattr(self, "_tables_initialized_conn", None) is conn:
+            return
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS v2ex_discovery_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -646,18 +649,27 @@ class V2EXDiscoveryProducer:
                 reason TEXT NOT NULL DEFAULT 'ok',
                 error_code TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_v2ex_runs_mode_created
-                ON v2ex_discovery_runs(mode, created_at);
+                ON v2ex_discovery_runs(mode, created_at)
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS v2ex_discovery_state (
                 state_key TEXT PRIMARY KEY,
                 cursor INTEGER NOT NULL DEFAULT 0,
                 cooldown_until TEXT NOT NULL DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
+            )
             """
         )
-        self.database.conn.commit()
+        conn.commit()
+        self._tables_initialized_conn = conn
 
     def _record_run(
         self, mode: str, *, units: int, discovered: int, reason: str, error_code: str
@@ -968,8 +980,16 @@ def _dedupe_items(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
 
 
 def _fallback_profile_keywords(profile: Any, limit: int) -> list[str]:
-    preferences = profile.get("preferences", {}) if isinstance(profile, dict) else {}
-    interests = preferences.get("interests", []) if isinstance(preferences, dict) else []
+    preferences = (
+        profile.get("preferences", {})
+        if isinstance(profile, dict)
+        else getattr(profile, "preferences", None)
+    )
+    interests = (
+        preferences.get("interests", [])
+        if isinstance(preferences, dict)
+        else getattr(preferences, "interests", [])
+    )
     result: list[str] = []
     seen: set[str] = set()
     for interest in interests or []:

@@ -161,6 +161,7 @@ class BlueFishEngine:
         plan_store: FishPlanStore | None = None,
         local_tz: tzinfo | None = None,
         runtime_current: Callable[[], bool] | None = None,
+        skip_backoff_seconds: float | None = None,
     ) -> None:
         self._data_dir = data_dir
         self._account = account
@@ -171,6 +172,7 @@ class BlueFishEngine:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._main_account_provider = main_account_provider
         self._runtime_current = runtime_current
+        self._skip_backoff_seconds = skip_backoff_seconds
         # Plans are produced by the comment-thread discovery route. The engine
         # consumes them newest-first; ``None`` keeps the historical behaviour
         # (pick straight from the ranked pool), which is what tests and any
@@ -312,7 +314,9 @@ class BlueFishEngine:
         if not view.healthy:
             return _ledger_error()
 
-        def quota_gate(at: datetime) -> GateResult:
+        notice_due = _owner_notice_due(config, view=view)
+
+        def quota_gate(at: datetime, *, check_daily_limit: bool = True) -> GateResult:
             return check_time_and_quota(
                 config,
                 today_published=view.stats.today_published + view.stats.today_reserved,
@@ -323,10 +327,13 @@ class BlueFishEngine:
                 failure_streak=view.stats.failure_streak,
                 last_failure_at=view.stats.last_failure_at,
                 local_now=at.astimezone(self._local_tz),
+                check_daily_limit=check_daily_limit,
             )
 
         # Do not even probe Bilibili while cooldown, window or quota blocks us.
-        gate = quota_gate(now)
+        # Owner notice has its own daily quota, so normal comment daily_limit
+        # must not block a due owner notice.
+        gate = quota_gate(now, check_daily_limit=not notice_due)
         if not gate.ok:
             return FishRunResult(False, gate.code, gate.message)
 
@@ -369,7 +376,7 @@ class BlueFishEngine:
                 config == load_fish_config(self._data_dir)
                 and cookie == self._account.load_cookie()
                 and self._today(current) == today
-                and quota_gate(current).ok
+                and quota_gate(current, check_daily_limit=not notice_due).ok
             )
 
         if not await unchanged():
@@ -395,21 +402,27 @@ class BlueFishEngine:
             return FishRunResult(False, "quality_gate", "候选都被播放量或发布时间门槛挡住了。")
         client = self._client_factory(cookie)
         try:
-            if _owner_notice_due(config, view=view):
-                first = candidates[0]
-                if not dry_run and (
-                    first.bvid in view.uncertain_videos
-                    or (
-                        config.notify_channel != "dm"
-                        and view.per_video_total.get(first.bvid, 0) >= config.per_video_limit
-                    )
-                ):
+            if notice_due:
+                notice_target: FishCandidate | None = None
+                for candidate in candidates:
+                    if not dry_run and (
+                        candidate.bvid in view.uncertain_videos
+                        or (
+                            config.notify_channel != "dm"
+                            and view.per_video_total.get(candidate.bvid, 0)
+                            >= config.per_video_limit
+                        )
+                    ):
+                        continue
+                    notice_target = candidate
+                    break
+                if notice_target is None:
                     return FishRunResult(
-                        False, "notice_blocked", "该视频已有未确认发送或达到单视频上限。"
+                        False, "notice_blocked", "候选视频均已有未确认发送或达到单视频上限。"
                     )
                 return await self._notify_owner(
                     client,
-                    first,
+                    notice_target,
                     config=config,
                     dry_run=dry_run,
                     owner_name=owner_name,
@@ -418,15 +431,17 @@ class BlueFishEngine:
                 )
 
             # Plans cache comment data, not permission. Only a current,
-            # quality-checked pool row can still authorize the video.
+            # quality-checked pool row can still authorize the video. Peek first
+            # so dry_run and non-matching / aborted runs never destroy a plan.
             plan = (
-                self._plan_store.take_fresh(now=self._clock())
+                self._plan_store.peek_fresh(now=self._clock())
                 if self._plan_store is not None
                 else None
             )
             if plan:
                 candidates.sort(key=lambda c: c.bvid != plan.bvid)
             visited: set[str] = set()
+            live_fetches = 0
             for candidate in candidates:
                 if candidate.bvid in visited or (
                     not dry_run and candidate.bvid in view.uncertain_videos
@@ -434,6 +449,7 @@ class BlueFishEngine:
                     continue
                 visited.add(candidate.bvid)
                 comments = None
+                matched_plan = False
                 if (
                     plan
                     and candidate.bvid == plan.bvid
@@ -441,8 +457,19 @@ class BlueFishEngine:
                 ):
                     candidate = replace(candidate, origin="plan")
                     comments = _comments_from_plan(plan)[: config.comments_per_video]
+                    matched_plan = True
                 if not await unchanged():
                     return _snapshot_changed()
+                if comments is None and live_fetches > 0:
+                    delay = (
+                        self._skip_backoff_seconds
+                        if self._skip_backoff_seconds is not None
+                        else (0.0 if dry_run else min(3.0, 0.5 * (2 ** min(live_fetches - 1, 3))))
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                if comments is None:
+                    live_fetches += 1
                 result = await self._visit(
                     client,
                     candidate,
@@ -453,6 +480,17 @@ class BlueFishEngine:
                     comments=comments,
                     unchanged=unchanged,
                 )
+                if (
+                    matched_plan
+                    and plan is not None
+                    and not dry_run
+                    and self._plan_store is not None
+                ):
+                    self._plan_store.consume(
+                        plan.bvid,
+                        recommendation_id=plan.recommendation_id,
+                        now=self._clock(),
+                    )
                 if result is not None:
                     return result
         finally:
