@@ -16,6 +16,7 @@ import {
   fetchChatSkills,
   fetchChatPersonas,
   streamAgentChatTurn,
+  cancelChatTurn,
   streamChatTurnLegacy,
   fetchChatApprovals,
   approveChatApproval,
@@ -1358,6 +1359,12 @@ function render() {
       const assistantBubble = container.querySelector('[data-part="assistant"]');
       container.insertBefore(runSlot, assistantBubble || null);
     }
+    const cards = agentChat.researchCardsMarkup(turn, { refine: turn === dialogueTurns.at(-1) });
+    if (cards) {
+      const slot = document.createElement("div");
+      slot.innerHTML = cards;
+      container.appendChild(slot);
+    }
     if (isAgentTaskSummaryTurn(turn)) {
       const summarySlot = document.createElement("div");
       summarySlot.innerHTML = renderAgentTaskSummaryMarkup(turn.payload, { markdown: renderMarkdown });
@@ -1366,6 +1373,7 @@ function render() {
     if (
       !isCardTurn(turn) &&
       !isQuestionTurn(turn) &&
+      !agentRunHasContent(agentRun) &&
       !turn.response &&
       (turn.status === "pending" || turn.status === "processing")
     ) {
@@ -1373,6 +1381,22 @@ function render() {
       thinking.className = "chat-bubble thinking";
       thinking.innerHTML = `<div class="spinner" style="width:16px;height:16px;display:inline-block;vertical-align:middle;margin-right:6px"></div>\u601D\u8003\u4E2D\u2026`;
       container.appendChild(thinking);
+    }
+    if (turn.status === "cancelled") {
+      const label = document.createElement("p");
+      label.className = "chat-status";
+      label.textContent = "回复已停止";
+      container.appendChild(label);
+    } else if (turn.scope === "chat" && turn.session_id && turn.session
+               && (turn.status === "pending" || turn.status === "processing")) {
+      const stop = document.createElement("button");
+      stop.className = "chat-retry-btn chat-stop-btn";
+      stop.type = "button";
+      stop.dataset.chatStop = turn.turn_id;
+      stop.textContent = "停止回复";
+      stop.disabled = cancellingTurns.has(turn.turn_id);
+      stop.addEventListener("click", () => void stopChatTurn(turn));
+      container.appendChild(stop);
     }
     if (turn.status === "error" || turn.status === "failed") {
       const errBubble = container.querySelector('[data-part="assistant"]');
@@ -1392,6 +1416,15 @@ function render() {
   // Scroll tracking
   messages.addEventListener("scroll", () => {
     userScrolledUp = !isNearChatBottom(messages);
+  });
+  messages.addEventListener("submit", (event) => {
+    if (!(event.target instanceof HTMLFormElement) || !event.target.matches("[data-research-guide]")) return;
+    event.preventDefault();
+    const text = agentChat.researchPrompt(event.target);
+    const input = $root?.querySelector("#chat-input");
+    if (!text || !input) return;
+    input.value = input.value.trim() ? input.value + "\n\n" + text : text;
+    input.focus();
   });
   messages.addEventListener("click", (event) => {
     activateReplyQuote(event, messages);
@@ -1549,6 +1582,39 @@ function trackPendingHistoryTurn(nextTurns) {
 }
 
 // ── Agent loop send path (M9) ────────────────────────────────
+const cancellingTurns = new Set();
+
+async function settleCancelledTurn(turnId) {
+  const t = turns.find((item) => item.turn_id === turnId);
+  streamingTurnIds.delete(turnId);
+  if (!t) return;
+  t.status = "cancelled";
+  t.response = t.reply || "";
+  if (pendingTurnId === turnId) pendingTurnId = null;
+  sending = [...streamingTurnIds].some((id) => agentRunsByTurnId.get(id)?.sessionId === activeSessionId);
+  setDialogueStatus("已停止这条回复。", "info");
+  render();
+  await loadHistory();
+}
+
+async function stopChatTurn(turn) {
+  if (cancellingTurns.has(turn.turn_id)) return;
+  cancellingTurns.add(turn.turn_id);
+  render();
+  try {
+    const result = await cancelChatTurn(turn);
+    if (result.status === "cancelled") await settleCancelledTurn(turn.turn_id);
+    else await loadHistory();
+  } catch {
+    if (turn.session_id === activeSessionId) {
+      setDialogueStatus("未确认停止，请稍后重试。", "error");
+    }
+  } finally {
+    cancellingTurns.delete(turn.turn_id);
+    render();
+  }
+}
+
 function finalizeAgentTurn(turnId, { reply = "", error = "" } = {}) {
   const t = turns.find((item) => item.turn_id === turnId);
   if (t) {
@@ -1600,6 +1666,7 @@ async function driveAgentStream(turnId, message, sourceTurn = null) {
       session: "popup",
       message,
       onEvent(name, data) {
+        if (turns.some((item) => item.turn_id === turnId && item.status === "cancelled")) return;
         if (name === "delta") {
           // Token-level reply streaming: render fragments into the live
           // bubble immediately; ``final``/``done`` replace it wholesale.
@@ -1619,7 +1686,8 @@ async function driveAgentStream(turnId, message, sourceTurn = null) {
         if (name === "approval_request") void refreshApprovals().then(render);
       },
     });
-    await finalizeAgentTurnSuccess(turnId, run.finalText || done?.reply || "");
+    if (done?.status === "cancelled") await settleCancelledTurn(turnId);
+    else await finalizeAgentTurnSuccess(turnId, run.finalText || done?.reply || "");
   } catch (error) {
     if (Number(error?.status) === 503) {
       // loop_enabled=false: permanent for this page load; fall back to the
@@ -1641,6 +1709,7 @@ async function driveAgentStream(turnId, message, sourceTurn = null) {
       }
       return;
     }
+    if (turns.some((item) => item.turn_id === turnId && item.status === "cancelled")) return;
     const messageText = error?.agentStreamError
       ? String(error.message || "对话失败了，请稍后重试。")
       : "连接中断了，可以重试。";
@@ -1663,13 +1732,14 @@ async function driveLegacyStream(turnId, message) {
       onContent(delta) {
         legacyStreamReplies.set(turnId, (legacyStreamReplies.get(turnId) || "") + delta);
         const t = turns.find((item) => item.turn_id === turnId);
-        if (t) {
+        if (t && t.status !== "cancelled") {
           t.response = legacyStreamReplies.get(turnId);
           updateLegacyReplyDom(turnId, t.response);
         }
       },
     });
     legacyStreamReplies.delete(turnId);
+    if (done?.status === "cancelled") { await settleCancelledTurn(turnId); return; }
     await finalizeAgentTurnSuccess(turnId, String(done?.reply || turns.find((item) => item.turn_id === turnId)?.response || ""));
   } catch {
     legacyStreamReplies.delete(turnId);
@@ -1727,7 +1797,7 @@ async function handleSend() {
     reply_to_turn_id: replyToTurnId,
   });
   userScrolledUp = false;
-  setDialogueStatus("阿B 正在整理这句话…", "info");
+  setDialogueStatus();
   render();
 
   try {
@@ -1740,6 +1810,11 @@ async function handleSend() {
       skill,
       streaming: agentLoopAvailable,
     });
+    const startedIndex = turns.findIndex((item) => item.turn_id === turnId);
+    if (startedIndex >= 0) {
+      turns[startedIndex] = normalizeChatTurn(turn);
+      render();
+    }
     if (agentLoopAvailable) {
       await driveAgentStream(turnId, text, turn);
     } else if (sessionId === activeSessionId) {
@@ -1929,7 +2004,9 @@ function pollForResponse() {
       const idx = turns.findIndex((t) => t.turn_id === turnId);
       if (idx >= 0) turns[idx] = turn;
 
-      if (turn.status === "done" || turn.status === "completed" || turn.response) {
+      if (turn.status === "cancelled") {
+        await settleCancelledTurn(turnId);
+      } else if (turn.status === "done" || turn.status === "completed" || turn.response) {
         pendingTurnId = null;
         sending = false;
         userScrolledUp = false;

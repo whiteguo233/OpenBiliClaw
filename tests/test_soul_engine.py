@@ -462,7 +462,10 @@ async def test_init_cognition_context_leaves_preference_and_feeds_profile_build(
         event_chunk_size: int = 0,
         progress_callback: object | None = None,
         llm_concurrency: int | None = None,
+        ground_init_awareness: bool = False,
+        archive_historical_interests: bool = False,
     ) -> dict[str, object]:
+        assert ground_init_awareness
         del events, existing_preference, event_chunk_size, progress_callback, llm_concurrency
         return {
             "interests": [{"name": "AI 工具链", "category": "科技", "weight": 0.81}],
@@ -6306,3 +6309,120 @@ class TestUnifiedInterestLineShim:
         assert batches == [], "开关关时反馈绝不进 pipeline"
         assert len(analyzed) == 1
         assert memory.load_feedback_state()["unified_interest_line_migrated_at"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_chunk_size", [0, 1, 20])
+async def test_init_profile_awareness_requires_recent_source_events(
+    tmp_path: Path, event_chunk_size: int
+) -> None:
+    """Exercise init extraction, persistence, and the first user-visible profile."""
+    from datetime import UTC
+
+    from openbiliclaw.cli import _build_bilibili_init_events
+
+    now = datetime.now(UTC)
+    actual_date = (now - timedelta(days=2)).date().isoformat()
+
+    class _ContentEchoRegistry(FakeRegistry):
+        async def complete(
+            self,
+            messages: list[dict[str, str]],
+            **_kwargs: object,
+        ) -> LLMResponse:
+            self.calls.append(messages)
+            payload = messages[-1]["content"]
+            if "<event_batch>" not in payload:
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "personality_portrait": (
+                                "最近常看知识主题，有具体观看记录支撑观察。"
+                                "其它长期习惯仍需更多证据。"
+                            )
+                        }
+                    ),
+                    provider="openai",
+                )
+            events = json.loads(payload.split("<event_batch>", 1)[1].split("</event_batch>", 1)[0])
+            titles = [event["title"] for event in events]
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "interests": [
+                            {"name": title, "category": "知识", "weight": 0.85} for title in titles
+                        ],
+                        "awareness_candidates": [
+                            {"date": now.date().isoformat(), "observation": title}
+                            for title in titles
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                provider="openai",
+            )
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    registry = _ContentEchoRegistry("{}")
+    engine = SoulEngine(llm=registry, memory=memory)
+    [recent_bili_view] = _build_bilibili_init_events(
+        history=[{"title": "recent view", "view_at": int((now - timedelta(days=2)).timestamp())}],
+        favorites_data=[],
+        following_data=[],
+    )
+    assert recent_bili_view["metadata"]["snapshot"] is True
+    events = [
+        {
+            "event_type": "favorite",
+            "title": "old favorite",
+            "created_at": now.isoformat(),
+            "metadata": json.dumps({"fav_time": (now - timedelta(days=900)).timestamp()}),
+        },
+        recent_bili_view,
+        {
+            "event_type": "favorite",
+            "title": "no source timestamp",
+            "created_at": now.isoformat(),
+            "metadata": {"pubtime": now.timestamp(), "timestamp": "1e300"},
+        },
+        {
+            "event_type": "favorite",
+            "title": "unrepresentable source date",
+            "metadata": {"fav_time": "0001-01-01T00:00:00+14:00"},
+        },
+        {
+            "event_type": "view",
+            "title": "future invalid",
+            "metadata": {"timestamp": (now + timedelta(days=2)).isoformat()},
+        },
+        {
+            "event_type": "follow",
+            "title": "recently imported inventory",
+            "metadata": {"timestamp": actual_date, "snapshot": True},
+        },
+    ]
+    ticks: list[tuple[int, int]] = []
+
+    async def _progress(done: int, total: int) -> None:
+        ticks.append((done, total))
+
+    await engine.analyze_events(
+        events,
+        event_chunk_size=event_chunk_size,
+        progress_callback=_progress,
+        archive_historical_interests=True,
+    )
+    drafted = memory.get_layer("awareness").data["notes"]
+    assert [(note["observation"], note["date"]) for note in drafted] == [
+        ("recent view", actual_date)
+    ]
+    pref = memory.get_layer("preference").data
+    assert [row["name"] for row in pref["interests"]] == ["recent view"]
+    assert "old favorite" in {row["name"] for row in pref["archived_interests"]}
+    estimated = engine.preference_analysis_batch_count(events, event_chunk_size=event_chunk_size)
+    assert ticks[-1] == (estimated, estimated)
+    profile = await engine.build_initial_profile([])
+    assert [(note.observation, note.date) for note in profile.recent_awareness] == [
+        ("recent view", actual_date)
+    ]

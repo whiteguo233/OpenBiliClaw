@@ -10,6 +10,22 @@
 | Safari 完整性与构建门禁 | `manifest.safari.json` 与 `safari-page-injector.ts` 补齐 Instagram 注册；`build.mjs` 清理 `popup/shared` 后拷贝，且仅向扩展上下文（`background/`、`content/`、`popup/safari-compat.js`）注入 `safariCompatBanner` 而不再污染宿主 `main/*.js`；`verify-build-assets.mjs` 新增三端 manifest 平台一致性与 `popup.html` 静态引用校验；`tests/audit26-extension-fixes.test.ts` 新增静态守护禁止 `onMessage.addListener(async ...)`、未绑定 `originalFetch(` 与内联互斥锁。 |
 | Popup 契约与安全 | `popup-api.js` 透传 `reset_cognition`、`streamChatTurn` 鉴权并处理 `event: error`/提前 EOF、`normalizeSavedItemInput` 提供非空平台默认 `content_type`；`popup-helpers.js` `buildContentUrl` 强制 `http(s):` 白名单；`popup.js` 离线画像编辑补 `finally` 恢复控件并对任务摘要 `task_status` 防御转义；`popup-saved-sync.js` 4xx 停止轮询不伪造 `syncing`；`popup-stream.js` `connect()` 并发保护与全量异常兜底；`popup-device-auth.js` 共享刷新解耦单调用方 `signal` 并监听 `storage.onChanged`。 |
 
+## B 站网页推荐入口（待发布）
+
+| 已实现功能 | 行为 |
+| --- | --- |
+| 浏览器本地设置 | 扩展「设置 → 通用 → 在 B 站网页显示 OpenBiliClaw 推荐入口」默认关闭，切换立即保存，不依赖后端在线。 |
+| 进入现有推荐页 | 开启后，`https://www.bilibili.com/` （包括 `/zh-Hans` 首页）和普通 `/video/BV…` / `/video/av…` 页面左下角显示一个带品牌名的独立按钮。地址栏导航、刷新和支持 Navigation API 的站内换页都会反映此状态；任务页、其它页面、内嵌框架、全屏不显示。仅真实鼠标或键盘操作可打开新标签页，复用已配置后端的 `/web/`。 |
+
+桥接只接收内部 `OPEN_BILI_PAGE_ENTRY` 消息。后台核对扩展、顶层页、已开启设置、页地址和任务状态，并自行解析既有后端设置；页面不提供目标 URL，不获取本地地址、凭据或推荐内容。点击不记为 B 站行为，不替换原有推荐、不影响侧栏/弹窗，不新增扩展权限、后端 API 或 TOML 配置。
+
+Safari 也可以从「Safari 设置 → 扩展 → OpenBiliClaw → 设置」直接打开这个本地开关，不依赖工具栏弹窗或后端。
+
+手动验证：用独立浏览器配置安装候选扩展；确认默认无按钮，在「设置 → 通用」开启后检查首页和视频页，点击应新开正确端口的 Web；搜索页、空间页和任务标签不显示；在扩展关闭选项后，已开的 B 站标签不再显示入口。若后端没启动，仍按浏览器原有方式显示连接失败。
+
+
+知乎、Reddit 先预占共享浏览器执行槽，再领取任务；锁竞争会有限退避重查，执行中的新唤醒会合并补查。带 claim token 的只读终态结果在浏览器会话存储中短期保留，可在 MV3 service worker 重启后重放，直到 ACK、明确拒绝或到期；不通过这条路径重试收藏写入。知乎、Reddit、XHS 使用同一个共享锁。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |
@@ -17,6 +33,18 @@
 | 预览与运行 | `/api/fish/run` 将只读预览和已保存配置下的确认发送分开；刷新状态保留草稿和运行结果，提示异常账本与未确认投递。 |
 
 详见[蓝鱼实验室](fish.md)。
+
+聊天弹窗在后端断连时显示离线说明和重连入口，发送按钮随实际连接及会话发送状态启用。引用显示目标站点，研究工具步骤会展示实际取得的材料类型。
+
+## 研究资料与过程（PR #150）
+
+| 已实现功能 | 公开接口与行为 |
+| --- | --- |
+| 搜索失败分类 | `executeZhihuTask` / `executeRedditTask` 搜索只回传分类和有限调试字段，区分登录、验证、403 限制、429 限流、超时和损坏响应。合法空列表才属于空批次。后端分开限制领取与执行时间。 |
+| 查看已读片段 | `researchProgress(steps)` 汇总同一 URL 的实际阅读记录。点击展开可核对原文、时间点、语言、出处与缺口，每个来源最多显示八个不同片段。单链接请求带 `caption_track` 时显示整轨条数和全文，可保存含原链接的 TXT。每条起止有效时另可存 SRT。区分完整字幕、整集转写与片段。旧回合只保存已有片段。桌面、移动网页和扩展使用同一渲染器，内容按纯文本转义。 |
+| 渠道明细 | `OpenBiliClawAgentChat.researchProgress(steps)` 按搜索结果的 `summary` 汇总不同来源，分列展示可用范围和访问限制。窄屏自动换列。原文清单仍按实际读取去重。旧记录缺少摘要时沿用成功检索次数。 |
+| 资料摘要 | `OpenBiliClawAgentChat.researchProgress(steps)` 从工具事件重建来源数、已读原文、仅概要和失败次数。多段阅读按 URL 和本地或在线身份去重。 |
+| 资料链接 | 展开后显示来源域名、材料类型和标题。只为可解析的 HTTP(S) 地址生成链接，保留逐步过程供复核。历史回放沿用同一逻辑，无需新增接口或迁移历史会话。 |
 
 ## 初始化画像完整性（2026-11-11，待发布）
 
@@ -211,6 +239,7 @@ side panel 的推荐页支持后端 `jev_recurrent`、`agent_jev`、`agent_only`
 | 推荐点击幂等身份 | ✅ | side panel、移动 Web 与桌面 Web 的 `/recommendation-click` pending request ID 都以 `recommendation_id + content_id/bvid` 为稳定身份；只有内容没有稳定 ID 时才使用去 fragment 的规范化 URL fallback。小红书等来源的签名 token 或跳转 URL 在重渲染/响应丢失重试时可以变化，但同一 concrete click 仍复用原 request ID，不会重复学习。 |
 | 公开事件 ID 完整性 | ✅ | `/api/events` 每个 event 的 `event_id`、`/api/feedback` 与 `/api/recommendation-click` 的 `request_id` 均为必填 1–400 字符。MV3 buffer 在事件创建时补 ID 并随 `obc_event_buffer` 持久化，失败回填/`not_initialized` 停车场/worker 重启继续复用；popup、移动 Web、桌面 Web 的推荐反馈、点击和 saved-card 行为命令使用 pending ID store，只有 accepted/成功响应才删除。saved-card like/dislike/comment 的 retry identity 使用 item + action + note，同一动作重试稳定，新的独立动作重新生成。 |
 | Firefox 140+ 支持 | ✅ | `manifest.firefox.json` 使用 `sidebar_action` 承载同一套 popup UI，`openExtensionUi()` 按 Chrome sidePanel -> Firefox sidebarAction -> tab 降级；Firefox manifest 在构建时注入主 manifest version，并声明 AMO 所需 `data_collection_permissions`。固定使用项目自有 Gecko ID `openbiliclaw-firefox@whiteguo233.github.io`，签名凭据必须来自拥有该 ID 的 AMO 账号。GitHub Release 链路继续通过 `web-ext sign --channel=unlisted` 生成可直接安装的 signed XPI；公开商店则由独立 `Submit Firefox AMO Listed Package` workflow 使用 `amo-metadata.json`、同步后的隐私政策和同 commit 可复现源码包提交 `listed` 审核，并在结束前通过 AMO API 核验版本 channel。AMO 版本号跨 listed / unlisted 全局唯一，因此公开提审必须使用尚未用于 unlisted 签名的新扩展版本。 |
+| Firefox 本机实时连接 | ✅ | Firefox MV3 默认升级明文 WebSocket，导致 HTTP 探活通过但本机 runtime-stream 无法上线。仅 Firefox 清单显式允许 `127.0.0.1` / `localhost` 的可配置端口走 HTTP/WS；远端使用 HTTPS/WSS，脚本仍仅允许扩展自带资源且禁止对象。Chrome/Safari 清单、主机权限及后端鉴权均不变。 |
 | Safari Web Extension 支持（issue #156） | ✅ | `manifest.safari.json` + `build:safari` 产出自包含 `dist-safari/`，`convert:safari` 调 Apple `safari-web-extension-converter` 生成 Xcode 工程（仅 macOS + Xcode 可用）。Safari 无 side panel / OS 通知 / `world:"MAIN"` 内容脚本，改用 `action.default_popup` 承载同一套 popup UI，去掉 `side_panel`/`sidePanel`/`notifications` 与 `world` 字段并保留 `alarms`/`scripting`/`cookies`/`storage`；service worker 对 `chrome.notifications`/`chrome.alarms` 注册加空值守卫，Safari 构建经 esbuild banner 注入 `browser → chrome` shim（Chrome/Firefox 构建不带 banner）。MAIN-world tap 改由 `content/safari-page-injector.js` 以 page-context `<script>` 桥接注入，Cookie 同步改为全量读取 + JS 域过滤以规避 Safari `cookies.getAll({domain})` 精确域差异；仅 Safari 构建会在 B 站默认 Cookie store 缺少登录三件套时逐 store 查找，只有唯一候选 store 内完整才上传，不跨 store 合并，也不静默选择多个完整候选之一；缺失诊断只记录 Cookie 名称（issue #304）。全链路 build → convert → xcodebuild 已验证，构建/签名/限制矩阵见 [safari-extension-build.md](../safari-extension-build.md) |
 | 自动任务标签页默认静音（issue #163 / #332） | ✅ | 共享 `background/task-tab.ts` 的 `createTaskTab()` 先创建 `about:blank`、等待 `tabs.update({muted:true})` 成功，再导航到任务网址，消除先加载网站造成的自动播放竞态。静音或导航失败会关闭自建 tab 并拒绝任务，不再静音失败后继续播放。抖音恢复持久化任务时也会重新静音自建 tab，失败即关闭并回报 `task_tab_mute_failed`。保留调用者的前后台 / 窗口 / 索引选项，静音跨后续导航保持；复用用户自己标签页的分支不受影响。 |
 | 抖音任务状态跨 event page 持久化（issue #140） | ✅ | Firefox MV3 的 background scripts 是 event page（空闲约 30 秒即被浏览器卸载），Chrome MV3 service worker 同样会被回收；`dy-task-dispatcher.ts` 此前把任务执行状态全放在模块级内存、超时靠模块级 `setTimeout`，worker 卸载后超时回调丢失、迟到的 `DY_SEARCH_RESULT` 被丢弃、任务标签页残留。现在进行中任务的快照（任务体、任务 tab id、deadline、search/hot/feed/bootstrap 进度）在每次状态迁移时串行写穿到 `chrome.storage.session`（key `openbiliclaw_dy_active_task`），超时改用一次性 `chrome.alarms`（`openbiliclaw-dy-task-timeout`）作为权威兜底，模块级 `setTimeout` 仅作同进程精确快速路径。新 worker 经 `ensureDyTaskRecovery()`（service worker 启动、poll alarm、超时 alarm 与 `DY_*_RESULT` 消息入口共用同一 barrier）恢复快照：迟到的结果继续回传 partial/final 并正常收尾，已过期的记录补报 `failed + task_timeout` 并关闭记录的任务 tab，任务 tab 已消失时立即以 `task_tab_closed` 结算；无记录时按 `openbiliclaw_dy_task=1` URL 标记清扫孤儿任务标签页（不动用户自己的抖音标签）。`cleanupTask()` 同步清除 session 记录与超时 alarm；manifest 的 `storage` / `alarms` 权限 Chrome 与 Firefox 均已声明，无需新增。回归：`tests/dy-task-recovery.test.ts` 8 条（快照持久化、迟到结果、过期兜底、alarm 入口、tab 丢失、孤儿清扫、提前 alarm 不误伤、异关键词忽略）。 |
@@ -526,6 +555,7 @@ Chrome 不支持在 `tabs.create` 传 `muted`，必须将静音放在目标导�
 - 以 `client=background` 连接 `/api/runtime-stream` 后，后端先发送 `xhs_login_state_sync_requested` / `zhihu_login_state_sync_requested`，扩展只读取 Cookie store 并上报两个布尔心跳；如果 `[sources.twitter].enabled=true`，还会收到 `x_cookie_sync_requested`，立即把当前 `x.com` 的 `auth_token` / `ct0` Cookie 回传到 `/api/sources/x/cookie`，覆盖后端重启或 WebSocket 重连前已经发生的浏览器 Cookie 变化；如果本地缺少 B 站 Cookie，还会收到 `bilibili_cookie_sync_requested`；如果 `[sources.douyin].enabled=true` 且缺少抖音 Cookie，会收到 `douyin_cookie_sync_requested`；`[sources.tiktok].enabled=true` 且缺少 TikTok Cookie 时会收到 `tiktok_cookie_sync_requested`（访客身份合法，扩展未登录 tiktok.com 时静默跳过）。小红书 / 知乎另由 startup、`cookies.onChanged` 和独立小时 alarm 兜底，X 也保留 startup、变更监听和小时 alarm 兜底。所有同步请求只在本机后端与扩展间传递，不会为刷新配置页打开或请求平台页面。后端也把这条 WebSocket 作为 extension presence 信号：连接建立时允许后台 LLM 工作，最后一个连接断开后进入 `extension_disconnect_grace_seconds` 宽限；服务端 reader 会主动 `receive()` 检测 idle disconnect，避免浏览器断开后 presence 卡住
 - 收到 `extension_e2e_run` 后会调用 `background/e2e-runner.ts`：按目标平台打开或复用标签页，复用时也会导航到平台稳定入口，等待页面 ready，再向 content script 发送 `OBC_E2E_EXECUTE`；runner 会先等待捕捉 buffer settle 并 flush，再把执行结果 POST 到 `/api/extension/e2e/result`，sendMessage / tab load / 整体运行都有独立超时，避免单个平台页面卡住整个后端请求
 - generic event 若请求 `favorite` / `bookmark` mutation，runner 在打开 tab 前固定拒绝并且不发送 `OBC_E2E_EXECUTE`；即使同时塞入有效 envelope 也不放行。这是刻意的关联 fence：通用入口页 DOM runner 无法把授权的 `content_id` / target 绑定到将要点击的元素。只有 backend 发布的 dedicated event（空 generic platforms/actions + exact `native_save_authorization`）会调用单一 `/api/saved/{action}/sync`，轮询同一 durable task 并以 exact item/resolved action/target 关联后构造 six-field callback
+- Firefox 的 `manifest.firefox.json` 单独声明扩展页 CSP，使已配置的本机明文 HTTP 与 `/api/runtime-stream` WebSocket 使用同一个回环后端。此策略不放行其它主机上的明文连接，不要求修改浏览器的全局偏好或添加证书例外；跨机器连接使用 HTTPS/WSS。
 - 连接 `/api/runtime-stream` 之前会先 HTTP `GET /api/ping`（2 秒超时）做一次活性探针，仅在后端可达时再 `new WebSocket(...)`。这样 fresh-install 用户先装扩展、后启动后端时，`chrome://extensions` 不会被浏览器层 WebSocket 失败计入「错误」徽标；探针失败后按固定 1 秒间隔继续重试，直到后端可达。探活不再打 `/api/health`：health 会同步等一次 embedding 实探（冷缓存可达数秒），2 秒预算下会把健康但冷启动的后端误判为掉线；`/api/ping` 返回 404（旧后端）时回退 `/api/health`（12 秒预算）
 - 工具栏 badge 是只表达后端健康的三态决策表（`background/badge.ts` 纯函数，`tests/badge.test.ts` 覆盖）：后端不可达 → 浅灰 `!` + 「先运行 openbiliclaw start」title；可达但 `runtime-status.initialized=false` → 橙色 `!` + 「点击图标开始引导初始化」title；可达且已初始化 → 清空。它不再轮询 `/chat/pending-confirmations?count_only=1`、保存 pending 数字或响应 runtime-stream 做 count debounce，30 秒 event flush alarm 也不附带 badge count 刷新；待聊计数仍在 popup / desktop 对话入口内部。WS 连上时用 `/api/runtime-status`（零探针）刷新 init 态，收到 `init_completed` / `refresh.pool_updated` 事件立即清除橙标；`/api/events` 返回 200 + 全量 `not_initialized` 拒收也会点亮橙标（`flushResponseReportsUninitialized` 纯函数判定）。popup 侧 `getPopupState` 在 runtime 快照缺失且推荐为空时渲染「后端状态暂时没读到」过渡态而非 uninitialized；popup 内仍会显示「后端还没开张，先运行 `openbiliclaw start`」
 - Cookie 监听器幂等注册，避免 onInstalled / onStartup / 冷启动重复挂载导致同一次登录触发多次 POST

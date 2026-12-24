@@ -258,6 +258,17 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
   chat agent loop (「聊一聊」) → POST /api/chat/agent/stream → API-owned durable producer
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
+                   → SourceScope (before link ingestion and tool execution)
+                     → ResearchTurn → local collections / live platform connections / public web
+                       → ResearchChannels → batches of ≤3 independent searches, one extension job per batch
+                         → round-robin reads → turn-local documents by exact URL
+                           → native posts / timed captions / catalog / optional resumable local speech
+                           → classified channel failure + explicit query + permitted scope
+                             → same-platform archive: body > description; unverified even on follow-up
+                           → bounded excerpts and provenance → citations or explicit gaps
+                       → compare cited documents by source → repair once or return evidence and gaps
+                       → purchase decisions → per-model specs + independent review + current offer → budget comparison
+                     → shared tool events → source excerpts + optional caption track → TXT/SRT on desktop / mobile / popup
                  → public web search / URL reader; note CAS writes / approval-gated deletes
                  → raw user intent + ToolTextGuard(delta/final) + explicit named-call evidence
                  → missing evidence / protocol-only reply → one corrective attempt
@@ -303,6 +314,9 @@ background refresh → maintenance DB worker / isolated connection
                    → ≤50 mutations per transaction → commit/yield/retry next batch
 candidate raw-empty → quota-aware supply wave → under-share platform producers + Bili refresh
                     → inserted/enqueued progress → reset, or 30/60/120/300/600s backoff
+
+Zhihu / Reddit → shared browser slot → leased read-only result / ACK → per-branch pending_eval
+V2EX / GitHub / Bangumi / Weibo → per-branch pending_eval before slower sibling branches
 
 manual `discover --source douyin` → same Douyin producer as daemon
                                  → unified keyword lifecycle → plugin search/hot/feed
@@ -868,3 +882,13 @@ Git / Docker / desktop + updater → pinned SDK verification → atomic activati
 中继使用独立部署的 `sponsored_relay.py`，不是用户私有 API 的公开代理。服务端只接收已签任务契约；客户端沿用工具解析、模型切换、流中断和向量校验。官方中继地址尚未配置时，发行包保留本地兼容模式；地址验证后切换 `runtime/relay_release.py`，打包门禁拒绝混入旧 Key SDK。历史元信息修复从同平台同 ID 的已存证据补空字段，冲突和无证据字段保持未知。[部署与威胁边界](sponsored-relay.md)。
 
 请求预算数据流（2026-11-08，待发布）：`llm.timeout → LLM 注册表 / 免费适配器 → Rust IPC timeout_ms → HTTP 剩余预算`。初始化根据注册表预算计算阶段期限；组件边界和签名模型输入不变。
+
+### B 站清单快照与双向同步
+
+```text
+桌面／移动 Web 内容库 → 用户手选收藏夹／稍后再看 → 已确认当前账号的有界 GET
+  → 独立账号隔离快照 → 来源标签与完整／部分／失败状态
+  → 手动核对并确认后，选中列表 ↔ 本地 saved membership（单边移除，批次只加）
+  ↛ 不完整快照、跨收藏夹自动同步、行为事件或画像写入
+B 站收藏→初始化/账号同步→画像（原链路独立）
+```

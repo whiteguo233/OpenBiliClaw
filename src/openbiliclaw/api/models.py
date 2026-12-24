@@ -348,6 +348,8 @@ class ContentHistoryItemOut(BaseModel):
     cover_url: str = ""
     body_text: str = ""
     recommendation_id: int | None = None
+    can_like: bool = False
+    liked: bool = False
     occurred_at: str = ""
     context: str = ""
     restored: bool = False
@@ -472,6 +474,7 @@ class RuntimeStatusResponse(BaseModel):
     pending_signal_events: int
     last_refresh_at: str = ""
     discovery_failure_message: str = ""
+    linuxdo_discovery_issue: str = ""
     last_notification_at: str = ""
     unread_count: int
     pool_available_count: int = 0

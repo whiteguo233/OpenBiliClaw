@@ -920,3 +920,184 @@ async def test_linuxdo_producer_can_defer_candidate_evaluation_to_shared_coordin
     assert notifications == [1]
     assert pipeline.drained is False
     assert "cached" not in result
+
+
+async def test_linuxdo_verification_stops_current_discovery_cycle() -> None:
+    from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
+
+    queue = _Queue(
+        {
+            "hot": {
+                "_openbiliclaw_terminal_status": "failed",
+                "error": "linuxdo_verification_required",
+                "items": [],
+            },
+            "feed": {"items": []},
+        }
+    )
+    producer = LinuxdoDiscoveryProducer(
+        task_queue=queue,
+        soul_engine=_Soul(),
+        candidate_pipeline=_Pipeline(),
+        sources=("hot", "feed"),
+        wait_seconds=0,
+        min_interval_minutes=0,
+        kick=lambda: None,
+    )
+
+    result = await producer.produce_if_due(limit=5)
+
+    assert result["reason"] == "verification_required"
+    assert [kind for kind, _, _ in queue.enqueued] == ["hot"]
+    assert queue.cursor_updates == []
+
+
+def _observed(source: str, *ids: int) -> dict[str, Any]:
+    scope = f"linuxdo_{source}"
+    return {
+        "_openbiliclaw_terminal_status": "ok" if ids else "empty",
+        "response_observed": True,
+        "complete_scopes": [scope],
+        "items": [{"scope": scope, "topic_id": i, "title": f"topic {i}"} for i in ids],
+    }
+
+
+async def test_linuxdo_partial_projection_is_durable_before_next_pickup(tmp_path: Path) -> None:
+    import asyncio
+    import sqlite3
+
+    from openbiliclaw.discovery.candidate_pipeline import DiscoveryCandidatePipeline
+    from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
+    from openbiliclaw.sources.linuxdo_tasks import LinuxdoTaskQueue
+    from openbiliclaw.storage.database import Database
+
+    db_path = tmp_path / "linuxdo.db"
+    db = Database(db_path)
+    db.initialize()
+    queue = LinuxdoTaskQueue(db)
+    pipeline = DiscoveryCandidatePipeline(database=db, discovery_engine=None)
+    pending = asyncio.Event()
+
+    async def kick() -> None:
+        task = queue.next_pending()
+        assert task is not None
+        if task["type"] == "hot":
+            result = _observed("hot", 911, 912, 913, 914)
+            queue.merge_result(
+                task["id"],
+                items=result["items"],
+                response_observed=True,
+                complete_scopes=["linuxdo_hot"],
+                next_cursors={"default": {"page": 1, "offset": 0}},
+                expected_claim_token=task["claim_token"],
+                complete=True,
+            )
+            return
+        pending.set()
+        await asyncio.Event().wait()
+
+    producer = LinuxdoDiscoveryProducer(
+        task_queue=queue,
+        database=db,
+        candidate_pipeline=pipeline,
+        candidate_evaluation_owned_by_coordinator=True,
+        soul_engine=_Soul(),
+        sources=("hot", "feed"),
+        min_interval_minutes=0,
+        kick=kick,
+    )
+    run = asyncio.create_task(producer.produce_if_due(limit=5))
+    try:
+        await asyncio.wait_for(pending.wait(), timeout=3)
+        with sqlite3.connect(db_path) as other:
+            assert other.execute(
+                "SELECT content_id, status FROM discovery_candidates ORDER BY content_id"
+            ).fetchall() == [(f"topic:{i}", "pending_eval") for i in (911, 912, 913)]
+            assert other.execute(
+                "SELECT retained_count FROM linuxdo_tasks WHERE type = 'hot'"
+            ).fetchone() == (3,)
+    finally:
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    with sqlite3.connect(db_path) as other:
+        assert other.execute("SELECT COUNT(*) FROM discovery_candidates").fetchone() == (4,)
+        assert other.execute(
+            "SELECT retained_count FROM linuxdo_tasks WHERE type = 'hot'"
+        ).fetchone() == (4,)
+        feed_id = other.execute("SELECT id FROM linuxdo_tasks WHERE type = 'feed'").fetchone()[0]
+    # Stop the simulated extension's outstanding lease before the next claim.
+    assert queue.fail(feed_id, error="extension_result_timeout")
+    producer.sources = ("hot",)
+    replay = await asyncio.wait_for(producer.produce_if_due(limit=5), timeout=3)
+    assert replay["enqueued"] == 0
+    assert queue.remaining_budget("hot", 10) == 6
+
+
+async def test_linuxdo_rotation_overlap_and_unused_reservations_remain_bounded() -> None:
+    from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
+
+    class RotatingQueue(_Queue):
+        cursor = "hot"
+
+        def discovery_cursor(self) -> str:
+            return self.cursor
+
+        def set_discovery_cursor(self, source: str) -> None:
+            self.cursor = source
+
+    queue = RotatingQueue(
+        {
+            "hot": _observed("hot", 101, 102, 103, 104),
+            "feed": _observed("feed", 101, 111, 112, 113),
+        }
+    )
+    pipeline = _Pipeline()
+    early = []
+
+    def kick() -> None:
+        early.append([item.content_id for item in pipeline.items])
+
+    producer = LinuxdoDiscoveryProducer(
+        task_queue=queue,
+        candidate_pipeline=pipeline,
+        soul_engine=_Soul(),
+        sources=("hot", "feed"),
+        min_interval_minutes=0,
+        kick=kick,
+    )
+    result = await producer.produce_if_due(limit=5)
+    assert early == [[], ["topic:101", "topic:102"]]
+    assert result["source_counts"] == {"linuxdo-hot": 2, "linuxdo-feed": 3}
+    assert result["enqueued"] == 5
+    assert len(pipeline.items) == len({item.content_id for item in pipeline.items}) == 5
+    assert queue.cursor == "feed"
+    assert dict(queue.retained) == {"hot-task": 2, "feed-task": 3}
+
+
+async def test_linuxdo_timeout_reclaims_reserved_slots_without_double_charge() -> None:
+    from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
+
+    queue = _Queue(
+        {
+            "hot": _observed("hot", 1, 2, 3, 4, 5),
+            "feed": {"_status": "pending"},
+        }
+    )
+    pipeline = _Pipeline()
+    producer = LinuxdoDiscoveryProducer(
+        task_queue=queue,
+        candidate_pipeline=pipeline,
+        soul_engine=_Soul(),
+        sources=("hot", "feed"),
+        min_interval_minutes=0,
+        wait_seconds=0,
+        daily_hot_budget=4,
+        kick=lambda: None,
+    )
+    queue.remaining_budget = lambda source, cap: cap or None
+    result = await producer.produce_if_due(limit=5)
+    assert result["reason"] == "degraded"
+    assert result["enqueued"] == result["discovered"] == 4
+    assert [item.content_id for item in pipeline.items] == [f"topic:{i}" for i in range(1, 5)]
+    assert dict(queue.retained) == {"hot-task": 4, "feed-task": 0}

@@ -12,14 +12,19 @@
 
 ### macOS 提示「OpenBiliClaw.app 已损坏，无法打开」？
 
-只有旧版本或本地自行打包、没有公证的安装包会遇到，通常是下载隔离属性导致。确认安装包来自本项目 [Releases](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 后运行：
+不要关闭 Gatekeeper、移除隔离属性或删除数据目录。请先从 [Latest Release](https://github.com/whiteguo233/OpenBiliClaw/releases/latest) 重新下载与你的芯片匹配的公证安装包，并退出旧版后再替换。
 
-```bash
-APP="/Applications/OpenBiliClaw.app"
-xattr -dr com.apple.quarantine "$APP"
-```
+### macOS 更新后点击图标没反应，插件提示后端不可达？
 
-然后再次打开应用。
+桌面 App 常驻顶部菜单栏，并非一直显示 Dock 图标。先确认「关于本机」的芯片（Apple Silicon 选 arm64；Intel 选 x64）和 macOS 版本；如果该发行版本缺少对应安装包，不要用另一架构替代。0.3.242 首次发布时没有 Intel x64 DMG，0.3.241 有对应的签名公证包。
+
+检查菜单栏中是否出现 OpenBiliClaw，再访问本机后端地址（默认 http://127.0.0.1:8420/）。插件显示缓存配置只说明它尚未连接后端，并不能确定失败原因。仍无法启动时，请提供升级前后的版本、安装包文件名、芯片、macOS 版本以及 `~/OpenBiliClaw/logs/desktop.log` 最后报错；旧版日志也可能位于 `~/Library/Application Support/OpenBiliClaw/logs/desktop.log`。先遮掉 API Key、账号和个人信息。请勿删除原有配置或数据目录。
+
+### 如何配置 MiniMax？
+
+在桌面模型设置中新增 LLM 实例，快速配置选择「MiniMax 中国站」或「MiniMax 国际站」。此预设使用现有 OpenAI-compatible 协议；站点须与 API Key 的所属账号一致。国内 Base URL 为 `https://api.minimax.cn/v1`，国际为 `https://api.minimax.io/v1`。实例 ID 是唯一的本地名称，不是模型名称。模型可获取或直接手填（例如 MiniMax-M4 或 MiniMax-M3.1-Flash，以账户实际授权为准）。获取模型失败不等于推理失败：核对 URL、认证、网络与站点，保存后测试连接并按需加入调用链。不会自动替换免费模型；MiniMax 调用可能计费。
+
+官方模型列表：[国内](https://platform.minimax.cn/docs/api-reference/models/openai/list-models) / [国际](https://platform.minimax.io/docs/api-reference/models/openai/list-models)。
 
 ### Windows 安装时弹出 SmartScreen 警告？
 

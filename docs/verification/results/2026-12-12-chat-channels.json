@@ -1,0 +1,659 @@
+{
+  "guest_probes": [
+    {
+      "platform": "github",
+      "n": 3,
+      "degraded": true,
+      "empty": false,
+      "evidence": "search_capped",
+      "search_time": 0.78,
+      "kind": "readme",
+      "chars": 1500,
+      "elapsed": 7.63
+    },
+    {
+      "platform": "bilibili",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 0.59,
+      "kind": "description",
+      "chars": 183,
+      "elapsed": 0.84
+    },
+    {
+      "platform": "bangumi",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 3.06,
+      "kind": "description",
+      "chars": 130,
+      "elapsed": 4.73
+    },
+    {
+      "platform": "weibo",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 7.03,
+      "failure": "没有找到公开正文；页面可能需要登录或依赖脚本加载。",
+      "kind": null,
+      "chars": 0,
+      "elapsed": 7.34
+    },
+    {
+      "platform": "twitter",
+      "failure": "X 关键词搜索需要可用的站点登录连接",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 0.31,
+      "elapsed": 0.31
+    },
+    {
+      "platform": "instagram",
+      "failure": "Instagram 当前只支持话题和作者发现，未提供关键词搜索",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 0.0,
+      "elapsed": 0.0
+    },
+    {
+      "platform": "youtube",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 1.15,
+      "kind": "metadata",
+      "chars": 77,
+      "elapsed": 1.73
+    },
+    {
+      "platform": "web",
+      "n": 3,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 0.8,
+      "kind": "web_text",
+      "chars": 1500,
+      "elapsed": 1.79
+    },
+    {
+      "platform": "v2ex",
+      "failure": "v2ex 搜索不可用（V2EXAPIError）",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 0.2,
+      "elapsed": 0.2
+    },
+    {
+      "platform": "tiktok",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 5.99,
+      "failure": "无法连接这个网页，请检查链接或稍后再试。",
+      "kind": null,
+      "chars": 0,
+      "elapsed": 6.06
+    },
+    {
+      "platform": "zhihu",
+      "failure": "zhihu 平台要求登录",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 13.53,
+      "elapsed": 13.53
+    },
+    {
+      "platform": "xiaohongshu",
+      "failure": "xiaohongshu 搜索页未返回可核验的笔记",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 25.04,
+      "elapsed": 25.04
+    },
+    {
+      "platform": "douyin",
+      "failure": "douyin 平台要求人工验证",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 3.51,
+      "elapsed": 3.51
+    },
+    {
+      "platform": "reddit",
+      "failure": "reddit 平台要求登录",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 2.01,
+      "elapsed": 2.01
+    },
+    {
+      "platform": "linuxdo",
+      "failure": "linuxdo 站点拦截了当前访问",
+      "n": 0,
+      "degraded": null,
+      "empty": null,
+      "evidence": "",
+      "search_time": 3.01,
+      "elapsed": 3.01
+    }
+  ],
+  "configured_retests": [
+    {
+      "platform": "v2ex",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 2.65,
+      "kind": "body",
+      "chars": 72,
+      "elapsed": 4.42
+    },
+    {
+      "platform": "tiktok",
+      "n": 3,
+      "degraded": false,
+      "empty": false,
+      "evidence": "",
+      "search_time": 6.91,
+      "kind": "description",
+      "chars": 145,
+      "elapsed": 10.32
+    }
+  ],
+  "chat_turns": [
+    {
+      "case": "local",
+      "question": "请在本地历史资料和 GitHub 搜索「FastAPI」，对比两处原文，指出差异。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 39.3,
+      "calls": [
+        {"step": 1, "tool": "search_local_content", "source": "", "ok": true, "hits": 1},
+        {"step": 2, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "read_content", "source": "local", "ok": true, "material": "body"},
+        {"step": 4, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 5, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"}
+      ],
+      "stage": "before"
+    },
+    {
+      "case": "mixed",
+      "question": "请在 GitHub、V2EX、B站、知乎、X 和 Instagram 搜索「AI」，跨平台比较可用的开发资料。打开原文并附来源。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 15.1,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 4, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 5, "tool": "search_platform_content", "source": "twitter", "ok": false},
+        {"step": 6, "tool": "search_platform_content", "source": "instagram", "ok": false},
+        {"step": 7, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 8, "tool": "read_content", "source": "www.v2ex.com", "ok": true, "material": "body"},
+        {"step": 9, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 10, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 11, "tool": "read_content", "source": "www.v2ex.com", "ok": true, "material": "body"},
+        {"step": 12, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"}
+      ],
+      "stage": "before"
+    },
+    {
+      "case": "pair",
+      "question": "请只用以下两个链接，对比 FastAPI 和 Flask 的主要用途和特点，附原链接。https://github.com/fastapi/fastapi 和 https://github.com/pallets/flask",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 10.5,
+      "calls": [
+        {"step": 1, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 2, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"}
+      ],
+      "stage": "before"
+    },
+    {
+      "case": "buy",
+      "question": "我现在想买一台显示器，预算一千到两千元，主要用来办公，推荐哪款？",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 90.5,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 3, "tool": "search_web", "source": "", "ok": true, "hits": 5},
+        {"step": 4, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"},
+        {"step": 5, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 6, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 7, "tool": "read_content", "source": "www.ktcplay.com", "ok": true, "material": "web_text"},
+        {"step": 8, "tool": "read_content", "source": "s.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 9, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 10, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 11, "tool": "read_content", "source": "www.dell.com", "ok": true, "material": "web_text"},
+        {"step": 12, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 13, "tool": "read_content", "source": "www.dell.com", "ok": true, "material": "web_text"},
+        {"step": 14, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 15, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 16, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 17, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 18, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 19, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 20, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 21, "tool": "read_content", "source": "www.rtings.com", "ok": true, "material": "web_text"},
+        {"step": 22, "tool": "read_content", "source": "www.wired.com", "ok": true, "material": "web_text"},
+        {"step": 23, "tool": "read_content", "source": "www.dailymotion.com", "ok": false},
+        {"step": 24, "tool": "read_content", "source": "www.amazon.com", "ok": true, "material": "web_text"},
+        {"step": 25, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 26, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 27, "tool": "read_content", "source": "my-best.com", "ok": true, "material": "web_text"},
+        {"step": 28, "tool": "read_content", "source": "www.lenovo.com.cn", "ok": true, "material": "web_text"}
+      ],
+      "stage": "before"
+    },
+    {
+      "case": "pair",
+      "question": "请只用以下两个链接，对比 FastAPI 和 Flask 的主要用途和特点，附原链接。https://github.com/fastapi/fastapi 和 https://github.com/pallets/flask",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 6.9,
+      "calls": [
+        {"step": 1, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 2, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"}
+      ],
+      "model_interruption_reported": true,
+      "channels": []
+    },
+    {
+      "case": "buy",
+      "question": "我现在想买一台显示器，预算一千到两千元，主要用来办公，推荐哪款？",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 40.0,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 3, "tool": "search_web", "source": "", "ok": true, "hits": 5},
+        {"step": 4, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"},
+        {"step": 5, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 6, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 7, "tool": "read_content", "source": "www.ktcplay.com", "ok": true, "material": "web_text"},
+        {"step": 8, "tool": "read_content", "source": "www.dell.com", "ok": false},
+        {"step": 9, "tool": "read_content", "source": "www.dell.com", "ok": true, "material": "web_text"},
+        {"step": 10, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 11, "tool": "read_content", "source": "www.dell.com", "ok": true, "material": "web_text"},
+        {"step": 12, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 13, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 14, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 15, "tool": "read_content", "source": "www.rtings.com", "ok": true, "material": "web_text"},
+        {"step": 16, "tool": "read_content", "source": "www.wired.com", "ok": true, "material": "web_text"},
+        {"step": 17, "tool": "read_content", "source": "www.dailymotion.com", "ok": false},
+        {"step": 18, "tool": "read_content", "source": "www.amazon.com", "ok": true, "material": "web_text"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "bilibili · 本批 3 条",
+        "zhihu · 需要登录"
+      ],
+      "reply": "办公时如果更看重同一缩放比例下能显示的内容，我会选 [Dell S 27 英寸 4K 计算机显示器 - S2725QS](https://www.dell.com/zh-cn/shop/monitors/apd/dell-s-27-4k-%E6%98%BE%E7%A4%BA%E5%99%A8-s2725qs/s2725qs_monitor/-)。商品页标明 3840 × 2160，横纵像素数都高于其余列出的候选。\n\n如果优先省钱，已核价的候选中 **Dell Pro P 24 英寸计算机显示器 - P2426H** 标价最低，比 **Dell S 27 英寸 4K 计算机显示器 - S2725QS** 少 **690.00 CNY**。\n\n- [Dell Pro P 24 英寸计算机显示器 - P2426H](https://www.dell.com/zh-cn/shop/monitors/apd/dell-pro-p-24-%E6%98%BE%E7%A4%BA%E5%99%A8-p2426h/p2426h/-) **1209.00 CNY**。商品页规格 “1920 x 1080 120 Hz”\n\n- [Dell S 27 英寸 4K 计算机显示器 - S2725QS](https://www.dell.com/zh-cn/shop/monitors/apd/dell-s-27-4k-%E6%98%BE%E7%A4%BA%E5%99%A8-s2725qs/s2725qs_monitor/-) **1899.00 CNY**。商品页规格 “3840 x 2160（120 Hz）”。[wired.com 评测](https://www.wired.com/review/dell-27-plus-4k-monitor-s2725qs/)提到“120-Hz refresh rate makes it feel fast and responsive.”\n\n以上按商品页标价和已核实的规格比较，尚未核对每款的独立实测，不能据此判断综合体验。\n\n检索范围与限制：zhihu（需要登录）、dell.com（未能读取原文）、dailymotion.com（请求超时）。\n模型服务未完成后续核对。"
+    },
+    {
+      "case": "full",
+      "question": "我现在想买一台显示器，价位一千到两千元，能从全平台搜集信息，比较后告诉我最推荐哪款、为什么吗？",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 56.2,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 3, "tool": "search_web", "source": "", "ok": true, "hits": 5},
+        {"step": 4, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 0, "material": "search_preview"},
+        {"step": 5, "tool": "search_platform_content", "source": "youtube", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 6, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"},
+        {"step": 7, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 8, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 9, "tool": "read_content", "source": "www.ktcplay.com", "ok": true, "material": "web_text"},
+        {"step": 10, "tool": "read_content", "source": "s.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 11, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"},
+        {"step": 12, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 13, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 14, "tool": "read_content", "source": "www.dell.com", "ok": true, "material": "web_text"},
+        {"step": 15, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 16, "tool": "read_content", "source": "www.dell.com", "ok": true, "material": "web_text"},
+        {"step": 17, "tool": "search_web", "source": "", "ok": true, "hits": 4},
+        {"step": 18, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 19, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 20, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 21, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 22, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 23, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 24, "tool": "read_content", "source": "www.rtings.com", "ok": true, "material": "web_text"},
+        {"step": 25, "tool": "read_content", "source": "www.wired.com", "ok": true, "material": "web_text"},
+        {"step": 26, "tool": "read_content", "source": "www.dailymotion.com", "ok": false},
+        {"step": 27, "tool": "read_content", "source": "www.alza.cz", "ok": false},
+        {"step": 28, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"},
+        {"step": 29, "tool": "read_content", "source": "item.lenovo.com.cn", "ok": true, "material": "web_text"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "bilibili · 本批 3 条",
+        "zhihu · 需要登录",
+        "v2ex · 本批未找到匹配 · 只查了最新和热门主题",
+        "youtube · 本批 3 条"
+      ],
+      "reply": "如果优先省钱，已核价的候选中 **Dell Pro P 24 英寸计算机显示器 - P2426H** 标价最低，比 **Dell S 27 英寸 4K 计算机显示器 - S2725QS** 少 **690.00 CNY**。\n\n- [Dell Pro P 24 英寸计算机显示器 - P2426H](https://www.dell.com/zh-cn/shop/monitors/apd/dell-pro-p-24-%E6%98%BE%E7%A4%BA%E5%99%A8-p2426h/p2426h/-) **1209.00 CNY**。商品页规格 “1920 x 1080 120 Hz”\n\n- [Dell S 27 英寸 4K 计算机显示器 - S2725QS](https://www.dell.com/zh-cn/shop/monitors/apd/dell-s-27-4k-%E6%98%BE%E7%A4%BA%E5%99%A8-s2725qs/s2725qs_monitor/-) **1899.00 CNY**。商品页规格 “3840 x 2160（120 Hz）”。[wired.com 评测](https://www.wired.com/review/dell-27-plus-4k-monitor-s2725qs/)提到“120-Hz refresh rate makes it feel fast and responsive.”\n\n以上按商品页标价和已核实的规格比较，尚未核对每款的独立实测，不能据此判断综合体验。\n\n检索范围与限制：zhihu（需要登录）、v2ex（只查了最新和热门主题，本批未找到匹配）、dailymotion.com（请求超时）、alza.cz（未能读取原文）。\n模型服务未完成后续核对。"
+    },
+    {
+      "case": "scope",
+      "question": "只用B站和知乎搜索「显示器」，跨平台对比，说明实际读到了什么。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 8.7,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 3, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 4, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "bilibili · 本批 3 条",
+        "zhihu · 需要登录"
+      ]
+    },
+    {
+      "case": "clips",
+      "question": "在 TikTok 和 YouTube 搜索「coffee」，跨平台比较这些作品，告诉我实际读到了什么。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 14.1,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "tiktok", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "youtube", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "read_content", "source": "www.tiktok.com", "ok": true, "material": "description"},
+        {"step": 4, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"},
+        {"step": 5, "tool": "read_content", "source": "www.tiktok.com", "ok": true, "material": "description"},
+        {"step": 6, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "tiktok · 本批 3 条 · 只查了相关话题标签",
+        "youtube · 本批 3 条"
+      ]
+    },
+    {
+      "case": "localonly",
+      "question": "不要联网，只用本地历史资料搜索「FastAPI」，对比可用的原文。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 0.0,
+      "calls": [
+        {"step": 1, "tool": "search_local_content", "source": "", "ok": true, "hits": 1},
+        {"step": 2, "tool": "read_content", "source": "local", "ok": true, "material": "body"}
+      ],
+      "model_interruption_reported": true,
+      "channels": []
+    },
+    {
+      "case": "quoted",
+      "question": "请在 GitHub、V2EX、公开网页搜索「FastAPI」，跨平台比较这些资料适合哪些人，附原文链接。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 13.7,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 0, "material": "search_preview"},
+        {"step": 3, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 4, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 5, "tool": "read_content", "source": "fastapi.tiangolo.com", "ok": true, "material": "web_text"},
+        {"step": 6, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 7, "tool": "read_content", "source": "fastapi.tiangolo.com", "ok": true, "material": "web_text"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "github · 本批 3 条",
+        "v2ex · 本批未找到匹配 · 只查了最新和热门主题"
+      ]
+    },
+    {
+      "case": "all",
+      "question": "全平台搜索「Python」，跨平台比较有哪些编程入门资源，逐个平台说明材料层级，并附原链接。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 106.7,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "youtube", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "search_platform_content", "source": "tiktok", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 4, "tool": "search_platform_content", "source": "twitter", "ok": false},
+        {"step": 5, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 6, "tool": "search_platform_content", "source": "bangumi", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 7, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 0, "material": "search_preview"},
+        {"step": 8, "tool": "search_platform_content", "source": "weibo", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 9, "tool": "search_platform_content", "source": "douyin", "ok": false},
+        {"step": 10, "tool": "search_platform_content", "source": "xiaohongshu", "ok": false},
+        {"step": 11, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 12, "tool": "search_platform_content", "source": "reddit", "ok": false},
+        {"step": 13, "tool": "search_platform_content", "source": "linuxdo", "ok": false},
+        {"step": 14, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 15, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 16, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"},
+        {"step": 17, "tool": "read_content", "source": "www.tiktok.com", "ok": true, "material": "description"},
+        {"step": 18, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 19, "tool": "read_content", "source": "bgm.tv", "ok": true, "material": "description"},
+        {"step": 20, "tool": "read_content", "source": "weibo.com", "ok": false},
+        {"step": 21, "tool": "read_content", "source": "www.python.org", "ok": true, "material": "web_text"},
+        {"step": 22, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 23, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"},
+        {"step": 24, "tool": "read_content", "source": "www.tiktok.com", "ok": true, "material": "description"},
+        {"step": 25, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 26, "tool": "read_content", "source": "bgm.tv", "ok": true, "material": "title"},
+        {"step": 27, "tool": "read_content", "source": "weibo.com", "ok": false},
+        {"step": 28, "tool": "read_content", "source": "docs.python.org", "ok": true, "material": "web_text"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "bilibili · 本批 3 条",
+        "youtube · 本批 3 条",
+        "tiktok · 本批 3 条 · 只查了相关话题标签",
+        "twitter · 需要登录",
+        "github · 本批 3 条",
+        "bangumi · 本批 3 条",
+        "v2ex · 本批未找到匹配 · 只查了最新和热门主题",
+        "weibo · 本批 3 条",
+        "douyin · 平台正在冷却",
+        "xiaohongshu · 平台正在冷却",
+        "zhihu · 需要登录",
+        "reddit · 请求超时",
+        "linuxdo · 站点限制访问"
+      ]
+    },
+    {
+      "case": "weibo",
+      "question": "只看微博和 B站搜索「故宫」，跨平台比较讲解内容并附来源。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 2.1,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "weibo", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "read_content", "source": "weibo.com", "ok": false},
+        {"step": 4, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 5, "tool": "read_content", "source": "weibo.com", "ok": false},
+        {"step": 6, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "weibo · 本批 3 条",
+        "bilibili · 本批 3 条"
+      ]
+    },
+    {
+      "case": "buyonly",
+      "question": "只看 B站和 V2EX，我想买显示器，预算 1000 至 2000 元，推荐哪款？",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 2.8,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 0, "material": "search_preview"},
+        {"step": 3, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "bilibili · 本批 3 条",
+        "v2ex · 本批未找到匹配 · 只查了最新和热门主题"
+      ]
+    },
+    {
+      "case": "mixed",
+      "question": "请在 GitHub、V2EX、B站、知乎、X 和 Instagram 搜索「AI」，跨平台比较可用的开发资料。打开原文并附来源。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 18.8,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 4, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 5, "tool": "search_platform_content", "source": "twitter", "ok": false},
+        {"step": 6, "tool": "search_platform_content", "source": "instagram", "ok": false},
+        {"step": 7, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 8, "tool": "read_content", "source": "www.v2ex.com", "ok": true, "material": "body"},
+        {"step": 9, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 10, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 11, "tool": "read_content", "source": "www.v2ex.com", "ok": true, "material": "body"},
+        {"step": 12, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "title"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "github · 本批 3 条",
+        "v2ex · 本批 3 条 · 只查了最新和热门主题",
+        "bilibili · 本批 3 条",
+        "zhihu · 需要登录",
+        "twitter · 需要登录",
+        "instagram · 不支持关键词搜索"
+      ]
+    },
+    {
+      "case": "local",
+      "question": "请在本地历史资料和 GitHub 搜索「FastAPI」，对比两处原文，指出差异。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 18.0,
+      "calls": [
+        {"step": 1, "tool": "search_local_content", "source": "", "ok": true, "hits": 1},
+        {"step": 2, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "read_content", "source": "local", "ok": true, "material": "body"},
+        {"step": 4, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 5, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"}
+      ],
+      "model_interruption_reported": true,
+      "channels": [
+        "github · 本批 3 条"
+      ]
+    },
+    {
+      "case": "recheck",
+      "question": "全平台搜索「Python」，跨平台比较有哪些编程入门资源，逐个平台说明材料层级，并附原链接。",
+      "status": "completed",
+      "stream_matches_reload": true,
+      "elapsed": 172.2,
+      "calls": [
+        {"step": 1, "tool": "search_platform_content", "source": "bilibili", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 2, "tool": "search_platform_content", "source": "youtube", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 3, "tool": "search_platform_content", "source": "tiktok", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 4, "tool": "search_platform_content", "source": "twitter", "ok": false},
+        {"step": 5, "tool": "search_platform_content", "source": "github", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 6, "tool": "search_platform_content", "source": "bangumi", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 7, "tool": "search_platform_content", "source": "v2ex", "ok": true, "hits": 0, "material": "search_preview"},
+        {"step": 8, "tool": "search_platform_content", "source": "weibo", "ok": true, "hits": 3, "material": "search_preview"},
+        {"step": 9, "tool": "search_platform_content", "source": "douyin", "ok": false},
+        {"step": 10, "tool": "search_platform_content", "source": "xiaohongshu", "ok": false},
+        {"step": 11, "tool": "search_platform_content", "source": "zhihu", "ok": false},
+        {"step": 12, "tool": "search_platform_content", "source": "reddit", "ok": false},
+        {"step": 13, "tool": "search_platform_content", "source": "linuxdo", "ok": false},
+        {"step": 14, "tool": "search_web", "source": "", "ok": true, "hits": 3},
+        {"step": 15, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 16, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"},
+        {"step": 17, "tool": "read_content", "source": "www.tiktok.com", "ok": true, "material": "description"},
+        {"step": 18, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 19, "tool": "read_content", "source": "bgm.tv", "ok": true, "material": "description"},
+        {"step": 20, "tool": "read_content", "source": "weibo.com", "ok": false},
+        {"step": 21, "tool": "read_content", "source": "www.python.org", "ok": true, "material": "web_text"},
+        {"step": 22, "tool": "read_content", "source": "www.bilibili.com", "ok": true, "material": "description"},
+        {"step": 23, "tool": "read_content", "source": "www.youtube.com", "ok": true, "material": "metadata"},
+        {"step": 24, "tool": "read_content", "source": "www.tiktok.com", "ok": true, "material": "description"},
+        {"step": 25, "tool": "read_content", "source": "github.com", "ok": true, "material": "readme"},
+        {"step": 26, "tool": "read_content", "source": "bgm.tv", "ok": true, "material": "title"},
+        {"step": 27, "tool": "read_content", "source": "weibo.com", "ok": false},
+        {"step": 28, "tool": "read_content", "source": "docs.python.org", "ok": true, "material": "web_text"}
+      ],
+      "model_interruption_reported": false,
+      "channels": [
+        "bilibili · 本批 3 条",
+        "youtube · 本批 3 条",
+        "tiktok · 本批 3 条 · 只查了相关话题标签",
+        "twitter · 需要登录",
+        "github · 本批 3 条",
+        "bangumi · 本批 3 条",
+        "v2ex · 本批未找到匹配 · 只查了最新和热门主题",
+        "weibo · 本批 3 条",
+        "douyin · 平台正在冷却",
+        "xiaohongshu · 搜索页未返回可核验的内容",
+        "zhihu · 需要登录",
+        "reddit · 需要登录",
+        "linuxdo · 站点限制访问"
+      ]
+    }
+  ],
+  "smoke": [
+    {
+      "case": "links",
+      "checks_passed": true,
+      "elapsed_seconds": 7.1,
+      "tools": 2,
+      "platform_count": 0,
+      "failures": 0,
+      "opened": 2,
+      "primary_documents": 2,
+      "cited_primary": 2,
+      "model_interrupted": true,
+      "comparison_incomplete": true
+    },
+    {
+      "case": "scoped",
+      "checks_passed": true,
+      "elapsed_seconds": 17.9,
+      "tools": 4,
+      "platform_count": 2,
+      "failures": 0,
+      "opened": 2,
+      "primary_documents": 2,
+      "cited_primary": 2,
+      "model_interrupted": true,
+      "comparison_incomplete": true
+    }
+  ]
+}

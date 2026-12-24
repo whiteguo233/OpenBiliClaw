@@ -61,6 +61,7 @@ _CSRF_GET_EXACT = frozenset(
         "/api/sources/instagram/next-task",
         "/api/sources/tiktok/next-task",
         "/api/recommendations",
+        # Confirmed QR polling can mutate stored credentials.
         "/api/bilibili/auth/qrcode/poll",
         "/api/fish/account/qrcode/poll",
     }

@@ -2228,6 +2228,7 @@ def test_sources_v2ex_defaults() -> None:
     config = Config()
 
     assert config.sources.v2ex.enabled is False
+    assert config.sources.v2ex.chat_use_network is False
     assert config.sources.v2ex.username == ""
     assert config.sources.v2ex.access_token == ""
     assert config.sources.v2ex.token_env == "OPENBILICLAW_V2EX_TOKEN"
@@ -2243,6 +2244,7 @@ def test_sources_v2ex_defaults() -> None:
 def test_save_config_round_trips_sources_v2ex(tmp_path: Path) -> None:
     config = Config()
     config.sources.v2ex.enabled = True
+    config.sources.v2ex.chat_use_network = True
     config.sources.v2ex.username = "alice"
     config.sources.v2ex.access_token = "pat-123"
     config.sources.v2ex.token_env = "V2EX_TOKEN_TEST"

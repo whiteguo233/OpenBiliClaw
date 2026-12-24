@@ -599,6 +599,7 @@ const backendConnectionCoordinator = createBackendConnectionCoordinator({
     const wasOnline = state.online;
     state.online = status !== "offline";
     setStatus(status);
+    updateChatAvailability();
     if (status === "offline") {
       offlineBackendPoller?.start();
       return;
@@ -1687,6 +1688,8 @@ function openContentHistoryItem(item, category) {
   window.open(url, "_blank");
 }
 
+const historyLikesPending = new Set();
+
 function buildContentHistoryCard(item, category) {
   const card = document.createElement("article");
   card.className = "history-card";
@@ -1791,6 +1794,33 @@ function buildContentHistoryCard(item, category) {
       contextList.append(row);
     }
     card.append(contextList);
+  }
+  if (category === "clicked" && item.can_like === true) {
+    const like = document.createElement("button");
+    const id = item.recommendation_id;
+    like.type = "button";
+    like.className = "history-restore";
+    like.dataset.historyLike = "";
+    like.disabled = item.liked === true || historyLikesPending.has(id);
+    like.textContent = item.liked ? "已点赞" : historyLikesPending.has(id) ? "提交中…" : "点赞";
+    like.addEventListener("click", async () => {
+      if (item.liked || !Number.isSafeInteger(id) || id <= 0 || historyLikesPending.has(id)) return;
+      const token = contentHistoryFocusToken({ category: "clicked", itemKey: item.item_key });
+      historyLikesPending.add(id);
+      renderContentHistory();
+      try {
+        await submitFeedback(buildFeedbackPayload(id, "like"));
+        for (const row of contentHistoryState.clicked.items) if (row.recommendation_id === id) row.liked = true;
+        setHint("已点赞。", "success");
+      } catch {
+        setHint("点赞未确认，请刷新后重试。", "error");
+      } finally {
+        historyLikesPending.delete(id);
+        renderContentHistory();
+        restoreContentHistoryFocus(token);
+      }
+    });
+    card.append(like);
   }
   return card;
 }
@@ -6404,7 +6434,7 @@ async function switchPopupChatSession(sessionId) {
   lastChatHistorySignature = null;
   elements.chatMessages?.replaceChildren();
   dialogueTurnsById.clear();
-  elements.chatSendButton.disabled = false;
+  updateChatAvailability();
   elements.chatSendButton.textContent = "发出去";
   setChatSubtab("chat");
   await hydrateChatHistory();
@@ -9117,6 +9147,16 @@ function bindDialogueConfirmations() {
   renderDialogueContextBar();
 }
 
+const submittingChatSessions = new Set();
+
+function updateChatAvailability() {
+  const notice = document.getElementById("chatOfflineNotice");
+  if (notice) notice.hidden = state.online;
+  if (elements.chatSendButton) {
+    elements.chatSendButton.disabled = !state.online || submittingChatSessions.has(popupChatSessionId);
+  }
+}
+
 function bindChat() {
   if (
     !(elements.chatForm instanceof HTMLFormElement) ||
@@ -9125,6 +9165,12 @@ function bindChat() {
   ) {
     return;
   }
+
+  updateChatAvailability();
+  document.getElementById("chatRetryConnection")?.addEventListener("click", async () => {
+    if (await checkBackendStatus()) backendConnectionCoordinator.markHttpReachable();
+    else backendConnectionCoordinator.markOffline();
+  });
 
   // ── Rotating placeholder hints ──
   function rotatePlaceholder() {
@@ -9199,7 +9245,8 @@ function bindChat() {
     appendChatMessage("你", message, { turnId, part: "user" });
     const thinkingPlaceholder = appendChatThinkingPlaceholder(turnId);
     elements.chatInput.value = "";
-    elements.chatSendButton.disabled = true;
+    submittingChatSessions.add(sessionId);
+    updateChatAvailability();
     elements.chatSendButton.textContent = "发送中...";
     setChatStatus(getSubmissionProgressMessage("chat", "waiting_reply"), "info");
     clearSlowStatusTimer();
@@ -9259,9 +9306,10 @@ function bindChat() {
       setChatStatus(contextErrorMessage(error), "error");
       setHint(contextErrorMessage(error), "error");
     } finally {
+      submittingChatSessions.delete(sessionId);
       if (sessionId === popupChatSessionId) {
         clearSlowStatusTimer();
-        elements.chatSendButton.disabled = false;
+        updateChatAvailability();
         elements.chatSendButton.textContent = "发出去";
       }
     }

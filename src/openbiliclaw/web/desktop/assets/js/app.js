@@ -42,6 +42,8 @@
       sources: "/sources",
       webProbe: "/sources/web/probe",
       sourceCredentials: "/sources/credentials",
+      biliAuthStatus: "/bilibili/auth/status",
+      biliQr: "/bilibili/auth/qrcode",
       configProbe: "/config/probe-service",
       configModelDiscovery: "/config/discover-models",
       updateStatus: "/update-status",
@@ -144,6 +146,7 @@
       llmEditingInstanceId: "",
       sourceStatus: null,
       sourceCredentials: null,
+      biliQrSession: null,
       runtimeStatus: null,
       runtimeSocket: null,
       // 最近一次「成功」读到的平台可推库存快照 {total_available, by_platform}。
@@ -532,6 +535,8 @@
           return;
         }
         configSnapshotRetryAttempt = 0;
+        // A background read can finish while the user is scanning or editing a draft.
+        if (state.config && (state.biliQrSession || settingsDirtyFields.size)) return;
         applyConfigSnapshot(snapshot);
       } finally {
         configSnapshotRecoveryInFlight = false;
@@ -3184,6 +3189,7 @@
     const MAIN_PAGE_IDS = ["homePage", "contentLibraryPage", "profilePage", "chatPage", "settingsPage"];
 
     function showMainPage(pageId) {
+      if (pageId !== "settingsPage") stopBiliQrLogin();
       MAIN_PAGE_IDS.forEach((id) => {
         const page = document.getElementById(id);
         if (!page) return;
@@ -3705,7 +3711,13 @@ ${savedCardFeedbackBarHtml(listKind)}
     }
 
     const DESKTOP_CONTENT_LIBRARY_STORAGE_KEY = "openbiliclaw.webui.contentLibraryTab";
-    const DESKTOP_CONTENT_LIBRARY_TABS = ["watchLater", "favorites", "history"];
+    const DESKTOP_CONTENT_LIBRARY_TABS = ["watchLater", "favorites", "history", "bilibili"];
+    const DESKTOP_LIBRARY_ELEMENTS = {
+      watchLater: ["WatchLater", "watchLaterPage"],
+      favorites: ["Favorites", "favoritesPage"],
+      history: ["History", "historyPage"],
+      bilibili: ["Bilibili", "bilibiliLibraryPage"],
+    };
     const desktopContentLibraryScroll = new Map();
     let desktopContentLibraryTab = "watchLater";
     let desktopContentLibraryVisible = false;
@@ -3718,7 +3730,8 @@ ${savedCardFeedbackBarHtml(listKind)}
         watch_later: "watchLater",
         favorites: "favorites",
         favorite: "favorites",
-        history: "history"
+        history: "history",
+        bilibili: "bilibili",
       }[normalized] || fallback;
     }
 
@@ -3748,12 +3761,21 @@ ${savedCardFeedbackBarHtml(listKind)}
     function leaveDesktopContentLibrary() {
       if (!desktopContentLibraryVisible) return;
       desktopContentLibraryScroll.set(desktopContentLibraryTab, window.scrollY);
+      clearDesktopBilibiliLibrary();
       desktopContentLibraryVisible = false;
+    }
+
+    function clearDesktopBilibiliLibrary() {
+      const panel = document.getElementById("bilibiliLibraryPage");
+      if (panel) globalThis.OpenBiliClawBilibiliLibrary?.unmount(panel);
     }
 
     function loadDesktopContentLibraryTab(tab) {
       if (tab === "watchLater") void refreshWatchLater();
       else if (tab === "favorites") void refreshFavorites();
+      else if (tab === "bilibili") globalThis.OpenBiliClawBilibiliLibrary?.mount(
+        document.getElementById("bilibiliLibraryPage"), requestJsonStrict
+      );
       else void refreshContentHistory();
     }
 
@@ -3763,12 +3785,13 @@ ${savedCardFeedbackBarHtml(listKind)}
       if (desktopContentLibraryVisible && changed) {
         desktopContentLibraryScroll.set(desktopContentLibraryTab, window.scrollY);
       }
+      if (changed && desktopContentLibraryTab === "bilibili") clearDesktopBilibiliLibrary();
       desktopContentLibraryTab = tab;
       storageSet(DESKTOP_CONTENT_LIBRARY_STORAGE_KEY, tab);
       DESKTOP_CONTENT_LIBRARY_TABS.forEach((name) => {
-        const suffix = name === "watchLater" ? "WatchLater" : name === "favorites" ? "Favorites" : "History";
+        const [suffix] = DESKTOP_LIBRARY_ELEMENTS[name];
         const button = document.getElementById(`contentLibrary${suffix}Tab`);
-        const panel = document.getElementById(name === "watchLater" ? "watchLaterPage" : name === "favorites" ? "favoritesPage" : "historyPage");
+        const panel = document.getElementById(DESKTOP_LIBRARY_ELEMENTS[name][1]);
         const selected = name === tab;
         button?.classList.toggle("is-active", selected);
         button?.setAttribute("aria-selected", String(selected));
@@ -3812,7 +3835,7 @@ ${savedCardFeedbackBarHtml(listKind)}
 
     function bindDesktopContentLibrary() {
       const buttons = DESKTOP_CONTENT_LIBRARY_TABS.map((name) => {
-        const suffix = name === "watchLater" ? "WatchLater" : name === "favorites" ? "Favorites" : "History";
+        const [suffix] = DESKTOP_LIBRARY_ELEMENTS[name];
         return document.getElementById(`contentLibrary${suffix}Tab`);
       }).filter((button) => button instanceof HTMLButtonElement);
       buttons.forEach((button, index) => {
@@ -4627,6 +4650,28 @@ ${savedCardFeedbackBarHtml(listKind)}
       return String(contentUrl({ ...item, bvid: item.content_id }) || "").trim();
     }
 
+    const historyLikesPending = new Set();
+
+    async function likeContentHistoryItem(index) {
+      const item = contentHistoryState.clicked.items[index];
+      const id = item?.recommendation_id;
+      if (!item?.can_like || item.liked || !Number.isSafeInteger(id) || id <= 0 || historyLikesPending.has(id)) return;
+      const token = contentHistoryFocusToken({ category: "clicked", itemKey: item.item_key, action: "like" });
+      historyLikesPending.add(id);
+      renderContentHistory();
+      try {
+        await submitFeedback({ id }, "like");
+        for (const row of contentHistoryState.clicked.items) if (row.recommendation_id === id) row.liked = true;
+        showToast("已点赞");
+      } catch {
+        showToast("点赞未确认，请刷新后重试");
+      } finally {
+        historyLikesPending.delete(id);
+        renderContentHistory();
+        restoreContentHistoryFocus(token);
+      }
+    }
+
     function contentHistoryCardHtml(item, category, index) {
       const title = String(item.title || item.body_text || "这条内容暂时没有标题").trim();
       const cover = imageProxyUrl(item.cover_url);
@@ -4654,6 +4699,7 @@ ${savedCardFeedbackBarHtml(listKind)}
             </span>
           </button>
           ${contextsHtml}
+          ${category === "clicked" && item.can_like === true ? `<button class="pill-btn" type="button" data-history-like="${index}" aria-label="在 OpenBiliClaw 点赞：${escapeHtml(title)}"${item.liked || historyLikesPending.has(item.recommendation_id) ? " disabled" : ""}>${item.liked ? "已点赞" : historyLikesPending.has(item.recommendation_id) ? "提交中…" : "点赞"}</button>` : ""}
         </article>`;
     }
 
@@ -4743,7 +4789,8 @@ ${savedCardFeedbackBarHtml(listKind)}
         ));
       }
       if (card && !target) {
-        target = card.querySelector("[data-history-restore]:not(:disabled):not([aria-disabled='true'])")
+        target = card.querySelector("[data-history-like]:not(:disabled)")
+          || card.querySelector("[data-history-restore]:not(:disabled):not([aria-disabled='true'])")
           || card.querySelector("[data-history-open]:not(:disabled)");
       }
       if (!target && token.action) {
@@ -4787,6 +4834,9 @@ ${savedCardFeedbackBarHtml(listKind)}
     }
 
     function bindContentHistoryCards() {
+      document.querySelectorAll("#historySections [data-history-like]").forEach((button) => {
+        button.addEventListener("click", () => void likeContentHistoryItem(Number(button.dataset.historyLike)));
+      });
       document.querySelectorAll("#historySections .history-card-media img").forEach((image) => {
         image.addEventListener("error", () => {
           const media = image.closest(".history-card-media");
@@ -5363,6 +5413,13 @@ ${cardFeedbackBarHtml()}`;
             ? runtime.manual_refresh_message || "内容发现未完成，请检查来源连接后重试内容发现。"
             : runtime.discovery_failure_message
           : "";
+        const linuxdoIssue = activePlatform === "linuxdo" && !(activePlatformCount > 0)
+          ? ({
+            verification_required: "Linux.do 要求浏览器验证。请在扩展所在浏览器打开 Linux.do，按站点提示完成验证后重试。",
+            blocked: "Linux.do 请求被站点拦截。请在扩展所在浏览器确认站点可访问后重试。",
+            login_required: "Linux.do 需要登录。请在扩展所在浏览器登录后重试。",
+          })[runtime?.linuxdo_discovery_issue] || ""
+          : "";
         const platformMessage = activePlatform && !loadFailed
           ? activePlatformCount === null
             ? `${escapeHtml(platformName(activePlatform))}还没有装入推荐，可以点「加载更多推荐」试试。`
@@ -5372,6 +5429,8 @@ ${cardFeedbackBarHtml()}`;
           : "";
         const message = state.query.trim()
           ? `没有找到包含“${escapeHtml(state.query.trim())}”的推荐。`
+          : linuxdoIssue
+            ? escapeHtml(linuxdoIssue)
           : discoveryFailure
             ? escapeHtml(discoveryFailure)
           : platformMessage
@@ -6845,7 +6904,7 @@ ${cardFeedbackBarHtml()}`;
             onContent(String(data.delta || ""));
           } else if (currentEvent === "tool_call" && typeof onToolCall === "function") {
             onToolCall(data);
-          } else if (currentEvent === "done" && typeof onDone === "function") {
+          } else if ((currentEvent === "done" || currentEvent === "cancelled") && typeof onDone === "function") {
             onDone(data);
           } else if (currentEvent === "phase" && typeof onPhase === "function") {
             onPhase(data);
@@ -7621,7 +7680,8 @@ ${cardFeedbackBarHtml()}`;
       return !reply && (status === "pending" || status === "processing");
     }
 
-    function chatHtml(messages) {
+    function chatHtml(messages, { showResearch = false } = {}) {
+      const latestTurn = messages.filter((message) => message?.turn).at(-1)?.turn;
       if (agentChatEnabled() && !messages.length && !state.agentChat.live) {
         return '<p class="chat-session-empty">这个会话还没有消息，说点什么开始吧。</p>';
       }
@@ -7637,9 +7697,10 @@ ${cardFeedbackBarHtml()}`;
           const waiting = desktopTurnIsWaitingForReply(msg.turn)
             ? desktopChatThinkingMarkup()
             : "";
+          const cards = showResearch ? globalThis.OpenBiliClawAgentChat?.researchCardsMarkup(msg.turn, { refine: msg.turn === latestTurn }) || "" : "";
           const agentEvents = chatAgentCore ? chatAgentCore.turnAgentEvents(msg.turn) : [];
           if (agentEvents.length) {
-            return `${replyQuoteMarkup(msg.turn, desktopDialogueTurns())}${desktopAgentTurnMarkup(msg.turn)}${waiting}`;
+            return `${replyQuoteMarkup(msg.turn, desktopDialogueTurns())}${desktopAgentTurnMarkup(msg.turn)}${cards}${waiting}`;
           }
           return `${replyQuoteMarkup(msg.turn, desktopDialogueTurns())}${renderTurnMarkup(msg.turn, { surface: "desktop" })}${waiting}`;
         }
@@ -8425,7 +8486,7 @@ ${cardFeedbackBarHtml()}`;
         applyApprovalExecutingOverrides(chatAgentCore.buildAgentProcess(chatAgentCore.turnAgentEvents(turn))),
       );
       const failed = ["error", "failed"].includes(String(turn.status || "").toLowerCase());
-      const reply = failed
+      const reply = turn.status === "cancelled" ? "回复已停止" : failed
         ? String(turn.error || "这句还没发出去，稍后再试。")
         : String(turn.reply || turn.assistant_message || "");
       const replyBubble = reply
@@ -8436,6 +8497,12 @@ ${cardFeedbackBarHtml()}`;
 
     function handleAgentStreamEvent(name, data, live) {
       if (!chatAgentCore) return;
+      if (name === "cancelled") {
+        live.replyText = "回复已停止";
+        live.finished = true;
+        renderChat({ forceBottom: true });
+        return;
+      }
       if (name === "done") {
         live.replyText = String(data?.reply || live.process.finalText || live.replyText || "");
         if (data?.skill && live.sessionId === state.agentChat.sessionId &&
@@ -8539,7 +8606,7 @@ ${cardFeedbackBarHtml()}`;
           renderChat({ forceBottom: true });
         },
         onDone: (data) => {
-          accumulated = String(data.reply || accumulated);
+          accumulated = data.status === "cancelled" ? "回复已停止" : String(data.reply || accumulated);
           void finish(accumulated);
         },
       });
@@ -9113,7 +9180,7 @@ ${cardFeedbackBarHtml()}`;
       renderDesktopPendingConfirmations();
       const chatLog = $("#chatLog");
       // M8：流式中的过程视图与部分答复追加在主聊天尾部（不进 state.chat）。
-      renderChatLogElement(chatLog, chatHtml(state.chat) + liveAgentChatMarkup(), { forceBottom });
+      renderChatLogElement(chatLog, chatHtml(state.chat, { showResearch: true }) + liveAgentChatMarkup(), { forceBottom });
       const messageChatLog = $("#messageChatLog");
       if (messageChatLog) {
         const baseMessages = state.messageChatPrompt
@@ -9406,6 +9473,7 @@ ${cardFeedbackBarHtml()}`;
           : [],
         manual_refresh_state: manualRefreshState || "idle",
         manual_refresh_message: String(merged.manual_refresh_message || ""),
+        linuxdo_discovery_issue: String(merged.linuxdo_discovery_issue || ""),
         discovery_failure_message: Number(merged.pool_available_count) > 0 ? "" : String(merged.discovery_failure_message || ""),
         runtime_event_type: incomingType || String(merged.runtime_event_type || ""),
         last_account_sync_at: String(merged.last_account_sync_at ?? ""),
@@ -10139,12 +10207,12 @@ ${cardFeedbackBarHtml()}`;
       void runSourceVerify(button.closest(".source-status-row"));
     });
 
-    function renderSourceCredentialRows(data) {
+    function renderSourceCredentialRows(data, keys) {
       // Status and credentials now live on the same per-source card, so both
       // renderers resolve their rows from one container.
       const list = $("#sourceStatusList");
       if (!list) return;
-      SOURCE_STATUS_KEYS.forEach((key) => {
+      keys.forEach((key) => {
         const row = list.querySelector(`[data-source-credential="${key}"]`);
         if (!row) return;
         const summary = row.querySelector(".source-credential-summary");
@@ -10172,14 +10240,16 @@ ${cardFeedbackBarHtml()}`;
       // config.toml has no field to read and the hint has to come from here.
       // Generalising it would mean either a new contract field or moving three
       // other platforms off the config snapshot — both beyond this change.
-      setCookieOverrideInput("redditCookie", data?.reddit?.available ? "synced" : "", " Reddit");
+      if (keys.includes("reddit")) {
+        setCookieOverrideInput("redditCookie", data?.reddit?.available ? "synced" : "", " Reddit");
+      }
     }
 
-    async function renderSourceCredentials() {
+    async function renderSourceCredentials(keys = SOURCE_STATUS_KEYS) {
       let data = null;
       try { data = await requestJson(ENDPOINTS.sourceCredentials); } catch { data = null; }
       state.sourceCredentials = data;
-      renderSourceCredentialRows(data);
+      renderSourceCredentialRows(data, keys);
     }
 
     const WEB_RECIPE_STATUS_VIEW = {
@@ -10737,6 +10807,7 @@ ${cardFeedbackBarHtml()}`;
 
     function setSourceCardOpen(card, open) {
       if (!card) return;
+      if (!open && card.dataset.sourceStatus === "bilibili") stopBiliQrLogin();
       card.dataset.open = open ? "1" : "0";
       card.querySelector(".source-card-face")?.setAttribute("aria-expanded", open ? "true" : "false");
     }
@@ -11264,6 +11335,8 @@ ${cardFeedbackBarHtml()}`;
     }
 
     function renderLlmRouting() {
+      const add = $("#addLlmInstance");
+      if (add) add.disabled = !state.llmDraft;
       if (!state.llmDraft) return;
       renderLlmInstances();
       renderLlmChain("default", "llmDefaultChain", "llmDefaultChainPicker");
@@ -11312,7 +11385,10 @@ ${cardFeedbackBarHtml()}`;
       status.textContent = text;
     }
 
+    let llmModelDiscoveryGeneration = 0;
+
     function resetLlmModelDiscovery() {
+      llmModelDiscoveryGeneration++;
       renderLlmDatalist("llmInstanceModelOptions", []);
       const providerType = getInput("llmInstanceProviderType");
       const codexMode =
@@ -11332,6 +11408,43 @@ ${cardFeedbackBarHtml()}`;
             ? "可从 OpenAI 兼容 /models 获取；接口不支持时仍可手填。"
             : "该 Provider 没有 OpenAI /models 发现契约，模型名请手填。"
       );
+    }
+
+    const MINIMAX_PRESET_URLS = {
+      "minimax-cn": "https://api.minimax.cn/v1",
+      "minimax-io": "https://api.minimax.io/v1"
+    };
+
+    function minimaxEndpointChanged(current, baseUrl) {
+      const previous = String(current?.base_url || "").trim().replace(/\/$/, "");
+      const next = String(baseUrl || "").trim().replace(/\/$/, "");
+      const urls = Object.values(MINIMAX_PRESET_URLS);
+      return previous !== next && (urls.includes(previous) || urls.includes(next));
+    }
+
+    function applyLlmInstancePreset() {
+      if (state.llmEditingInstanceId) return;
+      const preset = getInput("llmInstancePreset");
+      const endpoint = MINIMAX_PRESET_URLS[preset];
+      setInput("llmInstanceApiKey", "");
+      $("#llmInstanceBaseUrl").readOnly = Boolean(endpoint);
+      if (!endpoint) {
+        setInput("llmInstanceBaseUrl", "");
+        setInput("llmInstanceModel", "");
+        return resetLlmModelDiscovery();
+      }
+      setSelect("llmInstanceProviderType", "openai_compatible");
+      setInput("llmInstanceName", preset === "minimax-cn" ? "MiniMax 中国站" : "MiniMax 国际站");
+      let candidate = preset;
+      let suffix = 2;
+      while (state.llmDraft?.instances[candidate]) candidate = `${preset}-${suffix++}`;
+      setInput("llmInstanceId", candidate);
+      setInput("llmInstanceModel", "MiniMax-M4");
+      setInput("llmInstanceBaseUrl", endpoint);
+      setInput("llmInstanceReasoning", "");
+      setSelect("llmInstanceApiFlavor", "");
+      $("#llmInstanceDialog").dataset.providerType = "openai_compatible";
+      syncLlmInstanceConditionalFields();
     }
 
     function buildLlmModelDiscoveryRequest() {
@@ -11390,9 +11503,16 @@ ${cardFeedbackBarHtml()}`;
     }
 
     async function discoverLlmInstanceModels() {
+      const current = state.llmDraft?.instances[state.llmEditingInstanceId] || {};
+      if (minimaxEndpointChanged(current, getInput("llmInstanceBaseUrl")) &&
+          current.api_key && !getInput("llmInstanceApiKey").trim()) {
+        setLlmModelDiscoveryStatus("error", "站点已变更，请重新输入对应站点的 API Key。");
+        return;
+      }
       const request = buildLlmModelDiscoveryRequest();
       const button = $("#refreshLlmInstanceModels");
       if (!request || !button || button.disabled) return;
+      const generation = ++llmModelDiscoveryGeneration;
       button.disabled = true;
       button.textContent = "获取中…";
       setLlmModelDiscoveryStatus("pending", "正在向当前端点请求 /models…");
@@ -11406,6 +11526,7 @@ ${cardFeedbackBarHtml()}`;
             config: request.config
           })
         });
+        if (generation !== llmModelDiscoveryGeneration) return;
         if (Array.isArray(result?.reasoning_efforts) && result.reasoning_efforts.length) {
           renderLlmDatalist(
             "llmInstanceReasoningOptions",
@@ -11425,13 +11546,16 @@ ${cardFeedbackBarHtml()}`;
             : "接口返回了空列表；保留当前手填值。"
         );
       } catch (error) {
+        if (generation !== llmModelDiscoveryGeneration) return;
         setLlmModelDiscoveryStatus(
           "error",
           `获取失败：${error?.message || "未知错误"}；当前输入未改动，仍可手填。`
         );
       } finally {
-        button.disabled = false;
-        button.textContent = "获取模型";
+        if (generation === llmModelDiscoveryGeneration) {
+          button.disabled = false;
+          button.textContent = "获取模型";
+        }
       }
     }
 
@@ -11465,6 +11589,9 @@ ${cardFeedbackBarHtml()}`;
       llmDialogReturnFocus = document.activeElement;
       dialog.dataset.providerType = instance?.provider_type || "";
       $("#llmInstanceDialogTitle").textContent = instance ? "编辑 LLM 实例" : "新建 LLM 实例";
+      setSelect("llmInstancePreset", "");
+      $("#llmInstancePresetField").hidden = Boolean(instance);
+      $("#llmInstanceBaseUrl").readOnly = false;
       setInput("llmInstanceName", instance?.name || "");
       setInput("llmInstanceId", instanceId);
       $("#llmInstanceId").disabled = Boolean(instance);
@@ -11501,6 +11628,7 @@ ${cardFeedbackBarHtml()}`;
       dialog.hidden = true;
       document.body.classList.remove("llm-dialog-open");
       state.llmEditingInstanceId = "";
+      llmModelDiscoveryGeneration++;
       if (llmDialogReturnFocus?.focus) llmDialogReturnFocus.focus();
       llmDialogReturnFocus = null;
     }
@@ -11542,6 +11670,10 @@ ${cardFeedbackBarHtml()}`;
       }
       const current = state.llmDraft.instances[existingId] || {};
       const typedKey = getInput("llmInstanceApiKey");
+      if (minimaxEndpointChanged(current, baseUrl) && current.api_key && !typedKey.trim()) {
+        error.textContent = "站点已变更，请重新输入对应站点的 API Key。";
+        return;
+      }
       const authMode = providerType === "openai" ? getInput("llmInstanceAuthMode") || "api_key" : "";
       const effectiveKey = $("#llmInstanceClearApiKey")?.checked
         ? ""
@@ -11821,6 +11953,8 @@ ${cardFeedbackBarHtml()}`;
       if (embeddingMultimodal) embeddingMultimodal.checked = llm.embedding?.multimodal_enabled === true;
       syncEmbeddingFields();
       setSelect("biliAuth", config.bilibili?.auth_method || "cookie");
+      $("#biliAuth").disabled = false;
+      syncBiliAuthFields();
       setCookieOverrideInput("biliCookie", config.bilibili?.cookie, " B 站");
       setInput("biliBrowserExecutable", config.bilibili?.browser_executable);
       setSelect("biliBrowserHeaded", config.bilibili?.browser_headed === true ? "on" : "off");
@@ -12575,6 +12709,9 @@ ${cardFeedbackBarHtml()}`;
         clearDesktopRuntimeRecovery();
       }
       applyRuntimeStatus({ ...event, live_summary: event.message || event.live_summary || event.type });
+      if (event.type === "linuxdo.discovery_status" && activePlatformSlug() === "linuxdo") {
+        renderVideos();
+      }
       // Credential sync changes the backend-owned source contract. Refresh it
       // immediately so the dashboard warning does not retain the pre-login
       // snapshot until settings is opened or the fallback poll runs.
@@ -13107,6 +13244,152 @@ ${cardFeedbackBarHtml()}`;
       scheduleAutoLoadCheck();
     }
 
+    function syncBiliAuthFields() {
+      const method = getInput("biliAuth");
+      $("#biliCookieField").hidden = method !== "cookie";
+      $("#biliQrPanel").hidden = method !== "qrcode";
+      if (method !== "qrcode") stopBiliQrLogin();
+    }
+
+    function confirmBiliQrLogin(user) {
+      const dialog = $("#biliQrConfirm");
+      const account = $("#biliQrAccount strong");
+      account.textContent = user?.name || (user?.mid ? `UID ${user.mid}` : "");
+      $("#biliQrAccount").hidden = !account.textContent;
+      // Escape must never reuse a previous confirmation.
+      dialog.returnValue = "cancel";
+      dialog.showModal();
+      return new Promise(resolve => {
+        dialog.addEventListener("close", () => {
+          account.textContent = "";
+          resolve(dialog.returnValue === "continue");
+        }, { once: true });
+      });
+    }
+
+    function stopBiliQrLogin(message) {
+      const session = state.biliQrSession;
+      if (session?.polling) {
+        // The backend may already have saved credentials. Let the current
+        // request report its outcome, but never dispatch another poll.
+        session.stopping = true;
+        message = "已停止扫码，正在等待最后一次查询结果…";
+      } else if (session) {
+        session.controller.abort();
+        state.biliQrSession = null;
+        renderSettingsDirty();
+      }
+      if ($("#biliQrConfirm").open) $("#biliQrConfirm").close("cancel");
+      $("#biliQrDataNotice").hidden = true;
+      $("#biliQrCode").replaceChildren();
+      $("#biliQrCancelBtn").hidden = true;
+      if (message !== undefined) $("#biliQrStatus").textContent = message;
+      else if (session && !session.polling) $("#biliQrStatus").textContent = "";
+    }
+
+    async function startBiliQrLogin() {
+      if (state.biliQrSession || $("#biliQrLoginBtn").disabled || getInput("biliAuth") !== "qrcode") return;
+      const controller = new AbortController();
+      const session = { controller, polling: false, stopping: false };
+      state.biliQrSession = session;
+      const status = $("#biliQrStatus");
+      const code = $("#biliQrCode");
+      renderSettingsDirty();
+      $("#biliQrCancelBtn").hidden = false;
+      status.textContent = "正在检查 B 站登录状态…";
+
+      // Keep the key on the backend that issued it, out of URLs and access logs.
+      const baseUrl = getApiBase();
+      const post = (path, options = {}) => requestJsonStrict(path, {
+        baseUrl, method: "POST", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]),
+        ...options,
+      });
+      try {
+        const current = await requestJson(ENDPOINTS.biliAuthStatus, {
+          baseUrl, cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+        });
+        if (controller.signal.aborted) return;
+        if (current?.status === "logged_in") {
+          const confirmed = await confirmBiliQrLogin(current.user);
+          if (controller.signal.aborted) return;
+          if (!confirmed) return stopBiliQrLogin();
+        } else {
+          // The status endpoint also reports an unreachable Bilibili account as expired.
+          $("#biliQrDataNotice").hidden = current?.status === "anonymous";
+        }
+        status.textContent = "正在生成二维码…";
+        const qr = await post(ENDPOINTS.biliQr);
+        if (controller.signal.aborted) return;
+        const url = new URL(qr.qrcode_url);
+        const origins = ["https://account.bilibili.com", "https://passport.bilibili.com"];
+        if (!qr.ok || !qr.qrcode_key || !origins.includes(url.origin) || url.username || url.password ||
+            url.searchParams.get("qrcode_key") !== qr.qrcode_key) {
+          return stopBiliQrLogin("B 站返回的二维码无效，请重试。");
+        }
+        code.innerHTML = window.OBCMobileQr.createQrSvgMarkup(qr.qrcode_url, { moduleSize: 4 });
+        code.firstElementChild.setAttribute("aria-label", "B 站登录二维码");
+        status.textContent = "请用哔哩哔哩 App 扫码。";
+        const expiresAt = Date.now() + qr.expires_in * 1000;
+        while (Date.now() < expiresAt) {
+          await new Promise(resolve => window.setTimeout(resolve, 2500));
+          if (controller.signal.aborted) return;
+          if (Date.now() >= expiresAt) break;
+          session.polling = true;
+          const result = await post(`${ENDPOINTS.biliQr}/poll`, {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ qrcode_key: qr.qrcode_key }),
+          });
+          session.polling = false;
+          if (controller.signal.aborted) return;
+          const outcome = result?.ok === true ? result.status : null;
+          if (session.stopping && ["pending", "scanned", "expired"].includes(outcome)) {
+            return stopBiliQrLogin("已停止扫码，本次未保存登录凭据。");
+          }
+          if (outcome === "expired") break;
+          if (outcome === "pending") continue;
+          if (outcome === "scanned") {
+            status.textContent = "已扫码，请在手机上确认登录。";
+            continue;
+          }
+          if (outcome === "logged_in" || outcome === "saved_unverified") {
+            if (!settingsDirtyFields.has("biliCookie")) {
+              setCookieOverrideInput("biliCookie", true, " B 站");
+            }
+            stopBiliQrLogin(outcome === "logged_in"
+              ? "B 站登录已保存。"
+              : "B 站登录凭据已保存，但暂时无法验证，请检查接入状态。");
+          } else if (outcome === "not_saved") {
+            stopBiliQrLogin("手机已确认，但本次未保存登录凭据，请重试。");
+          } else {
+            stopBiliQrLogin("无法确认是否已保存 B 站登录，请先检查接入状态。");
+          }
+          refreshBiliQrCredentialStatus();
+          return;
+        }
+        stopBiliQrLogin("二维码已过期，请重新扫码。");
+      } catch {
+        if (controller.signal.aborted) return;
+        if (session.polling) {
+          session.polling = false;
+          stopBiliQrLogin("无法确认是否已保存 B 站登录，请先检查接入状态。");
+          refreshBiliQrCredentialStatus();
+        } else {
+          stopBiliQrLogin("扫码登录失败，请稍后重试。");
+        }
+      }
+    }
+
+    function refreshBiliQrCredentialStatus() {
+      void renderSourceCredentials(["bilibili"]);
+      void renderSourcesStatus();
+      void refreshInitStatus();
+    }
+
+    safeBind("#biliAuth", "change", syncBiliAuthFields);
+    safeBind("#biliQrLoginBtn", "click", startBiliQrLogin);
+    safeBind("#biliQrCancelBtn", "click", () => stopBiliQrLogin("已停止扫码。"));
+    window.addEventListener("pagehide", () => stopBiliQrLogin());
+
     function syncBilibiliDateFields() {
       const preset = getInput("biliDatePreset");
       const mode = getInput("biliDateMode");
@@ -13211,7 +13494,7 @@ ${cardFeedbackBarHtml()}`;
       });
       if (getInput("embeddingApiKey")) embedding.api_key = getInput("embeddingApiKey");
       if (getInput("embeddingBaseUrl")) embedding.base_url = getInput("embeddingBaseUrl");
-      const cookie = getInput("biliCookie");
+      const cookie = getInput("biliAuth") === "cookie" ? getInput("biliCookie") : "";
       const douyinCookie = getInput("douyinCookie");
       const tiktokCookie = getInput("tiktokCookie");
       const twitterCookie = getInput("twitterCookie");
@@ -13960,6 +14243,7 @@ ${cardFeedbackBarHtml()}`;
     });
 
     function setActiveSettingsPanel(panelName = "models") {
+      if (panelName !== "sources") stopBiliQrLogin();
       const tabs = [...document.querySelectorAll("[data-settings-tab]")];
       tabs.forEach((tab) => {
         const isActive = tab.dataset.settingsTab === panelName;
@@ -14467,6 +14751,16 @@ ${cardFeedbackBarHtml()}`;
       state.agentChat.approvalsOpen = false;
       renderChatApprovalsPanelVisibility();
     });
+    safeBind("#chatLog", "submit", (event) => {
+      if (!(event.target instanceof HTMLFormElement) || !event.target.matches("[data-research-guide]")) return;
+      event.preventDefault();
+      const text = globalThis.OpenBiliClawAgentChat?.researchPrompt(event.target);
+      const input = $("#chatInput");
+      if (!text || !input) return;
+      const staged = text.replace(/\n+/g, " ");
+      input.value = input.value.trim() ? input.value + " " + staged : staged;
+      input.focus();
+    });
     safeBind("#chatForm", "submit", (event) => { event.preventDefault(); if (chatPersonaIsSaving()) return; const input = $("#chatInput"); const text = input?.value?.trim() || ""; if (!text) return; input.value = ""; sendChat(text); });
     safeBind("#messageChatBackBtn", "click", returnToMessages);
     safeBind("#messageChatForm", "submit", (event) => {
@@ -14492,7 +14786,19 @@ ${cardFeedbackBarHtml()}`;
     safeBind("[data-close-llm-instance-dialog]", "click", closeLlmInstanceDialog);
     safeBind("#saveLlmInstance", "click", saveLlmInstanceDraft);
     safeBind("#embeddingProvider", "change", syncEmbeddingFields);
-    safeBind("#llmInstanceProviderType", "change", applyLlmProviderDefaults);
+    safeBind("#llmInstancePreset", "change", applyLlmInstancePreset);
+    safeBind("#llmInstanceProviderType", "change", () => {
+      if (getInput("llmInstancePreset")) {
+        setSelect("llmInstancePreset", "");
+        $("#llmInstanceBaseUrl").readOnly = false;
+        setInput("llmInstanceApiKey", "");
+        setInput("llmInstanceBaseUrl", "");
+        setInput("llmInstanceModel", "");
+        setInput("llmInstanceId", "");
+        setInput("llmInstanceName", "");
+      }
+      applyLlmProviderDefaults();
+    });
     safeBind("#refreshLlmInstanceModels", "click", () => { void discoverLlmInstanceModels(); });
     safeBind("#llmInstanceBaseUrl", "input", resetLlmModelDiscovery);
     safeBind("#llmInstanceApiKey", "input", resetLlmModelDiscovery);
@@ -14619,6 +14925,11 @@ ${cardFeedbackBarHtml()}`;
       scheduleBackendHydration();
     }
 
+    // QR confirmation writes the credential immediately. Don't race it with a form save.
+    function canSaveSettings() {
+      return !settingsSaveInFlight && !state.biliQrSession && settingsDirtyFields.size > 0;
+    }
+
     function renderSettingsDirty() {
       const bar = $("#settingsSaveBar");
       const msg = $("#settingsSaveMsg");
@@ -14646,7 +14957,8 @@ ${cardFeedbackBarHtml()}`;
           : (messages[phase] || messages.idle);
       }
       if (discard) discard.disabled = settingsSaveInFlight || count === 0;
-      if (save) save.disabled = settingsSaveInFlight || count === 0;
+      if (save) save.disabled = !canSaveSettings();
+      $("#biliQrLoginBtn").disabled = Boolean(state.biliQrSession) || settingsSaveInFlight || settingsPendingApplyRevision > 0;
     }
 
     function applyConfigApplyStatus(snapshot, { source = "status" } = {}) {
@@ -14837,7 +15149,7 @@ ${cardFeedbackBarHtml()}`;
     safeBind("#settingsForm", "submit", async (event) => {
       event.preventDefault();
       const submitBtn = $("#settingsSaveBtn");
-      if (settingsSaveInFlight || settingsDirtyFields.size === 0) {
+      if (!canSaveSettings()) {
         renderSettingsDirty();
         return;
       }

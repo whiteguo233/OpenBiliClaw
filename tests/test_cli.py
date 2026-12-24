@@ -10192,7 +10192,7 @@ class TestInitSignalsAreDeduplicable:
 
     历史事件一直是入库的（stage 1 结尾 propagate_events），但收藏事件既不带 bvid
     也不带 url——没有身份就进不了 seen_items，用户明确收藏过的视频照样能被推荐。
-    历史事件也缺完播元数据，于是每条观看在账本里都是"满意度未知"。
+    历史播放位置不能当成真实的观看时长。
     """
 
     @staticmethod
@@ -10207,15 +10207,15 @@ class TestInitSignalsAreDeduplicable:
             "tag_name": "科技",
         }
 
-    def test_history_events_carry_watch_metrics(self) -> None:
-        """完播信息决定 classify_event_satisfaction 怎么读这条事件。"""
+    def test_history_position_is_not_watch_time(self) -> None:
         from openbiliclaw.cli import _history_item_to_event
 
         event = _history_item_to_event(self._history_item(progress=180))
         metadata = event["metadata"]
 
         assert metadata["content_id"] == "BV1"
-        assert metadata["watch_seconds"] == 180
+        assert metadata["playback_position_seconds"] == 180
+        assert "watch_seconds" not in metadata
         assert metadata["video_duration_seconds"] == 200
         assert metadata["category"] == "科技"
 

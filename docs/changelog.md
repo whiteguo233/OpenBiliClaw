@@ -2,7 +2,7 @@
 
 > 按里程碑记录各阶段交付内容。每次分支合回 main 时追加条目。
 
-## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
+## v0.3.242：B 站清单与推荐历史反馈（2026-12-20）
 
 - **待发布修复（全项目代码审计 P0/P1 与结构治理）**：系统性修复后端、前端、浏览器扩展及构建运维链路上的高危安全、并发事务、状态持久化与协议边界问题，并同步更新全部受影响模块文档与 8 套专项回归测试：
   - **API、安全、TLS 代理与 Web（`api/`、`tls_proxy.py`、`auth_core.py`、`logging_setup.py`、`web/`）**：`tls_proxy` 剥离并重写客户端伪造转发头、校验 SAN `Host`、握手工作线程超时防慢速 DoS、64 MiB 请求体上限、修复 FD 泄漏与 WS 缓冲排空，并在 `trusted_proxies` 下保留经校验的原始 `Origin`，所有未完整消费请求体即提前返回的分支统一 `Connection: close` 并关闭连接以彻底阻断 HTTP/1.1 Keep-Alive 失步与 Request Smuggling；`/api/image-proxy` 双路径强制光栅白名单与 `CSP: sandbox` + `nosniff`；新增共享 `url-sanitizer.js` 全端拦截 `javascript:`/`data:` 并修复 `agent-chat.js` XSS 与前端鉴权/重连；`PUT /api/config` 在 `base_url` 变更时清旧 `api_key`、锁保护防 TOCTOU 并禁止远程修改 `*_env`/高危系统路径；`DELETE /api/bilibili/auth/session` 遵守 `OPENBILICLAW_CONFIG` 并加双锁同步清配置与凭据；收紧 WS Cookie CSWSH、`Origin: null`、QR poll CSRF、迁移端点 `trust_loopback` 与 `safari-web-extension://` 支持；日志清理仅删常规 `*.log*`；7 处 `on_event` 迁至 `lifespan`，高耗操作切入 `to_thread`。
@@ -14,16 +14,76 @@
   - **多源接入、B 站与打包运维（`sources/`、`bilibili/`、`packaging/`、`Dockerfile`、`docker-compose*.yml`、`scripts/install.ps1`、`cmd/openbiliclaw-tailnet/`）**：`llm_extractor` 严格过滤非 `http(s)` URL；`link_ingest`/`web_public` 接入 `SafeWebTransport` DNS pinning 逐跳防 SSRF，并支持防 zip-bomb 受控流式 `gzip`/`deflate` 解压（拒绝未知压缩编码）以兼容强制 gzip 公网 CDN；`reddit_tasks` 移除进程内 `CliRunner` 改用受超时约束的隔离 `rdt` 子进程；统一 `SecretJsonStore`（`0o600` 原子写入）与 `ensure_schema_once` 清除 `executescript()` 残留；修复 B 站 API 限频/WBI 签名/搜索退避/游标防死循环与各源任务租约回收及 `claim_token` 校验；容器切非 root、本机端口绑定、Windows 安装脚本与打包入口清理逻辑加固、Tailnet 服务补齐关闭超时。
   - **浏览器扩展（`extension/`）**：修复 native-save 运行时、MV3 Service Worker 休眠/alarm 与互斥锁、Safari manifest 与页面注入、多平台任务分发器（B 站/抖音/小红书/YouTube/知乎/X/Reddit/TikTok/V2EX/微博/Linux.do/Instagram）、响应嗅探桥接与 Popup 鉴权/流/同步缺陷，并补齐 Chrome/Firefox/Safari 资源构建与校验回归。
 
-- **蓝鱼实验室（待发布）**：手动预览无需等待补池，单次请求不能越过已保存的只预览设置。账号和计划在发送前复核，跨进程互斥，发送先记账、丢回执不重发。修正通知误转公开回复和面板刷新丢结果。[行为与验证范围](modules/fish.md)
+- **推荐日期偏好与时效审计（待发布）**：`PublicationDatePreference` 传入 `datetime` 边界时先归一化为 `date`，避免与 `date` / ISO 日期混用比较抛 `TypeError`；`PoolCurator.build_temporal_ranking_shadow_audit()` 按发布日期 `score_multiplier` 缩放 `temporal_bonus` 计算无加成反事实基线，并按有效加成判定 `bonus_eligible`。见 [#378](https://github.com/whiteguo233/OpenBiliClaw/pull/378)（感谢 @TheCaptainUniverse）。
 
+- **推荐历史**：桌面和移动 Web、扩展弹窗支持给已点开的原推荐补点「喜欢」；仅记录本地推荐反馈，不会调用来源平台的点赞功能。
+
+- **B 站网页推荐入口**：扩展「设置 → 通用」可选择在 B 站首页和视频页显示 OpenBiliClaw 入口，点击后在新标签页打开已配置的 OpenBiliClaw Web。默认关闭，不改 B 站信息流，不新增权限。见 [#59](https://github.com/whiteguo233/OpenBiliClaw/issues/59)。
+
+- **B 站清单**：桌面 / 移动 Web 内容库可手动核对选中的 B 站收藏夹及稍后再看，逐条同步或批量补齐一侧；需确认目标，不完整时保留旧快照，不自动传播删除。已有收藏参与画像的链路保持不变。见 [#144](https://github.com/whiteguo233/OpenBiliClaw/issues/144)。
+
+- **本地画像重算**：`rebuild-profile` 默认只预检本地事件范围和调用量，显式 `--apply` 才运行模型。历史兴趣沿用初始化归档策略；保留不能可靠追溯的旧偏好、用户修正与原始证据。先生成两层结果再备份和写入，写入异常或进程中断后恢复旧文件；独立标记画像规则版本，旧版本只提示不自动更新。见 [#376](https://github.com/whiteguo233/OpenBiliClaw/issues/376)。
+
+- **Firefox 插件**：修复本机后端 HTTP 探活成功、实时连接却被 Firefox 升级到 WSS 而失败的问题。明文连接仅允许默认回环主机，非回环地址继续使用 HTTPS/WSS；账号授权及增量默认开关不变。见 [#295](https://github.com/whiteguo233/OpenBiliClaw/issues/295)。
+
+- **聊天深度研究**：研究回复直接显示来源卡片，并可在当前对话明确下一轮的范围。模型排队或综合超时会保留已读材料和缺口，停止等待，不触发偏好学习。修复「只读指定链接，不要上网补搜」被误判为仅查本地。收紧收藏与稍后再看的检索范围，修复按序摘录 README 和代码围栏中的引用；GitHub 单仓库检索不再因禁止补搜改查本地，也不会额外打开第二个仓库。点名公开平台后的禁止补搜仍允许原词查询；单帖必须实际读取正文并校验来源，明确要求一条作者示例时可直接引用实际正文，避免模型改写失真；没有命中时区分空结果、覆盖有限和检索失败。
+
+- **B 站相关推荐**：在现有一个创作者种子槽轮换特别关注分组候选，不写历史关注记录；普通候选优先采用有近期 B 站行为证据的创作者，不修改画像顺序。
+
+- **桌面 Web** 在「设置 → 平台源 → Bilibili」选择二维码后，可直接用哔哩哔哩 App 扫码登录主账号。已登录时先提示换号对推荐的影响，确认后再生成二维码。登录凭据单独保存，不提交其他设置。区分未写入、已保存但暂未验证和已验证；停止扫码不误报撤销已发出的请求。
+
+- **画像时间戳**：偏好分析与觉察提示词统一显示 UTC ISO 动作时间（包括数字字符串），不把坏值、未来时间或内容发布时间当成动作时刻；账本不变。见 [#368](https://github.com/whiteguo233/OpenBiliClaw/issues/368)。
+
+- **首次画像**：按来源动作时间隔离近 90 天的观察证据；旧收藏、聚合库存和不明日期不会作为「近期观察」写入。旧数据仍供长期偏好和洞察，不改已有画像。
+
+- **发现补货**：知乎和 Reddit 先占浏览器执行槽、再领取租约；只读结果在临时失败后可重放，插件升级时已暂存的结果仍可完成。知乎、Reddit、GitHub、Bangumi、V2EX 和微博逐分支提交已取得的候选；B 站补货不再等待其它慢来源。
+
+- **对话结算**：明确 HTTP 提交返回的结算任务类型，兼容 MyPy 2.5；暂停、等待超时与后台任务保留行为不变。
+
+- **Windows 本机转写**：启动 FFmpeg 和 Whisper 时不再弹出命令行窗口。
+
+- **B 站历史导入**：修复拖到片尾就被当作完播的问题。仅有播放位置的记录按普通浏览抽样，偏好分析（含压缩重试）与觉察也不再把旧快照中的进度当成观看时长。见 [#370](https://github.com/whiteguo233/OpenBiliClaw/issues/370)。
+
+- **B 站关注来源**：已拉取的关注记录保留可识别的特别关注标记；缺失不猜测。不修改分页预算或推荐权重。
+
+- **B 站账号同步**：关注列表按每页 50 条翻页，恢复最多同步 500 个关注，避免只取到前 50 个；后续页暂时失败时不会抹掉已同步记录。见 [#374](https://github.com/whiteguo233/OpenBiliClaw/pull/374)。
+
+- **蓝鱼实验室**：手动预览无需等待补池，单次请求不能越过已保存的只预览设置。账号和计划在发送前复核，跨进程互斥，发送先记账、丢回执不重发。修正通知误转公开回复和面板刷新丢结果。[行为与验证范围](modules/fish.md)
+
+
+## v0.3.241：恢复内置硅基流动免费模型（2026-11-25）
 
 - 新增（issue #366）：OpenCode Go 订阅网关 provider（`provider_type="opencode_go"`）。OpenCode Go 对 chat 请求强制要求稳定 `x-opencode-session` 头（缺失直接 HTTP 400），并希望客户端用自己的 User-Agent；`OpenCodeGoProvider` 在 OpenAI 兼容 adapter 上自动补两者，session id 由 endpoint + model 确定性派生、进程重启不变，默认端点 `https://opencode.ai/inference/go/openai/v1`、默认模型 `kimi-k3`。桌面 Web、扩展 popup、首次运行向导、CLI 与 agent bootstrap 均提供该选项（移动 Web 没有 provider 选择器，按已配置的实例链继承）；不发送 `reasoning_effort`，不接入模型发现（Go 的模型目录不在 OpenAI 兼容 base_url 下），embedding / decision 仍走独立配置。
+
+- MiniMax 直连与 OpenRouter 在服务端提供时列出 M4；工具调用后保留推理历史，包括流式返回的结构化块，不作为正文展示。
 
 - 文档：README 中英文、项目主页与 GitHub About 统一改为「全网内容推荐 Personal Agent」定位（平台的推荐替平台工作，OpenBiliClaw 替你工作）；README 讨论帖徽章改指向仍可访问的 Linux.do 主帖。README 首屏先讲定位，DSH 公告、国内源和交流群挪到「快速开始」之后；README 与主页新增选型问答（主页带 FAQPage 结构化数据），新增 `docs/llms.txt`，修正主页残留的旧定位文案、旧版本号与 sitemap 日期。主页默认显示中文、英文版改用 `?lang=en`（hreflang 与 sitemap 同步），不再按浏览器语言自动切换，避免搜索引擎只收录英文；主页新增对比表与两条问答，安装区改为和 README 一致的四步；`docs/faq.md` 里过时的 macOS「未公证」说明已更正。主页 15 张平台卡片改成普通用户能看懂的说法：每张只讲能看到什么、要不要登录，技术细节留在模块文档。社交预览图（`docs/images/social-preview-{zh,en}.png`）换成新定位标题加真实推荐页截图。
 - 文档：`AGENTS.md` 新增「Agent skills」配置段（本地 markdown issue tracker、triage 标签、domain 文档约定），细节在 `docs/agents/`；`CLAUDE.md` 指回该段。
 
 - 待发布修复：image-service 不再把 8421 当硬性要求。端口被其它本地监听器占用时，子进程在 `preferred..preferred+15` 内顺延绑定，并把实际端口原子写入 handoff 文件；`openbiliclaw start` 与桌面打包入口都按发布端口拼 `OPENBILICLAW_IMAGE_SERVICE_URL`（读不到时打印告警后才会退回配置端口）。修复 Windows 上一台机器 8421 被 PowerShell 控制面稳定占用后，封面图长期 404、而 `logs/child-image-service.log` 只有 2392 条 bind traceback 的静默失败。父侧接线收敛到 `image_service_port.py`，两个启动入口共用，结构守卫测试防止再次写死。
 - 待发布修复：`OPENBILICLAW_IMAGE_SERVICE_PORT` 与 `..._PORT_FILE` 同时存在时不再让 `load_config()` 抛 `TypeError`。通用 `OPENBILICLAW_SECTION_KEY` 覆盖会把两者都拆成 `image/service/port[/file]`，先写入字符串、再往字符串里下钻，导致该进程之后每一次配置加载都失败（用户自己设过图片服务端口时，子进程 spawn 全部报错）。图片服务接线这四个变量改为整组跳过覆盖扫描；同时把「变量名撞上标量字段」从抛异常改成忽略覆盖。
+
+- 验收：模型调用清单同步到主线实际路由；保存文档校验对齐本地优先、自动同步默认关闭和七平台现状，不修改运行逻辑。
+- 「聊一聊」核对指定链接时，不再把“另一条只作背景，不要打开”误当成全面禁读；对引用错配、否定反转和版本、数值条件不符的回答提示证据缺口。[验证范围](verification/2026-12-14-chat-depth.md#指定结论与原文归属)
+- 「聊一聊」同轮重复检索 V2EX 时复用相同参数的成功结果，减少重复访问最新和热门列表。
+- 「聊一聊」从 GitHub 搜索结果优先读同名仓库，首批有缺口时限量递补。已限定链接时，“除此之外不要打开任何网页”不再误停指定原文的读取。
+- 修正「聊一聊」把“指定的 GitHub 链接”扩大为全站访问的问题。链接后无需加空格即可用中文标点继续提问。
+- 「聊一聊」指定原文已读、模型中断时，保留与提问中的阈值数字相同的简短原文摘录，与综合结论区分。
+- 「聊一聊」限定链接全部未读到正文时，完成允许的重试后直接说明缺口，不再等待模型空转。
+- 「聊一聊」研究可按原文游标继续核对后页，不重复请求同一份缓存原文。标明没读完的来源，指定的数值条件未在已读片段出现时不下结论。[回归验证](verification/2026-12-14-chat-depth.md#指定原文的有界续读)
+- 修正「聊一聊」把明确排除的平台当作唯一检索来源的问题。通用网页搜索不能保证排除范围时不再调用。[范围验证](verification/2026-12-14-chat-depth.md#明确排除在线平台)
+- 「聊一聊」指定链接第一次综合和漏引纠正都提供已读原文的 Markdown 引用格式。不代模型补链接，漏引仍不通过核对。
+- 「聊一聊」默认角色综合指定链接时，不再向模型介绍本轮不可用的工具与角色切换。原文分页、来源限制和引用核对不变。
+- 「聊一聊」区分单站深读和跨站核对。指定链接漏引时只纠正一次，原文已齐不再重复读取。补齐三语检索和资料提示。[回归与边界](verification/2026-12-14-chat-depth.md)
+- 「聊一聊」区分登录、访问受限、限流、接口失效与空结果；Reddit 原帖按身份引用。历史补查优先正文，简介与标题分开显示，重新打开其他收录也不会变成在线证据。[回归与待验项](verification/2026-12-13-chat-access.md)
+- 「聊一聊」支持保存完整字幕轨 TXT / SRT，B 站本机转写可按原时间接续。平台受限时可补查同平台历史正文，注明核实状态。[文件与渠道复验](verification/2026-12-12-chat-tracks.md)
+- 「聊一聊」可展开原帖和字幕、保存已读字幕或转写片段，补充微博长文、Bangumi 分集和 Instagram 话题检索。[真实请求验收](verification/2026-12-12-chat-documents.md)
+
+- 「聊一聊」按来源分批检索并轮流读原文，展示登录、冷却和范围限制。补齐 TikTok 简介、V2EX 可选匿名网络路由和办公显示器条件比较。[多场景验收](verification/2026-12-12-chat-channels.md)
+- 改进「聊一聊」跨平台研究。限定来源可延续到追问，比较时检查已读引用，选购按型号保留报价和证据。三端可直接展开资料清单。[验收记录](verification/2026-12-12-chat-research.md)
+- 修复选购问答仅凭视频预览给购买首选的问题。聊天按完整型号打开规格、实测与商品页，核对币种和预算，证据不足时列出候选和具体缺口。
+
+- 待发布：「聊一聊」可按主题检索收藏和本地素材、搜索已启用的平台并沿原引用阅读，支持翻页查全与原会话追问。明确要求列全时继续翻页，逐条阅读时按返回链接取材。三端显示检索进度，扩展离线时给出重连入口。[规格](plans/2026-12-03-chat-content-research-spec.md) · [15 个来源的实测结果](verification/2026-12-03-chat-content-research.md)。
 
 - 待发布修复：Claude 的默认模型统一为 `claude-sonnet-5-5`。`claude-sonnet-4-20250514`（Claude Sonnet 4）已于 2026-10-14 到达 EOL、请求直接报错，此前它同时是 `ClaudeProvider` 构造默认值、registry 空配置回退和桌面设置页默认值；浏览器扩展、CLI / agent 安装向导与 setup 向导此前停在 `claude-sonnet-4-6`。本次六处默认值一次对齐，同时把设置页 / 扩展提示文案与 `docs/modules/config.md` 的默认值同步，避免同一功能在不同端给出不同模型。价格从 $3/$15 降到 $2/$10 per 1M，静态价目表补齐 5.x 档位。[AWS Bedrock 模型生命周期：Sonnet 4 EOL](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-4.html)
 

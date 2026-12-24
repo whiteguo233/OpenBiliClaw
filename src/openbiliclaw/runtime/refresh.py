@@ -29,6 +29,7 @@ from openbiliclaw.runtime.image_cache import (
     select_prefetch_targets,
 )
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_BILIBILI as _KW_PLATFORM_BILIBILI
+from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
 from openbiliclaw.runtime.presence import (
     PresenceTracker,
     background_llm_work_allowed,
@@ -492,6 +493,7 @@ class ContinuousRefreshController:
     _refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
     _manual_refresh_state: str = "idle"
     _manual_refresh_message: str = ""
+    _linuxdo_discovery_issue: str = ""
     _manual_refresh_started_at: str = ""
     _manual_refresh_finished_at: str = ""
     _pending_replenishment_reasons: set[str] = field(default_factory=set, init=False)
@@ -854,6 +856,7 @@ class ContinuousRefreshController:
             "recent_pool_topics": self._list_state_value(state, "recent_pool_topics"),
             "manual_refresh_state": self._manual_refresh_state,
             "manual_refresh_message": self._manual_refresh_message,
+            "linuxdo_discovery_issue": self._linuxdo_discovery_issue,
             "discovery_failure_message": self._initial_discovery_failure_message(
                 pool_counts=pool_counts
             ),
@@ -2058,17 +2061,44 @@ class ContinuousRefreshController:
 
         async with self._candidate_supply_lock:
             await self.request_replenishment(reason=reason)
-            producer_results = await self._run_deficit_producers_once()
+
+            # Keep the two Bilibili paths ordered for the shared quota, but
+            # don't make that lane wait for a slow or unclaimed peer task.
+            async def bili_lane() -> tuple[dict[str, object], dict[str, object] | Exception]:
+                try:
+                    raw = await self._tick_bilibili_producer()
+                    fallback = (
+                        dict(raw)
+                        if isinstance(raw, Mapping)
+                        else {"source_family": "bilibili", "reason": "no_result"}
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Bilibili fallback candidate supply failed", exc_info=True)
+                    fallback = {"source_family": "bilibili", "reason": "error", "error": str(exc)}
+                try:
+                    return fallback, await self.refresh_if_needed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    return fallback, exc
+
+            # TaskGroup owns cancellation; no detached/duplicate wave on a
+            # failed or cancelled supply job. Each platform retains its lock.
+            async with asyncio.TaskGroup() as group:
+                peers = group.create_task(self._run_deficit_producers_once(include_bilibili=False))
+                bili = group.create_task(bili_lane())
+            producer_results = peers.result()
+            fallback_result, refresh_or_error = bili.result()
+            producer_results["bilibili"] = fallback_result
             producer_progress = sum(
                 _producer_supply_progress_count(result) for result in producer_results.values()
             )
-            try:
-                refresh_result = await self.refresh_if_needed()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
+            if isinstance(refresh_or_error, Exception):
+                exc = refresh_or_error
                 if producer_progress <= 0:
-                    raise
+                    raise exc
                 logger.warning(
                     "candidate supply Bilibili refresh failed after other sources "
                     "made progress: %s",
@@ -2080,6 +2110,9 @@ class ContinuousRefreshController:
                     "reason": "refresh_failed_after_producer_progress",
                     "refresh_error": str(exc),
                 }
+
+            else:
+                refresh_result = refresh_or_error
 
             raw_refresh_progress = refresh_result.get("supply_inserted_count", 0)
             if isinstance(raw_refresh_progress, int | float | str):
@@ -2097,7 +2130,9 @@ class ContinuousRefreshController:
                 "supply_productive": supply_progress > 0,
             }
 
-    async def _run_deficit_producers_once(self) -> dict[str, dict[str, object]]:
+    async def _run_deficit_producers_once(
+        self, *, include_bilibili: bool = True
+    ) -> dict[str, dict[str, object]]:
         """Wake all platform producers once and retain per-source diagnostics."""
 
         tickers = {
@@ -2117,6 +2152,8 @@ class ContinuousRefreshController:
             "instagram": self._tick_instagram_producer,
             "github": self._tick_github_producer,
         }
+        if not include_bilibili:
+            tickers.pop("bilibili")
         raw_results = await asyncio.gather(
             *(ticker() for ticker in tickers.values()),
             return_exceptions=True,
@@ -2945,6 +2982,8 @@ class ContinuousRefreshController:
             )
             if _call_accepts_limit(produce_fn):
                 kwargs: dict[str, object] = {"limit": limit}
+                if isinstance(producer, LinuxdoDiscoveryProducer):
+                    kwargs["on_site_status"] = self._observe_linuxdo_site
                 if force:
                     kwargs["force"] = True
                 if defer_evaluation:
@@ -3033,10 +3072,29 @@ class ContinuousRefreshController:
     async def _tick_linuxdo_producer(self) -> dict[str, object]:
         """Invoke Linux.do discovery when its source-family quota has a deficit."""
 
-        return await self._tick_platform_producer(
+        result = await self._tick_platform_producer(
             source_family="linuxdo",
             producer=self.linuxdo_producer,
         )
+        reason = result.get("reason")
+        if reason in ("disabled", "not_configured"):
+            await self._observe_linuxdo_site("")
+        elif not isinstance(self.linuxdo_producer, LinuxdoDiscoveryProducer):
+            # Legacy producers expose an aggregate outcome only.
+            if reason in ("verification_required", "blocked", "login_required"):
+                await self._observe_linuxdo_site(str(reason))
+            elif reason in ("ok", "empty") and result.get("response_observed") is True:
+                await self._observe_linuxdo_site("")
+        return result
+
+    async def _observe_linuxdo_site(self, issue: str) -> None:
+        if issue == self._linuxdo_discovery_issue:
+            return
+        self._linuxdo_discovery_issue = issue
+        with suppress(Exception):
+            await self._publish_event(
+                {"type": "linuxdo.discovery_status", "linuxdo_discovery_issue": issue}
+            )
 
     async def _tick_v2ex_producer(self) -> dict[str, object]:
         """Invoke V2EX discovery when its source-family quota has a deficit."""

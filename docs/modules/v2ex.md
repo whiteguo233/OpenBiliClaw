@@ -1,5 +1,7 @@
 # V2EX 来源模块
 
+聊天读取公开 Topic 原链接时，按 `/t/{id}` 调用既有 `get_topic`，按返回数据区分帖子正文和标题。
+
 ## 当前状态
 
 V2EX 已接入公开 discovery、可选 PAT、浏览器只读 bootstrap 和 guided init 主链：
@@ -7,6 +9,7 @@ V2EX 已接入公开 discovery、可选 PAT、浏览器只读 bootstrap 和 guid
 - 公开取数使用匿名 JSON API、JSON Feed 和 RSS/XML Feed；
 - 可选 PAT 使用 Bearer 认证访问 API 2.0，并可通过 `/member` 做 live probe；
 - `search`、`node`、`tab`、`hot`、`latest` 五个分支统一转换为 `DiscoveredContent`，进入共享 `discovery_candidates` / evaluator / admission；
+- 每个分支完成归一化和增强即提交首批候选，不等待后续分支。优先选择尚未在候选池或内容缓存出现的 Topic，最终去重、准入和通知仍由共享管线负责。整轮同一 Node 最多 3 条、同一作者最多 2 条、所有降权 Node 合计最多 2 条；按尚未完成的分支数预留名额，例如两个分支竞争同一 Node 时先分 2 + 1，未使用的名额在收尾时按分支轮转回补；
 - 桌面 Web、移动 Web 推荐卡和插件 popup 推荐卡都识别 `v2ex:<topic_id>` 与无封面文字卡；
 - 扩展任务支持 `public_topics`、`public_replies`、`favorite_topics`、`favorite_nodes` 四个只读 scope，结果通过 staged task-result 进入统一事件入口；
 - Reply 按 Topic 聚合后生成 `discussion_reply`，不作为独立推荐项；初始化事件会投影到 `v2ex_node_affinity`，Node producer 可用真实 Node 偏好补充召回；
@@ -20,6 +23,8 @@ V2EX 已接入公开 discovery、可选 PAT、浏览器只读 bootstrap 和 guid
 身份冲突卡片已在桌面设置页和插件 popup 提供交互式账号选择；选择新浏览器账号后必须重新执行完整 guided init。新账号事件先以 inactive 投影暂存，只有 Soul Profile 构建提交成功后才原子切换 active identity；旧账号事件、Node Affinity 和收藏快照继续按账号保留，不会混入当前画像。Node Affinity 已实现首版确定性意图折扣、180 天半衰期、收藏 Node 的衰减下限，以及投入阅读 Topic 的幂等计数。公开 discovery 不依赖登录态；PAT 与浏览器登录态保持为两条独立能力。
 
 官方协议依据：[V2EX API 2.0](https://global.v2ex.com/help/api) 和 [V2EX 官方 RSS / JSON Feed](https://blog.v2ex.com/rss/)。
+
+聊天搜索只覆盖最新和热门主题。搜索页无匹配不代表全站无匹配。可单独为聊天选择匿名网络连接，后台发现、账户验证与 PAT 连接保持原路由。
 
 ## 来源契约
 
@@ -94,6 +99,7 @@ enabled = false
 username = ""
 access_token = ""
 token_env = "OPENBILICLAW_V2EX_TOKEN"
+chat_use_network = false
 source_modes = ["search", "node", "tab", "hot", "latest"]
 tab_modes = ["tech", "creative", "qna"]
 node_allowlist = []
@@ -159,11 +165,12 @@ openbiliclaw init --yes-v2ex
 
 | API | 说明 |
 |---|---|
+| `V2EXClient.public_network_reader()` | 懒创建独立、无 PAT 的公开读取连接，按应用网络设置访问，父客户端关闭时一起释放。 |
 | `V2EXClient` | 只读 HTTP client，负责匿名 API / Feed / API 2.0、解码后响应上限、gzip 头归一、限流和错误归一化 |
 | `V2EXPage` | 统一的分页 / Feed 行容器 |
 | `V2EXAPIError` | `unauthorized`、`rate_limited`、`not_found`、`schema_changed` 等稳定错误 |
 | `v2ex_topic_to_content()` | 将 Topic 行映射到 `DiscoveredContent` |
-| `V2EXDiscoveryProducer` | 按来源开关、分支预算、节流和来源份额生产候选 |
+| `V2EXDiscoveryProducer` | 按来源开关、分支预算、节流和来源份额逐分支提交候选，整轮共享多样性上限 |
 | `V2EXTaskQueue` | 领取、合并、暂存和完成浏览器 bootstrap 任务 |
 | `V2EXFavoriteSnapshotStore` | 比较完整收藏快照并维护 crash-safe retraction / restore outbox |
 | `V2EXIdentityResolution` / `resolve_v2ex_identity_state()` | 无网络解析身份阶梯、冲突和私有 bootstrap 能力 |

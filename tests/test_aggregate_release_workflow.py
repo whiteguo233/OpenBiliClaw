@@ -379,3 +379,14 @@ def test_user_docs_explain_aggregate_release_entrypoint() -> None:
     assert "聚合" in docs["README.md"]
     assert "aggregate" in docs["README_EN.md"].lower()
     assert "Latest Release" in docs["docs/index.md"]
+
+
+def test_desktop_release_requires_native_intel_asset_before_promotion() -> None:
+    workflow = read_text(".github/workflows/release-desktop.yml")
+    assert '"arch":"x64","runner":"macos-15-intel","variant":"lean"' in workflow
+    assert "needs.macos.result == 'success'" in workflow
+    assert "needs.windows.result == 'success'" in workflow
+    assert "OpenBiliClaw-macos-${version}-x64.dmg" in workflow
+    assert workflow.index("Require the complete desktop asset matrix") < workflow.index(
+        "Publish GitHub pre-release"
+    )

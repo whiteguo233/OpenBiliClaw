@@ -933,3 +933,162 @@ test("executor aborts a stalled request with a structured timeout", async () => 
     globalThis.fetch = originalFetch;
   }
 });
+
+test("explicit browser verification is not an empty result or a retry", async () => {
+  const originalFetch = globalThis.fetch;
+  for (const status of [200, 403]) {
+    let requests = 0;
+    globalThis.fetch = (async () => {
+      requests += 1;
+      const response = new Response("not exposed", {
+        status,
+        headers: { "content-type": "text/html", "cf-mitigated": "challenge" },
+      });
+      response.text = async () => assert.fail("challenge body was read");
+      return response;
+    }) as typeof fetch;
+    try {
+      const result = await executeLinuxdoTask({
+        task_id: `verification-${status}`,
+        type: "search",
+        keywords: ["first", "second"],
+        request_interval_seconds: 0,
+      });
+      assert.equal(result.status, "failed");
+      assert.equal(result.error, "linuxdo_verification_required");
+      assert.equal(result.response_observed, false);
+      assert.deepEqual(result.items, []);
+      assert.equal(requests, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+test("verification during search keeps fetched topics without starting details", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    calls.push(url.pathname + url.search);
+    if (url.searchParams.get("q") === "first") {
+      return jsonResponse({ topics: [{ id: 91, title: "Already read" }] });
+    }
+    if (url.searchParams.get("q") === "second") {
+      return new Response("challenge", {
+        status: 403,
+        headers: { "cf-mitigated": "challenge" },
+      });
+    }
+    return jsonResponse({ id: 91, title: "No extra request should have run" });
+  }) as typeof fetch;
+  try {
+    const result = await executeLinuxdoTask({
+      task_id: "challenge-before-hydration",
+      type: "search",
+      keywords: ["first", "second", "third"],
+      max_items: 5,
+      max_pages: 1,
+      hydrate_topic_details: true,
+      request_interval_seconds: 0,
+    });
+    assert.equal(result.status, "degraded");
+    assert.equal(result.debug?.input_errors?.["search:second"], "linuxdo_verification_required");
+    assert.deepEqual(result.items.map((item) => item.topic_id), ["91"]);
+    assert.deepEqual(result.complete_scopes, []);
+    assert.deepEqual(calls, ["/search.json?q=first&page=0", "/search.json?q=second&page=0"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("verification during details preserves rows and stops all later details", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    calls.push(url.pathname);
+    if (url.pathname === "/search.json") {
+      return jsonResponse({
+        topics: [
+          { id: 91, title: "Enriched" },
+          { id: 92, title: "Challenge" },
+          { id: 93, title: "Keep without extra request" },
+        ],
+      });
+    }
+    if (url.pathname === "/t/92.json") {
+      return new Response("challenge", {
+        status: 403,
+        headers: { "cf-mitigated": "challenge" },
+      });
+    }
+    return jsonResponse({
+      id: 91,
+      title: "Enriched",
+      details: { created_by: { username: "owner" } },
+      views: 7,
+      like_count: 3,
+      reply_count: 2,
+    });
+  }) as typeof fetch;
+  try {
+    const result = await executeLinuxdoTask({
+      task_id: "challenge-during-hydration",
+      type: "search",
+      keywords: ["first"],
+      max_items: 3,
+      hydrate_topic_details: true,
+      request_interval_seconds: 0,
+    });
+    assert.equal(result.status, "degraded");
+    assert.equal(result.debug?.input_errors?.["detail:92"], "linuxdo_verification_required");
+    assert.deepEqual(result.items.map((item) => item.topic_id), ["91", "92", "93"]);
+    assert.equal(result.items[0]?.author, "owner");
+    assert.equal(result.items[2]?.author, undefined);
+    assert.deepEqual(result.complete_scopes, []);
+    assert.deepEqual(calls, ["/search.json", "/t/91.json", "/t/92.json"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("verification on a related seed skips later seeds and prior result details", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    calls.push(url.pathname);
+    if (url.pathname === "/t/42.json") return jsonResponse({ title: "Seed topic" });
+    if (url.pathname === "/topics/similar_to.json") {
+      return jsonResponse({ similar_topics: [{ id: 92, title: "Keep this related topic" }] });
+    }
+    if (url.pathname === "/t/43.json") {
+      return new Response("challenge", {
+        status: 403,
+        headers: { "cf-mitigated": "challenge" },
+      });
+    }
+    return jsonResponse({ id: 92, title: "No extra request should have run" });
+  }) as typeof fetch;
+  try {
+    const result = await executeLinuxdoTask({
+      task_id: "challenge-on-related-seed",
+      type: "related",
+      related_urls: ["https://linux.do/t/42", "https://linux.do/t/43", "https://linux.do/t/44"],
+      max_items: 5,
+      hydrate_topic_details: true,
+      request_interval_seconds: 0,
+    });
+    assert.equal(result.status, "degraded");
+    assert.equal(
+      result.debug?.input_errors?.["related:https://linux.do/t/43"],
+      "linuxdo_verification_required",
+    );
+    assert.deepEqual(result.items.map((item) => item.topic_id), ["92"]);
+    assert.deepEqual(result.complete_scopes, []);
+    assert.deepEqual(calls, ["/t/42.json", "/topics/similar_to.json", "/t/43.json"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

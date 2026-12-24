@@ -8,8 +8,8 @@ name: Release Desktop Installers
 # Scope note: the backend SOURCE stays source-only (`backend-v*` tags are git
 # markers, no Release) — only the desktop installer BINARIES ship here.
 #
-# Arch note: automatic releases build macOS arm64 + Windows x64.
-# Signed/notarized Intel x64 builds use the manual build-installers.yml workflow.
+# Automatic releases require both native macOS architectures and Windows.
+# Intel currently ships a lean package, with-embedding is arm64 only.
 on:
   workflow_dispatch:
     inputs:
@@ -30,15 +30,17 @@ env:
 
 jobs:
   macos:
-    name: macOS installer (.dmg, arm64, ${{ matrix.variant }})
-    runs-on: macos-15 # Apple Silicon
+    name: macOS installer (.dmg, ${{ matrix.arch }}, ${{ matrix.variant }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       # fail-fast off so a failing variant doesn't cancel the other.
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(inputs.embedding_backfill_tag && '["with-embedding"]' || '["lean","with-embedding"]') }}
+        include: ${{ fromJSON(inputs.embedding_backfill_tag && '[{"arch":"arm64","runner":"macos-15","variant":"with-embedding"}]' || '[{"arch":"arm64","runner":"macos-15","variant":"lean"},{"arch":"arm64","runner":"macos-15","variant":"with-embedding"},{"arch":"x64","runner":"macos-15-intel","variant":"lean"}]') }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.embedding_backfill_tag || github.ref }}
 
       - name: Prepare Developer ID signing and notarization
         uses: ./.github/actions/macos-signing
@@ -119,7 +121,20 @@ jobs:
         run: |
           flags=""
           [ "${{ matrix.variant }}" = "with-embedding" ] && flags="--bundle-embedding"
-          python packaging/build.py --clean $flags --archive-version "${{ steps.ver.outputs.version }}-arm64"
+          python packaging/build.py --clean $flags --archive-version "${{ steps.ver.outputs.version }}-${{ matrix.arch }}"
+
+      - name: Verify native architecture and record deployment targets
+        run: |
+          set -euo pipefail
+          expected="${{ matrix.arch }}"
+          if [[ "$expected" == x64 ]]; then expected=x86_64; fi
+          app=dist/OpenBiliClaw.app/Contents
+          for executable in "$app/MacOS/OpenBiliClaw" "$app/Resources/openbiliclaw-tailnet-helper" "$app/Resources/ollama"; do
+            test -x "$executable"
+            lipo -verify_arch "$expected" "$executable"
+            xcrun vtool -arch "$expected" -show-build "$executable"
+          done
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Info.plist"
 
       - name: Verify frozen macOS startup after signing
         shell: python
@@ -150,7 +165,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: openbiliclaw-macos-installer-arm64-${{ matrix.variant }}
+          name: openbiliclaw-macos-installer-${{ matrix.arch }}-${{ matrix.variant }}
           path: |
             dist/release/*.dmg
             dist/release/*.zip
@@ -160,7 +175,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: macos-notary-logs-${{ matrix.variant }}
+          name: macos-notary-logs-${{ matrix.arch }}-${{ matrix.variant }}
           path: dist/notary-logs/
           if-no-files-found: ignore
 
@@ -353,14 +368,14 @@ jobs:
     name: Publish desktop pre-release
     runs-on: ubuntu-latest
     needs: [macos, windows]
-    # always() so a single failed build leg still ships the other installer
-    # rather than blocking the whole release.
-    if: ${{ always() }}
+    # Require every normal release leg; backfill intentionally skips Windows.
+    if: ${{ always() && needs.macos.result == 'success' && (inputs.embedding_backfill_tag || needs.windows.result == 'success') }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: ${{ inputs.embedding_backfill_tag || github.ref }}
 
       - name: Verify free runtime for Core promotion
         uses: ./.github/actions/verify-free-runtime
@@ -374,6 +389,20 @@ jobs:
 
       - name: List downloaded installers
         run: ls -lhR release-artifacts || true
+
+      - name: Require the complete desktop asset matrix
+        if: ${{ !inputs.embedding_backfill_tag }}
+        run: |
+          set -euo pipefail
+          version="${DESKTOP_RELEASE_TAG#desktop-}"
+          for name in \
+            "OpenBiliClaw-macos-${version}-arm64.dmg" \
+            "OpenBiliClaw-macos-${version}-arm64-with-embedding.dmg" \
+            "OpenBiliClaw-macos-${version}-x64.dmg" \
+            "OpenBiliClaw-windows-${version#v}-Setup.exe" \
+            "OpenBiliClaw-windows-${version#v}-with-embedding-Setup.exe"; do
+            test -s "release-artifacts/$name" || { echo "Missing required desktop installer: $name"; exit 1; }
+          done
 
       - name: Publish GitHub pre-release
         if: ${{ !inputs.embedding_backfill_tag }}
@@ -390,7 +419,7 @@ jobs:
           - **macOS**：退出旧版，打开 DMG，将 OpenBiliClaw 拖到 Applications 后启动，也可以用 Finder 拖到其他可写目录。升级时在原目录替换。无需解除隔离；首次打开可能显示正常的互联网下载确认。
           - **Windows**：在「选择目标位置」页选安装目录。升级默认沿用原目录；换盘请先卸载旧版，再选择新目录。SmartScreen 弹窗点「更多信息 → 仍要运行」。
 
-          自带本地 Ollama + `bge-m3` embedding，开箱即用，常驻 macOS 菜单栏 / Windows 系统托盘。数据在 `~/OpenBiliClaw`（macOS / Linux）/ `%USERPROFILE%\OpenBiliClaw`（Windows），升级 / 卸载不动它。Intel mac（x64）.dmg 未自动构建，需要时用手动的 build-installers.yml 产出后补挂。
+          自带本地 Ollama + `bge-m3` embedding，开箱即用，常驻 macOS 菜单栏 / Windows 系统托盘。数据在 `~/OpenBiliClaw`（macOS / Linux）/ `%USERPROFILE%\OpenBiliClaw`（Windows），升级 / 卸载不动它。Apple Silicon 请选择 arm64，Intel Mac 请选择 x64；Intel 默认提供轻量安装包。
           EOF
 
           ensure_release() {

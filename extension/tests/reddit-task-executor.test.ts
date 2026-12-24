@@ -336,7 +336,7 @@ test("executeRedditTask fails instead of hanging when Reddit JSON fetch times ou
     assert.notEqual(result, "timed-out");
     if (result !== "timed-out") {
       assert.equal(result.status, "failed");
-      assert.equal(result.error, "reddit_task_failed");
+      assert.equal(result.error, "reddit_request_timeout");
     }
   } finally {
     globalThis.fetch = originalFetch;
@@ -424,5 +424,50 @@ test("installRedditMessageListener responds after sending task result", async ()
     (globalThis as { chrome?: unknown }).chrome = originalChrome;
     globalThis.fetch = originalFetch;
     delete (globalThis as Record<string, unknown>).__OPENBILICLAW_REDDIT_TASK_LISTENER__;
+  }
+});
+
+test("executeRedditTask search distinguishes login, access, request and transport failures", async () => {
+  const originalFetch = globalThis.fetch;
+  const run = () => executeRedditTask({ task_id: "error-cases", type: "search", keywords: ["testing"] });
+  const cases: [number, string, string][] = [
+    [401, "Unauthorized", "login_required"],
+    [403, "403 Forbidden <a href='/login'>login</a>", "access_blocked"],
+    [429, "login required", "rate_limited"],
+    [503, "Unavailable", "upstream_unavailable"],
+    [200, "<html>login button</html>", "invalid_response"],
+    [200, '{"unexpected":true}', "invalid_response"],
+    [403, '{"message":"You must be logged in"}', "login_required"],
+    [403, "verify you are human", "verification_required"],
+  ];
+  try {
+    for (const [status, text, expected] of cases) {
+      globalThis.fetch = async () => new Response(text, { status });
+      const result = await run();
+      assert.equal(result.status, "failed", text);
+      assert.equal(result.error, "reddit_" + expected, text);
+      assert.equal(JSON.stringify(result).includes(text), false);
+    }
+    for (const [error, code] of [
+      [new DOMException("not public", "AbortError"), "request_timeout"],
+      [new TypeError("not public"), "network_error"],
+    ] as const) {
+      globalThis.fetch = async () => { throw error; };
+      const result = await run();
+      assert.equal(result.error, "reddit_" + code);
+      assert.ok(!JSON.stringify(result).includes("not public"));
+    }
+    globalThis.fetch = async () => {
+      const page = new Response("<html></html>", { status: 200 });
+      Object.defineProperty(page, "url", { value: "https://www.reddit.com/login/?next=not-public" });
+      return page;
+    };
+    const redirected = await run();
+    assert.equal(redirected.error, "reddit_login_required");
+    assert.ok(!JSON.stringify(redirected).includes("not-public"));
+    globalThis.fetch = async () => Response.json({ data: { children: [] } });
+    assert.equal((await run()).status, "empty");
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

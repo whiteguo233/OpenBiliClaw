@@ -1,5 +1,20 @@
 # B 站接入层
 
+## 关注列表来源元数据
+
+现有分页关注接口返回的明确特别关注标记（0/1）会保存在首次初始化或增量新增关注的事件中（`metadata.bilibili_special_follow`）；缺失或不可识别时保持未知。不改现有分页预算、排序、偏好权重或模型输入，不能保证包含预算之外的特别关注，也不会回填旧事件或把设为特别关注当作一次新关注。
+
+`refresh_special_follow_group(owner_mid=...)` 供 RelatedChain 查询公开文档未保证的 `/x/relation/tag?tagid=-10` 账号分组响应。贡献者在 [#374](https://github.com/whiteguo233/OpenBiliClaw/pull/374) 报告真实账号返回数组；此实现未用真实账号复验。只在同一客户端会话经前后账号校验、结构正确且遇到短页时缓存正向成员；最多 5 页、每 15 分钟最多查一轮、整轮 6 秒；重复、异常、风控、达到页数上限一律不生产提示；旧提示最多存活 20 分钟，刷新失败即丢弃。空分组不推断取消，不修改关注事件、画像和持久化账号状态。
+
+## 聊天内容研究（PR #150）
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 分集字幕 | `fetch_subtitle_track(url)` 读取原始起止时间和文字。`fetch_subtitle_text(url)` 保留文字接口。 |
+| 本机转写 | `transcribe_preview(bvid, cid, title, *, extended=False, start=0)` 仅在用户明确要求单个视频链接的字幕、转写或讲解且字幕不可读时尝试。预览最多 3 MiB、60 秒、45 秒超时。明确要求完整或接续时从开头最多取 128 MiB，从指定秒起解码最多 30 分钟，10 分钟超时。只有从头读完且覆盖已知时长才标整集，续写文件保留原视频时间。 |
+| 媒体边界 | 只读匿名可播分集，限 HTTPS bilivideo.com 子域，至多两次跳转且逐跳校验。FFmpeg 只处理临时本地文件，Whisper tiny 使用已有模型；Windows 后台任务不弹出命令行窗口。每进程一次一项，任务退出时清理。超时、缺组件、静音或起点超出可用媒体可能无结果，保留分集数据与缺口。 |
+| 聊天阅读视频分集 | `get_subtitle_tracks(bvid, cid)` 取得该分集的字幕轨；播放器与研究阅读复用同一入口，播放器明确要求登录时抛出 `SubtitleLoginRequiredError`。按分集优先尝试中文、同语种人工轨，最多依次尝试三轨。不可读时保留播放、点赞、收藏、评论等整部作品统计、分集时长及简介。 |
+
 扫码登录修复（2026-10-23）：`poll_qrcode()` 保留成功码 `0`，仅成功时返回本次响应的白名单 Cookie（内部字段 `cookie`，不返回前端）。主账号和大肥鱼扫码接口优先使用响应 Cookie，兼容旧 URL 参数回退；大肥鱼仍执行独立账号校验。网页、插件与移动端共用后端逻辑，CLI 登录路径未变。无配置、依赖或安装流程变更。
 
 > API 优先的 B 站数据访问层，包含 Cookie 认证、核心 API 封装和 agent-browser 浏览器集成。
@@ -40,6 +55,7 @@
 | 扩展搜索兜底任务桥 | ✅ | `BilibiliExtensionSearchProducer` 在 `search_cooldown_remaining()>0` 或 `search_dom_fallback_remaining()>0`、扩展 presence 在线、B 站池子低于 quota 时入队 `bili_tasks(type="search")`；扩展后台打开 `search.bilibili.com/all?keyword=...`，content script 抓渲染后的搜索卡片并 POST `/api/sources/bili/task-result`，后端写入 `discovery_candidates`，后续仍由统一 evaluator 判断是否入池 |
 | 近期供给 lane | ✅ | API 与扩展搜索都在既有请求/关键词预算内把每轮第 1 个 query 标为 `order="pubdate"`，最多取 5 条；它仍使用 `source_strategy="search"` / `bili-extension-search` 与同一 admission 规则，只用 `discovery_lane="recent"`、`source_context` 和 raw payload 保留可回放的检索来源。 |
 | 弹幕 fetch outcome | ✅ | `get_danmaku_texts_result()` 区分 `success`（可为空）、`no_data` 与 `transient_failure`；HTTP、XML、限速和网络异常保留原因并交给上层重试。HTTP 200 但根元素不是 B 站 `<i>`（包括 HTML challenge）不会伪装成成功空结果。`get_danmaku_texts()` 继续提供只返回文本列表的兼容包装 |
+| 初始化观看历史 | ✅ | 保留视频时长和播放位置。单凭跳转到片尾无法确认完播。 |
 | 账户侧同步来源 | ✅ | 已支持 history / favorites / following 三类长期信号，供后台低频同步使用；favorites 会按收藏夹分页补齐到预算上限；同步事件会带 `metadata.signal_strength` 供偏好分析区分证据强弱 |
 | 原生收藏 / 稍后再看写入 | ✅ | `BilibiliAPIClient` 新增认证 form POST、exact-title 收藏夹复用/创建、视频收藏和稍后再看写入；`BilibiliNativeSaveAdapter` 将 B 站 application code 归一化为 saved-sync 状态，并已由 `RuntimeContext` 注册到平台中立 `/api/saved/*`。UI 仍属后续任务；默认关闭自动同步，旧 B 站保存端点仍只写本地。 |
 | 分区 id 与视频标签 | ✅ | `get_video_info()` 从同一 `/x/web-interface/view` 响应补填 `tid` / `tid_v2`（零额外请求）；新增 `get_video_tags(bvid)` 走 `/x/tag/archive/tags` 取标签名（匿名可用，响应远轻于 `/x/web-interface/view/detail`）。**实测（2026-09-11，8 个分区各 1 个样本）**：`/view` 响应**不含 `tag` 数组**，`tname` / `tname_v2` **恒为空字符串** —— 因此该路径下 `VideoInfo.tags` 保持 `None`，标签名只能由 `get_video_tags()` 显式获取。 |
@@ -105,7 +121,7 @@ except BilibiliAuthExpiredError:
     # Cookie 已过期或未登录；重新登录 B 站，或保持浏览器扩展在线自动同步新 Cookie
     raise
 
-# 观看历史（cursor-based 分页）
+# 观看历史（cursor-based 分页）。progress 是最后播放位置（秒），跳转也会改变它。
 history = await client.get_user_history(max_items=200)
 all_history = await client.get_user_history(max_items=0)  # 拉取全部可用历史
 
@@ -211,7 +227,7 @@ BILI_EXTENSION_E2E=1 .venv/bin/pytest tests/test_bili_extension_browser_e2e.py -
 | `VideoInfo` | 视频详情（标题、UP主、播放/点赞/收藏数等） |
 | `FavoriteFolder` | 收藏夹元数据（media_id, title, media_count） |
 | `FavoriteFolderWithItems` | 收藏夹 + 内容列表 + truncated 标记 |
-| `FollowingUser` | 关注用户（mid, uname, sign, mtime）；`mtime` 是 `/x/relation/followings` 返回的关注时间（epoch 秒），缺省为 0 表示上游没给——不拿抓取时刻顶替，否则一次同步会把整份关注列表写成同一秒 |
+| `FollowingUser` | 关注用户（mid, uname, sign, mtime, special）；`mtime` 是 `/x/relation/followings` 返回的关注时间（epoch 秒），缺省为 0 表示上游没给——不拿抓取时刻顶替，否则一次同步会把整份关注列表写成同一秒；special 是三态布尔字段，缺失为 None |
 | `CommentInfo` | 评论（mid, uname, message, like_count；`rpid` / `root` / `parent` 用于楼中楼回复，默认 0） |
 | `AuthStatus` | 认证状态（has_cookie, authenticated, username 等；`network_error=True` 表示校验死在传输层——代理 / 风控 / 超时——而非 Cookie 失效） |
 | `BilibiliAuthExpiredError` | 任意 `_get_json()` endpoint 返回 `-101` 时的专项异常，仍继承 `BilibiliAPIError` |
@@ -248,3 +264,13 @@ headed = false     # 调试时设为 true
 13. **收藏夹并发单飞范围**：每个 `BilibiliAPIClient` 按 exact title 持有实例内 `asyncio.Lock`；进入锁后重新查询再决定创建，只避免同一个 client 实例内的并发调用重复创建 `OpenBiliClaw`。不同 client（即使使用同一账号）、不同进程或 event loop 之间没有协调；不宣称 account/process 级全局单飞。
 14. **近期 lane 不扩张请求预算**：生产 composition 只把既有第 1 个 search query 改为 `pubdate` 并收窄到 5 条，不复制关键词、不新建 source strategy，也不提高候选 admission 配额；其 provenance 只用于回放与诊断，避免把“较新”误当成“更相关”。
 15. **跨进程冷却清除、并发锁与凭据安全**：`search_backoff.py` 通过 `cleared_at`/`generation` 使恢复探针清除动作跨进程传播、禁止过期冷却复活、采用单锁原子 CAS `try_consume_search_recovery_probe()` 且不永久缓存失败的 `None` 状态路径；`BilibiliAPIClient` 为限频与 WBI key 刷新增加 `asyncio.Lock`，保护 `resp.json()` 解析，为 `/x/player/wbi/v2` 补齐 WBI 签名，并使 `get_related_videos()`/`get_ranking()` 统一经限频与 `code` 校验；`AuthManager` 复用 `SecretJsonStore` 实现 `0o600` 原子落盘与损坏 JSON 安全回退；`BilibiliBrowser` 为 `communicate()` 补充超时与取消强杀清理。
+
+## B 站清单双向同步（#144）
+
+桌面 Web 与移动 Web 的「内容库 → B 站清单」需要手动读取收藏夹、选择清单、再更新快照。现有收藏夹读取增加 `get_favorites_page`，保留原有 `get_favorites` 行为；`get_watch_later_page` 复用 B 站 [稍后再看页面](https://www.bilibili.com/watchlater/) 的 GET 分页路径 `/x/v2/history/toview/web`，只读 `count/list`，剔除分组标记。匿名返回登录要求。已在真实登录账号验收桌面和手机 Web 的收藏夹及跨页稍后再看读取；对真实账户没有发出修改请求。
+
+最多选 5 个收藏夹，可另选稍后再看，每个列表最多 5 页 × 20 个条目，整轮最多 35 秒。只展示能确认 BV 号的视频；目录数量与实际行数不一致、上游丢字段、跨页重复、达到页数上限仍有更多数据等情况视为不完整。认证出错或整轮超时不发布；来源错误或不完整保留该清单旧快照，不用缺行推断删除。限流后本轮不再读后续清单。
+
+手动核对选中列表与本地对应类型的 B 站条目后，可以逐条添加或移除任一侧的成员关系（另一侧不受影响），也可先预览确切的 BV 号并批量补入一侧（每批最多 8 条、只加不删）。本地两种清单仍保持扁平；不会自动把选中的不同 B 站收藏夹串起来，无后台任务、无自动删除传播。界面展示每个清单前 100 条；无异常的截断只表明未展示后续条目，不用缺行推断删除。出站新增使用独立的最多 300 条单清单核对预算来证明缺项，跨过该上限不新增；更大的清单仍可操作在前 100 条中已重新证实存在的条目。异常、漂移或限流时保留原快照、不提供修改。每次操作须确认方向、目标列表和条目，并重新核对当前登录、需要的存在或缺项证据和原侧实际存在；站内写入复用现有收藏/稍后再看接口，失败或结果未知停止批次，不自动补发。已接受的站内操作需要刷新快照独立核对，不能把 HTTP 成功等同于快照已更新。
+
+B 站收藏参与画像的方式未变：初始化与用户主动开启的账号同步使用站内真实收藏、收藏时间及文件夹来源；清单浏览、复制到本地、稍后再看都不会另外合成画像行为。真实站内读已验收；新写入用真实 Web、FastAPI、SQLite 与上游接口夹具验收，未修改测试者的真实 B 站收藏。

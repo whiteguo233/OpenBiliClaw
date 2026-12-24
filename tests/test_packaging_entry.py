@@ -591,7 +591,12 @@ def test_main_source_selftest_does_not_migrate_ignored_project_data(
     )
     monkeypatch.setattr(entry, "_redirect_output_to_logfile", lambda _root: None)
     monkeypatch.setattr(entry, "_notify_starting", lambda: None)
-    monkeypatch.setattr(entry, "_copy_legacy_packaged_user_data", lambda *_args: None)
+    default_root = tmp_path / "default-profile"
+    legacy_root = tmp_path / "legacy-profile"
+    legacy_root.mkdir()
+    (legacy_root / "config.toml").write_bytes(b"private legacy credentials")
+    monkeypatch.setattr(entry, "_user_data_root", lambda: default_root)
+    monkeypatch.setattr(entry, "_legacy_packaged_user_data_root", lambda: legacy_root)
     monkeypatch.setattr(entry, "_inject_bundled_ollama_on_path", lambda _resources: False)
     monkeypatch.setattr(entry, "_seed_default_config", lambda *_args: False)
     monkeypatch.setattr(
@@ -1051,11 +1056,15 @@ def test_main_opens_setup_after_repairing_unloadable_config(
     assert (project_root / "config.toml.invalid").exists()
 
 
+@pytest.mark.parametrize("default_profile", [True, False])
 def test_main_disables_uvicorn_access_log_in_tray_mode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_profile: bool
 ) -> None:
     project_root = tmp_path / "userdata"
     project_root.mkdir()
+    monkeypatch.setattr(
+        entry, "_user_data_root", lambda: project_root if default_profile else tmp_path / "default"
+    )
     (project_root / "config.toml").write_text(
         '[api]\nhost = "127.0.0.1"\nport = 19091\n',
         encoding="utf-8",
@@ -1136,7 +1145,7 @@ def test_main_disables_uvicorn_access_log_in_tray_mode(
 
     assert seen["tray"] is True
     assert seen["access_log"] is False
-    assert len(migration_calls) == 1
+    assert len(migration_calls) == int(default_profile)
 
 
 def test_notify_starting_noop_when_not_frozen(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1292,18 +1301,16 @@ def test_view_runtime_logs_macos_opens_terminal_with_command(
     monkeypatch.setattr(
         entry.subprocess, "run", lambda cmd, *a, **k: (calls.append(cmd), _Result())[1]
     )
-    log = tmp_path / "logs" / "desktop.log"
+    log = tmp_path / "logs" / "profile '$()'" / "desktop.log"
     log.parent.mkdir(parents=True)
     log.write_text("hi", encoding="utf-8")
 
     entry._view_runtime_logs(log)
 
-    import shlex
-
-    helper = tmp_path / "logs" / "view-logs.command"
+    helper = log.parent / "view-logs.command"
     assert helper.exists()
     body = helper.read_text(encoding="utf-8")
-    assert f"tail -n 200 -f {shlex.quote(str(log))}" in body
+    assert entry.shlex.split(body.splitlines()[1]) == ["tail", "-n", "200", "-f", str(log)]
     # Launched as a document via `open -a Terminal` (no osascript / Apple Events).
     assert calls and calls[0][:3] == ["open", "-a", "Terminal"]
     assert calls[0][-1] == str(helper)
@@ -1469,3 +1476,103 @@ def test_acquire_installer_mutex_fails_open(monkeypatch: pytest.MonkeyPatch) -> 
 
 if __name__ == "__main__":  # pragma: no cover - convenience
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+def test_startup_failure_report_uses_active_profile_and_never_logs_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import errno
+
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
+    try:
+        raise OSError(errno.EADDRINUSE, "secret-token")
+    except OSError as exc:
+        entry._report_desktop_startup_failure(exc)
+    report = (tmp_path / "logs" / "crash.log").read_text(encoding="utf-8")
+    assert "startup_failed=OSError" in report
+    assert "API port already in use" in report
+    assert "secret-token" not in report
+    assert "test_startup_failure_report" in report
+    assert "API port already in use" in capsys.readouterr().err
+
+
+def test_start_packaged_tailnet_import_failure_does_not_block_desktop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(entry.sys.modules, "openbiliclaw.runtime.tailnet_supervisor", None)
+    runtime_config = SimpleNamespace(
+        tailnet=SimpleNamespace(enabled=True),
+        api=SimpleNamespace(auth=SimpleNamespace(enabled=True)),
+    )
+    assert entry._start_packaged_tailnet(runtime_config, "0.0.0.0", 8420) is None
+
+
+def test_crash_reports_preserve_multiple_failures(tmp_path: Path) -> None:
+    for stage in ("bind-api", "backend-child:image", "tray-api-server"):
+        try:
+            raise RuntimeError("private-key-should-not-be-logged")
+        except RuntimeError as exc:
+            entry._report_desktop_startup_failure(exc, project_root=tmp_path, stage=stage)
+    report = (tmp_path / "logs" / "crash.log").read_text()
+    assert report.count("startup_failed=RuntimeError") == 3
+    assert all(stage in report for stage in ("bind-api", "backend-child:image", "tray-api-server"))
+    assert "private-key-should-not-be-logged" not in report
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("secret"), SystemExit(1), None])
+def test_tray_reports_dead_backend_and_routes_to_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: BaseException | None
+) -> None:
+    from types import SimpleNamespace
+
+    opened = []
+    logs = []
+
+    class FakeServer:
+        should_exit = False
+        started = False
+
+        def run(self) -> None:
+            if failure is not None:
+                raise failure
+            self.should_exit = True  # Uvicorn lifespan failure
+
+    class FakeIcon:
+        def __init__(self, name, image, title, menu):
+            self.title = title
+            self.menu = menu
+
+        def run(self):
+            assert "后端已退出" in self.title
+            self.menu[0][1](None, None)
+
+    class InlineThread:
+        def __init__(self, *, target, **kwargs):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+        def join(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(entry.threading, "Thread", InlineThread)
+    monkeypatch.setattr(entry, "_tray_icon_image", lambda: None)
+    monkeypatch.setattr(entry, "_notify_startup_failed", lambda: None)
+    monkeypatch.setattr(entry, "_view_runtime_logs", lambda path: logs.append(path))
+    monkeypatch.setattr(entry.webbrowser, "open", lambda url: opened.append(url))
+    monkeypatch.setitem(
+        entry.sys.modules,
+        "pystray",
+        SimpleNamespace(
+            Menu=lambda *items: items,
+            MenuItem=lambda name, handler, **kwargs: (name, handler),
+            Icon=FakeIcon,
+        ),
+    )
+    entry._run_server_in_tray(FakeServer(), "127.0.0.1", 8420, tmp_path)
+    assert logs == [tmp_path / "logs" / "desktop.log"]
+    assert not opened
+    report = (tmp_path / "logs" / "crash.log").read_text()
+    assert "stage=tray-api-server" in report
+    assert "secret" not in report

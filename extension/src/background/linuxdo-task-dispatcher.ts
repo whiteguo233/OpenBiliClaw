@@ -272,6 +272,11 @@ export function shouldOpenLinuxdoTaskActive(task: LinuxdoTask): boolean {
 }
 
 let taskInFlight = false;
+// The backend may enqueue the next branch after persisting a terminal result
+// but before this worker receives its ACK. Don't drop that edge-triggered kick.
+let pollAfterCleanup = false;
+let deferredPoll: ReturnType<typeof setTimeout> | null = null;
+const MUTEX_RETRY_MS = [250, 1_000, 4_000];
 let taskTabId: number | null = null;
 let taskTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let messageRetryTimeoutId: ReturnType<typeof setTimeout> | null = null;
@@ -459,15 +464,22 @@ function cleanupTask(): void {
   contentScriptTabRestarts = 0;
   void clearPersistedTaskRunner();
   releaseDispatcherMutex("linuxdo");
+  if (pollAfterCleanup) {
+    pollAfterCleanup = false;
+    deferPoll(0, 0);
+  }
 }
 
 async function deliverTaskFinal(result: LinuxdoTaskResult): Promise<boolean> {
+  const owner = currentTask;
   pendingFinalResult = result;
   if (currentTask) {
     const deadlineAt = Date.now() + computeLinuxdoTaskTimeoutMs(currentTask);
     await persistTaskRunner(currentTask, taskTabId ?? -1, deadlineAt, result);
   }
   const delivery = await postTaskResult(result);
+  // A late reply to an overlapping submission cannot tear down a new runner.
+  if (owner !== currentTask) return delivery !== "retry";
   if (delivery === "acked" || delivery === "rejected") {
     cleanupTask();
     return true;
@@ -718,13 +730,32 @@ export async function handleLinuxdoTaskResult(
 let recoveryDeferred = false;
 const RECOVERY_MUTEX_MAX_WAIT_MS = 5_000;
 
-async function pollNextTask(): Promise<void> {
+function deferPoll(delayMs: number, attempt: number): void {
+  if (deferredPoll !== null) return;
+  deferredPoll = setTimeout(() => {
+    deferredPoll = null;
+    void pollNextTask(attempt);
+  }, delayMs);
+}
+
+async function pollNextTask(attempt = 0): Promise<void> {
   await ensureLinuxdoTaskRecovery();
-  if (recoveryDeferred || taskInFlight) return;
+  if (recoveryDeferred) return;
+  if (taskInFlight) {
+    pollAfterCleanup = true;
+    return;
+  }
   // Acquire before claiming from the backend. Otherwise another source can
   // own the shared task tab while this queue row is already leased, leaving it
   // invisible until stale-lease recovery.
-  if (!tryAcquireDispatcherMutex("linuxdo")) return;
+  if (!tryAcquireDispatcherMutex("linuxdo")) {
+    // Coalesce brief cross-platform collisions. The alarm remains the fallback
+    // for a long hold or a recycled worker; never claim without the mutex.
+    if (attempt < MUTEX_RETRY_MS.length) deferPoll(MUTEX_RETRY_MS[attempt], attempt + 1);
+    return;
+  }
+  if (deferredPoll !== null) clearTimeout(deferredPoll);
+  deferredPoll = null;
   const task = await fetchNextTask();
   if (!task) {
     // An invalid claimed payload may have installed a durable rejection
@@ -871,6 +902,9 @@ export function ensureLinuxdoTaskRecovery(options?: { maxWaitMs?: number }): Pro
 
 /** Test-only MV3 recycle seam: retain session metadata, discard memory state. */
 export function resetLinuxdoTaskRuntimeForTest(): void {
+  if (deferredPoll !== null) clearTimeout(deferredPoll);
+  deferredPoll = null;
+  pollAfterCleanup = false;
   if (taskTimeoutId !== null) clearTimeout(taskTimeoutId);
   if (messageRetryTimeoutId !== null) clearTimeout(messageRetryTimeoutId);
   taskTimeoutId = null;

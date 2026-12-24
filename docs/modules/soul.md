@@ -12,6 +12,18 @@
 | 重建锁、Speculator 冷却与 Confusion 回放 | `run_pending_rebuild_if_due()` 用 `try/finally` 保证取消或异常后重置 `_rebuild_running`；`InterestSpeculator` / `AvoidanceSpeculator` 在生成完成（含 0 候选通过质量门）后原子持久化 `last_generation_at`；`apply_confusion_freeze()` 接入 `_update_interest()`、`analyze_events()` 与旧反馈批；`ConfusionManager.resolve("real_interest")` 不再提前写 `replay_submitted_at`，改由 `begin_replay()` 在真正提交回放时落盘，`replay_held_updates()` 落盘后同步 `soul.json`。 |
 | 原子写入、历史上限、锁粒度与词表分桶 | `profile_renderer.py`、`consolidator.py`、`cognition_cycle.py`、`pipeline.py`、`engine.py` 统一改用 `memory.json_state` 唯一临时文件原子替换；`awareness.json`（≤500）、`insight.json`（≤300 保留已裁决）、`cognition_updates.json`（≤200，统一头插最新在前）与 `insight_candidates.json`（≤300）均设上限；`SocraticDialogue` 限制内存历史（单会话 ≤200 条、agent 会话缓存 ≤64 LRU）且 `respond_stream()` / `stream_agent_reply()` 不再跨 `yield` 持有 `_respond_lock`；`taxonomy._vocab_vectors` 按 `(model, dim)` 分桶缓存。 |
 
+「聊一聊」追问上一答第几条时，从同一会话最近一条助手回复的编号清单或带链接的项目符号列表解析原链接，交给当前工具范围复核。只用收藏时，逐字引用直接取自收藏记录。
+
+## 聊天内容研究（PR #150）
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 指定链接综合 | `SocraticDialogue.stream_agent_reply` 只为内置口味伙伴的限定链接聊天准备精简提示，保留共享对话规则、语气、表达风格及工作纪律；用户同名覆盖和其他角色保留完整提示。 |
+| 接续转写 | `SocraticDialogue.stream_agent_reply` 将“继续转写”“完整转写”解析至本会话连续的本机转写回复。要求上游用户只给一条链接，每次响应原链接都一致。起点来自最近一次覆盖范围。`original_user_message` 向研究工具提供解析后的指令，聊天历史仍保留真实输入。 |
+| 来源限制 | `SocraticDialogue.stream_agent_reply` 在抓取链接和载入笔记前确定 `SourceScope`，在同一会话仅从用户消息继承本地、平台或链接限制。指代式追问可沿用限制，换话题或明确放宽时重置。 |
+| 收藏限定与追问 | `SocraticDialogue.stream_agent_reply` 在明确限定本地收藏的研究中跳过链接摄取，按当前会话中的用户指代延续范围。 |
+| 选购追问 | 同一会话的连续选购追问可接续型号和预算。原文、报价和可核对的引用由当轮聊天工具重新获取。 |
+
 ## 免费模型初始画像完整性（2026-11-11，待发布）
 
 | 已实现功能 | 公共接口与行为 |
@@ -31,7 +43,7 @@ MBTI 和现实身份仍需相应自述，不能仅靠观看/收藏补造。免�
 | 已实现能力 | 公共接口与行为 |
 | --- | --- |
 | 请求大小预规划 | `PreferenceAnalyzer.analyze_events(..., event_chunk_size=N)` 把 N 作为事件数上限，再按现有完整 prompt 预算预拆成独立批次，有限并发执行；每个计划批次完成即报告进度，不再等整个 200 条父批次。 |
-| 初始化预算 | 新增 `PreferenceAnalyzer.planned_batch_count(events, *, event_chunk_size)`，由 `SoulEngine.preference_analysis_batch_count(...)` 暴露给共享初始化编排，采用相同过滤与空偏好种子计算请求批次。 |
+| 初始化预算 | 新增 `PreferenceAnalyzer.planned_batch_count(events, *, event_chunk_size, ground_init_awareness=False)`，由 `SoulEngine.preference_analysis_batch_count(...)` 暴露给共享初始化编排，采用相同过滤、近期证据隔离与空偏好种子计算请求批次。 |
 | 免费模型偏好提取 | 实际调用链包含免费实例时，偏好提取的输出预算最多 4096 token；未显式指定思考强度时关闭额外思考。既有字段校验、事实落地和全部输入事件仍保留。 |
 | 有界故障恢复 | 沿异常原因链识别免费 SDK 的 `REQUEST_TOO_LARGE` 并拆批；免费超时以及明确的上游传输断连（TLS peer closed / reset / aborted / unexpected EOF / broken pipe）只允许一层恢复，多事件顺序重试两半，单事件最多再试一次。持续故障仍失败，不无限重放，不将鉴权／配额／策略错误、证书验证失败、返回格式或模型错误当临时断连。自动单请求路径也采用同样规则。 |
 
@@ -127,18 +139,19 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | PreferenceAnalyzer | ✅ | LLM structured extraction + 合并 + 衰减；偏好分析 system prompt 注入 `CATEGORY_VOCAB`（静态常量、缓存安全），代码侧在 `(name, category)` 合并键生成前执行 `resolve_category()`：词表外 → embedding 最近邻（≥0.55）→「其他」，任何路径都不会把词表外一级分类写入 preference 层；v0.3.x `satisfaction_filter_enabled=True` 默认开启，构 prompt 前会丢掉 `quick_exit` 等被动 negative 事件，保留 positive + neutral + unknown / NULL；显式 `dislike` / `thumbs_down` 负反馈会保留为 disliked_topics / 风格避让证据；2026-11-04 起 prompt 不再把负向证据强制导向 `disliked_topics`（旧规则「只能用于 disliked_topics」已移除），改为描述证据粒度：「负向证据说明的是这一次，不是这个题材」，单条事件不许命名比它更宽的类别、标题恰好是类别词时仍只代表这一条内容，正负冲突时取更近的一次——是否升级成题材级避雷交给模型判断；偏好分析调用前有 prompt 预算保护，超长 chunk 会递归二分，单条超长事件会 compact，`n_keep >= n_ctx` / `context length` 等上下文错误会用更小 chunk 重试；chunked 分析遇到 LLM 拒答 / 非 JSON 时会对单条事件追加 title / URL / source-only 安全压缩重试，避免长网页 context 触发安全拒答后直接丢失该条画像信号；偏好归一化对 LLM 输出做 schema 校验（`_normalize_style` / `_normalize_context_dict` / `_finalize_taste`）——`preferred_duration`(short/medium/long) / `preferred_pace`(fast/moderate/slow) 越界重置为 ""、非数值口味字段与 `exploration_openness` 回落字段默认 0.5（合法字面 0 保留）、数值 clamp 到 [0,1]、context 占位符（unknown/none/n/a/未知）清空，任一字段被纠偏即打一行列出字段名的 WARNING（避免画像面板静默全 unknown/0%）|
 | Init 认知草稿落库（2026-07-26+） | ✅ | `analyze_events` 在偏好落盘后调 `_persist_init_cognition_drafts`，把 `_init_cognition_context` 的觉察/洞察经与常规认知**同一条 merge 路径**写入 `awareness.json` / `insight.json`（去重、生命周期、`user_verdict` 语义一致）。觉察挂本轮 init 记入事件账本的真实 event id（上限 `_INIT_DRAFT_EVIDENCE_CAP=300`）并标 `source_event_ids_approximate=True`——模型是按轮归属而非按条，不假装精确。洞察一律 `validated=False` / `user_verdict=""`（是待确认的假设，不是结论）。落库记 `init_cognition_persist` 台账；整段 best-effort，失败只 WARNING 不影响 init。**动机**：草稿此前只影响首份画像随即丢弃，加上 init 历史当时不入事件表，认知循环连重新提炼的素材都没有，导致全新装机后「待聊确认」是空的 |
 | 收藏作为独立行进画像（2026-07-26+） | ✅ | `build_initial_profile` 收到的 `combined_history` 里每条收藏各自成行（`event_type="favorite"`），不再塌成 `[收藏夹汇总]` 一行。`event_type` 承重：强信号权重 3.0 + 采样 40% 预留份额 + 语境渲染成「收藏了」；`_history_timestamp` 读 `fav_time` 让收藏参与时间分层。**动机**：旧实现里 `_favorites` 列表写入了却无人读取，`_summarize_history` 只取汇总句，于是用户主动收藏的内容在画像里一个标题都不可见 |
-| Init chunk cognition context | ✅ | 初始化偏好分片可顺带输出 `awareness_candidates` / `insight_candidates`；**多分片合并按轮转分配（2026-07-26+）**：分片是 `events[i:i+200]` 且拉取顺序最新在前，旧实现按分片顺序遍历、到 cap（觉察 12 / 洞察 8）即 `break`，结果最近的一两个分片吃光配额、更早时期一条都进不去（实测三时期各 200 事件：最早期觉察 0 条、洞察 0 条）。现改为**从时间两端交替**（最新、最早、次新、次早…）每轮各取一条、去重后进入下一轮——纯按分片顺序轮转在分片数量倾斜时仍然偏向最近（一次刷屏就能占掉大部分分片，真机实测洞察里的早期内容反而归零），两端交替保证最早的分片在预算内一定被访问到；产出少的分片自然退出后续轮次而不占用名额；cap 与去重语义不变（同场景修复后为每时期各 4 条）。与 `ProfileBuilder` 的历史抽样是同一类「先到先得＝最近独占」问题；`PreferenceAnalyzer` 去重合并为私有 `_init_cognition_context`，`SoulEngine` 只在紧接着的 `build_initial_profile()` 中作为 prompt 上下文消费，不写入长期 `preference.json`、`awareness.json` 或 `insight.json` |
+| Init chunk cognition context | ✅ | 初始化用来源动作时间（UTC）分开分析近 90 天与历史/未知/存量事件，避免无逐项证据的混合摘要进入近期观察。单条导入观看/收藏等按可信原始时间判断，关注等库存与聚合行不冒充近期动作。无法解析或转为 UTC 时越界的日期视为未知。只保留全部证据均明确近期的批次所产观察，模型日期不作凭据；观察日期取批次最新真实动作的 UTC 日期（近似，不是逐项证据）。历史与未知事件仍参与偏好和洞察生成，分片合并仍轮转去重、遵循原上限；不重写旧画像。 |
 | 初始化分片可观测性 | ✅ | `PreferenceAnalyzer` 为每个并发分片记录带序号的 started / done / failed / cancelled 生命周期和墙钟耗时；guided init 同时把严格递增的完成数回调给 CLI/API。日志只增强定位能力，不改变分片并发、失败传播、超时取消或偏好合并语义 |
 | filter_events_by_satisfaction | ✅ | `soul/event_filters.py` 中的纯函数，按 `inferred_satisfaction` 过滤事件，`"unknown"` 同时匹配缺失 / `None`，使 pre-migration 老行可被显式 opt-in 保留 |
 | recent_negative_exemplars | ✅ | `soul/negative_exemplars.py` 中的纯函数，从事件层拉最近 negative 标题做 recency 加权（半衰期默认 14d）+ 前缀去重 + 80 字截断，最多返回 16 条 `{title, reason, age_days}`。下游消费者是 `discovery/engine.ContentDiscoveryEngine._evaluate_batch` 和 `recommendation/engine.RecommendationEngine._classify_batch`，二者都会把列表作为 `negative_examples` 透传给 batch evaluator prompt——这是 [inferred_satisfaction 信号](#) 的第二个消费方（第一个是上面的 `filter_events_by_satisfaction`） |
 | SocraticDialogue.respond() | ✅ | 通过 LLMService 调用 LLM，自动注入画像；同一 dialogue 实例逐轮串行执行普通与工具调用，用户 turn 在真实回复完成前仅为临时历史，异常/取消只回滚本轮且不触发学习 |
 | Agent 显式聊天笔记 | ✅ | 通过 LLMService.memory 读取有界 agent_notes，仅 chat 且角色允许 read_memory 时加入 user 引用；原消息、system 与学习载荷不变 |
+| 指定链接的角色说明 | ✅ | 研究回合已取得各链接原文片段且关闭工具时，省去角色切换、订阅等操作说明，未改变学习和审批逻辑。 |
 | Agent 表达风格 | ✅ | `stream_agent_reply(persona_id=...)` 为 chat scope 叠加已冻结的表达模板；natural、legacy 与非 chat 保持原 prompt，风格不更改学习输入或权限 |
 | Agent 正文协议隔离 | ✅ | 向 `AgentLoop.run(original_user_message=...)` 单独传入用户原文，防止语言规则中的 JSON 保留指令或引用笔记误关闭协议检查；历史与学习接收检查后的 `final`，不记录已移除的工具封套 |
 | SocraticDialogue.stream_agent_reply()（M2） | ✅ | 多跳 agent loop 的对话侧入口（`POST /api/chat/agent/stream` 调用）：在 `_respond_lock` 下与 `respond()` 串行，复用共享朋友人设与长期记忆，采用按当前请求调整深度的聊天风格（简单问题简答、复杂任务充分展开，追问遵循共享收敛规则，访谈由用户探索意愿触发）；显式 `session_id` 的短期历史按会话隔离，首次使用从本会话 durable rows 恢复；`dialogue_binding` 同时用于 prompt 和学习冻结锚；user turn 先 append（loop 异常/空答复回滚本轮且不触发学习），完成后 append agent 答复并按 learning mode 走与 `respond()` 相同的 `_queue_dialogue_learning()` 提交（queued / legacy_direct / reply_only_test 语义一致） |
 | SocraticDialogue.respond_stream()（issue #83） | ✅ | `respond()` 的流式变体：逐 token yield 回复增量（`LLMService.stream_socratic_dialogue()`），历史追加 / 回滚 / 学习语义与 `respond()` 完全一致；工具回合保持一次性工具流、最终回复作为单个 delta 吐出；service 缺少流式方法时回退一次性 `complete_socratic_dialogue()`。CLI `chat` 与 legacy `/api/chat/stream` 均走此路径 |
-| 对话内链接摄入（issue #83，`sources/link_ingest.py`） | ✅ | `SocraticDialogue` 可选接收 `LinkIngestor`；`respond()`、`respond_stream()` 与 `stream_agent_reply()` 在 user turn append 后、LLM 调用前对消息做链接预处理：提取 URL（无 `://` 快速短路）→ 展开 b23.tv / xhslink.com 短链（跟随重定向，8s 超时 + 256 KiB 上限 + 非 HTML 拒绝，httpx 一律 `trust_env=False`）→ 按 `sources/platforms.py` 注册表识别平台（bilibili 复用 `BilibiliAPIClient.get_video_info` 拿标题/简介/UP 主/标签，其余平台抓 title/description/og 元数据）→ 摘要块注入当轮 prompt（历史与审计仍存用户原文，仅靠 `relation_prefix` 让后续轮次知道「分享了链接《…》」），并把每个抓取成功的链接经注入的 `event_sink`（生产 = `MemoryManager.propagate_event`）记为 `share` 事件（显式正向偏好，默认强度 0.85，用户消息摘录进 `comment_text`）。单链接失败降级为「仅链接」形态进上下文，事件写入失败只记 WARNING，绝不阻塞聊天；未接 ingestor 时 prompt 逐字节不变 |
-| ProfileBuilder 历史抽样（2026-07-26+） | ✅ | `_summarize_history` 不再按到达顺序切`titles[:100]` / `contexts[:100]` / `recent|older[:50]`——真实拉取顺序是最新在前，1000 条历史里模型只看得到最近约 100 条，再久的长期兴趣无论互动多强都不可见（实测生产数据：旧法只覆盖**最近 0.6 天**，且漏掉了全量里唯一一条收藏）。现按「强信号保底 + 时间分层」抽样，与增量链路同源判据：① 权重复用满意度语义——明确互动（收藏/点赞/投币…）3.0 > 高完播 2.0 > 一般 1.0 > 划走 0.3（不归零，划走也是信号）；② 先用 `_HISTORY_STRONG_RESERVE=0.4` 的预算无条件收下明确互动（避免一段时间内集中的收藏被其他时间桶的配额挤掉，与「疑惑被高置信假设埋掉」同类问题），余额再按 `_HISTORY_TIME_BUCKETS=6` 个时间桶均摊，薄桶剩余配额回流给最有代表性的行为；③ 输出按时间排序，`count` 仍报真实总量并附 `sampling_hint` 告知模型这是抽样。无有效时间戳（超过半数缺失）时退回到达顺序，不丢数据。**未改动**：`analyze_events` 的偏好分片仍是 `events[i:i+200]` 全量覆盖，init 的觉察/洞察（`_init_cognition_context`）也无截断——截断问题只存在于画像构建的历史摘要这一处 |
+| 对话内链接摄入（issue #83，`sources/link_ingest.py`） | ✅ | `SocraticDialogue` 可选接收 `LinkIngestor`；`respond()`、`respond_stream()` 与 `stream_agent_reply()` 在 user turn append 后、LLM 调用前对消息做链接预处理：提取 URL（中文句读可直接跟在 URL 后，保留百分号转义；无 `://` 快速短路）→ 展开 b23.tv / xhslink.com 短链（跟随重定向，8s 超时 + 256 KiB 上限 + 非 HTML 拒绝，httpx 一律 `trust_env=False`）→ 按 `sources/platforms.py` 注册表识别平台（bilibili 复用 `BilibiliAPIClient.get_video_info` 拿标题/简介/UP 主/标签，其余平台抓 title/description/og 元数据）→ 摘要块注入当轮 prompt（历史与审计仍存用户原文，仅靠 `relation_prefix` 让后续轮次知道「分享了链接《…》」），并把每个抓取成功的链接经注入的 `event_sink`（生产 = `MemoryManager.propagate_event`）记为 `share` 事件（显式正向偏好，默认强度 0.85，用户消息摘录进 `comment_text`）。单链接失败降级为「仅链接」形态进上下文，事件写入失败只记 WARNING，绝不阻塞聊天；未接 ingestor 时 prompt 逐字节不变 |
+| ProfileBuilder 历史抽样（2026-07-26+） | ✅ | `_summarize_history` 不再按到达顺序切`titles[:100]` / `contexts[:100]` / `recent|older[:50]`——真实拉取顺序是最新在前，1000 条历史里模型只看得到最近约 100 条，再久的长期兴趣无论互动多强都不可见（实测生产数据：旧法只覆盖**最近 0.6 天**，且漏掉了全量里唯一一条收藏）。现按「强信号保底 + 时间分层」抽样，与增量链路同源判据：① 权重复用满意度语义——明确互动（收藏/点赞/投币…）3.0 > 实测高完播 2.0 > 一般（含仅有播放位置）1.0 > 实测短看 0.3（不归零，划走也是信号）；② 先用 `_HISTORY_STRONG_RESERVE=0.4` 的预算无条件收下明确互动（避免一段时间内集中的收藏被其他时间桶的配额挤掉，与「疑惑被高置信假设埋掉」同类问题），余额再按 `_HISTORY_TIME_BUCKETS=6` 个时间桶均摊，薄桶剩余配额回流给最有代表性的行为；③ 输出按时间排序，`count` 仍报真实总量并附 `sampling_hint` 告知模型这是抽样。无有效时间戳（超过半数缺失）时退回到达顺序，不丢数据。**未改动**：`analyze_events` 的偏好分片仍是 `events[i:i+200]` 全量覆盖，init 的觉察/洞察（`_init_cognition_context`）也无截断——截断问题只存在于画像构建的历史摘要这一处 |
 | ProfileBuilder | ✅ | 结构化 prompt + JSON 校验 + `OnionProfile` 构建；`build_soul_profile_prompt()` 的 system prompt 保持静态，user prompt 按 `<tone_profile>` → `<preference_summary>` → `<recent_awareness>` → `<active_insights>` → `<history_summary>` 排列并使用确定性 JSON，让超大的历史摘要位于 provider cache 前缀末端 |
 | SoulEngine.build_initial_profile() | ✅ | 从 history + preference 生成并持久化 `soul.json` |
 | SoulEngine.get_profile() | ✅ | 从 soul 层读取画像并叠加用户覆盖层返回**有效画像**，未初始化时抛明确异常 |
@@ -151,7 +164,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | SoulEngine.get_effective_disliked_topics() | ✅ | base（raw soul.interest.dislikes ∪ raw preference.disliked_topics）再套覆盖层 remove/add（remove 最后生效），供推荐 / delight 最终过滤，用户移除项不被 raw 反向打穿；`get_profile()` 会在 Soul 重建前把该快照覆盖进有效画像 |
 | SoulEngine.apply_user_edit() | ✅ | 折叠一次确定性编辑：存覆盖层 → 同步正向/避雷两套 speculator → 记 `source=manual` cognition → 重渲染有效画像镜像并通知两端 → 新增 dislike 按编辑前后差集把 `purge_pool_for_new_dislikes` 清池**调度为 `asyncio` 后台 detached 任务**（embedding 召回 + LLM 分类耗时数十秒，绝不能阻塞编辑响应，否则前端看着像「加了没保存」；`_schedule_dislike_purge` 派发，`wait_for_pending_edits()` 供测试 / 优雅关闭等待） |
 | AwarenessAnalyzer | ✅ | 近期事件 → `AwarenessNote` 列表，支持同日去重；解析 LLM 响应时复用 `llm.json_utils.extract_llm_json_list()`，兼容 `results/items/notes/data/observations/recent_observations/latest/latest_observations` 等 object-wrapped array、reasoning 模型 bare singular-note dict、wrapper-key 下单 note、fenced JSON、JSONL 和 MiMo malformed `{ [ ... ] }`；prompt 按画像 → 偏好 → 近期事件排序以保留缓存前缀，并把近期 `dislike` / `thumbs_down` / negative 事件视为“最近开始避开 X”的保守观察信号 |
-| 事件时间溯源（event_provenance） | ✅ | `soul/event_provenance.py` 在 cognition prompt 边界统一投影事件：`created_at` 是写入时刻，一律不进入 prompt；只有 `metadata.timestamp` 算发生时间，缺失的行标 `time_quality="ingest"`（时间未知）。`metadata.snapshot` / `import_source` 标记的存量关注合并成一行「账号导入存量：关注了 N 位创作者（时间区间）」，创作者名单保留在 `metadata.creators` 供创作者偏好使用；组内只有 1 条时仍按真实行为处理。`build_preference_analysis_prompt` / `build_awareness_prompt` / `build_awareness_with_confusions_prompt` 三条路径共用该投影，输入行不被原地修改 |
+| 事件时间溯源（event_provenance） | ✅ | `soul/event_provenance.py` 在 cognition prompt 边界统一投影事件：`created_at` 是写入时刻，一律不进入 prompt；只把可验证的动作时刻投影为 `metadata.timestamp`（UTC ISO，兼容 epoch 秒、毫秒及数字字符串）；无效或未来值可回退到其他动作时间字段，没有可用动作时间则标记 `time_quality="ingest"`（时间未知）。内容发布时间不作为动作时间（issue #368）。`metadata.snapshot` / `import_source` 标记的存量关注合并成一行「账号导入存量：关注了 N 位创作者（时间区间）」，创作者名单保留在 `metadata.creators` 供创作者偏好使用；组内只有 1 条时仍按真实行为处理。`build_preference_analysis_prompt` / `build_awareness_prompt` / `build_awareness_with_confusions_prompt` 三条路径共用该投影，输入行不被原地修改 |
 | InsightAnalyzer | ✅ | 觉察 + 偏好 + 画像 → `InsightHypothesis` 列表，支持假设合并；解析 LLM 响应时复用共享 JSON helper，能兼容 object wrapper、schema echo 后最终结果和 MiMo malformed array root |
 | MBTI 输出归一（一致性 + 死区） | ✅ | `ProfileBuilder._normalize_mbti_payload` 在 LLM 输出落库前校验：pole 不属于该轴时丢弃而非改写、strength 夹到 [0.5,1.0]、`type` 与维度 pole 不一致时以维度重算、任一维度 strength < 0.60 时 confidence 压到 0.55 并记 WARNING。真实账号那次 ENTP 正建立在 EI=0.55 上，归一不翻转字母，只让「证据不足」在置信度上可见 |
 | 对话 meta-usage 门（`meta_usage.py`） | ✅ | 把「使用本产品」与「用户口味」分开：一轮对话若在讲 OpenBiliClaw 自身（命名产品，或同时出现 ≥2 个运维词），其中的候选兴趣只有在本事也是运维短语（「系统配置与测试」）时才丢弃；同一轮里出现的真实口味（「播客」）保留。候选过滤在 `DialogueInsightAnalyzer.extract` 内、解析之后执行，settles 不受影响；dialogue-insight prompt 同步加规则 9。离线修复用更严格的复合短语判定（≥2 个运维词或词表短语），「软件测试」只报人工复核不自动归档。同一判定也接进 `PreferenceAnalyzer._normalize_preference`：对话轮次本身会以 `dialogue` 事件入库，事件侧偏好分析会重新造出「系统配置与测试」，因此按 `source` 含 dialogue/对话/chat 且名字是复合运维短语时丢弃 |
@@ -625,7 +638,7 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 
 日常行为事件先由 `MemoryManager.propagate_event()` 写入 SQLite 事件层。它当前只负责**落事实**，不会自动一路向上刷新五层。
 
-初始化建档或手动 `rebuild-profile` 这类批量重建路径，才会由 `SoulEngine.analyze_events(events)` 直接触发偏好分析：
+引导初始化由 `SoulEngine.analyze_events(events)` 直接触发批量偏好分析：
 
 1. 读取当前 `preference` 层。
 2. 调用 `PreferenceAnalyzer.analyze_events()`。
@@ -650,6 +663,14 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 - `exploration_openness`
 - `disliked_topics`
 - `favorite_up_users`
+
+独立的 CLI `rebuild-profile --apply` 使用 `SoulEngine.stage_local_profile_rebuild(...)`：
+复用引导的分批分析、近期证据规则和旧行为归档规则，随后计算画像，不提前落库，不改写
+觉察、洞察、对话或用户修正。存量偏好保留原有标签权重与状态，只补充不冲突的新标签；
+没有可靠逐标签归因时，不自动降权或归档旧同名活跃兴趣，也不自动激活旧归档项。
+综合完成后，CLI 在现有数据目录运行锁内备份并发布两层和有效画像镜像。`profile_analysis_rules.json` 独立于画像结构版本，记录引导初始化或全范围本地重算所用
+的分析算法，有限来源重算仅记范围回执。元数据参与本地重算的恢复边界；正常增量同步、
+账本与用户修正不依赖该文件。CLI 查看与预检可提示旧规则，但默认不执行重算。
 
 #### 偏好层合并规则
 
@@ -963,6 +984,8 @@ system prompt 的核心约束是：
 换句话说，系统当前追求的是：**先把“你最近说了什么、做了什么”记稳，再在足够证据累计后，谨慎地改写“你是谁”**。
 
 ## 公开 API
+
+`apply_event_provenance()` 在构建偏好和觉察提示词时规范化动作时间并省略播放位置；`parse_event_timestamp(..., not_after=...)` 允许为提示词指定解析上限，不改变其他调用方的时间规则。对于旧版 B 站初始化快照，画像抽样和提示词都会忽略误存为观看秒数的播放位置，提示词也会去掉由此产生的完播判断。从 SQLite 读回的 JSON 元数据会在抽样和压缩重试前先解析，避免旧的完播判断在重试时重新出现。已生成的洞察和账本原始记录保持不变。
 
 `ProfileBuilder.build()` 签名不变。历史按源时间分成较新/较旧样本，不按输入数组位置推断先后；无日期只保留内容，同一时刻不会被拆成前后变化。免费模式且没有用户原文时，关闭隐式思考，模型只能从闭集信息偏好中选择并引用本次标题；程序生成保留不确定性的画像文案，身份/阶段显示“暂无明确自述”，心理特质等留空。用户评论、搜索与对话原文单独进入 `authored_expressions`，不会把观看标题或助手话语当作自述。最短文案从120字降至30字，避免无依据填充。 后续聊天/反馈/假设确认触发免费画像重建时，会读取最近最多512条有效原始事件并规范化元数据，保留用户原话；用户明确确认的洞察以 `confirmed_self_descriptions` 单独传递。高置信度、自动验证或被拒绝的假设不能冒充用户确认，避免保守初始画像覆盖后续学到的信息。有自述/确认时改用只整理个人证据的窄提示，避免完整画像模板把明确职业也返回成未知。
 
@@ -1556,3 +1579,5 @@ tone = build_tone_profile(
 ### 免费归并的调用边界
 
 `ProfileConsolidator.run()` 的公开参数不变，报告中的 `llm_batches` 与实际小批数一致。`_judge()` 对免费路由使用8簇上限（11月5日16簇实测78/125秒后的暂定值），其它provider保持32；`_validate_cluster_ops()`兼容仅含members列表的批量keep，不把无效merge自动改写成keep。固定合并契约仍经LLMService总gate，Rust端思考预算的更新需要新SDK。
+
+普通聊天中的 `research_incomplete` 研究回复可保存和重放，但不提交给偏好学习队列；成功回复和其他对话流程保持原来的行为。

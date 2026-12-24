@@ -416,6 +416,8 @@ class ZhihuTaskQueue:
             }
             if "claimed_at" not in columns:
                 conn.execute("ALTER TABLE zhihu_tasks ADD COLUMN claimed_at TIMESTAMP")
+            if "claim_token" not in columns:
+                conn.execute("ALTER TABLE zhihu_tasks ADD COLUMN claim_token TEXT DEFAULT ''")
 
         ensure_schema_once(
             self._db,
@@ -488,7 +490,9 @@ class ZhihuTaskQueue:
             count += 1
         return count
 
-    def next_pending(self, only_ids: set[str] | None = None) -> dict[str, Any] | None:
+    def next_pending(
+        self, only_ids: set[str] | None = None, *, discovery_lease: bool = False
+    ) -> dict[str, Any] | None:
         stale_before = (datetime.now(UTC) - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
         # Staged results remain stale-reclaimable so a lost result response
         # gets a fresh dispatcher callback that repairs canonical projections.
@@ -512,9 +516,14 @@ class ZhihuTaskQueue:
                 return None
             task_id = str(row["id"])
             conn.execute(
-                "UPDATE zhihu_tasks SET status = 'in_progress', claimed_at = CURRENT_TIMESTAMP "
-                "WHERE id = ?",
-                (task_id,),
+                "UPDATE zhihu_tasks SET status = 'in_progress', "
+                "claimed_at = CURRENT_TIMESTAMP, claim_token = ? WHERE id = ?",
+                (
+                    uuid.uuid4().hex
+                    if discovery_lease and row["type"] != "bootstrap_events"
+                    else "",
+                    task_id,
+                ),
             )
             claimed = conn.execute("SELECT * FROM zhihu_tasks WHERE id = ?", (task_id,)).fetchone()
             conn.commit()
@@ -598,6 +607,23 @@ class ZhihuTaskQueue:
         ).fetchone()
         return dict(row) if row else None
 
+    def finish_discovery_claim(
+        self, task_id: str, claim_token: str, status: str, result: dict[str, Any]
+    ) -> bool:
+        """Commit a read-only discovery receipt atomically under its claim token."""
+        from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
+
+        mutated, _ = mutate_unstaged_result(
+            self._db,
+            table="zhihu_tasks",
+            task_id=task_id,
+            mutate=lambda _current: result,
+            terminal_status="failed" if status == "failed" else "completed",
+            expected_claim_token=claim_token,
+            finish_staged=True,
+        )
+        return mutated
+
     def merge_result(
         self,
         task_id: str,
@@ -606,6 +632,7 @@ class ZhihuTaskQueue:
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
         complete: bool = False,
+        expected_claim_token: str | None = None,
     ) -> list[dict[str, Any]]:
         from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
 
@@ -627,6 +654,7 @@ class ZhihuTaskQueue:
             task_id=task_id,
             mutate=mutate,
             terminal_status="completed" if complete else None,
+            expected_claim_token=expected_claim_token,
         )
         return added if mutated else []
 
@@ -638,6 +666,7 @@ class ZhihuTaskQueue:
         items: list[dict[str, Any]] | None = None,
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> dict[str, Any]:
         """Stage the immutable canonical result before downstream projection."""
         from openbiliclaw.sources.task_result_protocol import stage_terminal_result
@@ -656,14 +685,22 @@ class ZhihuTaskQueue:
             table="zhihu_tasks",
             task_id=task_id,
             terminal_status=terminal_status,
+            expected_claim_token=expected_claim_token,
             merge=merge,
         )
 
-    def complete_staged_result(self, task_id: str) -> bool:
+    def complete_staged_result(
+        self, task_id: str, *, expected_claim_token: str | None = None
+    ) -> bool:
         """Mark a staged canonical result complete without replacing it."""
         from openbiliclaw.sources.task_result_protocol import complete_staged_result
 
-        return complete_staged_result(self._db, table="zhihu_tasks", task_id=task_id)
+        return complete_staged_result(
+            self._db,
+            table="zhihu_tasks",
+            task_id=task_id,
+            expected_claim_token=expected_claim_token,
+        )
 
     def fail(
         self,
@@ -671,6 +708,7 @@ class ZhihuTaskQueue:
         *,
         error: str = "",
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> bool:
         result_payload: dict[str, Any] = {"error": error}
         if debug is not None:
@@ -683,6 +721,7 @@ class ZhihuTaskQueue:
             task_id=task_id,
             mutate=lambda _current: result_payload,
             terminal_status="failed",
+            expected_claim_token=expected_claim_token,
         )
         return mutated
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from openbiliclaw.llm.base import (
@@ -24,6 +24,10 @@ from openbiliclaw.llm.service import LLMServiceError, is_llm_rate_limit_error
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
 from openbiliclaw.soul.event_filters import filter_events_by_satisfaction
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
+from openbiliclaw.soul.event_provenance import (
+    normalize_ledger_view,
+    recent_init_evidence_time,
+)
 from openbiliclaw.soul.meta_usage import is_dialogue_source, looks_like_product_ops_topic
 from openbiliclaw.soul.taxonomy import SupportsEmbed, resolve_category
 
@@ -203,6 +207,8 @@ class PreferenceAnalyzer:
         awareness_notes: list[dict[str, object]] | None = None,
         active_insights: list[dict[str, object]] | None = None,
         llm_concurrency: int | None = None,
+        ground_init_awareness: bool = False,
+        archive_historical_interests: bool = False,
     ) -> dict[str, object]:
         """Run structured extraction and merge the result with existing preference state.
 
@@ -217,12 +223,25 @@ class PreferenceAnalyzer:
         would block for minutes.
         """
         events = self._maybe_filter_events(events)
-        if event_chunk_size > 0 and len(events) >= event_chunk_size:
+        recent_reference = (
+            datetime.now(UTC) if ground_init_awareness or archive_historical_interests else None
+        )
+        # Never let a mixed historical/recent prompt produce a "recent" draft
+        # with no way to tell which row supported it. Split it at the source-time
+        # boundary even when it would otherwise fit in a single request.
+        recent_count = (
+            sum(recent_init_evidence_time(event, recent_reference) is not None for event in events)
+            if recent_reference is not None
+            else 0
+        )
+        mixed_awareness_window = 0 < recent_count < len(events)
+        if mixed_awareness_window or (event_chunk_size > 0 and len(events) >= event_chunk_size):
             planned_chunks = self._plan_fitting_independent_chunks(
                 events=events,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 max_chunk_size=event_chunk_size,
+                recent_reference=recent_reference,
             )
             return await self._analyze_events_chunked(
                 events=events,
@@ -233,6 +252,8 @@ class PreferenceAnalyzer:
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 llm_concurrency=llm_concurrency,
+                recent_reference=recent_reference,
+                archive_historical_interests=archive_historical_interests,
             )
 
         whole_batch_prompt = build_preference_analysis_prompt(
@@ -249,6 +270,7 @@ class PreferenceAnalyzer:
                 events=events,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
+                recent_reference=recent_reference,
             )
             return await self._analyze_events_chunked(
                 events=events,
@@ -259,18 +281,28 @@ class PreferenceAnalyzer:
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 llm_concurrency=llm_concurrency,
+                recent_reference=recent_reference,
+                archive_historical_interests=archive_historical_interests,
             )
         result = await self._analyze_events_single(
             events=events,
             existing_preference=existing_preference,
             awareness_notes=awareness_notes,
             active_insights=active_insights,
+            recent_reference=recent_reference,
+            archive_historical_interests=archive_historical_interests,
         )
         # Un-chunked path has a single natural completion point.
         await self._emit_progress(progress_callback, 1, 1)
         return result
 
-    def planned_batch_count(self, events: list[dict[str, Any]], *, event_chunk_size: int) -> int:
+    def planned_batch_count(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        event_chunk_size: int,
+        ground_init_awareness: bool = False,
+    ) -> int:
         """Count prompt-sized init batches for progress and wall-clock budgets.
 
         Uses the same filtering and empty preference seed as independent init
@@ -285,9 +317,43 @@ class PreferenceAnalyzer:
                     awareness_notes=None,
                     active_insights=None,
                     max_chunk_size=event_chunk_size,
+                    recent_reference=datetime.now(UTC) if ground_init_awareness else None,
                 )
             ),
         )
+
+    def _historical_init_evidence(
+        self, evidence: list[dict[str, object]], reference: datetime | None
+    ) -> bool:
+        # Init already partitions batches at this boundary. For compacted
+        # retries use the original evidence, not the synthetic prompt row.
+        return reference is not None and not (
+            evidence and all(recent_init_evidence_time(row, reference) for row in evidence)
+        )
+
+    def _ground_init_awareness(
+        self,
+        raw: dict[str, object],
+        evidence: list[dict[str, object]],
+        reference: datetime | None,
+    ) -> dict[str, object]:
+        if reference is None:
+            return raw
+        times = [recent_init_evidence_time(event, reference) for event in evidence]
+        dated = [when for when in times if when is not None]
+        grounded = dict(raw)
+        # A model date cannot turn old, undated, snapshot, or future evidence
+        # into a recent observation. Insights and long-term preference inputs
+        # are not discarded by this gate.
+        grounded.pop("awareness_candidates", None)
+        if dated and len(dated) == len(times):
+            anchor = max(dated).date().isoformat()
+            grounded["awareness_candidates"] = [
+                {**item, "date": anchor}
+                for item in self._as_list(raw.get("awareness_candidates"))
+                if isinstance(item, dict)
+            ]
+        return grounded
 
     def _maybe_filter_events(
         self,
@@ -350,6 +416,8 @@ class PreferenceAnalyzer:
         existing_preference: dict[str, object],
         awareness_notes: list[dict[str, object]] | None = None,
         active_insights: list[dict[str, object]] | None = None,
+        recent_reference: datetime | None = None,
+        archive_historical_interests: bool = False,
     ) -> dict[str, object]:
         messages = build_preference_analysis_prompt(
             events=events,
@@ -387,13 +455,23 @@ class PreferenceAnalyzer:
                         active_insights=active_insights,
                         transient_recovery=not free_transient,
                         llm_concurrency=1 if free_transient else None,
+                        recent_reference=recent_reference,
+                        archive_historical_interests=archive_historical_interests,
                     )
             raise PreferenceAnalysisError(str(exc)) from exc
 
         raw_preference = self._parse_response(response.content)
         normalized = await self._normalize_and_resolve(raw_preference)
-        merged = self.merge_preferences(existing_preference, normalized, now=datetime.now())
-        init_cognition = self._extract_init_cognition_context(raw_preference)
+        merged = self.merge_preferences(
+            existing_preference,
+            normalized,
+            now=datetime.now(),
+            historical_init=archive_historical_interests
+            and self._historical_init_evidence(events, recent_reference),
+        )
+        init_cognition = self._extract_init_cognition_context(
+            self._ground_init_awareness(raw_preference, events, recent_reference)
+        )
         if init_cognition:
             merged[INIT_COGNITION_CONTEXT_KEY] = init_cognition
         merged["source_platform_mix"] = self._merge_source_mix(
@@ -504,6 +582,7 @@ class PreferenceAnalyzer:
         awareness_notes: list[dict[str, object]] | None,
         active_insights: list[dict[str, object]] | None,
         max_chunk_size: int = 0,
+        recent_reference: datetime | None = None,
     ) -> list[list[dict[str, object]]]:
         """Greedily pack each automatic chunk against its exact prompt shape.
 
@@ -514,6 +593,22 @@ class PreferenceAnalyzer:
         top-level chunk within budget and leaves only an individually oversized
         event to the existing compaction recovery path.
         """
+        if recent_reference is not None:
+            recent: list[dict[str, object]] = []
+            historical: list[dict[str, object]] = []
+            for event in events:
+                is_recent = recent_init_evidence_time(event, recent_reference) is not None
+                (recent if is_recent else historical).append(event)
+            return [
+                chunk
+                for evidence in (recent, historical)
+                for chunk in self._plan_fitting_independent_chunks(
+                    events=evidence,
+                    awareness_notes=awareness_notes,
+                    active_insights=active_insights,
+                    max_chunk_size=max_chunk_size,
+                )
+            ]
         chunks: list[list[dict[str, object]]] = []
         offset = 0
         while offset < len(events):
@@ -585,6 +680,8 @@ class PreferenceAnalyzer:
         return any(marker in text for marker in markers)
 
     def _compact_event_for_prompt(self, event: dict[str, object]) -> dict[str, object]:
+        # Correct imported rows before the compact allowlist drops their provenance.
+        event = normalize_ledger_view(event)
         compact: dict[str, object] = {}
         for key in (
             "event_type",
@@ -664,16 +761,25 @@ class PreferenceAnalyzer:
         active_insights: list[dict[str, object]] | None = None,
         llm_concurrency: int | None = None,
         transient_recovery: bool = True,
+        recent_reference: datetime | None = None,
+        archive_historical_interests: bool = False,
     ) -> dict[str, object]:
         """Split events into bounded concurrent chunk batches, then fold."""
         import asyncio as _asyncio
 
         chunk_size = max(1, chunk_size)
-        chunks = (
-            [list(chunk) for chunk in planned_chunks]
-            if planned_chunks is not None
-            else [events[i : i + chunk_size] for i in range(0, len(events), chunk_size)]
-        )
+        if planned_chunks is not None:
+            chunks = planned_chunks
+        elif recent_reference is not None:
+            chunks = self._plan_fitting_independent_chunks(
+                events=events,
+                awareness_notes=awareness_notes,
+                active_insights=active_insights,
+                max_chunk_size=chunk_size,
+                recent_reference=recent_reference,
+            )
+        else:
+            chunks = [events[i : i + chunk_size] for i in range(0, len(events), chunk_size)]
         logger.info(
             "analyze_events chunked: total_events=%d chunks=%d max_chunk_size=%d",
             len(events),
@@ -689,7 +795,9 @@ class PreferenceAnalyzer:
         # handles weighted interest aggregation across calls.
         async def _run_chunk_once(
             chunk: list[dict[str, object]],
-        ) -> tuple[dict[str, object], dict[str, object]]:
+            *,
+            original_evidence: list[dict[str, object]] | None = None,
+        ) -> tuple[dict[str, object], dict[str, object], bool]:
             messages = build_preference_analysis_prompt(
                 events=chunk,
                 existing_preference={},
@@ -764,11 +872,18 @@ class PreferenceAnalyzer:
             if response is None:  # pragma: no cover - loop always returns or raises
                 raise PreferenceAnalysisError("preference chunk returned no response")
             raw = self._parse_response(response.content, log_error=False)
-            return raw, await self._normalize_and_resolve(raw)
+            evidence = original_evidence if original_evidence is not None else chunk
+            grounded = self._ground_init_awareness(raw, evidence, recent_reference)
+            return (
+                grounded,
+                await self._normalize_and_resolve(raw),
+                archive_historical_interests
+                and self._historical_init_evidence(evidence, recent_reference),
+            )
 
         async def _retry_single_event_without_context(
             event: dict[str, object],
-        ) -> tuple[dict[str, object], dict[str, object]] | None:
+        ) -> tuple[dict[str, object], dict[str, object], bool] | None:
             safe_event = self._safe_compact_event_for_invalid_json_retry(event)
             if not safe_event:
                 return None
@@ -789,7 +904,7 @@ class PreferenceAnalyzer:
                 )
                 return None
             try:
-                return await _run_chunk_once([safe_event])
+                return await _run_chunk_once([safe_event], original_evidence=[event])
             except PreferenceAnalysisError as retry_exc:
                 if (
                     retry_exc.__cause__ is not None
@@ -807,7 +922,7 @@ class PreferenceAnalyzer:
             chunk: list[dict[str, object]],
             *,
             transient_recovery: bool = True,
-        ) -> list[tuple[dict[str, object], dict[str, object]]]:
+        ) -> list[tuple[dict[str, object], dict[str, object], bool]]:
             if len(chunk) <= 1:
                 compact = self._compact_event_for_prompt(chunk[0]) if chunk else {}
                 compact_messages = build_preference_analysis_prompt(
@@ -829,7 +944,7 @@ class PreferenceAnalyzer:
                     )
                     return []
                 try:
-                    return [await _run_chunk_once([compact])]
+                    return [await _run_chunk_once([compact], original_evidence=chunk)]
                 except PreferenceAnalysisError as compact_exc:
                     if is_llm_moderation_error(compact_exc):
                         logger.warning(
@@ -858,7 +973,7 @@ class PreferenceAnalyzer:
             chunk: list[dict[str, object]],
             *,
             transient_recovery: bool = True,
-        ) -> list[tuple[dict[str, object], dict[str, object]]]:
+        ) -> list[tuple[dict[str, object], dict[str, object], bool]]:
             messages = build_preference_analysis_prompt(
                 events=chunk,
                 existing_preference={},
@@ -936,7 +1051,7 @@ class PreferenceAnalyzer:
         async def _run_and_report(
             index: int,
             chunk: list[dict[str, object]],
-        ) -> list[tuple[dict[str, object], dict[str, object]]]:
+        ) -> list[tuple[dict[str, object], dict[str, object], bool]]:
             nonlocal done_chunks
             started = _time.monotonic()
             logger.info(
@@ -996,7 +1111,7 @@ class PreferenceAnalyzer:
             configured_concurrency,
             " [init override]" if llm_concurrency is not None else "",
         )
-        outcome_groups: list[list[tuple[dict[str, object], dict[str, object]]]] = []
+        outcome_groups: list[list[tuple[dict[str, object], dict[str, object], bool]]] = []
         for batch_start in range(0, len(chunks), chunk_limit):
             batch = list(
                 enumerate(
@@ -1025,8 +1140,10 @@ class PreferenceAnalyzer:
         # aggregate comparable in spirit to a single big-prompt analysis.
         merged: dict[str, object] = dict(existing_preference)
         cognitive_style_union: list[str] = []
-        for raw_preference, normalized in outcomes:
-            merged = self.merge_preferences(merged, normalized, now=datetime.now())
+        for raw_preference, normalized, historical_init in outcomes:
+            merged = self.merge_preferences(
+                merged, normalized, now=datetime.now(), historical_init=historical_init
+            )
             raw_cs = raw_preference.get("cognitive_style")
             if isinstance(raw_cs, list):
                 for item in raw_cs:
@@ -1044,7 +1161,7 @@ class PreferenceAnalyzer:
             if isinstance(existing_cs, list):
                 merged["cognitive_style"] = existing_cs
         init_cognition = self._merge_init_cognition_contexts(
-            raw_preference for raw_preference, _normalized in outcomes
+            raw_preference for raw_preference, _normalized, _historical_init in outcomes
         )
         if init_cognition:
             merged[INIT_COGNITION_CONTEXT_KEY] = init_cognition
@@ -1272,6 +1389,7 @@ class PreferenceAnalyzer:
         new_preference: dict[str, object],
         *,
         now: datetime,
+        historical_init: bool = False,
     ) -> dict[str, object]:
         """Merge and decay preference state."""
         existing_interests = self._decay_interests(
@@ -1305,6 +1423,22 @@ class PreferenceAnalyzer:
                 if alias_key is not None:
                     key = alias_key
                     existing = merged_interests.get(key)
+            if historical_init:
+                # A historical-only estimate is background, not positive
+                # evidence about present tastes. Do not touch a matching live
+                # interest (including its clocks), nor resurrect the archive.
+                if existing is None and key not in archived_aliases and key not in archived_by_key:
+                    background = {
+                        **item,
+                        "weight": 0.0,
+                        "first_seen": "",
+                        "last_seen": "",
+                    }
+                    background.pop("last_decay_at", None)
+                    archived_interests.append(background)
+                    archived_by_key[key] = background
+                    archived_aliases = self._alias_key_map(archived_interests)
+                continue
             if existing is None:
                 archived_key = key if key in archived_by_key else archived_aliases.get(raw_key)
                 archived = archived_by_key.get(archived_key) if archived_key is not None else None
@@ -1337,7 +1471,11 @@ class PreferenceAnalyzer:
         # Union old and new UP users to accumulate across batches.
         # Individual batches may only mention a subset; replacing would lose
         # previously confirmed UP users.
-        new_up = self._as_str_list(new_preference.get("favorite_up_users", []))
+        new_up = (
+            []
+            if historical_init
+            else self._as_str_list(new_preference.get("favorite_up_users", []))
+        )
         old_up = self._as_str_list(existing_preference.get("favorite_up_users", []))
         # Union old+new to accumulate across batches. A single batch may
         # only mention a subset of UP users, so replacing with this batch's
@@ -1350,10 +1488,13 @@ class PreferenceAnalyzer:
         # alphabetical sort meant the top-N cut kept whichever topics sorted
         # first, not the freshest/most relevant. Stalest topics fall past
         # the store cap and decay out.
+        new_dislikes = (
+            [] if historical_init else self._as_str_list(new_preference.get("disliked_topics", []))
+        )
         disliked_topics = list(
             dict.fromkeys(
                 [
-                    *self._as_str_list(new_preference.get("disliked_topics", [])),
+                    *new_dislikes,
                     *self._as_str_list(existing_preference.get("disliked_topics", [])),
                 ]
             )
@@ -1416,12 +1557,17 @@ class PreferenceAnalyzer:
             openness_raw=openness_raw,
         )
 
-        # Union-merge speculative_interests so chunked / incremental merges do
-        # not drop earlier chunks' speculative seeds.
-        speculative = self._merge_speculative_interests(
-            self._as_list(existing_preference.get("speculative_interests", [])),
-            self._as_list(new_preference.get("speculative_interests", [])),
-        )
+        # During historical_init keep existing active speculative seeds intact;
+        # otherwise union-merge so chunked / incremental merges do not drop
+        # earlier chunks' speculative seeds.
+        speculative: list[Any]
+        if historical_init:
+            speculative = self._as_list(existing_preference.get("speculative_interests", []))
+        else:
+            speculative = self._merge_speculative_interests(
+                self._as_list(existing_preference.get("speculative_interests", [])),
+                self._as_list(new_preference.get("speculative_interests", [])),
+            )
 
         merged = {
             "interests": sorted(

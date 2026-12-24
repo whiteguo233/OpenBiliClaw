@@ -5858,3 +5858,115 @@ def test_missing_delegated_status_keeps_local_coordinator_payload() -> None:
 
     assert status["expression_pending_count"] == 0
     assert status["expression_batch_state"] == "idle"
+
+
+async def test_linuxdo_discovery_issue_survives_wait_and_clears_after_observed_empty() -> None:
+    class Producer:
+        results = iter(("verification_required", "throttled", "empty"))
+
+        async def produce_if_due(self, *, limit: int = 1) -> dict[str, object]:
+            reason = next(self.results)
+            return {"reason": reason, "discovered": 0, "response_observed": reason == "empty"}
+
+    events: list[dict[str, object]] = []
+
+    class Hub:
+        async def publish(self, event: dict[str, object]) -> None:
+            events.append(event)
+
+    controller = ContinuousRefreshController(
+        memory_manager=_FakeMemoryManager(),
+        database=_FakeDatabase([], pool_count=540, source_counts={"linuxdo": 0}),
+        soul_engine=_FakeSoulEngine(),
+        discovery_engine=_FakeDiscoveryEngine(),
+        recommendation_engine=_FakeRecommendationEngine(),
+        pool_target_count=600,
+        pool_source_shares={"bilibili": 8, "linuxdo": 2},
+        linuxdo_producer=Producer(),
+        event_hub=Hub(),
+    )
+
+    for expected in ("verification_required", "verification_required", ""):
+        await controller._tick_linuxdo_producer()
+        assert controller.get_runtime_status()["linuxdo_discovery_issue"] == expected
+    assert [e["linuxdo_discovery_issue"] for e in events] == ["verification_required", ""]
+
+
+@pytest.mark.parametrize(
+    ("site", "next_result", "expected"),
+    [
+        ("ok", "pending", ""),
+        ("empty", "pending", ""),
+        ("ok", "challenge", "verification_required"),
+        ("unobserved", "pending", "verification_required"),
+        ("incomplete", "pending", "verification_required"),
+        ("limited", "pending", "verification_required"),
+        ("invalid", "pending", "verification_required"),
+    ],
+)
+async def test_linuxdo_issue_follows_observed_branch_before_later_failure(
+    site: str, next_result: str, expected: str
+) -> None:
+    from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
+
+    class Queue:
+        def enqueue_with_id(self, source: str, *_args: Any, **_kwargs: Any) -> str:
+            return source
+
+        def get(self, source: str) -> dict[str, object]:
+            if source == "feed" and next_result == "pending":
+                return {"status": "pending"}
+            result: dict[str, object] = {
+                "_openbiliclaw_terminal_status": "failed",
+                "error": "linuxdo_verification_required",
+            }
+            if source == "hot":
+                result = {
+                    "_openbiliclaw_terminal_status": "ok" if site == "ok" else "empty",
+                    "items": (
+                        [{"scope": "linuxdo_hot", "topic_id": 411, "title": "good"}]
+                        if site == "ok"
+                        else []
+                    ),
+                    "response_observed": site != "unobserved",
+                    "complete_scopes": ["linuxdo_hot"],
+                }
+                if site == "incomplete":
+                    result["complete_scopes"] = []
+                if site in {"invalid", "limited"}:
+                    result = {
+                        "_openbiliclaw_terminal_status": "failed",
+                        "error": "linuxdo_invalid_response" if site == "invalid" else "http_429",
+                    }
+            return {"status": "completed", "result_json": json.dumps(result)}
+
+    class Soul:
+        async def get_profile(self) -> object:
+            return object()
+
+    observation: list[str] = []
+    producer = LinuxdoDiscoveryProducer(
+        task_queue=Queue(),
+        soul_engine=Soul(),
+        sources=("hot", "feed"),
+        wait_seconds=0,
+        min_interval_minutes=0,
+        kick=lambda: observation.append(controller._linuxdo_discovery_issue),
+    )
+    controller = ContinuousRefreshController(
+        memory_manager=_FakeMemoryManager(),
+        database=_FakeDatabase([], pool_count=540, source_counts={"linuxdo": 0}),
+        soul_engine=_FakeSoulEngine(),
+        discovery_engine=_FakeDiscoveryEngine(),
+        recommendation_engine=_FakeRecommendationEngine(),
+        pool_target_count=600,
+        pool_source_shares={"bilibili": 8, "linuxdo": 2},
+        linuxdo_producer=producer,
+    )
+    controller._linuxdo_discovery_issue = "verification_required"
+    await controller._tick_linuxdo_producer()
+    assert observation == [
+        "verification_required",
+        "" if site in {"ok", "empty"} else "verification_required",
+    ]
+    assert controller.get_runtime_status()["linuxdo_discovery_issue"] == expected

@@ -941,6 +941,7 @@ def test_account_sync_state_defaults_when_missing(tmp_path: Path) -> None:
         "last_following_sync_at": "",
         "following_signature": "",
         "following_mids": [],
+        "bilibili_special_follow_by_account": {},
         "last_account_sync_at": "",
         "last_sync_error": "",
         "last_sync_error_kind": "",

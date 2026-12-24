@@ -506,7 +506,7 @@ from openbiliclaw.recommendation.curator import PoolCurator
 
 发布时间偏好由 `PublicationDatePreference` 提供独立覆盖层，按来源配置
 （`[sources.<name>].recommendation_date_*`）。`all` 保持旧行为；其它预设或 `custom`
-按用户本地自然日解析为包含式 UTC 边界。所有来源共用同一套 discovery 分流：`weight=1`
+按用户本地自然日解析为包含式 UTC 边界（传入 `datetime` 边界时会先归一化为 `date`，避免与 `date` / ISO 日期混用比较报错）。所有来源共用同一套 discovery 分流：`weight=1`
 （严格）时在入库 / LLM 评估前过滤范围外与无法判定发布时间的候选，不消耗评估预算；
 `weight<1`（软）时保留候选，不做发布日期硬过滤。
 
@@ -542,7 +542,7 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 
 展示快路径也使用同一资格判断：`GET /api/recommendations` / OpenClaw 读取尚未处理的 recommendation history、未读计数和主动通知候选时，会在最终 `limit` 前排除后来进入 `review_due/expired` 的条目；完整历史查询仍保留这些记录，供行为回顾与审计使用。legacy `content_cache` 补分类会原子持久化完整 temporal 证据组并立即收敛 hold/stale 状态；discovery cached-backfill 只读取仍为 `fresh` 且 disposition 为 `eligible` 的行，并完整往返 temporal 元数据，不能把旧证据洗回 `unknown`。普通 raw 重抓同样不能恢复 hold 或 stale；只有完整的新一轮复审结果能恢复。
 
-每次 Curator 评分还会 best-effort 生成 `temporal-ranking-shadow-v1` 聚合审计：把当前含 bonus 排序与“精确减掉本次 bonus”的 no-bonus 反事实比较，记录 Top 10 / 50 / 100 的 overlap、Jaccard、同位置数，以及按时效类别、来源和年龄桶的进入/退出分布。审计发生在 MMR/多样性选择之前，不改变分数、准入或 serving；写入失败只记 WARNING。持久化内容不含 BVID、内容 ID、标题、作者、URL、query 或画像文本，保留上限为 30 天 / 5,000 轮。
+每次 Curator 评分还会 best-effort 生成 `temporal-ranking-shadow-v1` 聚合审计：把当前含 bonus 排序与“精确减掉按发布日期 `score_multiplier` 缩放后的本次有效 bonus”的 no-bonus 反事实比较（同步按有效加成判定 `bonus_eligible`），记录 Top 10 / 50 / 100 的 overlap、Jaccard、同位置数，以及按时效类别、来源和年龄桶的进入/退出分布。审计发生在 MMR/多样性选择之前，不改变分数、准入或 serving；写入失败只记 WARNING。持久化内容不含 BVID、内容 ID、标题、作者、URL、query 或画像文本，保留上限为 30 天 / 5,000 轮。
 
 #### 关键数据结构
 

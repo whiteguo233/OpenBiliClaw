@@ -27,6 +27,7 @@ DESKTOP_SCRIPTS = (
     "/shared/agent-chat.js",
     "/shared/source-status.js",
     "/shared/custom-sources.js",
+    "/shared/bilibili-library.js",
     "/shared/i18n.js",
     "/shared/director-client.js",
     "/shared/sponsored-settings.js",
@@ -39,6 +40,7 @@ _STYLESHEETS = (
     "/web/assets/css/app.css",
     "/web/assets/css/classic.css",
     "/shared/custom-sources.css",
+    "/shared/bilibili-library.css",
     "/shared/jev-settings.css",
     "/shared/sponsored-settings.css",
 )

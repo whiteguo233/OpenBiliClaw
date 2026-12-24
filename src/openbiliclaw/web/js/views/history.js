@@ -4,6 +4,7 @@ import {
   fetchContentHistory,
   reportClick,
   saveItem,
+  submitFeedback,
 } from "../api.js";
 import { openContentUrl } from "../app-launch.js";
 import { buildContentUrl, getCoverImageAttrs, sanitizeExternalUrl } from "../view-models.js";
@@ -34,6 +35,7 @@ const HISTORY_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 const IMAGE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>';
 const RESTORE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>';
 
+const historyLikesPending = new Set();
 let $root = null;
 let refreshGeneration = 0;
 let lastRefreshAt = 0;
@@ -185,6 +187,7 @@ function historyCardHtml(item, category, index) {
         </span>
       </button>
       ${contextsHtml}
+      ${category === "clicked" && item.can_like === true ? `<button class="btn btn-outline" type="button" data-history-like="${index}" aria-label="在 OpenBiliClaw 点赞：${esc(title)}"${item.liked || historyLikesPending.has(item.recommendation_id) ? " disabled" : ""}>${item.liked ? "已点赞" : historyLikesPending.has(item.recommendation_id) ? "提交中…" : "点赞"}</button>` : ""}
       ${item.error ? `<span class="history-card-error" role="alert">${esc(item.error)}</span>` : ""}
     </article>`;
 }
@@ -286,7 +289,8 @@ function restoreHistoryFocus(token, { preferAction = true } = {}) {
     ));
   }
   if (card && !target) {
-    target = card.querySelector("[data-history-restore]:not(:disabled):not([aria-disabled='true'])")
+    target = card.querySelector("[data-history-like]:not(:disabled)")
+      || card.querySelector("[data-history-restore]:not(:disabled):not([aria-disabled='true'])")
       || card.querySelector("[data-history-open]:not(:disabled)");
   }
   if (!target && token.action) {
@@ -353,7 +357,32 @@ async function restoreRemoved(index, contextName) {
   }
 }
 
+async function likeHistoryItem(index) {
+  const item = categoryState.clicked.items[index];
+  const id = item?.recommendation_id;
+  if (!item?.can_like || item.liked || !Number.isSafeInteger(id) || id <= 0 || historyLikesPending.has(id)) return;
+  const token = historyFocusToken({ category: "clicked", itemKey: item.item_key, action: "like" });
+  historyLikesPending.add(id);
+  item.error = "";
+  render();
+  try {
+    await submitFeedback({ recommendation_id: id, feedback_type: "like" });
+    for (const row of categoryState.clicked.items) if (row.recommendation_id === id) row.liked = true;
+  } catch {
+    for (const row of categoryState.clicked.items) {
+      if (row.recommendation_id === id) row.error = "点赞未确认，请刷新后重试。";
+    }
+  } finally {
+    historyLikesPending.delete(id);
+    render();
+    restoreHistoryFocus(token);
+  }
+}
+
 function wireInteractions() {
+  $root?.querySelectorAll("[data-history-like]").forEach((button) => {
+    button.addEventListener("click", () => void likeHistoryItem(Number(button.dataset.historyLike)));
+  });
   $root?.querySelector(".history-refresh")?.addEventListener("click", () => {
     void refreshHistory(historyFocusToken({ action: "refresh" }));
   });

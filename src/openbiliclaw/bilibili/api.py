@@ -14,7 +14,7 @@ import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from urllib.parse import quote, urlencode, urlparse
 from xml.etree import ElementTree
 
@@ -25,6 +25,9 @@ from openbiliclaw.bilibili.search_backoff import (
     read_shared_backoff,
     snapshot_from_monotonic,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,10 @@ class DanmakuFetchResult:
     @property
     def definitive(self) -> bool:
         return self.status in {"success", "no_data"}
+
+
+class SubtitleLoginRequiredError(BilibiliAPIError):
+    """The player requires a signed-in viewer for this part's caption tracks."""
 
 
 class BilibiliAuthExpiredError(BilibiliAPIError):
@@ -199,6 +206,18 @@ class FollowingUser:
     uname: str
     sign: str = ""
     mtime: int = 0
+    # Upstream omits the marker in some response shapes. Unknown is not false.
+    special: bool | None = None
+
+
+def _following_special(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip() in ("0", "1"):
+        return value.strip() == "1"
+    return None
 
 
 @dataclass
@@ -371,13 +390,19 @@ class BilibiliAPIClient:
         *,
         min_request_interval: float = 0.2,
         proxy: str | None = None,
+        before_post: Callable[[], None] | None = None,
     ) -> None:
         self._cookie = cookie
+        self._before_post = before_post
         self._min_request_interval = min_request_interval
         self._proxy = proxy or None
         self._last_request_at = 0.0
         self._rate_limit_lock = asyncio.Lock()
         self._wbi_lock = asyncio.Lock()
+        self._special_group_refresh_at = 0.0
+        self._special_group_cookie = cookie
+        self._special_group_expiry = 0.0
+        self._special_group: tuple[tuple[str, str], ...] = ()
         self._cached_wbi_keys: tuple[str, str] | None = None
         self._wbi_keys_fetched_at: float = 0.0
         self._favorite_folder_locks: dict[str, asyncio.Lock] = {}
@@ -707,6 +732,8 @@ class BilibiliAPIClient:
         """Perform an authenticated form POST and return its decoded data object."""
         self._csrf_token()
         await self._respect_rate_limit()
+        if self._before_post is not None:
+            self._before_post()
         try:
             resp = await self._client.post(f"{self._BASE_URL}{path}", data=data)
             resp.raise_for_status()
@@ -977,6 +1004,39 @@ class BilibiliAPIClient:
                 break
         return tags
 
+    async def get_subtitle_tracks(self, bvid: str, cid: int) -> list[dict[str, Any]]:
+        """Return the subtitle tracks published for one exact Bilibili part."""
+        subtitles: list[dict[str, Any]] = []
+        img_key, sub_key = await self._get_wbi_keys()
+        signed_player_params = self._sign_wbi_params(
+            {"bvid": bvid, "cid": cid},
+            img_key=img_key,
+            sub_key=sub_key,
+        )
+        player_data = await self._get_json(
+            "/x/player/wbi/v2",
+            params=signed_player_params,
+        )
+        raw_subtitle = player_data.get("subtitle", {})
+        if isinstance(raw_subtitle, dict):
+            for item in raw_subtitle.get("subtitles", []) or []:
+                if not isinstance(item, dict):
+                    continue
+                raw_url = str(item.get("subtitle_url", "") or "")
+                if raw_url.startswith("//"):
+                    raw_url = f"https:{raw_url}"
+                if raw_url:
+                    subtitles.append(
+                        {
+                            "lan": str(item.get("lan", "") or ""),
+                            "name": str(item.get("lan_doc", "") or item.get("lan", "")),
+                            "url": raw_url,
+                        }
+                    )
+        if not subtitles and player_data.get("need_login_subtitle"):
+            raise SubtitleLoginRequiredError("获取该分集字幕需要登录 B 站")
+        return subtitles
+
     async def get_play_info(
         self,
         bvid: str,
@@ -1132,32 +1192,7 @@ class BilibiliAPIClient:
 
         subtitles: list[dict[str, Any]] = []
         try:
-            img_key, sub_key = await self._get_wbi_keys()
-            signed_player_params = self._sign_wbi_params(
-                {"bvid": bvid, "cid": cid},
-                img_key=img_key,
-                sub_key=sub_key,
-            )
-            player_data = await self._get_json(
-                "/x/player/wbi/v2",
-                params=signed_player_params,
-            )
-            raw_subtitle = player_data.get("subtitle", {})
-            if isinstance(raw_subtitle, dict):
-                for item in raw_subtitle.get("subtitles", []) or []:
-                    if not isinstance(item, dict):
-                        continue
-                    raw_url = str(item.get("subtitle_url", "") or "")
-                    if raw_url.startswith("//"):
-                        raw_url = f"https:{raw_url}"
-                    if raw_url:
-                        subtitles.append(
-                            {
-                                "lan": str(item.get("lan", "") or ""),
-                                "name": str(item.get("lan_doc", "") or item.get("lan", "")),
-                                "url": raw_url,
-                            }
-                        )
+            subtitles = await self.get_subtitle_tracks(bvid, cid)
         except BilibiliAPIError:
             logger.debug("subtitle fetch failed for bvid=%s cid=%s", bvid, cid, exc_info=True)
 
@@ -1497,9 +1532,8 @@ class BilibiliAPIClient:
         items: list[dict[str, Any]] = []
         page = 1
         while len(items) < item_limit:
-            data = await self._get_json(
-                "/x/v3/fav/resource/list",
-                params={"media_id": media_id, "pn": page, "ps": effective_page_size},
+            data = await self.get_favorites_page(
+                media_id, page=page, page_size=effective_page_size
             )
             batch = _json_list(data.get("medias", []))
             if not batch:
@@ -1513,6 +1547,22 @@ class BilibiliAPIClient:
                 break
             page += 1
         return items[:item_limit]
+
+    async def get_favorites_page(
+        self, media_id: int, *, page: int, page_size: int
+    ) -> dict[str, Any]:
+        """Read one folder page including the upstream pagination evidence."""
+        return await self._get_json(
+            "/x/v3/fav/resource/list",
+            params={"media_id": media_id, "pn": page, "ps": page_size},
+        )
+
+    async def get_watch_later_page(self, *, page: int, page_size: int) -> dict[str, Any]:
+        """Read the same paginated queue used by bilibili.com/watchlater/."""
+        return await self._get_json(
+            "/x/v2/history/toview/web",
+            params={"pn": page, "ps": page_size, "viewed": 0, "key": "", "asc": 0, "need_split": 1},
+        )
 
     async def get_favorite_folders(self) -> list[FavoriteFolder]:
         """Get the authenticated user's favorite folder metadata."""
@@ -1643,6 +1693,16 @@ class BilibiliAPIClient:
                 remaining_total -= len(limited_items)
         return aggregated
 
+    @property
+    def following_owner_mid(self) -> str:
+        """Cookie account hint; a following request also confirms it via nav."""
+        value = _cookie_value(self._cookie, "DedeUserID")
+        if not _cookie_value(self._cookie, "SESSDATA") or not (
+            value.isascii() and value.isdecimal() and 1 <= len(value) <= 20
+        ):
+            return ""
+        return str(int(value)) if int(value) > 0 else ""
+
     async def get_following(
         self,
         *,
@@ -1650,7 +1710,10 @@ class BilibiliAPIClient:
         page_size: int = 50,
     ) -> list[FollowingUser]:
         """Get the authenticated user's following list."""
+        owner_mid = self.following_owner_mid
         nav = await self.get_nav_info()
+        if owner_mid and (not nav.is_login or str(nav.mid) != owner_mid):
+            raise BilibiliAuthExpiredError("Bilibili following account identity changed")
         data = await self._get_json(
             "/x/relation/followings",
             params={"vmid": nav.mid, "pn": page, "ps": page_size},
@@ -1665,9 +1728,83 @@ class BilibiliAPIClient:
                 # Never substitute the fetch time here: one sync covering 500
                 # follows would stamp them all with a single moment again.
                 mtime=max(0, _int_value(user.get("mtime"))),
+                special=_following_special(user.get("special")),
             )
             for user in users
         ]
+
+    def special_follow_group_candidates(self) -> tuple[tuple[str, str], ...]:
+        """Recent group-only hints for this exact client session, never durable follows."""
+        if (
+            self._special_group_cookie != self._cookie
+            or time.monotonic() >= self._special_group_expiry
+        ):
+            return ()
+        return self._special_group
+
+    _SPECIAL_GROUP_TIMEOUT_SECONDS: ClassVar[float] = 6.0
+
+    async def refresh_special_follow_group(self, *, owner_mid: str) -> None:
+        """Read one bounded private group snapshot; absence never changes account state.
+
+        The group is a best-effort supplement, not a verified complete inventory:
+        publish positive hints only after reaching a well-formed short page and
+        confirming the owner at both ends. Do not reuse an old group on errors.
+        """
+        cookie = self._cookie
+        if not owner_mid or self.following_owner_mid != owner_mid:
+            return
+        now = time.monotonic()
+        if self._special_group_cookie == cookie and now < self._special_group_refresh_at:
+            return
+        self._special_group_cookie = cookie
+        self._special_group = ()
+        self._special_group_expiry = 0.0
+        self._special_group_refresh_at = now + 15 * 60
+        try:
+            async with asyncio.timeout(self._SPECIAL_GROUP_TIMEOUT_SECONDS):
+                nav = await self.get_nav_info()
+                if not nav.is_login or str(nav.mid) != owner_mid or self._cookie != cookie:
+                    return
+                members: dict[str, str] = {}
+                for page in range(1, 6):
+                    payload: object = await self._get_json(
+                        "/x/relation/tag", params={"tagid": -10, "pn": page, "ps": 50}
+                    )
+                    if self._cookie != cookie:
+                        return
+                    raw = payload.get("list") if isinstance(payload, dict) else payload
+                    if not isinstance(raw, list) or len(raw) > 50:
+                        return
+                    for item in raw:
+                        if not isinstance(item, dict):
+                            return
+                        mid = item.get("mid")
+                        name = item.get("uname")
+                        if (
+                            type(mid) is not int
+                            or mid <= 0
+                            or not isinstance(name, str)
+                            or not name.strip()
+                        ):
+                            return
+                        key = str(mid)
+                        if key in members:
+                            return
+                        members[key] = name.strip()[:100]
+                    if len(raw) < 50:
+                        break
+                else:
+                    return
+                nav = await self.get_nav_info()
+                if not nav.is_login or str(nav.mid) != owner_mid or self._cookie != cookie:
+                    return
+        except (BilibiliAPIError, TimeoutError, ValueError, TypeError, AttributeError):
+            # Includes unavailable group, malformed responses and upstream
+            # throttling; do not retry or turn the result into an unfollow.
+            return
+        self._special_group = tuple(sorted(members.items(), key=lambda row: int(row[0])))
+        self._special_group_expiry = time.monotonic() + 20 * 60
 
     async def get_user_card(self, mid: int) -> dict[str, Any]:
         """Get an UP's public card plus the current user's follow state.

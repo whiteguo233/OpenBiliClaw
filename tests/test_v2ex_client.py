@@ -498,3 +498,25 @@ def test_v2ex_input_validation_is_structural_and_defensive() -> None:
         validate_v2ex_access_token("bad token\n")
     with pytest.raises(V2EXAPIError, match="missing username"):
         member_username({})
+
+
+async def test_chat_network_reader_is_anonymous_and_owned_by_direct_client(monkeypatch):
+    direct = V2EXClient(access_token="pat-123", request_interval_seconds=0)
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json=[{"id": 77, "title": "Python", "content": "你好"}])
+
+    monkeypatch.setattr(
+        "openbiliclaw.network.outbound_httpx_kwargs",
+        lambda: {"transport": httpx.MockTransport(handle)},
+    )
+    reader = direct.public_network_reader()
+    assert reader is direct.public_network_reader() and not reader.has_access_token
+    assert direct.has_access_token
+    assert (await reader.search_topics("Python")).data
+    assert (await reader.get_topic(77))["content"] == "你好"
+    assert all("authorization" not in r.headers and r.url.host == "www.v2ex.com" for r in calls)
+    await direct.aclose()
+    assert reader._http.is_closed

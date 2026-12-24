@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from openbiliclaw.discovery.engine import DiscoveryConcurrencyController
+from openbiliclaw.discovery.strategies.related_chain import RelatedChainStrategy
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 
 
@@ -571,3 +572,158 @@ async def test_related_chain_preserves_raw_llm_score_on_admitted_content() -> No
 
     assert [item.bvid for item in results] == ["BV1GOOD"]
     assert results[0].relevance_score == 0.72
+
+
+def test_old_imported_favorites_do_not_seed_first_related_chain() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.discovery.strategies.related_chain import RelatedChainStrategy
+
+    now = datetime.now(UTC)
+    memory = FakeMemoryManager(
+        events=[
+            {
+                **_event("BVOLD", event_type="favorite", title="陈年收藏"),
+                "metadata": {"snapshot": True, "fav_time": (now - timedelta(days=365)).timestamp()},
+            },
+            {
+                **_event("BVNEW", event_type="favorite", title="近期收藏"),
+                "metadata": {"snapshot": True, "fav_time": (now - timedelta(days=5)).timestamp()},
+            },
+            _event("BVLIVE", event_type="favorite", title="实际收藏"),
+        ]
+    )
+    strategy = RelatedChainStrategy(
+        bilibili_client=FakeRelatedClient({}),
+        llm_service=FakeLLMService([]),
+        memory_manager=memory,
+    )
+    assert [bvid for bvid, _ in strategy._event_seed_bvids_with_title()] == ["BVNEW", "BVLIVE"]
+
+
+@pytest.mark.asyncio
+async def test_special_creator_replaces_fallback_inside_budget_and_matches_owner_mid() -> None:
+    from openbiliclaw.discovery.strategies.related_chain import RelatedChainStrategy
+
+    class OwnerClient(FakeRelatedClient):
+        following_owner_mid = "100"
+
+    class OwnerMemory(FakeMemoryManager):
+        def load_account_sync_state(self) -> dict[str, object]:
+            return {
+                "bilibili_special_follow_by_account": {
+                    "100": {
+                        "10": {"name": "取消", "special": False},
+                        "11": {"name": "特别关注", "special": True},
+                    },
+                    "200": {"1": {"name": "另一个账号", "special": True}},
+                },
+            }
+
+    client = OwnerClient(
+        {},
+        search_results_by_query={
+            "特别关注": [
+                {"mid": "999", "bvid": "BVSAMENAME"},
+                {"mid": 11, "bvid": "BVMATCH"},
+                {"mid": 11, "bvid": "BVSECONDMATCH"},
+            ]
+        },
+    )
+    strategy = RelatedChainStrategy(
+        bilibili_client=client,
+        llm_service=FakeLLMService([]),
+        memory_manager=OwnerMemory(events=[]),
+        concurrency=DiscoveryConcurrencyController(search_budget_total=3),
+    )
+    assert await strategy._preference_seed_bvids(_build_profile()) == ["BVMATCH"]
+    assert client.search_calls == ["特别关注"]
+    client.following_owner_mid = ""
+    await strategy._preference_seed_bvids(_build_profile())
+    assert client.search_calls == ["特别关注", "纪录片"]
+
+
+@pytest.mark.asyncio
+async def test_special_group_uses_existing_seed_slot_and_ordinary_false_wins() -> None:
+    class GroupClient(FakeRelatedClient):
+        following_owner_mid = "100"
+        refreshes = 0
+
+        async def refresh_special_follow_group(self, *, owner_mid: str) -> None:
+            assert owner_mid == self.following_owner_mid
+            self.refreshes += 1
+
+        def special_follow_group_candidates(self) -> tuple[tuple[str, str], ...]:
+            return (("600", "cancelled"), ("601", "older creator"), ("602", "other creator"))
+
+    class Memory(FakeMemoryManager):
+        def load_account_sync_state(self) -> dict[str, object]:
+            return {
+                "bilibili_special_follow_by_account": {
+                    "100": {
+                        "600": {"special": False},
+                        "11": {"special": True, "name": "direct creator"},
+                    }
+                }
+            }
+
+    client = GroupClient(
+        {},
+        search_results_by_query={
+            "direct creator": [{"mid": 11, "bvid": "BVDIRECT"}],
+            "older creator": [{"mid": 601, "bvid": "BVOK"}],
+            "other creator": [{"mid": 602, "bvid": "BVOTHER"}],
+        },
+    )
+    strategy = RelatedChainStrategy(
+        bilibili_client=client,
+        llm_service=FakeLLMService([]),
+        memory_manager=Memory(events=[]),
+        concurrency=DiscoveryConcurrencyController(search_budget_total=3),
+    )
+    for expected in ("BVDIRECT", "BVOK", "BVOTHER", "BVDIRECT"):
+        assert await strategy._preference_seed_bvids(_build_profile()) == [expected]
+    assert client.search_calls == [
+        "direct creator",
+        "older creator",
+        "other creator",
+        "direct creator",
+    ]
+    assert client.refreshes == 4
+
+
+def test_ordinary_creator_order_uses_recent_source_evidence_without_changing_profile(
+    tmp_path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.storage.database import Database
+
+    profile = _build_profile()
+    profile.preferences.favorite_up_users = ["A", "Z", "imported"]
+    now = datetime.now(UTC)
+    db = Database(tmp_path / "events.db")
+    memory = MemoryManager(tmp_path, database=db)
+    memory.initialize()
+    try:
+        strategy = RelatedChainStrategy(
+            bilibili_client=FakeRelatedClient({}),
+            llm_service=FakeLLMService([]),
+            memory_manager=memory,
+        )
+        assert strategy._ordinary_creator_seed(profile) == "A"
+        for name, when, quality in (
+            ("A", now - timedelta(days=4), "source"),
+            ("Z", now - timedelta(days=1), "source"),
+            ("imported", now, "ingest"),
+        ):
+            db.insert_event(
+                "like",
+                source_platform="bilibili",
+                metadata={"up_name": name, "timestamp": when.isoformat(), "time_quality": quality},
+            )
+        assert strategy._ordinary_creator_seed(profile) == "Z"
+        assert profile.preferences.favorite_up_users == ["A", "Z", "imported"]
+    finally:
+        db.close()

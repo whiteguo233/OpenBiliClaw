@@ -1,0 +1,141 @@
+{
+  "environment": "Isolated chat API, guest browser. Local snapshots are synthetic fixtures. Each persisted reply matched its final event.",
+  "runs": [
+    {
+      "case": "yt",
+      "tool_results": 1,
+      "failed": 0,
+      "complete": true,
+      "cues": 466,
+      "page_chars": 1500,
+      "verified_bytes": {
+        "srt": 38741,
+        "txt": 24522
+      },
+      "read_materials": {
+        "subtitles": 1
+      }
+    },
+    {
+      "case": "zh",
+      "tool_results": 1,
+      "failed": 0,
+      "complete": true,
+      "cues": 60,
+      "page_chars": 1121,
+      "verified_bytes": {
+        "srt": 3995,
+        "txt": 2352
+      },
+      "read_materials": {
+        "subtitles": 1
+      }
+    },
+    {
+      "case": "preview",
+      "tool_results": 1,
+      "failed": 0,
+      "complete": false,
+      "cues": 12,
+      "page_chars": 290,
+      "read_materials": {
+        "transcript": 1
+      }
+    },
+    {
+      "case": "resume",
+      "tool_results": 1,
+      "failed": 0,
+      "complete": false,
+      "cues": 120,
+      "page_chars": 1500,
+      "verified_bytes": {
+        "txt": 5750,
+        "srt": 9020
+      },
+      "read_materials": {
+        "transcript": 1
+      }
+    },
+    {
+      "case": "bili",
+      "tool_results": 1,
+      "failed": 0,
+      "complete": true,
+      "cues": 145,
+      "page_chars": 1500,
+      "verified_bytes": {
+        "srt": 10488,
+        "txt": 6443
+      },
+      "read_materials": {
+        "transcript": 1
+      }
+    },
+    {
+      "case": "ext",
+      "tool_results": 21,
+      "failed": 6,
+      "read_materials": {
+        "excerpt": 2,
+        "snapshot": 6
+      }
+    },
+    {
+      "case": "narrow",
+      "tool_results": 2,
+      "failed": 2,
+      "read_materials": {}
+    },
+    {
+      "case": "bare",
+      "tool_results": 6,
+      "failed": 2,
+      "read_materials": {
+        "snapshot": 2
+      }
+    },
+    {
+      "case": "outside",
+      "tool_results": 2,
+      "failed": 2,
+      "read_materials": {}
+    },
+    {
+      "case": "anime",
+      "tool_results": 6,
+      "failed": 0,
+      "read_materials": {
+        "body": 2,
+        "catalog": 2
+      }
+    },
+    {
+      "case": "monitor",
+      "tool_results": 29,
+      "failed": 4,
+      "read_materials": {
+        "catalog": 1,
+        "web_text": 10,
+        "subtitles": 1
+      }
+    },
+    {
+      "case": "simple",
+      "tool_results": 6,
+      "failed": 2,
+      "read_materials": {
+        "snapshot": 2
+      }
+    },
+    {
+      "case": "v2ex",
+      "tool_results": 6,
+      "failed": 0,
+      "read_materials": {
+        "body": 2,
+        "readme": 2
+      }
+    }
+  ]
+}

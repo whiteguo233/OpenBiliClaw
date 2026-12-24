@@ -647,6 +647,11 @@ async function fetchLinuxdoJson(
       }
       throw new LinuxdoHttpError(0, "linuxdo_network_error", safePath);
     }
+    // A confirmed browser verification response is not a search result.
+    // Do not read or export the challenge document.
+    if (response.headers.get("cf-mitigated")?.trim().toLowerCase() === "challenge") {
+      throw new LinuxdoHttpError(response.status, "linuxdo_verification_required", safePath);
+    }
     const declaredLength = Number(response.headers.get("content-length"));
     if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
       throw new LinuxdoHttpError(response.status, "linuxdo_response_too_large", safePath);
@@ -778,8 +783,9 @@ async function hydrateTopicDetails(
 ): Promise<{ items: LinuxdoTaskItem[]; errors: Record<string, string> }> {
   const hydrated: LinuxdoTaskItem[] = [];
   const errors: Record<string, string> = {};
+  let verificationRequired = false;
   for (const item of items) {
-    if (missingTopicDetailFields(item).length === 0) {
+    if (verificationRequired || missingTopicDetailFields(item).length === 0) {
       hydrated.push(item);
       continue;
     }
@@ -793,7 +799,10 @@ async function hydrateTopicDetails(
       }
       hydrated.push(merged);
     } catch (error) {
-      errors[`detail:${item.topic_id}`] = taskErrorCode(error);
+      const code = taskErrorCode(error);
+      errors[`detail:${item.topic_id}`] = code;
+      // Keep already read topics; do not issue any more requests in this task.
+      verificationRequired = code === "linuxdo_verification_required";
       hydrated.push(item);
     }
   }
@@ -1169,7 +1178,10 @@ async function runDiscovery(message: LinuxdoExecuteMessage): Promise<{
       }
     }
     let retained = dedupeItems(rows).slice(0, totalLimit);
-    if (message.hydrate_topic_details === true) {
+    if (
+      message.hydrate_topic_details === true &&
+      !Object.values(inputErrors).includes("linuxdo_verification_required")
+    ) {
       const detail = await hydrateTopicDetails(retained, timeoutMs);
       retained = detail.items;
       Object.assign(inputErrors, detail.errors);
@@ -1286,7 +1298,10 @@ async function runDiscovery(message: LinuxdoExecuteMessage): Promise<{
     }
   }
   let retained = dedupeItems(rows).slice(0, totalLimit);
-  if (message.hydrate_topic_details === true) {
+  if (
+    message.hydrate_topic_details === true &&
+    !Object.values(inputErrors).includes("linuxdo_verification_required")
+  ) {
     const detail = await hydrateTopicDetails(retained, timeoutMs);
     retained = detail.items;
     Object.assign(inputErrors, detail.errors);

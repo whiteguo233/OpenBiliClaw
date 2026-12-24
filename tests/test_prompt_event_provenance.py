@@ -7,10 +7,15 @@ prompt shape: inventory arrives as one row, ingest time never arrives at all.
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from openbiliclaw.llm.prompts import (
     _INSIGHT_SYSTEM_PROMPT,
     _PREFERENCE_ANALYSIS_SYSTEM_PROMPT,
     build_awareness_prompt,
+    build_awareness_with_confusions_prompt,
     build_preference_analysis_prompt,
     build_soul_profile_prompt,
 )
@@ -110,3 +115,50 @@ def test_soul_profile_prompt_forbids_inventory_as_extraversion_evidence() -> Non
 
 def test_insight_prompt_forbids_mbti_as_evidence() -> None:
     assert "MBTI 不是证据" in _INSIGHT_SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize("view", ("legacy", "compact-v1"))
+@pytest.mark.parametrize("path", ("preference", "awareness", "awareness_with_confusions"))
+def test_real_cognition_prompt_paths_render_one_validated_action_time(view: str, path: str) -> None:
+    events: list[dict[str, object]] = [
+        {
+            "event_type": "like",
+            "title": "真实动作",
+            "metadata": json.dumps(
+                {"timestamp": "1785532358000", "liked_at": "2001-01-01T00:00:00Z"}
+            ),
+        },
+        {
+            "event_type": "like",
+            "title": "时间未知",
+            "metadata": {"timestamp": 200_000_000_000_000, "time_quality": "source"},
+            "created_at": "2002-01-01T00:00:00Z",
+        },
+    ]
+    before = json.dumps(events)
+    if path == "preference":
+        messages = build_preference_analysis_prompt(
+            events=events, existing_preference={}, input_view=view
+        )
+    else:
+        builder = (
+            build_awareness_prompt
+            if path == "awareness"
+            else build_awareness_with_confusions_prompt
+        )
+        messages = builder(events=events, preference_summary={}, soul_profile={}, input_view=view)
+
+    prompt = messages[1]["content"]
+    assert prompt.count("2026-07-31T21:12:38+00:00") == 1
+    assert '"time_quality": "source"' in prompt
+    assert '"time_quality": "ingest"' in prompt
+    for inaccurate in (
+        "created_at",
+        "2002-01-01",
+        "liked_at",
+        "2001-01-01",
+        "1785532358000",
+        "1976",
+    ):
+        assert inaccurate not in prompt
+    assert json.dumps(events) == before

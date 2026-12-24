@@ -230,6 +230,10 @@
             ]
         }
     ],
+    "options_ui": {
+        "page": "popup/bili-page-entry-options.html",
+        "open_in_tab": true
+    },
     "action": {
         "default_popup": "popup/popup.html",
         "default_icon": {

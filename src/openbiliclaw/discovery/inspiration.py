@@ -13,7 +13,7 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -155,6 +155,10 @@ class ExaPreviewItem:
     title: str
     url: str
     highlights: Sequence[str] = ()
+    # Chat-only annotations do not alter discovery preview identity.
+    engagement: Mapping[str, int] | None = field(default=None, compare=False, repr=False)
+    promotion_text: str = field(default="", compare=False, repr=False)
+    relevance: str = field(default="", compare=False, repr=False)
 
 
 @dataclass(frozen=True)

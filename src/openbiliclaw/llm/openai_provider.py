@@ -309,7 +309,7 @@ class OpenAIProvider(LLMProvider):
             if (
                 not content.strip()
                 and self._provider_name == "openai_compatible"
-                and not self._is_minimax_flash(effective_model)
+                and not self._requires_minimax_adaptive_reasoning(effective_model)
                 and reasoning_effort is not None
                 and not effective_reasoning_effort
                 and self._reasoning_like_content(getattr(choice, "message", None))
@@ -456,6 +456,7 @@ class OpenAIProvider(LLMProvider):
         if not content.strip() and not tool_calls:
             raise self._empty_content_error(choice)
 
+        reasoning, details = self._minimax_tool_history(effective_model, message)
         return LLMResponse(
             content=content,
             model=response.model,
@@ -463,11 +464,8 @@ class OpenAIProvider(LLMProvider):
             usage=self._chat_usage(response),
             raw=response,
             tool_calls=tool_calls or None,
-            reasoning_content=(
-                str(getattr(message, "reasoning_content", "") or "")
-                if self._is_minimax_flash(effective_model)
-                else ""
-            ),
+            reasoning_content=reasoning,
+            reasoning_details=details or None,
         )
 
     def _chat_completion_kwargs(
@@ -633,6 +631,7 @@ class OpenAIProvider(LLMProvider):
         stream = await self._chat_stream_request(**kwargs)
         parts: list[str] = []
         reasoning_parts: list[str] = []
+        reasoning_details: list[dict[str, Any]] = []
         pending_calls: dict[int, dict[str, Any]] = {}
         model_seen = ""
         usage: dict[str, int] | None = None
@@ -652,8 +651,10 @@ class OpenAIProvider(LLMProvider):
                     if content:
                         parts.append(content)
                         yield LLMStreamChunk(delta=content)
-                    if self._is_minimax_flash(kwargs["model"]):
-                        reasoning_parts.append(str(getattr(delta, "reasoning_content", "") or ""))
+                    reasoning, details = self._minimax_tool_history(kwargs["model"], delta)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                    reasoning_details.extend(details)
                     for raw_call in getattr(delta, "tool_calls", None) or []:
                         index = int(getattr(raw_call, "index", 0) or 0)
                         entry = pending_calls.setdefault(
@@ -698,7 +699,8 @@ class OpenAIProvider(LLMProvider):
                 provider=self._provider_name,
                 usage=usage,
                 tool_calls=tool_calls or None,
-                reasoning_content="".join(reasoning_parts),
+                reasoning_content="" if reasoning_details else "".join(reasoning_parts),
+                reasoning_details=reasoning_details or None,
             )
         )
 
@@ -1249,12 +1251,10 @@ class OpenAIProvider(LLMProvider):
         current: list[str] = []
         text_pattern = ""
         if self._is_minimax_endpoint():
-            current = ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+            current = ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"]
             text_pattern = r"(?:minimax-(?:m\d|text-\d|vl-\d)|abab\d)"
         elif (urlparse(self.base_url).hostname or "").lower() == "openrouter.ai":
-            # Live catalog (2026-10-23) lists the paid route only; a ``:free``
-            # variant is absent. Prioritize whatever the endpoint advertises.
-            current = ["minimax/minimax-m3.1-flash", "minimax/minimax-m3"]
+            current = ["minimax/minimax-m4", "minimax/minimax-m3.1-flash", "minimax/minimax-m3"]
             text_pattern = r"minimax/(?:minimax-(?:m\d|\d|text-\d|vl-\d)|abab\d)"
         if current:
             # Discovery is advisory: saved/custom IDs still pass through requests.
@@ -1298,11 +1298,11 @@ class OpenAIProvider(LLMProvider):
         """
 
         normalized = effort.strip().lower()
-        if self._is_minimax_flash(model):
-            # Flash always reasons: empty means the API default, not disabled.
+        if self._requires_minimax_adaptive_reasoning(model):
+            # These models always reason: empty means the API default, not disabled.
             if normalized and normalized not in {"low", "medium", "high", "xhigh", "max"}:
                 raise LLMProviderError(
-                    "MiniMax-M3.1-Flash requires adaptive reasoning; use low, medium, "
+                    f"{model} requires adaptive reasoning; use low, medium, "
                     "high, xhigh, max, or leave reasoning_effort empty."
                 )
             if self._provider_name == "openrouter":
@@ -1320,13 +1320,29 @@ class OpenAIProvider(LLMProvider):
 
     def _is_minimax_endpoint(self) -> bool:
         parsed = urlparse(self.base_url)
-        return (parsed.hostname or "").lower() in {"api.minimax.io", "api.minimaxi.com"}
+        return (parsed.hostname or "").lower() in {
+            "api.minimax.io",
+            "api.minimax.cn",
+            "api.minimaxi.com",
+        }
 
-    def _is_minimax_flash(self, model: str) -> bool:
-        return (self._is_minimax_endpoint() and model == "MiniMax-M3.1-Flash") or (
+    def _requires_minimax_adaptive_reasoning(self, model: str) -> bool:
+        return (self._is_minimax_endpoint() and model in {"MiniMax-M4", "MiniMax-M3.1-Flash"}) or (
             (urlparse(self.base_url).hostname or "").lower() == "openrouter.ai"
-            and model == "minimax/minimax-m3.1-flash"
+            and model in {"minimax/minimax-m4", "minimax/minimax-m3.1-flash"}
         )
+
+    def _minimax_tool_history(self, model: str, part: object) -> tuple[str, list[dict[str, Any]]]:
+        """Prefer OpenRouter's opaque sequence over its duplicate text projection."""
+        if not self._requires_minimax_adaptive_reasoning(model):
+            return "", []
+        text = self._read_message_field(part, "reasoning_content")
+        if (urlparse(self.base_url).hostname or "").lower() == "openrouter.ai":
+            details = self._read_message_field(part, "reasoning_details")
+            if isinstance(details, list) and details and all(isinstance(d, dict) for d in details):
+                return "", details
+            text = text or self._read_message_field(part, "reasoning")
+        return (text if isinstance(text, str) else ""), []
 
     def _is_official_openai_endpoint(self) -> bool:
         if not self.base_url.strip():

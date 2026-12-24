@@ -11,6 +11,7 @@ import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-t
 import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
 import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
+import { createDiscoveryReceipt } from "./discovery-task-receipt.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const POLL_ALARM_NAME = "openbiliclaw-zhihu-task-poll";
@@ -24,6 +25,8 @@ const MAX_TIMEOUT_MS = 300_000;
 
 export interface ZhihuLegacyTask {
   id: string;
+  claim_token?: string;
+  receiptUrl?: string;
   type: ZhihuTaskType;
   scopes?: ZhihuScope[];
   profile_slug?: string;
@@ -93,25 +96,37 @@ let currentTask: ZhihuLegacyTask | null = null;
 
 async function fetchNextTask(): Promise<ZhihuTask | null> {
   try {
-    const resp = await authenticatedFetch(await apiUrl("/sources/zhihu/next-task"));
+    const requestUrl = await apiUrl("/sources/zhihu/next-task?discovery_lease=true");
+    const resp = await authenticatedFetch(requestUrl);
     if (resp.status === 204) return null;
     if (!resp.ok) return null;
     const payload: unknown = await resp.json();
-    return isValidZhihuTask(payload) ? payload : null;
+    if (!isValidZhihuTask(payload)) return null;
+    if (payload.type === "native_save") return payload;
+    return {
+      ...payload,
+      claim_token: typeof payload.claim_token === "string" ? payload.claim_token : undefined,
+      receiptUrl: requestUrl.replace(/next-task\?discovery_lease=true$/, "task-result"),
+    };
   } catch {
     return null;
   }
 }
 
-async function postTaskResult(result: ZhihuTaskResult): Promise<void> {
+const receipt = createDiscoveryReceipt("zhihu");
+let transferInFlight = false;
+
+async function finishTask(result: ZhihuTaskResult): Promise<void> {
+  const task = currentTask;
+  if (!task || result.task_id !== task.id || transferInFlight) return;
+  transferInFlight = true;
+  let delivered = false;
   try {
-    await authenticatedFetch(await apiUrl("/sources/zhihu/task-result"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(result),
-    });
-  } catch {
-    // Backend transient unavailability — drop rather than crash.
+    delivered = await receipt.deliver({ ...result }, task.claim_token, task.receiptUrl);
+  } finally {
+    transferInFlight = false;
+    if (currentTask === task) cleanupTask();
+    if (!delivered) schedulePoll();
   }
 }
 
@@ -176,19 +191,19 @@ function cleanupTask(): void {
   currentTask = null;
   taskInFlight = false;
   releaseDispatcherMutex("zhihu");
+  if (pendingWake) schedulePoll(0);
 }
 
 function armTaskTimeout(task: ZhihuLegacyTask): void {
   const ms = computeZhihuTaskTimeoutMs(task);
   taskTimeoutId = setTimeout(async () => {
-    await postTaskResult({
+    await finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
       scope_counts: {},
       error: "task_timeout",
     });
-    cleanupTask();
   }, ms);
 }
 
@@ -238,21 +253,20 @@ function sendExecuteMessage(): void {
     })
     .catch(() => {
       if (!currentTask || currentTask.id !== expectedTask.id) return;
-      void postTaskResult({
+      void finishTask({
         task_id: expectedTask.id,
         status: "failed",
         items: [],
         scope_counts: {},
         error: "sendMessage_failed",
-      });
-      cleanupTask();
+      }).catch(() => {});
     });
 }
 
 export async function executeTask(
   task: ZhihuTask,
   nativeDependencies: ZhihuNativeSaveDispatchDependencies = ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES,
-  mutexAlreadyHeld: boolean = false,
+  mutexAlreadyHeld = false,
 ): Promise<boolean> {
   if (task.type === "native_save") {
     if (taskInFlight) return false;
@@ -274,27 +288,25 @@ export async function executeTask(
   try {
     tab = await createTaskTab({ url: ZHIHU_TASK_TAB_URL, active: shouldOpenZhihuTaskActive(task) });
   } catch {
-    await postTaskResult({
+    await finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
       scope_counts: {},
       error: "tab_create_failed",
     });
-    cleanupTask();
     return true;
   }
 
   taskTabId = tab.id ?? null;
   if (taskTabId === null) {
-    await postTaskResult({
+    await finishTask({
       task_id: task.id,
       status: "failed",
       items: [],
       scope_counts: {},
       error: "tab_id_unknown",
     });
-    cleanupTask();
     return true;
   }
 
@@ -303,43 +315,74 @@ export async function executeTask(
   return true;
 }
 
-export async function handleZhihuTaskResult(result: ZhihuTaskResult): Promise<void> {
-  if (!currentTask || result.task_id !== currentTask.id) return;
-  await postTaskResult(result);
-  cleanupTask();
+export async function handleZhihuTaskResult(
+  result: ZhihuTaskResult,
+  senderTabId?: number | null,
+): Promise<void> {
+  if (senderTabId !== undefined && (senderTabId === null || senderTabId !== taskTabId)) return;
+  await finishTask(result);
 }
 
-let pollInFlight: Promise<void> | null = null;
+let pendingWake = false;
+let pollInFlight = false;
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let retryCount = 0;
+
+function schedulePoll(delay?: number): void {
+  if (retryTimer !== null) {
+    if (delay !== 0) return;
+    clearTimeout(retryTimer);
+  }
+  const seconds = Math.min(30, 2 ** Math.min(5, retryCount++));
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    void pollNextTask().catch(() => schedulePoll());
+  }, delay ?? seconds * 1000);
+}
 
 async function pollNextTask(): Promise<void> {
-  if (pollInFlight) return pollInFlight;
-  const running = (async () => {
+  pendingWake = true;
+  if (pollInFlight || taskInFlight || transferInFlight) return;
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  pollInFlight = true;
+  pendingWake = false;
+  let acquired = false;
+  let transferred = false;
+  try {
     await ensureNativeSaveTaskRecovery();
-    if (taskInFlight) return;
-    if (!tryAcquireDispatcherMutex("zhihu")) return;
-    let releaseOnExit = true;
-    try {
-      const task = await fetchNextTask();
-      if (!task) return;
-      if (task.type === "native_save") {
-        releaseDispatcherMutex("zhihu");
-        releaseOnExit = false;
-        await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, false);
-        return;
-      }
-      const accepted = await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, true);
-      if (accepted) {
-        releaseOnExit = false;
-      }
-    } finally {
-      if (releaseOnExit) releaseDispatcherMutex("zhihu");
+    if (!(await receipt.flush())) {
+      schedulePoll();
+      return;
     }
-  })();
-  pollInFlight = running;
-  void running.finally(() => {
-    if (pollInFlight === running) pollInFlight = null;
-  });
-  return running;
+    if (!tryAcquireDispatcherMutex("zhihu")) {
+      schedulePoll();
+      return;
+    }
+    acquired = true;
+    const task = await fetchNextTask();
+    if (!task) {
+      retryCount = 0;
+      return;
+    }
+    retryCount = 0;
+    if (task.type === "native_save") {
+      releaseDispatcherMutex("zhihu");
+      acquired = false;
+      await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, false);
+      return;
+    }
+    const accepted = await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, true);
+    if (accepted) {
+      transferred = true;
+    }
+  } finally {
+    if (acquired && !transferred) releaseDispatcherMutex("zhihu");
+    pollInFlight = false;
+    if (pendingWake && !taskInFlight && retryTimer === null) schedulePoll(0);
+  }
 }
 
 function pollNextTaskBestEffort(): void {

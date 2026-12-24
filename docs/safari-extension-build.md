@@ -154,6 +154,8 @@ clean/typecheck 目标隔离；`build-assets.test.ts` 新增 `verifyBuildAssets(
 Xcode 的普通 build 会注入调试基础权限，正式打包显式设置
 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO` 与 `ENABLE_HARDENED_RUNTIME=YES`，避免
 宿主和 appex 携带 `com.apple.security.get-task-allow` 被 Apple 拒绝。
+打包通过 `extension/scripts/safari-signing/` 的目标专用文件保留 Xcode 转换器要求的沙盒权限。
+签名后的宿主或 appex 若缺少 App Sandbox 或开放调试附加，打包会在归档、公证前停止。
 公证必须返回 `Accepted` 后才 staple；拒绝时输出 Apple 诊断并终止。
 本地可用 `APPLE_NOTARY_KEYCHAIN_PROFILE`（可选 `APPLE_NOTARY_KEYCHAIN`）复用
 钥匙串凭据；CI 继续使用既有 Apple Secrets，不需要新增秘密。

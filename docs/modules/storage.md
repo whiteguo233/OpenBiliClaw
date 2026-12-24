@@ -12,6 +12,15 @@
 | `storage/maintenance.py` 在线备份与原子修复 | `create_database_backup()` 改用 SQLite Online Backup API（`Connection.backup()`）+ 临时文件 `os.replace()`；`repair_database()` 校验后同目录 `os.replace()` 原子替换并同步清理 `-wal`/`-shm`、捕获 `OSError`；`check_database_integrity()` 使用只读 URI（`mode=ro`）避免新建空库；`list_database_holders()` 在无 `lsof`/Windows 环境回退至跨平台排他锁检测；`rotate_database_backups()` 按日/周分组、尊重 `now` 参数并支持含 `-` 的库名 |
 | `storage/x_health.py` 与 `storage/metadata_repair.py` | `XSourceHealthStore` 补齐写事务 `rollback()`、多进程 `duplicate column name` 幂等与非 `XClientError` 异常过滤；`repair_metadata()` 在 `BEGIN IMMEDIATE` 内按 `rowid + bvid + source_platform` 校验回写，修复 `published_at` 时同步重算 `temporal_*` 字段 |
 
+## 聊天内容研究（PR #150）
+
+收录和收藏的关键词按空格分词，所有词均须在同一条目的标题、作者、简介、正文或标签中出现。`Pallets Flask` 可命中 `pallets/flask`。
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 资料分级 | `find_content` 读取时排除空白、已删除或已移除的正文和简介；简介与标题相同则只标标题。只读归一化，不修改已有记录。 |
+| 内容研究只读查询 | `storage.content_research.find_content` 按稳定 item_key 关联收藏成员、缓存与原始候选，支持字面主题过滤、游标翻页、原文按字符续读。 |
+
 ## Jev 矛盾证据停放（2026-11-06）
 
 | 已实现能力 / 公共 API | 合同 |
@@ -165,7 +174,7 @@
 | 待确认列表批量可见性读取 | ✅ | `get_chat_confirmation_refs(session=...)` 用一次连接/查询读取当前 surface 已打开的活动对象，过滤条件与逐 ref 的 `get_chat_confirmation_turn()` 一致；避免数百个待聊对象每次轮询都创建数百个 SQLite 连接 |
 | 推荐读取事务内复用 | ✅ | 隔离快照和库存读取复用同一事务的动态阈值及相同 SQL 原始行；每次仍执行完整资格过滤与独立 topic window，事务结束清空。 |
 | Tailnet 节点身份 / helper / 待用凭据迁移隔离 | ✅ | `data/tailnet/` 同时属于导出排除根与目标应用保留根；`.obcbackup` 不含 tsnet 私钥、状态或 `.bootstrap-credential.json`。后者只在本机设置页提交后以私有权限等待下一次启动，仅在 helper 进入 `ready` 后删除（失败/卡住保留以便重试）。目标保留根含嵌套 symlink 时 fail closed。`data/bin/` 的任何大小写变体在导出与导入都被排除；只保留目标机 exact native helper 普通文件，POSIX 还要求原文件可执行再恢复 `0700`，来源包不能迁入 executable。 |
-| 观看完播判定（2026-07-27+） | ✅ | `events.inferred_satisfaction` 现在也覆盖 `view`：`sources/event_format._classify_view_completion` **只判正向**——完播 ≥`_FINISHED_WATCH_MIN_RATIO`（0.8）且观看 ≥15 秒记 `positive/finished_watch`，其余保持 `unknown/fallback`。低完播刻意不判负（自动播放 / 误点 / 预告 / 重看进度重置都长这样），否则会污染 `recent_negative_exemplars` 并影响内容评估。阈值校准见常量注释；改动 `watch_seconds` 来源后需重新校准 |
+| 观看完播判定（2026-07-27+） | ✅ | `events.inferred_satisfaction` 现在也覆盖 `view`：`sources/event_format._classify_view_completion` **只判正向**——实测 `watch_seconds` 占视频时长 ≥`_FINISHED_WATCH_MIN_RATIO`（0.8）且观看 ≥15 秒记 `positive/finished_watch`，其余保持 `unknown/fallback`。低完播刻意不判负（自动播放 / 误点 / 预告 / 重看进度重置都长这样），否则会污染 `recent_negative_exemplars` 并影响内容评估。`progress` 只代表播放位置，不参与判定。 |
 | SQLite schema 初始化 | ✅ | `Database.initialize()` 自动创建核心表和索引，支持旧库增量补列 / 补索引；成熟库会自动补 `recommendations(bvid)` 与 `events(event_type, id DESC)` 热路径索引，并创建 `seen_items` canonical 已看账本。旧库初始化时按游标增量回填全部历史「已消费」事件（`view` / `favorite` / `like` / `coin`），不受旧版 2000 条窗口限制；类型集扩大时按 `scanned_event_types_version` 自动倒回重扫一次。 |
 | 视觉 / 弹幕 provenance 迁移 | ✅ | 旧 `content_cache` 自动补 keyframe/danmaku fingerprint、维度和采样签名列；旧 `user_visual_clusters` 补 provenance，另建单行 profile state。keyframe/danmaku selector 只对已有向量（`keyframe_count > 0` / `danmaku_text` 非空）响应 provider/model namespace、维度变化；确认 source no-data 的行不会因 namespace 或采样签名变化反复抓取。请求或已存维度为 0 都表示未知，不当作已证实不兼容；只有两个正维度实际不同才重排 |
 | 初始化运行租约 | ✅ | `init_runs` 同时持久化 `sequence/updated_at`（owner heartbeat）与 `progress_sequence/progress_at`（有效业务进展）。旧库自动补列并从 `updated_at` 回填；预约新 run 时两套时钟一起重置，运行期 orphan reconcile 可安全释放没有 owner 的 `starting/running` 行。 |
@@ -227,6 +236,8 @@ fresh servable pool predicate，并可按 embedding fingerprint、正维度和 s
 增量补列，旧的无 provenance 行不会被当作当前 embedding namespace 的完成结果。
 
 ## 公开 API
+
+`sources.event_format.normalize_history_view(event)` 在读取旧版 B 站 `view` 快照时将历史播放位置还原为 `metadata.playback_position_seconds`。带实测停留来源或页面停留时长的事件保持原样。此函数不会回写数据库。
 
 ### 动态来源注册与身份
 
@@ -443,6 +454,9 @@ membership = db.upsert_saved_membership("favorite", item, note="稍后整理")
 native = db.ensure_native_save_state("favorite", item.item_key, "favorite")
 current = db.get_saved_membership("favorite", item.item_key)
 rows = db.list_saved_memberships("favorite", limit=50, offset=0)
+bili_rows = db.list_saved_memberships("favorite", platform="bilibili")
+# Import an explicitly selected Bilibili membership without rewriting title/note/time.
+db.upsert_saved_membership("favorite", item, preserve_existing=True)
 
 task_rows = db.create_native_sync_task_snapshot(
     "favorite", [item.item_key], "task-id", "manual_selected"
@@ -981,3 +995,13 @@ db.suppress_low_confidence_recommendations()
 | 已实现能力 | 公共接口与边界 |
 | --- | --- |
 | storage | 新增 `storage.metadata_repair.repair_metadata(database, apply=False, backup=None)` 及 `python -m openbiliclaw.storage.metadata_repair`。默认只读预览；apply 必须提供不存在的备份路径，使用 SQLite backup 获取一致副本，然后条件更新空字段。仅同平台同内容 ID 可互补作者、绝对日期、正文、描述、标签；冲突不择一，历史相对日期不复制，评分/状态/行为不改，也不发网络/模型请求。 |
+
+### 本地画像重算预检
+
+`Database.read_profile_rebuild_events(path, limit=...)` 通过只读 SQLite 连接复用
+`query_events` 的排序与失活账号过滤，不创建或迁移数据库、不修改任何事件。
+此入口供 CLI 预检和执行前范围复核；模型费用仍通过独立的用量账本记录。
+
+## B 站清单只读快照
+
+`memory/bilibili_library_mirror.json` 用原子替换保存当前上次更新的单账号、已选择清单快照；本地快照仅保存来源标题、BV/视频标题、读取状态和时间，不保存凭据。登录账号不匹配时不读取旧快照；快照本身不进入 SQLite saved membership、行为事件、历史或画像表。显式导入只增补独立的 normalized membership；`upsert_saved_membership(..., preserve_existing=True)` 在事务内保留已有列表成员、备注、时间与跨表共享的内容元数据，`list_saved_memberships(..., platform="bilibili")` 在分页前筛出同站内容。

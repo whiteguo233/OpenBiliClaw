@@ -49,7 +49,31 @@ CLI `chat` 仍使用 legacy 单轮对话；网页搜索、链接阅读与聊天�
 
 ## 全局选项
 
-`openbiliclaw rebuild-profile --source instagram --limit 5000` 从本地已保存事件重新分析偏好并生成画像，使用当前 LLM 路由，不重新抓取平台数据，也不要求 B 站登录（包括仅重建 B 站已有事件的情况）。它会更新所选 project/data root 的画像，验证时必须显式设置隔离的 `OPENBILICLAW_PROJECT_ROOT`。没有事件时仍非零退出；配置检查保持启用。`--source` 支持事件 metadata 中的来源标识，不限于旧帮助列出的四个平台。
+### 本地画像重算（`rebuild-profile`）
+
+```bash
+# 预检：不联网抓取、不调用模型、不改写画像。
+openbiliclaw rebuild-profile --source instagram --limit 5000
+# 要执行时先退出运行中的后端，再加 --apply；交互终端还会确认。
+openbiliclaw rebuild-profile --source instagram --limit 5000 --apply
+```
+
+`--limit` 先选最近的有效本地事件，`--source` 再按事件来源过滤；不要求 B 站登录。
+预检打印选中数、来源分布、已知动作日期、未知时间条数与模型调用粗估。请求可能因 prompt
+大小或错误恢复拆分，实际费用取决于配置模型和用量，不能从该粗估推出免费或上限。
+`--no-analyze` 保留偏好文件，仅重新综合画像。没有事件则非零退出；执行时仍检查模型配置。
+`--stage-timeout 秒数` 可限制单个模型阶段等待时间，超时不会发布画像。
+
+这是 CLI 的离线维护路径，暂不新增桌面 Web、移动 Web 或插件入口。旧画像初次缺少
+分析规则版本、或版本低于当前应用时，`profile` 和预检会说明变更原因；可以按原样继续用，
+不会自动调用模型或改写。退出后端后可运行 `rebuild-profile --skip-upgrade` 跳过本版提示；
+只记录忽略状态，不修改画像规则版本。较新应用写入的规则版本不能用旧应用执行重算。限来源重算只记
+范围回执，不把其它来源标记为已重算；`--no-analyze` 不改变规则版本。
+
+会在 `memory/profile_rebuild_backups/before-*/` 保留旧文件。普通写入错误或 Ctrl-C
+会自动回滚；进程被强制结束时，下次启动后端会在打开实时运行组件前按恢复记录校验并回滚。
+如发现第三方新改动或备份缺损，暂停恢复而不是覆盖改动，请核对指定备份的
+`manifest.json`。验证时使用隔离的 `OPENBILICLAW_PROJECT_ROOT`。
 
 ```bash
 openbiliclaw [--log-level DEBUG|INFO|WARNING|ERROR] <命令>
@@ -128,7 +152,7 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 | `tls-proxy enable [--san HOST_OR_IP]...` | 持久开启可选 LAN/self-managed HTTPS 入口 | ✅ |
 | `tls-proxy disable` | 持久关闭 TLS 入口（不删除证书） | ✅ |
 | `tls-proxy status` | 显示开关、端口、证书目录与 SAN | ✅ |
-| `init [--language locale]` | 首次初始化 / `--force` 重新初始化 | ✅ | stage 1 的 B 站收藏事件补上 `bvid` / url / `fav_time`（2026-07-26+）：此前收藏没有身份，进不了 `seen_items`，收藏过的视频会被当新内容推回；历史事件同时补 `content_id` / 完播秒数 / 时长 / 分区，供偏好分析 prompt 与画像抽样权重区分满播与划走；2026-07-27 起 `view` 也参与满意度判定，但**只判正向**：完播 ≥80% 且观看 ≥15 秒 → `positive/finished_watch`，低完播保持 `unknown` 不判负。收藏还会带上播放量 / 发布时间 / 简介（截 200 字，仅入库不进 prompt），并按 `attr` 丢弃失效视频——它们的标题字面是「已失效视频」，占真实样本 6%，原样进画像等于凭空造出一个兴趣。导入前按 `(事件类型, 内容身份, 时间戳)` 跳过账本已有行：重跑 init 曾让账本 56% 变成重复行；键含时间戳让真实重看仍能落地，无身份的行一律保留 |
+| `init [--language locale]` | 首次初始化 / `--force` 重新初始化 | ✅ | stage 1 的 B 站收藏事件补上 `bvid` / url / `fav_time`（2026-07-26+）：此前收藏没有身份，进不了 `seen_items`，收藏过的视频会被当新内容推回；历史事件保留 `content_id`、播放位置、视频时长和分区。仅有播放位置时，观看满意度为 `unknown`。收藏还会带上播放量 / 发布时间 / 简介（截 200 字，仅入库不进 prompt），并按 `attr` 丢弃失效视频——它们的标题字面是「已失效视频」，占真实样本 6%，原样进画像等于凭空造出一个兴趣。导入前按 `(事件类型, 内容身份, 时间戳)` 跳过账本已有行：重跑 init 曾让账本 56% 变成重复行；键含时间戳让真实重看仍能落地，无身份的行一律保留 |
 | `fetch-douyin` | 单独触发抖音 bootstrap 拉取（不重建画像；默认复用近期任务） | ✅ |
 | `fetch-xhs` | 单独触发小红书 bootstrap 拉取（不重建画像；默认复用近期任务） | ✅ |
 | `fetch-youtube` | 单独触发 YouTube bootstrap 拉取（不重建画像；默认复用近期任务） | ✅ |
@@ -929,6 +953,8 @@ $ openbiliclaw profile-consolidate --revert 20260612-031500   # 按 run_id 回�
 
 ### `openbiliclaw init`
 
+B 站历史中的正数 `progress` 写入 `metadata.playback_position_seconds`，`duration` 写入 `metadata.video_duration_seconds`。跳转章节也会改变播放位置，因此导入时不据此填写 `watch_seconds`。
+
 首次运行编排命令；已初始化后加 `--force` 即「重新初始化」（重新拉取所选平台数据、重建完整画像并补足首轮发现池，**现有事件、收藏与对话历史保留**；交互终端默认在检测到已初始化时先 y/N 二次确认，`--force` 跳过确认并把标题改为「重新初始化 OpenBiliClaw」，非交互终端保持直接重跑）。会顺序执行：
 
 1. 检查运行时 LLM 配置
@@ -1045,7 +1071,7 @@ X (Twitter) 与其它平台不同：init 阶段**没有 bootstrap 导入任务**
 - `--github-username <name>`：本次读取公开 Star 的 username；不提供时回退 `[sources.github].username` 或由 PAT `/user` 识别。
 - `--github-token <token>`：GitHub 专用 PAT；只用于身份校验、公开 Star 和公开 API 提额。不提供时仅回退 `OPENBILICLAW_GITHUB_TOKEN` 与 `[sources.github].access_token`。
 - `--bilibili-favorite-limit N` / `--bilibili-follow-limit N`：覆盖 B 站收藏 / 关注初始化信号上限，默认各 `300`；`0` 表示跳过对应信号。
-- `--force`：已初始化时仍强制重新初始化。默认已初始化时，交互终端会先二次确认（`检测到系统已初始化` + y/N，默认 No，选 No 直接退出、不做任何改动）；`--force` 跳过确认，并按「重新初始化」语义执行——重新拉取所选平台数据、重建完整画像并补足首轮发现池，**现有事件、收藏与对话历史全部保留**，仅覆盖画像与推荐池（**旧推荐池会被清空并按新画像重建**）。非交互（脚本化）终端不弹确认，保持原有「直接重跑」行为（不传 `--force` 时也不清池）；只想基于已有事件重跑画像可优先用 `rebuild-profile`（不重新拉数据，更省）。
+- `--force`：已初始化时仍强制重新初始化。默认已初始化时，交互终端会先二次确认（`检测到系统已初始化` + y/N，默认 No，选 No 直接退出、不做任何改动）；`--force` 跳过确认，并按「重新初始化」语义执行——重新拉取所选平台数据、重建完整画像并补足首轮发现池，**现有事件、收藏与对话历史全部保留**，仅覆盖画像与推荐池（**旧推荐池会被清空并按新画像重建**）。非交互（脚本化）终端不弹确认，保持原有「直接重跑」行为（不传 `--force` 时也不清池）；只想基于已有事件重跑画像可优先用 `rebuild-profile` 预检，确认后加 `--apply`（不重新拉数据、不清池）。
 - `--reset-cognition`：重新初始化时同时清空长期 awareness / insight 认知层（换账号或大改兴趣时建议），仅配合 `--force` 有意义；不清空时旧 LLM 观察继续作为新画像的构建上下文。
 - `--no-backup`：force 重初始化前跳过自动备份。默认 `init --force` 会先把数据库与 `data/memory/` 全部画像/认知层快照到 `data/backups/reinit-<时间戳>/`，再开始重建（覆盖的画像、`--reset-cognition` 删除的认知层因此可恢复）。
 - `OPENBILICLAW_NO_BILIBILI=1` / `OPENBILICLAW_NO_XHS=1` / `OPENBILICLAW_NO_DOUYIN=1` / `OPENBILICLAW_NO_YOUTUBE=1` / `OPENBILICLAW_NO_X=1` / `OPENBILICLAW_NO_ZHIHU=1` / `OPENBILICLAW_NO_REDDIT=1` / `OPENBILICLAW_NO_LINUXDO=1` / `OPENBILICLAW_NO_BANGUMI=1` / `OPENBILICLAW_NO_GITHUB=1`：永久跳过对应源；作为持久禁用开关，它优先于同一来源的 `--yes-*`。
@@ -1401,7 +1427,7 @@ $ openbiliclaw fetch-zhihu --wait-seconds 240
 $ openbiliclaw fetch-x -n 50
 拉取 X 点赞 / 收藏
   X 点赞 50 条 / 收藏 23 条 → 共 73 条事件。
-  已写入 memory：73 条事件。 跑 `openbiliclaw rebuild-profile` 让画像吃进新信号。
+  已写入 memory：73 条事件。 用 `openbiliclaw rebuild-profile` 预检，确认后加 `--apply` 更新画像。
 ```
 
 `--limit/-n` 控制每类最多拉取条数（默认 50，`init` 回填用 200）；`--dry-run` 只拉取并打印、不写 memory。点赞 → `event_type="like"`、收藏 → `event_type="favorite"`（均为显式正向信号）。cookie 未同步时静默跳过（0 条事件、退出码 0），不报错；拉取本身 best-effort，单类失败（cookie 过期 / 限流 / 偶发 TLS）只打印告警、不中断。每个真实请求无论成功或失败都会更新共享 `XSourceHealthStore`（证据绑定当前 Cookie 指纹），所以 dry-run 成功后来源状态能立即显示「请求反馈」验证，401/403/429 也会给设置页留下可定位的健康状态；dry-run 仍然不会写画像事件。

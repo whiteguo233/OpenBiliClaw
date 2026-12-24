@@ -125,10 +125,57 @@ class GitHubDiscoveryProducer:
             return self._skip("mode_disabled")
         allocations = _allocate(requested_limit, modes)
         all_items: list[DiscoveredContent] = []
+        seen: set[str] = set()
         mode_results: dict[str, str] = {}
-        run_records: dict[str, tuple[int, str, str]] = {}
         errors: list[str] = []
-        search_claims: dict[int, Any] = {}
+        inserted = 0
+        successful = False
+        enqueue_failed = False
+
+        def handoff(
+            mode: str,
+            items: list[DiscoveredContent],
+            claims: tuple[Any, ...],
+            run_reason: str,
+            error_code: str,
+        ) -> bool:
+            nonlocal inserted, successful, enqueue_failed
+            unique = _dedupe_items(items)
+            selected: list[DiscoveredContent] = []
+            for item in unique:
+                if len(all_items) + len(selected) >= requested_limit:
+                    break
+                key = item.item_key or f"github:repository:{item.content_id or item.bvid}"
+                if key not in seen:
+                    selected.append(item)
+                    seen.add(key)
+            all_items.extend(selected)
+            outcome = self._enqueue_retained(selected)
+            self._finalize_search_claims(
+                {int(claim.id): claim for claim in claims},
+                outcome.retained_keyword_ids,
+            )
+            retained = outcome.retained_counts.get(GITHUB_SOURCE_STRATEGIES[mode], 0)
+            inserted += outcome.enqueued
+            successful = True
+            if outcome.error is not None:
+                enqueue_failed = True
+                error_code = "candidate_enqueue_error"
+                errors.append(error_code)
+                mode_results[mode] = error_code
+                run_reason = "partial" if retained else "error"
+                logger.warning(
+                    "github candidate handoff stopped: error_type=%s",
+                    type(outcome.error).__name__,
+                )
+            self._record_run(
+                mode,
+                units=retained,
+                discovered=len(unique),
+                reason=run_reason,
+                error_code=error_code,
+            )
+            return outcome.error is None
 
         for mode in modes:
             allocation = int(allocations.get(mode, 0))
@@ -150,13 +197,10 @@ class GitHubDiscoveryProducer:
                 )
             except _PartialModeError as partial:
                 code = partial.error.code
-                items = _dedupe_items(partial.items)
-                all_items.extend(items)
-                search_claims.update((int(item.id), item) for item in partial.claims)
                 mode_results[mode] = code
                 errors.append(code)
-                run_records[mode] = (len(items), "partial", code)
-                if self._handle_api_error(partial.error):
+                allow_next = handoff(mode, partial.items, partial.claims, "partial", code)
+                if self._handle_api_error(partial.error) or not allow_next:
                     break
                 continue
             except GitHubAPIError as exc:
@@ -186,61 +230,27 @@ class GitHubDiscoveryProducer:
                 )
                 continue
 
-            items = _dedupe_items(fetched.items)
-            all_items.extend(items)
-            search_claims.update((int(item.id), item) for item in fetched.claims)
             if fetched.partial:
                 code = fetched.error_code or "incomplete_results"
                 mode_results[mode] = code
                 errors.append(code)
-                run_records[mode] = (len(items), "partial", code)
+                if not handoff(mode, fetched.items, fetched.claims, "partial", code):
+                    break
             else:
-                reason = "ok" if items else "empty"
+                reason = "ok" if fetched.items else "empty"
                 mode_results[mode] = reason
-                run_records[mode] = (len(items), reason, "")
+                if not handoff(mode, fetched.items, fetched.claims, reason, ""):
+                    break
 
-        # A successful authenticated request proves the token has recovered.
         if (
             "unauthorized" not in errors
-            and run_records
+            and successful
             and bool(getattr(self.client, "has_access_token", False))
         ):
             self._clear_token_rejection()
 
-        items = _dedupe_items(all_items)[:requested_limit]
+        items = all_items
         source_counts = Counter(item.source_strategy for item in items)
-        enqueue_outcome = self._enqueue_retained(items)
-        self._finalize_search_claims(
-            search_claims,
-            enqueue_outcome.retained_keyword_ids,
-        )
-
-        if enqueue_outcome.error is not None:
-            errors.append("candidate_enqueue_error")
-            logger.warning(
-                "github producer candidate handoff stopped after partial success: error_type=%s",
-                type(enqueue_outcome.error).__name__,
-            )
-        for mode, (discovered, run_reason, error_code) in run_records.items():
-            retained = enqueue_outcome.retained_counts.get(
-                GITHUB_SOURCE_STRATEGIES[mode],
-                0,
-            )
-            if enqueue_outcome.error is not None and retained < source_counts.get(
-                GITHUB_SOURCE_STRATEGIES[mode],
-                0,
-            ):
-                run_reason = "partial" if retained else "error"
-                error_code = "candidate_enqueue_error"
-                mode_results[mode] = error_code
-            self._record_run(
-                mode,
-                units=retained,
-                discovered=discovered,
-                reason=run_reason,
-                error_code=error_code,
-            )
-
         reason = _overall_reason(items, errors, mode_results)
         payload: dict[str, object] = {
             "discovered": len(items),
@@ -250,10 +260,10 @@ class GitHubDiscoveryProducer:
             "degraded": bool(errors),
         }
         if self.candidate_pipeline is not None:
-            payload["enqueued"] = enqueue_outcome.enqueued
+            payload["enqueued"] = inserted
             if (
-                enqueue_outcome.enqueued > 0
-                and enqueue_outcome.error is None
+                inserted > 0
+                and not enqueue_failed
                 and not self.candidate_evaluation_owned_by_coordinator
             ):
                 payload.update(

@@ -357,23 +357,46 @@ async function fetchRedditJson(
       signal: controller.signal,
     });
     const text = await resp.text();
-    if (!resp.ok) {
-      throw new RedditHttpError(resp.status, text.slice(0, 500), url);
+    if (!resp.ok || isRedditLoginPage(resp.url)) {
+      throw new RedditHttpError(resp.status, text.slice(0, 500), resp.url || url);
     }
     try {
       return JSON.parse(text);
     } catch {
-      throw new RedditHttpError(resp.status, text.slice(0, 500), url);
+      throw new RedditHttpError(resp.status, text.slice(0, 500), resp.url || url);
     }
+  } catch (error) {
+    if (controller.signal.aborted) throw new DOMException("Timed out", "AbortError");
+    if (error instanceof TypeError) throw new DOMException("Fetch failed", "NetworkError");
+    throw error;
   } finally {
     clearTimeout(timeoutId);
   }
 }
 
-function isLoginRequiredError(error: unknown): boolean {
-  if (!(error instanceof RedditHttpError)) return false;
-  if (error.status === 401 || error.status === 403) return true;
-  return error.body.toLowerCase().includes("login");
+function isRedditLoginPage(url: string): boolean {
+  return /^https:\/\/(?:www\.)?reddit\.com\/(?:account\/)?login(?:[/?#]|$)/i.test(url);
+}
+
+// A forbidden listing may be blocked for reasons unrelated to the account.
+// Do not infer login from a navigation link or publish the upstream error body.
+function redditFailure(error: unknown): string {
+  if (error instanceof Error && error.name === "AbortError") return "reddit_request_timeout";
+  if (error instanceof DOMException && error.name === "NetworkError") return "reddit_network_error";
+  if (!(error instanceof RedditHttpError)) return "reddit_task_failed";
+  const { status, body, requestUrl } = error;
+  if (status === 429) return "reddit_rate_limited";
+  if (status >= 500) return "reddit_upstream_unavailable";
+  if (status === 401) return "reddit_login_required";
+  if (/verify you are human|complete (?:the |a )?captcha/i.test(body)) {
+    return "reddit_verification_required";
+  }
+  if (
+    isRedditLoginPage(requestUrl) ||
+    /\b(?:login[_ ]required|must be logged in|please log in to continue)\b/i.test(body)
+  ) return "reddit_login_required";
+  if (status === 403) return "reddit_access_blocked";
+  return status === 200 ? "reddit_invalid_response" : "reddit_task_failed";
 }
 
 function scopeForTask(type: RedditTaskType): RedditScope {
@@ -464,7 +487,11 @@ async function runTaskFetches(message: RedditExecuteMessage): Promise<RedditTask
     for (const keyword of keywords) {
       const value = str(keyword);
       if (!value) continue;
-      const raw = await fetchRedditJson(buildRedditJsonUrl("search", value, limit), timeoutMs);
+      const url = buildRedditJsonUrl("search", value, limit);
+      const raw = await fetchRedditJson(url, timeoutMs);
+      if (!Array.isArray(asRecord(asRecord(raw).data).children)) {
+        throw new RedditHttpError(200, str(asRecord(raw).message), url);
+      }
       rows.push(
         ...collectRedditListingItems(raw, {
           scope,
@@ -535,10 +562,8 @@ export async function executeRedditTask(message: RedditExecuteMessage): Promise<
       status: "failed",
       items: [],
       scope_counts: {},
-      error: isLoginRequiredError(error) ? "reddit_login_required" : "reddit_task_failed",
-      debug: {
-        message: error instanceof Error ? error.message : String(error),
-      },
+      error: redditFailure(error),
+      debug: error instanceof RedditHttpError ? { http_status: error.status } : {},
     };
   }
 }

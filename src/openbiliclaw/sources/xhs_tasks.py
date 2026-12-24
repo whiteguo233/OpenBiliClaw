@@ -777,6 +777,7 @@ class XhsTaskQueue:
         only_ids: set[str] | None = None,
         *,
         min_interval_seconds: int = 0,
+        chat_search_only: bool = False,
         jitter_ratio: float = XHS_TASK_INTERVAL_JITTER_RATIO,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
@@ -800,6 +801,10 @@ class XhsTaskQueue:
         # projections from the frozen canonical payload.
         where = "(status = 'pending' OR (status = 'in_progress' AND claimed_at <= ?))"
         params: list[Any] = [stale_before]
+        if chat_search_only:
+            where += (
+                " AND type = 'search' AND json_extract(payload_json, '$.purpose') = 'chat_research'"
+            )
         if only_ids is not None:
             ids = [str(i) for i in only_ids]
             if not ids:

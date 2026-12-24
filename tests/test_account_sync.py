@@ -2123,9 +2123,9 @@ async def test_account_sync_following_paginates_until_short_page() -> None:
     memory = _FakeMemoryManager()
     client = _PaginatedClient(
         following_pages=[
-            _following_page(range(1, 101)),  # full page (100)
-            _following_page(range(101, 201)),  # full page (100)
-            _following_page(range(201, 231)),  # short page (30) -> stop
+            _following_page(range(1, 51)),  # full page (50)
+            _following_page(range(51, 101)),  # full page (50)
+            _following_page(range(101, 131)),  # short page (30) -> stop
         ],
     )
     service = AccountSyncService(
@@ -2136,10 +2136,10 @@ async def test_account_sync_following_paginates_until_short_page() -> None:
 
     result = await service.sync_now()
 
-    assert client.following_calls == [(1, 100), (2, 100), (3, 100)]
+    assert client.following_calls == [(1, 50), (2, 50), (3, 50)]
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
-    assert len(follow_events) == 230
-    assert result["new_event_count"] == 230
+    assert len(follow_events) == 130
+    assert result["new_event_count"] == 130
 
 
 @pytest.mark.asyncio
@@ -2148,7 +2148,7 @@ async def test_account_sync_following_stops_at_max_pages() -> None:
 
     memory = _FakeMemoryManager()
     client = _PaginatedClient(
-        following_pages=[_following_page(range(i * 100 + 1, i * 100 + 101)) for i in range(8)],
+        following_pages=[_following_page(range(i * 50 + 1, i * 50 + 51)) for i in range(12)],
     )
     service = AccountSyncService(
         memory_manager=memory,
@@ -2158,7 +2158,7 @@ async def test_account_sync_following_stops_at_max_pages() -> None:
 
     await service.sync_now()
 
-    assert [page for page, _ in client.following_calls] == [1, 2, 3, 4, 5]
+    assert [page for page, _ in client.following_calls] == list(range(1, 11))
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
     assert len(follow_events) == 500
 
@@ -2177,7 +2177,7 @@ async def test_account_sync_following_single_short_page_makes_one_call() -> None
 
     await service.sync_now()
 
-    assert client.following_calls == [(1, 100)]
+    assert client.following_calls == [(1, 50)]
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
     assert len(follow_events) == 3
 
@@ -2186,16 +2186,16 @@ async def test_account_sync_following_single_short_page_makes_one_call() -> None
 async def test_account_sync_following_dedups_across_paginated_union() -> None:
     from openbiliclaw.runtime.account_sync import AccountSyncService
 
-    # State already saw mids 1..100 (a prior page-1). New sync pulls two pages;
-    # only the genuinely-new mids (101..130) become follow events.
+    # State already saw mids 1..50 (a prior page-1). New sync pulls two pages;
+    # only the genuinely-new mids (51..80) become follow events.
     base_state = _FakeMemoryManager().state
     memory = _FakeMemoryManager(
-        {**base_state, "following_mids": [str(mid) for mid in range(1, 101)]}
+        {**base_state, "following_mids": [str(mid) for mid in range(1, 51)]}
     )
     client = _PaginatedClient(
         following_pages=[
-            _following_page(range(1, 101)),  # all already seen
-            _following_page(range(101, 131)),  # short page, all new
+            _following_page(range(1, 51)),  # all already seen
+            _following_page(range(51, 81)),  # short page, all new
         ],
     )
     service = AccountSyncService(
@@ -2206,9 +2206,9 @@ async def test_account_sync_following_dedups_across_paginated_union() -> None:
 
     await service.sync_now()
 
-    assert client.following_calls == [(1, 100), (2, 100)]
+    assert client.following_calls == [(1, 50), (2, 50)]
     follow_mids = {e["metadata"]["up_mid"] for e in memory.events if e["event_type"] == "follow"}
-    assert follow_mids == set(range(101, 131))
+    assert follow_mids == set(range(51, 81))
 
 
 @pytest.mark.asyncio
@@ -2219,7 +2219,7 @@ async def test_account_sync_following_partial_page_failure_still_imports() -> No
     memory = _FakeMemoryManager()
     client = _PaginatedClient(
         following_pages=[
-            _following_page(range(1, 101)),  # full page -> continue
+            _following_page(range(1, 51)),  # full page -> continue
             [],  # unused; page 2 raises before returning
         ],
         fail_following_page=2,
@@ -2235,8 +2235,8 @@ async def test_account_sync_following_partial_page_failure_still_imports() -> No
 
     # Page 1's follows are still imported despite page 2 failing.
     follow_events = [e for e in memory.events if e["event_type"] == "follow"]
-    assert len(follow_events) == 100
-    assert result["new_event_count"] == 100
+    assert len(follow_events) == 50
+    assert result["new_event_count"] == 50
     # The error is recorded, auth-expired precedence intact, timestamp stamped.
     assert memory.state["last_sync_error_kind"] == "auth_expired"
     assert "logged out" in str(memory.state["last_sync_error"])
@@ -2580,3 +2580,222 @@ async def test_paused_tick_without_auth_expired_does_not_probe() -> None:
 
     assert result["reason"] == "llm_paused"
     assert client.nav_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_special_follow_sync_keeps_state_when_pages_are_partial_or_unknown(tmp_path) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    class Client(_PaginatedClient):
+        following_owner_mid = "100"
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    soul = _FakeSoulEngine()
+    client = Client(
+        following_pages=[
+            [FollowingUser(11, "first", special=True)],
+            [FollowingUser(12, "second", special=True)],
+        ]
+    )
+    clock = datetime(2026, 12, 18, tzinfo=UTC)
+
+    class TimedService(AccountSyncService):
+        def _now(self):
+            return clock
+
+    service = TimedService(memory, client, soul, following_page_size=1)
+    await service.sync_now()
+    first = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert set(first["100"]) == {"11", "12"}
+    assert first["100"]["11"]["special"] is True
+    event_calls = len(soul.calls)
+
+    clock += timedelta(minutes=1)
+    client.following_pages = [[FollowingUser(11, "first", special=None)]]
+    client.fail_following_page = 2
+    assert (await service.sync_now())["new_event_count"] == 0
+    assert memory.load_account_sync_state()["bilibili_special_follow_by_account"] == first
+    assert len(soul.calls) == event_calls
+
+    clock += timedelta(minutes=1)
+    client.following_pages = [[FollowingUser(11, "first-new", special=False)]]
+    assert (await service.sync_now())["new_event_count"] == 0
+    second = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert second["100"]["11"]["special"] is False
+    assert second["100"]["11"]["name"] == "first-new"
+    assert second["100"]["12"] == first["100"]["12"]
+    assert len(soul.calls) == event_calls
+
+    clock -= timedelta(minutes=1)
+    client.following_pages = [[FollowingUser(11, "old name", special=True)]]
+    assert (await service.sync_now())["new_event_count"] == 0
+    assert memory.load_account_sync_state()["bilibili_special_follow_by_account"] == second
+
+    clock += timedelta(minutes=3)
+    assert (await service.sync_now())["new_event_count"] == 0
+    third = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert third["100"]["11"]["special"] is True
+    assert third["100"]["12"] == first["100"]["12"]
+
+    clock += timedelta(minutes=1)
+    client.following_owner_mid = "200"
+    assert (await service.sync_now())["new_event_count"] == 0
+    accounts = memory.load_account_sync_state()["bilibili_special_follow_by_account"]
+    assert accounts["100"] == third["100"]
+    assert accounts["200"]["11"]["special"] is True
+    assert len(soul.calls) == event_calls
+
+
+def test_special_follow_conflicting_duplicate_does_not_change_state() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    now = datetime.now(UTC)
+    state: dict[str, object] = {}
+    AccountSyncService._reconcile_special_follows(
+        state, "100", [FollowingUser(11, "name", special=True)], observed_at=now
+    )
+    expected = state.copy()
+    AccountSyncService._reconcile_special_follows(
+        state,
+        "100",
+        [FollowingUser(11, "same", special=False), FollowingUser(11, "same", special=True)],
+        observed_at=now + timedelta(seconds=1),
+    )
+    assert state == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("total, expected_pages", [(4, 1), (121, 3), (520, 10)])
+async def test_account_sync_following_paginates_real_client_on_upstream_fifty_row_cap(
+    total: int, expected_pages: int
+) -> None:
+    """Exercise sync, real authenticated HTTP request construction, and state recording."""
+    from openbiliclaw.bilibili.api import BilibiliAPIClient
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    owner_mid = 123456
+    cookie = f"SESSDATA=test-fixture; DedeUserID={owner_mid}"
+    pages: list[tuple[int, int]] = []
+    nav_calls = 0
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        nonlocal nav_calls
+        assert request.method == "GET"
+        assert request.url.host == "api.bilibili.com"
+        assert request.headers["Cookie"] == cookie
+        path = request.url.path
+        if path == "/x/web-interface/nav":
+            nav_calls += 1
+            data: dict[str, Any] = {"isLogin": True, "mid": owner_mid}
+        elif path in ("/x/web-interface/history/cursor", "/x/v3/fav/folder/created/list-all"):
+            data = {"list": []}
+        elif path == "/x/relation/followings":
+            assert request.url.params["vmid"] == str(owner_mid)
+            page = int(request.url.params["pn"])
+            size = int(request.url.params["ps"])
+            pages.append((page, size))
+            actual_size = min(size, 50)
+            start = (page - 1) * actual_size + 1
+            data = {
+                "total": total,
+                "list": [
+                    {
+                        "mid": mid,
+                        "uname": f"up-{mid}",
+                        "mtime": 1_600_000_000 + mid,
+                        **({"special": 1} if mid == 51 else {"special": 0} if mid == 52 else {}),
+                    }
+                    for mid in range(start, min(start + actual_size, total + 1))
+                ],
+            }
+        else:
+            pytest.fail(f"Unexpected outbound request: {path}")
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    memory = _FakeMemoryManager()
+    client = BilibiliAPIClient(cookie=cookie, min_request_interval=0)
+    await client._client.aclose()
+    async with httpx.AsyncClient(
+        headers={"Cookie": cookie}, transport=httpx.MockTransport(serve)
+    ) as transport:
+        client._client = transport
+        service = AccountSyncService(memory, client, _FakeSoulEngine())
+        first = await service.sync_now()
+        second = await service.sync_now()
+
+    cap = min(total, 500)
+    assert first["new_event_count"] == cap
+    assert second["new_event_count"] == 0
+    assert len(memory.events) == cap
+    assert pages == [(page, 50) for page in range(1, expected_pages + 1)] * 2
+    assert nav_calls == (1 + expected_pages) * 2  # favorites and every following owner check
+    assert {int(mid) for mid in memory.state["following_mids"]} == set(range(1, cap + 1))
+    assert all(
+        event["metadata"]["timestamp"] == 1_600_000_000 + event["metadata"]["up_mid"]
+        and event["metadata"]["snapshot"] is True
+        for event in memory.events
+    )
+    if cap >= 52:
+        special = memory.state["bilibili_special_follow_by_account"][str(owner_mid)]
+        assert {mid: row["special"] for mid, row in special.items()} == {"51": True, "52": False}
+
+
+@pytest.mark.asyncio
+async def test_account_sync_following_recovery_does_not_replay_previously_seen_pages() -> None:
+    """A failed page must not erase seen creators from previous successful rounds."""
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    memory = _FakeMemoryManager()
+    client = _PaginatedClient(
+        following_pages=[_following_page(range(1, 51)), _following_page([51])]
+    )
+    service = AccountSyncService(memory, client, _FakeSoulEngine())
+
+    first = await service.sync_now()
+    assert first["new_event_count"] == 51
+
+    client.following_pages[0] = _following_page([52, *range(1, 50)])
+    client.following_pages[1] = _following_page([50, 51])
+    client.fail_following_page = 2
+    partial = await service.sync_now()
+    assert partial["new_event_count"] == 1
+
+    client.fail_following_page = None
+    recovered = await service.sync_now()
+    assert recovered["new_event_count"] == 0
+    assert {event["metadata"]["up_mid"] for event in memory.events} == set(range(1, 53))
+
+
+@pytest.mark.asyncio
+async def test_account_sync_following_bounds_partial_dedup_for_consecutive_failures() -> None:
+    from openbiliclaw.runtime.account_sync import AccountSyncService
+
+    memory = _FakeMemoryManager()
+    client = _PaginatedClient(following_pages=[_following_page([1, 2]), _following_page([3, 4])])
+    service = AccountSyncService(
+        memory, client, _FakeSoulEngine(), following_page_size=2, following_max_pages=2
+    )
+    await service.sync_now()
+
+    client.fail_following_page = 2
+    for first_page in ([5, 6], [7, 8], [9, 10], [9, 10]):
+        client.following_pages[0] = _following_page(first_page)
+        await service.sync_now()
+
+    # Four originals plus at most one additional full-round budget. A failed
+    # deeper page neither evicts existing MIDs nor emits untrackable events.
+    assert set(memory.state["following_mids"]) == {str(mid) for mid in range(1, 9)}
+    assert len(memory.events) == 8
+
+    client.fail_following_page = None
+    client.following_pages[1] = _following_page([7, 8])
+    recovered = await service.sync_now()
+    assert recovered["new_event_count"] == 2
+    assert set(memory.state["following_mids"]) == {"7", "8", "9", "10"}
+    assert [event["metadata"]["up_mid"] for event in memory.events] == list(range(1, 11))

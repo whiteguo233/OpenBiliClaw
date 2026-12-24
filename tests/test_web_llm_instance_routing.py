@@ -127,3 +127,15 @@ def test_embedding_fallback_copy_calls_out_vector_space_compatibility() -> None:
     assert 'id="embeddingFallbackModel"' not in DESKTOP_HTML
     assert 'id="embeddingFallbackApiKey"' not in DESKTOP_HTML
     assert 'id="embeddingFallbackBaseUrl"' not in DESKTOP_HTML
+
+
+def test_minimax_quick_setup_reuses_existing_provider_and_clears_key() -> None:
+    assert 'id="llmInstancePreset"' in DESKTOP_HTML
+    assert '"minimax-cn": "https://api.minimax.cn/v1"' in DESKTOP_JS
+    assert '"minimax-io": "https://api.minimax.io/v1"' in DESKTOP_JS
+    preset = DESKTOP_JS.split("function applyLlmInstancePreset()", 1)[1].split(
+        "function buildLlmModelDiscoveryRequest()", 1
+    )[0]
+    assert 'setInput("llmInstanceApiKey", "")' in preset
+    assert 'setSelect("llmInstanceProviderType", "openai_compatible")' in preset
+    assert 'setInput("llmInstanceModel", "MiniMax-M4")' in preset

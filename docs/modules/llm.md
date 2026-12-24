@@ -1,5 +1,11 @@
 # LLM 多模型支持
 
+偏好分析把有可信原始时间的单条导入观看/收藏与关注库存、聚合记录分开解释，不把整批导入当作近期突发行为。
+
+## 并发相同文本向量
+
+两个文本接口按规范化后的实际模型输入合并同键的进行中请求（普通文本前 200 字，长文保留全文）。不同配置或文本不共享。空向量、错误或取消不写缓存，等待者可以单独取消。熔断仅在首次准入时检查，已入队的请求仍可尝试；图像和 readiness probe 不走这个锁。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |
@@ -126,6 +132,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 本地 Ollama GPU → CPU 自动回退 | ✅ | 正式向量请求与诊断共享 endpoint/model 模式；CPU 实际返回有效向量后才确认恢复。 |
 | 2.1 Provider 实现 | ✅ | OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go / OpenAI-compatible，带 retry + 超时 |
 | OpenAI SDK 首次资源加载 | ✅ | Chat Completions / Responses 的惰性资源属性在工作线程解析，避免首次就绪探测同步导入 SDK 时阻塞封面、推荐及其它 HTTP 请求；实际异步请求与流仍运行在原事件循环。 |
+| MiniMax-M4 | ✅ | Discovery on direct MiniMax endpoints, adaptive effort validation and reasoning replay for tool calls |
 | MiniMax-M3.1-Flash 预设 | ✅ | CLI 与 `--llm-preset minimax` 默认 Flash；直连与 OpenRouter 模型发现优先当前文本模型、隐藏历史别名；Flash 自适应推理校验、`reasoning_content` 回放、$0.15 / $0.60（缓存 0.10）计价 |
 | Responses JSON 输入契约（issue #265） | ✅ | 拆分 system 后检查 `input`，缺少 JSON 标记时追加最小 user 指令，避免偏好分析 HTTP 400。 |
 | v0.3.x OrcaRouter Provider 支持 | ✅ | 新增 `OrcaRouterProvider`（OpenAI 兼容协议）：一个 Key 跑 150+ 模型，默认 `openai/gpt-4o`，默认端点 `https://api.orcarouter.ai/v1`；沿用统一超时 / 重试 / 错误归一化 / JSON mode 与 per-call model 覆盖。网关把 `reasoning_effort` 与嵌套 `reasoning` 对象都原样转发给上游路由，非推理模型会以 HTTP 400 拒绝（已对 `openai/gpt-4o` 实测），因此适配器**不发送任何推理参数**，推理模型使用自身默认档位 |
@@ -229,12 +236,14 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 The CLI MiniMax preset and `agent_bootstrap.py --llm-preset minimax` default to
 `MiniMax-M3.1-Flash` at `https://api.minimax.io/v1`. The current text suggestions
-are Flash first, then `MiniMax-M3`; saved legacy and custom model IDs remain usable.
+include `MiniMax-M4`, Flash and `MiniMax-M3` when the direct endpoint advertises them.
+M4 uses adaptive reasoning on the official global and China endpoints. M4's
+international list prices per million tokens are $0.80 input, $0.05 cached
+input and $3.10 output.
 Direct MiniMax model discovery hides historical text suggestions but leaves
 non-text models intact. OpenRouter discovery prioritizes the advertised
-`minimax/minimax-m3.1-flash` route and `minimax/minimax-m3`; it does not invent
-an unadvertised free variant. (Live catalog check, 2026-10-23: OpenRouter lists
-the paid Flash route only.)
+`minimax/minimax-m4`, `minimax/minimax-m3.1-flash` and `minimax/minimax-m3`
+routes; it does not invent an unadvertised free variant.
 
 Flash has a 1,000,000-token context and 524,288-token maximum output. Its direct
 list prices per million tokens are $0.15 input, $0.015 cached input, and $0.60
@@ -251,7 +260,10 @@ default or use `low`, `medium`, `high`, `xhigh`, or `max`; `none`, `off`, and
 disabled. Tool call IDs, arguments and reasoning history, plus remote and inline
 image content parts, pass through the existing OpenAI-compatible transport.
 `LLMResponse.reasoning_content` carries that thinking text so the agent loop can
-replay it in assistant history; it is never displayed to users.
+replay it in assistant history; it is never displayed to users. For M4 and Flash,
+OpenRouter's structured `reasoning_details` take priority over the text aliases
+`reasoning_content` and `reasoning`. Keep the blocks in wire order on streamed
+and regular tool turns, without flattening signatures or emitting them as content.
 The default remains Chat Completions. Explicit `api_flavor = "responses"` uses
 native `/v1/responses` and its `reasoning.effort` field; this adapter's existing
 Responses tool-calling limitation still applies (the service uses prompt simulation).
@@ -1019,3 +1031,5 @@ SDK 保留原同模型有界重试、输入预算、签名/额度/凭据校验�
 | 已实现能力 | 公共接口与边界 |
 | --- | --- |
 | llm | `SponsoredRelayProvider` 继承现有完整任务、工具模拟、模型互备、embedding 校验，以 HTTPS 发送固定任务。公开构造 `SponsoredRelayProvider(url, device_path, **kwargs)`；短期 Token 仅在内存，设备签名绑定方法/路径/正文/时间/nonce/Token。`SponsoredProviderPool` 新增 `worker_count=3`、`shared_queue=False`；本地仍为 1+2，服务端默认 12 个共享 worker，单设备最多 3 路。中继失败不退回本机共享 Key；使用自有渠道仍需显式开启。 |
+
+提前关闭原生工具调用流时，注册器和路由层级向下关闭生产者及 HTTP 响应，结算已取得的用量，再释放提供方并发槽。停止等待不保证第三方立即停止其服务端算力。

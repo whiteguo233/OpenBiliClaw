@@ -134,7 +134,7 @@ test("reconnecting in an already open chat loads its role and persona controls",
   const context = vm.createContext({
     state: { online: false, activeTab: "chat" },
     offlineBackendPoller: { start() {}, stop() {} },
-    checkBackendStatus() {}, setStatus() {},
+    checkBackendStatus() {}, setStatus() {}, updateChatAvailability() {},
     refreshChatSkills() { calls.push("skills"); },
     refreshChatPersonas() { calls.push("personas"); },
     refreshChatSessions() { calls.push("sessions"); },

@@ -11,6 +11,18 @@
 | 中间件顺序与 `lifespan` 迁移 | `CORSMiddleware` 移至最外层，`proxy_recommendation_api` 置于 `_init_active_write_guard` 与 `_degraded_mode_guard` 内层；`api/app.py` 与 `api/custom_sources.py` 全部 7 处已废弃 `on_event` 迁移至 FastAPI `lifespan`，补全停机/热重载/probe 资源与任务清理；scrypt 与同步 Ollama 启停下沉至 `asyncio.to_thread`。 |
 | 日志清理白名单 | `logging_setup.py` 的 `_sweep_unmanaged_logs` 仅操作非符号链接的常规 `*.log*`（或配置日志前缀）文件，绝不截断或删除目录内任意非日志文件。 |
 
+知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展回执如果恰在落库前被新租约接手，数据库拒绝变更并同样返回 409。 如果旧扩展已经暂存首个终态、但在提交状态前中断，新扩展重领后使用新 token 原子完成该终态，保留旧的 canonical 内容。旧扩展、个人行为导入和 native save 保留既有契约。
+
+## B 站主账号扫码登录（待发布）
+
+| 接口 | 行为 |
+| --- | --- |
+| `POST /api/bilibili/auth/qrcode` | 创建登录会话，返回 `qrcode_url`、`qrcode_key` 和 `expires_in`（秒）。 |
+| `POST /api/bilibili/auth/qrcode/poll` | 桌面 Web 以 JSON 请求体 `{"qrcode_key":"…"}` 查询状态，避免密钥出现在后端访问日志的 URL 中。 |
+| `GET /api/bilibili/auth/qrcode/poll` | 接受 `qrcode_key` 或原生移动端旧参数 `key`（二选一）。旧参数仅在登录已保存并验证后返回移动端识别的 `confirmed`；手机确认后未保存或未验证时，使用旧客户端的终止状态 `expired` 停止轮询，`outcome` 和 `message` 保留具体结果。GET 也适用变更请求的 CSRF 检查，移动端已有对应请求头。 |
+
+创建和轮询都要求可信本机或通过认证。`pending` 表示等待扫码，`scanned` 表示等待手机确认，`expired` 表示已过期。手机确认后沿用统一的凭据写入流程：`not_saved` 表示没有获得有效凭据且没有保存；`saved_unverified` 表示凭据已保存但因网络问题未能验证；`logged_in` 表示已保存且验证通过。浏览器停止请求不构成服务端撤销；若请求中断而没有回执，应先检查接入状态。不向前端返回 Cookie。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |
@@ -19,6 +31,17 @@
 | 配置与状态 | `PUT /api/fish/config` 原子合并并返回修正警告；`GET /api/fish/status` 返回账本健康、连续失败与未确认计数。扫码和粘贴均先验证再替换旧账号。 |
 
 详见[蓝鱼实验室](fish.md)。
+
+## 聊天内容研究（PR #150）
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 字幕轨附件 | `POST /api/chat/agent/stream` 与 `GET /api/chat/turns/{turn_id}` 的 `read_content` 成功事件可带 `caption_track`。`cues` 是按原顺序排列的 `[起始毫秒或 null, 结束毫秒或 null, 文本]` 数组，`complete` 标记当前字幕轨或分集是否完整。每轮最多一轨、两万条、512 KiB 行数据。旧客户端仍可读 `text`。 |
+| 历史收录 | 受限平台的补查和后续本地读取中，历史正文返回 `material=snapshot`，简介仍为 `description`。两者都保留 `provenance`、未在线核实的 `gap` 和原搜索限制。只有标题不自动读。 |
+| 字幕回放 | 同一已完成回合重发 `POST /api/chat/agent/stream` 复用已保存的附件、来源与时间码，不再取字幕。工具正文仍按页显示。 |
+| 渠道回放 | `POST /api/chat/agent/stream` 和 `GET /api/chat/turns/{turn_id}` 的搜索 `tool_result` 复用可选 `summary`。同一批多个 `tool_call` 可先于结果到达，按 `step` 和 `tool_name` 配对。V2EX 可为聊天单独装配匿名读连接。 |
+| 聊天研究工具 | `POST /api/chat/agent/stream` 复用现有工具事件和会话。运行时按源配置及可用连接装配默认角色的本地检索、平台搜索和按引用阅读工具。检索返回本批结果与游标，每次自动翻页、读取原链接均产生独立工具事件。最终结果可用 `GET /api/chat/turns/{turn_id}` 复核。 |
+| 小红书聊天检索回调 | 通过既有 task-result 回调积累各批结果，仅供发起检索的会话读取。来源已启用、后台调度关闭时，next-task 仍可领取聊天显式提交的搜索；同队列的自动任务保留，间隔、冷却、每日预算和初始化隔离继续生效。扩展未取到可核验的笔记会明确提示。 |
 
 ## 惊喜推荐相对精选（2026-11-11，待发布）
 
@@ -953,3 +976,14 @@ scheme 归一化的前提是入口能算出外部有效 host：反向代理保�
 `POST /api/config/probe-service` 的 `kind=embedding` 在 provider 为 `siliconflow_free` 时沿用业务向量 180 秒预算，覆盖本地 RPM 窗口等待；Ollama 主动探测仍为 45 秒，其他远端主动探测及后台 health 的 15 秒边界不变。PC / 插件探测客户端给 Embedding 190 秒，首次设置已有 190 秒。忙碌/超时仍返回 `EMBEDDING_BUSY`、`retryable=true`，没有把失败当成功。
 
 `RuntimeContext.try_apply_llm_instance_config()` 在比较完整配置时规范等价语言标签（例如 `zh` / `zh-Hans`），避免 PC 整表保存仅切换默认链却误入后台学习排空。真实语言、端点、模块路由及向量空间变化仍不走该快捷路径；在途调用保留旧 adapter，新调用使用新链。实测与限制见[完整流程验收](../testing/2026-11-08-free-full-e2e.md)。
+
+
+### B 站清单对账（#144）
+
+`POST /api/bilibili/library/catalog` 取当前账号目录和上次快照，`POST /api/bilibili/library/refresh` 按选择刷新。两个变更入口用短期账号版本、选定清单键、确切 BV、方向、明确确认，并复核调用的是同源 OpenBiliClaw 客户端。
+
+- `POST /api/bilibili/library/membership`：手动设置单条目的本地或站内存在状态。
+- `POST /api/bilibili/library/reconcile`：手动确认最多 8 条明确的单向添加，不接受批量删除。
+- `accepted` 只表示站内接收操作，不代表快照已经更新。部分、未知和账号切换结果停止剩余操作，不会自动重试。若不能安全核对缺项则不新增。
+
+详见 [B 站接入层文档](bilibili.md#b-站清单双向同步144)。

@@ -3844,6 +3844,8 @@
     .chat-markdown code { padding: 0.08em 0.28em; border-radius: 4px; background: rgba(229, 237, 248, 0.72); font-size: 0.92em; }
     .chat-markdown pre code { padding: 0; background: transparent; }
     .chat-markdown a { color: var(--brand-strong); text-decoration: underline; text-underline-offset: 2px; }
+    .chat-markdown a[target="_blank"]::after { content: " ↗"; font-size: .78em; }
+    .chat-markdown a[data-citation-host]::after { content: " ↗ " attr(data-citation-host); overflow-wrap: anywhere; }
 
     .chat-thinking-content {
       display: inline-flex;
@@ -6473,6 +6475,49 @@
     }
 
     .agent-run.is-collapsed { padding: 0; }
+    .agent-channels {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 15em), 1fr));
+      gap: 4px 10px;
+      margin: 8px 0;
+      padding: 0 .5em;
+      font-size: 12px;
+      line-height: 1.55;
+      list-style: none;
+    }
+    .agent-channels li {
+      display: flex;
+      gap: 8px;
+      border-bottom: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+      padding: 3px 0;
+      overflow-wrap: anywhere;
+    }
+    .agent-channels strong { flex: 0 0 4.8em; }
+    .agent-channels span { opacity: .85; }
+    .agent-sources {
+      margin: 6px 0 10px;
+      padding-inline: 1.8em .8em;
+      font-size: 12px;
+      line-height: 1.8;
+      overflow-wrap: anywhere;
+    }
+    .agent-sources a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+    .agent-source-text { margin: 2px 0 8px; min-width: 0; }
+    .agent-source-text > summary { cursor: pointer; font-weight: 600; width: fit-content; padding-block: 3px; }
+    .agent-source-note { margin-bottom: 4px; opacity: .85; }
+    .agent-source-text > a[download] { display: inline-block; margin-top: 6px; padding-block: 5px; font-weight: 600; }
+    .agent-source-text [role="region"] {
+      max-height: min(32vh, 20em);
+      overflow: auto;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      user-select: text;
+      border-inline-start: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+      padding: 4px 10px;
+      font-size: 13px;
+      line-height: 1.7;
+    }
+    .agent-source-text [dir="auto"] + [dir="auto"] { border-top: 1px dashed currentColor; margin-top: 6px; padding-top: 6px; }
     .agent-run.is-collapsed > .agent-run-toggle {
       padding: 6px 8px;
       cursor: pointer;
@@ -7037,6 +7082,7 @@
           </details>
           <div id="chatSubpanelChat" class="chat-subpanel">
             <div id="chatMessages" class="chat-messages" role="region" aria-label="口味对话记录" tabindex="0"></div>
+            <div id="chatOfflineNotice" class="chat-status" role="status" hidden>后端未连接。草稿可以继续编辑。 <button id="chatRetryConnection" type="button" class="action-button">重新连接</button></div>
             <form id="chatForm" class="chat-form">
               <details class="chat-source-guide">
                 <summary>添加来源 · 说明与示例</summary>
@@ -7053,7 +7099,7 @@
                   <span class="chat-input-label">写点你的想法和口味</span>
                   <textarea id="chatInput" class="chat-input" rows="2" placeholder="说说你最近怎么想——你是什么样的人、怎么想、喜欢什么、讨厌什么，为什么会停下来，都可以直接说。"></textarea>
                 </label>
-                <button id="chatSendButton" class="action-button action-primary chat-send-button" type="submit">发出去</button>
+                <button id="chatSendButton" disabled class="action-button action-primary chat-send-button" type="submit">发出去</button>
               </div>
               <p id="chatStatus" class="chat-status" aria-live="polite"></p>
             </form>
@@ -8771,6 +8817,15 @@
           <p class="settings-probe-status" id="cfgTailnetStatus" aria-live="polite">读取 Tailnet 状态中…</p>
           <p class="settings-note">凭据只在运行后端的电脑上以私有文件暂存到下次完整重启（POSIX 权限 0600），交给 helper 后立即删除，不会写进 config.toml 或回传插件。</p>
         </div>
+        <div class="settings-field">
+          <div class="settings-field-row">
+            <input id="cfgBiliPageEntry" type="checkbox" data-settings-ignore-dirty
+                   aria-describedby="cfgBiliPageEntryHint" disabled>
+            <label for="cfgBiliPageEntry">在 B 站网页显示 OpenBiliClaw 推荐入口</label>
+          </div>
+          <p class="settings-hint" id="cfgBiliPageEntryHint">默认关闭，只在此浏览器生效，改动立即保存。B 站首页和视频页上的入口会在新标签页打开已配置的 OpenBiliClaw，不修改 B 站推荐。</p>
+          <p id="cfgBiliPageEntryStatus" class="settings-probe-status" aria-live="polite"></p>
+        </div>
         <div class="settings-field" id="savedSyncControlField">
           <label>保存与平台同步</label>
           <div class="settings-field-row">
@@ -9372,6 +9427,7 @@
 <script src="shared/sponsored-settings.js"></script>
   <script src="shared/jev-settings.js"></script>
   <script src="shared/agent-chat.js"></script>
+  <script src="bili-page-entry-setting.js"></script>
   <script type="module" src="popup.js"></script>
   <script type="module" src="popup-fish.js"></script>
 </body>

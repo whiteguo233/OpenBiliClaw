@@ -653,7 +653,7 @@ class TestHistorySamplingIsRepresentative:
             "event_type": event_type,
             "view_at": 1_700_000_000 + day * 86_400,
             "duration": 1000,
-            "progress": int(1000 * ratio),
+            "watch_seconds": int(1000 * ratio),
             "metadata": {},
         }
 
@@ -723,6 +723,31 @@ class TestHistorySamplingIsRepresentative:
 
         assert _history_timestamp({"fav_time": 1_700_000_000}) == 1_700_000_000
         assert _history_timestamp({"metadata": {"fav_time": 1_700_000_000}}) == 1_700_000_000
+
+    def test_history_position_does_not_change_sampling_weight(self) -> None:
+        from openbiliclaw.soul.profile_builder import _history_weight
+
+        row = {"progress": 3057, "duration": 3259}
+        assert _history_weight(row) == 1.0
+        assert _history_weight({**row, "watch_seconds": 60}) == 0.3
+        assert _history_weight({**row, "metadata": {"watch_seconds": 3000}}) == 2.0
+
+    def test_ledger_views_distinguish_position_from_measured_time(self) -> None:
+        from openbiliclaw.soul.profile_builder import _history_weight
+
+        metrics = {
+            "source_platform": "bilibili",
+            "snapshot": True,
+            "view_at": 1700000000,
+            "watch_seconds": 3057,
+            "video_duration_seconds": 3259,
+        }
+        row = {"event_type": "view", "metadata": json.dumps(metrics)}
+        assert _history_weight(row) == 1.0
+        measured = {**metrics, "dwell_source": "player"}
+        assert _history_weight({**row, "metadata": json.dumps(measured)}) == 2.0
+        assert _history_weight({**row, "metadata": "{"}) == 1.0
+        assert _history_weight({**row, "event_type": "favorite"}) == 3.0
 
     def test_finished_watches_outrank_bounces(self) -> None:
         from openbiliclaw.soul.profile_builder import _history_weight

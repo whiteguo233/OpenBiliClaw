@@ -927,7 +927,7 @@ def _build_bilibili_client() -> Any:
     )
 
 
-def _build_soul_engine() -> Any:
+def _build_soul_engine(*, run_startup_maintenance: bool = True) -> Any:
     """Build the configured soul engine with initialized memory storage."""
     from openbiliclaw.config import load_config
     from openbiliclaw.llm.service import module_overrides_from_config
@@ -953,6 +953,7 @@ def _build_soul_engine() -> Any:
         llm = _UnavailableLLM()
     return SoulEngine(
         llm=llm,
+        run_startup_maintenance=run_startup_maintenance,
         memory=memory,
         usage_recorder=_build_usage_recorder(),
         satisfaction_filter_enabled=cfg.soul.preference.satisfaction_filter_enabled,
@@ -1828,16 +1829,13 @@ def _history_item_to_event(item: dict[str, Any]) -> dict[str, Any]:
         metadata["timestamp"] = view_at_seconds
     if bvid:
         metadata["content_id"] = bvid
-    # Watch metrics decide how ``classify_event_satisfaction`` reads this row.
-    # Without them every video the user ever watched lands in the ledger as
-    # "unknown satisfaction" — a 100%-watched video and a 3-second bounce look
-    # identical to everything downstream of init.
+    # Seeking changes the playhead without adding any viewing time.
     for source_field, target in (
-        ("progress", "watch_seconds"),
+        ("progress", "playback_position_seconds"),
         ("duration", "video_duration_seconds"),
     ):
         value = item.get(source_field)
-        if isinstance(value, (int, float)) and value > 0:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
             metadata[target] = float(value)
     tag = str(item.get("tag_name", "") or "").strip()
     if tag:
@@ -2340,7 +2338,7 @@ _OPENAI_COMPAT_PRESETS: tuple[tuple[str, dict[str, str]], ...] = (
             "base_url": "https://api.minimax.io/v1",
             "default_model": "MiniMax-M3.1-Flash",
             "hint": (
-                "MiniMax-M3.1-Flash (默认 / 最新 / 1M ctx / 自适应推理) / MiniMax-M3。"
+                "MiniMax-M3.1-Flash (默认) / MiniMax-M4 (1M ctx / 自适应推理) / MiniMax-M3。"
                 "旧模型与自定义 ID 仍可用"
             ),
             "domain_alt": (
@@ -6033,6 +6031,9 @@ def _build_bilibili_init_events(
             # though the follows happened across years.
             "snapshot": True,
         }
+        special = user.get("special")
+        if isinstance(special, bool):
+            follow_metadata["bilibili_special_follow"] = special
         mtime = user.get("mtime")
         if isinstance(mtime, int) and mtime > 0:
             follow_metadata["mtime"] = mtime
@@ -7363,6 +7364,7 @@ def logs_prune(
 def _acquire_server_migration_guard() -> Any:
     """Exclusively apply a staged import before any server-side DB access."""
     from openbiliclaw.config import _project_root, load_config
+    from openbiliclaw.soul.local_profile_rebuild import recover_pending_profile_rebuild
     from openbiliclaw.storage.migration import (
         acquire_migration_runtime_guard,
         apply_pending_migration,
@@ -7383,6 +7385,8 @@ def _acquire_server_migration_guard() -> Any:
         )
         raise typer.Exit(code=1)
     try:
+        if recover_pending_profile_rebuild(current_data_dir):
+            console.print("已恢复上次中断的本地画像重算。")
         result = apply_pending_migration(
             project_root=project_root,
             locked_data_dir=current_data_dir,
@@ -7396,6 +7400,11 @@ def _acquire_server_migration_guard() -> Any:
             )
             guard.release()
             raise typer.Exit(code=1)
+        if (
+            runtime_data_dir.resolve() != current_data_dir.resolve()
+            and recover_pending_profile_rebuild(runtime_data_dir)
+        ):
+            console.print("已恢复上次中断的本地画像重算。")
     except Exception:
         guard.release()
         raise
@@ -9664,16 +9673,18 @@ async def _fetch_bilibili_init_data(
             for user in page_users:
                 if len(follows) >= follow_limit:
                     break
-                follows.append(
-                    {
-                        "name": getattr(user, "uname", str(user)),
-                        "sign": getattr(user, "sign", ""),
-                        # Real follow moment (epoch seconds). Guided init used
-                        # to keep only name + signature, so the whole following
-                        # list arrived undated and read as one day of activity.
-                        "mtime": int(getattr(user, "mtime", 0) or 0),
-                    }
-                )
+                follow = {
+                    "name": getattr(user, "uname", str(user)),
+                    "sign": getattr(user, "sign", ""),
+                    # Real follow moment (epoch seconds). Guided init used
+                    # to keep only name + signature, so the whole following
+                    # list arrived undated and read as one day of activity.
+                    "mtime": int(getattr(user, "mtime", 0) or 0),
+                }
+                special = getattr(user, "special", None)
+                if isinstance(special, bool):
+                    follow["special"] = special
+                follows.append(follow)
             if len(page_users) < page_size:
                 break
             page += 1
@@ -11355,6 +11366,7 @@ async def run_guided_init(
                         event_chunk_size=DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
                         progress_callback=_stage2_progress,
                         llm_concurrency=llm_concurrency,
+                        archive_historical_interests=True,
                     ),
                     label="分析偏好（分片批处理）",
                     eta_seconds=180,
@@ -13062,120 +13074,229 @@ def rebuild_profile(
     limit: int = typer.Option(
         5000,
         "--limit",
+        min=1,
         help="从数据库加载的最大事件数（默认 5000）。",
     ),
     source: str = typer.Option(
         "",
         "--source",
-        help="只用指定来源（例如 instagram / bilibili），留空=全部。",
+        help="在加载的事件中仅选指定来源（例如 instagram / bilibili），留空=全部。",
     ),
     no_analyze: bool = typer.Option(
         False,
         "--no-analyze",
-        help="跳过 analyze_events，直接重跑 build_initial_profile。",
+        help="保留现有偏好，只重新生成画像。",
+    ),
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="明确授权调用当前配置的模型并写入新画像；默认只预检。",
+    ),
+    skip_upgrade: bool = typer.Option(
+        False,
+        "--skip-upgrade",
+        help="保留旧画像，不再提示当前规则版本；不查事件或调用模型。",
+    ),
+    stage_timeout: float | None = typer.Option(
+        None,
+        "--stage-timeout",
+        min=1.0,
+        help="每个模型阶段的最长等待秒数；不传则沿用初始化的分阶段预算。",
     ),
 ) -> None:
-    """从数据库重新生成灵魂画像（调试用）。
+    """预检或用已有本地行为事件重新生成灵魂画像，不重新抓取平台数据。"""
+    from collections import Counter
+    from datetime import UTC, datetime
 
-    从已存储的行为事件重跑完整的偏好分析 + 画像生成流程，
-    无需重新从任何平台拉取数据。适合：
+    from openbiliclaw.config import _project_root, load_config
+    from openbiliclaw.soul.event_provenance import (
+        TIME_QUALITY_METADATA_KEY,
+        TIME_QUALITY_SOURCE,
+        event_metadata,
+        event_source_time,
+        recent_init_evidence_time,
+    )
+    from openbiliclaw.soul.local_profile_rebuild import (
+        capture_profile_files,
+        dismiss_profile_rules_notice,
+        has_pending_profile_rebuild,
+        profile_json_bytes,
+        publish_profile_rebuild,
+    )
+    from openbiliclaw.soul.overrides import apply_overrides
+    from openbiliclaw.soul.profile_renderer import render_profile_markdown
+    from openbiliclaw.soul.profile_rules import (
+        CURRENT_ANALYSIS_RULES_VERSION,
+        RULES_FILENAME,
+        analysis_rules_notice,
+        load_analysis_rules,
+        updated_analysis_rules,
+    )
+    from openbiliclaw.storage.database import Database
+    from openbiliclaw.storage.migration import acquire_migration_runtime_guard
 
-    \\b
-      - 调整了 LLM prompt 后验证效果
-      - 新接入平台后补充旧数据重跑
-      - init 中途中断后只补跑画像阶段
-    """
-    import json as _json
+    data_dir = load_config().data_path
+    if skip_upgrade:
+        if apply:
+            raise typer.BadParameter("--skip-upgrade 不能与 --apply 一起使用。")
+        guard = acquire_migration_runtime_guard(_project_root(), data_dir)
+        if guard is None:
+            _print_status_panel("error", "数据目录正在使用", "退出 OpenBiliClaw 后端后可跳过提示。")
+            raise typer.Exit(code=1)
+        with guard:
+            try:
+                dismiss_profile_rules_notice(data_dir)
+            except (ValueError, OSError, RuntimeError) as exc:
+                _print_status_panel("error", "无法跳过画像提示", _plain_terminal_text(exc))
+                raise typer.Exit(code=1) from exc
+        console.print("  已跳过当前规则升级提示；保留原画像，未调用模型。")
+        return
+    db_path = data_dir / "openbiliclaw.db"
+    source = source.strip().lower()
 
-    # Rebuilding consumes stored events only, even for Bilibili itself.
-    _prepare_init_runtime(require_bili_auth=False)
-    memory = _build_memory_manager()
-    soul_engine = _build_soul_engine()
+    def read_events() -> list[dict[str, Any]]:
+        selected = []
+        for event in Database.read_profile_rebuild_events(db_path, limit=limit):
+            metadata = event_metadata(event)
+            if source and str(metadata.get("source_platform", "")).lower() != source:
+                continue
+            selected.append({**event, "metadata": metadata})
+        return selected
 
     _print_page_title("重新生成灵魂画像", "rebuild-profile")
-
-    init_start_usage_id: int | None = None
-    with suppress(Exception):
-        init_start_usage_id = _get_runtime_database().max_llm_usage_id()
-
-    # ── 1. 从 DB 加载事件 ────────────────────────────────────────────
-    console.print(f"  [dim]从数据库加载最多 {limit} 条事件...[/dim]")
-    raw_rows = memory.query_events(limit=limit)
-
-    # metadata 在 DB 中以 JSON 文本存储；context 是纯文本（v0.3.23+）。
-    events: list[dict[str, Any]] = []
-    for row in raw_rows:
-        ev = dict(row)
-        meta_raw = ev.get("metadata")
-        if isinstance(meta_raw, str) and meta_raw:
-            try:
-                parsed = _json.loads(meta_raw)
-                ev["metadata"] = parsed if isinstance(parsed, dict) else {}
-            except _json.JSONDecodeError:
-                ev["metadata"] = {}
-        events.append(ev)
-
-    # 来源过滤
-    source = source.strip().lower()
-    if source:
-        events = [
-            e
-            for e in events
-            if str((e.get("metadata") or {}).get("source_platform", "")).lower() == source
-        ]
-
+    try:
+        if has_pending_profile_rebuild(data_dir):
+            _print_status_panel("warning", "上次重算尚未恢复", "请先启动后端自动恢复，然后再预检。")
+            raise typer.Exit(code=1)
+        events = read_events()
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        _print_status_panel("error", "无法读取本地事件", _plain_terminal_text(exc))
+        raise typer.Exit(code=1) from exc
     if not events:
-        console.print(
-            "[yellow]  没有找到事件。"
-            + (f"来源 '{source}' 不存在，或" if source else "")
-            + "请先运行 [cyan]openbiliclaw init[/cyan] 拉取数据。[/yellow]"
-        )
+        console.print("[yellow]没有找到事件。请确认本地已有行为数据及指定来源。[/yellow]")
         raise typer.Exit(code=1)
 
-    # 按来源平台打印分布
-    from collections import Counter
-
-    platform_counts: Counter[str] = Counter()
-    for ev in events:
-        platform_counts[str((ev.get("metadata") or {}).get("source_platform", "unknown"))] += 1
-    console.print(f"  已加载 [green]{len(events)}[/green] 条事件：")
-    for platform, count in sorted(platform_counts.items(), key=lambda x: -x[1]):
-        console.print(f"    {platform}: [green]{count}[/green] 条")
-
-    # ── 2. 偏好分析 ──────────────────────────────────────────────────
-    if not no_analyze:
-        _print_section_title("1/2 分析偏好")
-        console.print(f"  总信号量: [green]{len(events)}[/green] 条")
-        asyncio.run(
-            _run_with_progress(
-                soul_engine.analyze_events(
-                    events,
-                    event_chunk_size=DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
-                ),
-                label="分析偏好（分片并发）",
-                eta_seconds=180,
+    try:
+        if (data_dir / "memory" / "soul.json").is_file():
+            console.print(
+                _plain_terminal_text(analysis_rules_notice(data_dir, include_current=True))
             )
+    except (ValueError, OSError) as exc:
+        _print_status_panel("error", "无法读取画像规则", _plain_terminal_text(exc))
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"  在最近 {limit} 条本地有效事件中选中 [green]{len(events)}[/green] 条：")
+    platform_counts = Counter(
+        str(ev["metadata"].get("source_platform") or "unknown") for ev in events
+    )
+    for platform, count in platform_counts.most_common():
+        console.print(_plain_terminal_text(f"    {platform}: {count} 条"))
+    now = datetime.now(UTC)
+    times = [
+        when
+        for ev in events
+        if ev["metadata"].get(TIME_QUALITY_METADATA_KEY) in (None, "", TIME_QUALITY_SOURCE)
+        and (when := event_source_time(ev, not_after=now)) is not None
+    ]
+    if times:
+        console.print(
+            f"  来源动作日期（UTC）：{min(times).date()} 至 {max(times).date()}；"
+            f"时间未知 {len(events) - len(times)} 条。"
         )
     else:
-        console.print("  [dim]跳过 analyze_events（--no-analyze）。[/dim]")
-
-    # ── 3. 画像生成 ──────────────────────────────────────────────────
-    section_label = "2/2 生成画像" if not no_analyze else "1/1 生成画像"
-    _print_section_title(section_label)
-    asyncio.run(
-        _run_with_progress(
-            soul_engine.build_initial_profile(events),
-            label="生成灵魂画像（单次 LLM 综合分析）",
-            eta_seconds=70,
+        console.print(f"  来源动作日期未知：{len(events)} 条，不用入库时间代替。")
+    recent = sum(recent_init_evidence_time(event, now) is not None for event in events)
+    estimated_batches = (
+        0
+        if no_analyze
+        else sum(
+            math.ceil(count / DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE)
+            for count in (recent, len(events) - recent)
         )
     )
+    console.print(
+        f"  模型调用粗估：偏好约 {estimated_batches} 批 + 画像综合 1 次。"
+        "按输入大小分批、错误重试或备用模型可能增加调用；"
+        "金额取决于配置与实际用量，预检不能确认，不代表免费。"
+    )
+    if not apply:
+        console.print("  仅预检：未调用模型或改写画像。确认后加 --apply。")
+        return
+    if _is_interactive_terminal() and not typer.confirm(
+        "确认按上述范围重算并承担配置模型的实际费用？", default=False
+    ):
+        console.print("  已取消，未调用模型或改写画像。")
+        return
 
-    _print_status_panel("success", "完成", "灵魂画像已重新生成")
+    guard = acquire_migration_runtime_guard(_project_root(), data_dir)
+    if guard is None:
+        _print_status_panel("error", "数据目录正在使用", "先退出 OpenBiliClaw 后端后重试。")
+        raise typer.Exit(code=1)
+    init_start_usage_id: int | None = None
+    with guard:
+        _prepare_init_runtime(require_bili_auth=False)
+        if load_config().data_path.resolve() != data_dir.resolve() or read_events() != events:
+            _print_status_panel("error", "预检范围已变化", "请重新预检，本次未调用模型。")
+            raise typer.Exit(code=1)
+        try:
+            if has_pending_profile_rebuild(data_dir):
+                raise RuntimeError("存在未恢复的画像重算，请先启动后端恢复。")
+            before = capture_profile_files(data_dir)
+            rules = load_analysis_rules(data_dir)
+            if rules.get("analysis_rules_version", 0) > CURRENT_ANALYSIS_RULES_VERSION:
+                raise RuntimeError("当前应用版本比画像规则旧，不允许降级改写。")
+            memory = _build_memory_manager()
+            soul_engine = _build_soul_engine(run_startup_maintenance=False)
+            analysis_timeout = stage_timeout or _profile_analysis_timeout_seconds(
+                event_count=len(events),
+                requested=None,
+                concurrency=_profile_analysis_concurrency(soul_engine),
+            )
+            with suppress(Exception):
+                init_start_usage_id = _get_runtime_database().max_llm_usage_id()
+            preference, profile = asyncio.run(
+                _run_with_progress(
+                    soul_engine.stage_local_profile_rebuild(
+                        events,
+                        event_chunk_size=DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
+                        no_analyze=no_analyze,
+                        analysis_timeout=analysis_timeout,
+                        profile_timeout=stage_timeout or _INIT_PROFILE_BUILD_TIMEOUT_SECONDS,
+                    ),
+                    label="重算偏好与画像（两阶段成功后才写入）",
+                    eta_seconds=250,
+                )
+            )
+            effective = apply_overrides(profile, memory.load_profile_overrides())
+            # User notes and any unknown persisted metadata have separate owners.
+            soul_data = {**memory.get_layer("soul").data, **profile.to_dict()}
+            payloads: dict[str, bytes] = {}
+            if not no_analyze:
+                payloads["preference.json"] = profile_json_bytes(preference)
+                payloads[RULES_FILENAME] = profile_json_bytes(
+                    updated_analysis_rules(rules, mode="local", events=len(events), source=source)
+                )
+            payloads.update(
+                {
+                    "soul.json": profile_json_bytes(soul_data),
+                    "soul_profile.json": profile_json_bytes(effective.to_dict()),
+                    "soul_profile.md": render_profile_markdown(effective).encode("utf-8"),
+                }
+            )
+            if read_events() != events:
+                raise RuntimeError("重算期间本地证据范围已变化，本次未写入。请重新预检。")
+            backup = publish_profile_rebuild(data_dir, before, payloads)
+        except Exception as exc:
+            detail = "模型阶段超过等待时间，未写入画像。" if isinstance(exc, TimeoutError) else exc
+            _print_status_panel("error", "重算未完成", _plain_terminal_text(detail))
+            raise typer.Exit(code=1) from exc
 
+    _print_status_panel("success", "完成", "灵魂画像已重新生成；请重新启动后端。")
+    console.print(f"  旧画像备份：{backup}", markup=False)
     if init_start_usage_id is not None:
         _print_init_cost_summary(init_start_usage_id)
-
-    _notify_running_server_init_completed()
 
 
 def _run_single_source_bootstrap(
@@ -15242,7 +15363,7 @@ def fetch_x(
     asyncio.run(_persist())
     console.print(
         f"  [green]已写入 memory:{len(events)} 条事件。[/green]"
-        " 跑 `openbiliclaw rebuild-profile` 让画像吃进新信号。"
+        " 用 `openbiliclaw rebuild-profile` 预检，确认后加 `--apply` 让画像吃进新信号。"
     )
 
 
@@ -15648,6 +15769,16 @@ def profile() -> None:
         raise typer.Exit(code=1) from exc
 
     _print_page_title("用户画像概览", "当前稳定画像")
+
+    from openbiliclaw.config import load_config
+    from openbiliclaw.soul.profile_rules import analysis_rules_notice
+
+    try:
+        notice = analysis_rules_notice(load_config().data_path, include_current=False)
+    except (ValueError, OSError):
+        notice = "画像规则元数据无法读取；当前画像仍可使用，不会自动重算。"
+    if notice:
+        console.print(_plain_terminal_text(notice))
 
     # -- 人格描述 ------------------------------------------------------------
     # Split by Chinese sentence terminators so Rich wraps at sentence boundaries
@@ -16887,7 +17018,12 @@ def _run_linuxdo_discovery(*, limit: int) -> None:
         "login_required": ("warning", "Linux.do 需要登录", "请在扩展所在浏览器登录后重试。"),
         "rate_limited": ("warning", "Linux.do 正在限流", "请等待冷却后重试。"),
         "timeout": ("warning", "Linux.do 扩展任务超时", "任务未在合法执行窗口内完成。"),
-        "blocked": ("warning", "Linux.do 请求被拦截", "请在真实浏览器中确认站点可访问。"),
+        "blocked": ("warning", "Linux.do 请求被拦截", "请在扩展所在浏览器确认站点可访问。"),
+        "verification_required": (
+            "warning",
+            "Linux.do 要求浏览器验证",
+            "请在扩展所在浏览器打开 Linux.do，按站点提示完成验证后重试。",
+        ),
         "failed": (
             "warning",
             "Linux.do discovery 执行失败",

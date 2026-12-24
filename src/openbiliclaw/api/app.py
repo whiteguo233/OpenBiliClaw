@@ -1,7 +1,7 @@
 """FastAPI app for the browser-extension backend."""
 
 # [INPUT]: 配置、MemoryManager、Database 与来源事件规范化器
-# [OUTPUT]: 共用 API 路由、精确惊喜队列与消费后补位事件；发布 runtime-stream 在线心跳
+# [OUTPUT]: 共用 API 路由、B 站扫码登录、精确惊喜队列与消费后补位事件；发布 runtime-stream 在线心跳
 # [POS]: API 组合根，负责请求边界与事件入口，不在此复制来源解析规则
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -30,7 +30,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -48,6 +48,7 @@ from fastapi.responses import (
     Response,
     StreamingResponse,
 )
+from pydantic import BeforeValidator
 from starlette.background import BackgroundTask
 
 from openbiliclaw.agent.persona import CHAT_PERSONAS, PERSONA_EXAMPLE_PROMPT, resolve_chat_persona
@@ -295,7 +296,7 @@ from openbiliclaw.storage.database import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 
     from openbiliclaw.api.source_auth.contract import SourceAuthContract
     from openbiliclaw.api.source_auth.write import CredentialWriteOutcome
@@ -2255,6 +2256,16 @@ def _mask_proxy_userinfo(url: str) -> str:
 def _is_masked_proxy_echo(value: str) -> bool:
     """Whether a submitted proxy value is a masked GET echo (contains ``***``)."""
     return "***" in value
+
+
+def _validate_bilibili_qrcode_key(value: object) -> str:
+    # FastAPI's default validation errors echo the submitted value, including secrets.
+    if not isinstance(value, str) or len(value) > 256 or not value.strip():
+        raise HTTPException(status_code=422, detail="Invalid qrcode_key")
+    return value.strip()
+
+
+_BilibiliQRCodeKey = Annotated[str, BeforeValidator(_validate_bilibili_qrcode_key)]
 
 
 # Simple in-memory TTL cache for Bilibili related-videos. The upstream B站
@@ -5110,7 +5121,7 @@ def create_app(
         work. A longer queue head returns the established processing contract.
         """
         queue = _dialogue_settlement_queue()
-        job = queue.submit(kind, payload, completion=True)
+        job: DialogueJob | None = queue.submit(kind, payload, completion=True)
         if job is None or job.completion is None:
             raise HTTPException(status_code=503, detail="Dialogue settlement queue is paused.")
         try:
@@ -8319,9 +8330,12 @@ def create_app(
             return "; ".join(f"{key}={value}" for key, value in pairs.items())
         return ""
 
-    @app.post("/api/bilibili/auth/qrcode")
-    async def bilibili_qrcode_create() -> dict[str, Any]:
-        """Create a Bilibili web QR login session for the mobile app."""
+    @app.post("/api/bilibili/auth/qrcode", response_model=None)
+    async def bilibili_qrcode_create(request: Request) -> dict[str, Any] | JSONResponse:
+        """Create a Bilibili web QR login session."""
+        denied = _bilibili_credential_gate(request)
+        if denied is not None:
+            return denied
         from openbiliclaw.bilibili.api import BilibiliAPIClient
         from openbiliclaw.config import load_config
 
@@ -8342,9 +8356,35 @@ def create_app(
         finally:
             await client.close()
 
-    @app.get("/api/bilibili/auth/qrcode/poll")
-    async def bilibili_qrcode_poll(qrcode_key: str = Query(...)) -> dict[str, Any]:
-        """Poll a Bilibili web QR login session."""
+    @app.get("/api/bilibili/auth/qrcode/poll", response_model=None)
+    async def bilibili_qrcode_poll(
+        request: Request,
+        qrcode_key: Annotated[str | None, Query()] = None,
+        key: Annotated[str | None, Query()] = None,
+    ) -> dict[str, Any] | JSONResponse:
+        """Poll for existing clients, including the native app's legacy key alias."""
+        if (qrcode_key is None) == (key is None):
+            raise HTTPException(status_code=422, detail="Supply exactly one QR key")
+        return await _poll_bilibili_qrcode(
+            request,
+            _validate_bilibili_qrcode_key(qrcode_key if key is None else key),
+            source="mobile_qrcode",
+            legacy_mobile=key is not None,
+        )
+
+    @app.post("/api/bilibili/auth/qrcode/poll", response_model=None)
+    async def bilibili_qrcode_poll_post(
+        request: Request, qrcode_key: Annotated[_BilibiliQRCodeKey, Body(embed=True)]
+    ) -> dict[str, Any] | JSONResponse:
+        """Poll a QR login session without putting the key in the request URL."""
+        return await _poll_bilibili_qrcode(request, qrcode_key, source="desktop_qrcode")
+
+    async def _poll_bilibili_qrcode(
+        request: Request, qrcode_key: str, *, source: str, legacy_mobile: bool = False
+    ) -> dict[str, Any] | JSONResponse:
+        denied = _bilibili_credential_gate(request)
+        if denied is not None:
+            return denied
         from openbiliclaw.bilibili.api import BilibiliAPIClient
         from openbiliclaw.config import load_config
 
@@ -8360,7 +8400,10 @@ def create_app(
 
         status = str(data.get("status", "pending"))
         user = None
+        message = str(data.get("message", "") or "")
         if status == "confirmed":
+            status = "not_saved"
+            message = "Bilibili sign-in was confirmed but no credential was saved."
             cookie_header = str(data.get("cookie") or "") or _qr_cookie_header(
                 str(data.get("url", "") or "")
             )
@@ -8369,22 +8412,63 @@ def create_app(
                     "bilibili",
                     kind="cookie",
                     value=cookie_header,
-                    source="mobile_qrcode",
+                    source=source,
                 )
-                if result.accepted:
+                # Accepted also covers the already-stored (unchanged) credential.
+                if result.accepted and result.authenticated:
                     status = "logged_in"
+                    message = ""
                     user = {
                         "mid": result.user_id or 0,
                         "name": result.username or "",
                         "face": "",
                         "vip": False,
                     }
+                elif result.accepted and result.unverified:
+                    status = "saved_unverified"
+                    message = "Bilibili credential was saved but could not be verified."
+        outcome: dict[str, str] = {}
+        if legacy_mobile:
+            # The existing native timer stops only on confirmed or expired.
+            # Once the phone confirms, this QR attempt is over even when
+            # saving/verification fails. Keep the precise outcome and message.
+            if status == "logged_in":
+                status = "confirmed"
+            elif status in {"not_saved", "saved_unverified"}:
+                outcome = {"outcome": status}
+                status = "expired"
         return {
             "ok": True,
             "status": status,
             "user": user,
-            "message": str(data.get("message", "") or ""),
+            "message": message,
+            **outcome,
         }
+
+    from openbiliclaw.api.bilibili_library import create_bilibili_library_router
+
+    def _resolve_bilibili_library_connection() -> tuple[str, str | None]:
+        from openbiliclaw.bilibili.auth import resolve_runtime_cookie
+        from openbiliclaw.config import load_config
+
+        cfg = _pin_active_runtime_config(load_config())
+        return (
+            resolve_runtime_cookie(
+                data_dir=cfg.data_path,
+                configured_cookie=str(getattr(cfg.bilibili, "cookie", "") or ""),
+            ),
+            getattr(cfg.bilibili, "proxy", None) or None,
+        )
+
+    app.include_router(
+        create_bilibili_library_router(
+            snapshot_path=config.data_path / "memory" / "bilibili_library_mirror.json",
+            resolve_connection=_resolve_bilibili_library_connection,
+            get_gate=_get_auth_gate,
+            get_database=lambda: ctx.database,
+            invalidate_saved_state=lambda kind, key: _invalidate_saved_state(kind, key),
+        )
+    )
 
     @app.get("/api/bilibili/auth/status")
     async def bilibili_auth_status() -> dict[str, Any]:
@@ -10813,6 +10897,8 @@ def create_app(
             cover_url=cover_url,
             body_text=str(row.get("body_text", "") or ""),
             recommendation_id=(int(recommendation_id) if recommendation_id is not None else None),
+            can_like=row.get("like_state") is not None,
+            liked=row.get("like_state") == "like",
             occurred_at=str(row.get("occurred_at", "") or ""),
             context=str(row.get("context", "") or ""),
             restored=bool(row.get("restored", False)),
@@ -12821,6 +12907,52 @@ def create_app(
             reply = safe_llm_failure_message(exc)
         return JSONResponse(content={"reply": reply})
 
+    chat_agent_stream_tasks: set[asyncio.Task[None]] = set()
+    chat_turn_executions: dict[str, set[asyncio.Task[None]]] = {}
+
+    def _track_chat_turn_execution(turn_id: str, task: asyncio.Task[None]) -> None:
+        pending = chat_turn_executions.setdefault(turn_id, set())
+        pending.add(task)
+
+        def release(done: asyncio.Task[None]) -> None:
+            pending.discard(done)
+            if not pending and chat_turn_executions.get(turn_id) is pending:
+                chat_turn_executions.pop(turn_id, None)
+
+        task.add_done_callback(release)
+
+    async def _durable_chat_stream(
+        turn_id: str, events: AsyncGenerator[str, None]
+    ) -> AsyncIterator[str]:
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        subscribed = True
+
+        async def produce() -> None:
+            async with aclosing(events):
+                async for frame in events:
+                    if subscribed:
+                        queue.put_nowait(frame)
+
+        def finished(done: asyncio.Task[None]) -> None:
+            chat_agent_stream_tasks.discard(done)
+            if not done.cancelled() and done.exception() is not None:
+                logger.error("Durable chat producer failed", exc_info=done.exception())
+            if subscribed:
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(produce(), name=f"chat-stream:{turn_id}")
+        chat_agent_stream_tasks.add(task)
+        task.add_done_callback(finished)
+        _track_chat_turn_execution(turn_id, task)
+        try:
+            while (frame := await queue.get()) is not None:
+                yield frame
+            row = _get_chat_turn_row(turn_id)
+            if row is not None and row.get("status") == "cancelled":
+                yield 'event: cancelled\ndata: {"status":"cancelled"}\n\n'
+        finally:
+            subscribed = False
+
     @app.post("/api/chat/stream")
     async def chat_stream(payload: ChatTurnIn) -> StreamingResponse:
         """SSE chat endpoint for streamed content display.
@@ -12897,7 +13029,7 @@ def create_app(
                     break
                 yield str(delta)
 
-        async def _event_stream() -> AsyncIterator[str]:
+        async def _event_stream() -> AsyncGenerator[str, None]:
             import json as _json
 
             def sse(event: str, data: dict[str, Any]) -> str:
@@ -12923,6 +13055,8 @@ def create_app(
                         latest = _normalize_chat_turn(latest_row) if latest_row else None
                         if latest is None:
                             yield sse("error", {"error": "Chat turn not found."})
+                            return
+                        if latest.status == "cancelled":
                             return
                         if latest.status != "pending":
                             reply = latest.error if latest.status == "failed" else latest.reply
@@ -12960,15 +13094,15 @@ def create_app(
             yield sse("done", {"reply": reply})
 
         return StreamingResponse(
-            _sse_heartbeat_wrap(_event_stream()),
+            _sse_heartbeat_wrap(
+                _durable_chat_stream(turn_id, _event_stream()) if turn_id else _event_stream()
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
         )
-
-    chat_agent_stream_tasks: set[asyncio.Task[None]] = set()
 
     @app.post("/api/chat/agent/stream")
     async def chat_agent_stream(payload: ChatTurnIn) -> StreamingResponse:
@@ -13068,7 +13202,7 @@ def create_app(
             else _session_persona_id(effective_session_id)
         )
 
-        async def _event_stream() -> AsyncIterator[str]:
+        async def _event_stream() -> AsyncGenerator[str, None]:
             import json as _json
 
             def sse(event: str, data: dict[str, Any]) -> str:
@@ -13088,6 +13222,8 @@ def create_app(
                         latest = _normalize_chat_turn(latest_row) if latest_row else None
                         if latest is None:
                             yield sse("error", {"error": "Chat turn not found."})
+                            return
+                        if latest.status == "cancelled":
                             return
                         if latest.status != "pending":
                             saved_events = latest.payload.get("agent_events", [])
@@ -13127,31 +13263,36 @@ def create_app(
                             _contextual_chat_message(turn) if turn is not None else message
                         )
                         binding_kwargs = _agent_turn_binding_kwargs(turn, stream_fn)
-                        async for event in stream_fn(
-                            agent_loop,
-                            chat_message,
-                            session=turn.session if turn else (payload.session.strip() or "popup"),
-                            scope=turn.scope if turn is not None else "chat",
-                            turn_id=turn_id,
-                            session_id=effective_session_id,
-                            skill=skill_definition,
-                            tools=_skill_tool_subset(skill_definition, skill_catalog),
-                            skill_switch_guide=(
-                                skill_catalog.render_switch_guide(skill_definition.name)
-                                if skill_definition is not None
-                                else ""
-                            ),
-                            **binding_kwargs,
-                            **_agent_persona_kwargs(persona_id, stream_fn),
-                        ):
-                            data = event.to_dict()
-                            # Persist semantic events incrementally for recovery;
-                            # token deltas are live-only, replay uses final/thinking.
-                            if turn_id:
-                                _checkpoint_agent_event(turn_id, event)
-                            if event.type == "final":
-                                final_reply = event.text
-                            yield sse(event.type, data)
+                        async with aclosing(
+                            stream_fn(
+                                agent_loop,
+                                chat_message,
+                                session=turn.session
+                                if turn
+                                else (payload.session.strip() or "popup"),
+                                scope=turn.scope if turn is not None else "chat",
+                                turn_id=turn_id,
+                                session_id=effective_session_id,
+                                skill=skill_definition,
+                                tools=_skill_tool_subset(skill_definition, skill_catalog),
+                                skill_switch_guide=(
+                                    skill_catalog.render_switch_guide(skill_definition.name)
+                                    if skill_definition is not None
+                                    else ""
+                                ),
+                                **binding_kwargs,
+                                **_agent_persona_kwargs(persona_id, stream_fn),
+                            )
+                        ) as stream:
+                            async for event in stream:
+                                data = event.to_dict()
+                                # Persist semantic events incrementally for recovery;
+                                # token deltas are live-only, replay uses final/thinking.
+                                if turn_id:
+                                    _checkpoint_agent_event(turn_id, event)
+                                if event.type == "final":
+                                    final_reply = event.text
+                                yield sse(event.type, data)
                         if not final_reply.strip():
                             from openbiliclaw.llm.service import LLMResponseContentError
 
@@ -13230,29 +13371,10 @@ def create_app(
                 },
             )
 
-        async def _durable_event_stream() -> AsyncIterator[str]:
-            # The producer owns execution; closing one HTTP subscriber must
-            # never restart a partially executed write on the fallback lane.
-            queue: asyncio.Queue[str | None] = asyncio.Queue()
-
-            async def produce() -> None:
-                try:
-                    async for frame in _event_stream():
-                        queue.put_nowait(frame)
-                finally:
-                    queue.put_nowait(None)
-
-            task = asyncio.create_task(produce(), name=f"chat-agent-stream:{turn_id}")
-            chat_agent_stream_tasks.add(task)
-            task.add_done_callback(chat_agent_stream_tasks.discard)
-            while True:
-                frame = await queue.get()
-                if frame is None:
-                    return
-                yield frame
-
         return StreamingResponse(
-            _sse_heartbeat_wrap(_durable_event_stream() if turn_id else _event_stream()),
+            _sse_heartbeat_wrap(
+                _durable_chat_stream(turn_id, _event_stream()) if turn_id else _event_stream()
+            ),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -14845,8 +14967,18 @@ def create_app(
                     turn_id,
                 )
 
+    async def _process_cancellable_chat_turn(turn_id: str) -> None:
+        execution = asyncio.create_task(_complete_durable_chat_turn(turn_id))
+        _track_chat_turn_execution(turn_id, execution)
+        try:
+            await execution
+        except asyncio.CancelledError:
+            row = _get_chat_turn_row(turn_id)
+            if row is None or row.get("status") != "cancelled":
+                raise
+
     chat_reply_scheduler = DurableChatReplyScheduler(
-        processor=_complete_durable_chat_turn,
+        processor=_process_cancellable_chat_turn,
         database_resolver=lambda: getattr(ctx, "database", None),
     )
     app.state.chat_reply_scheduler = chat_reply_scheduler
@@ -15414,6 +15546,31 @@ def create_app(
         if turn.status == "pending":
             chat_reply_scheduler.schedule(turn.turn_id)
         return turn
+
+    @app.post("/api/chat/turns/{turn_id}/cancel", response_model=ChatTurnOut)
+    async def cancel_chat_turn(turn_id: str, payload: dict[str, str]) -> ChatTurnOut:
+        session = payload.get("session", "").strip()
+        session_id = payload.get("session_id", "").strip()
+        if not session or not session_id:
+            raise HTTPException(status_code=422, detail="Chat turn session is required.")
+        row = _get_chat_turn_row(turn_id)
+        if (
+            row is None
+            or row.get("session") != session
+            or row.get("session_id") != session_id
+            or row.get("scope") != "chat"
+        ):
+            raise HTTPException(status_code=404, detail="Chat turn not found.")
+        cancel = _chat_db_method("cancel_chat_turn")
+        if cancel is None:
+            raise HTTPException(status_code=503, detail="Chat turn cancellation is unavailable.")
+        if cancel(turn_id, session=session, session_id=session_id):
+            for task in tuple(chat_turn_executions.get(turn_id, ())):
+                task.cancel()
+        updated = _get_chat_turn_row(turn_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Chat turn not found.")
+        return _normalize_chat_turn(updated)
 
     # --- Multi-session chat endpoints (「聊一聊」 M5) ---
 
@@ -18250,9 +18407,8 @@ def create_app(
             None,
         )
         scheduler_cfg = getattr(getattr(ctx, "config", None), "scheduler", None)
-        background_tasks_enabled = bool(getattr(xhs_cfg, "enabled", False)) and bool(
-            getattr(scheduler_cfg, "enabled", True)
-        )
+        source_enabled = bool(getattr(xhs_cfg, "enabled", False))
+        scheduler_enabled = bool(getattr(scheduler_cfg, "enabled", True))
         _cancel_disabled_source_incremental_tasks("xhs")
 
         if _xhs_task_queue is not None:
@@ -18271,7 +18427,7 @@ def create_app(
         # tasks that were already pending before the config hot-reload. Keep
         # them pending so re-enabling can resume rather than silently discard
         # user-planned work. Explicit native-save jobs above remain available.
-        if not background_tasks_enabled:
+        if not source_enabled:
             return Response(status_code=204)
 
         # 204 No Content responses MUST NOT carry a body (RFC 7230).
@@ -18291,6 +18447,7 @@ def create_app(
             task_interval_seconds = 1200
         task = _xhs_task_queue.next_pending(
             only_ids=_init_owned_ids_filter(),
+            chat_search_only=not scheduler_enabled,
             min_interval_seconds=task_interval_seconds,
         )
         if task is None:
@@ -18424,6 +18581,16 @@ def create_app(
                 )
                 canonical_task = legacy_queue.get(task_id) or {}
                 canonical_result = parse_task_result(canonical_task.get("result_json"))
+
+            # Chat is the sole consumer of this search. Keep partials and the canonical
+            # terminal reply in its queue without importing them into discovery.
+            if (
+                task_type == "search"
+                and parse_task_result(task.get("payload_json")).get("purpose") == "chat_research"
+            ):
+                if is_final:
+                    legacy_queue.complete_staged_result(task_id)
+                return {"ok": True}
 
             canonical_urls = [
                 value for value in canonical_result.get("urls", []) if isinstance(value, str)
@@ -20110,7 +20277,7 @@ def create_app(
         _v2ex_snapshot_store = V2EXFavoriteSnapshotStore(ctx.database)
 
     @app.get("/api/sources/reddit/next-task")
-    def reddit_next_task(response: Any = None) -> Any:
+    def reddit_next_task(response: Any = None, discovery_lease: bool = False) -> Any:
         """Return the oldest pending Reddit task, or 204 if none."""
         from starlette.responses import Response
 
@@ -20122,7 +20289,9 @@ def create_app(
 
         if _reddit_task_queue is None:
             return Response(status_code=204)
-        task = _reddit_task_queue.next_pending(only_ids=_init_owned_ids_filter())
+        task = _reddit_task_queue.next_pending(
+            only_ids=_init_owned_ids_filter(), discovery_lease=discovery_lease
+        )
         if task is None:
             return Response(status_code=204)
 
@@ -20133,7 +20302,18 @@ def create_app(
             "id": task["id"],
             "type": task["type"],
             **payload,
+            **({"claim_token": task["claim_token"]} if task.get("claim_token") else {}),
         }
+
+    @contextmanager
+    def _map_discovery_claim_conflict() -> Iterator[None]:
+        """Keep a legacy result racing a newer lease at the HTTP conflict boundary."""
+        try:
+            yield
+        except PermissionError as exc:
+            if str(exc) != "task_claim_conflict":
+                raise
+            raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
 
     @app.post("/api/sources/reddit/task-result")
     async def reddit_task_result(payload: dict[str, Any]) -> dict[str, Any]:
@@ -20166,6 +20346,26 @@ def create_app(
             raise HTTPException(status_code=409, detail="task_result_conflict")
         task = _require_legacy_task(legacy_queue, task_id)
         task_type = str(task.get("type", "")).strip()
+        claim_token = str(payload.get("claim_token") or "")
+        if task_type != "bootstrap_events" and (task.get("claim_token") or claim_token):
+            if not claim_token:
+                raise HTTPException(status_code=409, detail="task_claim_conflict")
+            if status not in {"ok", "empty", "failed"}:
+                raise HTTPException(status_code=422, detail="invalid_task_status")
+            canonical: dict[str, Any] = {"items": items, "status": status}
+            if scope_counts is not None:
+                canonical["scope_counts"] = scope_counts
+            if debug is not None:
+                canonical["debug"] = debug
+            if status == "failed":
+                canonical["error"] = str(payload.get("error") or "")
+            try:
+                accepted = legacy_queue.finish_discovery_claim(
+                    task_id, claim_token, status, canonical
+                )
+            except (PermissionError, KeyError) as exc:
+                raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
+            return {"ok": True, "ignored": not accepted}
         if str(task.get("status", "")).strip() in {"completed", "failed"}:
             return {"ok": True, "ignored": True}
 
@@ -20183,6 +20383,7 @@ def create_app(
             staged_terminal_status,
         )
 
+        expected_legacy_claim = "" if task_type != "bootstrap_events" else None
         canonical_result = parse_task_result(task.get("result_json"))
         staged_status = staged_terminal_status(canonical_result)
         if staged_status or status in {"partial", "ok", "empty"}:
@@ -20192,21 +20393,25 @@ def create_app(
                 # changed retry fields are intentionally ignored.
                 canonical_result = parse_task_result(task.get("result_json"))
             elif is_final:
-                canonical_result = legacy_queue.stage_final_result(
-                    task_id,
-                    terminal_status=status,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                )
+                with _map_discovery_claim_conflict():
+                    canonical_result = legacy_queue.stage_final_result(
+                        task_id,
+                        terminal_status=status,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                    )
             else:
-                legacy_queue.merge_result(
-                    task_id,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                    complete=False,
-                )
+                with _map_discovery_claim_conflict():
+                    legacy_queue.merge_result(
+                        task_id,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                        complete=False,
+                    )
                 canonical_task = legacy_queue.get(task_id) or {}
                 canonical_result = parse_task_result(canonical_task.get("result_json"))
 
@@ -20242,13 +20447,18 @@ def create_app(
                 )
                 _mark_source_bootstrap_keys("reddit", accepted_keys)
             if is_final:
-                legacy_queue.complete_staged_result(task_id)
+                with _map_discovery_claim_conflict():
+                    legacy_queue.complete_staged_result(
+                        task_id, expected_claim_token=expected_legacy_claim
+                    )
         else:
-            legacy_queue.fail(
-                task_id,
-                error=str(payload.get("error", "") or ""),
-                debug=debug,
-            )
+            with _map_discovery_claim_conflict():
+                legacy_queue.fail(
+                    task_id,
+                    error=str(payload.get("error", "") or ""),
+                    debug=debug,
+                    expected_claim_token=expected_legacy_claim,
+                )
 
         return {"ok": True}
 
@@ -20551,7 +20761,7 @@ def create_app(
         return await _kick_source_task("v2ex")
 
     @app.get("/api/sources/zhihu/next-task")
-    def zhihu_next_task(response: Any = None) -> Any:
+    def zhihu_next_task(response: Any = None, discovery_lease: bool = False) -> Any:
         """Return the oldest pending Zhihu task, or 204 if none."""
         from starlette.responses import Response
 
@@ -20571,7 +20781,9 @@ def create_app(
 
         if _zhihu_task_queue is None:
             return Response(status_code=204)
-        task = _zhihu_task_queue.next_pending(only_ids=_init_owned_ids_filter())
+        task = _zhihu_task_queue.next_pending(
+            only_ids=_init_owned_ids_filter(), discovery_lease=discovery_lease
+        )
         if task is None:
             return Response(status_code=204)
 
@@ -20582,6 +20794,7 @@ def create_app(
             "id": task["id"],
             "type": task["type"],
             **payload,
+            **({"claim_token": task["claim_token"]} if task.get("claim_token") else {}),
         }
 
     @app.post("/api/sources/zhihu/task-result")
@@ -20615,6 +20828,26 @@ def create_app(
             raise HTTPException(status_code=409, detail="task_result_conflict")
         task = _require_legacy_task(legacy_queue, task_id)
         task_type = str(task.get("type", "")).strip() if task else ""
+        claim_token = str(payload.get("claim_token") or "")
+        if task_type != "bootstrap_events" and (task.get("claim_token") or claim_token):
+            if not claim_token:
+                raise HTTPException(status_code=409, detail="task_claim_conflict")
+            if status not in {"ok", "empty", "failed"}:
+                raise HTTPException(status_code=422, detail="invalid_task_status")
+            canonical: dict[str, Any] = {"items": items, "status": status}
+            if scope_counts is not None:
+                canonical["scope_counts"] = scope_counts
+            if debug is not None:
+                canonical["debug"] = debug
+            if status == "failed":
+                canonical["error"] = str(payload.get("error") or "")
+            try:
+                accepted = legacy_queue.finish_discovery_claim(
+                    task_id, claim_token, status, canonical
+                )
+            except (PermissionError, KeyError) as exc:
+                raise HTTPException(status_code=409, detail="task_claim_conflict") from exc
+            return {"ok": True, "ignored": not accepted}
         if str(task.get("status", "")).strip() in {"completed", "failed"}:
             return {"ok": True, "ignored": True}
         task_payload: dict[str, Any] = {}
@@ -20631,6 +20864,7 @@ def create_app(
             staged_terminal_status,
         )
 
+        expected_legacy_claim = "" if task_type != "bootstrap_events" else None
         canonical_result = parse_task_result(task.get("result_json"))
         staged_status = staged_terminal_status(canonical_result)
 
@@ -20639,21 +20873,25 @@ def create_app(
             if staged_status:
                 canonical_result = parse_task_result(task.get("result_json"))
             elif is_final:
-                canonical_result = legacy_queue.stage_final_result(
-                    task_id,
-                    terminal_status=status,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                )
+                with _map_discovery_claim_conflict():
+                    canonical_result = legacy_queue.stage_final_result(
+                        task_id,
+                        terminal_status=status,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                    )
             else:
-                legacy_queue.merge_result(
-                    task_id,
-                    items=items if items else None,
-                    scope_counts=scope_counts,
-                    debug=debug,
-                    complete=False,
-                )
+                with _map_discovery_claim_conflict():
+                    legacy_queue.merge_result(
+                        task_id,
+                        items=items if items else None,
+                        scope_counts=scope_counts,
+                        debug=debug,
+                        expected_claim_token=expected_legacy_claim,
+                        complete=False,
+                    )
                 canonical_task = legacy_queue.get(task_id) or {}
                 canonical_result = parse_task_result(canonical_task.get("result_json"))
             canonical_items = [
@@ -20685,9 +20923,18 @@ def create_app(
                 )
                 _mark_source_bootstrap_keys("zhihu", accepted_keys)
             if is_final:
-                legacy_queue.complete_staged_result(task_id)
+                with _map_discovery_claim_conflict():
+                    legacy_queue.complete_staged_result(
+                        task_id, expected_claim_token=expected_legacy_claim
+                    )
         else:
-            legacy_queue.fail(task_id, error=str(payload.get("error", "") or ""), debug=debug)
+            with _map_discovery_claim_conflict():
+                legacy_queue.fail(
+                    task_id,
+                    error=str(payload.get("error", "") or ""),
+                    debug=debug,
+                    expected_claim_token=expected_legacy_claim,
+                )
 
         return {"ok": True}
 
@@ -23211,6 +23458,21 @@ def create_app(
                         new_provider_type = (
                             str(getattr(target, "provider_type", "") or "").strip().lower()
                         )
+                        minimax_urls = {
+                            "https://api.minimax.cn/v1",
+                            "https://api.minimax.io/v1",
+                        }
+                        if (
+                            existing.api_key
+                            and original_base_url != new_base_url
+                            and ({original_base_url, new_base_url} & minimax_urls)
+                        ):
+                            raise HTTPException(
+                                status_code=400,
+                                detail=(
+                                    "MiniMax endpoint changed; enter a new API Key for that region."
+                                ),
+                            )
                         if (
                             new_base_url != original_base_url
                             or new_provider_type != original_provider_type
@@ -23655,6 +23917,27 @@ def create_app(
             message = message.replace(secret, "[REDACTED]")
         return message[:1000] + ("..." if len(message) > 1000 else "")
 
+    def _minimax_discovery_error(exc: Exception) -> str:
+        """Give bounded diagnostics for official MiniMax endpoints, no remote body."""
+        import httpx
+
+        status = getattr(exc, "status_code", None)
+        if status in (401, 403):
+            return (
+                "MiniMax authentication failed: check API Key and account region "
+                "(CN or international)."
+            )
+        if status in (400, 404, 405):
+            return "MiniMax model-list endpoint rejected the request: check Base URL ending in /v1."
+        if status == 429:
+            return "MiniMax model-list request was rate limited; try later."
+        if isinstance(exc, (TimeoutError, httpx.RequestError)) or type(exc).__name__ in {
+            "APIConnectionError",
+            "APITimeoutError",
+        }:
+            return "MiniMax network request failed or timed out; check connectivity."
+        return "MiniMax model-list request failed; check the service and try again."
+
     async def _discover_llm_models(
         cfg: Any,
         *,
@@ -23780,7 +24063,12 @@ def create_app(
                 provider=provider,
                 reasoning_efforts=efforts,
                 reasoning_efforts_source=effort_source,
-                error=_safe_model_discovery_error(exc, api_key),
+                error=(
+                    _minimax_discovery_error(exc)
+                    if str(getattr(instance, "base_url", "")).rstrip("/")
+                    in {"https://api.minimax.cn/v1", "https://api.minimax.io/v1"}
+                    else _safe_model_discovery_error(exc, api_key)
+                ),
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
         finally:
@@ -24253,14 +24541,18 @@ def create_app(
                     latency_ms=int((time.monotonic() - started) * 1000),
                 )
             except Exception as exc:
-                from openbiliclaw.llm.sponsored_errors import SponsoredError
+                from openbiliclaw.llm.sponsored_errors import (
+                    SponsoredError,
+                    SponsoredKeychainInteractionError,
+                )
                 from openbiliclaw.sponsored_status import GUIDANCE
 
-                error = (
-                    GUIDANCE.get(exc.code, ("", f"免费模型测试失败：{exc.code}"))[1]
-                    if isinstance(exc, SponsoredError)
-                    else "免费模型测试失败，请检查组件或稍后重试"
-                )
+                if isinstance(exc, SponsoredKeychainInteractionError):
+                    error = exc.message
+                elif isinstance(exc, SponsoredError):
+                    error = GUIDANCE.get(exc.code, ("", f"免费模型测试失败：{exc.code}"))[1]
+                else:
+                    error = "免费模型测试失败，请检查组件或稍后重试"
                 return ConfigServiceProbeResponse(
                     ok=False,
                     kind="sponsored",

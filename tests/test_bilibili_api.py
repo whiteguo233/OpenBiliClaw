@@ -798,11 +798,24 @@ async def test_get_following_parses_users() -> None:
                     "code": 0,
                     "data": {
                         "list": [
-                            {"mid": 1, "uname": "alice", "sign": "doc lover", "mtime": 1584271945},
-                            {"mid": 2, "uname": "bob", "sign": "tech", "mtime": 1746098997},
+                            {
+                                "mid": 1,
+                                "uname": "alice",
+                                "sign": "doc lover",
+                                "mtime": 1584271945,
+                                "special": 1,
+                            },
+                            {
+                                "mid": 2,
+                                "uname": "bob",
+                                "sign": "tech",
+                                "mtime": 1746098997,
+                                "special": "0",
+                            },
                             # Upstream occasionally omits mtime; it must not be
                             # invented (0 = unknown, never the fetch moment).
                             {"mid": 3, "uname": "carol", "sign": ""},
+                            {"mid": 4, "uname": "dave", "special": "unknown"},
                         ]
                     },
                 }
@@ -813,9 +826,10 @@ async def test_get_following_parses_users() -> None:
     users = await client.get_following(page=1, page_size=2)
 
     assert users == [
-        FollowingUser(mid=1, uname="alice", sign="doc lover", mtime=1584271945),
-        FollowingUser(mid=2, uname="bob", sign="tech", mtime=1746098997),
+        FollowingUser(mid=1, uname="alice", sign="doc lover", mtime=1584271945, special=True),
+        FollowingUser(mid=2, uname="bob", sign="tech", mtime=1746098997, special=False),
         FollowingUser(mid=3, uname="carol", sign="", mtime=0),
+        FollowingUser(mid=4, uname="dave"),
     ]
 
 
@@ -1519,3 +1533,141 @@ async def test_qr_poll_preserves_codes_and_only_returns_confirmed_cookies(code, 
         assert result["cookie"] == ("SESSDATA=fake-session" if code == 0 else "")
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_following_does_not_collect_for_a_mismatching_account() -> None:
+    from openbiliclaw.bilibili.api import BilibiliAuthExpiredError
+
+    client = BilibiliAPIClient(cookie="SESSDATA=abc; DedeUserID=41")
+    client._client = RouteAsyncClient(
+        {
+            "/x/web-interface/nav": [
+                {"code": 0, "data": {"isLogin": True, "uname": "alice", "mid": 42}}
+            ]
+        }
+    )
+    with pytest.raises(BilibiliAuthExpiredError):
+        await client.get_following()
+    assert len(client._client.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["valid", "empty", "partial", "duplicate", "cap", "owner_changed"])
+async def test_special_follow_group_reports_only_verified_fresh_positive_hints(case) -> None:
+    cookie = "SESSDATA=fixture; DedeUserID=1"
+    client = BilibiliAPIClient(cookie=cookie, min_request_interval=0)
+    calls = []
+    rows = [{"mid": i, "uname": f"up-{i}"} for i in range(700, 750)]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/nav"):
+            mid = 2 if case == "owner_changed" and calls.count(request.url.path) == 2 else 1
+            return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "mid": mid}})
+        assert request.url.path == "/x/relation/tag"
+        assert request.url.params["tagid"] == "-10"
+        assert request.url.params["ps"] == "50"
+        page = int(request.url.params["pn"])
+        if case == "empty":
+            data = []
+        elif case == "cap":
+            data = [{"mid": 50 * page + i, "uname": str(i)} for i in range(50)]
+        elif page == 1:
+            data = rows
+        elif case == "partial":
+            return httpx.Response(429)
+        elif case == "duplicate":
+            data = rows[:1]
+        else:
+            data = {"list": [{"mid": 750, "uname": "up-750"}]}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    await client._client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        client._client = transport
+        await client.refresh_special_follow_group(owner_mid="2")
+        assert not calls
+        await client.refresh_special_follow_group(owner_mid="1")
+        hints = client.special_follow_group_candidates()
+        if case == "valid":
+            assert hints == tuple((str(i), f"up-{i}") for i in range(700, 751))
+        else:
+            assert not hints
+        expected_pages = {
+            "valid": 2,
+            "empty": 1,
+            "partial": 2,
+            "duplicate": 2,
+            "cap": 5,
+            "owner_changed": 2,
+        }
+        assert calls.count("/x/relation/tag") == expected_pages[case]
+        assert calls.count("/x/web-interface/nav") == (
+            2 if case in {"valid", "empty", "owner_changed"} else 1
+        )
+        count = len(calls)
+        await client.refresh_special_follow_group(owner_mid="1")
+        assert len(calls) == count
+        client._special_group_expiry = 0
+        assert client.special_follow_group_candidates() == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["empty", "absent_group", "unchanged_owner_new_session"])
+async def test_special_follow_refresh_does_not_keep_removed_group_hints(outcome) -> None:
+    client = BilibiliAPIClient(cookie="SESSDATA=first; DedeUserID=1", min_request_interval=0)
+    populated = True
+    pages = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal pages
+        if request.url.path.endswith("/nav"):
+            return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "mid": 1}})
+        pages += 1
+        if populated:
+            return httpx.Response(200, json={"code": 0, "data": [{"mid": 999, "uname": "UP"}]})
+        if outcome == "absent_group":
+            return httpx.Response(200, json={"code": 22104})
+        return httpx.Response(200, json={"code": 0, "data": []})
+
+    await client._client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        client._client = transport
+        await client.refresh_special_follow_group(owner_mid="1")
+        assert client.special_follow_group_candidates() == (("999", "UP"),)
+
+        populated = False
+        if outcome == "unchanged_owner_new_session":
+            client._cookie = "SESSDATA=second; DedeUserID=1"
+            assert client.special_follow_group_candidates() == ()
+        else:
+            client._special_group_refresh_at = 0
+        await client.refresh_special_follow_group(owner_mid="1")
+        assert not client.special_follow_group_candidates()
+        assert pages == 2
+
+
+@pytest.mark.asyncio
+async def test_special_follow_group_has_aggregate_deadline_and_stops_without_retry(
+    monkeypatch,
+) -> None:
+    client = BilibiliAPIClient(cookie="SESSDATA=fixture; DedeUserID=1", min_request_interval=0)
+    assert client._SPECIAL_GROUP_TIMEOUT_SECONDS == 6.0
+    monkeypatch.setattr(BilibiliAPIClient, "_SPECIAL_GROUP_TIMEOUT_SECONDS", 0.01)
+    calls = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("/nav"):
+            return httpx.Response(200, json={"code": 0, "data": {"isLogin": True, "mid": 1}})
+        await asyncio.sleep(2)
+        pytest.fail("Slow group request should be cancelled by the operation-wide deadline")
+
+    await client._client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as transport:
+        client._client = transport
+        await asyncio.wait_for(client.refresh_special_follow_group(owner_mid="1"), timeout=0.5)
+        await client.refresh_special_follow_group(owner_mid="1")
+        assert calls == ["/x/web-interface/nav", "/x/relation/tag"]
+        assert not client.special_follow_group_candidates()

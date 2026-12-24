@@ -28,7 +28,7 @@ import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -4173,6 +4173,17 @@ class Database:
             self._touch_chat_session_for_turn(turn_id)
         return cursor.rowcount == 1
 
+    def cancel_chat_turn(self, turn_id: str, *, session: str, session_id: str) -> bool:
+        """Only the matching, still-pending ordinary chat round may be stopped."""
+        cursor = self._execute_write(
+            """
+            UPDATE chat_turns SET status='cancelled', updated_at=CURRENT_TIMESTAMP
+            WHERE turn_id=? AND session=? AND session_id=? AND scope='chat' AND status='pending'
+            """,
+            (turn_id, session, session_id),
+        )
+        return cursor.rowcount == 1
+
     def fail_chat_turn(self, turn_id: str, *, error: str, reply: str = "") -> bool:
         """CAS a pending popup chat turn to an explicit terminal failure."""
         cursor = self._execute_write(
@@ -4445,7 +4456,7 @@ class Database:
                     json(?)
                 ),
                 updated_at = CURRENT_TIMESTAMP
-            WHERE turn_id = ?
+            WHERE turn_id = ? AND status != 'cancelled'
             """,
             (serialized, turn_id),
         )
@@ -6307,6 +6318,19 @@ class Database:
         params.append(limit)
         cursor = self.conn.execute(sql, params)
         return [dict(row) for row in cursor.fetchall()]
+
+    @classmethod
+    def read_profile_rebuild_events(cls, db_path: Path, *, limit: int) -> list[dict[str, Any]]:
+        """Read active local evidence without creating or migrating a database."""
+        if not db_path.is_file():
+            return []
+        with closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+        ) as connection:
+            connection.row_factory = sqlite3.Row
+            database = cls(db_path)
+            database._conn = connection
+            return database.query_events(limit=limit)
 
     def recent_event_urls(
         self,
@@ -13696,7 +13720,27 @@ class Database:
                     facts.content_id,
                     facts.content_url,
                     facts.event_title,
-                    facts.event_author
+                    facts.event_author,
+                    CASE WHEN r.id IS NOT NULL
+                      AND facts.content_id != ''
+                      AND COALESCE(
+                          NULLIF(content_history_item_key_platform(
+                              normalize_content_history_item_key(r.item_key)
+                          ), ''),
+                          NULLIF(content_history_item_key_platform(
+                              normalize_content_history_item_key(r.bvid)
+                          ), '')
+                      ) = facts.source_platform
+                      AND (
+                          r.bvid = facts.content_id
+                          OR content_history_item_key_content_id(
+                              normalize_content_history_item_key(r.item_key)
+                          ) = facts.content_id
+                          OR content_history_item_key_content_id(
+                              normalize_content_history_item_key(r.bvid)
+                          ) = facts.content_id
+                      )
+                      THEN COALESCE(r.feedback_type, '') ELSE NULL END AS like_state
                 FROM recent_click_facts AS facts
                 LEFT JOIN recommendations AS r ON r.id = facts.raw_recommendation_id
             )
@@ -13715,6 +13759,7 @@ class Database:
                         recent_clicks.source_kind,
                         recent_clicks.occurred_at,
                         recent_clicks.recommendation_id,
+                        recent_clicks.like_state,
                         recent_clicks.resolved_item_key AS item_key,
                         COALESCE(
                             NULLIF(normalize_source_platform(c.source_platform), ''),
@@ -14217,7 +14262,7 @@ class Database:
                 source_id,
                 item_key,
             )
-        context_columns = ""
+        context_columns = ", like_state" if normalized_category == "clicked" else ""
         if normalized_category == "removed":
             context_columns = """
                 , favorite_occurred_at, favorite_restored, favorite_source_id
@@ -19619,29 +19664,46 @@ class Database:
         list_kind: str,
         item: SavedItemInput,
         note: str = "",
+        *,
+        preserve_existing: bool = False,
     ) -> dict[str, Any]:
         """Atomically upsert an item snapshot and its local list membership."""
         normalized_kind = self._saved_list_kind(list_kind)
         item_key = item.item_key
+        item_conflict = (
+            "DO NOTHING"
+            if preserve_existing
+            else """
+            DO UPDATE SET
+                source_platform = excluded.source_platform,
+                content_id = excluded.content_id,
+                content_url = excluded.content_url,
+                content_type = excluded.content_type,
+                title = excluded.title,
+                author_name = excluded.author_name,
+                cover_url = excluded.cover_url,
+                updated_at = CURRENT_TIMESTAMP
+        """
+        )
         conn = self.open_connection()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if preserve_existing:
+                current = conn.execute(
+                    self._saved_membership_select() + " WHERE m.list_kind = ? AND m.item_key = ?",
+                    (normalized_kind, item_key),
+                ).fetchone()
+                if current is not None:
+                    conn.commit()
+                    return dict(current)
             conn.execute(
-                """
+                f"""
                 INSERT INTO saved_items (
                     item_key, source_platform, content_id, content_url, content_type,
                     title, author_name, cover_url
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(item_key) DO UPDATE SET
-                    source_platform = excluded.source_platform,
-                    content_id = excluded.content_id,
-                    content_url = excluded.content_url,
-                    content_type = excluded.content_type,
-                    title = excluded.title,
-                    author_name = excluded.author_name,
-                    cover_url = excluded.cover_url,
-                    updated_at = CURRENT_TIMESTAMP
+                ON CONFLICT(item_key) {item_conflict}
                 """,
                 (
                     item_key,
@@ -19780,14 +19842,22 @@ class Database:
         list_kind: str,
         limit: int = 50,
         offset: int = 0,
+        *,
+        platform: str | None = None,
     ) -> list[dict[str, Any]]:
         """List normalized memberships newest first with native-sync state."""
         normalized_kind = self._saved_list_kind(list_kind)
         self._ensure_fresh_read()
+        where = " WHERE m.list_kind = ?"
+        params: tuple[str, ...] = (normalized_kind,)
+        if platform is not None:
+            where += " AND i.source_platform = ?"
+            params += (platform,)
         rows = self.conn.execute(
             self._saved_membership_select()
-            + " WHERE m.list_kind = ? ORDER BY m.added_at DESC, m.item_key ASC LIMIT ? OFFSET ?",
-            (normalized_kind, limit, offset),
+            + where
+            + " ORDER BY m.added_at DESC, m.item_key ASC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         ).fetchall()
         return [dict(row) for row in rows]
 

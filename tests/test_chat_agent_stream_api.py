@@ -929,3 +929,959 @@ def test_agent_stream_applies_scoped_success_effects_once(tmp_path: Path) -> Non
         assert client.post("/api/chat/agent/stream", json=payload).status_code == 200
     assert len(updates) == 1
     assert "安静科普" in updates[0]["summary"]
+
+
+def test_caption_track_survives_durable_api_replay_without_a_second_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real loop, event serialization, SQLite turn and SSE replay."""
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.sources.captions import CaptionTrack, Cue
+    from openbiliclaw.sources.research_documents import Document
+    from openbiliclaw.youtube import captions
+
+    url = "https://www.youtube.com/shorts/Y-rmzh0PI3c"
+    track = CaptionTrack(tuple(Cue(f"line {i}", i * 1000, i * 1000 + 500) for i in range(500)))
+    fetch = AsyncMock(
+        return_value=Document(
+            "Film",
+            track.text,
+            "subtitles",
+            "YouTube 发布字幕",
+            language="en",
+            track=track,
+            complete=True,
+        )
+    )
+    monkeypatch.setattr(captions, "get_public_captions", fetch)
+
+    class CaptionDialogue(FakeAgentDialogue):
+        async def stream_agent_reply(self, agent_loop: Any, message: str, **kwargs: Any) -> Any:
+            self.agent_calls.append({"turn_id": kwargs["turn_id"]})
+            async for event in agent_loop.run(system_instruction="", user_message=message):
+                yield event
+
+    dialogue = CaptionDialogue([])
+    app = _app(tmp_path, dialogue)
+    app.state.runtime_context.agent_loop = AgentLoop(
+        llm=AsyncMock(), tools=build_agent_tool_registry(AgentToolContext())
+    )
+    payload = {"turn_id": "track-retry", "message": "请给我完整字幕 " + url, "streaming": True}
+    with TestClient(app) as client:
+        assert client.post("/api/chat/turns", json=payload).status_code == 200
+        first = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+        saved = client.get("/api/chat/turns/track-retry").json()
+        retry = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+
+    assert saved["status"] == "completed" and saved["reply"] == first[-1][1]["reply"]
+    assert retry == first and first[-1][0] == "done"
+    assert saved["payload"]["agent_events"] == [e for kind, e in first if kind != "done"]
+    [result] = [
+        event for kind, event in first if kind == "tool_result" and event.get("caption_track")
+    ]
+    page = json.loads(result["text"])
+    assert (
+        page["url"] == url and page["provenance"] == "YouTube 发布字幕" and page["language"] == "en"
+    )
+    assert page["truncated"] and "line 499" not in result["text"]
+    assert result["caption_track"] == {
+        "complete": True,
+        "cues": [[i * 1000, i * 1000 + 500, f"line {i}"] for i in range(500)],
+    }
+    assert dialogue.agent_calls == [{"turn_id": "track-retry"}]
+    fetch.assert_awaited_once_with("Y-rmzh0PI3c")
+
+
+def _durable_research(
+    tmp_path: Path, question: str, model: Any, registry: Any
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]]:
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+        session="desktop",
+    )
+    app = create_app(
+        memory_manager=object(),
+        database=_database(tmp_path),
+        soul_engine=object(),
+        dialogue=dialogue,
+    )
+    app.state.runtime_context.agent_loop = AgentLoop(model, registry, max_steps=12)
+    app.state.runtime_context.agent_tool_registry = registry
+    payload = {
+        "turn_id": "research-qa",
+        "message": question,
+        "streaming": True,
+        "session": "desktop",
+    }
+    with TestClient(app) as client:
+        assert client.post("/api/chat/turns", json=payload).status_code == 200
+        first = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+        saved = client.get("/api/chat/turns/research-qa").json()
+        retry = _parse_sse(client.post("/api/chat/agent/stream", json=payload).text)
+    assert saved["status"] == "completed" and saved["reply"] == first[-1][1]["reply"]
+    assert first == retry and first[-1][0] == "done"
+    return first, saved
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_two_link_brief_requires_citations_in_stream_and_durable_replay(
+    tmp_path: Path, recovers: bool
+) -> None:
+    """Live Qwen omitted both citations with 区别 rather than 对比 in this prompt."""
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a = "https://docs.python.org/3/library/argparse.html"
+    b = "https://docs.python.org/3/library/getopt.html"
+    question = (
+        "只用以下两个公开链接，分别说 Python argparse 和 getopt 的主要用途及一个具体区别。"
+        f"分别引用两个原始 URL。{a} {b}"
+    )
+    reads: list[str] = []
+    hops: list[dict[str, Any]] = []
+    draft = "无出处的比较草稿"
+    answer = f"[argparse]({a}) 定义参数，[getopt]({b}) 解析选项。"
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            hops.append(kwargs)
+            return LLMResponse(content=answer if recovers and len(hops) == 2 else draft)
+
+    def read(args: dict[str, str]) -> str:
+        reads.append(args["url"])
+        return json.dumps(
+            {"url": args["url"], "material": "web_text", "content": "synthetic source"}
+        )
+
+    model = Model()
+    registry = ToolRegistry([Tool("read_content", "", read)])
+    first, saved = _durable_research(tmp_path, question, model, registry)
+    assert reads == [a, b] and len(hops) == 2 and not hops[-1]["tools"]
+    assert a in saved["reply"] and b in saved["reply"]
+    assert draft not in json.dumps(first, ensure_ascii=False)
+    assert draft not in json.dumps(saved, ensure_ascii=False)
+    if recovers:
+        assert saved["reply"] == answer
+    else:
+        assert "引用未通过核对" in saved["reply"]
+
+
+def test_platform_exclusion_survives_plan_model_calls_and_durable_replay(tmp_path: Path) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.agent.tools.web_reading import redirect_allowed
+    from openbiliclaw.llm.base import LLMResponse
+
+    denied = "https://github.com/org/a"
+    sources = {"reddit": "https://www.reddit.com/r/python/", "v2ex": "https://www.v2ex.com/t/123"}
+    searched = []
+    reads = []
+    reply = f"[甲]({sources['reddit']}) 与 [乙]({sources['v2ex']}) 有各自的用法。"
+
+    def search(args: dict[str, str]) -> str:
+        searched.append((args["platform"], args["query"]))
+        url = sources.get(args["platform"], denied)
+        return json.dumps({"items": [{"url": denied}, {"url": url}]})
+
+    def read(args: dict[str, str]) -> str:
+        reads.append(args["url"])
+        allowed = redirect_allowed.get()
+        assert allowed and not allowed(denied) and allowed(args["url"])
+        return json.dumps({"url": args["url"], "material": "body", "content": "synthetic body"})
+
+    class Model:
+        calls = iter(
+            [
+                ("search_platform_content", {"platform": "gh", "query": "Python"}),
+                ("read_content", {"url": denied}),
+                ("read_webpage", {"url": denied}),
+                ("search_web", {"query": "Python"}),
+            ]
+        )
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            if request := next(self.calls, None):
+                name, args = request
+                return LLMResponse(tool_calls=[{"id": name, "name": name, "arguments": args}])
+            return LLMResponse(content=reply)
+
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=("github", *sources)),
+            Tool("read_content", "", read),
+            Tool("read_webpage", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("unrestricted web query")),
+        ]
+    )
+    first, saved = _durable_research(
+        tmp_path, "全平台搜索「Python」，排除 GitHub", Model(), registry
+    )
+    assert searched == [("reddit", "Python"), ("v2ex", "Python")]
+    assert sorted(reads) == sorted(sources.values())
+    assert len([e for kind, e in first if kind == "tool_result" and not e["ok"]]) == 4
+    assert reply in saved["reply"] and denied not in saved["reply"]
+    assert redirect_allowed.get() is None
+
+
+@pytest.mark.parametrize("in_readme,timeout", [(True, False), (False, False), (True, True)])
+def test_research_reads_later_evidence_once_before_synthesis_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_readme: bool, timeout: bool
+) -> None:
+    """Real readers with synthetic upstream bodies; only the second README page has the rule."""
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.llm.base import LLMResponse
+
+    topic = "https://www.v2ex.com/t/1260844"
+    repo = "https://github.com/examplecode/pi-coderef"
+    request = (
+        "只用下面两个公开链接，分别引用这两个原始 URL。说明 pi-coderef 插入的是什么、"
+        f"选中超过 200 行怎么办，以及 Mac 全屏怎么翻页。不要安装或运行。{topic} {repo}"
+    )
+    post = "插入的是带路径和行号的引用，不是源码。" + "说明。" * 550
+    later = "Selections over 200 lines require a second confirmation."
+    guide = (
+        "Introduction. " * 260
+        + "\n"
+        + (later if in_readme else "")
+        + "\nMac 全屏请使用翻页组合键。"
+    )
+    get_topic = AsyncMock(return_value={"title": "说明", "content": post})
+    get_readme = AsyncMock(return_value=guide)
+    ctx = AgentToolContext(
+        research_v2ex=SimpleNamespace(get_topic=get_topic),
+        research_github=SimpleNamespace(get_public_readme=get_readme),
+    )
+    monkeypatch.setattr(
+        "openbiliclaw.agent.tools.research_tools.fetch_public_webpage",
+        lambda *a, **kw: pytest.fail("must not fall back to a separate website"),
+    )
+    seen = []
+    false_claim = "自动调整显示范围"
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            seen.append(kwargs["tools"])
+            pages = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
+            body = "".join(page["content"] for page in pages if page["url"] == repo)
+            if timeout:
+                raise TimeoutError
+            rule = "需二次确认" if later in body else false_claim
+            return LLMResponse(
+                content=(
+                    f"[帖子]({topic}) 插入路径和行号引用，超过 200 行{rule}，"
+                    f"Mac 全屏用翻页组合键。[说明]({repo})"
+                )
+            )
+
+    first, saved = _durable_research(tmp_path, request, Model(), build_agent_tool_registry(ctx))
+    get_topic.assert_awaited_once_with("1260844")
+    get_readme.assert_awaited_once_with("examplecode", "pi-coderef")
+    assert false_claim not in json.dumps([first, saved], ensure_ascii=False)
+    assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
+    pages = [json.loads(e["text"]) for kind, e in first if kind == "tool_result" and e["ok"]]
+    assert [p["url"] for p in pages] == [topic, repo, repo]
+    assert pages[1]["next_offset"] == pages[2]["offset"] == len(pages[1]["content"]) == 3000
+    assert pages[2]["next_offset"] is None and pages[2]["material"] == "readme"
+    assert pages[1]["content"] + pages[2]["content"] == guide
+    assert topic in saved["reply"] and repo in saved["reply"]
+    if timeout:
+        assert seen == [[]]
+        assert "模型服务未完成" in saved["reply"] and "需二次确认" not in saved["reply"]
+        assert saved["reply"].count(later) == 1
+        assert saved["reply"].index(repo) < saved["reply"].index(later)
+        assert "原文摘录（仅数值匹配）" in saved["reply"] and "Introduction." not in saved["reply"]
+    elif in_readme:
+        assert seen == [[]]
+        assert "需二次确认" in saved["reply"] and "翻页组合键" in saved["reply"]
+    else:
+        assert "200" in saved["reply"] and "无法核实" in saved["reply"]
+
+
+@pytest.mark.parametrize("recovery", ["none", "metadata", "one", "both"])
+def test_fixed_link_reads_exhaust_retries_before_deciding_on_inference(
+    tmp_path: Path, recovery: str
+) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a, b = "https://example.org/a", "https://example.org/b"
+    question = f"只用下面两个公开链接，分别说明区别并引用原文。{a} {b}"
+    reads: list[str] = []
+    hops = []
+
+    class OfflineError(Exception):
+        retryable = True
+        code = "network_error"
+
+    def read(args: dict[str, Any]) -> str:
+        url = args["url"]
+        reads.append(url)
+        if reads.count(url) == 1 or recovery == "none" or (recovery == "one" and url == b):
+            raise OfflineError("internal detail")
+        kind = "metadata" if recovery == "metadata" else "body"
+        return json.dumps({"url": url, "material": kind, "content": "test evidence"})
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            hops.append(len(reads))
+            return LLMResponse(content=f"模型比较 [A]({a}) [B]({b})")
+
+    registry = ToolRegistry(
+        [
+            Tool("read_content", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("no expansion")),
+        ]
+    )
+    first, saved = _durable_research(tmp_path, question, Model(), registry)
+    assert reads == [a, b, a, b]
+    assert len([e for k, e in first if k == "tool_result"]) == 4
+    reply = saved["reply"]
+    assert "internal detail" not in reply
+    if recovery in {"none", "metadata"}:
+        assert hops == []
+        assert "2 份指定原文未读到" in reply and "模型比较" not in reply
+        assert ("网络连接失败" if recovery == "none" else "仅元数据") in reply
+    elif recovery == "one":
+        assert hops == [] and "1 份指定原文未读到" in reply
+        assert a in reply and "模型比较" not in reply and "第 2 个指定链接" in reply
+    else:
+        assert hops == [4] and "模型比较" in reply
+
+
+def test_named_fixed_links_without_spaces_stop_after_two_failed_reads_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, call
+
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a, b = "https://github.com/octocat/Hello-World", "https://github.com/org/repo"
+    question = f"只用以下两个指定的 GitHub 链接，比较两份资料：{a}、{b}。然后说明用途。"
+    monkeypatch.setattr(
+        "openbiliclaw.agent.tools.research_tools.fetch_public_webpage",
+        lambda *a, **kw: pytest.fail("no generic web request"),
+    )
+    read = AsyncMock(side_effect=ValueError("unreadable"))
+    ctx = AgentToolContext(research_github=SimpleNamespace(get_public_readme=read))
+    calls = []
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            calls.append(kwargs)
+            return LLMResponse(content="不应调用模型")
+
+    first, saved = _durable_research(tmp_path, question, Model(), build_agent_tool_registry(ctx))
+    assert read.await_args_list == [call("octocat", "Hello-World"), call("org", "repo")]
+    assert calls == [] and "2 份指定原文未读到" in saved["reply"]
+    assert [e["arguments"]["url"] for kind, e in first if kind == "tool_call"] == [a, b]
+    assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
+
+
+def test_discovery_reads_exact_repo_before_background_docs_and_replays_without_new_queries(
+    tmp_path: Path,
+) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.sources.research_documents import Document, remember
+
+    target = "https://github.com/examplecode/pi-coderef"
+    other = "https://github.com/Gracker/SmartPerfetto"
+    list_url = "https://github.com/shaftoe/awesome-pi-coding-agent"
+    topic = "https://www.v2ex.com/t/1260844"
+    question = (
+        "只查 V2EX 和 GitHub，搜索「pi-coderef」，跨平台对比它的用途和 Mac 全屏翻页方式，"
+        "分别引用两个原始 URL。读不到就明确说明。"
+    )
+    queries = []
+    reads = []
+    documents = {
+        target: "Introduction. " * 245 + "Full screen: use arrow keys.",
+        other: "Performance analysis. " * 255,
+        list_url: "An index of tools.",
+        topic: "插入文件引用；全屏用方向键翻页。",
+    }
+
+    def search(args: dict[str, Any]) -> str:
+        queries.append((args["platform"], args["query"]))
+        hits = [other, list_url, target] if args["platform"] == "github" else [topic]
+        return json.dumps({"items": [{"url": u, "title": "pi-coderef"} for u in hits]})
+
+    def read(args: dict[str, Any]) -> str:
+        url, start = args["url"], args.get("offset", 0)
+        reads.append((url, start))
+        body = documents[url]
+        kind = "body" if url == topic else "readme"
+        remember(url, Document("Document", body, kind))
+        end = start + args.get("chars", 1500)
+        return json.dumps(
+            {
+                "url": url,
+                "material": kind,
+                "content": body[start:end],
+                "next_offset": end if end < len(body) else None,
+            }
+        )
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            pages = [json.loads(m["content"]) for m in kwargs["messages"] if m["role"] == "tool"]
+            if not any("arrow keys" in p.get("content", "") for p in pages):
+                return LLMResponse(content="未找到操作说明")
+            return LLMResponse(content=f"全屏用方向键翻页 [说明]({target}) [讨论]({topic})")
+
+    registry = ToolRegistry(
+        [
+            Tool("search_platform_content", "", search, source_platforms=("github", "v2ex")),
+            Tool("read_content", "", read),
+            Tool("search_web", "", lambda _: pytest.fail("no query expansion")),
+        ]
+    )
+    first, saved = _durable_research(tmp_path, question, Model(), registry)
+    assert sorted(queries) == [("github", "pi-coderef"), ("v2ex", "pi-coderef")]
+    assert reads == [(topic, 0), (target, 0), (other, 0), (target, 1500)]
+    assert saved["payload"]["agent_events"] == [e for k, e in first if k != "done"]
+    assert "方向键翻页" in saved["reply"] and target in saved["reply"] and topic in saved["reply"]
+
+
+def test_repeated_v2ex_search_uses_one_bounded_feed_pair_in_durable_turn(tmp_path: Path) -> None:
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.discovery.inspiration_provider import V2EXPlatformSearchBackend
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.sources.v2ex_client import V2EXClient
+
+    feeds = SimpleNamespace(
+        get_latest=AsyncMock(return_value=SimpleNamespace(data=[])),
+        get_hot=AsyncMock(return_value=SimpleNamespace(data=[])),
+    )
+    feeds.search_topics = V2EXClient.search_topics.__get__(feeds)
+    tools = build_agent_tool_registry(
+        AgentToolContext(research_backends=(V2EXPlatformSearchBackend(feeds),))
+    )
+
+    class Model:
+        repeated = False
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            if not self.repeated:
+                self.repeated = True
+                return LLMResponse(
+                    tool_calls=[
+                        {
+                            "id": "again",
+                            "name": "search_platform_content",
+                            "arguments": {"query": "pi-coderef", "limit": 3, "platform": "v2ex"},
+                        }
+                    ]
+                )
+            return LLMResponse(content="本批无命中")
+
+    first, saved = _durable_research(tmp_path, "只查 V2EX，深度搜索「pi-coderef」", Model(), tools)
+    feeds.get_latest.assert_awaited_once()
+    feeds.get_hot.assert_awaited_once()
+    one, two = [e for kind, e in first if kind == "tool_result"]
+    assert one["text"] == two["text"] and "复用本轮结果" in two["summary"]
+    assert "最新和热门" in saved["reply"] and "本批未找到匹配" in saved["reply"]
+
+
+@pytest.mark.parametrize(
+    ("prompt", "attempt", "expected"),
+    [
+        ("只读下面这个链接：{a}", 0, (0,)),
+        ("只用下面这两个链接，分别概括：{a} {b}", 1, (0, 1)),
+        ("地址只是目录，不要打开任何网页：{a} {b}", 1, ()),
+        ("这些链接只是例子，不要读取任何链接：{a} {b}", 1, ()),
+        ("These are examples. Do not open any page: {a} {b}", 0, ()),
+        ("These are examples; don’t fetch any webpage: {a} {b}", 0, ()),
+        ("只读这个链接：{a}。其他网页不要打开。{b}", 1, (0,)),
+        ("下面两个链接只读第一个，第二个不要打开。{a} {b}", 1, (0,)),
+        ("只读这一个 GitHub 链接：{a}。不要打开这个链接：{b}", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。{b} 不要打开。", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。不要打开其他网页。", 1, (0,)),
+        ("Only read this GitHub link: {a}. Do not open any other pages.", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。{b} 只用于说明题目，不是资料来源。", 1, (0,)),
+        ("只用下面两条链接：{a} {b}。除此以外，不要打开任何网页。", 2, (0, 1)),
+        ("只读下面两个指定链接，排除 GitHub：{a} {c}。", 0, (2,)),
+        ("不要联网，仅查本地。这个地址只作为匹配条件：{a}", 0, ()),
+        ("只用下面这份项目 README，说明用途。{a}。顺便提到 {b}，不作为来源。", 1, (0,)),
+        ("只用下面这份项目 README，核实。{a}。{b} 仅作背景，不要打开。", 1, (0,)),
+        ("只读这个链接：{a}。{b} 只是背景，别读。", 1, (0,)),
+        ("只读这个链接：{a}。{b} 只作背景，不要打开任何网页。", 0, ()),
+        ("只读这个链接：{a}。{b} 仅作背景。不要打开。", 0, ()),
+        ("Only read this link: {a}. {b} background only, do not open.", 1, (0,)),
+        ("只用这两份项目 README。{a} {b}", 2, (0, 1)),
+        ("Only read this GitHub link: {a}. Do not open this other link: {b}.", 1, (0,)),
+        ("只读这个 GitHub 链接：{a}。不要打开这个 V2EX 链接：{c}", 2, (0,)),
+        ("先别读这个链接：{b}。只读这个 GitHub 链接：{a}", 1, (0,)),
+        ("只用以下两个链接。不要阅读原文。{a} {b}", 0, ()),
+    ],
+)
+def test_source_policy_applies_before_ingest_and_at_tool_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prompt: str,
+    attempt: int,
+    expected: tuple[int, ...],
+) -> None:
+    import httpx
+
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.dialogue import SocraticDialogue
+    from openbiliclaw.sources.link_ingest import LinkIngestor
+
+    urls = (
+        "https://github.com/qa/alpha",
+        "https://github.com/qa/beta",
+        "https://www.v2ex.com/t/123",
+    )
+    opens: list[str] = []
+
+    def mock_fetch(request: httpx.Request) -> httpx.Response:
+        pytest.fail(f"explicit source restriction reached eager fetch: {request.url}")
+
+    original_init = SocraticDialogue.__init__
+
+    def inject_ingestor(dialogue, *args, **kwargs) -> None:
+        kwargs["link_ingestor"] = LinkIngestor(
+            http_client_factory=lambda: httpx.AsyncClient(transport=httpx.MockTransport(mock_fetch))
+        )
+        original_init(dialogue, *args, **kwargs)
+
+    monkeypatch.setattr(SocraticDialogue, "__init__", inject_ingestor)
+
+    def read(args):
+        if not args.get("scope"):
+            opens.append(args["url"])
+        return json.dumps({"url": args["url"], "material": "readme", "content": "QA only."})
+
+    class Model:
+        def __init__(self) -> None:
+            self.first = True
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            if self.first and kwargs["tools"]:
+                self.first = False
+                return LLMResponse(
+                    tool_calls=[
+                        {"id": "try", "name": "read_content", "arguments": {"url": urls[attempt]}}
+                    ]
+                )
+            return LLMResponse(
+                content="\n".join(f"[资料]({urls[i]})" for i in expected) or "不读取。"
+            )
+
+    _durable_research(
+        tmp_path,
+        prompt.format(a=urls[0], b=urls[1], c=urls[2]),
+        Model(),
+        ToolRegistry([Tool("read_content", "", read)]),
+    )
+    assert set(opens) == {urls[i] for i in expected}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "draft", "accepted"),
+    [
+        ("A supports JSON.", "B supports CSV.", "[甲]({a}) 支持 JSON。[乙]({b}) 支持 CSV。", True),
+        ("A supports JSON.", "B supports CSV.", "[甲]({a}) 支持 CSV。[乙]({b}) 支持 JSON。", False),
+        ("A supports JSON.", "B supports CSV.", "支持 CSV [甲]({a})，支持 JSON [乙]({b})。", False),
+        ("A supports JSON.", "B supports CSV.", "支持 JSON [甲]({a})，支持 CSV [乙]({b})。", True),
+        (
+            "A does not support offline use.",
+            "B works offline.",
+            "[甲]({a}) 支持离线。\n[乙]({b}) 可离线使用。",
+            False,
+        ),
+        (
+            "A does not support offline use.",
+            "B works offline.",
+            "[甲]({a}) 不支持离线。\n[乙]({b}) 可离线使用。",
+            True,
+        ),
+        (
+            "Version 2 supports Linux only.",
+            "Version 2 supports Windows only.",
+            "[甲]({a}) 两份均支持 Linux。\n[乙]({b}) 一致。",
+            False,
+        ),
+        (
+            "Version 2 supports Linux only.",
+            "Version 2 supports Windows only.",
+            "[甲]({a}) 只支持 Linux。\n[乙]({b}) 只支持 Windows，存在冲突。",
+            True,
+        ),
+        (
+            "Version 1 accepted CSV.",
+            "Version 2 dropped CSV support.",
+            "[甲]({a}) 最新版支持 CSV。\n[乙]({b}) 都支持 CSV。",
+            False,
+        ),
+        (
+            "Version 1 accepted CSV.",
+            "Version 2 dropped CSV support.",
+            "[甲]({a}) v1 支持 CSV。\n[乙]({b}) v2 不再支持 CSV。",
+            True,
+        ),
+        (
+            "Version 1 accepted CSV.",
+            "Version 2 dropped CSV support.",
+            "[甲]({a}) v1 支持 CSV。\n[乙]({b}) v2 不支持 CSV，原文相互矛盾。",
+            False,
+        ),
+        (
+            "Import requires review over 200 lines. Export is immediate.",
+            "Review is optional.",
+            "[甲]({a}) 导出超过 200 行需复核。[乙]({b}) 复核非必选。",
+            False,
+        ),
+        (
+            "Import requires review over 200 lines. Export is immediate.",
+            "Review is optional.",
+            "[甲]({a}) 导入超过 200 行需复核。[乙]({b}) 复核非必选。",
+            True,
+        ),
+        (
+            "Files over 200 bytes require review.",
+            "Files over 200 lines require review.",
+            "[甲]({a}) 超过 200 行需复核。[乙]({b}) 需要复核。",
+            False,
+        ),
+        (
+            "Files over 200 lines require review.",
+            "No rule.",
+            "[甲]({a}) 不超过 200 行需复核。[乙]({b}) 未提及。",
+            False,
+        ),
+        (
+            "Export does not require review over 200 lines.",
+            "No rule.",
+            "[甲]({a}) 导出超过 200 行需要复核。[乙]({b}) 未提及。",
+            False,
+        ),
+        (
+            "Export does not require review over 200 lines.",
+            "No rule.",
+            "[甲]({a}) 导出超过 200 行不需要复核。[乙]({b}) 未提及。",
+            True,
+        ),
+        (
+            "A is a parser. See https://example.org/docs/CSV",
+            "The project is a library.",
+            "[甲]({a}) 支持 CSV。[乙]({b}) 是一个库。",
+            False,
+        ),
+        (
+            "Files at most 200 lines are accepted.",
+            "No rule.",
+            "[甲]({a}) 不超过 200 行可以接受。[乙]({b}) 未提及。",
+            True,
+        ),
+        (
+            "Hello World!",
+            "B is a tutorial.",
+            "[甲]({a}) 项目用于教授代码托管。[乙]({b}) 这是教程。",
+            False,
+        ),
+        ("Hello World!", "B is a tutorial.", "[甲]({a}) 可生成 PDF。[乙]({b}) 这是教程。", False),
+        (
+            "Hello World!",
+            "B is a tutorial.",
+            "[甲]({a}) 没有写项目的用途。[乙]({b}) 这是教程。",
+            True,
+        ),
+        (
+            "原文明确拒绝此操作。",
+            "原文仅供参考。",
+            "[甲]({a}) 原句：“原文明确允许此操作。”\n[乙]({b}) 仅供参考。",
+            False,
+        ),
+        (
+            "原文明确拒绝此操作。",
+            "原文仅供参考。",
+            "[甲]({a}) 原句：“原文明确拒绝此操作。”\n[乙]({b}) 仅供参考。",
+            True,
+        ),
+    ],
+)
+def test_fixed_claim_checked_before_delivery_and_durable_replay(
+    tmp_path: Path, left: str, right: str, draft: str, accepted: bool
+) -> None:
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    a, b = "https://github.com/qa/parser", "https://www.v2ex.com/t/123"
+    answer = draft.format(a=a, b=b)
+    calls = []
+    reads = []
+    bodies = {a: left, b: right}
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            calls.append(kwargs["tools"])
+            return LLMResponse(content=answer)
+
+    def read(args: dict[str, str]) -> str:
+        url = args["url"]
+        reads.append(url)
+        return json.dumps({"url": url, "material": "body", "content": bodies[url]})
+
+    events, saved = _durable_research(
+        tmp_path,
+        f"只用下面两个链接，分别核实并引用原文：{a} {b}",
+        Model(),
+        ToolRegistry([Tool("read_content", "", read)]),
+    )
+    assert reads == [a, b] and calls == [[]]
+    assert saved["payload"]["agent_events"] == [ev for name, ev in events if name != "done"]
+    if accepted:
+        assert saved["reply"] == answer
+    else:
+        assert "无法" in saved["reply"]
+        assert a in saved["reply"] and b in saved["reply"]
+        assert all(item.get("text") != answer for _, item in events)
+        assert all(item.get("text") != answer for item in saved["payload"]["agent_events"])
+        assert not any(kind == "delta" for kind, _ in events)
+
+
+@pytest.mark.parametrize("case", ["readme", "manual", "pair", "swapped", "invented_quote"])
+def test_fixed_public_readme_vs_manual_evidence(tmp_path: Path, case: str) -> None:
+    """Pinned FastAPI 96e1f9f3 excerpts. Titles and instructions are not passages."""
+    from openbiliclaw.agent.tools import Tool, ToolRegistry
+    from openbiliclaw.llm.base import LLMResponse
+
+    repo = "https://github.com/fastapi/fastapi"
+    guide = "https://fastapi.tiangolo.com/deployment/manually/#asgi-servers"
+    readme = "FastAPI is a modern, fast (high-performance), web framework for building APIs"
+    manual = "FastAPI is an ASGI web framework."
+    pages = {repo: readme, guide: manual}
+    if case == "readme":
+        pages.pop(guide)
+    if case == "manual":
+        pages.pop(repo)
+    answers = {
+        "readme": f"README 证实它是 ASGI 框架。[原文]({repo})",
+        "manual": f"原文：“{manual}” [手册]({guide})",
+        "pair": f"README 未提及 ASGI。[项目]({repo})\n支持该判断的原文：“{manual}” [说明]({guide})",
+        "swapped": f"原文确认是 ASGI 框架。[项目]({repo})\n手册没写。[说明]({guide})",
+        "invented_quote": (
+            f"未提及 ASGI。[项目]({repo})\n原文：“FastAPI never uses ASGI.” [说明]({guide})"
+        ),
+    }
+    reads = []
+    calls = []
+
+    class Model:
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            calls.append(kwargs["tools"])
+            return LLMResponse(content=answers[case])
+
+    def read(args: dict[str, str]) -> str:
+        url = args["url"]
+        reads.append(url)
+        return json.dumps(
+            {
+                "url": url,
+                "title": "ASGI",
+                "material": "readme" if url == repo else "web_text",
+                "content": pages[url],
+            }
+        )
+
+    events, saved = _durable_research(
+        tmp_path,
+        "只用下面的链接原文，核实是否为 ASGI 框架。各引原文。" + " ".join(pages),
+        Model(),
+        ToolRegistry([Tool("read_content", "", read)]),
+    )
+    assert calls == [[]] and reads == list(pages)
+    if case in {"manual", "pair"}:
+        assert saved["reply"] == answers[case]
+    else:
+        assert "无法" in saved["reply"]
+        assert all(item.get("text") != answers[case] for _, item in events)
+        assert all(item.get("text") != answers[case] for item in saved["payload"]["agent_events"])
+        assert not any(name == "delta" for name, _ in events)
+    if case == "readme":
+        assert "没有找到 ASGI" in saved["reply"]
+
+
+def test_research_timeout_then_followup_in_same_session_skips_failure_learning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failure receipt is replayable but never competes with the next turn as learning."""
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.agent.loop import AgentLoop
+    from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.dialogue import DialogueLearningMode, SocraticDialogue
+
+    repo = "https://github.com/pallets/click"
+    readme = AsyncMock(
+        return_value="Click is a Python package for building command line interfaces."
+    )
+    registry = build_agent_tool_registry(
+        AgentToolContext(research_github=SimpleNamespace(get_public_readme=readme))
+    )
+
+    class Model:
+        calls = 0
+
+        async def complete_with_native_tools(self, **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            assert kwargs["tools"] == []
+            if self.calls == 1:
+                raise TimeoutError
+            return LLMResponse(content=f"Click 用来构建 Python 命令行界面。[README]({repo})")
+
+    model = Model()
+    dialogue = SocraticDialogue(
+        llm=None,
+        soul_engine=object(),
+        llm_service=model,
+        learning_mode=DialogueLearningMode.REPLY_ONLY_TEST,
+        session="desktop",
+    )
+    learned = []
+    monkeypatch.setattr(
+        dialogue, "_queue_dialogue_learning", lambda payload, **_: learned.append(payload)
+    )
+    app = create_app(
+        memory_manager=object(),
+        database=_database(tmp_path),
+        soul_engine=object(),
+        dialogue=dialogue,
+    )
+    app.state.runtime_context.agent_loop = AgentLoop(model, registry, max_steps=10)
+    app.state.runtime_context.agent_tool_registry = registry
+
+    with TestClient(app) as client:
+        for i in (1, 2):
+            body = {
+                "turn_id": f"consecutive-research-{i}",
+                "message": f"只用以下指定链接，做深度研究；说明 Click 有什么用途并引用原文。{repo}",
+                "streaming": True,
+                "session": "desktop",
+            }
+            assert client.post("/api/chat/turns", json=body).status_code == 200
+            saved_sse = _parse_sse(client.post("/api/chat/agent/stream", json=body).text)
+            saved = client.get(f"/api/chat/turns/{body['turn_id']}").json()
+            assert saved["status"] == "completed" and repo in saved["reply"]
+            assert saved_sse == _parse_sse(client.post("/api/chat/agent/stream", json=body).text)
+            final = next(e for kind, e in saved_sse if kind == "final")
+            assert final.get("research_incomplete", False) is (i == 1)
+            if i == 1:
+                assert "模型服务未完成" in saved["reply"]
+                assert not learned
+            else:
+                assert "构建 Python 命令行界面" in saved["reply"]
+                assert len(learned) == 1
+        assert model.calls == readme.await_count == 2
+
+
+@pytest.mark.parametrize("path", ["/api/chat/agent/stream", "/api/chat/stream"])
+async def test_cancel_active_chat_round_keeps_checkpoint_and_does_not_replay(
+    tmp_path: Path, path: str
+) -> None:
+    import httpx
+
+    entered = asyncio.Event()
+    stopped = asyncio.Event()
+    resumed = False
+
+    class Dialogue(FakeAgentDialogue):
+        async def stream_agent_reply(self, *args: Any, **kwargs: Any) -> Any:
+            if args[1] == "unrelated":
+                yield AgentEvent(type="final", text="unrelated completed")
+                return
+            yield AgentEvent(
+                type="tool_result", step=1, tool_name="test", text="confirmed evidence"
+            )
+            entered.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+            nonlocal resumed
+            resumed = True
+
+        async def respond_stream(self, message: str, **kwargs: Any) -> Any:
+            if message == "unrelated":
+                yield "unrelated completed"
+                return
+            yield "tentative text"
+            entered.set()
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+            nonlocal resumed
+            resumed = True
+
+    app = _app(tmp_path, Dialogue([]))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 12345)),
+        base_url="http://127.0.0.1",
+    ) as c:
+        payload = {"turn_id": "round-stop-test", "message": "read only", "streaming": True}
+        response = await c.post("/api/chat/turns", json=payload)
+        assert response.status_code == 200, response.text
+        turn = response.json()
+        stream = asyncio.create_task(c.post(path, json=payload))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert (
+            await c.post("/api/chat/sessions", json={"session_id": "unrelated"})
+        ).status_code == 200
+        sibling = {
+            **payload,
+            "turn_id": "other-round",
+            "session_id": "unrelated",
+            "message": "unrelated",
+        }
+        assert (await c.post("/api/chat/turns", json=sibling)).status_code == 200
+        other_stream = asyncio.create_task(c.post(path, json=sibling))
+        uri = "/api/chat/turns/round-stop-test/cancel"
+        mismatch = await c.post(uri, json={"session": turn["session"], "session_id": "another"})
+        assert mismatch.status_code == 404
+        binding = {key: turn[key] for key in ("session", "session_id")}
+        for _ in range(2):
+            ack = await c.post(uri, json=binding)
+            assert ack.status_code == 200
+            assert ack.json()["status"] == "cancelled"
+        await asyncio.wait_for(stopped.wait(), 5)
+        result = await asyncio.wait_for(stream, 5)
+        assert ("cancelled", {"status": "cancelled"}) in _parse_sse(result.text)
+        assert not resumed
+        other = await asyncio.wait_for(other_stream, 5)
+        assert any(
+            kind == "done" and data.get("reply") == "unrelated completed"
+            for kind, data in _parse_sse(other.text)
+        )
+        late = await c.post(
+            "/api/chat/turns/other-round/cancel",
+            json={"session": turn["session"], "session_id": "unrelated"},
+        )
+        assert late.json()["status"] == "completed"
+        saved = (await c.get("/api/chat/turns/round-stop-test")).json()
+        assert saved["status"] == "cancelled"
+        assert not saved["reply"]
+        if path.endswith("/agent/stream"):
+            assert any(
+                e.get("type") == "tool_result" and "confirmed evidence" in e.get("text", "")
+                for e in saved["payload"]["agent_events"]
+            )
+        replay = await c.post(path, json=payload)
+        assert ("cancelled", {"status": "cancelled"}) in _parse_sse(replay.text)

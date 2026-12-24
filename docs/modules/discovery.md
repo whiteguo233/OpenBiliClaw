@@ -10,6 +10,8 @@
 | Jev grounding 与时效复审对齐 | `JevContentEvaluator` 保持全文可见供相关性评估，同时对时效 grounding 与硬状态候选项对齐存储 400 字 `description` 投影；`evaluate_temporal_eligibility` 对带 `temporal_next_review_at` 的 `breaking`/`current`/`versioned` + `mode="none"` 正确返回 `review_due`。 |
 | Inspiration 与多源策略修复 | `_slug_for_term` 对含非 ASCII 词追加稳定短哈希避免碰撞，并补齐 `"x"` 风格词表；`ParallelInspirationProvider._rpc` 补齐 SSE EOF 尾事件解析；`_zhihu_preview` 按 `question_id`/`answer_id` 构造正确 URL；`_youtube_text` 防御非 dict `runs`；`_extract_mcporter_text` 兼容双引号 Node-inspect；`build_platform_source_backends` 消除对 `api.runtime_context` 的反向依赖（支持工厂注入）；`XSearchStrategy` 改为跨词轮询交错采集并隔离单词异常；`DouyinDiscoveryService` 经 `ephemeral_strategies` 运行，不再原地覆写共享引擎策略注册表；`x_normalize` 在 `articleTitle`/`text` 为空时回退 `articleText` 提取标题与 hashtag。 |
 
+知乎、Reddit、GitHub、Bangumi 的确认结果按分支进入共享待评估池，保留既有策略以及来源与关键词证据；候选入池不等于已推荐。知乎、Reddit 返回 `branch_errors` 区分部分失败与真空结果。Bangumi 接共享池时按候选入队报告的实际新增计日预算。
+
 ## 蓝鱼实验室（待发布）
 
 | 已实现功能 | 接口与行为 |
@@ -17,6 +19,15 @@
 | 评论计划 | `CommentThreadStrategy.discover()` 记录作者 mid，跳过未确认视频；无效 BV 号也计入解析请求上限。动作层在当前合格池内复核快照，作者未知或为鱼自身则跳过。 |
 
 详见[蓝鱼实验室](fish.md)。
+
+## 聊天内容研究（PR #150）
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 原帖字段 | 聊天搜索微博与 X 时通过 `remember_post` 保留同站原帖字段。登录后的扩展可保留 Reddit 原帖，知乎、Linux.do、小红书、抖音与 Instagram 仅按实际字段显示片段。搜索结果的展示摘要仍限长。常规发现任务没有聊天回合缓存。 |
+| Reddit 搜索 | `RedditPlatformSearchBackend.search` 与扩展共用 `reddit_search_previews`；优先匹配帖子或评论身份的原站永久链接，不把站外链接当正文出处。`rdt` 先检查本地凭据，`run_reddit_command` 能解析 JSON 后的翻页提示，异常响应不当作空列表。 |
+| X 关键词搜索 | `XClient` 对 404 / 410 抛出 `XEndpointUnavailableError`；聊天显示搜索接口不可用，与 401、403、429 及无匹配分开。 |
+| 聊天定向平台搜索 | `search_platform_backend(backend, query, limit=…)` 对单个现有适配器执行有界搜索，复用平台冷却与可用的完成证据。 |
 
 公开 Web 的 `SourceFamilyRule.routed_by_network_mode=True` 表示 HTTP 发现消费 `[network]`；`requires_overseas_network=False` 保留，因为来源可能位于任何地区。Ego 仍使用宿主的网络设置，不能把后端模式当作它的出口开关。
 
@@ -839,6 +850,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 | 本轮修复 | 行为 |
 |---|---|
+| TikTok 话题边界 | 聊天检索可识别访客话题结果，避免将空话题推断为全站零命中。 |
 | 通用网页稳定身份 | LLM 简称 ID 不用于通用网页去重；有有效链接时使用规范化完整 URL。 |
 
 | 任务 | 状态 | 说明 |
@@ -911,7 +923,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | v0.3.69 抖音 runtime search 防重复 | ✅ | discovery engine 注册同名 strategy 时替换旧实例，避免 `douyin_direct` 在长期后台运行中累积成多个同名策略并重复创建 search 任务；扩展 search 任务单关键词 timeout 放宽到 180s，覆盖首页打开、DOM 触发、页面响应和 DOM 解析耗时 |
 | v0.3.x discovery 画像上下文补齐 | ✅ | `build_profile_summary()` 会把 `disliked_topics`、认知风格、价值观、内在驱动力、当前阶段、life stage、MBTI、来源平台分布、近期觉察、当前洞察、质量敏感度和兴趣来源时间一起带入 discovery profile summary，让 search / trending / explore / YouTube query 生成和 batch 内容评估都能看到更完整的画像上下文 |
 | v0.3.x 画像 / 评估输入上限放宽 | ✅ | 画像摘要扁平兴趣 tag 上限 10 → 30 → 64 → 256（一级域 8 → 128），且兴趣域 / 兴趣 tag 一律按 weight 降序排序后再截断（域 tag 先于 specifics 填充，保证每个高权重域至少有 tag 级曝光）；`disliked_topics` 8 → 16 → 64 → 128（与存储上限对齐，避雷项不再截断）；batch 评估 payload 的 `description` 截断 200 → 400 字符；负例锚定上限 8 → 16（见 soul 模块）。64 上限与计划中的 12h LLM 画像整理任务配套（整理卡 64 边界做去重合并） |
-| v0.3.x 画像输出移除 UP 主维度 | ✅ | `build_profile_summary()` 不再输出 `favorite_up_users`，`build_search_queries_prompt` 同步删除配套的「favorite_up_users 仅供背景参考」规则——避免模型从创作者名反推内容兴趣。`RelatedChainStrategy` 仍直接读 `preferences.favorite_up_users[:1]` 作种子，`/api/profile-summary` 用户视图不受影响 |
+| v0.3.x 画像输出移除 UP 主维度 | ✅ | `build_profile_summary()` 不再输出 `favorite_up_users`，`build_search_queries_prompt` 同步删除配套的「favorite_up_users 仅供背景参考」规则——避免模型从创作者名反推内容兴趣。`RelatedChainStrategy` 仍可从 `preferences.favorite_up_users` 中选一个种子，`/api/profile-summary` 用户视图不受影响 |
 | v0.3.123 统一 profile prompt 输入 + 移除人格素描 | ✅ | `build_profile_summary()` 成为各来源唯一的结构化画像输入：发现（search / trending / explore / 内容评估）与推荐（评估 / 文案 / 理由）共用同一份字段；不再输出 `personality_portrait` 那段总结性叙事（结构化字段已承载同样信号，且 prose 里的比喻会带偏 query / 文案生成）。人格素描仍照常生成并在画像页展示，只是不再进任何 LLM prompt。新增可选 `interests=` 形参，供推荐侧传入 embedding 选出的内容相关兴趣 |
 | v0.3.123 X/小红书/抖音关键词生成并入统一画像 + 字段上限 30 | ✅ | X (`strategies/x.py`)、小红书 (`sources/xhs_keyword_gen.py`)、抖音 (`strategies/douyin_direct.py`) 的搜索关键词生成统一改为吃完整 `build_profile_summary`（与 B站 / YouTube 关键词生成一致、带 `disliked_topics` 避雷）。X / 小红书取消原 top-15 兴趣元组截断；抖音从确定性取兴趣名升级为 LLM 生成（即设计里 deferred 的 `dy_explore`），**无 llm_service / 调用失败 / 空返回**时回退确定性兴趣名、`seed_keywords` 仍最优先。各自保留平台风格静态 system prompt。**内容评估**环节所有平台共用 `build_profile_summary`。同时 `build_profile_summary` 中 `cognitive_style` / `values` / `motivational_drivers` / `deep_needs` 等原 `[:5]` → `[:30]`、`recent_awareness` / `active_insights` 窗口 `[-5:]` → `[-30:]`、每域 specifics（`_SPECIFICS_PER_DOMAIN`）`5` → `30` |
 | profile-views Wave B：序列化器迁至 soul | ✅ | `build_profile_summary` / `compact_content_prompt_profile_summary` / `build_query_generation_profile_summary` 三个画像序列化器已从 `discovery/strategies/_utils.py` 原样迁入 `soul/profile_views.py`（机械搬家、零行为变化，字节对拍见 `tests/test_profile_views.py`）。`_utils` 现为**向后兼容 re-export 层**：所有历史 `from openbiliclaw.discovery.strategies._utils import ...` 路径（含 `_CONTENT_PROMPT_*` 常量、`normalize_match_text`、`cached_embedding_lookup` 依赖的 `_coerce_query_embedding_vector`）保持不断。新增携带画像的 prompt 应直接从 `soul/profile_views.py` import，不再经 `_utils` |
@@ -940,6 +952,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 推荐预热只在安全成功条件下写完成状态，便于下一轮重试失败的 source / sprite / embedding。
 
 ## 公开 API
+
+`TiktokPlatformSearchBackend.search_surface` 说明实际搜索面，返回 `keyword` 或 `hashtag`。聊天工具据此标注检索覆盖。
 
 `sources.platforms.SourceFamilyRule` 的 `routed_by_network_mode` 表示后端 HTTP 是否消费统一网络模式；`requires_overseas_network` 单独声明地域要求。公开 Web 前者为 true、后者为 false，不能据此将所有动态站点标为海外，也不能改变 Ego 宿主的网络设置。
 
@@ -1478,6 +1492,8 @@ items = await strategy.discover(profile, limit=20)
 
 ### RelatedChainStrategy
 
+仍只有一个创作者搜索槽：同账号普通关注里的明确标记优先于分组证据；普通特别关注与可用的分组补充成员在此槽轮换，搜索结果按 MID 校验。同账号的临时分组提示不作为关注事件写入，缺席不推断取消。没有特别关注候选时，仅在该槽按近期、可验证的 B 站动作时间选择已在画像名单中的创作者；找不到证据维持原顺序。不改画像、摘要、模型输入、搜索预算或推荐权重。
+
 ```python
 from openbiliclaw.discovery.strategies.strategies import RelatedChainStrategy
 
@@ -1630,7 +1646,7 @@ Discovery 的起点是一个 `SoulProfile`（或 `OnionProfile` 转换而来的�
 |------|-------------|------|
 | **SearchStrategy** | query 生成通过 `build_query_generation_profile_summary()` 消费稳定画像摘要：核心特质 / 认知风格 / 价值观 / 动机 / deep needs 各前 8，`interest_domains[:16]`，从最多 128 个候选中按权重 + cached embedding 多样性选出的 `interests[:64]`，多样性去重后的 `disliked_topics[:64]`，style、探索开放度和 MBTI。近期觉察、active insights、时间戳、source provenance 和 session context 不进入 query prompt；内容评估仍走 eval profile。 | 生成搜索词、计算兴趣锚定分，并避开长期雷点 |
 | **TrendingStrategy** | 同上（通过 `build_profile_summary()`） | 评估排行榜内容相关性；排行榜分区选择为本地轮转 |
-| **RelatedChainStrategy** | `interests[:2]`, `favorite_up_users[:1]` + 全画像用于评估 | 生成偏好种子、评估相关链内容 |
+| **RelatedChainStrategy** | `interests[:2]`、一个创作者种子 + 全画像用于评估 | 生成偏好种子、评估相关链内容 |
 | **ExploreStrategy** | 同 Search + **`exploration_openness`**（关键） | 生成跨域方向、计算探索 bonus |
 
 **协议约定**：

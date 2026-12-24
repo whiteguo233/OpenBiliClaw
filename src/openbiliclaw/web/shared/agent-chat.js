@@ -48,7 +48,13 @@
     return escapeHtml(value).replace(/\n/g, "<br>");
   }
 
-  const DISCOVERY_TOOL_LABELS = {
+  const TOOL_LABELS = {
+    search_local_content: "查找本地资料",
+    search_platform_content: "搜索平台内容",
+    read_content: "阅读原文",
+    search_web: "搜索公开网页",
+    read_webpage: "阅读网页",
+    submit_purchase_choice: "核对型号与报价",
     prepare_discovery_source: "准备内容来源",
     trial_discovery_source: "试跑内容来源",
     activate_discovery_source: "启用内容来源",
@@ -56,17 +62,159 @@
   };
 
   function toolDisplayName(name) {
-    return DISCOVERY_TOOL_LABELS[name] || String(name || "操作");
+    return TOOL_LABELS[name] || String(name || "操作");
   }
 
   function toolSummary(name, summary) {
     const value = String(summary || "");
     // Human-authored backend summaries may carry the exact source and change.
     // Only replace technical fallback summaries; full arguments stay in details.
-    if (DISCOVERY_TOOL_LABELS[name] && (!value || value === name || value.startsWith(`${name}(`))) {
+    if (TOOL_LABELS[name] && (!value || value === name || value.startsWith(`${name}(`))) {
       return toolDisplayName(name);
     }
     return value || `${name}()`;
+  }
+
+  const materialTypes = { metadata: "元数据", title: "标题", description: "简介", subtitles: "字幕", transcript: "本机语音转写", catalog: "条目资料", excerpt: "平台片段", snapshot: "历史收录", readme: "README", body: "正文", web_text: "网页正文" };
+  const researchSearch = new Set(["search_local_content", "search_platform_content", "search_web"]);
+  const researchRead = new Set(["read_content", "read_webpage"]);
+
+  function researchResultDetail(name, result, ok) {
+    if (!ok || (!researchSearch.has(name) && !researchRead.has(name))) return "";
+    try {
+      const page = JSON.parse(result);
+      if (researchRead.has(name)) {
+        const kind = materialTypes[page.material] || (name === "read_webpage" ? "网页正文" : "");
+        if (!kind) return "";
+        const title = String(page.title || "").slice(0, 80);
+        const source = String(page.provenance || kind).slice(0, 60);
+        return " · " + source + (page.language ? " (" + String(page.language).slice(0, 15) + ")" : "") + (title ? " · " + title : "");
+      }
+      const rows = page.items || page.results;
+      return Array.isArray(rows) ? ` · 本批 ${rows.length} 条` : "";
+    } catch {
+      return "";
+    }
+  }
+
+  const researchLabels = new Map(Object.entries({
+    bilibili: "B 站", zhihu: "知乎", xiaohongshu: "小红书", douyin: "抖音", weibo: "微博",
+    github: "GitHub", youtube: "YouTube", tiktok: "TikTok", reddit: "Reddit", twitter: "X",
+    linuxdo: "Linux.do", v2ex: "V2EX", bangumi: "Bangumi", instagram: "Instagram",
+  }));
+
+  function channelMarkup(channels) {
+    if (!channels.size) return "";
+    const items = Array.from(channels, ([source, labels]) => {
+      const label = researchLabels.get(source) || source;
+      return '<li><strong>' + escapeHtml(label) + '</strong><span>' +
+        escapeHtml([...labels].join("，")) + '</span></li>';
+    });
+    return '<ul class="agent-channels" aria-label="各来源检索情况">' + items.join("") + '</ul>';
+  }
+
+  function trackView(track) {
+    const cues = track?.cues;
+    if (!Array.isArray(cues) || !cues.length || cues.length > 20000) return null;
+    const pad = (n, digits = 2) => String(n).padStart(digits, "0");
+    const valid = ms => Number.isSafeInteger(ms) && ms >= 0 && ms < 360000000;
+    const stamp = ms => pad(Math.floor(ms / 3600000)) + ":" + pad(Math.floor(ms / 60000) % 60)
+      + ":" + pad(Math.floor(ms / 1000) % 60) + "," + pad(ms % 1000, 3);
+    const lines = [], blocks = [];
+    for (const cue of cues) {
+      if (!Array.isArray(cue) || typeof cue[2] !== "string" || !cue[2].trim()) return null;
+      const [start, end, text] = cue;
+      const time = valid(start) ? "[" + pad(Math.floor(start / 60000)) + ":" + pad(Math.floor(start / 1000) % 60) + "] " : "";
+      lines.push(time + text);
+      if (valid(start) && valid(end) && end > start) {
+        const plain = text.replace(/\r?\n\s*\n/g, "\n").replace(/[<>]/g, c => c === "<" ? "＜" : "＞");
+        blocks.push(String(lines.length) + "\r\n" + stamp(start) + " --> " + stamp(end) + "\r\n" + plain);
+      }
+    }
+    return { text: lines.join("\n"), complete: track.complete === true, count: lines.length,
+      srt: blocks.length === lines.length ? blocks.join("\r\n\r\n") + "\r\n" : "" };
+  }
+
+  function captionDownload(doc, track) {
+    if (!["subtitles", "transcript"].includes(doc.kind)) return "";
+    const speech = doc.kind === "transcript";
+    const name = track?.complete ? (speech ? "整集转写" : "完整字幕轨") : (speech ? "转写片段" : "字幕片段");
+    const link = (ext, data) => '<a download="' + name + '.' + ext + '" href="data:text/plain;charset=utf-8,' +
+      encodeURIComponent(data.replace(/[\uD800-\uDFFF]/gu, "\uFFFD")) + '">保存' + name + '（' + ext.toUpperCase() + '）</a>';
+    const text = [doc.title, doc.url, doc.note, ...(track ? [track.text] : doc.passages)].filter(Boolean).join("\n\n");
+    return link("txt", text) + (track?.srt ? " " + link("srt", track.srt) : "");
+  }
+
+  // Rebuild from real tool events on every surface, including persisted turns.
+  function researchProgress(steps) {
+    let searches = 0, failed = 0, pending = 0, unknown = 0;
+    const docs = new Map();
+    const channels = new Map();
+    for (const step of steps) {
+      for (const item of step.toolCalls || step.items || []) {
+        const name = item.toolName || item.name;
+        if (!researchSearch.has(name) && !researchRead.has(name)) continue;
+        const status = item.toolName ? (!item.result ? "running" : item.result.ok ? "ok" : "failed") : item.status;
+        if (status === "running") { pending++; continue; }
+        const summary = item.toolName ? item.result?.summary : item.resultSummary;
+        if (researchSearch.has(name) && summary) {
+          const [source, ...details] = String(summary).split(" · ");
+          if (details.length) {
+            if (!channels.has(source)) channels.set(source, new Set());
+            for (const detail of details) channels.get(source).add(detail);
+          }
+        }
+        if (status !== "ok") { failed++; continue; }
+        if (researchSearch.has(name)) { searches++; continue; }
+        try {
+          const page = JSON.parse(item.toolName ? item.result.text : item.result);
+          const url = new URL(page.url);
+          if (!["http:", "https:"].includes(url.protocol) || !String(page.content || "").trim()) {
+            unknown++;
+            continue;
+          }
+          const kind = name === "read_webpage" ? "web_text" : page.material;
+          const primary = ["body", "web_text", "subtitles", "readme"].includes(kind);
+          const key = (page.item_key ? "local:" : "public:") + url.href;
+          const previous = docs.get(key);
+          if (previous && !primary && previous.kind !== kind) continue;
+          const label = (page.item_key ? "本地" : "") + (materialTypes[kind] || "材料类型未知") + " · " + url.hostname.replace(/^www\./, "");
+          const passages = previous?.kind === kind ? previous.passages : [];
+          const content = String(page.content).slice(0, 4000);
+          if (passages.length < 8 && !passages.includes(content)) passages.push(content);
+          const note = [page.provenance, page.language, page.gap].filter(Boolean).join(" · ").slice(0, 240);
+          const track = (item.toolName ? item.result?.captionTrack : item.captionTrack)
+            || (previous?.kind === kind ? previous.track : null);
+          docs.set(key, { url: url.href, title: String(page.title || url.hostname).slice(0, 80), primary, label, kind, note, passages, track });
+        } catch { unknown++; }
+      }
+    }
+    const items = [...docs.values()];
+    if (!items.length && !searches && !pending && !failed && !unknown) return null;
+    const full = items.filter(doc => doc.primary).length;
+    const labels = [];
+    if (channels.size) labels.push(channels.size + " 个来源");
+    else if (searches) labels.push("检索 " + searches + " 次");
+    labels.push("已读原文 " + full + " 份");
+    const supplementary = items.filter(doc => ["catalog", "transcript", "excerpt", "snapshot"].includes(doc.kind)).length;
+    if (supplementary) labels.push("补充材料 " + supplementary + " 份");
+    const summaries = items.length - full - supplementary;
+    if (summaries) labels.push("仅概要 " + summaries + " 份");
+    if (failed) labels.push(failed + " 次未成功");
+    if (unknown) labels.push(unknown + " 份无法确认");
+    if (pending) labels.push("查询中");
+    const rows = items.map(doc => {
+      const link = '<a target="_blank" rel="noopener noreferrer" href="' + escapeHtml(doc.url) + '">' + escapeHtml(doc.title) + '</a>';
+      const note = doc.note ? '<div class="agent-source-note">' + escapeHtml(doc.note) + '</div>' : "";
+      const track = trackView(doc.track);
+      const title = track ? "查看" + (doc.kind === "transcript" ? "转写" : "字幕") + "（" + track.count + " 条）" : "查看已读片段";
+      const text = (track ? [track.text] : doc.passages).map(content => '<div dir="auto">' + escapeHtml(content) + '</div>').join("");
+      const details = '<details class="agent-source-text"><summary>' + title + '</summary>' + note +
+        '<div tabindex="0" role="region" aria-label="来源文字">' + text + '</div>' + captionDownload(doc, track) + '</details>';
+      return '<li>' + escapeHtml(doc.label) + ' · ' + link + details + '</li>';
+    });
+    const sources = rows.length ? '<ul class="agent-sources" aria-label="本轮读取的资料">' + rows.join("") + '</ul>' : "";
+    return { summary: labels.join(" · "), list: channelMarkup(channels) + sources };
   }
 
   // ── SSE parsing ──────────────────────────────────────────────
@@ -238,6 +386,8 @@
           && candidate.status === "running");
       if (item) {
         item.result = String(data.text || "");
+        if (data.caption_track) item.captionTrack = data.caption_track;
+        item.resultSummary = String(data.summary || "");
         item.truncated = data.truncated === true;
         item.status = data.ok === false ? "failed" : "ok";
       }
@@ -622,7 +772,7 @@
 
   function renderToolItemMarkup(item, { compact = false } = {}) {
     const statusIcon = item.status === "ok" ? "✓" : item.status === "failed" ? "✗" : "…";
-    const summary = toolSummary(item.name, item.summary);
+    const summary = toolSummary(item.name, item.summary) + researchResultDetail(item.name, item.result, item.status === "ok");
     const detail = [
       '<div class="agent-tool-detail">',
       renderJsonBlock(item.arguments),
@@ -676,14 +826,16 @@
     if (run.error) {
       parts.push(`<p class="agent-run-error" role="alert">${plainTextMarkup(run.error)}</p>`);
     }
-    const body = parts.join("");
+    const progress = researchProgress(run.steps);
+    const body = (progress?.list || "") + parts.join("");
+    const label = progress ? escapeHtml(progress.summary) : "";
     if (!collapsed) {
-      return `<div class="agent-run${compact ? " is-compact" : ""}" data-agent-run>${body}</div>`;
+      return `<div class="agent-run${compact ? " is-compact" : ""}" data-agent-run>${label}${body}</div>`;
     }
     const steps = agentRunStepCount(run);
     return [
       `<details class="agent-run is-collapsed${compact ? " is-compact" : ""}" data-agent-run>`,
-      `<summary class="agent-run-toggle">执行过程（${steps} 步${run.settled ? "，已完成" : ""}）</summary>`,
+      `<summary class="agent-run-toggle">${label || `执行过程（${steps} 步${run.settled ? "，已完成" : ""}）`}</summary>`,
       body,
       "</details>",
     ].join("");
@@ -782,8 +934,86 @@
     return parts.join("");
   }
 
+  function researchGuideMarkup() {
+    return '<details class="research-topic-guide"><summary>调整深度研究范围</summary>' +
+      '<form data-research-guide><label>想弄清的问题<input name="question" required maxlength="600"></label> ' +
+      '<label>只用或排除哪些来源（可选）<input name="scope" maxlength="400"></label> ' +
+      '<label>比较维度或时间范围（可选）<input name="criteria" maxlength="400"></label> ' +
+      '<button type="submit">带入发送框</button></form>' +
+      '<p>先明确范围，再发送。已有答案时，可以直接追问或用此表补充条件。</p></details>';
+  }
+
+  function researchPrompt(form) {
+    const fields = new FormData(form);
+    const question = String(fields.get("question") || "").trim();
+    if (!question) return "";
+    const scope = String(fields.get("scope") || "").trim();
+    const criteria = String(fields.get("criteria") || "").trim();
+    return ["请做深度研究，读取实际能访问的资料并注明出处；标明未读到或无法核对的部分。",
+      "要研究的问题：" + question, scope && "来源范围：" + scope,
+      criteria && "比较维度或时间范围：" + criteria].filter(Boolean).join("\n");
+  }
+
+  function researchCardsMarkup(turn, { refine = false } = {}) {
+    const events = agentEventsFromTurn(turn);
+    const screening = events.find(event => event?.type === "final" &&
+      Array.isArray(event.research_screened_urls));
+    const visible = screening ? new Set(screening.research_screened_urls.map(value => {
+      try { return new URL(value).href; } catch { return ""; }
+    })) : null;
+    const cards = new Map();
+    const blocked = new Set();
+    const labels = { body: "已读正文", web_text: "已读网页", readme: "已读 README",
+      snapshot: "本地历史 · 未在线核实", local: "本地材料 · 未在线核实", search_preview: "检索预览 · 未读原文" };
+    function add(item, kind, replace) {
+      if (!labels[kind]) return;
+      let url;
+      try { url = new URL(item.url); } catch { return; }
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) return;
+      if (visible && !visible.has(url.href)) return;
+      if (!replace && cards.has(url.href)) return;
+      cards.set(url.href, { title: String(item.title || url.hostname).slice(0, 160), kind });
+    }
+    for (const event of events) {
+      if (event?.type !== "tool_result") continue;
+      const name = String(event.tool_name || "");
+      if (!researchRead.has(name) && !researchSearch.has(name)) continue;
+      if (event.ok === false) {
+        blocked.add(toolDisplayName(name));
+        continue;
+      }
+      let data;
+      try { data = JSON.parse(event.text); } catch { continue; }
+      if (!data || typeof data !== "object") continue;
+      if (researchSearch.has(name)) {
+        const platform = researchLabels.get(data.platform) || toolDisplayName(name);
+        if (data.degraded === true || data.scope_complete === false) {
+          blocked.add(platform + "（覆盖有限）");
+        }
+        const items = data.items || data.results;
+        if (Array.isArray(items)) {
+          for (const item of items.slice(0, 12)) {
+            if (item && typeof item === "object") add(item, "search_preview", false);
+          }
+        }
+      } else if (String(data.content || "").trim()) {
+        add(data, data.item_key ? "local" : name === "read_webpage" ? "web_text" : data.material, true);
+      }
+    }
+    if (!cards.size && !blocked.size) return "";
+    return '<section class="research-source-cards" aria-label="研究来源"><strong>研究来源</strong><ul>' +
+      Array.from(cards).slice(0, 12).map(([url, item]) =>
+        '<li><small>' + labels[item.kind] + '</small> <a href="' + escapeHtml(url) +
+        '" target="_blank" rel="noopener noreferrer">' + escapeHtml(item.title) + '</a></li>').join("") +
+      Array.from(blocked).slice(0, 6).map(name => '<li>未取得材料 · ' + escapeHtml(name) + '</li>').join("") +
+      "</ul>" + (refine ? researchGuideMarkup() : "") + "</section>";
+  }
+
   global.OpenBiliClawAgentChat = {
+    researchGuideMarkup, researchPrompt, researchCardsMarkup,
     escapeHtml,
+    researchResultDetail,
+    researchProgress,
     toolDisplayName,
     toolSummary,
     createAgentSseParser,

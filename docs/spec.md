@@ -302,6 +302,7 @@ Blue Fish (opt-in): single writer → eligibility + account checks → current p
                     → permitted action → durable reservation → acknowledgement / uncertain (no replay)
 
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
+Bilibili Web library selection → bounded, account-verified snapshot → confirmed per-list sync ↔ local saved lists; profile import remains separate
 source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → LLM sparse v7 / Jev evaluation
 
 Setup / popup / desktop / mobile / CLI → ordinary config API
@@ -514,6 +515,17 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
   chat agent loop (「聊一聊」) → POST /api/chat/agent/stream → API-owned durable producer
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
+                   → SourceScope (before link ingestion and tool execution)
+                     → ResearchTurn → local collections / live platform connections / public web
+                       → ResearchChannels → batches of ≤3 independent searches, one extension job per batch
+                         → round-robin reads → turn-local documents by exact URL
+                           → native posts / timed captions / catalog / optional resumable local speech
+                           → classified channel failure + explicit query + permitted scope
+                             → same-platform archive: body > description; unverified even on follow-up
+                           → bounded excerpts and provenance → citations or explicit gaps
+                       → compare cited documents by source → repair once or return evidence and gaps
+                       → purchase decisions → per-model specs + independent review + current offer → budget comparison
+                     → shared tool events → source excerpts + optional caption track → TXT/SRT on desktop / mobile / popup
                  → public web search / URL reader; note CAS writes / approval-gated deletes
                  → raw user intent + ToolTextGuard(delta/final) + explicit named-call evidence
                  → missing evidence / protocol-only reply → one corrective attempt
@@ -804,6 +816,8 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ + 各自 producer│ │ bounded task/result│  │ HTTP/浏览器 │    │
 │  └──────────────┘  └──────────────────┘  └─────────────┘    │
 │  ┌──────────────────────────────────────────────────────┐   │
+│  │ 知乎 / Reddit：共享执行槽 → 只读发现租约 / 回执 → 分支级待评估 │ │
+│  │ V2EX / GitHub / Bangumi / 微博：各分支完成后立即提交候选     │ │
 │  │ Web 抽取 → 完整 URL 身份 → 去重；原生平台 ID 保留           │ │
 │  │ GitHub/Instagram init → 所选 producer → 评估/文案 → 可用库存 │ │
 │  │ sources.platforms：十五来源 alias / strategy / URL host      │ │

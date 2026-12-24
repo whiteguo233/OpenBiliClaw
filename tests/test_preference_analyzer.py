@@ -9,6 +9,7 @@ import pytest
 from openbiliclaw.llm.base import LLMProviderError, LLMResponse
 from openbiliclaw.llm.prompts import build_preference_analysis_prompt
 from openbiliclaw.llm.service import LLMServiceError
+from openbiliclaw.soul.event_provenance import recent_init_evidence_time
 from openbiliclaw.soul.preference_analyzer import (
     DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE,
     MAX_CONCURRENT_PREFERENCE_CHUNKS,
@@ -291,6 +292,27 @@ def test_preference_prompt_explains_cross_platform_signal_strength() -> None:
     # per-event magnitude and must not be inflated into a topic-level verdict.
     assert "以更近的一次为准" in system_prompt
     assert "signal_strength 只描述这一次动作的强度" in system_prompt
+
+
+def test_compact_event_corrects_imported_position_before_dropping_snapshot_markers() -> None:
+    analyzer = PreferenceAnalyzer(registry=ContextOverflowOnceStructuredService())
+    compact = analyzer._compact_event_for_prompt(
+        {
+            "event_type": "view",
+            "metadata": {
+                "source_platform": "bilibili",
+                "snapshot": True,
+                "view_at": 123,
+                "watch_seconds": 3057,
+                "video_duration_seconds": 3259,
+            },
+            "inferred_satisfaction": "positive",
+            "satisfaction_reason": "finished_watch",
+        }
+    )
+    assert compact["metadata"] == {"source_platform": "bilibili", "video_duration_seconds": 3259}
+    assert compact["inferred_satisfaction"] == "unknown"
+    assert compact["satisfaction_reason"] == "fallback"
 
 
 def test_compact_event_for_prompt_preserves_signal_strength() -> None:
@@ -2126,3 +2148,184 @@ class TestInitCognitionCandidatesSpreadAcrossChunks:
         insight_eras = {str(i["hypothesis"])[:2] for i in merged["insights"]}
 
         assert "早期" in insight_eras, f"最早期必须进入洞察草稿，实际只有 {sorted(insight_eras)}"
+
+
+@pytest.mark.asyncio
+async def test_ledger_history_does_not_regain_false_finish_on_compact_retry(tmp_path) -> None:
+    """SQLite returns JSON metadata, not the dict used by a fresh init."""
+    from openbiliclaw.storage.database import Database
+
+    db = Database(tmp_path / "old-history.db")
+    db.initialize()
+    try:
+        db.insert_event(
+            "view",
+            title="测试视频",
+            context="FORBIDDEN_CONTEXT",
+            metadata={
+                "source_platform": "bilibili",
+                "snapshot": True,
+                "view_at": 1700000000,
+                "watch_seconds": 3057,
+                "video_duration_seconds": 3259,
+            },
+        )
+        # Emulate an existing import whose satisfaction was stored before the fix.
+        db.conn.execute(
+            "UPDATE events SET inferred_satisfaction='positive', "
+            "satisfaction_reason='finished_watch'"
+        )
+        rows = db.query_events()
+        assert isinstance(rows[0]["metadata"], str)
+        service = RejectingContextStructuredService()
+        await PreferenceAnalyzer(service, max_prompt_chars=0).analyze_events(
+            events=rows, existing_preference={}, event_chunk_size=1
+        )
+        assert len(service.calls) == 2
+        for prompt in service.calls:
+            assert "测试视频" in prompt
+            assert "3057" not in prompt
+            assert "finished_watch" not in prompt
+            assert '"inferred_satisfaction": "unknown"' in prompt
+        assert db.query_events() == rows
+    finally:
+        db.close()
+
+
+def test_init_recent_awareness_uses_utc_event_boundary_not_ingest_clock() -> None:
+    from datetime import UTC
+
+    reference = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
+    event = {"metadata": {"view_at": "2026-09-18T08:00:00+08:00"}}
+    assert recent_init_evidence_time(event, reference) == reference - timedelta(days=90)
+    event = {
+        "created_at": reference.isoformat(),
+        "metadata": {"view_at": "2026-09-18T07:59:59+08:00"},
+    }
+    assert recent_init_evidence_time(event, reference) is None
+    mislabeled = {"metadata": {"timestamp": reference.isoformat(), "time_quality": "ingest"}}
+    assert recent_init_evidence_time(mislabeled, reference) is None
+
+
+@pytest.mark.asyncio
+async def test_init_historical_chunks_do_not_compete_with_live_interest() -> None:
+    from datetime import UTC
+
+    def item(name: str, weight: float) -> dict[str, object]:
+        return {"name": name, "category": "topic", "weight": weight}
+
+    recent = {
+        "interests": [item("Now", 0.55), item("Recurring", 0.45)],
+        "favorite_up_users": ["new creator"],
+        "disliked_topics": ["recent dislike"],
+        "speculative_interests": [item("new hunch", 0.5)],
+    }
+    old = {
+        "interests": [item("Old-only", 0.99), item("Recurring", 0.99)],
+        "favorite_up_users": ["old creator"],
+        "disliked_topics": ["old dislike"],
+        "speculative_interests": [item("old hunch", 0.99)],
+    }
+    service = SequenceStructuredService([recent, old, old, old])
+    analyzer = PreferenceAnalyzer(service)
+    stamp = datetime.now(UTC)
+    events = [
+        {"event_type": "view", "title": "recent", "metadata": {"view_at": stamp.isoformat()}},
+        *[
+            {
+                "event_type": "favorite",
+                "title": f"old {i}",
+                "metadata": {"fav_time": int((stamp - timedelta(days=1100)).timestamp())},
+            }
+            for i in range(3)
+        ],
+    ]
+    result = await analyzer.analyze_events(
+        events=events,
+        existing_preference={},
+        event_chunk_size=1,
+        ground_init_awareness=True,
+        archive_historical_interests=True,
+    )
+    assert [row["name"] for row in result["interests"]] == ["Now", "Recurring"]
+    assert result["interests"][1]["weight"] == pytest.approx(0.45)
+    assert result["favorite_up_users"] == ["new creator"]
+    assert result["disliked_topics"] == ["recent dislike"]
+    assert [row["name"] for row in result["speculative_interests"]] == ["new hunch"]
+    assert len(result["archived_interests"]) == 1
+    archive = result["archived_interests"][0]
+    assert archive["name"] == "Old-only" and archive["weight"] == 0
+    assert not archive.get("last_seen")
+    control = SequenceStructuredService([recent, old, old, old])
+    baseline = await PreferenceAnalyzer(control).analyze_events(
+        events=events, existing_preference={}, event_chunk_size=1, ground_init_awareness=False
+    )
+    baseline_weights = {row["name"]: row["weight"] for row in baseline["interests"]}
+    assert baseline_weights["Old-only"] > baseline_weights["Now"]
+    assert "old creator" in baseline["favorite_up_users"]
+    assert service.calls == control.calls
+
+    rerun = SequenceStructuredService([{"interests": [item("Old-only", 0.4)]}])
+    revived = await PreferenceAnalyzer(rerun).analyze_events(
+        events=events[:1],
+        existing_preference=result,
+        ground_init_awareness=True,
+        archive_historical_interests=True,
+    )
+    assert revived["archived_interests"] == []
+    assert next(row for row in revived["interests"] if row["name"] == "Old-only")[
+        "weight"
+    ] == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_init_undated_single_batch_becomes_background_not_a_fresh_interest() -> None:
+    service = SequenceStructuredService(
+        [{"interests": [{"name": "Old", "category": "topic", "weight": 0.99}]}]
+    )
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[{"event_type": "favorite", "title": "undated"}],
+        existing_preference={},
+        ground_init_awareness=True,
+        archive_historical_interests=True,
+    )
+    assert result["interests"] == []
+    assert [row["name"] for row in result["archived_interests"]] == ["Old"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_preference_prompt_does_not_misdate_source_time(tmp_path) -> None:
+    from openbiliclaw.storage.database import Database
+
+    db = Database(tmp_path / "source-time.db")
+    db.initialize()
+    try:
+        db.insert_event(
+            "like",
+            title="可信动作时间",
+            metadata={"timestamp": "1785532358000", "liked_at": "2001-01-01T00:00:00Z"},
+        )
+        db.insert_event(
+            "like",
+            title="没有可信动作时间",
+            metadata={"timestamp": 200_000_000_000_000, "time_quality": "source"},
+        )
+        rows = db.query_events()
+        assert all(isinstance(row["metadata"], str) for row in rows)
+
+        service = RejectingContextStructuredService()
+        result = await PreferenceAnalyzer(service).analyze_events(
+            events=rows, existing_preference={}
+        )
+
+        [prompt] = service.calls
+        assert prompt.count("2026-07-31T21:12:38+00:00") == 1
+        assert "1976" not in prompt
+        assert "1785532358000" not in prompt
+        assert "2001-01-01" not in prompt
+        assert '"time_quality": "source"' in prompt
+        assert '"time_quality": "ingest"' in prompt
+        assert result["interests"][0]["name"] == "AI Agent"
+        assert db.query_events() == rows
+    finally:
+        db.close()

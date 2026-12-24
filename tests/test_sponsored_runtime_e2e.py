@@ -416,3 +416,26 @@ def test_setup_selects_local_vectors_before_the_local_model_is_ready(
     page.goto(url + "/web/?settings=models")
     page.wait_for_function("document.querySelector('#embeddingProvider')?.value === 'ollama'")
     assert page.locator("#embeddingProvider").input_value() == "ollama"
+
+
+def test_minimax_desktop_preset_switch_clears_key_and_keeps_free_chain(
+    sponsored_app: tuple, chromium_page: Any
+) -> None:
+    url, _directory, _restart = sponsored_app
+    page = chromium_page
+    page.goto(url + "/web/?settings=models")
+    page.locator("#llmInstanceList [data-instance-card]").first.wait_for()
+    page.locator("#addLlmInstance").click()
+    page.locator("#llmInstanceDialog").wait_for()
+    page.locator("#llmInstancePreset").select_option("minimax-cn")
+    assert page.locator("#llmInstanceProviderType").input_value() == "openai_compatible"
+    assert page.locator("#llmInstanceBaseUrl").input_value() == "https://api.minimax.cn/v1"
+    assert page.locator("#llmInstanceId").input_value().startswith("minimax-cn")
+    assert page.locator("#llmInstanceModel").input_value() == "MiniMax-M4"
+    page.locator("#llmInstanceApiKey").fill("test-cn-key")
+    page.locator("#llmInstancePreset").select_option("minimax-io")
+    assert page.locator("#llmInstanceBaseUrl").input_value() == "https://api.minimax.io/v1"
+    assert page.locator("#llmInstanceApiKey").input_value() == ""
+    assert page.locator("#llmInstanceBaseUrl").evaluate("input => input.readOnly")
+    with httpx.Client(base_url=url, trust_env=False, timeout=10) as client:
+        assert client.get("/api/config").json()["llm"]["default_chain"][0] == "siliconflow-free"

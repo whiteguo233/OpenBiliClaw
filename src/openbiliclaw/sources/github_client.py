@@ -460,6 +460,21 @@ class GitHubClient:
         response = await self._request_json("GET", f"/users/{quote(normalized, safe='')}")
         return self._mapping_payload(response.payload, endpoint="GET /users/{username}")
 
+    async def get_public_readme(self, owner: str, repo: str) -> str:
+        """Read the default branch README through the public, anonymous repository API."""
+        import base64
+
+        if not validate_github_username(owner) or not re.fullmatch(r"[\w.-]+", repo, re.ASCII):
+            raise ValueError("无效的 GitHub 仓库名")
+        if repo in {".", ".."}:
+            raise ValueError("无效的 GitHub 仓库名")
+        response = await self._request_json("GET", f"/repos/{owner}/{repo}/readme", anonymous=True)
+        row = self._mapping_payload(response.payload, endpoint="GET /repos/{owner}/{repo}/readme")
+        if row.get("encoding") != "base64" or not row.get("content"):
+            raise ValueError("公开 README 未返回可读正文")
+        encoded = "".join(str(row["content"]).split())
+        return base64.b64decode(encoded, validate=True).decode("utf-8", errors="replace")
+
     async def get_public_user(self, username: object) -> dict[str, Any]:
         """Alias for :meth:`get_user_profile`."""
 
@@ -606,6 +621,7 @@ class GitHubClient:
         *,
         params: Mapping[str, str | int | float | bool | None] | None = None,
         accept: str = GITHUB_JSON_MEDIA_TYPE,
+        anonymous: bool = False,
     ) -> _GitHubJSONResponse:
         async with self._request_lock:
             response: httpx.Response | None = None
@@ -622,7 +638,7 @@ class GitHubClient:
                 # Authorization header. Neither is evidence for this source.
                 request.headers.pop("Cookie", None)
                 request.headers.pop("Authorization", None)
-                if self._token is not None:
+                if self._token is not None and not anonymous:
                     request.headers["Authorization"] = f"Bearer {self._token}"
                 try:
                     response = await self._http.send(request, stream=True)

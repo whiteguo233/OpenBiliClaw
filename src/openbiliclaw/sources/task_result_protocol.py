@@ -64,19 +64,25 @@ def mutate_unstaged_result(
     mutate: Callable[[dict[str, Any]], dict[str, Any]],
     terminal_status: str | None = None,
     expected_claim_token: str | None = None,
+    finish_staged: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Serialize one legacy mutation and reject it after a final is staged.
 
     A staged final is logically terminal even though its database ``status``
     remains nonterminal until downstream projections finish.  Every legacy
     partial/final/failure mutation must therefore inspect the marker while it
-    holds the same SQLite write lock used for the update.
+    holds the same SQLite write lock used for the update. A fenced read-only
+    discovery receipt may opt into completing a legacy staged result under
+    that same lock: its canonical payload wins over the replacement callback.
+    Bootstrap tasks with downstream projections must not use that option.
     """
     if table not in _TASK_TABLES:
         raise ValueError(f"unsupported source task table: {table}")
     normalized_terminal = str(terminal_status or "").strip()
     if normalized_terminal and normalized_terminal not in {"completed", "failed"}:
         raise ValueError(f"unsupported terminal task status: {normalized_terminal}")
+    if finish_staged and (not expected_claim_token or not normalized_terminal):
+        raise ValueError("finishing a staged receipt requires a fenced terminal result")
     conn = database.open_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -89,11 +95,21 @@ def mutate_unstaged_result(
             raise KeyError(task_id)
         _verify_claim_token(row, expected_claim_token)
         current = parse_task_result(row["result_json"])
-        if str(row["status"] or "").strip() in {"completed", "failed"} or staged_terminal_status(
-            current
-        ):
+        if str(row["status"] or "").strip() in {"completed", "failed"}:
             conn.commit()
             return False, current
+        staged_status = staged_terminal_status(current)
+        if staged_status:
+            if not finish_staged:
+                conn.commit()
+                return False, current
+            target = "failed" if staged_status == "failed" else "completed"
+            cursor = conn.execute(
+                f"UPDATE {table} SET status = ?, completed_at = CURRENT_TIMESTAMP WHERE id = ?",  # noqa: S608
+                (target, task_id),
+            )
+            conn.commit()
+            return int(cursor.rowcount or 0) == 1, current
         canonical = mutate(current)
         if not isinstance(canonical, dict):
             raise TypeError("source task mutation must return an object")

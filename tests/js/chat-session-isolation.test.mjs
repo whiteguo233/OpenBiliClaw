@@ -37,7 +37,7 @@ for (const surface of ["desktop", "mobile", "popup"]) {
       refreshDialogueTurns: async () => {}, renderPopupPersonaPicker() {},
       chatHistoryHydrationGeneration: 0, chatHistoryHydrationInFlight: false,
       lastChatHistorySignature: null, dialogueTurnsById: new Map(), setChatSubtab() {},
-      hydrateChatHistory: async () => {}, renderChatSkillSelect() {},
+      hydrateChatHistory: async () => {}, renderChatSkillSelect() {}, updateChatAvailability() {},
       historyRefreshGeneration: 0, historyRefreshInFlight: false, lastHistorySignature: null,
       streamingTurnIds: new Set(), agentRunsByTurnId: new Map(), agentDeltaBuffers: new Map(), renderAgentOverlays() {}, render() {},
       loadHistory: async () => {},

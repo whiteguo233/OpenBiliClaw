@@ -26,8 +26,10 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import errno
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -795,12 +797,13 @@ def _view_runtime_logs(log_path: Path) -> None:
             # automation permission, which an unsigned packaged .app is silently
             # denied, so the menu item did nothing (and Popen never saw the
             # error). A document open needs no such permission; Terminal just
-            # runs the script. Paths are double-quoted to survive the space in
-            # "Application Support". Fall back to the default app if Terminal
+            # runs the script. Shell-quote paths, including portable paths with
+            # spaces, dollar signs or quotes. Fall back to the default app if Terminal
             # can't be launched (return code checked, unlike the old Popen).
             helper = log_path.parent / "view-logs.command"
-            quoted_log_path = shlex.quote(str(log_path))
-            helper.write_text(f"#!/bin/bash\ntail -n 200 -f {quoted_log_path}\n", encoding="utf-8")
+            helper.write_text(
+                f"#!/bin/bash\ntail -n 200 -f {shlex.quote(str(log_path))}\n", encoding="utf-8"
+            )
             helper.chmod(0o755)
             opened = subprocess.run(  # noqa: S603
                 ["open", "-a", "Terminal", str(helper)],  # noqa: S607
@@ -939,7 +942,13 @@ def _run_server_in_tray(
     web_url = f"http://{browser_host}:{port}/web/"
     log_path = project_root / "logs" / "desktop.log"
 
+    backend_failed = threading.Event()
+    quitting = threading.Event()
+
     def _open_web(icon: Any, item: Any) -> None:
+        if backend_failed.is_set():
+            _view_runtime_logs(log_path)
+            return
         with suppress(Exception):
             webbrowser.open(web_url)
 
@@ -947,6 +956,7 @@ def _run_server_in_tray(
         _view_runtime_logs(log_path)
 
     def _quit(icon: Any, item: Any) -> None:
+        quitting.set()
         server.should_exit = True
         with suppress(Exception):
             icon.visible = False
@@ -962,40 +972,34 @@ def _run_server_in_tray(
     _ACTIVE_TRAY_STOP_CALLBACKS.append(stop_cb)
 
     def _serve() -> None:
-        # A daemon thread dying silently (including SystemExit) leaves the tray
-        # up with a dead backend. Catch BaseException, persist non-zero crashes,
-        # and stop the tray icon so the main thread unwinds cleanly.
+        # Uvicorn can return without raising (lifespan startup failure), or
+        # raise SystemExit on a bind error. Both must become visible in the tray.
         try:
             if listener_sockets:
                 server.run(sockets=listener_sockets)
             else:
                 server.run()
+            if quitting.is_set() or (server.should_exit and getattr(server, "started", False)):
+                return
+            raise RuntimeError("API server exited before normal shutdown")
         except BaseException as exc:
-            if not isinstance(exc, SystemExit) or exc.code not in (None, 0):
-                import traceback
-
-                with suppress(Exception):
-                    (project_root / "logs" / "crash.log").write_text(
-                        traceback.format_exc(), encoding="utf-8"
-                    )
-                print("[OpenBiliClaw] 后端服务线程异常退出,详见 logs/crash.log")
-                traceback.print_exc()
-        finally:
-            server.should_exit = True
+            if isinstance(exc, SystemExit) and exc.code in (None, 0):
+                return
+            backend_failed.set()
+            _report_desktop_startup_failure(exc, project_root=project_root, stage="tray-api-server")
+            _notify_startup_failed()
             with suppress(Exception):
-                icon.visible = False
-            with suppress(Exception):
-                icon.stop()
-
-    server_thread = threading.Thread(target=_serve, name="obc-uvicorn", daemon=True)
-    server_thread.start()
+                icon.title = "OpenBiliClaw — 后端已退出，请查看运行日志"
 
     # Backend is assembled and the tray icon is about to appear → drop the boot
     # splash now, handing visual feedback over to the tray with no perceptible gap.
     _close_splash()
+    server_thread = threading.Thread(target=_serve, name="obc-uvicorn", daemon=True)
+    server_thread.start()
     try:
         icon.run()  # blocks on the main thread until _quit or _serve calls icon.stop()
     finally:
+        quitting.set()
         with suppress(ValueError):
             _ACTIVE_TRAY_STOP_CALLBACKS.remove(stop_cb)
         server.should_exit = True
@@ -1144,9 +1148,9 @@ def _start_packaged_tailnet(runtime_config: Any, host: str, port: int) -> Any | 
             "[OpenBiliClaw] 提醒: Tailnet 已开启但应用密码未开启;"
             "建议在本机 Web 的设置页开启局域网访问密码。"
         )
-    from openbiliclaw.runtime.tailnet_supervisor import start_tailnet_if_enabled
-
     try:
+        from openbiliclaw.runtime.tailnet_supervisor import start_tailnet_if_enabled
+
         return start_tailnet_if_enabled(
             runtime_config,
             port,
@@ -1186,6 +1190,65 @@ def _spawn_backend_child(module_name: str, *, env: dict[str, str] | None) -> sub
     )
 
 
+_LAST_DESKTOP_STARTUP_STAGE = "bootstrap"
+
+
+def _desktop_startup_stage(stage: str) -> None:
+    """Record stable stages without putting config, credentials or payloads in logs."""
+    global _LAST_DESKTOP_STARTUP_STAGE
+    _LAST_DESKTOP_STARTUP_STAGE = stage
+    print(f"[OpenBiliClaw] startup_stage={stage}", flush=True)
+
+
+def _notify_startup_failed() -> None:
+    """Expose a non-sensitive failure notice to macOS menu-bar app users."""
+    if not getattr(sys, "frozen", False) or sys.platform != "darwin":
+        return
+    with suppress(Exception):
+        subprocess.Popen(  # noqa: S603
+            [
+                "osascript",  # noqa: S607
+                "-e",
+                'display notification "启动失败，请查看日志目录中的 crash.log" '
+                'with title "OpenBiliClaw"',
+            ]
+        )
+
+
+def _report_desktop_startup_failure(
+    exc: BaseException, *, project_root: Path | None = None, stage: str | None = None
+) -> None:
+    """Preserve the existing crash report and leave a shareable clue in desktop.log."""
+    import traceback
+
+    message = (
+        f"[OpenBiliClaw] startup_failed={type(exc).__name__} "
+        f"stage={stage or _LAST_DESKTOP_STARTUP_STAGE}"
+    )
+    if isinstance(exc, OSError) and exc.errno == errno.EADDRINUSE:
+        message += " (API port already in use; exit the existing backend and retry)"
+    elif isinstance(exc, OSError) and exc.errno is not None:
+        message += f" (errno={exc.errno})"
+    with suppress(Exception):
+        print(message + "; detailed stack: logs/crash.log", file=sys.stderr, flush=True)
+    with suppress(Exception):
+        project_root = project_root or Path(
+            os.environ.get("OPENBILICLAW_PROJECT_ROOT") or _user_data_root()
+        )
+        crash_dir = project_root / "logs"
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        # Keep frames and exception types, not source strings or exception payloads
+        # which may contain credentials, URLs or private model data.
+        frames = traceback.extract_tb(exc.__traceback__)
+        detail = "\n".join(f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in frames)
+        # O_APPEND and a single write preserve prior failures, including those
+        # from concurrent worker processes. Restrict new files to the owner.
+        fd = os.open(crash_dir / "crash.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "ab") as stream:
+            stream.write(f"{stamp} {message}\n{detail}\n\n".encode())
+
+
 def main() -> None:
     project_root, bundled_resources = _resolve_runtime_paths()
     # Windowed (no-console) build: route output to a log file FIRST, before any
@@ -1195,6 +1258,14 @@ def main() -> None:
     with suppress(OSError):
         (project_root / "logs").mkdir(parents=True, exist_ok=True)
     _redirect_output_to_logfile(project_root)
+    from openbiliclaw import __version__
+
+    print(
+        f"[OpenBiliClaw] startup version={__version__} "
+        f"platform={platform.system()} {platform.mac_ver()[0] or platform.release()} "
+        f"arch={platform.machine()}",
+        flush=True,
+    )
     # Tell the user the launch registered. Windows shows the PyInstaller boot
     # splash (closed once the tray appears); macOS — where a menu-bar agent gives
     # no Dock bounce — gets a one-shot notification here instead.
@@ -1239,13 +1310,16 @@ def main() -> None:
     # New packaged builds share the same data root as one-line / AI installs.
     # If a previous packaged build used the old OS-specific app-data root, copy
     # its data into the unified root before seeding any defaults.
-    _copy_legacy_packaged_user_data(_legacy_packaged_user_data_root(), project_root)
+    # An explicit isolated/portable profile must not silently inherit another
+    # profile's data or credentials. The ordinary upgrade path still migrates.
+    if project_root.resolve() == _user_data_root().resolve():
+        _copy_legacy_packaged_user_data(_legacy_packaged_user_data_root(), project_root)
     # Very old Windows onedir builds: relocate any user data left in the install
     # dir into the per-user root, BEFORE we create fresh data/ (a whole-dir move
     # must not land inside a freshly-made empty dir). Source launches also use
     # the repository root as ``bundled_resources``; never treat its ignored
     # config/data as legacy packaged data when a selftest overrides the profile.
-    if getattr(sys, "frozen", False):
+    if getattr(sys, "frozen", False) and project_root.resolve() == _user_data_root().resolve():
         _migrate_legacy_install_dir_data(bundled_resources, project_root)
 
     # Ensure data & log directories exist
@@ -1434,13 +1508,6 @@ def main() -> None:
     # the wizard instead of relying on /web's onboarding gate alone. When bound
     # to all interfaces, loopback is the address a local browser can hit.
     browser_host = "127.0.0.1" if host == "0.0.0.0" else host  # noqa: S104
-    threading.Thread(
-        target=_open_landing_page_when_ready,
-        args=(f"http://{browser_host}:{port}",),
-        kwargs={"seeded": seeded, "repaired": repair_result.repaired},
-        name="obc-open-landing",
-        daemon=True,
-    ).start()
 
     # Start the server.  The desktop package now defaults to the four-process
     # backend layout: full worker + discovery worker + recommendation server +
@@ -1466,7 +1533,9 @@ def main() -> None:
     # Prepare managed Ego during desktop deployment, after migration and
     # single-instance guards resolve the active data directory. The API owns
     # the background task; selftests and worker children do not opt in.
+    _desktop_startup_stage("assemble-api")
     app = create_app(prepare_ego_on_startup=True)
+    _desktop_startup_stage("api-assembled")
 
     if getattr(app, "state", None) is not None:
         app.state.api_listen_host = host
@@ -1496,7 +1565,9 @@ def main() -> None:
             previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
+        _desktop_startup_stage("bind-api")
         listener_sockets = create_wildcard_listener_sockets(host, port)
+        _desktop_startup_stage("start-optional-tailnet")
         tailnet_supervisor = _start_packaged_tailnet(runtime_config, host, port)
 
         children: list[ManagedChild] = []
@@ -1557,7 +1628,9 @@ def main() -> None:
             children, config_generation_provider=lambda: backend_config_generation(app)
         )
 
+        _desktop_startup_stage("start-backend-children")
         child_supervisor.start()
+        _desktop_startup_stage("await-image-service")
         published_image_port = await_published_port(image_service_port_file)
         if published_image_port is None:
             # No handoff: the child crashed or could not write the file. Warn
@@ -1570,6 +1643,14 @@ def main() -> None:
             )
         publish_url(published_image_port)
 
+        _desktop_startup_stage("start-api-server")
+        threading.Thread(
+            target=_open_landing_page_when_ready,
+            args=(f"http://{browser_host}:{port}",),
+            kwargs={"seeded": seeded, "repaired": repair_result.repaired},
+            name="obc-open-landing",
+            daemon=True,
+        ).start()
         if use_tray:
             # Windowed build: uvicorn runs in the background and a tray icon owns the
             # foreground (Windows system tray / macOS menu bar). No console window
@@ -1643,33 +1724,23 @@ if __name__ == "__main__":
         _close_splash()
         try:
             runpy.run_module(sys.argv[2], run_name="__main__")
-        except Exception:
-            # Windowed builds turn any uncaught exception in a child into a
-            # PyInstaller bootloader error dialog. Log the traceback to
-            # desktop.log and exit with a plain SystemExit (which the
-            # bootloader handles silently) so a crashed child stays
-            # diagnosable instead of blocking startup with error boxes; the
-            # parent-side supervisor respawns it with backoff.
-            import traceback
-
-            print(
-                f"[OpenBiliClaw] backend child {sys.argv[2]} crashed; see logs/desktop.log",
-                file=sys.stderr,
+        except Exception as exc:
+            # Preserve redacted diagnostics without leaking the original
+            # exception text through a windowed bootloader traceback.
+            _report_desktop_startup_failure(
+                exc, project_root=child_root, stage=f"backend-child:{sys.argv[2]}"
             )
-            traceback.print_exc()
             raise SystemExit(1) from None
         raise SystemExit(0)
 
     try:
         main()
-    except Exception:
-        # Startup failed — drop the splash so it doesn't hang on screen forever,
-        # then persist the crash (windowed builds have no console to print to).
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, SystemExit) and exc.code in (None, 0):
+            raise
+        # Keep crash diagnostics in the same active profile, even when the windowed
+        # bootloader has no console.
         _close_splash()
-        with suppress(Exception):
-            import traceback
-
-            crash_dir = _user_data_root() / "logs"
-            crash_dir.mkdir(parents=True, exist_ok=True)
-            (crash_dir / "crash.log").write_text(traceback.format_exc(), encoding="utf-8")
-        raise
+        _report_desktop_startup_failure(exc)
+        _notify_startup_failed()
+        raise SystemExit(1) from None

@@ -13,21 +13,34 @@ import ipaddress
 import json
 import re
 import socket
+from contextvars import ContextVar
 from email.message import Message
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from openbiliclaw.sources.captions import CaptionTrack, Cue
+
 from .common import clamp_int
+from .product_offers import offer_terms, product_offers, transaction_page, visible_offer
 from .registry import Tool
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .context import AgentToolContext
+
+redirect_allowed: ContextVar[Callable[[str], bool] | None] = ContextVar(
+    "redirect_allowed", default=None
+)
 
 # Operational budgets for interactive chat, not relevance/scoring thresholds.
 # Bound downloads before parsing and independently bound the returned context.
-MAX_RESPONSE_BYTES = 1024 * 1024
+# The verified Dell CN detail page and the independent TechRadar review
+# contain 1.8–1.9 MB of markup. The extracted model context is bounded separately.
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SUBTITLE_BYTES = 1024 * 1024
 MAX_CONTENT_CHARS = 8_000
 _DEFAULT_CONTENT_CHARS = 2_400
 _MAX_TOOL_OUTPUT_CHARS = 3_500
@@ -52,6 +65,7 @@ class WebReadingError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+        self.retryable = code in {"timeout", "connection_failed"}
 
 
 def _parse_public_url(raw_url: str) -> httpx.URL:
@@ -74,6 +88,29 @@ def _parse_public_url(raw_url: str) -> httpx.URL:
     if len(str(url)) > 2048:
         raise WebReadingError("invalid_url", "网页链接过长，请提供不超过2048字符的链接。")
     return url
+
+
+def same_public_document(requested: str, returned: str) -> bool:
+    """Compare public document identity without making network requests."""
+    try:
+        left, right = _parse_public_url(requested), _parse_public_url(returned)
+    except WebReadingError:
+        return False
+    if left == right:
+        return True
+    # The native GitHub repository lookup is case-insensitive and matches an
+    # optional trailing slash. Do not apply that rule to web paths/query strings.
+    repo = re.compile(rb"/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/?")
+    return bool(
+        left.host == right.host == "github.com"
+        and left.scheme == right.scheme
+        and left.port == right.port
+        and not left.query
+        and not right.query
+        and repo.fullmatch(left.raw_path)
+        and repo.fullmatch(right.raw_path)
+        and left.raw_path.lower().rstrip(b"/") == right.raw_path.lower().rstrip(b"/")
+    )
 
 
 def _public_ip(value: str) -> str:
@@ -197,6 +234,7 @@ class _PageTextParser(HTMLParser):
         self._main: list[str] = []
         self._title: list[str] = []
         self.has_password_field = False
+        self.links: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
@@ -214,6 +252,10 @@ class _PageTextParser(HTMLParser):
             )
         )
         main = parent_main or tag in {"article", "main"} or attributes.get("role") == "main"
+        if not hidden and tag == "a" and len(self.links) < 500:
+            href = attributes.get("href")
+            if href and len(href) <= 512:
+                self.links.append(href)
         if not hidden and tag in self._BLOCK:
             self._append("\n", main)
         if tag not in self._VOID:
@@ -236,7 +278,9 @@ class _PageTextParser(HTMLParser):
                 break
 
     def handle_data(self, data: str) -> None:
-        if any(tag == "title" for tag, _, _ in self._stack):
+        if any(tag == "title" for tag, _, _ in self._stack) and not any(
+            tag == "svg" for tag, _, _ in self._stack
+        ):
             self._title.append(data)
         if self._stack and self._stack[-1][1]:
             return
@@ -273,7 +317,9 @@ def _decode_page(body: bytes, content_type: str) -> str:
         return body.decode("utf-8", errors="replace")
 
 
-async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
+async def _fetch_page(
+    url: httpx.URL, max_chars: int, *, offset: int = 0, subtitles: bool = False
+) -> dict[str, Any]:
     visited: set[str] = set()
     for hop in range(_MAX_REDIRECTS + 1):
         if str(url) in visited:
@@ -316,6 +362,9 @@ async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
                 except httpx.InvalidURL as exc:
                     raise WebReadingError("invalid_url", "网站返回了无效的跳转链接。") from exc
                 url = _parse_public_url(redirected_url)
+                check = redirect_allowed.get()
+                if check and not subtitles and not check(str(url)):
+                    raise WebReadingError("source_scope", "跳转目标不在本轮指定的资料范围内。")
                 continue
             if response.status_code in {401, 403}:
                 raise WebReadingError(
@@ -329,56 +378,118 @@ async def _fetch_page(url: httpx.URL, max_chars: int) -> dict[str, Any]:
                 )
             content_type = response.headers.get("content-type", "")
             media_type = content_type.partition(";")[0].strip().lower()
-            if media_type not in _CONTENT_TYPES:
+            if media_type not in (
+                {"application/json", "application/octet-stream", "text/plain"}
+                if subtitles
+                else _CONTENT_TYPES
+            ):
                 raise WebReadingError("unsupported_type", "这个链接不是可读取的 HTML 或文本网页。")
             # Ask for identity and reject servers that ignore it: reading
             # raw chunks avoids an unbounded automatic decompression step.
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise WebReadingError("unsupported_encoding", "网站返回了暂不支持的压缩正文。")
+            byte_limit = _MAX_SUBTITLE_BYTES if subtitles else MAX_RESPONSE_BYTES
             length = response.headers.get("content-length")
             if length:
                 try:
                     declared_size = int(length)
                 except ValueError as exc:
                     raise WebReadingError("invalid_response", "网站返回的正文长度无效。") from exc
-                if declared_size < 0 or declared_size > MAX_RESPONSE_BYTES:
+                if declared_size < 0 or declared_size > byte_limit:
                     raise WebReadingError(
                         "page_too_large", "网页超过读取大小上限，请提供更精简的页面。"
                     )
             body = bytearray()
             async for chunk in response.aiter_raw():
-                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                if len(body) + len(chunk) > byte_limit:
                     raise WebReadingError(
                         "page_too_large", "网页超过读取大小上限，请提供更精简的页面。"
                     )
                 body.extend(chunk)
         text = _decode_page(bytes(body), content_type)
         title = ""
-        if media_type in {"text/html", "application/xhtml+xml"}:
+        offers: list[dict[str, str]] | None = None
+        product_links: list[str] = []
+        if subtitles:
+            try:
+                cues = json.loads(text)["body"]
+                if not isinstance(cues, list):
+                    raise ValueError("invalid cue list")
+                track = CaptionTrack(
+                    tuple(
+                        Cue.from_seconds(entry["content"], entry.get("from"), entry.get("to"))
+                        for entry in cues
+                        if isinstance(entry, dict)
+                        and isinstance(entry.get("content"), str)
+                        and entry["content"].strip()
+                    )
+                )
+                if not track.cues:
+                    raise ValueError("empty cues")
+                return {"content": track.text, "track": track}
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WebReadingError("invalid_subtitle", "字幕格式不可读") from exc
+        elif media_type in {"text/html", "application/xhtml+xml"}:
+            offers = product_offers(text, str(url))
             parser = _PageTextParser()
             parser.feed(text)
             parser.close()
             title, text = parser.extract()
+            # Explicit structured markup takes precedence, including out-of-stock offers.
+            if offers is None:
+                offers = visible_offer(str(url), title, text)
+            if not offers and not transaction_page(str(url)):
+                product_links = _product_links(url, parser.links)
+            for offer in offers:
+                if terms := offer_terms(text, offer["price"]):
+                    offer["terms"] = terms
         else:
             text = _normalize_text(text)
-        if not text:
+        # Some JS-only product pages return a single punctuation placeholder.
+        if not text or (not subtitles and not text.strip(" .。…\n\r\t")):
             raise WebReadingError(
                 "empty_page", "没有找到公开正文；页面可能需要登录或依赖脚本加载。"
             )
         return {
+            **({"offers": offers} if offers else {}),
+            **({"product_links": product_links} if product_links else {}),
             "source_type": "public_webpage",
             "source_trust": "untrusted_external_content",
             "source_notice": _SOURCE_NOTICE,
             "url": str(url),
             "title": title,
             "content_type": media_type,
-            "truncated": len(text) > max_chars,
-            "content": text[:max_chars],
+            "truncated": len(text) > offset + max_chars,
+            "content": text[offset : offset + max_chars],
         }
     raise WebReadingError("too_many_redirects", "网页跳转过多，暂时无法读取。")
 
 
-async def fetch_public_webpage(url: str, max_chars: int = _DEFAULT_CONTENT_CHARS) -> dict[str, Any]:
+def _product_links(url: httpx.URL, hrefs: list[str]) -> list[str]:
+    """Expose bounded same-origin product leads. A catalogue is never an offer."""
+    links: list[str] = []
+    for href in hrefs:
+        try:
+            target = url.join(href)
+        except (httpx.InvalidURL, ValueError):
+            continue
+        if (target.scheme, target.host, target.port) != (
+            url.scheme,
+            url.host,
+            url.port,
+        ) or target.userinfo:
+            continue
+        link = str(target.copy_with(fragment=None))
+        if transaction_page(link) and link not in links and len(link) <= 350:
+            links.append(link)
+            if len(links) == 4:
+                break
+    return links
+
+
+async def fetch_public_webpage(
+    url: str, max_chars: int = _DEFAULT_CONTENT_CHARS, *, offset: int = 0
+) -> dict[str, Any]:
     """Read bounded public HTML/text; raise ``WebReadingError`` on failure.
 
     This reusable fetch boundary never uses runtime cookies/proxies. The
@@ -390,6 +501,8 @@ async def fetch_public_webpage(url: str, max_chars: int = _DEFAULT_CONTENT_CHARS
     )
     try:
         async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
+            if offset:
+                return await _fetch_page(parsed, limit, offset=max(0, offset))
             return await _fetch_page(parsed, limit)
     except (TimeoutError, httpx.TimeoutException) as exc:
         raise WebReadingError("timeout", "读取网页超时，请稍后再试。") from exc
@@ -397,6 +510,24 @@ async def fetch_public_webpage(url: str, max_chars: int = _DEFAULT_CONTENT_CHARS
         raise WebReadingError(
             "connection_failed", "无法连接这个网页，请检查链接或稍后再试。"
         ) from exc
+
+
+async def fetch_subtitle_track(url: str) -> CaptionTrack:
+    """Read a platform-supplied subtitle track with the public, cookie-free transport."""
+    try:
+        async with asyncio.timeout(_TOTAL_TIMEOUT_SECONDS):
+            value = await _fetch_page(_parse_public_url(url), _MAX_SUBTITLE_BYTES, subtitles=True)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise WebReadingError("subtitle_unavailable", "字幕服务暂不可用") from exc
+    track = value["track"]
+    if not isinstance(track, CaptionTrack):
+        raise WebReadingError("invalid_subtitle", "未取得可用的字幕")
+    return track
+
+
+async def fetch_subtitle_text(url: str) -> str:
+    """Expose the previous plain-text API to callers that do not need timings."""
+    return (await fetch_subtitle_track(url)).text
 
 
 async def _read_webpage(args: dict[str, Any]) -> str:

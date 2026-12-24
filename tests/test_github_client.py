@@ -560,3 +560,24 @@ async def test_client_applies_explicit_timeout_and_request_pacing(
     assert sleeps and 0.9 <= sleeps[0] <= 1.0
     assert len(timeout_extensions) == 2
     assert all(isinstance(value, dict) for value in timeout_extensions)
+
+
+async def test_public_readme_keeps_identity_and_uses_no_credentials():
+    import base64
+
+    import httpx
+
+    from openbiliclaw.sources.github_client import GitHubClient
+
+    async def respond(request):
+        assert request.url.path == "/repos/pallets/flask/readme"
+        assert "Authorization" not in request.headers and "Cookie" not in request.headers
+        return httpx.Response(
+            200, json={"encoding": "base64", "content": base64.b64encode(b"Flask README").decode()}
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(respond)
+    ) as http:
+        client = GitHubClient(token="demo", http_client=http)
+        assert await client.get_public_readme("pallets", "flask") == "Flask README"

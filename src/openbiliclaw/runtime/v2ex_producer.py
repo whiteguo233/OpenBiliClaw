@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -131,11 +132,48 @@ class V2EXDiscoveryProducer:
         if not modes:
             return self._skip("mode_disabled")
         allocations = _allocate_weighted(requested_limit, modes, V2EX_SOURCE_WEIGHTS)
-        all_items: list[DiscoveredContent] = []
+        # The weighted allocations already partition the run limit. Publish a
+        # mode before awaiting the next one, but share the canonical dedupe,
+        # per-node/author and downweighted-node caps for this entire run.
+        seen: set[str] = set()
+        admitted: list[DiscoveredContent] = []
+        deferred: list[DiscoveredContent] = []
+        run_ids: dict[str, int] = {}
+        enqueued = 0
         mode_results: dict[str, str] = {}
         errors: list[str] = []
         requests_by_mode: dict[str, int] = {}
-        for mode in modes:
+
+        def publish(mode: str, batch: list[DiscoveredContent]) -> None:
+            nonlocal enqueued
+            retained = len(batch)
+            if self.candidate_pipeline is not None and batch:
+                inserted = self.candidate_pipeline.enqueue_candidates(
+                    batch, source_context=V2EX_SOURCE_STRATEGIES[mode]
+                )
+                retained = min(len(batch), max(0, int(inserted)))
+                enqueued += retained
+            admitted.extend(batch)
+            # Charge the shared pool's actual inserts, not HTTP calls or
+            # filtered duplicates. A backfill belongs to the same mode/run.
+            if mode not in run_ids:
+                run_ids[mode] = self._record_run(
+                    mode,
+                    units=retained,
+                    discovered=len(batch),
+                    reason=mode_results[mode],
+                    error_code="",
+                )
+            elif batch:
+                self.database.conn.execute(
+                    "UPDATE v2ex_discovery_runs SET units=units+?, discovered=discovered+? "
+                    "WHERE id=? AND mode=?",
+                    (retained, len(batch), run_ids[mode], mode),
+                )
+                self.database.conn.commit()
+
+        interrupted: asyncio.CancelledError | None = None
+        for index, mode in enumerate(modes):
             if allocations[mode] <= 0:
                 mode_results[mode] = "deferred_by_mix"
                 continue
@@ -147,6 +185,11 @@ class V2EXDiscoveryProducer:
                 continue
             try:
                 items, units = await self._run_mode(mode, profile, branch_limit)
+            except asyncio.CancelledError as exc:
+                # Settle the already completed modes without awaiting the
+                # evaluator or recording the interrupted mode as successful.
+                interrupted = exc
+                break
             except V2EXAPIError as exc:
                 mode_results[mode] = exc.code
                 errors.append(exc.code)
@@ -163,49 +206,32 @@ class V2EXDiscoveryProducer:
                 errors.append("error")
                 self._record_run(mode, units=0, discovered=0, reason="error", error_code="error")
                 continue
-            unique = _dedupe_items(items)
-            all_items.extend(unique)
+            unique = _dedupe_items(items)[:branch_limit]
             requests_by_mode[mode] = units
             mode_results[mode] = "ok" if unique else "empty"
-
-        items = self._diversify_items(_dedupe_items(all_items), limit=requested_limit)
-        source_counts = Counter(item.source_strategy for item in items)
-
-        enqueued = 0
-        retained_by_strategy: Counter[str] = Counter(source_counts)
-        if self.candidate_pipeline is not None and items:
-            retained_by_strategy.clear()
-            for strategy in V2EX_SOURCE_STRATEGIES.values():
-                grouped = [item for item in items if item.source_strategy == strategy]
-                if grouped:
-                    retained = min(
-                        len(grouped),
-                        max(
-                            0,
-                            int(
-                                self.candidate_pipeline.enqueue_candidates(
-                                    grouped,
-                                    source_context=strategy,
-                                )
-                            ),
-                        ),
-                    )
-                    enqueued += retained
-                    retained_by_strategy[strategy] = retained
-
-        # Daily source budgets count only candidates retained after global
-        # canonical dedupe and the shared candidate-pool prefilter. HTTP calls,
-        # detail enrichment, and known duplicates remain diagnostics only.
-        for mode in requests_by_mode:
-            strategy = V2EX_SOURCE_STRATEGIES[mode]
-            self._record_run(
-                mode,
-                units=retained_by_strategy.get(strategy, 0),
-                discovered=source_counts.get(strategy, 0),
-                reason=mode_results.get(mode, "empty"),
-                error_code="",
+            fresh = _dedupe_items(unique, seen=seen)
+            self._prefer_unseen(fresh)
+            remaining = sum(allocations[m] > 0 for m in modes[index + 1 :])
+            batch = self._diversify_items(
+                fresh, limit=requested_limit, admitted=admitted, remaining_modes=remaining
             )
+            publish(mode, batch)
+            selected_keys = {_candidate_key(item) for item in batch}
+            deferred.extend(item for item in fresh if _candidate_key(item) not in selected_keys)
 
+        # Only diversity conflicts can be deferred. Reclaim unused shares
+        # round-robin at normal end, rate limit, or cooperative cancellation.
+        if deferred:
+            backfill = self._diversify_items(deferred, limit=requested_limit, admitted=admitted)
+            for mode, strategy in V2EX_SOURCE_STRATEGIES.items():
+                grouped = [item for item in backfill if item.source_strategy == strategy]
+                if grouped:
+                    publish(mode, grouped)
+        if interrupted is not None:
+            raise interrupted
+
+        items = admitted
+        source_counts = Counter(item.source_strategy for item in items)
         if not items and errors:
             reason = "error"
         elif errors:
@@ -525,35 +551,79 @@ class V2EXDiscoveryProducer:
                 result.append(item)
         return result
 
+    def _prefer_unseen(self, items: list[DiscoveredContent]) -> None:
+        """Keep prior hot/latest hits from consuming the first node/feed slots.
+
+        Stable priority only. The pipeline still owns final filtering,
+        provenance, concurrent inserts and budget accounting.
+        """
+
+        if self.candidate_pipeline is None or len(items) < 2:
+            return
+        keys = [_candidate_key(item) for item in items]
+        known: set[str] = set()
+        for lookup in (
+            "get_existing_discovery_candidate_keys",
+            "get_existing_content_cache_item_keys",
+        ):
+            get_keys = getattr(self.database, lookup, None)
+            if callable(get_keys):
+                try:
+                    known.update(get_keys(keys))
+                except Exception:
+                    logger.debug("v2ex: optional novelty lookup failed", exc_info=True)
+        if known:
+            items.sort(key=lambda item: _candidate_key(item) in known)
+
     def _diversify_items(
         self,
         items: list[DiscoveredContent],
         *,
         limit: int,
+        admitted: list[DiscoveredContent],
+        remaining_modes: int = 0,
     ) -> list[DiscoveredContent]:
+        """Reserve scarce group slots for unresolved modes, not the whole batch."""
+
         queues = {
             strategy: [item for item in items if item.source_strategy == strategy]
             for strategy in V2EX_SOURCE_STRATEGIES.values()
         }
-        node_counts: Counter[str] = Counter()
-        author_counts: Counter[str] = Counter()
-        downweighted_count = 0
+
+        def group_ceiling(cap: int, used: int) -> int:
+            # A mode gets its rounded-up fair share of the *remaining*
+            # capacity of each group. For example, two modes competing
+            # for three slots in a node get 2+1, then reclaim any unused.
+            return used + (max(0, cap - used) + remaining_modes) // (1 + remaining_modes)
+
+        def node_key(item: DiscoveredContent) -> str:
+            return str((item.tags or [""])[0] or "").strip().casefold()
+
+        def author_key(item: DiscoveredContent) -> str:
+            return str(item.author_name or "").strip().casefold()
+
         downweighted = {value.casefold() for value in self.node_downweight}
+        prior_nodes = Counter(node_key(item) for item in admitted)
+        prior_authors = Counter(author_key(item) for item in admitted)
+        node_counts = prior_nodes.copy()
+        author_counts = prior_authors.copy()
+        downweighted_count = sum(n for key, n in prior_nodes.items() if key and key in downweighted)
+        downweight_cap = group_ceiling(2, downweighted_count)
         result: list[DiscoveredContent] = []
-        while len(result) < max(0, int(limit)) and any(queues.values()):
+        while len(admitted) + len(result) < max(0, int(limit)) and any(queues.values()):
             accepted_this_round = False
             for strategy in V2EX_SOURCE_STRATEGIES.values():
                 queue = queues[strategy]
                 while queue:
                     item = queue.pop(0)
-                    node = str((item.tags or [""])[0] or "").strip().casefold()
-                    author = str(item.author_name or "").strip().casefold()
+                    node = node_key(item)
+                    author = author_key(item)
                     is_downweighted = bool(node and node in downweighted)
-                    if node and node_counts[node] >= 3:
+                    if node and node_counts[node] >= group_ceiling(3, prior_nodes[node]):
                         continue
-                    if author and author_counts[author] >= 2:
+                    if author and author_counts[author] >= group_ceiling(2, prior_authors[author]):
                         continue
-                    if is_downweighted and downweighted_count >= 2:
+                    if is_downweighted and downweighted_count >= downweight_cap:
                         continue
                     result.append(item)
                     if node:
@@ -564,7 +634,7 @@ class V2EXDiscoveryProducer:
                         downweighted_count += 1
                     accepted_this_round = True
                     break
-                if len(result) >= max(0, int(limit)):
+                if len(admitted) + len(result) >= max(0, int(limit)):
                     break
             if not accepted_this_round:
                 break
@@ -673,8 +743,8 @@ class V2EXDiscoveryProducer:
 
     def _record_run(
         self, mode: str, *, units: int, discovered: int, reason: str, error_code: str
-    ) -> None:
-        self.database.conn.execute(
+    ) -> int:
+        cursor = self.database.conn.execute(
             """
             INSERT INTO v2ex_discovery_runs(mode, units, discovered, reason, error_code)
             VALUES (?, ?, ?, ?, ?)
@@ -682,6 +752,7 @@ class V2EXDiscoveryProducer:
             (mode, max(0, units), max(0, discovered), reason, error_code[:80]),
         )
         self.database.conn.commit()
+        return int(cursor.lastrowid)
 
     def _is_due(self) -> bool:
         if self.min_interval_minutes <= 0:
@@ -966,13 +1037,20 @@ def _page_total(page: V2EXPage | object) -> int:
         return len(_page_rows(page))
 
 
-def _dedupe_items(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
+def _candidate_key(item: DiscoveredContent) -> str:
+    return str(getattr(item, "item_key", "") or "") or (
+        f"v2ex:{getattr(item, 'content_id', '') or getattr(item, 'bvid', '')}"
+    )
+
+
+def _dedupe_items(
+    items: list[DiscoveredContent], *, seen: set[str] | None = None
+) -> list[DiscoveredContent]:
     result: list[DiscoveredContent] = []
-    seen: set[str] = set()
+    if seen is None:
+        seen = set()
     for item in items:
-        key = str(getattr(item, "item_key", "") or "")
-        if not key:
-            key = f"v2ex:{getattr(item, 'content_id', '') or getattr(item, 'bvid', '')}"
+        key = _candidate_key(item)
         if key and key not in seen:
             seen.add(key)
             result.append(item)

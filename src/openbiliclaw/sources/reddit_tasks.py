@@ -599,6 +599,8 @@ class RedditTaskQueue:
             }
             if "claimed_at" not in columns:
                 conn.execute("ALTER TABLE reddit_tasks ADD COLUMN claimed_at TIMESTAMP")
+            if "claim_token" not in columns:
+                conn.execute("ALTER TABLE reddit_tasks ADD COLUMN claim_token TEXT DEFAULT ''")
 
         ensure_schema_once(
             self._db,
@@ -676,7 +678,9 @@ class RedditTaskQueue:
             count += 1
         return count
 
-    def next_pending(self, only_ids: set[str] | None = None) -> dict[str, Any] | None:
+    def next_pending(
+        self, only_ids: set[str] | None = None, *, discovery_lease: bool = False
+    ) -> dict[str, Any] | None:
         stale_before = (datetime.now(UTC) - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
         # Staged results are logically terminal, but remain reclaimable until
         # durable event/state projections and the final status flip succeed.
@@ -700,9 +704,14 @@ class RedditTaskQueue:
                 return None
             task_id = str(row["id"])
             conn.execute(
-                "UPDATE reddit_tasks SET status = 'in_progress', claimed_at = CURRENT_TIMESTAMP "
-                "WHERE id = ?",
-                (task_id,),
+                "UPDATE reddit_tasks SET status = 'in_progress', "
+                "claimed_at = CURRENT_TIMESTAMP, claim_token = ? WHERE id = ?",
+                (
+                    uuid.uuid4().hex
+                    if discovery_lease and row["type"] != "bootstrap_events"
+                    else "",
+                    task_id,
+                ),
             )
             claimed = conn.execute("SELECT * FROM reddit_tasks WHERE id = ?", (task_id,)).fetchone()
             conn.commit()
@@ -786,6 +795,23 @@ class RedditTaskQueue:
         ).fetchone()
         return dict(row) if row else None
 
+    def finish_discovery_claim(
+        self, task_id: str, claim_token: str, status: str, result: dict[str, Any]
+    ) -> bool:
+        """Commit a read-only discovery receipt atomically under its claim token."""
+        from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
+
+        mutated, _ = mutate_unstaged_result(
+            self._db,
+            table="reddit_tasks",
+            task_id=task_id,
+            mutate=lambda _current: result,
+            terminal_status="failed" if status == "failed" else "completed",
+            expected_claim_token=claim_token,
+            finish_staged=True,
+        )
+        return mutated
+
     def merge_result(
         self,
         task_id: str,
@@ -794,6 +820,7 @@ class RedditTaskQueue:
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
         complete: bool = False,
+        expected_claim_token: str | None = None,
     ) -> list[dict[str, Any]]:
         from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
 
@@ -815,6 +842,7 @@ class RedditTaskQueue:
             task_id=task_id,
             mutate=mutate,
             terminal_status="completed" if complete else None,
+            expected_claim_token=expected_claim_token,
         )
         return added if mutated else []
 
@@ -826,6 +854,7 @@ class RedditTaskQueue:
         items: list[dict[str, Any]] | None = None,
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> dict[str, Any]:
         """Stage the immutable canonical result before downstream projection."""
         from openbiliclaw.sources.task_result_protocol import stage_terminal_result
@@ -844,14 +873,22 @@ class RedditTaskQueue:
             table="reddit_tasks",
             task_id=task_id,
             terminal_status=terminal_status,
+            expected_claim_token=expected_claim_token,
             merge=merge,
         )
 
-    def complete_staged_result(self, task_id: str) -> bool:
+    def complete_staged_result(
+        self, task_id: str, *, expected_claim_token: str | None = None
+    ) -> bool:
         """Mark a staged canonical result complete without replacing it."""
         from openbiliclaw.sources.task_result_protocol import complete_staged_result
 
-        return complete_staged_result(self._db, table="reddit_tasks", task_id=task_id)
+        return complete_staged_result(
+            self._db,
+            table="reddit_tasks",
+            task_id=task_id,
+            expected_claim_token=expected_claim_token,
+        )
 
     def fail(
         self,
@@ -859,6 +896,7 @@ class RedditTaskQueue:
         *,
         error: str = "",
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> bool:
         result_payload: dict[str, Any] = {"error": error}
         if debug is not None:
@@ -871,6 +909,7 @@ class RedditTaskQueue:
             task_id=task_id,
             mutate=lambda _current: result_payload,
             terminal_status="failed",
+            expected_claim_token=expected_claim_token,
         )
         return mutated
 
@@ -986,6 +1025,55 @@ def build_reddit_command(
     raise ValueError(f"unsupported reddit discovery mode: {mode}")
 
 
+class RedditCommandError(RuntimeError):
+    """A classified command failure, safe to expose without the command output."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(f"Reddit command failed ({code})")
+
+
+def _rdt_search_items(completed: subprocess.CompletedProcess[str]) -> list[dict[str, Any]]:
+    """Decode one listing, not an upstream error disguised as zero search hits."""
+    for output in (completed.stdout, completed.stderr if completed.returncode else None):
+        if not output:
+            continue
+        raw = output.strip()
+        try:
+            data, end = json.JSONDecoder().raw_decode(raw)
+        except ValueError:
+            continue
+        error = data.get("error") if isinstance(data, dict) else None
+        if isinstance(error, dict):
+            reason = {
+                "not_authenticated": "login_required",
+                "forbidden": "access_blocked",
+                "rate_limited": "rate_limited",
+                "api_error": "upstream_unavailable",
+            }.get(str(error.get("code")), "unavailable")
+            raise RedditCommandError(reason)
+        if completed.returncode:
+            continue
+        # rdt sometimes prints this pagination hint even in JSON mode.
+        tail = raw[end:].strip()
+        if tail and not tail.startswith("▸ More: rdt search "):
+            raise RedditCommandError("invalid_response")
+        if isinstance(data, dict) and data.get("ok") is False:
+            raise RedditCommandError("unavailable")
+        items = _extract_item_dicts(data)
+        if items:
+            return items
+        # Only a recognized listing can establish an empty batch.
+        while isinstance(data, dict) and "data" in data:
+            data = data["data"]
+        if data == [] or (
+            isinstance(data, dict)
+            and any(data.get(k) == [] for k in ("children", "items", "results", "posts"))
+        ):
+            return []
+    raise RedditCommandError("unavailable" if completed.returncode else "invalid_response")
+
+
 def run_reddit_command(
     args: list[str],
     *,
@@ -995,6 +1083,8 @@ def run_reddit_command(
     """Execute one Reddit command and parse its structured output."""
 
     completed = (runner or _subprocess_run)(args, timeout=timeout)
+    if args[:2] == ["rdt", "search"] and "--json" in args:
+        return _rdt_search_items(completed)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(detail or f"Reddit command failed: exit {completed.returncode}")
