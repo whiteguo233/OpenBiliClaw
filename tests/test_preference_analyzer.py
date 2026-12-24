@@ -2329,3 +2329,201 @@ async def test_sqlite_preference_prompt_does_not_misdate_source_time(tmp_path) -
         assert db.query_events() == rows
     finally:
         db.close()
+
+class MarkerDispatchStructuredService:
+    """Return deterministic interests for whichever event titles are present."""
+
+    def __init__(self, marker_interests: dict[str, tuple[str, float]]) -> None:
+        self._marker_interests = marker_interests
+        self.calls: list[str] = []
+
+    async def complete_structured_task(
+        self,
+        *,
+        system_instruction: str,
+        user_input: str,
+        history: list[dict[str, str]] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 4096,
+        caller: str = "",
+        inject_core_memory: bool = True,
+    ) -> LLMResponse:
+        del system_instruction, history, temperature, max_tokens, caller, inject_core_memory
+        self.calls.append(user_input)
+        weights: dict[str, float] = {}
+        for marker, (name, weight) in self._marker_interests.items():
+            if marker in user_input:
+                weights[name] = max(weights.get(name, 0.0), weight)
+        payload = {
+            "interests": [
+                {"name": name, "category": "topic", "weight": weight, "source": "follow"}
+                for name, weight in weights.items()
+            ]
+        }
+        return LLMResponse(
+            content=json.dumps(payload, ensure_ascii=False),
+            provider="openai",
+        )
+
+
+def _daily_follow_event(title: str, *, mtime: int | None = None) -> dict[str, object]:
+    metadata: dict[str, object] = {"source": "account_sync", "signal_strength": 0.6}
+    if mtime is not None:
+        metadata["mtime"] = mtime
+        metadata["timestamp"] = mtime
+    return {"event_type": "follow", "title": title, "metadata": metadata}
+
+
+@pytest.mark.asyncio
+async def test_daily_historical_only_follow_batch_archives_as_background() -> None:
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=900)).timestamp())
+    service = MarkerDispatchStructuredService({"old follow marker": ("OldFollow", 0.95)})
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[_daily_follow_event("old follow marker", mtime=old_mtime)],
+        existing_preference={},
+    )
+
+    assert result["interests"] == []
+    assert [row["name"] for row in result["archived_interests"]] == ["OldFollow"]
+    archived = result["archived_interests"][0]
+    assert archived["weight"] == 0
+    assert archived["first_seen"] == ""
+    assert archived["last_seen"] == ""
+    assert "last_decay_at" not in archived
+
+
+@pytest.mark.asyncio
+async def test_daily_mixed_import_batch_keeps_recent_follow_and_active_signal_live() -> None:
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=900)).timestamp())
+    recent_mtime = int((now - timedelta(days=2)).timestamp())
+    recent_view = int((now - timedelta(hours=2)).timestamp())
+    service = MarkerDispatchStructuredService(
+        {
+            "old follow marker": ("OldOnly", 0.99),
+            "old active marker": ("Woodworking", 0.95),
+            "undated follow marker": ("Undated", 0.8),
+            "recent follow marker": ("NewFollow", 0.7),
+            "recent active marker": ("Woodworking", 0.8),
+        }
+    )
+    events = [
+        _daily_follow_event("old follow marker", mtime=old_mtime),
+        _daily_follow_event("old active marker", mtime=old_mtime),
+        _daily_follow_event("undated follow marker"),
+        _daily_follow_event("recent follow marker", mtime=recent_mtime),
+        {
+            "event_type": "view",
+            "title": "recent active marker",
+            "metadata": {
+                "timestamp": recent_view,
+                "source_platform": "bilibili",
+            },
+        },
+    ]
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=events,
+        existing_preference={},
+    )
+
+    active = {row["name"]: row for row in result["interests"]}
+    archived = {row["name"]: row for row in result["archived_interests"]}
+    assert set(active) == {"NewFollow", "Woodworking"}
+    assert active["NewFollow"]["weight"] == pytest.approx(0.7)
+    assert active["Woodworking"]["weight"] == pytest.approx(0.8)
+    assert active["NewFollow"]["last_seen"]
+    assert active["Woodworking"]["last_seen"]
+    assert set(archived) == {"OldOnly", "Undated"}
+    assert all(row["weight"] == 0 for row in archived.values())
+    assert all(row["last_seen"] == "" for row in archived.values())
+    # The mixed batch must not be presented to a single prompt as if the
+    # historical follows and the live behavior were the same evidence window.
+    assert len(service.calls) >= 2
+
+
+@pytest.mark.asyncio
+async def test_daily_resync_of_historical_follow_does_not_reset_evidence_clock() -> None:
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=1200)).timestamp())
+    existing = {
+        "interests": [],
+        "archived_interests": [
+            {
+                "name": "OldFollow",
+                "category": "其他",
+                "weight": 0,
+                "first_seen": "",
+                "last_seen": "",
+                "source": "old follow",
+            }
+        ],
+    }
+    service = MarkerDispatchStructuredService({"old follow marker": ("OldFollow", 0.99)})
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[_daily_follow_event("old follow marker", mtime=old_mtime)],
+        existing_preference=existing,
+    )
+
+    assert result["interests"] == []
+    assert result["archived_interests"] == existing["archived_interests"]
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_undated_account_sync_record_becomes_background() -> None:
+    service = MarkerDispatchStructuredService({"undated follow marker": ("Undated", 0.9)})
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[_daily_follow_event("undated follow marker")],
+        existing_preference={},
+    )
+
+    assert result["interests"] == []
+    assert [row["name"] for row in result["archived_interests"]] == ["Undated"]
+    assert result["archived_interests"][0]["weight"] == 0
+    assert result["archived_interests"][0]["last_seen"] == ""
+
+
+@pytest.mark.asyncio
+async def test_daily_historical_batch_preserves_fixed_live_interest_and_clocks() -> None:
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=1000)).timestamp())
+    fixed_interest = {
+        "name": "PinnedInterest",
+        "category": "其他",
+        "weight": 0.95,
+        "first_seen": "2020-01-01T00:00:00+00:00",
+        "last_seen": "2026-06-01T00:00:00+00:00",
+        "last_decay_at": (now + timedelta(days=1)).isoformat(),
+        "source": "user",
+    }
+    existing = {"interests": [dict(fixed_interest)], "archived_interests": []}
+    service = MarkerDispatchStructuredService(
+        {
+            "old follow marker": ("PinnedInterest", 0.99),
+            "other old marker": ("OldOnly", 0.9),
+        }
+    )
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[
+            _daily_follow_event("old follow marker", mtime=old_mtime),
+            _daily_follow_event("other old marker", mtime=old_mtime),
+        ],
+        existing_preference=existing,
+    )
+
+    assert result["interests"] == [fixed_interest]
+    assert [row["name"] for row in result["archived_interests"]] == ["OldOnly"]
+    assert result["archived_interests"][0]["weight"] == 0

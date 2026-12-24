@@ -148,7 +148,9 @@ def event_source_time(
     ) or parse_event_timestamp(dict(event), not_after=not_after)
 
 
-_INIT_RECENT_EVIDENCE_WINDOW = timedelta(days=90)
+INIT_RECENT_EVIDENCE_WINDOW = timedelta(days=90)
+# Backward-compatible private alias for older imports.
+_INIT_RECENT_EVIDENCE_WINDOW = INIT_RECENT_EVIDENCE_WINDOW
 
 
 def recent_init_evidence_time(event: Mapping[str, Any], reference: datetime) -> datetime | None:
@@ -165,7 +167,7 @@ def recent_init_evidence_time(event: Mapping[str, Any], reference: datetime) -> 
     ):
         return None
     when = event_source_time(event)
-    if when is None or not reference - _INIT_RECENT_EVIDENCE_WINDOW <= when <= reference:
+    if when is None or not reference - INIT_RECENT_EVIDENCE_WINDOW <= when <= reference:
         return None
     return when.astimezone(UTC)
 
