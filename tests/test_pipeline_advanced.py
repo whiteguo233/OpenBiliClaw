@@ -1313,7 +1313,7 @@ async def test_update_interest_with_empty_signals_returns_unchanged(tmp_path: Pa
 
 @pytest.mark.asyncio
 async def test_update_interest_handles_analyzer_exception(tmp_path: Path) -> None:
-    """_update_interest should swallow PreferenceAnalyzer exceptions."""
+    """_update_interest propagates PreferenceAnalyzer errors so pipeline restores signals."""
     from openbiliclaw.soul.layer_updaters import _update_interest
 
     memory = MemoryManager(Path(tmp_path))
@@ -1321,14 +1321,14 @@ async def test_update_interest_handles_analyzer_exception(tmp_path: Path) -> Non
     raising_svc = _RaisingFakeService()
     profile = OnionProfile()
 
-    result = await _update_interest(
-        signals=[{"payload": {"event_type": "view", "title": "崩坏"}}],
-        profile=profile,
-        memory=memory,
-        preference_analyzer=PreferenceAnalyzer(registry=raising_svc),
-        profile_builder=ProfileBuilder(registry=raising_svc),
-    )
-    assert result.changed is False
+    with pytest.raises(RuntimeError, match="LLM intentionally broken for test"):
+        await _update_interest(
+            signals=[{"payload": {"event_type": "view", "title": "崩坏"}}],
+            profile=profile,
+            memory=memory,
+            preference_analyzer=PreferenceAnalyzer(registry=raising_svc),
+            profile_builder=ProfileBuilder(registry=raising_svc),
+        )
 
 
 @pytest.mark.asyncio
@@ -1356,7 +1356,7 @@ async def test_update_role_with_empty_evidence_returns_unchanged(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_update_role_handles_llm_exception(tmp_path: Path) -> None:
-    """_update_role should catch LLM exceptions and return changed=False."""
+    """_update_role should propagate LLM exceptions so pipeline restores signals."""
     from openbiliclaw.soul.layer_updaters import _update_role
 
     memory = MemoryManager(Path(tmp_path))
@@ -1364,15 +1364,14 @@ async def test_update_role_handles_llm_exception(tmp_path: Path) -> None:
     raising = _RaisingFakeService()
     profile = OnionProfile()
 
-    result = await _update_role(
-        signals=[{"payload": {"event_type": "view", "title": "崩"}}],
-        profile=profile,
-        memory=memory,
-        preference_analyzer=PreferenceAnalyzer(registry=raising),
-        profile_builder=ProfileBuilder(registry=raising),
-    )
-    assert result.changed is False
-    assert result.signals_consumed == 1
+    with pytest.raises(RuntimeError, match="LLM intentionally broken for test"):
+        await _update_role(
+            signals=[{"payload": {"event_type": "view", "title": "崩"}}],
+            profile=profile,
+            memory=memory,
+            preference_analyzer=PreferenceAnalyzer(registry=raising),
+            profile_builder=ProfileBuilder(registry=raising),
+        )
 
 
 @pytest.mark.asyncio
@@ -3912,7 +3911,7 @@ async def test_pipeline_feedback_batch_consumes_held_replay(
         held_updates=[HeldUpdate(held_id="h1", topic="桌游", kind="upgrade", value=0.7).to_dict()],
     )
     manager.resolve(confusion_id, resolution="real_interest")
-    assert manager.get(confusion_id).held_updates[0].state == "replaying"
+    assert manager.get(confusion_id).held_updates[0].state == "held"
 
     await engine.pipeline.ingest(signal_from_feedback("dislike", "标题党视频", "太浅了"))
     await engine.wait_for_pending_edits()

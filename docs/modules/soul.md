@@ -1,5 +1,17 @@
 # 灵魂引擎
 
+## 认知管线一致性、并发安全与持久化可靠性加固（审计修复）
+
+| 修复项 | 行为与契约 |
+| --- | --- |
+| 结算队列满载守卫 | `DialogueSettlementQueue.submit()` 将 `max_depth` 非 completion 丢弃检查提前到序列号分配及 `AnchorAdmissionRegistry.reserve()` / `snapshot()` 之前，避免毒化逻辑队头与泄漏引用计数。 |
+| 猜测兴趣转正双写同步 | `ProfileUpdatePipeline._run_speculator_tick()` 在 `await tick(...)` 完成后进入 `_ingest_lock` 重新加载最新 `preference.json` 与 `soul.json`，通过 `merge_confirmed_interest_into_preference()` 与 `merge_confirmed_interest()` 同步双写，避免并发覆盖与下轮 `populate_from_flat_preference()` 抹除已转正兴趣。 |
+| 事件与反馈防丢失 | `_update_interest()` / `_update_role()` 不再吞掉 LLM/解析异常返回 `changed=False`；`ProfileUpdatePipeline._update_layer()` 在 `Exception` 与 `BaseException`（含 `asyncio.CancelledError`）路径均将已 `drain()` 信号放回缓冲，且任一画像字段变化即落盘 `soul.json`。 |
+| 偏好合并、平台占比与生命周期 | `PreferenceAnalyzer.merge_preferences()` 不再用 `_normalize_preference()` 预填的空串 / `0.5` 覆盖历史 `style` / `context` / `exploration_openness`，并跨分块并集合并 `speculative_interests`；`compute_source_platform_mix()` 与 `_is_explicit_negative_feedback()` 兼容顶层 `source_platform` 列与 JSON 字符串 `metadata`；`SoulEngine._deserialize_event()` 保留自然语言字符串 `context`；`_decay_interests()` 保护 `state="archived"` 且 `_normalize_interest()` 保留全部生命周期字段；`interest_tag_from_dict()` 正确解析 `first_seen` / `last_seen`；`ProfileConsolidator.run_if_due()` 在静态摘要未变时仍执行时间驱动的 `scan_lifecycle()`。 |
+| 洞察 `user_verdict` 闭环 | `apply_feedback_object()` 将 `user_verdict` 纳入变更检测；`_sync_insight_to_soul_snapshot()` 同步 `user_verdict` 至 `soul.json`；`InsightAnalyzer._same_semantic_state()` 允许未裁决近义改写假说归并至已有 `rejected` / `confirmed` 条目并锁定原裁决；`CognitionCycle._run_insight()` 在 `await` 后重读最新洞察避免覆盖并发裁决。 |
+| 重建锁、Speculator 冷却与 Confusion 回放 | `run_pending_rebuild_if_due()` 用 `try/finally` 保证取消或异常后重置 `_rebuild_running`；`InterestSpeculator` / `AvoidanceSpeculator` 在生成完成（含 0 候选通过质量门）后原子持久化 `last_generation_at`；`apply_confusion_freeze()` 接入 `_update_interest()`、`analyze_events()` 与旧反馈批；`ConfusionManager.resolve("real_interest")` 不再提前写 `replay_submitted_at`，改由 `begin_replay()` 在真正提交回放时落盘，`replay_held_updates()` 落盘后同步 `soul.json`。 |
+| 原子写入、历史上限、锁粒度与词表分桶 | `profile_renderer.py`、`consolidator.py`、`cognition_cycle.py`、`pipeline.py`、`engine.py` 统一改用 `memory.json_state` 唯一临时文件原子替换；`awareness.json`（≤500）、`insight.json`（≤300 保留已裁决）、`cognition_updates.json`（≤200，统一头插最新在前）与 `insight_candidates.json`（≤300）均设上限；`SocraticDialogue` 限制内存历史（单会话 ≤200 条、agent 会话缓存 ≤64 LRU）且 `respond_stream()` / `stream_agent_reply()` 不再跨 `yield` 持有 `_respond_lock`；`taxonomy._vocab_vectors` 按 `(model, dim)` 分桶缓存。 |
+
 ## 免费模型初始画像完整性（2026-11-11，待发布）
 
 | 已实现功能 | 公共接口与行为 |

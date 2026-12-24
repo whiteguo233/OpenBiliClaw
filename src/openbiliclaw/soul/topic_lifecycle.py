@@ -114,6 +114,13 @@ def _parse_dt(value: object) -> datetime | None:
         return None
 
 
+def _safe_delta(current: datetime, reference: datetime) -> timedelta:
+    """Compute ``current - reference`` safely even when tzinfo awareness differs."""
+    if (current.tzinfo is None) != (reference.tzinfo is None):
+        return current.replace(tzinfo=None) - reference.replace(tzinfo=None)
+    return current - reference
+
+
 def _coerce_float(value: object, default: float = 0.0) -> float:
     try:
         return float(value)  # type: ignore[arg-type]
@@ -206,7 +213,7 @@ def apply_evidence(
             reason = "evidence revived dormant topic"
         elif prev_state == TRIAL:
             first_seen = _parse_dt(old.get("first_seen")) or _parse_dt(item.get("first_seen"))
-            sustained = first_seen is not None and current - first_seen >= timedelta(
+            sustained = first_seen is not None and _safe_delta(current, first_seen) >= timedelta(
                 days=_TRIAL_DURATION_DAYS
             )
             if count >= _TRIAL_EVIDENCE_THRESHOLD:
@@ -267,13 +274,15 @@ def scan_lifecycle(
         name = str(item.get("name", "")).strip()
         state = get_state(item)
         ref = _silence_reference(item)
-        silent_days = (current - ref).total_seconds() / 86400.0 if ref is not None else None
+        silent_days = (
+            _safe_delta(current, ref).total_seconds() / 86400.0 if ref is not None else None
+        )
 
         if state == TRIAL:
             first_seen = _parse_dt(item.get("first_seen"))
             if (
                 first_seen is not None
-                and current - first_seen >= timedelta(days=_TRIAL_DURATION_DAYS)
+                and _safe_delta(current, first_seen) >= timedelta(days=_TRIAL_DURATION_DAYS)
                 and _evidence_count(item) >= 1
             ):
                 item["state"] = ACTIVE

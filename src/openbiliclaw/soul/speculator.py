@@ -909,13 +909,18 @@ class InterestSpeculator:
         profile: OnionProfile,
         *,
         feedback_history: object | None,
+        generated_at: str = "",
     ) -> list[SpeculativeInterest]:
-        if not candidates:
+        if not candidates and not generated_at:
             return []
         generated: list[SpeculativeInterest] = []
 
         def _mutate(state: SpeculativeState) -> None:
             nonlocal generated
+            if generated_at:
+                state.last_generation_at = generated_at
+            if not candidates:
+                return
             near_slots, challenge_slots = _available_probe_slots(
                 state.active,
                 near_limit=self._max_active,
@@ -992,6 +997,7 @@ class InterestSpeculator:
         # 3. Generate new speculations if interval elapsed and caps not reached
         if self._should_generate(state, now, profile):
             pre_active_domains = {s.domain for s in state.active if s.status == "active"}
+            prev_last_generation_at = state.last_generation_at
             snapshot = await self._generate(
                 profile,
                 state,
@@ -1003,6 +1009,11 @@ class InterestSpeculator:
                 for s in snapshot.active
                 if s.status == "active" and s.domain not in pre_active_domains
             ]
+            generated_at = (
+                snapshot.last_generation_at
+                if snapshot.last_generation_at != prev_last_generation_at
+                else ""
+            )
             latest_feedback = self._latest_feedback_history(
                 feedback_history=feedback_history,
                 feedback_history_loader=feedback_history_loader,
@@ -1011,6 +1022,7 @@ class InterestSpeculator:
                 candidates,
                 profile,
                 feedback_history=latest_feedback,
+                generated_at=generated_at,
             )
 
         if result.promoted:

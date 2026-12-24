@@ -9,7 +9,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -731,6 +730,21 @@ class SoulEngine:
         # Ledger write point D5 #7: full-preference (re)build from raw events —
         # the init bootstrap and any full-events re-analysis both land here.
         existing_preference = dict(preference_layer.data)
+        try:
+            frozen_topics = self._confusion_manager.frozen_topics()
+        except Exception:
+            frozen_topics = set()
+        if frozen_topics:
+            updated_preference, held_updates = apply_confusion_freeze(
+                before=existing_preference,
+                after=updated_preference,
+                frozen_topics=frozen_topics,
+            )
+            if held_updates:
+                try:
+                    self._confusion_manager.record_held_updates(held_updates)
+                except Exception:
+                    logger.debug("Failed to record held confusion updates", exc_info=True)
         # Topic-lifecycle (Phase 4): carry lifecycle metadata forward and count
         # this analysis as evidence (new topics enter trial; sustained/dormant
         # topics transition). Best-effort — never breaks the analysis path.
@@ -1316,6 +1330,7 @@ class SoulEngine:
                 continue
             previous_validated = item.validated
             previous_confidence = item.confidence
+            previous_verdict = item.user_verdict
             if signal in {"confirm", "like", "support"}:
                 item.validated = True
                 item.confidence = min(1.0, round(max(item.confidence, 0.75), 4))
@@ -1327,11 +1342,16 @@ class SoulEngine:
                 # a later insight pass must not talk it back up (see
                 # InsightAnalyzer._merge_confidence).
                 item.user_verdict = "rejected"
-            changed = item.validated != previous_validated or item.confidence != previous_confidence
+            changed = (
+                item.validated != previous_validated
+                or item.confidence != previous_confidence
+                or item.user_verdict != previous_verdict
+            )
             result["matched"] = True
             result["hypothesis"] = item.hypothesis
             result["validated"] = item.validated
             result["confidence"] = item.confidence
+            result["user_verdict"] = item.user_verdict
             break
         if result["matched"] and changed:
             self._save_insights(hypotheses)
@@ -1345,6 +1365,7 @@ class SoulEngine:
                 target_normalized=target,
                 validated=bool(result["validated"]),
                 confidence=float(result["confidence"]),
+                user_verdict=str(result.get("user_verdict", "")),
             )
         return result
 
@@ -2386,6 +2407,7 @@ class SoulEngine:
         target_normalized: str,
         validated: bool,
         confidence: float,
+        user_verdict: str | None = None,
     ) -> None:
         """Mirror an insight calibration onto the soul layer's active_insights.
 
@@ -2406,6 +2428,8 @@ class SoulEngine:
             if self._normalize_text(insight.hypothesis) == target_normalized:
                 insight.validated = validated
                 insight.confidence = confidence
+                if user_verdict is not None:
+                    insight.user_verdict = user_verdict
                 changed = True
         if not changed:
             return
@@ -2416,6 +2440,24 @@ class SoulEngine:
             self._memory.sync_profile_files(profile)
         except Exception:
             logger.debug("sync_profile_files after insight feedback failed", exc_info=True)
+
+    def _sync_preference_to_soul_snapshot(self, preference_data: dict[str, Any]) -> None:
+        """Mirror an updated flat preference snapshot into ``soul.json``."""
+        soul_layer = self._memory.get_layer("soul")
+        if not soul_layer.data:
+            return
+        try:
+            profile = OnionProfile.from_dict(soul_layer.data)
+            profile.populate_from_flat_preference(preference_data)
+            cs = preference_data.get("cognitive_style")
+            if isinstance(cs, list):
+                profile.surface.cognitive_style = [str(s) for s in cs if s]
+            soul_layer.data.clear()
+            soul_layer.data.update(profile.to_dict())
+            soul_layer.save()
+            self._memory.sync_profile_files(profile)
+        except Exception:
+            logger.debug("Failed to sync preference snapshot into soul.json", exc_info=True)
 
     async def learn_from_dialogue(
         self,
@@ -2858,7 +2900,10 @@ class SoulEngine:
                         active_insights=self._rebuild_active_insights(),
                     )
                     profile = OnionProfile.from_legacy(legacy_profile)
-                    profile.populate_from_flat_preference(updated_preference)
+                    latest_preference = (
+                        dict(self._memory.get_layer("preference").data) or updated_preference
+                    )
+                    profile.populate_from_flat_preference(latest_preference)
                     soul_layer = self._memory.get_layer("soul")
                     soul_layer.data.clear()
                     soul_layer.data.update(profile.to_dict())
@@ -2868,6 +2913,9 @@ class SoulEngine:
                 profile_rebuilt = True
             except Exception:
                 logger.exception("Failed to rebuild soul profile after dialogue learning.")
+
+        if not profile_rebuilt:
+            self._sync_preference_to_soul_snapshot(updated_preference)
 
         self._record_cognition_updates(
             existing_preference=existing_preference,
@@ -3494,6 +3542,21 @@ class SoulEngine:
             if str(item).strip()
         }
         newly_added_dislikes = sorted(new_disliked - old_disliked)
+        try:
+            frozen_topics = self._confusion_manager.frozen_topics()
+        except Exception:
+            frozen_topics = set()
+        if frozen_topics:
+            updated_preference, held_updates = apply_confusion_freeze(
+                before=existing_preference,
+                after=updated_preference,
+                frozen_topics=frozen_topics,
+            )
+            if held_updates:
+                try:
+                    self._confusion_manager.record_held_updates(held_updates)
+                except Exception:
+                    logger.debug("Failed to record held confusion updates", exc_info=True)
         # Topic-lifecycle (Phase 4): evidence overlay + dislike archive.
         self._apply_topic_lifecycle_evidence(existing_preference, updated_preference)
         if newly_added_dislikes:
@@ -3520,6 +3583,8 @@ class SoulEngine:
             source_refs=feedback_refs,
             feedback_count=feedback_count,
         )
+        if not profile_rebuilt:
+            self._sync_preference_to_soul_snapshot(updated_preference)
 
         if newly_added_dislikes:
             self._schedule_dislike_purge(
@@ -3957,9 +4022,11 @@ class SoulEngine:
             logger.warning("init cognition drafts were not persisted", exc_info=True)
 
     def _save_awareness_notes(self, notes: list[AwarenessNote]) -> None:
+        max_notes = 500
+        bounded = notes[-max_notes:] if len(notes) > max_notes else notes
         layer = self._memory.get_layer("awareness")
         layer.data.clear()
-        layer.data.update({"notes": [awareness_note_to_dict(item) for item in notes]})
+        layer.data.update({"notes": [awareness_note_to_dict(item) for item in bounded]})
         layer.save()
 
     def _load_insights(self) -> list[InsightHypothesis]:
@@ -3972,6 +4039,20 @@ class SoulEngine:
         # Exact same-state duplicates and same-state near-duplicates collapse;
         # confirmed/rejected/unjudged variants remain separate.
         insights = InsightAnalyzer.dedupe_hypotheses(insights)
+        max_insights = 300
+        if len(insights) > max_insights:
+            judged_count = sum(1 for item in insights if item.user_verdict)
+            if judged_count >= max_insights:
+                insights = [item for item in insights if item.user_verdict][-max_insights:]
+            else:
+                budget_unjudged = max_insights - judged_count
+                unjudged_indices = [i for i, item in enumerate(insights) if not item.user_verdict]
+                keep_unjudged = set(unjudged_indices[-budget_unjudged:])
+                insights = [
+                    item
+                    for i, item in enumerate(insights)
+                    if item.user_verdict or i in keep_unjudged
+                ]
         layer = self._memory.get_layer("insight")
         layer.data.clear()
         layer.data.update({"hypotheses": [insight_hypothesis_to_dict(item) for item in insights]})
@@ -4048,36 +4129,27 @@ class SoulEngine:
         if path is None or not path.exists():
             return {}
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+            from openbiliclaw.memory.json_state import read_json_state
+
+            return read_json_state(
+                path,
+                default_factory=dict,
+                normalize=lambda raw: dict(raw) if isinstance(raw, dict) else {},
+            )
+        except OSError:
             return {}
-        return data if isinstance(data, dict) else {}
 
     def _save_rebuild_state(self, state: dict[str, Any]) -> None:
         path = self._rebuild_state_path()
         if path is None:
             return
-        tmp_path = path.with_name(f"{path.name}.tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            tmp_path.replace(path)
+            from openbiliclaw.memory.json_state import write_json_atomic
+
+            write_json_atomic(path, state)
         except (OSError, TypeError, ValueError):
             logger.warning("Failed to save rebuild pending state", exc_info=True)
             raise
-        finally:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning(
-                    "Failed to clean rebuild pending temp file: %s",
-                    tmp_path,
-                    exc_info=True,
-                )
 
     async def _mark_rebuild_pending(self, trigger_refs: list[str]) -> None:
         """Set/refresh the pending marker (confirm & reject single point, inv 4).
@@ -4183,40 +4255,48 @@ class SoulEngine:
 
         # The long LLM build runs WITHOUT the lock so a concurrent confirm/reject
         # can re-mark pending (reconciled below via compare-and-swap on set_at).
+        # The outer try/finally guarantees ``_rebuild_running`` is always reset
+        # even if the task is cancelled mid-build (``asyncio.CancelledError``).
         try:
-            outcome = await self._execute_pending_rebuild(trigger_refs)
-        except Exception:
-            logger.exception("pending rebuild dispatch failed")
-            outcome = "error"
+            try:
+                outcome = await self._execute_pending_rebuild(trigger_refs)
+            except Exception:
+                logger.exception("pending rebuild dispatch failed")
+                outcome = "error"
 
-        async with self._rebuild_pending_lock:
-            self._rebuild_running = False
-            state = self._load_rebuild_state()
-            pending = state.get("pending")
-            if not isinstance(pending, dict) or str(pending.get("set_at", "")) != started_set_at:
-                # A newer confirm/reject reopened the marker mid-build — leave it.
-                return {"ran": True, "outcome": outcome, "superseded": True}
-            if outcome == "accept":
-                state["pending"] = None
-            elif outcome == "refusal":
-                state["pending"] = None
-                state["last_gate_refusal"] = {
-                    "at": current.isoformat(),
-                    "trigger_refs": trigger_refs,
-                }
-            else:  # error
-                retry_count += 1
-                if retry_count >= _REBUILD_MAX_RETRIES:
-                    logger.warning(
-                        "pending rebuild exceeded retry budget (%d); clearing marker",
-                        _REBUILD_MAX_RETRIES,
-                    )
+            async with self._rebuild_pending_lock:
+                self._rebuild_running = False
+                state = self._load_rebuild_state()
+                pending = state.get("pending")
+                if (
+                    not isinstance(pending, dict)
+                    or str(pending.get("set_at", "")) != started_set_at
+                ):
+                    # A newer confirm/reject reopened the marker mid-build — leave it.
+                    return {"ran": True, "outcome": outcome, "superseded": True}
+                if outcome == "accept":
                     state["pending"] = None
-                else:
-                    pending["retry_count"] = retry_count
-                    state["pending"] = pending
-            self._save_rebuild_state(state)
-            return {"ran": True, "outcome": outcome, "retry_count": retry_count}
+                elif outcome == "refusal":
+                    state["pending"] = None
+                    state["last_gate_refusal"] = {
+                        "at": current.isoformat(),
+                        "trigger_refs": trigger_refs,
+                    }
+                else:  # error
+                    retry_count += 1
+                    if retry_count >= _REBUILD_MAX_RETRIES:
+                        logger.warning(
+                            "pending rebuild exceeded retry budget (%d); clearing marker",
+                            _REBUILD_MAX_RETRIES,
+                        )
+                        state["pending"] = None
+                    else:
+                        pending["retry_count"] = retry_count
+                        state["pending"] = pending
+                self._save_rebuild_state(state)
+                return {"ran": True, "outcome": outcome, "retry_count": retry_count}
+        finally:
+            self._rebuild_running = False
 
     async def _execute_pending_rebuild(self, trigger_refs: list[str]) -> str:
         """Gate + run one confirmed-hypotheses rebuild. Returns the outcome tag.
@@ -4268,7 +4348,8 @@ class SoulEngine:
                     active_insights=self._rebuild_active_insights(),
                 )
                 profile = OnionProfile.from_legacy(legacy_profile)
-                profile.populate_from_flat_preference(preference)
+                latest_preference = dict(self._memory.get_layer("preference").data) or preference
+                profile.populate_from_flat_preference(latest_preference)
                 soul_layer = self._memory.get_layer("soul")
                 soul_layer.data.clear()
                 soul_layer.data.update(profile.to_dict())
@@ -5194,7 +5275,7 @@ class SoulEngine:
         events: list[dict[str, object]] = []
         for confusion in pending:
             for held in confusion.held_updates:
-                if held.state != "replaying":
+                if held.state not in {"held", "replaying"}:
                     continue
                 events.append(
                     {
@@ -5211,6 +5292,10 @@ class SoulEngine:
                 )
         if not events:
             return {"replayed": 0, "confusions": 0}
+        # Stamp replaying + replay_submitted_at ONLY right before submitting
+        # execution, so a restart prior to replay never discards held updates.
+        for confusion in pending:
+            self._confusion_manager.begin_replay(confusion.id)
         preference_layer = self._memory.get_layer("preference")
         existing_preference = dict(preference_layer.data)
         updated_preference = await self._preference_analyzer.analyze_events(
@@ -5244,6 +5329,7 @@ class SoulEngine:
             preference_layer.data.update(updated_preference)
             preference_layer.save()
             _entry.after = dict(updated_preference)
+        self._sync_preference_to_soul_snapshot(updated_preference)
         for confusion in pending:
             self._confusion_manager.mark_replay_applied(confusion.id)
         return {"replayed": len(events), "confusions": len(pending)}
@@ -5548,7 +5634,8 @@ class SoulEngine:
         if not new_updates:
             return
         updates = self._memory.load_cognition_updates()
-        updates.extend(new_updates)
+        # Prepend newest-first to match all other cognition update writers.
+        updates = [*new_updates, *updates]
         self._memory.save_cognition_updates(updates)
 
     def _build_cognition_updates(
@@ -5707,14 +5794,25 @@ class SoulEngine:
     @staticmethod
     def _deserialize_event(event: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(event)
-        for key in ("context", "metadata"):
-            raw_value = normalized.get(key)
-            if isinstance(raw_value, str):
+        raw_context = normalized.get("context")
+        if isinstance(raw_context, str):
+            # Only parse JSON-object strings; preserve natural-language context
+            # sentences (e.g. "在小红书收藏了《...》") verbatim instead of wiping to {}.
+            stripped = raw_context.strip()
+            if stripped.startswith("{"):
                 try:
-                    parsed = json.loads(raw_value)
+                    parsed_context = json.loads(raw_context)
                 except json.JSONDecodeError:
-                    parsed = {}
-                normalized[key] = parsed if isinstance(parsed, dict) else {}
+                    parsed_context = None
+                if isinstance(parsed_context, dict):
+                    normalized["context"] = parsed_context
+        raw_metadata = normalized.get("metadata")
+        if isinstance(raw_metadata, str):
+            try:
+                parsed_metadata = json.loads(raw_metadata)
+            except json.JSONDecodeError:
+                parsed_metadata = {}
+            normalized["metadata"] = parsed_metadata if isinstance(parsed_metadata, dict) else {}
         return normalized
 
     @staticmethod

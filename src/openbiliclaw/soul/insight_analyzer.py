@@ -126,10 +126,32 @@ class InsightAnalyzer:
 
     @staticmethod
     def _same_semantic_state(current: InsightHypothesis, incoming: InsightHypothesis) -> bool:
-        return (
-            current.validated == incoming.validated
-            and current.user_verdict == incoming.user_verdict
-        )
+        """Whether two near-duplicate hypotheses can fold without losing verdict state.
+
+        Conflicting explicit verdicts (``confirmed`` vs ``rejected``) stay
+        separate, whereas an unjudged LLM rephrasing (``user_verdict == ""``)
+        folds into an existing judged entry so rejected hypotheses cannot
+        resurrect through minor wording changes.
+        """
+        if current.user_verdict and incoming.user_verdict:
+            return current.user_verdict == incoming.user_verdict
+        if current.user_verdict and not incoming.user_verdict:
+            return not (current.user_verdict == "rejected" and incoming.validated)
+        if not current.user_verdict and incoming.user_verdict:
+            return not (incoming.user_verdict == "rejected" and current.validated)
+        return current.validated == incoming.validated
+
+    @staticmethod
+    def _merged_validated(
+        current: InsightHypothesis,
+        incoming: InsightHypothesis,
+        verdict: str,
+    ) -> bool:
+        if verdict == "rejected":
+            return False
+        if verdict == "confirmed":
+            return True
+        return current.validated or incoming.validated
 
     @classmethod
     def _is_near_duplicate(
@@ -178,7 +200,7 @@ class InsightAnalyzer:
                 hypothesis=current.hypothesis or item.hypothesis,
                 evidence=sorted({*current.evidence, *item.evidence}),
                 confidence=cls._merge_confidence(current, item, verdict),
-                validated=current.validated or item.validated,
+                validated=cls._merged_validated(current, item, verdict),
                 created_at=current.created_at or item.created_at,
                 user_verdict=verdict,
                 last_seen_at=max(current.last_seen_at, item.last_seen_at),
@@ -223,7 +245,7 @@ class InsightAnalyzer:
                 hypothesis=current.hypothesis or item.hypothesis,
                 evidence=sorted({*current.evidence, *item.evidence}),
                 confidence=self._merge_confidence(current, item, verdict),
-                validated=current.validated or item.validated,
+                validated=self._merged_validated(current, item, verdict),
                 created_at=current.created_at or item.created_at,
                 user_verdict=verdict,
                 last_seen_at=max(current.last_seen_at, item.last_seen_at),

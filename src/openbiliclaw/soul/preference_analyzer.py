@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -120,6 +121,31 @@ class SupportsCoreMemoryTask(Protocol):
 
 class PreferenceAnalysisError(Exception):
     """Raised when preference extraction fails or returns invalid data."""
+
+
+_SPECULATIVE_INTERESTS_MERGE_CAP = 20
+_LIFECYCLE_INTEREST_FIELDS = ("state", "evidence_count", "last_evidence_at", "parent_topic")
+
+
+class _NormalizedPreference(dict[str, object]):
+    """Normalized preference dict carrying explicit-field provenance for merge."""
+
+    explicit_style_fields: frozenset[str]
+    explicit_context_fields: frozenset[str]
+    explicit_openness: bool
+
+    def __init__(
+        self,
+        data: dict[str, object],
+        *,
+        explicit_style_fields: frozenset[str],
+        explicit_context_fields: frozenset[str],
+        explicit_openness: bool,
+    ) -> None:
+        super().__init__(data)
+        self.explicit_style_fields = explicit_style_fields
+        self.explicit_context_fields = explicit_context_fields
+        self.explicit_openness = explicit_openness
 
 
 @dataclass
@@ -295,14 +321,24 @@ class PreferenceAnalyzer:
         return PreferenceAnalyzer._is_explicit_negative_feedback(event)
 
     @staticmethod
+    def _parse_metadata_dict(raw_metadata: object) -> dict[str, object]:
+        if isinstance(raw_metadata, dict):
+            return raw_metadata
+        if isinstance(raw_metadata, str) and raw_metadata.strip():
+            try:
+                parsed = json.loads(raw_metadata)
+            except json.JSONDecodeError:
+                return {}
+            if isinstance(parsed, dict):
+                return parsed
+        return {}
+
+    @staticmethod
     def _is_explicit_negative_feedback(event: dict[str, object]) -> bool:
         event_type = str(event.get("event_type") or event.get("type") or "").strip().lower()
-        metadata = event.get("metadata")
-        feedback_type = ""
-        reaction = ""
-        if isinstance(metadata, dict):
-            feedback_type = str(metadata.get("feedback_type") or "").strip().lower()
-            reaction = str(metadata.get("reaction") or "").strip().lower()
+        metadata = PreferenceAnalyzer._parse_metadata_dict(event.get("metadata"))
+        feedback_type = str(metadata.get("feedback_type") or "").strip().lower()
+        reaction = str(metadata.get("reaction") or "").strip().lower()
         return event_type in {"feedback", "dislike"} and (
             feedback_type == "dislike" or reaction == "thumbs_down" or event_type == "dislike"
         )
@@ -1028,9 +1064,12 @@ class PreferenceAnalyzer:
         for event in events:
             if not isinstance(event, dict):
                 continue
-            metadata = event.get("metadata")
             source = ""
-            if isinstance(metadata, dict):
+            top_level = event.get("source_platform")
+            if isinstance(top_level, str) and top_level.strip():
+                source = top_level.strip()
+            if not source:
+                metadata = PreferenceAnalyzer._parse_metadata_dict(event.get("metadata"))
                 raw = metadata.get("source_platform")
                 if isinstance(raw, str):
                     source = raw.strip()
@@ -1321,24 +1360,68 @@ class PreferenceAnalyzer:
         )[:_DISLIKED_TOPICS_STORE_CAP]
 
         default_preference = self._default_preference()
+        explicit_style = (
+            new_preference.explicit_style_fields
+            if isinstance(new_preference, _NormalizedPreference)
+            else None
+        )
+        explicit_context = (
+            new_preference.explicit_context_fields
+            if isinstance(new_preference, _NormalizedPreference)
+            else None
+        )
+        explicit_openness = (
+            new_preference.explicit_openness
+            if isinstance(new_preference, _NormalizedPreference)
+            else ("exploration_openness" in new_preference)
+        )
+
         style_raw = self._as_dict(default_preference["style"]).copy()
         style_raw.update(self._as_dict(existing_preference.get("style", {})))
-        style_raw.update(self._as_dict(new_preference.get("style", {})))
+        new_style = self._as_dict(new_preference.get("style", {}))
+        for style_key, value in new_style.items():
+            if explicit_style is not None:
+                if style_key not in explicit_style:
+                    continue
+            elif (
+                isinstance(value, str)
+                and not value.strip()
+                and str(style_raw.get(style_key, "")).strip()
+            ):
+                continue
+            style_raw[style_key] = value
+
         context_raw = self._as_dict(default_preference["context"]).copy()
         context_raw.update(self._as_dict(existing_preference.get("context", {})))
-        context_raw.update(self._as_dict(new_preference.get("context", {})))
-        openness_raw = new_preference.get(
-            "exploration_openness",
-            existing_preference.get("exploration_openness", 0.5),
-        )
+        new_context = self._as_dict(new_preference.get("context", {}))
+        for context_key, value in new_context.items():
+            if explicit_context is not None:
+                if context_key not in explicit_context:
+                    continue
+            elif (
+                isinstance(value, str)
+                and not value.strip()
+                and str(context_raw.get(context_key, "")).strip()
+            ):
+                continue
+            context_raw[context_key] = value
+
+        if explicit_openness and "exploration_openness" in new_preference:
+            openness_raw = new_preference["exploration_openness"]
+        else:
+            openness_raw = existing_preference.get("exploration_openness", 0.5)
         style, context, exploration_openness = self._finalize_taste(
             style_raw=style_raw,
             context_raw=context_raw,
             openness_raw=openness_raw,
         )
 
-        # Preserve speculative_interests from new analysis (for speculator seeding)
-        speculative = self._as_list(new_preference.get("speculative_interests", []))
+        # Union-merge speculative_interests so chunked / incremental merges do
+        # not drop earlier chunks' speculative seeds.
+        speculative = self._merge_speculative_interests(
+            self._as_list(existing_preference.get("speculative_interests", [])),
+            self._as_list(new_preference.get("speculative_interests", [])),
+        )
 
         merged = {
             "interests": sorted(
@@ -1361,6 +1444,51 @@ class PreferenceAnalyzer:
         }
         return merged
 
+    def _merge_speculative_interests(
+        self,
+        existing: list[object],
+        incoming: list[object],
+    ) -> list[dict[str, object]]:
+        merged: dict[str, dict[str, object]] = {}
+        for raw_item in (*existing, *incoming):
+            if not isinstance(raw_item, dict):
+                continue
+            name = str(raw_item.get("name", "")).strip()
+            if not name:
+                continue
+            key = " ".join(name.lower().split())
+            category = str(raw_item.get("category", "")).strip()
+            weight = self._clamp_weight(self._to_float(raw_item.get("weight", 0.4)))
+            reason = str(raw_item.get("reason", "")).strip()
+            prior = merged.get(key)
+            if prior is None:
+                merged[key] = {
+                    "name": name,
+                    "category": category,
+                    "weight": weight,
+                    "reason": reason,
+                }
+            else:
+                prior["weight"] = max(self._to_float(prior.get("weight", 0.0)), weight)
+                if category:
+                    prior["category"] = category
+                if reason:
+                    prior["reason"] = reason
+        ranked = sorted(
+            merged.values(),
+            key=lambda item: self._to_float(item.get("weight", 0.0)),
+            reverse=True,
+        )
+        return ranked[:_SPECULATIVE_INTERESTS_MERGE_CAP]
+
+    @staticmethod
+    def _elapsed_seconds(now: datetime, reference: datetime) -> float:
+        if (now.tzinfo is None) != (reference.tzinfo is None):
+            now_cmp = now.replace(tzinfo=None)
+            ref_cmp = reference.replace(tzinfo=None)
+            return (now_cmp - ref_cmp).total_seconds()
+        return (now - reference).total_seconds()
+
     def _decay_interests(
         self,
         interests: object,
@@ -1375,6 +1503,11 @@ class PreferenceAnalyzer:
             if not isinstance(raw_item, dict):
                 continue
             item = self._normalize_interest(raw_item)
+            # Archived topics follow the never-delete contract: preserve them
+            # untouched regardless of weight.
+            if str(item.get("state", "") or "").strip().lower() == "archived":
+                decayed.append(item)
+                continue
             decay_reference_text = str(item.get("last_decay_at") or item.get("last_seen") or "")
             try:
                 decay_reference = (
@@ -1382,14 +1515,15 @@ class PreferenceAnalyzer:
                 )
             except ValueError:
                 decay_reference = now
-            weeks = max((now - decay_reference).total_seconds(), 0.0) / (7 * 24 * 60 * 60)
+            elapsed_seconds = self._elapsed_seconds(now, decay_reference)
+            weeks = max(elapsed_seconds, 0.0) / (7 * 24 * 60 * 60)
             decayed_weight = self._clamp_weight(
                 self._to_float(item.get("weight", 0.0)) * (self.decay_factor_per_week**weeks)
             )
             if decayed_weight < self.min_interest_weight:
                 continue
             item["weight"] = decayed_weight
-            if now >= decay_reference:
+            if elapsed_seconds >= 0.0:
                 item["last_decay_at"] = now.isoformat()
             decayed.append(item)
         return decayed
@@ -1413,15 +1547,39 @@ class PreferenceAnalyzer:
 
     def _normalize_preference(self, raw_preference: dict[str, object]) -> dict[str, object]:
         normalized = self._default_preference()
+        raw_style_in = self._as_dict(raw_preference.get("style"))
+        raw_context_in = self._as_dict(raw_preference.get("context"))
         style_raw = self._as_dict(normalized["style"]).copy()
-        style_raw.update(self._as_dict(raw_preference.get("style")))
+        style_raw.update(raw_style_in)
         context_raw = self._as_dict(normalized["context"]).copy()
-        context_raw.update(self._as_dict(raw_preference.get("context")))
+        context_raw.update(raw_context_in)
         style, context, exploration_openness = self._finalize_taste(
             style_raw=style_raw,
             context_raw=context_raw,
             openness_raw=raw_preference.get("exploration_openness", 0.5),
         )
+        explicit_style_fields: set[str] = set()
+        for key in ("preferred_duration", "preferred_pace"):
+            if key in raw_style_in and str(style.get(key, "")).strip():
+                explicit_style_fields.add(key)
+        for key in _STYLE_TASTE_FIELDS:
+            if key in raw_style_in:
+                _, ok = self._parse_float(raw_style_in.get(key))
+                if ok:
+                    explicit_style_fields.add(key)
+        explicit_context_fields: set[str] = set()
+        for key in raw_context_in:
+            val = context.get(key)
+            if isinstance(val, str):
+                if val.strip():
+                    explicit_context_fields.add(key)
+            elif val is not None:
+                explicit_context_fields.add(key)
+        explicit_openness = False
+        if "exploration_openness" in raw_preference:
+            _, open_ok = self._parse_float(raw_preference.get("exploration_openness"))
+            explicit_openness = open_ok
+
         normalized["interests"] = self._filter_meta_usage_interests(
             [
                 self._normalize_interest(item)
@@ -1448,7 +1606,12 @@ class PreferenceAnalyzer:
             for item in raw_speculative
             if isinstance(item, dict) and str(item.get("name", "")).strip()
         ]
-        return normalized
+        return _NormalizedPreference(
+            normalized,
+            explicit_style_fields=frozenset(explicit_style_fields),
+            explicit_context_fields=frozenset(explicit_context_fields),
+            explicit_openness=explicit_openness,
+        )
 
     async def _normalize_and_resolve(self, raw_preference: dict[str, object]) -> dict[str, object]:
         normalized = self._normalize_preference(raw_preference)
@@ -1493,8 +1656,8 @@ class PreferenceAnalyzer:
 
     def _normalize_interest(self, raw_item: dict[str, object]) -> dict[str, object]:
         name = str(raw_item.get("name", "")).strip()
-        normalized = {
-            "name": str(raw_item.get("name", "")).strip(),
+        normalized: dict[str, object] = {
+            "name": name,
             "category": str(raw_item.get("category", "")).strip(),
             "weight": self._clamp_weight(self._to_float(raw_item.get("weight", 0.0))),
             "first_seen": raw_item.get("first_seen", ""),
@@ -1507,6 +1670,9 @@ class PreferenceAnalyzer:
         last_decay_at = raw_item.get("last_decay_at")
         if last_decay_at:
             normalized["last_decay_at"] = last_decay_at
+        for field in _LIFECYCLE_INTEREST_FIELDS:
+            if field in raw_item:
+                normalized[field] = raw_item[field]
         return normalized
 
     def _merge_interest_record(
