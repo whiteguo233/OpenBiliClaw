@@ -3825,23 +3825,19 @@ eval_prefilter_mode = "  Shadow  "
         assert config.discovery.gen_batch == 25
         assert config.discovery.plan_ttl_hours == 9
 
-    def test_discovery_multiword_env_var_mis_nests_like_other_sections(
+    def test_discovery_multiword_env_var_applies_via_schema_aware_splitting(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Documented limitation: the generic ``OPENBILICLAW_A_B_C`` splitter
-        splits on every ``_``, so a multi-word ``[discovery]`` key
-        (``OPENBILICLAW_DISCOVERY_GEN_BATCH`` → ``discovery.gen.batch``) does
-        NOT reach the field — exactly like ``[scheduler]`` multi-word keys. The
-        loader silently keeps the default rather than crashing. Pinned so the
-        behavior is intentional, not an accidental regression. (A future env
-        override for these would need an explicit reader, like `[api.auth]`.)"""
+        """Schema-aware ``OPENBILICLAW_*`` resolution keeps multi-word snake_case
+        keys (e.g. ``OPENBILICLAW_DISCOVERY_GEN_BATCH`` → ``discovery.gen_batch``)
+        intact instead of mis-nesting them on every underscore."""
         toml_path = tmp_path / "c.toml"
         toml_path.write_text("[discovery]\ngen_batch = 30\n", encoding="utf-8")
         monkeypatch.setenv("OPENBILICLAW_DISCOVERY_GEN_BATCH", "7")
 
         config = load_config(toml_path)
 
-        assert config.discovery.gen_batch == 30  # env var mis-nested → default kept
+        assert config.discovery.gen_batch == 7
 
     def test_image_service_wiring_env_vars_do_not_break_load_config(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

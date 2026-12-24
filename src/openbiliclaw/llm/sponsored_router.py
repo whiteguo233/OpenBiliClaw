@@ -18,7 +18,12 @@ if TYPE_CHECKING:
 
 from openbiliclaw.sponsored_runtime_state import current_sponsored_settings
 
-from .sponsored_errors import SponsoredError, SponsoredUnavailableError, is_fallback_allowed
+from .sponsored_errors import (
+    SponsoredAuthError,
+    SponsoredError,
+    SponsoredUnavailableError,
+    is_fallback_allowed,
+)
 
 _BYPASS: ContextVar[bool] = ContextVar("sponsored_bypass", default=False)
 _PROVIDERS: weakref.WeakKeyDictionary[Any, dict[tuple[str, float, str, bool], Any]] = (
@@ -134,6 +139,16 @@ async def try_sponsored_completion(
             raise
         _notify_fallback(exc, caller=kwargs.get("caller", ""))
         return None
+    except Exception as exc:
+        from .relay_auth import RelayDeniedError
+
+        if not isinstance(exc, RelayDeniedError):
+            raise
+        wrapped = SponsoredAuthError(str(exc))
+        if not settings.fallback_to_user_provider:
+            raise wrapped from exc
+        _notify_fallback(wrapped, caller=kwargs.get("caller", ""))
+        return None
 
 
 def _notify_fallback(exc: SponsoredError, *, caller: str) -> None:
@@ -147,6 +162,15 @@ def _notify_fallback(exc: SponsoredError, *, caller: str) -> None:
             source="sponsored",
             severity="warning",
         )
+
+
+def is_shared_sponsored_provider(provider: Any) -> bool:
+    """Return True if *provider* belongs to the current loop's shared pool."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return any(item is provider for item in _PROVIDERS.get(loop, {}).values())
 
 
 async def close_shared_provider() -> None:
@@ -208,6 +232,15 @@ async def stream_project_completion(
             if emitted or not is_fallback_allowed(exc) or not settings.fallback_to_user_provider:
                 raise
             _notify_fallback(exc, caller=kwargs.get("caller", ""))
+        except Exception as exc:
+            from .relay_auth import RelayDeniedError
+
+            if not isinstance(exc, RelayDeniedError):
+                raise
+            wrapped = SponsoredAuthError(str(exc))
+            if emitted or not settings.fallback_to_user_provider:
+                raise wrapped from exc
+            _notify_fallback(wrapped, caller=kwargs.get("caller", ""))
     stream = fallback().__aiter__()
     try:
         while True:

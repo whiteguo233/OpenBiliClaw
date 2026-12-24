@@ -22,9 +22,15 @@ VISION_MODEL = "Qwen/Qwen2.5-VL-72B-Instruct"
 _REASONING = {None, "", "minimal", "low", "medium", "high", "max", "xhigh"}
 
 
+class OperationLimitError(ValueError):
+    """Input exceeds a signed size/length/count ceiling (eligible for fallback)."""
+
+
 def image_data_url(value: Any) -> None:
-    if not isinstance(value, str) or len(value) > 8 * 1024 * 1024:
+    if not isinstance(value, str):
         raise ValueError("invalid image size")
+    if len(value) > 8 * 1024 * 1024:
+        raise OperationLimitError("invalid image size")
     header, sep, data = value.partition(",")
     if not sep or header not in {
         "data:image/jpeg;base64",
@@ -49,8 +55,10 @@ def validate_operation_input(data: Any, operation: str, *, max_tokens: int = 327
         if set(data) != {key}:
             raise ValueError("unexpected embedding field")
         if key == "text":
-            if not isinstance(data[key], str) or not data[key].strip() or len(data[key]) > 131072:
+            if not isinstance(data[key], str) or not data[key].strip():
                 raise ValueError("invalid embedding text")
+            if len(data[key]) > 131072:
+                raise OperationLimitError("invalid embedding text")
         else:
             image_data_url(data[key])
         return
@@ -67,15 +75,19 @@ def validate_operation_input(data: Any, operation: str, *, max_tokens: int = 327
     ):
         raise ValueError("invalid temperature")
     cap = data["max_tokens"]
-    if isinstance(cap, bool) or not isinstance(cap, int) or not 1 <= cap <= max_tokens:
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
         raise ValueError("output exceeds signed ceiling")
+    if cap > max_tokens:
+        raise OperationLimitError("output exceeds signed ceiling")
     if data["reasoning_effort"] not in _REASONING:
         raise ValueError("unsupported reasoning effort")
     if data["reasoning_effort"] not in (None, "") and cap < 128:
         raise ValueError("thinking needs a bounded output budget of at least 128")
     messages = data["messages"]
-    if not isinstance(messages, list) or not 1 <= len(messages) <= 128:
+    if not isinstance(messages, list) or not messages:
         raise ValueError("invalid conversation length")
+    if len(messages) > 128:
+        raise OperationLimitError("invalid conversation length")
     images = 0
     for i, message in enumerate(messages):
         if not isinstance(message, dict) or set(message) != {"role", "content"}:
@@ -88,8 +100,10 @@ def validate_operation_input(data: Any, operation: str, *, max_tokens: int = 327
             continue
         if role != "user" or not isinstance(content, list):
             raise ValueError("unexpected multimodal content")
-        if not 1 <= len(content) <= 65:
+        if not content:
             raise ValueError("invalid content parts")
+        if len(content) > 65:
+            raise OperationLimitError("invalid content parts")
         for part in content:
             if not isinstance(part, dict):
                 raise ValueError("invalid content part")
@@ -110,8 +124,10 @@ def validate_operation_input(data: Any, operation: str, *, max_tokens: int = 327
                 raise ValueError("invalid image fields")
             image_data_url(image["url"])
             images += 1
-    if messages[-1]["role"] != "user" or images > 32:
+    if messages[-1]["role"] != "user":
         raise ValueError("invalid conversation tail/image count")
+    if images > 32:
+        raise OperationLimitError("invalid conversation tail/image count")
     if operation == "vision" and images == 0:
         raise ValueError("vision needs an image")
 

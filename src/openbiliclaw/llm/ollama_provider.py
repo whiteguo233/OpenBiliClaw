@@ -8,7 +8,14 @@ from typing import Any
 
 import httpx
 
-from .base import LLMProviderError, LLMResponse, LLMResponseError, LLMTimeoutError
+from .base import (
+    LLMInvalidRequestError,
+    LLMProviderError,
+    LLMRateLimitError,
+    LLMResponse,
+    LLMResponseError,
+    LLMTimeoutError,
+)
 from .ollama_embedding_runtime import embedding_vector, post_embedding
 from .openai_provider import OpenAIProvider
 
@@ -32,6 +39,10 @@ class OllamaProvider(OpenAIProvider):
     # finished loading, the request had long failed. These constants give
     # ~30s total wait via exponential backoff, which absorbs cold-load
     # without delaying the steady-state path (where retries don't fire).
+    # Single retry layer owned by OllamaProvider.complete() (up to 5 attempts
+    # with exponential backoff). Keeping inherited OpenAIProvider._MAX_RETRIES
+    # at 1 avoids nested 5×3 = 15x amplification on the /v1 shim path.
+    _MAX_RETRIES = 1
     _OLLAMA_MAX_RETRIES = 5
     _OLLAMA_BASE_RETRY_DELAY = 1.0
 
@@ -52,6 +63,7 @@ class OllamaProvider(OpenAIProvider):
             base_url=base_url,
             provider_name="ollama",
             timeout=timeout,
+            trust_env=False,
         )
         # M1 keeps Ollama on the prompt-simulation tool path: native FC is
         # only verified for the hosted OpenAI-compatible chat-completions
@@ -87,7 +99,7 @@ class OllamaProvider(OpenAIProvider):
         31s wall time, which covers cold-load without slowing down
         normal operation (retries don't fire when the model is warm).
         """
-        last_error: Exception | None = None
+        last_error: LLMProviderError | None = None
         for attempt in range(1, self._OLLAMA_MAX_RETRIES + 1):
             try:
                 if self._num_ctx > 0:
@@ -107,16 +119,24 @@ class OllamaProvider(OpenAIProvider):
                     model=model,
                 )
             except (LLMProviderError, LLMTimeoutError, httpx.TransportError) as exc:
-                last_error = exc
-                if attempt >= self._OLLAMA_MAX_RETRIES:
-                    break
+                if isinstance(exc, httpx.TimeoutException):
+                    mapped: LLMProviderError = LLMTimeoutError(f"ollama request timed out: {exc}")
+                elif isinstance(exc, httpx.TransportError):
+                    mapped = LLMProviderError(f"ollama transport error: {exc}")
+                else:
+                    mapped = exc
+                last_error = mapped
+                if not self._is_retryable(mapped) or attempt >= self._OLLAMA_MAX_RETRIES:
+                    if mapped is exc:
+                        raise
+                    raise mapped from exc
                 delay = self._OLLAMA_BASE_RETRY_DELAY * (2 ** (attempt - 1))
                 logger.info(
                     "Ollama complete attempt %d/%d failed (%s); "
                     "retrying in %.1fs (likely model still loading)",
                     attempt,
                     self._OLLAMA_MAX_RETRIES,
-                    exc,
+                    mapped,
                     delay,
                 )
                 await asyncio.sleep(delay)
@@ -213,13 +233,23 @@ class OllamaProvider(OpenAIProvider):
         """
         url = f"{self._native_root()}/api/chat"
         async with httpx.AsyncClient(timeout=self._timeout, trust_env=False) as client:
-            response = await client.post(url, json=payload)
+            try:
+                response = await client.post(url, json=payload)
+            except httpx.TimeoutException as exc:
+                raise LLMTimeoutError(f"ollama: /api/chat timed out: {exc}") from exc
+            except httpx.TransportError as exc:
+                raise LLMProviderError(f"ollama: /api/chat transport error: {exc}") from exc
             try:
                 response.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                raise LLMProviderError(
-                    f"ollama: /api/chat returned HTTP {exc.response.status_code}"
-                ) from exc
+                status = exc.response.status_code
+                if status == 429:
+                    raise LLMRateLimitError("ollama: /api/chat returned HTTP 429") from exc
+                if 400 <= status < 500 and status not in {408, 409}:
+                    raise LLMInvalidRequestError(
+                        f"ollama: /api/chat returned HTTP {status}"
+                    ) from exc
+                raise LLMProviderError(f"ollama: /api/chat returned HTTP {status}") from exc
             decoded = response.json()
         if not isinstance(decoded, dict):
             raise LLMResponseError("ollama: /api/chat returned a non-object body")
