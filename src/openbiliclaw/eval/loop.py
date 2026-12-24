@@ -315,12 +315,12 @@ class OptimizationLoop:
                 logger.warning("Test validation failed: %s", str(output)[-200:])
                 return False
 
-        self._reload_modules_for_changes(changes)
-        return True
+        return self._reload_modules_for_changes(changes)
 
-    def _reload_modules_for_changes(self, changes: list[Any]) -> None:
+    def _reload_modules_for_changes(self, changes: list[Any]) -> bool:
         """Reload already-imported Python modules modified by optimizer changes."""
         reloaded: set[str] = set()
+        all_ok = True
         for change in changes:
             rel_path = str(getattr(change, "file_path", "") or "").replace("\\", "/")
             if not rel_path.endswith(".py"):
@@ -335,6 +335,8 @@ class OptimizationLoop:
                     importlib.reload(module)
                 except Exception:
                     logger.warning("Failed to reload module %s", module_name, exc_info=True)
+                    all_ok = False
+        return all_ok
 
     async def _evaluate_batch(
         self,

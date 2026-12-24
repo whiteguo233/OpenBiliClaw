@@ -996,3 +996,178 @@ async def test_p1_evaluator_and_discovery_evaluator_and_run_logger(tmp_path: Pat
             h.close()
         for h in saved_handlers:
             root.addHandler(h)
+
+
+def test_review2_scoped_continuous_accessor_skips_comments_and_handles_int_literals(
+    tmp_path: Path,
+) -> None:
+    target_rel = "src/openbiliclaw/soul/engine.py"
+    target_file = tmp_path / target_rel
+    target_file.parent.mkdir(parents=True, exist_ok=True)
+    target_file.write_text(
+        "# Doc comment: confidence >= 0.8 (vs 0.75) and occurrences >= 2\n"
+        "def other_func(confidence: float = 0.8) -> bool:\n"
+        "    return confidence >= 0.8\n\n"
+        "def _candidate_ready_for_learning(confidence: float, occurrences: int) -> bool:\n"
+        "    return confidence >= 0.8 and occurrences >= 2\n",
+        encoding="utf-8",
+    )
+    conf_param = ContinuousParam(
+        name="candidate_confidence_threshold",
+        file_path=target_rel,
+        accessor="_candidate_ready_for_learning.confidence",
+        current=0.8,
+        min_val=0.5,
+        max_val=0.95,
+        step=0.05,
+    )
+    occ_param = ContinuousParam(
+        name="candidate_occurrence_threshold",
+        file_path=target_rel,
+        accessor="_candidate_ready_for_learning.occurrences",
+        current=2.0,
+        min_val=1.0,
+        max_val=5.0,
+        step=1.0,
+    )
+    opt = PromptOptimizer(
+        llm=object(),
+        use_agent_sdk=False,
+        project_root=tmp_path,
+        continuous_params=[conf_param, occ_param],
+        modifiable_files=[target_rel],
+    )
+    c1 = opt._perturb_continuous(conf_param, direction="improve")
+    c2 = opt._perturb_continuous(occ_param, direction="improve")
+    assert c1 is not None and c2 is not None
+    assert opt.apply([c1, c2]) == 2
+
+    updated = target_file.read_text(encoding="utf-8")
+    # Comment and other_func must remain untouched.
+    assert "# Doc comment: confidence >= 0.8 (vs 0.75) and occurrences >= 2" in updated
+    assert (
+        "def other_func(confidence: float = 0.8) -> bool:\n    return confidence >= 0.8" in updated
+    )
+    # Target function updated cleanly, preserving integer literal style `3`.
+    assert "return confidence >= 0.85 and occurrences >= 3" in updated
+
+
+async def test_review2_optimization_loop_rolls_back_on_module_reload_error(
+    tmp_path: Path,
+) -> None:
+    mod_file = tmp_path / "src" / "openbiliclaw_reload_fail_mod.py"
+    mod_file.parent.mkdir(parents=True, exist_ok=True)
+    mod_file.write_text("VALUE = 1\n", encoding="utf-8")
+    sys.path.insert(0, str(tmp_path / "src"))
+    try:
+        importlib.import_module("openbiliclaw_reload_fail_mod")
+
+        class FakePersonaGen:
+            async def generate_batch(self, n: int) -> list[OnionProfile]:
+                return [OnionProfile() for _ in range(n)]
+
+        class FakeEventSim:
+            async def simulate(self, persona: OnionProfile, *, event_count: int) -> list[Any]:
+                return []
+
+        class FakePipeline:
+            async def ingest_batch(self, signals: Any) -> None:
+                pass
+
+            async def flush(self) -> None:
+                pass
+
+            def _load_profile(self) -> OnionProfile:
+                return OnionProfile()
+
+        class FakeEval:
+            async def evaluate(self, expected: OnionProfile, predicted: OnionProfile) -> EvalReport:
+                return EvalReport(overall_score=0.5, worst_fields=[])
+
+        class FailingReloadOptimizer:
+            _project_root = tmp_path
+            committed = False
+            rolled_back = False
+
+            async def exploit(self, worst: Any) -> list[ParamChange]:
+                return [
+                    ParamChange(
+                        param_name="broken",
+                        change_type="prompt",
+                        old_value="VALUE = 1",
+                        new_value="raise RuntimeError('import boom')",
+                        file_path="src/openbiliclaw_reload_fail_mod.py",
+                    )
+                ]
+
+            async def explore(self) -> list[ParamChange]:
+                return await self.exploit([])
+
+            def apply(self, changes: list[ParamChange]) -> int:
+                # Valid syntax (passes py_compile), fails at importlib.reload().
+                mod_file.write_text("raise RuntimeError('import boom')\n", encoding="utf-8")
+                return 1
+
+            def validate_with_tests(self) -> tuple[bool, str]:
+                return True, "ok"
+
+            def commit(self) -> None:
+                self.committed = True
+
+            def rollback(self) -> None:
+                self.rolled_back = True
+                mod_file.write_text("VALUE = 1\n", encoding="utf-8")
+
+        fake_opt = FailingReloadOptimizer()
+        loop = OptimizationLoop(
+            config=OptimizationConfig(
+                batch_size=3,
+                max_epochs=1,
+                validation_split=1,
+                exploration_rate=0.0,
+            ),
+            evaluator=cast("ProfileEvaluator", FakeEval()),
+            persona_generator=cast("Any", FakePersonaGen()),
+            event_simulator=cast("Any", FakeEventSim()),
+            optimizer=cast("PromptOptimizer", fake_opt),
+            pipeline_factory=FakePipeline,
+            data_dir=tmp_path / "data",
+        )
+        result = await loop.run()
+        assert fake_opt.rolled_back is True
+        assert fake_opt.committed is False
+        assert result.history[0].accepted is False
+        assert mod_file.read_text(encoding="utf-8") == "VALUE = 1\n"
+    finally:
+        sys.path.remove(str(tmp_path / "src"))
+        sys.modules.pop("openbiliclaw_reload_fail_mod", None)
+
+
+def test_review2_owner_thread_gc_reuse_replaces_primary_and_fast_identity_init_skips_write_lock(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "review2_db.db"
+    db = Database(db_path)
+    db.initialize()
+    old_primary = db._conn
+    assert old_primary is not None
+
+    # Simulate a GC'd owner Thread whose thread_id was reused by the current thread.
+    owner_tid = db._connection_owner_thread_id
+    assert owner_tid is not None
+    db._connection_threads[owner_tid] = cast("Any", lambda: None)
+
+    new_conn = db.conn
+    assert new_conn is not old_primary
+    assert db._conn is new_conn
+    db.close()
+
+    # Subsequent _ensure_content_identity_columns() on a clean DB should NOT take BEGIN IMMEDIATE.
+    db2 = Database(db_path)
+    db2.initialize()
+    traced: list[str] = []
+    db2.conn.set_trace_callback(traced.append)
+    db2._ensure_content_identity_columns()
+    db2.conn.set_trace_callback(None)
+    db2.close()
+    assert not any("begin immediate" in s.lower() for s in traced)

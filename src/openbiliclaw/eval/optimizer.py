@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 import json
 import logging
 import random
 import re
+import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -433,7 +435,7 @@ class PromptOptimizer:
     ) -> ParamChange | None:
         delta = random.choice([-param.step, param.step]) if direction == "random" else param.step
 
-        new_val = max(param.min_val, min(param.max_val, param.current + delta))
+        new_val = round(max(param.min_val, min(param.max_val, param.current + delta)), 10)
         if new_val == param.current:
             return None
 
@@ -601,40 +603,159 @@ class PromptOptimizer:
         return True
 
     @staticmethod
+    def _resolve_accessor_line_range(
+        content: str, scope_parts: list[str]
+    ) -> tuple[int, int] | None:
+        """Locate 1-based (start_line, end_line) for a dotted AST scope path."""
+        if not scope_parts:
+            return None
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            return None
+
+        target_name = scope_parts[-1]
+        matched_node: ast.AST | None = None
+
+        def _walk(nodes: list[ast.stmt], depth: int) -> ast.AST | None:
+            for node in nodes:
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                    if node.name == scope_parts[depth]:
+                        if depth == len(scope_parts) - 1:
+                            return node
+                        found = _walk(node.body, depth + 1)
+                        if found is not None:
+                            return found
+                    found = _walk(node.body, depth)
+                    if found is not None:
+                        return found
+            return None
+
+        matched_node = _walk(tree.body, 0)
+        if matched_node is None:
+            # Fall back to any function/class whose name matches the deepest scope segment.
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                    and node.name == target_name
+                ):
+                    matched_node = node
+                    break
+        if matched_node is None:
+            return None
+        start_line = getattr(matched_node, "lineno", None)
+        end_line = getattr(matched_node, "end_lineno", None)
+        if isinstance(start_line, int) and isinstance(end_line, int):
+            return (start_line, end_line)
+        return None
+
+    @staticmethod
+    def _numeric_literal_matches(token_text: str, old_value: object) -> bool:
+        if token_text == str(old_value):
+            return True
+        try:
+            return float(token_text) == float(str(old_value))
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _format_numeric_replacement(orig_token_text: str, new_value: object) -> str:
+        try:
+            num = float(str(new_value))
+        except ValueError:
+            return str(new_value)
+        if "." not in orig_token_text and "e" not in orig_token_text.lower() and num.is_integer():
+            return str(int(num))
+        return f"{round(num, 10):.10g}"
+
+    @staticmethod
+    def _replace_token_span(
+        content: str,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        replacement: str,
+    ) -> str:
+        lines = content.splitlines(keepends=True)
+        offsets: list[int] = [0]
+        for line in lines:
+            offsets.append(offsets[-1] + len(line))
+        start_idx = offsets[start[0] - 1] + start[1]
+        end_idx = offsets[end[0] - 1] + end[1]
+        return content[:start_idx] + replacement + content[end_idx:]
+
+    @staticmethod
     def _apply_continuous_change(
         path: Path,
         change: ParamChange,
         *,
         accessor: str = "",
     ) -> bool:
-        """Apply a continuous parameter change anchored to its accessor & token boundaries."""
+        """Apply a continuous parameter change anchored to its AST scope & code tokens."""
         content = path.read_text(encoding="utf-8")
-        old_str = str(change.old_value)
-        new_str = str(change.new_value)
-        escaped_old = re.escape(old_str)
-        # Numeric token boundary: never match inside a longer number like 0.95 for 0.9.
-        num_boundary = rf"(?<![0-9A-Za-z_.]){escaped_old}(?![0-9A-Za-z_.])"
+        parts = [p.strip() for p in accessor.split(".") if p.strip()] if accessor else []
+        scope_parts = parts[:-1]
+        leaf_name = parts[-1] if parts else ""
 
-        leaf_name = accessor.rsplit(".", 1)[-1].strip() if accessor else ""
-        if leaf_name:
-            # Prefer an assignment/comparison/default anchored to the accessor identifier.
-            anchored_pattern = re.compile(
-                rf"(\b{re.escape(leaf_name)}\b[^\n]*?(?:=|>=|<=|>|<|:)\s*){num_boundary}"
-            )
-            match = anchored_pattern.search(content)
-            if match is not None:
-                updated = (
-                    content[: match.start()] + match.group(1) + new_str + content[match.end() :]
-                )
-                return PromptOptimizer._write_if_valid_python(path, updated)
-            # Accessor was specified but did not match; never blindly corrupt another literal.
+        line_range: tuple[int, int] | None = None
+        if scope_parts:
+            line_range = PromptOptimizer._resolve_accessor_line_range(content, scope_parts)
+            if line_range is None:
+                # Scoped accessor did not resolve to any AST scope; refuse blind edits.
+                return False
+
+        try:
+            tokens = list(tokenize.generate_tokens(io.StringIO(content).readline))
+        except tokenize.TokenError:
             return False
 
-        # No accessor provided: require exact numeric token boundaries and a unique match.
-        matches = list(re.finditer(num_boundary, content))
-        if len(matches) == 1:
-            m = matches[0]
-            updated = content[: m.start()] + new_str + content[m.end() :]
+        def _in_range(lineno: int) -> bool:
+            if line_range is None:
+                return True
+            return line_range[0] <= lineno <= line_range[1]
+
+        comparison_ops = {"=", ">=", "<=", ">", "<", ":"}
+        if leaf_name:
+            for idx, tok in enumerate(tokens):
+                if tok.type != tokenize.NAME or tok.string != leaf_name:
+                    continue
+                if not _in_range(tok.start[0]):
+                    continue
+                target_line = tok.start[0]
+                saw_op = False
+                for nxt in tokens[idx + 1 :]:
+                    if nxt.start[0] != target_line:
+                        break
+                    if nxt.type in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE):
+                        break
+                    if nxt.type == tokenize.OP and nxt.string in comparison_ops:
+                        saw_op = True
+                        continue
+                    if (
+                        saw_op
+                        and nxt.type == tokenize.NUMBER
+                        and PromptOptimizer._numeric_literal_matches(nxt.string, change.old_value)
+                    ):
+                        replacement = PromptOptimizer._format_numeric_replacement(
+                            nxt.string, change.new_value
+                        )
+                        updated = PromptOptimizer._replace_token_span(
+                            content, nxt.start, nxt.end, replacement
+                        )
+                        return PromptOptimizer._write_if_valid_python(path, updated)
+            return False
+
+        # No accessor provided: require a unique numeric code token match (never comments).
+        number_matches = [
+            tok
+            for tok in tokens
+            if tok.type == tokenize.NUMBER
+            and _in_range(tok.start[0])
+            and PromptOptimizer._numeric_literal_matches(tok.string, change.old_value)
+        ]
+        if len(number_matches) == 1:
+            tok = number_matches[0]
+            replacement = PromptOptimizer._format_numeric_replacement(tok.string, change.new_value)
+            updated = PromptOptimizer._replace_token_span(content, tok.start, tok.end, replacement)
             return PromptOptimizer._write_if_valid_python(path, updated)
         return False
 

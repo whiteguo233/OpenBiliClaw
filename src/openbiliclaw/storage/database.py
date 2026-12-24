@@ -2515,7 +2515,24 @@ class Database:
         logger.info("Database initialized at %s", self._db_path)
 
     @staticmethod
-    def _close_connection_quietly(connection: sqlite3.Connection) -> None:
+    def _close_connection_quietly(
+        connection: sqlite3.Connection,
+        *,
+        interrupt_active: bool = False,
+    ) -> None:
+        if interrupt_active:
+            with suppress(sqlite3.Error):
+                connection.interrupt()
+            for attempt in range(4):
+                try:
+                    connection.close()
+                    return
+                except sqlite3.OperationalError:
+                    if attempt == 3:
+                        return
+                    time.sleep(0.01)
+                except sqlite3.Error:
+                    return
         with suppress(sqlite3.Error):
             if connection.in_transaction:
                 connection.rollback()
@@ -2571,12 +2588,15 @@ class Database:
             elif thread_id == self._connection_owner_thread_id:
                 owner_ref = self._connection_threads.get(thread_id)
                 owner_thread = owner_ref() if owner_ref is not None else None
-                if owner_thread is None or owner_thread is current_thread:
+                if owner_ref is None or owner_thread is current_thread:
                     self._connection_threads[thread_id] = weakref.ref(current_thread)
                     result = primary
                 else:
-                    # OS reused the owner thread_id after the original owner died.
+                    # OS reused the owner thread_id after the original owner exited
+                    # (including after the exited Thread object was garbage-collected).
+                    stale_connections.append(primary)
                     connection = self._new_connection(enforce_foreign_keys=False)
+                    self._conn = connection
                     self._connections_by_thread[thread_id] = connection
                     self._connection_threads[thread_id] = weakref.ref(current_thread)
                     result = connection
@@ -14352,12 +14372,13 @@ class Database:
             seen_ids.add(conn_id)
             ref = thread_refs.get(tid)
             owner = ref() if ref is not None else None
-            if owner is None or owner is current_thread or not owner.is_alive():
-                self._close_connection_quietly(connection)
-            else:
-                # Another live external thread owns this connection; close quietly
-                # without surfacing cross-thread teardown races.
-                self._close_connection_quietly(connection)
+            is_other_live_thread = (
+                owner is not None and owner is not current_thread and owner.is_alive()
+            )
+            self._close_connection_quietly(
+                connection,
+                interrupt_active=is_other_live_thread,
+            )
         if primary is not None and id(primary) not in seen_ids:
             self._close_connection_quietly(primary)
 
@@ -15027,6 +15048,53 @@ class Database:
         allowing legacy rows to remain blank until a current runtime starts and
         repairs them here.
         """
+        # Fast read-only check: avoid acquiring BEGIN IMMEDIATE on every startup
+        # when both columns, the partial unique index, and all rows are already clean.
+        fast_cache_cols = {
+            str(row["name"])
+            for row in self.conn.execute("PRAGMA table_info(content_cache)").fetchall()
+        }
+        fast_rec_cols = {
+            str(row["name"])
+            for row in self.conn.execute("PRAGMA table_info(recommendations)").fetchall()
+        }
+        fast_index = self.conn.execute(
+            """
+            SELECT sql
+            FROM sqlite_master
+            WHERE type = 'index' AND name = 'idx_content_cache_item_key'
+            """
+        ).fetchone()
+        fast_index_sql = " ".join(
+            (str(fast_index["sql"] or "") if fast_index is not None else "").lower().split()
+        )
+        expected_partial_predicate = "where item_key != ''"
+        if (
+            "item_key" in fast_cache_cols
+            and "item_key" in fast_rec_cols
+            and fast_index is not None
+            and fast_index_sql.endswith(expected_partial_predicate)
+            and self.conn.execute(
+                "SELECT 1 FROM content_cache WHERE item_key = '' LIMIT 1"
+            ).fetchone()
+            is None
+            and self.conn.execute(
+                "SELECT 1 FROM recommendations WHERE item_key = '' LIMIT 1"
+            ).fetchone()
+            is None
+            and self.conn.execute(
+                """
+                SELECT 1 FROM content_cache
+                WHERE item_key != ''
+                GROUP BY item_key
+                HAVING COUNT(*) > 1
+                LIMIT 1
+                """
+            ).fetchone()
+            is None
+        ):
+            return
+
         if self.conn.in_transaction:
             self.conn.commit()
         self.conn.execute("BEGIN IMMEDIATE")
