@@ -713,6 +713,53 @@ async def test_memory_manager_runtime_state_bounds_and_cognition_cycle_reload(
     assert state["last_probe_kind"] == ""
     assert state["short_term_exploration_buffer"]["entries"] == [{"domain": "B"}]  # type: ignore[index]
 
+    # Plain dict save supports switching non-empty last_probe_kind uniformly
+    memory.save_discovery_runtime_state({"last_probe_kind": "interest"})
+    assert memory.load_discovery_runtime_state()["last_probe_kind"] == "interest"
+    memory.save_discovery_runtime_state({"last_probe_kind": "avoidance"})
+    assert memory.load_discovery_runtime_state()["last_probe_kind"] == "avoidance"
+    memory.save_discovery_runtime_state({"last_probe_kind": ""})
+    assert memory.load_discovery_runtime_state()["last_probe_kind"] == ""
+
+    # Stale empty load snapshot must NOT clobber concurrent last_probe_kind or
+    # short_term_exploration_buffer additions, while explicit pop still removes
+    # only the popped entry (3-way merge).
+    stale_empty = memory.load_discovery_runtime_state()
+    memory.update_discovery_runtime_state(
+        lambda s: s.update(
+            {
+                "last_probe_kind": "avoidance",
+                "short_term_exploration_buffer": {
+                    "entries": [{"domain": "B"}, {"domain": "C_concurrent"}]
+                },
+            }
+        )
+    )
+    stale_empty["last_discovered_count"] = 7
+    memory.save_discovery_runtime_state(stale_empty)
+    after_stale = memory.load_discovery_runtime_state()
+    assert after_stale["last_probe_kind"] == "avoidance"
+    assert after_stale["last_discovered_count"] == 7
+    assert after_stale["short_term_exploration_buffer"]["entries"] == [  # type: ignore[index]
+        {"domain": "B"},
+        {"domain": "C_concurrent"},
+    ]
+
+    # Load snapshot -> pop "B" & clear last_probe_kind while concurrent "D" arrives
+    snap = memory.load_discovery_runtime_state()
+    memory.update_discovery_runtime_state(
+        lambda s: s["short_term_exploration_buffer"]["entries"].append({"domain": "D"})  # type: ignore[index,attr-defined]
+    )
+    snap["short_term_exploration_buffer"] = {"entries": [{"domain": "C_concurrent"}]}
+    snap["last_probe_kind"] = ""
+    memory.save_discovery_runtime_state(snap)
+    merged_snap = memory.load_discovery_runtime_state()
+    assert merged_snap["last_probe_kind"] == ""
+    assert merged_snap["short_term_exploration_buffer"]["entries"] == [  # type: ignore[index]
+        {"domain": "C_concurrent"},
+        {"domain": "D"},
+    ]
+
     # Cognition updates are bounded and SoulEngine._record_cognition_updates prepends newest-first
     memory.save_cognition_updates([{"id": f"old-{i}", "summary": f"s-{i}"} for i in range(250)])
     loaded_updates = memory.load_cognition_updates()

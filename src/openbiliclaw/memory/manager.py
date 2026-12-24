@@ -79,6 +79,24 @@ _INSIGHT_CANDIDATES_MAX_ITEMS = 300
 _INSIGHT_CANDIDATES_MAX_APPLIED = 100
 
 
+class _DiscoveryRuntimeState(dict[str, object]):
+    """Discovery runtime state dict carrying load-time baseline for 3-way merge."""
+
+    loaded_probe_kind: str
+    loaded_buffer_keys: frozenset[tuple[tuple[str, str], ...]]
+
+    def __init__(
+        self,
+        data: dict[str, object],
+        *,
+        loaded_probe_kind: str,
+        loaded_buffer_keys: frozenset[tuple[tuple[str, str], ...]],
+    ) -> None:
+        super().__init__(data)
+        self.loaded_probe_kind = loaded_probe_kind
+        self.loaded_buffer_keys = loaded_buffer_keys
+
+
 class MemoryLayer:
     """Base class for a single memory layer."""
 
@@ -592,10 +610,16 @@ class MemoryManager:
 
     def load_discovery_runtime_state(self) -> dict[str, object]:
         """Load continuous-discovery runtime state from disk."""
-        return read_json_state(
+        loaded = read_json_state(
             self._discovery_runtime_state_path,
             default_factory=self._default_discovery_runtime_state,
             normalize=self._normalize_discovery_runtime_state,
+        )
+        loaded_entries = self._exploration_entries(loaded.get("short_term_exploration_buffer"))
+        return _DiscoveryRuntimeState(
+            loaded,
+            loaded_probe_kind=str(loaded.get("last_probe_kind", "")).strip(),
+            loaded_buffer_keys=frozenset(self._record_key(entry) for entry in loaded_entries),
         )
 
     def load_resolved_init_discovery_run(self) -> str:
@@ -655,6 +679,12 @@ class MemoryManager:
     def save_discovery_runtime_state(self, state: dict[str, object]) -> None:
         """Persist continuous-discovery runtime state to disk."""
         incoming = self._normalize_discovery_runtime_state(state)
+        loaded_probe_kind = (
+            state.loaded_probe_kind if isinstance(state, _DiscoveryRuntimeState) else None
+        )
+        loaded_buffer_keys = (
+            state.loaded_buffer_keys if isinstance(state, _DiscoveryRuntimeState) else None
+        )
         explicit_probe_kind = "last_probe_kind" in state
         explicit_exploration_buffer = "short_term_exploration_buffer" in state
 
@@ -664,6 +694,8 @@ class MemoryManager:
                 incoming=incoming,
                 explicit_probe_kind=explicit_probe_kind,
                 explicit_exploration_buffer=explicit_exploration_buffer,
+                loaded_probe_kind=loaded_probe_kind,
+                loaded_buffer_keys=loaded_buffer_keys,
             )
 
         self.update_discovery_runtime_state(_merge)
@@ -693,6 +725,8 @@ class MemoryManager:
         incoming: dict[str, object],
         explicit_probe_kind: bool = True,
         explicit_exploration_buffer: bool = True,
+        loaded_probe_kind: str | None = None,
+        loaded_buffer_keys: frozenset[tuple[tuple[str, str], ...]] | None = None,
     ) -> dict[str, object]:
         merged = dict(incoming)
         for key in _DISCOVERY_RUNTIME_HISTORY_KEYS:
@@ -702,18 +736,31 @@ class MemoryManager:
                 max_items=_DISCOVERY_RUNTIME_HISTORY_CAP,
             )
 
-        # When the caller explicitly passes short_term_exploration_buffer, treat
-        # it as authoritative so popped/evicted entries are never resurrected
-        # from the prior disk snapshot. Only preserve latest when omitted.
-        if explicit_exploration_buffer:
+        latest_entries = self._exploration_entries(latest.get("short_term_exploration_buffer"))
+        incoming_entries = self._exploration_entries(incoming.get("short_term_exploration_buffer"))
+        if loaded_buffer_keys is not None:
+            # 3-way merge for load-modify-save snapshots: remove entries popped
+            # by this caller (loaded - incoming) while retaining entries added
+            # concurrently on disk, then fold in incoming entries.
+            incoming_keys = {self._record_key(entry) for entry in incoming_entries}
+            removed_keys = loaded_buffer_keys - incoming_keys
+            kept_latest = [
+                entry for entry in latest_entries if self._record_key(entry) not in removed_keys
+            ]
+            buffer_entries = self._merge_dict_records(
+                kept_latest,
+                incoming_entries,
+                max_items=_EXPLORATION_BUFFER_MAX_ENTRIES,
+            )
+        elif explicit_exploration_buffer:
             buffer_entries = self._merge_dict_records(
                 [],
-                self._exploration_entries(incoming.get("short_term_exploration_buffer")),
+                incoming_entries,
                 max_items=_EXPLORATION_BUFFER_MAX_ENTRIES,
             )
         else:
             buffer_entries = self._merge_dict_records(
-                self._exploration_entries(latest.get("short_term_exploration_buffer")),
+                latest_entries,
                 [],
                 max_items=_EXPLORATION_BUFFER_MAX_ENTRIES,
             )
@@ -728,17 +775,25 @@ class MemoryManager:
 
         latest_kind = str(latest.get("last_probe_kind", "")).strip()
         incoming_kind = str(incoming.get("last_probe_kind", "")).strip()
-        if explicit_probe_kind and not incoming_kind:
-            # Explicit empty string clears last_probe_kind instead of getting
-            # permanently stuck on the previous value.
-            merged["last_probe_kind"] = ""
-        elif latest_kind:
-            merged["last_probe_kind"] = latest_kind
-        elif incoming_kind:
+        if loaded_probe_kind is not None:
+            # Snapshot from load_discovery_runtime_state(): accept caller's
+            # change (clear or switch) only when caller actually modified it
+            # AND disk did not move concurrently.
+            if incoming_kind != loaded_probe_kind and latest_kind == loaded_probe_kind:
+                merged["last_probe_kind"] = incoming_kind
+            else:
+                merged["last_probe_kind"] = latest_kind
+        elif explicit_probe_kind:
+            # Plain dict caller explicitly specified last_probe_kind (both
+            # clearing to "" and switching to another kind apply uniformly).
             merged["last_probe_kind"] = incoming_kind
         else:
-            merged["last_probe_kind"] = ""
+            merged["last_probe_kind"] = latest_kind
         return self._normalize_discovery_runtime_state(merged)
+
+    @staticmethod
+    def _record_key(item: dict[str, object]) -> tuple[tuple[str, str], ...]:
+        return tuple(sorted((str(k), str(v)) for k, v in item.items()))
 
     def _merge_timestamp_map(
         self,
@@ -767,7 +822,7 @@ class MemoryManager:
         records: list[dict[str, object]] = []
         seen: set[tuple[tuple[str, str], ...]] = set()
         for item in [*first, *second]:
-            key = tuple(sorted((str(k), str(v)) for k, v in item.items()))
+            key = self._record_key(item)
             if key in seen:
                 continue
             seen.add(key)
