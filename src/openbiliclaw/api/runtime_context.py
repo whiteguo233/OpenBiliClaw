@@ -2829,6 +2829,9 @@ class RuntimeContext:
         self.llm_concurrency_gate = new_llm_gate
         self.config = new_config
         self._peak_tariff_predicate = None
+        old_llm_registry = getattr(self, "llm_registry", None)
+        old_bilibili_client = getattr(self, "bilibili_client", None)
+        old_account_sync = getattr(self, "account_sync_service", None)
         self.llm_registry = new_registry
         self.llm_service = new_llm_service
         self.bilibili_client = new_bilibili_client
@@ -2866,26 +2869,54 @@ class RuntimeContext:
         self.runtime_controller = new_runtime_controller
         self.account_sync_service = new_account_sync
         self.auto_update_service = new_auto_update
-        if old_bangumi_client is not None and old_bangumi_client is not new_bangumi_client:
-            close = getattr(old_bangumi_client, "aclose", None)
-            if callable(close):
-                with suppress(RuntimeError):
-                    self.task_registry.track("close_old_bangumi_client", close())
-        if old_github_client is not None and old_github_client is not new_github_client:
-            close = getattr(old_github_client, "aclose", None)
-            if callable(close):
-                with suppress(RuntimeError):
-                    self.task_registry.track("close_old_github_client", close())
-        if old_v2ex_client is not None and old_v2ex_client is not new_v2ex_client:
-            close = getattr(old_v2ex_client, "aclose", None)
-            if callable(close):
-                with suppress(RuntimeError):
-                    self.task_registry.track("close_old_v2ex_client", close())
-        if old_weibo_client is not None and old_weibo_client is not new_weibo_client:
-            close = getattr(old_weibo_client, "aclose", None)
-            if callable(close):
-                with suppress(RuntimeError):
-                    self.task_registry.track("close_old_weibo_client", close())
+
+        async def _close_replaced_clients() -> None:
+            for old_client, new_client in (
+                (old_bilibili_client, new_bilibili_client),
+                (old_bangumi_client, new_bangumi_client),
+                (old_github_client, new_github_client),
+                (old_v2ex_client, new_v2ex_client),
+                (old_weibo_client, new_weibo_client),
+            ):
+                if old_client is not None and old_client is not new_client:
+                    close_fn = getattr(old_client, "aclose", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            await close_fn()
+            if old_account_sync is not None and old_account_sync is not new_account_sync:
+                sync_close = getattr(old_account_sync, "aclose", None)
+                if callable(sync_close):
+                    with suppress(Exception):
+                        await sync_close()
+                else:
+                    old_x_client = getattr(old_account_sync, "_x_client", None)
+                    x_close = getattr(old_x_client, "aclose", None)
+                    if callable(x_close):
+                        with suppress(Exception):
+                            await x_close()
+            if old_llm_registry is not None and old_llm_registry is not new_registry:
+                reg_close = getattr(old_llm_registry, "aclose", None)
+                if callable(reg_close):
+                    with suppress(Exception):
+                        await reg_close()
+                else:
+                    providers_map = getattr(old_llm_registry, "_providers", None)
+                    if isinstance(providers_map, dict):
+                        seen_ids: set[int] = set()
+                        for provider_obj in list(providers_map.values()):
+                            if id(provider_obj) in seen_ids:
+                                continue
+                            seen_ids.add(id(provider_obj))
+                            p_close = getattr(provider_obj, "aclose", None)
+                            if callable(p_close):
+                                with suppress(Exception):
+                                    await p_close()
+
+        coro = _close_replaced_clients()
+        try:
+            self.task_registry.track("close_old_runtime_clients", coro)
+        except RuntimeError:
+            coro.close()
         if new_inventory_available is not None:
             new_llm_gate.update_inventory(
                 available=new_inventory_available,

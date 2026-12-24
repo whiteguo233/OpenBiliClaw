@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -58,6 +59,7 @@ class Tool:
     permission_level: PermissionLevel = "read"
     impact_hint: str = ""
     approval_summary: Callable[[dict[str, Any]], str] | None = None
+    approval_fingerprint: Callable[[dict[str, Any]], str] | None = None
     # Actual registered search capabilities, independent of translated tool text.
     source_platforms: tuple[str, ...] | None = None
     # These sources share a browser worker and must not race to claim its tab.
@@ -105,6 +107,39 @@ def _validate_value(schema: dict[str, Any], value: Any, *, path: str) -> list[st
     enum = schema.get("enum")
     if isinstance(enum, list) and enum and value not in enum:
         errors.append(f"{path} 取值必须是 {enum} 之一")
+    if isinstance(value, str):
+        min_length = schema.get("minLength")
+        if (
+            isinstance(min_length, int)
+            and not isinstance(min_length, bool)
+            and len(value) < min_length
+        ):
+            errors.append(f"{path} 长度不能少于 {min_length} 个字符")
+        max_length = schema.get("maxLength")
+        if (
+            isinstance(max_length, int)
+            and not isinstance(max_length, bool)
+            and len(value) > max_length
+        ):
+            errors.append(f"{path} 长度不能超过 {max_length} 个字符")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            errors.append(f"{path} 必须是有限数字")
+        else:
+            minimum = schema.get("minimum")
+            if (
+                isinstance(minimum, (int, float))
+                and not isinstance(minimum, bool)
+                and value < minimum
+            ):
+                errors.append(f"{path} 不能小于 {minimum}")
+            maximum = schema.get("maximum")
+            if (
+                isinstance(maximum, (int, float))
+                and not isinstance(maximum, bool)
+                and value > maximum
+            ):
+                errors.append(f"{path} 不能大于 {maximum}")
     if isinstance(value, dict):
         properties = schema.get("properties")
         if isinstance(properties, dict):
@@ -232,12 +267,98 @@ class ToolRegistry:
             rendered.append(entry)
         return rendered
 
-    async def dispatch(self, name: str, arguments: Any = None) -> ToolResult:
-        """Validate and execute a tool call, awaiting async handlers."""
+    def _authorize_hard_write(
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        *,
+        approved: bool = False,
+        approval_gate: Any = None,
+        expected_fingerprint: str = "",
+    ) -> ToolResult | None:
+        """Enforce fail-closed authorization and TOCTOU fingerprint checks for hard_write."""
+        if tool.permission_level != "hard_write":
+            return None
+
+        resolved_fingerprint = expected_fingerprint
+        authorized = bool(approved)
+        if not authorized:
+            from openbiliclaw.agent.approvals import lookup_active_executing_approval
+
+            has_executing, executing_fp = lookup_active_executing_approval(tool.name, args)
+            if has_executing:
+                authorized = True
+                if not resolved_fingerprint:
+                    resolved_fingerprint = executing_fp
+            elif approval_gate is not None:
+                if callable(approval_gate):
+                    authorized = bool(approval_gate(tool, args))
+                else:
+                    checker = getattr(approval_gate, "is_authorized", None)
+                    if callable(checker):
+                        authorized = bool(checker(tool.name, args))
+
+        if not authorized:
+            return ToolResult(
+                ok=False,
+                content=(
+                    f"高风险写入工具 {tool.name} 需要用户审批，未提供有效审批授权，操作已拒绝。"
+                ),
+                error="approval_required",
+            )
+
+        if tool.approval_fingerprint is not None and resolved_fingerprint:
+            try:
+                current_fingerprint = tool.approval_fingerprint(dict(args))
+            except Exception as exc:
+                logger.warning("Approval fingerprint check failed for %s: %s", tool.name, exc)
+                return ToolResult(
+                    ok=False,
+                    content=f"审批内容一致性校验失败，操作已中止: {exc}",
+                    error="approval_fingerprint_mismatch",
+                )
+            if current_fingerprint != resolved_fingerprint:
+                logger.warning(
+                    "Approval fingerprint mismatch for %s (expected=%s current=%s)",
+                    tool.name,
+                    resolved_fingerprint[:12],
+                    current_fingerprint[:12],
+                )
+                return ToolResult(
+                    ok=False,
+                    content="审批对象在提交后已被修改（内容指纹不匹配），已中止执行，请重新提交审批。",
+                    error="approval_fingerprint_mismatch",
+                )
+        return None
+
+    async def dispatch(
+        self,
+        name: str,
+        arguments: Any = None,
+        *,
+        approved: bool = False,
+        approval_gate: Any = None,
+        expected_fingerprint: str = "",
+    ) -> ToolResult:
+        """Validate and execute a tool call, awaiting async handlers.
+
+        ``hard_write`` tools are fail-closed: direct calls without ``approved=True``,
+        an authorizing ``approval_gate``, or an active executing ``ApprovalStore``
+        grant are refused with ``approval_required``.
+        """
         tool, args, failure = self._prepare(name, arguments)
         if failure is not None:
             return failure
         assert tool is not None
+        auth_failure = self._authorize_hard_write(
+            tool,
+            args,
+            approved=approved,
+            approval_gate=approval_gate,
+            expected_fingerprint=expected_fingerprint,
+        )
+        if auth_failure is not None:
+            return auth_failure
         try:
             value = tool.handler(args)
             if inspect.isawaitable(value):
@@ -253,7 +374,15 @@ class ToolRegistry:
             )
         return ToolResult(ok=True, content=str(value))
 
-    def dispatch_sync(self, name: str, arguments: Any = None) -> ToolResult:
+    def dispatch_sync(
+        self,
+        name: str,
+        arguments: Any = None,
+        *,
+        approved: bool = False,
+        approval_gate: Any = None,
+        expected_fingerprint: str = "",
+    ) -> ToolResult:
         """Synchronous dispatch for legacy callers.
 
         Async handlers cannot be awaited here; they return an
@@ -263,6 +392,15 @@ class ToolRegistry:
         if failure is not None:
             return failure
         assert tool is not None
+        auth_failure = self._authorize_hard_write(
+            tool,
+            args,
+            approved=approved,
+            approval_gate=approval_gate,
+            expected_fingerprint=expected_fingerprint,
+        )
+        if auth_failure is not None:
+            return auth_failure
         try:
             value = tool.handler(args)
         except Exception as exc:
@@ -289,7 +427,20 @@ class ToolRegistry:
         tool = self._tools.get(str(name).strip())
         if tool is None:
             return None, {}, ToolResult(ok=False, content=f"未知工具: {name}", error="unknown_tool")
-        args = arguments if isinstance(arguments, dict) else {}
+        if arguments is None:
+            args: dict[str, Any] = {}
+        elif isinstance(arguments, dict):
+            args = arguments
+        else:
+            return (
+                None,
+                {},
+                ToolResult(
+                    ok=False,
+                    content="参数校验失败: 参数必须是对象",
+                    error="invalid_arguments",
+                ),
+            )
         errors = validate_tool_arguments(tool.parameters, args)
         if errors:
             return (

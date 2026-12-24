@@ -2403,10 +2403,8 @@ async def test_pipeline_supply_retries_after_zero_insert_duplicate_batch(
 def test_first_pipeline_of_process_releases_restart_orphans(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A restart mid-batch leaves seconds-old 'evaluating' claims that the
-    Database.initialize() 30-min sweep misses; the first pipeline of the
-    process must release them all, or the pool starves (field log 2026-07-05:
-    supply fill reports target_reached against 40 immortal rows forever)."""
+    """First pipeline init releases genuinely stale 'evaluating' claims while
+    preserving fresh active leases held by a sibling discovery_worker process."""
     import openbiliclaw.discovery.candidate_pipeline as cp
 
     db = Database(tmp_path / "test.db")
@@ -2419,10 +2417,22 @@ def test_first_pipeline_of_process_releases_restart_orphans(
                 source_strategy="search",
                 content_id="BVORPHAN",
                 title="Orphan",
-            )
+            ),
+            DiscoveryCandidateWrite(
+                candidate_key="bilibili:BVACTIVE",
+                source_platform="bilibili",
+                source_strategy="search",
+                content_id="BVACTIVE",
+                title="Active",
+            ),
         ]
     )
-    assert len(db.claim_discovery_candidates_for_eval(limit=1)) == 1
+    assert len(db.claim_discovery_candidates_for_eval(limit=2)) == 2
+    with db.conn as conn:
+        conn.execute(
+            "UPDATE discovery_candidates SET claimed_at = datetime('now', '-45 minutes') "
+            "WHERE content_id = 'BVORPHAN'"
+        )
 
     monkeypatch.setattr(cp, "_orphan_eval_claims_released", False)
     DiscoveryCandidatePipeline(
@@ -2432,17 +2442,16 @@ def test_first_pipeline_of_process_releases_restart_orphans(
     )
     counts = db.count_discovery_candidates_by_status()
     assert counts["pending_eval"] == 1
-    assert counts.get("evaluating", 0) == 0
+    assert counts.get("evaluating", 0) == 1
 
-    # Later rebuilds (config reload) must NOT sweep — an in-flight batch from
-    # the previous pipeline instance would be needlessly re-queued.
+    # Later rebuilds (config reload) must NOT sweep again.
     assert len(db.claim_discovery_candidates_for_eval(limit=1)) == 1
     DiscoveryCandidatePipeline(
         database=db,
         discovery_engine=_BatchRecordingEvalEngine(),  # type: ignore[arg-type]
         pool_target_count=30,
     )
-    assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+    assert db.count_discovery_candidates_by_status()["evaluating"] == 2
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ import { authenticatedFetch } from "../shared/auth.ts";
 import { ASSET_PREFIX } from "../shared/asset-prefix.ts";
 import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "../shared/native-save.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 import { createDiscoveryReceipt } from "./discovery-task-receipt.ts";
 
@@ -125,15 +126,15 @@ async function finishTask(result: RedditTaskResult): Promise<void> {
   }
 }
 
-async function postNativeSaveResult(result: NativeSaveResult): Promise<void> {
-  try {
-    await authenticatedFetch(await apiUrl("/sources/reddit/task-result"), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(result),
-    });
-  } catch {
-    // Backend transient unavailability should not crash the service worker.
+async function postNativeSaveResult(result: NativeSaveResult, signal?: AbortSignal): Promise<void> {
+  const response = await authenticatedFetch(await apiUrl("/sources/reddit/task-result"), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(result),
+    signal,
+  });
+  if (response.ok !== true) {
+    throw new Error(`Reddit native-save result was not acknowledged (HTTP ${response.status})`);
   }
 }
 
@@ -257,19 +258,22 @@ function sendExecuteMessage(task: RedditTask, startedAt: number = Date.now()): v
   });
 }
 
-export async function executeTask(task: RedditTask, mutexAlreadyHeld = false): Promise<void> {
+export async function executeTask(
+  task: RedditTask,
+  mutexAlreadyHeld = false,
+): Promise<boolean> {
   if (task.type === "native_save") {
-    if (taskInFlight) return;
+    if (taskInFlight) return false;
     taskInFlight = true;
     try {
       await runNativeSaveTask(task, "reddit", postNativeSaveResult);
     } finally {
       taskInFlight = false;
     }
-    return;
+    return true;
   }
-  if (taskInFlight) return;
-  if (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("reddit")) return;
+  if (taskInFlight) return false;
+  if (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("reddit")) return false;
   taskInFlight = true;
   currentTask = task;
 
@@ -287,7 +291,7 @@ export async function executeTask(task: RedditTask, mutexAlreadyHeld = false): P
       scope_counts: {},
       error: "tab_create_failed",
     });
-    return;
+    return true;
   }
 
   taskTabId = tab.id ?? null;
@@ -299,11 +303,12 @@ export async function executeTask(task: RedditTask, mutexAlreadyHeld = false): P
       scope_counts: {},
       error: "tab_id_unknown",
     });
-    return;
+    return true;
   }
 
   armTaskTimeout(task);
   onTabReady(taskTabId, () => sendExecuteMessage(task), 12_000);
+  return true;
 }
 
 export async function handleRedditTaskResult(
@@ -344,7 +349,7 @@ async function pollNextTask(): Promise<void> {
   let transferred = false;
   try {
     await ensureNativeSaveTaskRecovery();
-    if (!await receipt.flush()) {
+    if (!(await receipt.flush())) {
       schedulePoll();
       return;
     }
@@ -362,11 +367,13 @@ async function pollNextTask(): Promise<void> {
     if (task.type === "native_save") {
       releaseDispatcherMutex("reddit");
       acquired = false;
-      await executeTask(task);
+      await executeTask(task, false);
       return;
     }
-    transferred = true;
-    await executeTask(task, true);
+    const accepted = await executeTask(task, true);
+    if (accepted) {
+      transferred = true;
+    }
   } finally {
     if (acquired && !transferred) releaseDispatcherMutex("reddit");
     pollInFlight = false;
@@ -375,8 +382,7 @@ async function pollNextTask(): Promise<void> {
 }
 
 export function startRedditTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000 });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleRedditTaskAlarm(alarmName: string): Promise<void> {

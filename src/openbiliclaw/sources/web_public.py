@@ -22,6 +22,7 @@ import json
 import math
 import re
 import socket
+import zlib
 from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -124,6 +125,150 @@ WebHTMLAccessWall = Literal["login_required", "challenge_page", ""]
 DNSResolver: TypeAlias = Callable[[str, int], Awaitable[Sequence[str]]]
 
 
+_SUPPORTED_COMPRESSED_ENCODINGS: frozenset[str] = frozenset({"gzip", "x-gzip", "deflate"})
+_COMPRESSED_WIRE_OVERHEAD_BYTES = 65_536
+
+
+class _BoundedDecompressor:
+    """Streaming gzip/deflate decompressor with strict output and wire byte caps.
+
+    Uses ``zlib.decompressobj.decompress(..., max_length=...)`` so a small
+    compressed payload (zip bomb) can never expand beyond ``max_bytes`` in
+    memory before being truncated or rejected.
+    """
+
+    def __init__(
+        self,
+        encoding: str,
+        *,
+        max_bytes: int,
+        truncate_on_limit: bool,
+    ) -> None:
+        self._encoding = encoding
+        self._max_bytes = max_bytes
+        self._truncate_on_limit = truncate_on_limit
+        self._is_gzip = encoding in {"gzip", "x-gzip"}
+        self._wbits = (16 + zlib.MAX_WBITS) if self._is_gzip else zlib.MAX_WBITS
+        self._decompressor = zlib.decompressobj(self._wbits)
+        self._raw_bytes_read = 0
+        self._max_wire_bytes = max_bytes + _COMPRESSED_WIRE_OVERHEAD_BYTES
+        self._saw_first_chunk = False
+        self._reached_limit = False
+
+    @property
+    def reached_limit(self) -> bool:
+        return self._reached_limit
+
+    def feed(self, chunk: bytes, output: bytearray) -> None:
+        if not chunk or self._reached_limit:
+            return
+        self._raw_bytes_read += len(chunk)
+        if self._raw_bytes_read > self._max_wire_bytes:
+            if self._truncate_on_limit:
+                self._reached_limit = True
+                return
+            raise WebFetchError(
+                "response_too_large",
+                "Web source response exceeded the safe size limit",
+            )
+        pending = chunk
+        first_attempt = not self._saw_first_chunk
+        self._saw_first_chunk = True
+        while pending:
+            remaining = self._max_bytes - len(output)
+            if remaining <= 0:
+                if self._truncate_on_limit:
+                    self._reached_limit = True
+                    return
+                raise WebFetchError(
+                    "response_too_large",
+                    "Web source response exceeded the safe size limit",
+                )
+            budget = remaining if self._truncate_on_limit else remaining + 1
+            try:
+                piece = self._decompressor.decompress(pending, budget)
+            except zlib.error as exc:
+                # Some HTTP servers send raw RFC 1951 deflate without zlib headers.
+                if (
+                    first_attempt
+                    and not self._is_gzip
+                    and self._wbits == zlib.MAX_WBITS
+                    and not output
+                ):
+                    self._wbits = -zlib.MAX_WBITS
+                    self._decompressor = zlib.decompressobj(self._wbits)
+                    first_attempt = False
+                    continue
+                raise WebFetchError(
+                    "invalid_content_encoding",
+                    "Web source returned malformed compressed response",
+                ) from exc
+            first_attempt = False
+            if len(output) + len(piece) > self._max_bytes:
+                if self._truncate_on_limit:
+                    output.extend(piece[: self._max_bytes - len(output)])
+                    self._reached_limit = True
+                    return
+                raise WebFetchError(
+                    "response_too_large",
+                    "Web source response exceeded the safe size limit",
+                )
+            output.extend(piece)
+            if self._decompressor.unconsumed_tail:
+                if self._truncate_on_limit:
+                    self._reached_limit = True
+                    return
+                raise WebFetchError(
+                    "response_too_large",
+                    "Web source response exceeded the safe size limit",
+                )
+            if self._is_gzip and self._decompressor.eof and self._decompressor.unused_data:
+                pending = self._decompressor.unused_data
+                self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                continue
+            break
+
+    def finish(self, output: bytearray) -> None:
+        if self._reached_limit:
+            return
+        remaining = self._max_bytes - len(output)
+        if remaining <= 0:
+            if self._truncate_on_limit:
+                self._reached_limit = True
+                return
+            try:
+                extra = self._decompressor.flush(1)
+            except zlib.error as exc:
+                raise WebFetchError(
+                    "invalid_content_encoding",
+                    "Web source returned malformed compressed response",
+                ) from exc
+            if extra:
+                raise WebFetchError(
+                    "response_too_large",
+                    "Web source response exceeded the safe size limit",
+                )
+            return
+        budget = remaining if self._truncate_on_limit else remaining + 1
+        try:
+            tail = self._decompressor.flush(budget)
+        except zlib.error as exc:
+            raise WebFetchError(
+                "invalid_content_encoding",
+                "Web source returned malformed compressed response",
+            ) from exc
+        if len(output) + len(tail) > self._max_bytes:
+            if self._truncate_on_limit:
+                output.extend(tail[: self._max_bytes - len(output)])
+                self._reached_limit = True
+                return
+            raise WebFetchError(
+                "response_too_large",
+                "Web source response exceeded the safe size limit",
+            )
+        output.extend(tail)
+
+
 class WebFetchError(RuntimeError):
     """Stable, body-free error returned by the safe public-Web transport."""
 
@@ -162,6 +307,7 @@ class WebFetchArtifact:
     last_modified: str = ""
     not_modified: bool = False
     redirect_chain: tuple[str, ...] = ()
+    raw_content_type: str = ""
 
     @property
     def text(self) -> str:
@@ -868,16 +1014,24 @@ class SafeWebTransport:
     def __init__(
         self,
         *,
-        allowed_origins: Collection[str],
+        allowed_origins: Collection[str] = (),
+        allow_any_public_origin: bool = False,
         transport: httpx.AsyncBaseTransport | None = None,
         resolver: DNSResolver | None = None,
+        proxy_for_url: Callable[[str], str | None] | None = None,
+        user_agent: str = WEB_USER_AGENT,
         timeout_seconds: float = 15.0,
         default_max_bytes: int = WEB_DEFAULT_MAX_BYTES,
         max_redirects: int = WEB_MAX_REDIRECTS,
         respect_robots: bool = True,
     ) -> None:
-        self._allowed_origins = _allowed_origin_set(allowed_origins)
+        self._allow_any_public_origin = bool(allow_any_public_origin)
+        self._allowed_origins = (
+            frozenset() if self._allow_any_public_origin else _allowed_origin_set(allowed_origins)
+        )
         self._resolver = resolver or _system_resolver
+        self._proxy_for_url = proxy_for_url
+        self._user_agent = str(user_agent or WEB_USER_AGENT)
         self._default_max_bytes = min(WEB_ABSOLUTE_MAX_BYTES, max(1, int(default_max_bytes)))
         self._max_redirects = min(10, max(0, int(max_redirects)))
         self._respect_robots = bool(respect_robots)
@@ -924,6 +1078,9 @@ class SafeWebTransport:
         last_modified: str = "",
         validator_url: str = "",
         max_bytes: int | None = None,
+        truncate_on_limit: bool = False,
+        stop_before_body: bool = False,
+        validate_content_type: bool = True,
     ) -> WebFetchArtifact:
         """Fetch one public resource after validating every redirect hop."""
 
@@ -936,6 +1093,9 @@ class SafeWebTransport:
                     last_modified=last_modified,
                     validator_url=validator_url,
                     max_bytes=max_bytes,
+                    truncate_on_limit=truncate_on_limit,
+                    stop_before_body=stop_before_body,
+                    validate_content_type=validate_content_type,
                 )
         except TimeoutError as exc:
             raise WebFetchError(
@@ -951,13 +1111,17 @@ class SafeWebTransport:
         last_modified: str,
         validator_url: str,
         max_bytes: int | None,
+        truncate_on_limit: bool = False,
+        stop_before_body: bool = False,
+        validate_content_type: bool = True,
     ) -> WebFetchArtifact:
         """Perform DNS, robots, redirects and body streaming under one deadline."""
 
         if expected not in {"auto", "feed", "sitemap", "html"}:
             raise ValueError(f"unsupported expected Web content: {expected}")
         requested_url, requested_origin = _normalize_request_url(url)
-        _require_allowed_origin(requested_origin, self._allowed_origins)
+        if not self._allow_any_public_origin:
+            _require_allowed_origin(requested_origin, self._allowed_origins)
         body_limit = min(
             WEB_ABSOLUTE_MAX_BYTES,
             max(1, int(max_bytes if max_bytes is not None else self._default_max_bytes)),
@@ -965,7 +1129,7 @@ class SafeWebTransport:
         base_headers = {
             "Accept": _expected_accept(expected),
             "Accept-Encoding": "identity",
-            "User-Agent": WEB_USER_AGENT,
+            "User-Agent": self._user_agent,
         }
         safe_etag = _safe_validator(etag)
         safe_last_modified = _safe_validator(last_modified)
@@ -973,7 +1137,8 @@ class SafeWebTransport:
         if safe_etag or safe_last_modified:
             if validator_url:
                 conditional_url, validator_origin = _normalize_request_url(validator_url)
-                _require_allowed_origin(validator_origin, self._allowed_origins)
+                if not self._allow_any_public_origin:
+                    _require_allowed_origin(validator_origin, self._allowed_origins)
             else:
                 conditional_url = requested_url
 
@@ -982,7 +1147,8 @@ class SafeWebTransport:
         seen: set[str] = set()
         for redirect_count in range(self._max_redirects + 1):
             normalized, origin = _normalize_request_url(current_url)
-            _require_allowed_origin(origin, self._allowed_origins)
+            if not self._allow_any_public_origin:
+                _require_allowed_origin(origin, self._allowed_origins)
             if normalized in seen:
                 raise WebFetchError("redirect_loop", "Web source returned a redirect loop")
             seen.add(normalized)
@@ -1000,6 +1166,8 @@ class SafeWebTransport:
                 normalized,
                 headers=headers,
                 max_bytes=body_limit,
+                truncate_on_limit=truncate_on_limit,
+                stop_before_body=stop_before_body,
             )
             status = response.status_code
             if status in _REDIRECT_STATUSES:
@@ -1018,7 +1186,8 @@ class SafeWebTransport:
                     )
                 current_url = urljoin(normalized, location)
                 next_url, next_origin = _normalize_request_url(current_url)
-                _require_allowed_origin(next_origin, self._allowed_origins)
+                if not self._allow_any_public_origin:
+                    _require_allowed_origin(next_origin, self._allowed_origins)
                 current_url = next_url
                 redirect_chain.append(current_url)
                 continue
@@ -1041,10 +1210,12 @@ class SafeWebTransport:
                     ),
                     not_modified=True,
                     redirect_chain=tuple(redirect_chain),
+                    raw_content_type=str(response.headers.get("content-type", "")),
                 )
             self._raise_for_status(response)
             content_type = _media_type(response.headers)
-            _validate_response_content_type(content_type, response.body, expected)
+            if not stop_before_body and validate_content_type:
+                _validate_response_content_type(content_type, response.body, expected)
             return WebFetchArtifact(
                 requested_url=requested_url,
                 final_url=normalized,
@@ -1054,6 +1225,7 @@ class SafeWebTransport:
                 etag=str(response.headers.get("etag", "")),
                 last_modified=str(response.headers.get("last-modified", "")),
                 redirect_chain=tuple(redirect_chain),
+                raw_content_type=str(response.headers.get("content-type", "")),
             )
         raise WebFetchError("too_many_redirects", "Web source exceeded the safe redirect limit")
 
@@ -1157,7 +1329,14 @@ class SafeWebTransport:
         raise WebFetchError("robots_unavailable", "robots.txt could not be resolved")
 
     async def _validate_dns(self, origin: _Origin) -> None:
-        proxy = _web_proxy_for_origin(origin) if self._pinned_backend is not None else None
+        if self._pinned_backend is not None:
+            proxy = (
+                self._proxy_for_url(origin.text)
+                if self._proxy_for_url is not None
+                else _web_proxy_for_origin(origin)
+            )
+        else:
+            proxy = None
         try:
             if proxy:
                 from openbiliclaw.runtime.image_network import resolve_public_addresses
@@ -1192,6 +1371,8 @@ class SafeWebTransport:
         *,
         headers: Mapping[str, str],
         max_bytes: int,
+        truncate_on_limit: bool = False,
+        stop_before_body: bool = False,
     ) -> _RawResponse:
         self._http.cookies.clear()
         request = httpx.Request("GET", url, headers=headers)
@@ -1203,20 +1384,29 @@ class SafeWebTransport:
             self._http.cookies.clear()
             status = int(streamed.status_code)
             response_headers = {key.casefold(): value for key, value in streamed.headers.items()}
-            if status == 304 or status in _REDIRECT_STATUSES or not 200 <= status < 300:
+            if (
+                stop_before_body
+                or status == 304
+                or status in _REDIRECT_STATUSES
+                or not 200 <= status < 300
+            ):
                 return _RawResponse(status, response_headers, b"")
             content_encoding = str(streamed.headers.get("content-encoding", "")).strip().casefold()
-            if content_encoding not in {"", "identity"}:
+            if content_encoding not in {"", "identity"} | _SUPPORTED_COMPRESSED_ENCODINGS:
                 raise WebFetchError(
                     "unsupported_content_encoding",
                     "Web source returned unsupported response compression",
                 )
+            is_compressed = content_encoding in _SUPPORTED_COMPRESSED_ENCODINGS
             declared = str(streamed.headers.get("content-length", "")).strip()
             try:
                 declared_length = int(declared) if declared else 0
             except ValueError:
                 declared_length = 0
-            if declared_length > max_bytes:
+            declared_limit = (
+                max_bytes + _COMPRESSED_WIRE_OVERHEAD_BYTES if is_compressed else max_bytes
+            )
+            if declared_length > declared_limit and not truncate_on_limit:
                 raise WebFetchError(
                     "response_too_large",
                     "Web source response exceeded the safe size limit",
@@ -1225,19 +1415,39 @@ class SafeWebTransport:
             if streamed.is_stream_consumed:
                 loaded = streamed.content
                 if len(loaded) > max_bytes:
-                    raise WebFetchError(
-                        "response_too_large",
-                        "Web source response exceeded the safe size limit",
-                    )
-                body.extend(loaded)
-            else:
-                async for chunk in streamed.aiter_raw():
-                    if len(chunk) > max_bytes - len(body):
+                    if not truncate_on_limit:
                         raise WebFetchError(
                             "response_too_large",
                             "Web source response exceeded the safe size limit",
                         )
+                    loaded = loaded[:max_bytes]
+                body.extend(loaded)
+            elif is_compressed:
+                decompressor = _BoundedDecompressor(
+                    content_encoding,
+                    max_bytes=max_bytes,
+                    truncate_on_limit=truncate_on_limit,
+                )
+                async for chunk in streamed.aiter_raw():
+                    decompressor.feed(chunk, body)
+                    if decompressor.reached_limit:
+                        break
+                decompressor.finish(body)
+            else:
+                async for chunk in streamed.aiter_raw():
+                    remaining = max_bytes - len(body)
+                    if len(chunk) > remaining:
+                        if not truncate_on_limit:
+                            raise WebFetchError(
+                                "response_too_large",
+                                "Web source response exceeded the safe size limit",
+                            )
+                        if remaining > 0:
+                            body.extend(chunk[:remaining])
+                        break
                     body.extend(chunk)
+                    if len(body) >= max_bytes and truncate_on_limit:
+                        break
             return _RawResponse(status, response_headers, bytes(body))
         except httpx.TimeoutException as exc:
             raise WebFetchError("timeout", "Web source request timed out") from exc

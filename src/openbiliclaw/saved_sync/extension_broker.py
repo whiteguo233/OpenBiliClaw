@@ -112,6 +112,24 @@ class ExtensionNativeSaveBroker:
         self._dispatch_deadline_seconds = dispatch_deadline_seconds
         self._execution_deadline_seconds = execution_deadline_seconds
         self._poll_interval_seconds = poll_interval_seconds
+        self._active_waiters: dict[str, int] = {}
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Total adapter timeout budget covering dispatch + execution deadlines."""
+        return self._dispatch_deadline_seconds + self._execution_deadline_seconds + 5.0
+
+    async def _db_call_with_retry(self, func: Callable[..., object], *args: object) -> object:
+        delay = 0.02
+        for _ in range(10):
+            try:
+                return func(*args)
+            except Exception as exc:
+                if not _is_transient_sqlite_lock(exc):
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2.0, 0.5)
+        return func(*args)
 
     def enqueue(self, item: SavedItemInput, route: NativeSaveRoute) -> str:
         job = self._job_from_item(item, route)
@@ -119,18 +137,64 @@ class ExtensionNativeSaveBroker:
         return str(row["job_id"])
 
     async def save(self, item: SavedItemInput, route: NativeSaveRoute) -> NativeSaveResult:
-        job_id = self.enqueue(item, route)
+        job_id = cast("str", await self._db_call_with_retry(self.enqueue, item, route))
+        self._active_waiters[job_id] = self._active_waiters.get(job_id, 0) + 1
+        waiter_released = False
         dispatch_deadline_at = time.monotonic() + self._dispatch_deadline_seconds
+        hard_deadline_at = dispatch_deadline_at + self._execution_deadline_seconds + 5.0
+
+        def _release_waiter() -> int:
+            nonlocal waiter_released
+            if waiter_released:
+                return self._active_waiters.get(job_id, 0)
+            waiter_released = True
+            remaining = self._active_waiters.get(job_id, 1) - 1
+            if remaining <= 0:
+                self._active_waiters.pop(job_id, None)
+                return 0
+            self._active_waiters[job_id] = remaining
+            return remaining
+
         try:
-            await self._wake_before_deadline(
-                self._platform_slug(item.platform), dispatch_deadline_at
-            )
-            row = await self._wait_for_terminal(job_id, dispatch_deadline_at)
-        except asyncio.CancelledError:
-            if self._database.cancel_unclaimed_extension_native_save_job(job_id):
-                raise
-            row = await self._wait_for_terminal(job_id, dispatch_deadline_at)
-        return self._native_result_from_row(row)
+            try:
+                await self._wake_before_deadline(
+                    self._platform_slug(item.platform), dispatch_deadline_at
+                )
+                row = await self._wait_for_terminal(
+                    job_id,
+                    dispatch_deadline_at,
+                    hard_deadline_at=hard_deadline_at,
+                )
+            except asyncio.CancelledError:
+                remaining_waiters = _release_waiter()
+                if remaining_waiters > 0:
+                    # Another caller is still waiting on this shared job; do not
+                    # cancel it out from under them.
+                    raise
+                cancelled = cast(
+                    "bool",
+                    await self._db_call_with_retry(
+                        self._database.cancel_unclaimed_extension_native_save_job,
+                        job_id,
+                    ),
+                )
+                if cancelled:
+                    raise
+                # The job was already claimed by the extension. Allow a bounded
+                # drain for the in-flight execution, but never swallow a second
+                # cancellation or wait past the execution hard deadline.
+                drain_deadline_at = min(
+                    hard_deadline_at,
+                    time.monotonic() + self._execution_deadline_seconds + 5.0,
+                )
+                row = await self._wait_for_terminal(
+                    job_id,
+                    dispatch_deadline_at,
+                    hard_deadline_at=drain_deadline_at,
+                )
+            return self._native_result_from_row(row)
+        finally:
+            _release_waiter()
 
     def claim_next(self, platform_slug: str) -> ExtensionNativeSaveJob | None:
         row = self._database.claim_extension_native_save_job(
@@ -178,8 +242,17 @@ class ExtensionNativeSaveBroker:
             return
 
     async def _wait_for_terminal(
-        self, job_id: str, dispatch_deadline_at: float
+        self,
+        job_id: str,
+        dispatch_deadline_at: float,
+        *,
+        hard_deadline_at: float | None = None,
     ) -> dict[str, object]:
+        effective_hard_deadline = (
+            hard_deadline_at
+            if hard_deadline_at is not None
+            else dispatch_deadline_at + self._execution_deadline_seconds + 5.0
+        )
         while True:
             try:
                 row = await asyncio.to_thread(
@@ -232,6 +305,13 @@ class ExtensionNativeSaveBroker:
                         await asyncio.sleep(self._poll_interval_seconds)
                         continue
                     raise
+                if time.monotonic() >= effective_hard_deadline:
+                    return {
+                        **row,
+                        "status": "failed",
+                        "last_error_code": "extension_execution_timeout",
+                        "last_error_message": "Extension native-save execution timed out",
+                    }
             else:
                 raise RuntimeError("invalid extension native-save job status")
             await asyncio.sleep(self._poll_interval_seconds)

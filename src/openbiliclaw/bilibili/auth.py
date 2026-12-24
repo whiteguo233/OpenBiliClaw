@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
+
+from openbiliclaw.sources.secret_store import SecretJsonStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -57,6 +58,7 @@ class AuthManager:
     ) -> None:
         self._data_dir = data_dir
         self._cookie_path = data_dir / "bilibili_cookie.json"
+        self._cookie_store = SecretJsonStore(self._cookie_path)
         self._cookie: str = ""
         self._proxy = proxy or None
         self._api_client_factory = api_client_factory or self._default_api_client_factory
@@ -85,17 +87,14 @@ class AuthManager:
         """Load persisted cookie from disk.
 
         Returns:
-            Cookie string, or empty string if not found.
+            Cookie string, or empty string if not found or unreadable.
         """
-        if self._cookie_path.exists():
-            # encoding="utf-8" matches save_cookie() — Bilibili cookies
-            # are ASCII so the bug never triggers in prod, but a
-            # platform-default encoding still risks UnicodeDecodeError
-            # on Windows GBK if a future cookie field carries non-ASCII.
-            with open(self._cookie_path, encoding="utf-8") as f:
-                data = json.load(f)
-                self._cookie = data.get("cookie", "")
-                logger.info("Cookie loaded from disk.")
+        data = self._cookie_store.load()
+        if data is None:
+            self._cookie = ""
+            return self._cookie
+        self._cookie = str(data.get("cookie", "") or "").strip()
+        logger.info("Cookie loaded from disk.")
         return self._cookie
 
     async def validate_cookie(self, cookie: str) -> AuthStatus:
@@ -167,16 +166,13 @@ class AuthManager:
         return await self.validate_cookie(cookie)
 
     def _save_cookie(self) -> None:
-        """Persist cookie to disk. Always UTF-8 — see load_cookie()."""
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._cookie_path, "w", encoding="utf-8") as f:
-            json.dump({"cookie": self._cookie}, f)
+        """Persist cookie atomically with 0o600 permissions."""
+        self._cookie_store.save({"cookie": self._cookie})
 
     def clear_cookie(self) -> None:
         """Clear stored cookie."""
         self._cookie = ""
-        if self._cookie_path.exists():
-            self._cookie_path.unlink()
+        self._cookie_store.clear()
         logger.info("Cookie cleared.")
 
     def _default_api_client_factory(self, cookie: str) -> SupportsNavClient:

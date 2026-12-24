@@ -26,19 +26,27 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import TYPE_CHECKING, Any, Protocol
-from urllib.parse import urlparse
-
-import httpx
+from urllib.parse import urljoin, urlparse
 
 from openbiliclaw.sources.event_format import build_event
 from openbiliclaw.sources.identity_keys import bvid_from_url, note_id_from_url
 from openbiliclaw.sources.platforms import (
     PLATFORM_BILIBILI,
     infer_source_platform_from_url,
+    requires_overseas_network,
+)
+from openbiliclaw.sources.web_public import (
+    DNSResolver,
+    SafeWebTransport,
+    _is_global_address,
+    _normalize_request_url,
+    _web_proxy_for_origin,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
+
+    import httpx
 
     # 偏好事件写入路径;生产环境为 ``MemoryManager.propagate_event``。
     EventSink = Callable[[dict[str, Any]], Awaitable[None]]
@@ -98,6 +106,35 @@ _BROWSER_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36"
 )
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 5
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal")
+_CHARSET_RE = re.compile(r"charset\s*=\s*['\"]?([A-Za-z0-9._-]+)", re.IGNORECASE)
+
+
+def _validate_public_link_url(raw_url: str) -> str:
+    """Validate that *raw_url* is an http(s) public hostname URL (no IP/localhost/custom port)."""
+    normalized, origin = _normalize_request_url(raw_url)
+    host = origin.host
+    if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise ValueError(f"blocked non-public host: {host}")
+    return normalized
+
+
+def _link_ingest_proxy_for_url(url: str) -> str | None:
+    """Route overseas platforms via [network] proxy while keeping CN sites direct."""
+    platform = infer_source_platform_from_url(url)
+    if not requires_overseas_network(platform):
+        return None
+    _, origin = _normalize_request_url(url)
+    return _web_proxy_for_origin(origin)
+
+
+def _extract_charset(content_type: str) -> str:
+    match = _CHARSET_RE.search(content_type or "")
+    if match:
+        return match.group(1).strip()
+    return "utf-8"
 
 
 class SupportsVideoInfo(Protocol):
@@ -307,6 +344,8 @@ class LinkIngestor:
         bilibili_client: SupportsVideoInfo | None = None,
         event_sink: EventSink | None = None,
         http_client_factory: HttpClientFactory | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        resolver: DNSResolver | None = None,
         timeout: float = FETCH_TIMEOUT_SECONDS,
         max_html_bytes: int = MAX_HTML_BYTES,
         max_links: int = MAX_LINKS_PER_MESSAGE,
@@ -314,6 +353,8 @@ class LinkIngestor:
         self._bilibili_client = bilibili_client
         self._event_sink = event_sink
         self._http_client_factory = http_client_factory
+        self._transport = transport
+        self._resolver = resolver
         self._timeout = timeout
         self._max_html_bytes = max_html_bytes
         self._max_links = max(1, max_links)
@@ -394,55 +435,115 @@ class LinkIngestor:
             raise ValueError("page returned no usable metadata")
         link.status = "ok"
 
-    def _new_http_client(self) -> httpx.AsyncClient:
-        if self._http_client_factory is not None:
-            return self._http_client_factory()
-        return httpx.AsyncClient(
-            headers={"User-Agent": _BROWSER_USER_AGENT},
-            timeout=self._timeout,
-            follow_redirects=True,
-            trust_env=False,
+    def _new_safe_transport(self) -> SafeWebTransport:
+        return SafeWebTransport(
+            allow_any_public_origin=True,
+            transport=self._transport,
+            resolver=self._resolver,
+            proxy_for_url=_link_ingest_proxy_for_url,
+            user_agent=_BROWSER_USER_AGENT,
+            timeout_seconds=self._timeout,
+            default_max_bytes=self._max_html_bytes,
+            max_redirects=_MAX_REDIRECTS,
+            respect_robots=False,
         )
 
-    async def _expand_short_link(self, url: str) -> str:
-        """Follow a short link's redirects and return the landing URL."""
-        client = self._new_http_client()
+    async def _fetch_with_custom_factory(
+        self,
+        url: str,
+        *,
+        stop_before_body: bool,
+    ) -> tuple[str, str, bytes]:
+        """Drive an injected ``http_client_factory`` with manual hop-by-hop SSRF validation."""
+        assert self._http_client_factory is not None
+        client = self._http_client_factory()
         try:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                # 不读 body:拿落地 URL 就够了。
-                return str(response.url)
+            current_url = _validate_public_link_url(url)
+            seen: set[str] = set()
+            for redirect_count in range(_MAX_REDIRECTS + 1):
+                current_url = _validate_public_link_url(current_url)
+                if current_url in seen:
+                    raise ValueError("redirect loop detected")
+                seen.add(current_url)
+                if self._resolver is not None:
+                    _, origin = _normalize_request_url(current_url)
+                    addresses = await self._resolver(origin.host, origin.port)
+                    if not addresses or any(
+                        not _is_global_address(str(addr)) for addr in addresses
+                    ):
+                        raise ValueError(f"blocked non-public address for {origin.host}")
+                async with client.stream("GET", current_url, follow_redirects=False) as response:
+                    if response.status_code in _REDIRECT_STATUS_CODES:
+                        location = str(response.headers.get("location", "")).strip()
+                        if not location:
+                            raise ValueError("redirect without location")
+                        if redirect_count >= _MAX_REDIRECTS:
+                            raise ValueError("too many redirects")
+                        current_url = _validate_public_link_url(urljoin(current_url, location))
+                        continue
+                    response.raise_for_status()
+                    final_url = _validate_public_link_url(str(response.url))
+                    content_type = response.headers.get("content-type", "")
+                    if stop_before_body:
+                        return final_url, content_type, b""
+                    if content_type and not any(
+                        marker in content_type.lower() for marker in ("html", "text/plain", "xml")
+                    ):
+                        raise ValueError(f"non-HTML content-type: {content_type}")
+                    chunks: list[bytes] = []
+                    size = 0
+                    async for chunk in response.aiter_bytes(65536):
+                        chunks.append(chunk)
+                        size += len(chunk)
+                        if size >= self._max_html_bytes:
+                            break
+                    raw = b"".join(chunks)[: self._max_html_bytes]
+                    return final_url, content_type, raw
+            raise ValueError("too many redirects")
         finally:
             await client.aclose()
+
+    async def _expand_short_link(self, url: str) -> str:
+        """Follow a short link's redirects with per-hop SSRF validation."""
+        validated = _validate_public_link_url(url)
+        if self._http_client_factory is not None:
+            final_url, _, _ = await self._fetch_with_custom_factory(
+                validated, stop_before_body=True
+            )
+            return final_url
+        async with self._new_safe_transport() as transport:
+            artifact = await transport.fetch(
+                validated,
+                expected="html",
+                max_bytes=self._max_html_bytes,
+                stop_before_body=True,
+                validate_content_type=False,
+            )
+            return _validate_public_link_url(artifact.final_url)
 
     async def _fetch_html(self, url: str) -> tuple[str, str]:
-        """GET a page with redirect following, returning (final_url, decoded_html).
-
-        The body is capped at ``max_html_bytes``; non-HTML responses are
-        rejected so images/archives never reach the parser.
-        """
-        client = self._new_http_client()
-        try:
-            async with client.stream("GET", url) as response:
-                response.raise_for_status()
-                content_type = response.headers.get("content-type", "")
-                if content_type and not any(
-                    marker in content_type.lower() for marker in ("html", "text/plain", "xml")
-                ):
-                    raise ValueError(f"non-HTML content-type: {content_type}")
-                final_url = str(response.url)
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in response.aiter_bytes(65536):
-                    chunks.append(chunk)
-                    size += len(chunk)
-                    if size >= self._max_html_bytes:
-                        break
-            raw = b"".join(chunks)[: self._max_html_bytes]
-            charset = response.charset_encoding or "utf-8"
-        finally:
-            await client.aclose()
-        return final_url, raw.decode(charset, errors="replace")
+        """GET a page via SafeWebTransport with per-hop SSRF checks and body cap."""
+        validated = _validate_public_link_url(url)
+        if self._http_client_factory is not None:
+            final_url, content_type, raw = await self._fetch_with_custom_factory(
+                validated, stop_before_body=False
+            )
+            charset = _extract_charset(content_type)
+            return final_url, raw.decode(charset, errors="replace")
+        async with self._new_safe_transport() as transport:
+            artifact = await transport.fetch(
+                validated,
+                expected="html",
+                max_bytes=self._max_html_bytes,
+                truncate_on_limit=True,
+                validate_content_type=False,
+            )
+        final_url = _validate_public_link_url(artifact.final_url)
+        raw_ct = artifact.raw_content_type or artifact.content_type
+        if raw_ct and not any(marker in raw_ct.lower() for marker in ("html", "text/plain", "xml")):
+            raise ValueError(f"non-HTML content-type: {raw_ct}")
+        charset = _extract_charset(raw_ct)
+        return final_url, artifact.body.decode(charset, errors="replace")
 
     async def _record_share_events(self, links: list[IngestedLink], message: str) -> int:
         """Record one ``share`` event per successfully fetched link."""

@@ -263,6 +263,7 @@ headed = false     # 调试时设为 true
 12. **账号写入 fail closed**：收藏/稍后再看在视频信息 lookup 前先验证 `SESSDATA + bili_jct`；BV → aid 通过 `_get_json()` 解析 application code，只有非 bool 的正整数 aid 才允许发写 POST。只有最终 favorite resource-deal POST 的 `11201` 会被 client 包装成 `BilibiliFavoriteDuplicateError`，adapter 还要求 resolved action 为 favorite 才映射 `already_synced`；folder/resolver 的 generic `11201` 及非 favorite route 的 duplicate 异常保持 failed。watch-later 的 `90003` 是视频不可用并固定返回 failed。
 13. **收藏夹并发单飞范围**：每个 `BilibiliAPIClient` 按 exact title 持有实例内 `asyncio.Lock`；进入锁后重新查询再决定创建，只避免同一个 client 实例内的并发调用重复创建 `OpenBiliClaw`。不同 client（即使使用同一账号）、不同进程或 event loop 之间没有协调；不宣称 account/process 级全局单飞。
 14. **近期 lane 不扩张请求预算**：生产 composition 只把既有第 1 个 search query 改为 `pubdate` 并收窄到 5 条，不复制关键词、不新建 source strategy，也不提高候选 admission 配额；其 provenance 只用于回放与诊断，避免把“较新”误当成“更相关”。
+15. **跨进程冷却清除、并发锁与凭据安全**：`search_backoff.py` 通过 `cleared_at`/`generation` 使恢复探针清除动作跨进程传播、禁止过期冷却复活、采用单锁原子 CAS `try_consume_search_recovery_probe()` 且不永久缓存失败的 `None` 状态路径；`BilibiliAPIClient` 为限频与 WBI key 刷新增加 `asyncio.Lock`，保护 `resp.json()` 解析，为 `/x/player/wbi/v2` 补齐 WBI 签名，并使 `get_related_videos()`/`get_ranking()` 统一经限频与 `code` 校验；`AuthManager` 复用 `SecretJsonStore` 实现 `0o600` 原子落盘与损坏 JSON 安全回退；`BilibiliBrowser` 为 `communicate()` 补充超时与取消强杀清理。
 
 ## B 站清单双向同步（#144）
 

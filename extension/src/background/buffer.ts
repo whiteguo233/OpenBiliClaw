@@ -209,6 +209,9 @@ async function restoreBuffer(): Promise<void> {
       "[OpenBiliClaw] Buffer restore failed:",
       err instanceof Error ? err.message : String(err),
     );
+    // Reset the memoized restore promise so the next entry point retries
+    // instead of permanently caching an empty state and overwriting disk.
+    bufferReadyPromise = null;
   }
 }
 

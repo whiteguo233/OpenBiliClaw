@@ -970,8 +970,9 @@ def migrate_pipeline_deep_buffers(
     state["buffers"] = raw_buffers
     state[_PIPELINE_DEEP_MIGRATION_MARKER] = True
     try:
-        with open(state_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
+        from openbiliclaw.memory.json_state import write_json_atomic
+
+        write_json_atomic(state_path, state)
     except OSError:
         logger.warning("pipeline deep migration: failed to persist marker/clear", exc_info=True)
 
@@ -1668,6 +1669,7 @@ class ProfileUpdatePipeline:
 
         try:
             profile = self._load_profile()
+            before_profile_dict = profile.to_dict()
             update_result = await update_layer(
                 layer=layer,
                 signals=signals,
@@ -1685,12 +1687,19 @@ class ProfileUpdatePipeline:
             # Put signals back so they're not lost
             buf.signals = signals + buf.signals
             return None
+        except BaseException:
+            # CancelledError / KeyboardInterrupt: put drained signals back
+            # before propagating so buffered events and feedback are never lost.
+            buf.signals = signals + buf.signals
+            raise
 
         buf.last_updated_at = datetime.now().isoformat()
         buf.update_count += 1
 
-        if update_result.changed:
+        profile_dirty = update_result.changed or (profile.to_dict() != before_profile_dict)
+        if profile_dirty:
             self._save_profile(profile)
+        if update_result.changed:
             self._record_changelog(update_result)
 
             # Trigger portrait regeneration if deep layers changed
@@ -1759,7 +1768,10 @@ class ProfileUpdatePipeline:
 
     async def _run_speculator_tick(self, result: FlushResult) -> None:
         """Run speculator lifecycle: expire, promote, generate."""
-        from openbiliclaw.soul.interest_writeback import merge_confirmed_interest
+        from openbiliclaw.soul.interest_writeback import (
+            merge_confirmed_interest,
+            merge_confirmed_interest_into_preference,
+        )
 
         profile = self._load_profile()
         load_runtime_state = getattr(self._memory, "load_discovery_runtime_state", None)
@@ -1809,25 +1821,47 @@ class ProfileUpdatePipeline:
             except Exception:
                 logger.debug("Failed to raise stalemate confusions", exc_info=True)
 
-        # Promote confirmed speculations into the interest layer
+        # Promote confirmed speculations into both preference.json and soul.json
+        # under _ingest_lock, reloading latest disk snapshots after await tick()
+        # so concurrent updates are never clobbered and populate_from_flat_preference()
+        # never wipes promoted speculative interests on the next interest pass.
         if tick_result.promoted:
-            for spec in tick_result.promoted:
-                specifics = [
-                    str(getattr(specific, "name", "")).strip()
-                    for specific in getattr(spec, "specifics", [])
-                    if str(getattr(specific, "name", "")).strip()
-                ]
-                source = str(getattr(spec, "confirmation_source", "") or "speculated")
-                merge_confirmed_interest(
-                    profile,
-                    domain=str(getattr(spec, "domain", "")),
-                    specifics=specifics,
-                    source=source,
-                    first_seen=str(getattr(spec, "created_at", "")),
-                    last_seen=str(getattr(spec, "confirmed_at", "")) or datetime.now().isoformat(),
-                )
+            now_iso = datetime.now().isoformat()
+            async with self._ingest_lock:
+                preference_layer = self._memory.get_layer("preference")
+                latest_profile = self._load_profile()
+                pref_changed = False
+                for spec in tick_result.promoted:
+                    specifics = [
+                        str(getattr(specific, "name", "")).strip()
+                        for specific in getattr(spec, "specifics", [])
+                        if str(getattr(specific, "name", "")).strip()
+                    ]
+                    source = str(getattr(spec, "confirmation_source", "") or "speculated")
+                    domain = str(getattr(spec, "domain", ""))
+                    first_seen = str(getattr(spec, "created_at", ""))
+                    last_seen = str(getattr(spec, "confirmed_at", "")) or now_iso
+                    if merge_confirmed_interest_into_preference(
+                        preference_layer.data,
+                        domain=domain,
+                        specifics=specifics,
+                        source=source,
+                        first_seen=first_seen,
+                        last_seen=last_seen,
+                    ):
+                        pref_changed = True
+                    merge_confirmed_interest(
+                        latest_profile,
+                        domain=domain,
+                        specifics=specifics,
+                        source=source,
+                        first_seen=first_seen,
+                        last_seen=last_seen,
+                    )
 
-            self._save_profile(profile)
+                if pref_changed:
+                    preference_layer.save()
+                self._save_profile(latest_profile)
             changes = [f"猜测兴趣转正: {s.domain}" for s in tick_result.promoted]
             update_result = LayerUpdateResult(
                 layer=OnionLayer.INTEREST,

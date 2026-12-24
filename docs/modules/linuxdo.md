@@ -179,4 +179,4 @@ Linux.do 的 legacy `auth_required` 恒为 `false`，但 `auth.capabilities` 明
 5. E2E 暴露了旧 hash marker 会被 Discourse SPA 清除的问题，可能让任务 tab 误启动普通 collector。dispatcher 改用稳定 query marker 后再次执行真实 feed 任务，Linux.do 行为事件计数前后增量为 0；普通 Linux.do 页面仍能产生预期 snapshot / scroll。针对 2026-08-10 暴露的恢复卡死，修复后再用当前 Chrome worktree build 运行两页 feed：任务进入 `in_progress` 后触发完整 extension reload，runtime stream 两次成功建立，同一 task ID/单一任务行约 25 秒 terminal=ok，返回 37 个不重复 topic，且无遗留 active task。
 6. 扩展全量 1323/1323、TypeScript typecheck、Chrome/Firefox build 与两端 17/17 资产校验通过。真实 search 2/2、related 2/2 候选均经 topic detail 得到作者、浏览、总赞、回复，解决了此前 unavailable 的分支差异；桌面 Web 与移动 Web 已检查 Linux.do 文字卡、作者、分类、日期和互动数展示。Firefox 尚未做同等真实账号安装版 E2E，因此只声明构建和自动化验证完成。
 
-真实验收期间没有调用发帖、回复、点赞、收藏、已读 timing 等写接口；所有站点任务仍只有同源 GET。线上 schema 会随 Discourse/LINUX DO 升级而变化，结构化错误、`degraded` 与 partial preservation 仍是发布后的必要防线。
+真实验收期间没有调用发帖、回复、点赞、收藏、已读 timing 等写接口；所有站点任务仍只有同源 GET。线上 schema 会随 Discourse/LINUX DO 升级而变化，结构化错误、`degraded` 与 partial preservation 仍是发布后的必要防线。`LinuxdoTaskQueue` 已改为按 DB 实例一次性幂等建表（无 `executescript()`），并在 `fail()` 与 `task_result_protocol` 链路强制校验非空 `claim_token`。

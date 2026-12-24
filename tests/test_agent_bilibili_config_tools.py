@@ -162,7 +162,9 @@ class TestUpdateConfig:
         save_config(ctx.config, path)
         original = path.read_text()
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "llm.default_provider", "value": "nonexistent-provider"}
+            "update_config",
+            {"key": "llm.default_provider", "value": "nonexistent-provider"},
+            approved=True,
         )
         assert not result.ok
         assert "llm.default_provider" in result.content
@@ -176,7 +178,9 @@ class TestUpdateConfig:
         ctx = self._ctx(config_persist_hook=lambda cfg: persisted.append(cfg))
         original = ctx.config.discovery.admission_min_score
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "discovery.admission_min_score", "value": value}
+            "update_config",
+            {"key": "discovery.admission_min_score", "value": value},
+            approved=True,
         )
         assert not result.ok
         assert ctx.config.discovery.admission_min_score == original
@@ -190,7 +194,9 @@ class TestUpdateConfig:
             config_reload_hook=lambda cfg: reloaded.append(cfg.language),
         )
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "language", "value": "en-US", "reason": "用户要求"}
+            "update_config",
+            {"key": "language", "value": "en-US", "reason": "用户要求"},
+            approved=True,
         )
         assert result.ok
         assert ctx.config.language == "en-US"
@@ -202,7 +208,7 @@ class TestUpdateConfig:
     async def test_secret_key_refused(self) -> None:
         ctx = self._ctx(config_persist_hook=lambda cfg: "/tmp/config.toml")
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "llm.deepseek.api_key", "value": "sk-x"}
+            "update_config", {"key": "llm.deepseek.api_key", "value": "sk-x"}, approved=True
         )
         assert not result.ok
         assert "敏感" in result.content
@@ -211,7 +217,7 @@ class TestUpdateConfig:
     async def test_path_key_refused(self) -> None:
         ctx = self._ctx(config_persist_hook=lambda cfg: "/tmp/config.toml")
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "data_dir", "value": "/elsewhere"}
+            "update_config", {"key": "data_dir", "value": "/elsewhere"}, approved=True
         )
         assert not result.ok
         assert "不允许" in result.content
@@ -219,7 +225,7 @@ class TestUpdateConfig:
     async def test_unknown_key_refused(self) -> None:
         ctx = self._ctx(config_persist_hook=lambda cfg: "/tmp/config.toml")
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "llm.no_such_field", "value": "x"}
+            "update_config", {"key": "llm.no_such_field", "value": "x"}, approved=True
         )
         assert not result.ok
         assert "不存在" in result.content
@@ -230,6 +236,7 @@ class TestUpdateConfig:
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
             "update_config",
             {"key": "scheduler.auto_update_enabled", "value": "false" if current else "true"},
+            approved=True,
         )
         assert result.ok, result.content
         assert ctx.config.scheduler.auto_update_enabled is (not current)
@@ -237,7 +244,9 @@ class TestUpdateConfig:
     async def test_bool_coercion_failure_is_readable(self) -> None:
         ctx = self._ctx(config_persist_hook=lambda cfg: "/tmp/config.toml")
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "scheduler.auto_update_enabled", "value": "maybe"}
+            "update_config",
+            {"key": "scheduler.auto_update_enabled", "value": "maybe"},
+            approved=True,
         )
         assert not result.ok
         assert "布尔" in result.content
@@ -249,7 +258,7 @@ class TestUpdateConfig:
         ctx = self._ctx(config_persist_hook=_failing_hook)
         before = ctx.config.language
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "language", "value": "en-US"}
+            "update_config", {"key": "language", "value": "en-US"}, approved=True
         )
         assert not result.ok
         assert result.error == "handler_error"
@@ -283,7 +292,7 @@ class TestUpdateConfig:
         ctx.config_persist_hook = persist
         ctx.config_reload_hook = reload
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "language", "value": "en-US"}
+            "update_config", {"key": "language", "value": "en-US"}, approved=True
         )
 
         assert not result.ok
@@ -299,7 +308,7 @@ class TestUpdateConfig:
 
     async def test_missing_persist_hook_is_unavailable(self) -> None:
         result = await _registry(build_config_tools, ctx=self._ctx()).dispatch(
-            "update_config", {"key": "language", "value": "en-US"}
+            "update_config", {"key": "language", "value": "en-US"}, approved=True
         )
         assert not result.ok
         assert result.error == "handler_error"
@@ -307,7 +316,7 @@ class TestUpdateConfig:
     async def test_same_value_is_a_noop(self) -> None:
         ctx = self._ctx(config_persist_hook=lambda cfg: "/tmp/config.toml")
         result = await _registry(build_config_tools, ctx=ctx).dispatch(
-            "update_config", {"key": "language", "value": ctx.config.language}
+            "update_config", {"key": "language", "value": ctx.config.language}, approved=True
         )
         assert result.ok
         assert "无需修改" in result.content

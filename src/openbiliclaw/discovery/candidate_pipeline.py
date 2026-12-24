@@ -175,24 +175,21 @@ class DiscoveryCandidatePipeline:
     )
 
     def __post_init__(self) -> None:
-        # The evaluator lives in-process, so any 'evaluating' row found at
-        # process start is orphaned by a crash/restart. Database.initialize()
-        # only resets claims already ≥30 min stale — restart orphans are
-        # typically seconds old, slipped through, and nothing swept later:
-        # they count toward the supply target ("target_reached") but the
-        # drain only claims 'pending_eval' and enforce_pool_cap never deletes
-        # in-flight rows, so the pool starves indefinitely (field log
-        # 2026-07-05: 40 immortal rows, pool_available=0 for good).
+        # Only sweep genuinely stale 'evaluating' claims on first pipeline init
+        # in this process. Using max_age_minutes=0 would unconditionally wipe
+        # active leases held by a sibling discovery_worker process whenever any
+        # API/CLI/recommendation_server process starts up.
         global _orphan_eval_claims_released
         if _orphan_eval_claims_released:
             return
         _orphan_eval_claims_released = True
-        released = self._release_stale_eval_claims(max_age_minutes=0)
+        released = self._release_stale_eval_claims(max_age_minutes=_STALE_EVAL_CLAIM_MINUTES)
         if released:
             logger.warning(
-                "released %s orphaned 'evaluating' claim(s) left by a previous run; "
+                "released %s stale 'evaluating' claim(s) older than %s min; "
                 "re-queued as pending_eval",
                 released,
+                _STALE_EVAL_CLAIM_MINUTES,
             )
 
     def _release_stale_eval_claims(self, *, max_age_minutes: int) -> int:
@@ -631,6 +628,11 @@ class DiscoveryCandidatePipeline:
             item = row_to_discovered_content(durable_row)
             final_score = float(item.relevance_score or 0.0)
             if self._is_recently_viewed(item, recently_viewed):
+                self.database.reject_discovery_candidate(
+                    candidate_id,
+                    status=REJECTED_RECENTLY_VIEWED,
+                    reason="recently viewed",
+                )
                 rejected += 1
                 continue
             temporal = evaluate_temporal_eligibility(
@@ -660,6 +662,14 @@ class DiscoveryCandidatePipeline:
                 rejected += 1
                 continue
             if final_score < self._threshold_for(durable_row):
+                # Storage re-grounding can flip a rejected_temporal_stale row
+                # back to 'evaluated'; explicitly mark low-score rows rejected
+                # so they do not linger in 'evaluated' and re-enter admission.
+                self.database.reject_discovery_candidate(
+                    candidate_id,
+                    status=REJECTED_LOW_SCORE,
+                    reason=f"score {final_score:.2f} below threshold",
+                )
                 rejected += 1
                 continue
             accepted.append((durable_row, item))

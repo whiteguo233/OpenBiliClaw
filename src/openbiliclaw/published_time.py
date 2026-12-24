@@ -38,7 +38,7 @@ def _as_datetime(value: object, *, lower: datetime, upper: datetime) -> datetime
             numeric = float(value)
         except (OverflowError, ValueError):
             return None
-        if not math.isfinite(numeric):
+        if not math.isfinite(numeric) or numeric <= 0:
             return None
         for seconds in (numeric, numeric / 1000):
             try:
@@ -54,6 +54,11 @@ def _as_datetime(value: object, *, lower: datetime, upper: datetime) -> datetime
     if re.fullmatch(r"\d{8}", text):
         try:
             return datetime.strptime(text, "%Y%m%d").replace(tzinfo=UTC)
+        except ValueError:
+            return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            return datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=UTC)
         except ValueError:
             return None
     if re.fullmatch(r"[+-]?\d+(?:\.\d+)?", text):

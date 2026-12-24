@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -85,6 +87,15 @@ class ClaudeProvider(LLMProvider):
     @property
     def name(self) -> str:
         return "claude"
+
+    async def aclose(self) -> None:
+        """Close the underlying AsyncAnthropic HTTP client pool idempotently."""
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            with suppress(Exception):
+                result = close_fn()
+                if inspect.isawaitable(result):
+                    await result
 
     async def complete(
         self,

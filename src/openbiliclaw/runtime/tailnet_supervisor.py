@@ -36,6 +36,7 @@ _STDERR_TAIL_LINES = 20
 _STDERR_LINE_LIMIT = 2_000
 _DRAIN_JOIN_TIMEOUT = 1.0
 _SELF_TEST_TIMEOUT = 30.0
+_GO_BUILD_TIMEOUT = 180.0
 
 TailnetEvent = dict[str, object]
 TailnetEventCallback = Callable[[TailnetEvent], None]
@@ -588,17 +589,23 @@ def build_tailnet_helper(config: TailnetRuntimeConfig) -> Path:
     ]
 
     try:
-        build_result = subprocess.run(
-            build_command,
-            cwd=source_dir,
-            env=child_environment,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            **no_window_kwargs(),
-        )
+        try:
+            build_result = subprocess.run(
+                build_command,
+                cwd=source_dir,
+                env=child_environment,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=_GO_BUILD_TIMEOUT,
+                check=False,
+                **no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TailnetSupervisorError(
+                f"Tailnet helper build timed out after {_GO_BUILD_TIMEOUT:g} seconds"
+            ) from exc
         if build_result.returncode != 0:
             detail = _command_failure_detail(build_result, secrets)
             suffix_text = f": {detail}" if detail else ""
@@ -679,6 +686,7 @@ class TailnetSupervisor:
         self._secrets: tuple[str, ...] = ()
         self._staged_bootstrap_path: Path | None = None
         self._lock = threading.RLock()
+        self._starting = False
         self._stopping = threading.Event()
         self._finished = threading.Event()
 
@@ -714,9 +722,17 @@ class TailnetSupervisor:
     def start(self) -> TailnetSupervisor:
         """Discover and start the helper, then send its one-line bootstrap message."""
         with self._lock:
-            if self._process is not None:
+            if self._process is not None or self._starting:
                 raise TailnetSupervisorError("Tailnet helper has already been started")
+            self._starting = True
 
+        try:
+            return self._start_unlocked()
+        finally:
+            with self._lock:
+                self._starting = False
+
+    def _start_unlocked(self) -> TailnetSupervisor:
         helper_path = find_tailnet_helper(self._config)
         self._ensure_private_state_dir()
         child_environment, environment_bootstrap, secrets = _private_child_environment()
@@ -775,6 +791,10 @@ class TailnetSupervisor:
             raise TailnetSupervisorError(str(event["message"])) from exc
 
         if process.stdin is None or process.stdout is None or process.stderr is None:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
             with suppress(OSError):
                 process.kill()
             raise TailnetSupervisorError("Tailnet helper was started without the required pipes")
@@ -825,7 +845,7 @@ class TailnetSupervisor:
         if failure is not None:
             raise failure
 
-    def stop(self, *, grace_timeout: float = 2.0, terminate_timeout: float = 1.0) -> None:
+    def stop(self, *, grace_timeout: float = 3.0, terminate_timeout: float = 2.0) -> None:
         """Close stdin first, then escalate to terminate and kill when necessary."""
         process = self.process
         if process is None:
@@ -846,6 +866,10 @@ class TailnetSupervisor:
                     process.kill()
                 self._finished.wait(max(0.0, terminate_timeout))
         self._join_background_threads()
+        for stream in (process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                with suppress(OSError):
+                    stream.close()
 
     def __enter__(self) -> TailnetSupervisor:
         return self.start()
@@ -898,34 +922,42 @@ class TailnetSupervisor:
         self._monitor_thread.start()
 
     def _drain_stdout(self, stream: IO[str]) -> None:
-        for raw_line in stream:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                decoded = json.loads(line)
-            except json.JSONDecodeError:
-                logger.warning("Tailnet helper wrote a non-JSON line to stdout")
-                self._record_event(
-                    {
-                        "protocol": _PROTOCOL_VERSION,
-                        "event": "error",
-                        "code": "invalid_event",
-                        "message": "Tailnet helper emitted invalid JSON",
-                    }
-                )
-                continue
-            if not isinstance(decoded, dict):
-                logger.warning("Tailnet helper wrote a non-object JSON event")
-                continue
-            self._record_event(cast("TailnetEvent", decoded))
+        try:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    decoded = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Tailnet helper wrote a non-JSON line to stdout")
+                    self._record_event(
+                        {
+                            "protocol": _PROTOCOL_VERSION,
+                            "event": "error",
+                            "code": "invalid_event",
+                            "message": "Tailnet helper emitted invalid JSON",
+                        }
+                    )
+                    continue
+                if not isinstance(decoded, dict):
+                    logger.warning("Tailnet helper wrote a non-object JSON event")
+                    continue
+                self._record_event(cast("TailnetEvent", decoded))
+        finally:
+            with suppress(OSError):
+                stream.close()
 
     def _drain_stderr(self, stream: IO[str]) -> None:
-        for raw_line in stream:
-            line = self._redact_text(raw_line.rstrip())[:_STDERR_LINE_LIMIT]
-            if line:
-                with self._lock:
-                    self._stderr_tail.append(line)
+        try:
+            for raw_line in stream:
+                line = self._redact_text(raw_line.rstrip())[:_STDERR_LINE_LIMIT]
+                if line:
+                    with self._lock:
+                        self._stderr_tail.append(line)
+        finally:
+            with suppress(OSError):
+                stream.close()
 
     def _redact_text(self, value: str) -> str:
         redacted = value

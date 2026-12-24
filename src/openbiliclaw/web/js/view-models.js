@@ -380,6 +380,22 @@ function formatCompactRuntimeTopicList(topics) {
 
 // ── URL Builders ─────────────────────────────────────────────
 
+export function sanitizeExternalUrl(raw) {
+  if (typeof globalThis.OpenBiliClawUrlSanitizer?.sanitizeExternalUrl === "function") {
+    return globalThis.OpenBiliClawUrlSanitizer.sanitizeExternalUrl(raw);
+  }
+  const text = normalizeText(raw);
+  if (!text) return "";
+  if (/[\u0000-\u001f\u007f]/.test(text)) return "";
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
 export function buildVideoUrl(bvid) {
   return `https://www.bilibili.com/video/${normalizeText(bvid)}`;
 }
@@ -393,7 +409,7 @@ export function buildTwitterUrl(statusId) {
 }
 
 export function buildContentUrl(item) {
-  if (item?.content_url) return item.content_url;
+  if (item?.content_url) return sanitizeExternalUrl(item.content_url);
   const platform = normalizeSourcePlatform(item);
   const vid = normalizeText(item?.content_id || item?.bvid);
   if (!vid) return "";

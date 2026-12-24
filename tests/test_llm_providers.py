@@ -1675,13 +1675,14 @@ async def test_ollama_provider_default_num_ctx_uses_openai_shim(
     the native /api/chat client must never be constructed."""
     import httpx
 
+    provider = OllamaProvider(model="llama3", base_url="http://localhost:11434/v1")
+    assert provider._trust_env is False
+
     class _ExplodingClient:
         def __init__(self, *args: object, **kwargs: object) -> None:
             raise AssertionError("native /api/chat client built when num_ctx=0")
 
     monkeypatch.setattr(httpx, "AsyncClient", _ExplodingClient)
-
-    provider = OllamaProvider(model="llama3", base_url="http://localhost:11434/v1")
 
     async def fake_request(**kwargs: object) -> SimpleNamespace:
         return _openai_response("shim-ok")

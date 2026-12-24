@@ -741,10 +741,18 @@ class RecommendationEngine:
             curator_history_limit=max(1, int(getattr(self._curator, "_history_window", 30))),
         )
         rows = [dict(row) for row in snapshot.candidate_rows]
-        candidates = self._enforce_platform_scope(self._rows_to_discovered(rows), scope)
+        discovered = self._rows_to_discovered(rows)
+        paired = list(zip(discovered, rows, strict=True))
+        scoped_items = self._enforce_platform_scope(discovered, scope)
+        scoped_ids = {id(item) for item in scoped_items}
+        row_by_item_id: dict[int, dict[str, Any]] = {}
+        for card, row in paired:
+            if id(card) not in scoped_ids:
+                continue
+            row_by_item_id[id(card)] = dict(row)
         candidates = [
             card
-            for card in candidates
+            for card in scoped_items
             if card.item_key not in excluded_keys
             and card.bvid not in excluded_keys
             and card.bvid not in snapshot.seen_bvids
@@ -777,8 +785,9 @@ class RecommendationEngine:
             for group in groups.values():
                 if group and len(selected) < limit:
                     selected.append(group.pop(0))
-        selected_keys = {card.item_key for card in selected}
-        raw_rows = tuple(row for row in rows if str(row.get("item_key", "")) in selected_keys)
+        raw_rows = tuple(
+            row_by_item_id[id(card)] for card in selected if id(card) in row_by_item_id
+        )
         return DirectorCandidateSnapshot(
             items=tuple(selected),
             source_rows=raw_rows,
@@ -884,6 +893,7 @@ class RecommendationEngine:
         pool_snapshot_started = time.perf_counter()
         snapshot: Any | None = None
         curator_snapshot: tuple[list[dict[str, object]], list[dict[str, object]]] | None = None
+        platform_floor_keys: set[str] = set()
         # Read current inventory on the dedicated SQLite worker. Worker JSON
         # snapshots cannot fence consumption or apply concurrent feedback.
         snapshot_loader = getattr(self._database, "load_pool_serve_snapshot_async", None)
@@ -901,10 +911,13 @@ class RecommendationEngine:
                 snapshot_kwargs["source_platform"] = scope
             snapshot = await snapshot_loader(**snapshot_kwargs)
             pool_readiness = dict(snapshot.readiness)
-            candidates = self._enforce_platform_scope(
-                self._rows_to_discovered(list(snapshot.candidate_rows)),
-                scope,
-            )
+            discovered_rows = self._rows_to_discovered(list(snapshot.candidate_rows))
+            topup_total = sum(int(count) for _, count in (snapshot.platform_topups or ()))
+            if topup_total > 0 and discovered_rows:
+                platform_floor_keys.update(
+                    item.scoring_key for item in discovered_rows[-topup_total:]
+                )
+            candidates = self._enforce_platform_scope(discovered_rows, scope)
             loaded_count = int(snapshot.loaded_count)
             if snapshot.platform_topups:
                 logger.info(
@@ -926,6 +939,7 @@ class RecommendationEngine:
             )
         else:
             # Compatibility path for test doubles and third-party adapters.
+            self._last_compat_platform_floor_keys: frozenset[str] = frozenset()
             pool_readiness = await asyncio.to_thread(self._pool_readiness_counts)
             if int(pool_readiness.get("available", 0)) > 0:
                 # Same rule as the snapshot loader: subclasses and test doubles
@@ -946,6 +960,7 @@ class RecommendationEngine:
                 ) = await asyncio.to_thread(
                     partial(self._load_filtered_serve_candidates, profile, **loader_kwargs)
                 )
+                platform_floor_keys.update(getattr(self, "_last_compat_platform_floor_keys", ()))
             else:
                 candidates = []
                 loaded_count = 0
@@ -1043,9 +1058,20 @@ class RecommendationEngine:
                 ),
             )
         # Bound the MMR/diversity selector even for compatibility loaders that
-        # return more rows than the requested candidate limit.
+        # return more rows than the requested candidate limit, while preserving
+        # trailing Platform Floor top-up rows so secondary platforms are never
+        # silently truncated away.
         if len(candidates) > candidate_limit:
-            candidates = candidates[:candidate_limit]
+            if platform_floor_keys:
+                primary_window = [
+                    item for item in candidates if item.scoring_key not in platform_floor_keys
+                ]
+                floor_window = [
+                    item for item in candidates if item.scoring_key in platform_floor_keys
+                ]
+                candidates = [*primary_window[:candidate_limit], *floor_window]
+            else:
+                candidates = candidates[:candidate_limit]
 
         score_override, amplification_guard = await asyncio.to_thread(
             self._score_candidates_with_curator,
@@ -1106,6 +1132,11 @@ class RecommendationEngine:
         # empty (all signals off / no centroids) — ranking stays byte-identical.
         combined_bonus = self._normalize_bonus_per_platform(candidates, combined_bonus)
 
+        curator_relevance_weight: float | None = None
+        if score_override:
+            weights = getattr(self._curator, "_weights", None)
+            curator_relevance_weight = float(getattr(weights, "relevance", 0.30) or 0.30)
+
         (
             ranked,
             selector_worker_ms,
@@ -1117,6 +1148,7 @@ class RecommendationEngine:
             embeddings=embeddings,
             amplification_guard=amplification_guard,
             relevance_bonus=combined_bonus,
+            bonus_scale=curator_relevance_weight,
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
@@ -2911,6 +2943,10 @@ class RecommendationEngine:
         # applies the pool admission predicate (confidence >= min_score) and
         # silently dropped low-confidence feedback rows, so a rebuild saw
         # only a fraction of the feedback and built too few centroids.
+        latest_feedback_reader = getattr(self._database, "latest_feedback_at", None)
+        snapshot_feedback_at = (
+            str(latest_feedback_reader() or "") if callable(latest_feedback_reader) else ""
+        )
         fetch_covers = getattr(self._database, "get_feedback_covers", None)
         rows = (
             fetch_covers(limit=500)
@@ -3006,33 +3042,32 @@ class RecommendationEngine:
         # from centroid construction (kept raw in the feedback table for later
         # hard-negative use). Conservative drop_margin: on small feedback sets a
         # single drop shifts the centroid a lot, so only clear cases are pruned.
-        cleaned = cross_clean_labels(pos_vecs, neg_vecs, k=3, drop_margin=0.08)
-        if cleaned.dropped_pos or cleaned.dropped_neg:
-            logger.info(
-                "Visual profile cross-clean dropped %d pos / %d neg covers (label noise "
-                "in enemy territory); clustering %d pos / %d neg",
-                len(cleaned.dropped_pos),
-                len(cleaned.dropped_neg),
-                len(cleaned.kept_pos),
-                len(cleaned.kept_neg),
-            )
-        # Cold-start floor: only build centroids for a polarity that has enough
-        # embedded covers. Below the floor the kNN cross-clean is degenerate and
-        # a 2-cover mean is a fragile, noise-dominated centroid — better to
-        # abstain (no centroids -> bonus map returns {} -> ranking unchanged)
-        # than to ship a biased profile. Per-polarity: a polarity that clears
-        # the floor is built even if the other doesn't (pure-pos / pure-neg cold
-        # start, which the margin scoring handles: the missing side contributes
-        # s=0, so only boosts or only suppressions fire).
+        # Only cross-clean when both polarities meet the cold-start floor;
+        # cleaning against a tiny/empty opposite set can prune valid samples.
+        if (
+            len(pos_vecs) >= _VISUAL_PROFILE_MIN_FEEDBACK
+            and len(neg_vecs) >= _VISUAL_PROFILE_MIN_FEEDBACK
+        ):
+            cleaned = cross_clean_labels(pos_vecs, neg_vecs, k=3, drop_margin=0.08)
+            if cleaned.dropped_pos or cleaned.dropped_neg:
+                logger.info(
+                    "Visual profile cross-clean dropped %d pos / %d neg covers (label noise "
+                    "in enemy territory); clustering %d pos / %d neg",
+                    len(cleaned.dropped_pos),
+                    len(cleaned.dropped_neg),
+                    len(cleaned.kept_pos),
+                    len(cleaned.kept_neg),
+                )
+            kept_pos = cleaned.kept_pos
+            kept_neg = cleaned.kept_neg
+        else:
+            kept_pos = pos_vecs
+            kept_neg = neg_vecs
         pos_clusters = (
-            build_centroids(cleaned.kept_pos)
-            if len(pos_vecs) >= _VISUAL_PROFILE_MIN_FEEDBACK
-            else []
+            build_centroids(kept_pos) if len(pos_vecs) >= _VISUAL_PROFILE_MIN_FEEDBACK else []
         )
         neg_clusters = (
-            build_centroids(cleaned.kept_neg)
-            if len(neg_vecs) >= _VISUAL_PROFILE_MIN_FEEDBACK
-            else []
+            build_centroids(kept_neg) if len(neg_vecs) >= _VISUAL_PROFILE_MIN_FEEDBACK else []
         )
         # Partial cold-start: one polarity cleared the floor, the other didn't.
         # The built side still scores (pure-pos / pure-neg cold start via the
@@ -3076,14 +3111,24 @@ class RecommendationEngine:
         # succeeds (pitfall rule 2: never persist failed/empty results).
         has_feedback = bool(pos_urls or neg_urls)
         total_failures = pos_failures + neg_failures
+        valid_vec_count = len(pos_vecs) + len(neg_vecs)
         if has_feedback and total_failures:
+            if valid_vec_count == 0 or (
+                not stored and len(pos_urls) + len(neg_urls) >= _VISUAL_PROFILE_MIN_FEEDBACK
+            ):
+                logger.warning(
+                    "Visual profile rebuild had %d cover/embed failure(s) with no usable "
+                    "centroids; preserving existing %d centroids for retry",
+                    total_failures,
+                    len(self._visual_profile_cache or []),
+                )
+                return 0
             logger.warning(
-                "Visual profile rebuild had %d transient cover/embed failure(s); "
-                "preserving existing %d centroids for retry",
+                "Visual profile rebuild skipped %d failed/mismatched cover(s) and continued "
+                "with %d usable vector(s)",
                 total_failures,
-                len(self._visual_profile_cache or []),
+                valid_vec_count,
             )
-            return 0
         if not stored and has_feedback:
             # Distinguish cold-start (expected: below the feedback floor) from a
             # genuine transient failure (enough data, but embeds failed / every
@@ -3111,13 +3156,11 @@ class RecommendationEngine:
                     len(self._visual_profile_cache or []),
                 )
             record_state = getattr(self._database, "record_user_visual_profile_rebuild", None)
-            latest_feedback_reader = getattr(self._database, "latest_feedback_at", None)
-            feedback_at = latest_feedback_reader() if callable(latest_feedback_reader) else ""
             if callable(record_state):
                 record_state(
                     embedding_fingerprint=embedding_fingerprint,
                     embedding_dimension=embedding_dimension,
-                    feedback_at=str(feedback_at or ""),
+                    feedback_at=snapshot_feedback_at,
                     status="cold_start",
                 )
             return 0
@@ -3136,12 +3179,10 @@ class RecommendationEngine:
             self._load_visual_profile_cache()
             record_state = getattr(self._database, "record_user_visual_profile_rebuild", None)
             if callable(record_state):
-                latest_feedback_reader = getattr(self._database, "latest_feedback_at", None)
-                feedback_at = latest_feedback_reader() if callable(latest_feedback_reader) else ""
                 record_state(
                     embedding_fingerprint=embedding_fingerprint,
                     embedding_dimension=embedding_dimension,
-                    feedback_at=str(feedback_at or ""),
+                    feedback_at=snapshot_feedback_at,
                     status="success",
                 )
         except Exception:
@@ -3401,20 +3442,36 @@ class RecommendationEngine:
                 default=0.0,
             ),
         )
+        # Damping floor + stretch cap prevent a singleton tiny positive/negative
+        # noise value (e.g. +0.001) on a secondary platform from being amplified
+        # 200x up to global_positive_max while preserving fair alignment for
+        # genuine multi-platform signal gaps.
+        min_scale_floor = 0.02
+        max_platform_stretch = 3.0
         for items in groups.values():
             positive_max = max((value for _, value in items if value > 0.0), default=0.0)
             negative_magnitude = max((-value for _, value in items if value < 0.0), default=0.0)
             for scoring_key, bonus in items:
                 if bonus > 0.0 and positive_max > 0.0:
-                    target = global_positive_max if multi_platform else min(cap, positive_max)
-                    normalized[scoring_key] = min(cap, target * bonus / positive_max)
+                    if multi_platform:
+                        scale = min(
+                            global_positive_max / max(positive_max, min_scale_floor),
+                            max_platform_stretch,
+                        )
+                        normalized[scoring_key] = min(cap, bonus * scale)
+                    else:
+                        target = min(cap, positive_max)
+                        normalized[scoring_key] = min(cap, target * bonus / positive_max)
                 elif bonus < 0.0 and negative_magnitude > 0.0:
-                    target = (
-                        global_negative_magnitude
-                        if multi_platform
-                        else min(cap, negative_magnitude)
-                    )
-                    normalized[scoring_key] = -min(cap, target * (-bonus) / negative_magnitude)
+                    if multi_platform:
+                        scale = min(
+                            global_negative_magnitude / max(negative_magnitude, min_scale_floor),
+                            max_platform_stretch,
+                        )
+                        normalized[scoring_key] = -min(cap, (-bonus) * scale)
+                    else:
+                        target = min(cap, negative_magnitude)
+                        normalized[scoring_key] = -min(cap, target * (-bonus) / negative_magnitude)
                 else:
                     normalized[scoring_key] = 0.0
         return normalized
@@ -4710,7 +4767,8 @@ class RecommendationEngine:
         agree on the cache key — otherwise the warm side fills L2 with
         one shape while serve() looks up a different one and never hits.
         """
-        return (f"{content.title or ''} {(content.description or '')[:160]}").strip()[:200]
+        body = (content.description or "").strip() or (content.body_text or "").strip()
+        return (f"{content.title or ''} {body[:160]}").strip()[:200]
 
     async def _fetch_candidate_embeddings(
         self,
@@ -4817,6 +4875,7 @@ class RecommendationEngine:
         mmr_alpha: float = 0.5,
         mmr_beta: float = 0.5,
         relevance_bonus: dict[str, float] | None = None,
+        bonus_scale: float | None = None,
     ) -> tuple[list[DiscoveredContent], float, float]:
         """Return ranking plus worker CPU/wall and loop-resume delay timings."""
 
@@ -4831,6 +4890,7 @@ class RecommendationEngine:
                 mmr_alpha=mmr_alpha,
                 mmr_beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
+                bonus_scale=bonus_scale,
             )
             worker_finished = time.perf_counter()
             return selected, (worker_finished - worker_started) * 1000.0, worker_finished
@@ -4859,13 +4919,20 @@ class RecommendationEngine:
         mmr_alpha: float = 0.5,
         mmr_beta: float = 0.5,
         relevance_bonus: dict[str, float] | None = None,
+        bonus_scale: float | None = None,
     ) -> list[DiscoveredContent]:
         bonus = relevance_bonus or {}
+        effective_bonus_scale = (
+            float(bonus_scale) if bonus_scale is not None else (0.30 if score_override else 1.0)
+        )
         if score_override:
             ranked = sorted(
                 candidates,
                 key=lambda item: (
-                    -(score_override.get(item.scoring_key, 0.0) + bonus.get(item.scoring_key, 0.0))
+                    -(
+                        score_override.get(item.scoring_key, 0.0)
+                        + effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
+                    )
                 ),
             )
         else:
@@ -4891,6 +4958,7 @@ class RecommendationEngine:
                 alpha=mmr_alpha,
                 beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
+                bonus_scale=effective_bonus_scale,
             )
 
         def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
@@ -5066,6 +5134,7 @@ class RecommendationEngine:
         alpha: float,
         beta: float,
         relevance_bonus: dict[str, float] | None = None,
+        bonus_scale: float | None = None,
     ) -> list[DiscoveredContent]:
         """Greedy Maximum Marginal Relevance pick with existing string caps.
 
@@ -5124,6 +5193,9 @@ class RecommendationEngine:
             return style_counts.get(cls._style_token(item), 0) >= per_style_cap
 
         bonus = relevance_bonus or {}
+        effective_bonus_scale = (
+            float(bonus_scale) if bonus_scale is not None else (0.30 if score_override else 1.0)
+        )
 
         def _relevance(item: DiscoveredContent) -> float:
             base = (
@@ -5131,7 +5203,7 @@ class RecommendationEngine:
                 if score_override
                 else float(item.relevance_score or 0.0)
             )
-            return base + bonus.get(item.scoring_key, 0.0)
+            return base + effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
 
         # Same vectors and cosine implementation throughout this selection.
         # Cache exact pair results locally; never share scores across batches.
@@ -5493,11 +5565,15 @@ class RecommendationEngine:
                 reply_count=int(row.get("reply_count", 0) or 0),
                 retweet_count=int(row.get("retweet_count", 0) or 0),
                 bookmark_count=int(row.get("bookmark_count", 0) or 0),
+                rating_score=float(row.get("rating_score", 0.0) or 0.0),
+                rating_count=int(row.get("rating_count", 0) or 0),
+                source_rank=int(row.get("source_rank", 0) or 0),
                 author_name=str(row.get("author_name", "") or ""),
                 tags=self._parse_tags(row.get("tags", "[]")),
                 topic_key=str(row.get("topic_key", "")),
                 topic_group=str(row.get("topic_group", "")),
                 style_key=str(row.get("style_key", "")),
+                franchise_key=str(row.get("franchise_key", "") or ""),
                 temporal_class=str(row.get("temporal_class", "") or "unknown"),
                 temporal_confidence=float(row.get("temporal_confidence", 0.0) or 0.0),
                 temporal_reason=str(row.get("temporal_reason", "") or ""),
@@ -5684,6 +5760,7 @@ class RecommendationEngine:
             return candidates
 
         seen_bvids = {item.bvid for item in candidates if item.bvid}
+        added_keys: list[str] = []
         topped_up: list[tuple[str, int]] = []
         for platform in missing:
             try:
@@ -5698,9 +5775,11 @@ class RecommendationEngine:
                 if item.bvid:
                     seen_bvids.add(item.bvid)
                 candidates.append(item)
+                added_keys.append(item.scoring_key)
                 added += 1
             if added:
                 topped_up.append((platform, added))
+        self._last_compat_platform_floor_keys = frozenset(added_keys)
         if topped_up:
             logger.info(
                 "serve platform floor topped up %s",
@@ -5831,7 +5910,7 @@ class RecommendationEngine:
             cls._normalize_dislike_match_text(item.pool_topic_label),
             cls._normalize_dislike_match_text(item.description),
             cls._normalize_dislike_match_text(item.up_name),
-            cls._normalize_dislike_match_text((item.body_text or "")[:800]),
+            cls._normalize_dislike_match_text(item.body_text or ""),
             *[cls._normalize_dislike_match_text(tag) for tag in item.tags],
         ]
         # Scope parity with recommendation.exclusion: only phrase terms may

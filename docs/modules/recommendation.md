@@ -1,5 +1,14 @@
 # 推荐引擎
 
+## 审计稳定性修复（2026-12，待发布）
+
+| 修复项 | 接口与行为 |
+|---|---|
+| 平台保底保留 | `serve()` 按 `candidate_limit` 截断主候选窗时保留尾部 Platform Floor 保底行，不再将次要平台保底候选切片丢弃。 |
+| 完整字段反序列化与避雷对齐 | `_rows_to_discovered()` 补全 `franchise_key`、`rating_score`、`rating_count`、`source_rank` 映射，恢复 Curator 踩 IP 降权与目录指标保真；`_matches_disliked_topic()` 与 `recommendation/exclusion.py` 统一匹配完整 `body_text`；`_mmr_embedding_text()` 与发现预热同步纳入 `body_text` 回退。 |
+| 视觉画像重建容错 | `_rebuild_visual_profile_impl()` 跳过单条封面抓取/嵌入/维度失败并基于剩余有效样本构建质心与落盘回执（仅在全部失败或无可用质心时中止），避免触发无限重试风暴；启动前快照 `latest_feedback_at` 且双极性达冷启动下限后再执行 `cross_clean_labels`。 |
+| 多平台 Bonus 阻尼与 MMR 同尺度缩放 | `_normalize_bonus_per_platform()` 对多平台小幅信号增加下界阻尼（`0.02`）与最大拉伸倍率上限（`3.0x`），避免单条微小正值被极值拉伸；MMR 与初始排序在存在 Curator `score_override` 时按 `w.relevance` 折算 `relevance_bonus`。 |
+
 ## Provider 结构统一（2026-11-06，应用待发布）
 
 | 已实现能力 | 公共接口与行为 |

@@ -37,7 +37,7 @@ const (
 	defaultHostname    = "openbiliclaw-host"
 	defaultListenPort  = 8420
 	defaultBackendPort = 8420
-	shutdownTimeout    = 5 * time.Second
+	shutdownTimeout    = 2 * time.Second
 	readHeaderTimeout  = 10 * time.Second
 )
 
@@ -412,6 +412,9 @@ func runTailnet(
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	shutdownErr := httpServer.Shutdown(shutdownCtx)
 	shutdownCancel()
+	if shutdownErr != nil {
+		_ = httpServer.Close()
+	}
 	listenerErr := listener.Close()
 	tsnetErr := server.Close()
 

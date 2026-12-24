@@ -1,5 +1,13 @@
 # 桌面 Web（Desktop Web UI）
 
+## 外链安全、鉴权头与实时流退避（2026-12-24）
+
+| 已实现能力 | 行为 |
+| --- | --- |
+| 共享外链协议过滤 | 新增 `/shared/url-sanitizer.js`（纳入 `DesktopAssets.DESKTOP_SCRIPTS` 与桌面/移动/Setup 入口），桌面 `app.js` 推荐/收藏/惊喜/通知与 `window.open` 统一经 `sanitizeExternalUrl()` 仅放行 `http:`/`https:`，拒绝 `javascript:`/`data:`，所有 `window.open` 附带 `noopener,noreferrer`。 |
+| `source-login.html` 与 `fish-settings.js` | 统一携带 `X-OBC-Auth: 1` 与 `Authorization: Bearer`（存在 `sessionStorage` token 时），`fish-settings.js` 适配反代路径前缀；遇 `401`/`403` 立即停止轮询并在 `pagehide` 清理定时器。 |
+| WebSocket 指数退避与 401 停流 | Desktop `/api/runtime-stream` 改为指数退避+抖动重连（1.5s–30s），收到 `4401` 或 `handleAuthRequired` 时停止 WS 重连与后台 `setInterval` 轮询。 |
+
 ## B 站主账号扫码登录（待发布）
 
 | 已实现功能 | 接口与行为 |
@@ -86,7 +94,7 @@
 共享源码/原资源入口 → 移动端/插件；无需 Node 构建，无安装或配置变化
 ```
 
-源码 `index.html` 保留独立脚本标签，真实 API 响应将 15 个脚本按原顺序合并成一次 defer 请求；主题恢复等内联代码保持原位。模块 `api/desktop_assets.py` 只读取固定包内资源，按全部脚本、5 个样式表和 HTML 输入生成内容版本，并缓存最近两个构建及 gzip 表示。来源管理的 `custom-sources.js` 在主应用初始化前加载，其脚本与样式修改都会更新版本。输入不变时复用构建；不改变 JavaScript 的解析、初始化和业务请求内容。静态文件仍公开，推荐等业务接口继续受密码门禁保护。
+源码 `index.html` 保留独立脚本标签，真实 API 响应将 16 个脚本（含 `/shared/url-sanitizer.js`）按原顺序合并成一次 defer 请求；主题恢复等内联代码保持原位。模块 `api/desktop_assets.py` 只读取固定包内资源，按全部脚本、5 个样式表和 HTML 输入生成内容版本，并缓存最近两个构建及 gzip 表示。来源管理的 `custom-sources.js` 在主应用初始化前加载，其脚本与样式修改都会更新版本。输入不变时复用构建；不改变 JavaScript 的解析、初始化和业务请求内容。静态文件仍公开，推荐等业务接口继续受密码门禁保护。
 
 | 公开入口 | 行为 |
 | --- | --- |

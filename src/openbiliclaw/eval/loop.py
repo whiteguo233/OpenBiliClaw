@@ -6,9 +6,12 @@ early stopping, and validation-based commit/rollback.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
+import py_compile
 import random
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -129,10 +132,11 @@ class OptimizationLoop:
     async def run(self) -> OptimizationResult:
         """Run the full optimization loop."""
         cfg = self._config
-        best_score = 0.0
+        best_score: float | None = None
         best_epoch = 0
         patience_counter = 0
         history: list[EpochResult] = []
+        fixed_val_personas: list[OnionProfile] | None = None
 
         logger.info(
             "Starting optimization: %d epochs, batch=%d, explore=%.0f%%",
@@ -150,8 +154,18 @@ class OptimizationLoop:
                 logger.warning("Not enough personas generated, skipping epoch")
                 continue
 
-            train_personas = personas[: -cfg.validation_split]
-            val_personas = personas[-cfg.validation_split :]
+            if fixed_val_personas is None:
+                train_personas = personas[: -cfg.validation_split]
+                fixed_val_personas = personas[-cfg.validation_split :]
+            else:
+                train_personas = personas[: -cfg.validation_split]
+            val_personas = fixed_val_personas
+
+            # Establish a real baseline score before applying any changes
+            if best_score is None:
+                baseline_reports = await self._evaluate_batch(val_personas)
+                best_score = _mean(r.overall_score for r in baseline_reports)
+                logger.info("Baseline val=%.3f", best_score)
 
             # 2. Forward pass on training set
             train_reports = await self._evaluate_batch(train_personas)
@@ -167,17 +181,31 @@ class OptimizationLoop:
                 changes = await self._optimizer.exploit(worst_fields)
                 logger.info("Epoch %d: EXPLOIT — %d changes", epoch + 1, len(changes))
 
-            # 4. Apply changes
+            # 4. Apply changes with compile + test + module-reload gates
+            applied_count = 0
+            gate_passed = False
             if changes:
-                self._optimizer.apply(changes)
+                applied_count = self._optimizer.apply(changes)
+                if applied_count > 0:
+                    gate_passed = self._verify_and_reload_applied_changes(changes)
+                    if not gate_passed:
+                        self._optimizer.rollback()
+                        self._reload_modules_for_changes(changes)
+                        patience_counter += 1
+                else:
+                    self._optimizer.rollback()
 
             # 5. Validate on held-out set
-            val_reports = await self._evaluate_batch(val_personas)
-            val_mean = _mean(r.overall_score for r in val_reports)
+            if changes and applied_count > 0 and gate_passed:
+                val_reports = await self._evaluate_batch(val_personas)
+                val_mean = _mean(r.overall_score for r in val_reports)
+            else:
+                val_reports = []
+                val_mean = best_score
 
             # 6. Accept or rollback
             accepted = False
-            if val_mean > best_score and changes:
+            if changes and applied_count > 0 and gate_passed and val_mean > best_score:
                 best_score = val_mean
                 best_epoch = epoch + 1
                 patience_counter = 0
@@ -188,13 +216,22 @@ class OptimizationLoop:
                     epoch + 1,
                     val_mean,
                 )
-            elif changes:
+            elif changes and applied_count > 0 and gate_passed:
                 patience_counter += 1
                 self._optimizer.rollback()
+                self._reload_modules_for_changes(changes)
                 logger.info(
                     "Epoch %d: ROLLBACK — val=%.3f <= best=%.3f",
                     epoch + 1,
                     val_mean,
+                    best_score,
+                )
+            elif changes and applied_count == 0:
+                logger.info("Epoch %d: NO APPLIED CHANGES — val=%.3f", epoch + 1, val_mean)
+            elif changes and not gate_passed:
+                logger.info(
+                    "Epoch %d: ROLLBACK (compile/test gate failed) — best=%.3f",
+                    epoch + 1,
                     best_score,
                 )
             else:
@@ -247,12 +284,59 @@ class OptimizationLoop:
 
         return OptimizationResult(
             epochs_run=len(history),
-            best_score=best_score,
+            best_score=best_score if best_score is not None else 0.0,
             best_epoch=best_epoch,
             stop_reason="max_epochs",
             history=history,
             final_attributions=final_attrs,
         )
+
+    def _verify_and_reload_applied_changes(self, changes: list[Any]) -> bool:
+        """Verify syntax via py_compile, run pytest gate, and reload modified modules."""
+        project_root = getattr(self._optimizer, "_project_root", Path("."))
+        checked_paths: set[str] = set()
+        for change in changes:
+            rel_path = getattr(change, "file_path", "")
+            if not rel_path or rel_path in checked_paths:
+                continue
+            checked_paths.add(rel_path)
+            full_path = Path(project_root) / rel_path
+            if full_path.suffix == ".py" and full_path.exists():
+                try:
+                    py_compile.compile(str(full_path), doraise=True)
+                except py_compile.PyCompileError as exc:
+                    logger.warning("Syntax check failed for %s: %s", rel_path, exc)
+                    return False
+
+        validate_fn = getattr(self._optimizer, "validate_with_tests", None)
+        if callable(validate_fn):
+            passed, output = validate_fn()
+            if not passed:
+                logger.warning("Test validation failed: %s", str(output)[-200:])
+                return False
+
+        return self._reload_modules_for_changes(changes)
+
+    def _reload_modules_for_changes(self, changes: list[Any]) -> bool:
+        """Reload already-imported Python modules modified by optimizer changes."""
+        reloaded: set[str] = set()
+        all_ok = True
+        for change in changes:
+            rel_path = str(getattr(change, "file_path", "") or "").replace("\\", "/")
+            if not rel_path.endswith(".py"):
+                continue
+            module_name = _path_to_module_name(rel_path)
+            if not module_name or module_name in reloaded:
+                continue
+            reloaded.add(module_name)
+            module = sys.modules.get(module_name)
+            if module is not None:
+                try:
+                    importlib.reload(module)
+                except Exception:
+                    logger.warning("Failed to reload module %s", module_name, exc_info=True)
+                    all_ok = False
+        return all_ok
 
     async def _evaluate_batch(
         self,
@@ -312,6 +396,20 @@ class OptimizationLoop:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _path_to_module_name(rel_path: str) -> str:
+    """Map a repo-relative Python file path (e.g. src/openbiliclaw/foo.py) to module name."""
+    cleaned = rel_path.strip().replace("\\", "/")
+    if cleaned.startswith("src/"):
+        cleaned = cleaned[4:]
+    if cleaned.endswith("/__init__.py"):
+        cleaned = cleaned[: -len("/__init__.py")]
+    elif cleaned.endswith(".py"):
+        cleaned = cleaned[:-3]
+    else:
+        return ""
+    return cleaned.replace("/", ".").strip(".")
 
 
 def _mean(values: Any) -> float:

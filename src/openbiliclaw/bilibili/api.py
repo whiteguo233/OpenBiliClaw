@@ -21,7 +21,6 @@ from xml.etree import ElementTree
 import httpx
 
 from openbiliclaw.bilibili.search_backoff import (
-    mark_search_recovery_probe,
     persist_shared_backoff,
     read_shared_backoff,
     snapshot_from_monotonic,
@@ -84,11 +83,11 @@ class BilibiliFavoriteDuplicateError(BilibiliAPIError):
 def _json_object(value: Any) -> dict[str, Any]:
     """Coerce a JSON value into an object for strict typing.
 
-    Returns an empty dict when *value* is ``None`` (common when B站
-    returns ``"data": null`` under rate-limiting or for empty ranking
-    regions), mirroring :func:`_json_list`'s null-handling.
+    Returns an empty dict when *value* is ``None`` or not a mapping (common
+    when B站 returns ``"data": null`` or a non-object payload under
+    rate-limiting or for empty ranking regions).
     """
-    if value is None:
+    if not isinstance(value, dict):
         return {}
     return cast("dict[str, Any]", value)
 
@@ -96,10 +95,10 @@ def _json_object(value: Any) -> dict[str, Any]:
 def _json_list(value: Any) -> list[dict[str, Any]]:
     """Coerce a JSON value into a list of objects for strict typing.
 
-    Returns an empty list when *value* is ``None`` (common when B站
-    returns ``"result": null`` under rate-limiting).
+    Returns an empty list when *value* is ``None`` or not a list (common when
+    B站 returns ``"result": null`` under rate-limiting).
     """
-    if value is None:
+    if not isinstance(value, list):
         return []
     return cast("list[dict[str, Any]]", value)
 
@@ -382,6 +381,8 @@ class BilibiliAPIClient:
     ]
 
     _WBI_KEY_TTL: float = 300.0  # Refresh WBI keys every 5 minutes
+    _search_backoff_cleared_wall: ClassVar[float] = 0.0
+    _search_backoff_generation: ClassVar[int] = 0
 
     def __init__(
         self,
@@ -396,6 +397,8 @@ class BilibiliAPIClient:
         self._min_request_interval = min_request_interval
         self._proxy = proxy or None
         self._last_request_at = 0.0
+        self._rate_limit_lock = asyncio.Lock()
+        self._wbi_lock = asyncio.Lock()
         self._special_group_refresh_at = 0.0
         self._special_group_cookie = cookie
         self._special_group_expiry = 0.0
@@ -427,36 +430,64 @@ class BilibiliAPIClient:
         return bool(self._cookie)
 
     async def _respect_rate_limit(self) -> None:
-        """Wait to keep a minimum interval between requests."""
-        elapsed = time.monotonic() - self._last_request_at
-        remaining = self._min_request_interval - elapsed
-        if remaining > 0:
-            await asyncio.sleep(remaining)
-        self._last_request_at = time.monotonic()
+        """Wait to keep a minimum interval between requests (serialized)."""
+        async with self._rate_limit_lock:
+            elapsed = time.monotonic() - self._last_request_at
+            remaining = self._min_request_interval - elapsed
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            self._last_request_at = time.monotonic()
 
     @classmethod
     def _merge_shared_backoff(cls) -> None:
-        """Adopt any stricter backoff another process persisted to disk.
+        """Adopt any stricter backoff — or probe clear — another process persisted.
 
         The CLI runs API server + worker + discovery worker as separate
-        processes, each with its own copy of the ClassVars below; the shared
-        state file lets a 412 hard cooldown (or a v_voucher soft cooldown) in
-        one process back off all of them. On-disk deadlines are wall-clock
-        epochs (``time.monotonic()`` is not comparable across processes) and
-        merge with ``max`` so the most conservative process wins; the
-        escalation counters only merge while they still belong to a live
-        incident. Any I/O failure leaves the in-process state untouched.
+        processes, each with its own copy of the ClassVars below. On-disk
+        deadlines are wall-clock epochs and normally merge with ``max``,
+        except when a newer ``cleared_at`` / ``generation`` proves another
+        process's recovery probe cleared the active incident, in which case
+        the local cooldown is zeroed so sibling processes stop idling.
         """
         shared = read_shared_backoff()
         if shared is None:
             return
         now_wall = time.time()
         now_monotonic = time.monotonic()
+        if cls._search_cooldown_until > 0.0 and cls._search_cooldown_until <= now_monotonic:
+            cls._search_cooldown_until = 0.0
+        if cls._search_dom_fallback_until > 0.0 and cls._search_dom_fallback_until <= now_monotonic:
+            cls._search_dom_fallback_until = 0.0
+
+        cleared_advanced = (
+            shared.cleared_at > cls._search_backoff_cleared_wall
+            or shared.generation > cls._search_backoff_generation
+        )
+        if cleared_advanced:
+            if shared.cleared_at > cls._search_backoff_cleared_wall:
+                cls._search_backoff_cleared_wall = shared.cleared_at
+            if shared.generation > cls._search_backoff_generation:
+                cls._search_backoff_generation = shared.generation
+            if cls._search_cooldown_activated_wall <= shared.cleared_at:
+                cls._search_cooldown_until = 0.0
+                cls._search_dom_fallback_until = 0.0
+                cls._search_cooldown_level = 0
+                cls._search_voucher_block_streak = 0
+                cls._search_cooldown_activated_mono = 0.0
+                cls._search_cooldown_activated_wall = 0.0
+                cls._search_cooldown_probe_used = False
+
         cooldown_remaining = shared.cooldown_until - now_wall
-        if cooldown_remaining > cls._search_cooldown_until - now_monotonic:
+        if (
+            cooldown_remaining > 0.0
+            and cooldown_remaining > cls._search_cooldown_until - now_monotonic
+        ):
             cls._search_cooldown_until = now_monotonic + cooldown_remaining
         fallback_remaining = shared.dom_fallback_until - now_wall
-        if fallback_remaining > cls._search_dom_fallback_until - now_monotonic:
+        if (
+            fallback_remaining > 0.0
+            and fallback_remaining > cls._search_dom_fallback_until - now_monotonic
+        ):
             cls._search_dom_fallback_until = now_monotonic + fallback_remaining
         if shared.counters_fresh(now_wall):
             cls._search_cooldown_level = max(cls._search_cooldown_level, shared.cooldown_level)
@@ -464,10 +495,11 @@ class BilibiliAPIClient:
                 cls._search_voucher_block_streak,
                 shared.voucher_block_streak,
             )
-        cls._search_cooldown_activated_wall = max(
-            cls._search_cooldown_activated_wall,
-            shared.activated_at,
-        )
+        if cooldown_remaining > 0.0 and shared.activated_at > 0.0:
+            cls._search_cooldown_activated_wall = max(
+                cls._search_cooldown_activated_wall,
+                shared.activated_at,
+            )
 
     @classmethod
     def _persist_search_backoff(cls, *, reset_counters: bool = False) -> None:
@@ -487,23 +519,15 @@ class BilibiliAPIClient:
     def _consume_search_recovery_probe(cls) -> bool:
         """Allow exactly one probe request halfway through an active cooldown.
 
-        A 412 / v_voucher cooldown can outlast the actual block (up to the
-        1800s ceiling); probing once at the window's midpoint discovers a
-        lifted block in about half the time while costing at most one request
-        per window. The probe budget is shared across processes through the
-        state file; with persistence disabled it falls back to one probe per
-        process per window.
+        Uses a single atomic read-modify-write lock on the shared backoff file
+        so concurrent processes cannot race and fire duplicate probes.
         """
-        shared = read_shared_backoff()
-        if shared is not None:
-            due = shared.probe_due_at()
-            if due <= 0.0:
-                return False
-            now = time.time()
-            if now < due or shared.last_probe_at >= due:
-                return False
-            mark_search_recovery_probe(now)
-            return True
+        from .search_backoff import try_consume_search_recovery_probe
+
+        cls._merge_shared_backoff()
+        used_shared_store, claimed = try_consume_search_recovery_probe(time.time())
+        if used_shared_store:
+            return claimed
         if cls._search_cooldown_probe_used or cls._search_cooldown_activated_mono <= 0.0:
             return False
         window = cls._search_cooldown_until - cls._search_cooldown_activated_mono
@@ -517,6 +541,7 @@ class BilibiliAPIClient:
     @classmethod
     def _clear_search_cooldown_after_probe(cls) -> None:
         """Clear the whole cooldown once a recovery probe proved search healthy."""
+        now_wall = time.time()
         cls._search_cooldown_until = 0.0
         cls._search_dom_fallback_until = 0.0
         cls._search_cooldown_level = 0
@@ -524,6 +549,8 @@ class BilibiliAPIClient:
         cls._search_cooldown_activated_mono = 0.0
         cls._search_cooldown_activated_wall = 0.0
         cls._search_cooldown_probe_used = False
+        cls._search_backoff_cleared_wall = max(cls._search_backoff_cleared_wall, now_wall)
+        cls._search_backoff_generation += 1
         persist_shared_backoff(
             snapshot_from_monotonic(
                 cooldown_until=0.0,
@@ -632,14 +659,25 @@ class BilibiliAPIClient:
                 )
         return BilibiliAPIError(f"Bilibili API {method} failed on {path}")
 
-    async def _get_json(
+    @staticmethod
+    def _decode_json_payload(resp: Any, path: str) -> dict[str, Any]:
+        """Decode a JSON object response, wrapping non-JSON/non-dict bodies."""
+        try:
+            raw = resp.json()
+        except ValueError as exc:
+            raise BilibiliAPIError(f"Bilibili API returned invalid JSON on {path}") from exc
+        if not isinstance(raw, dict):
+            raise BilibiliAPIError(f"Bilibili API returned invalid data on {path}")
+        return cast("dict[str, Any]", raw)
+
+    async def _get_raw_data(
         self,
         path: str,
         *,
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        """Perform a GET request and return the decoded `data` payload."""
+    ) -> Any:
+        """Perform a rate-limited GET request, validate ``code``, and return ``data``."""
         await self._respect_rate_limit()
         try:
             resp = await self._client.get(
@@ -651,8 +689,11 @@ class BilibiliAPIClient:
         except httpx.HTTPError as exc:
             raise self._sanitized_http_error("GET", path, exc) from exc
 
-        payload = _json_object(resp.json())
-        code = int(payload.get("code", 0))
+        payload = self._decode_json_payload(resp, path)
+        try:
+            code = int(payload.get("code", 0))
+        except (TypeError, ValueError) as exc:
+            raise BilibiliAPIError(f"Bilibili API returned invalid code on {path}") from exc
         if code == -101:
             detail = (
                 f"Bilibili session expired on {path} (-101). "
@@ -664,7 +705,17 @@ class BilibiliAPIClient:
         if code != 0:
             message = str(payload.get("message", "Bilibili API request failed"))
             raise BilibiliAPIError(message, code=code)
-        return _json_object(payload.get("data", {}))
+        return payload.get("data")
+
+    async def _get_json(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Perform a GET request and return the decoded `data` payload."""
+        return _json_object(await self._get_raw_data(path, params=params, headers=headers))
 
     def _csrf_token(self) -> str:
         """Return the CSRF token after validating the authenticated Cookie."""
@@ -732,23 +783,30 @@ class BilibiliAPIClient:
         ):
             return self._cached_wbi_keys
 
-        await self._respect_rate_limit()
-        try:
-            resp = await self._client.get(f"{self._BASE_URL}/x/web-interface/nav")
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise self._sanitized_http_error("GET", "/x/web-interface/nav", exc) from exc
+        async with self._wbi_lock:
+            if (
+                self._cached_wbi_keys is not None
+                and (time.monotonic() - self._wbi_keys_fetched_at) < self._WBI_KEY_TTL
+            ):
+                return self._cached_wbi_keys
 
-        payload = _json_object(resp.json())
-        data = _json_object(payload.get("data", {}))
-        wbi_img = _json_object(data.get("wbi_img", {}))
-        img_key = self._extract_wbi_key_component(str(wbi_img.get("img_url", "")))
-        sub_key = self._extract_wbi_key_component(str(wbi_img.get("sub_url", "")))
-        if not img_key or not sub_key:
-            raise BilibiliAPIError("Missing wbi keys in nav response")
-        self._cached_wbi_keys = (img_key, sub_key)
-        self._wbi_keys_fetched_at = time.monotonic()
-        return self._cached_wbi_keys
+            await self._respect_rate_limit()
+            try:
+                resp = await self._client.get(f"{self._BASE_URL}/x/web-interface/nav")
+                resp.raise_for_status()
+            except httpx.HTTPError as exc:
+                raise self._sanitized_http_error("GET", "/x/web-interface/nav", exc) from exc
+
+            payload = self._decode_json_payload(resp, "/x/web-interface/nav")
+            data = _json_object(payload.get("data", {}))
+            wbi_img = _json_object(data.get("wbi_img", {}))
+            img_key = self._extract_wbi_key_component(str(wbi_img.get("img_url", "")))
+            sub_key = self._extract_wbi_key_component(str(wbi_img.get("sub_url", "")))
+            if not img_key or not sub_key:
+                raise BilibiliAPIError("Missing wbi keys in nav response")
+            self._cached_wbi_keys = (img_key, sub_key)
+            self._wbi_keys_fetched_at = time.monotonic()
+            return self._cached_wbi_keys
 
     @staticmethod
     def _extract_wbi_key_component(url: str) -> str:
@@ -934,7 +992,7 @@ class BilibiliAPIClient:
         item_limit = max(0, int(limit))
         if item_limit == 0:
             return []
-        data = await self._get_json("/x/tag/archive/tags", params={"bvid": bvid})
+        data = await self._get_raw_data("/x/tag/archive/tags", params={"bvid": bvid})
         tags: list[str] = []
         for item in _json_list(data):
             if not isinstance(item, dict):
@@ -949,9 +1007,15 @@ class BilibiliAPIClient:
     async def get_subtitle_tracks(self, bvid: str, cid: int) -> list[dict[str, Any]]:
         """Return the subtitle tracks published for one exact Bilibili part."""
         subtitles: list[dict[str, Any]] = []
+        img_key, sub_key = await self._get_wbi_keys()
+        signed_player_params = self._sign_wbi_params(
+            {"bvid": bvid, "cid": cid},
+            img_key=img_key,
+            sub_key=sub_key,
+        )
         player_data = await self._get_json(
             "/x/player/wbi/v2",
-            params={"bvid": bvid, "cid": cid},
+            params=signed_player_params,
         )
         raw_subtitle = player_data.get("subtitle", {})
         if isinstance(raw_subtitle, dict):
@@ -1014,12 +1078,12 @@ class BilibiliAPIClient:
 
         pages_data: list[dict[str, Any]] = []
         try:
-            pages_raw = await self._get_json(
+            pages_raw = await self._get_raw_data(
                 "/x/player/pagelist",
                 params={"bvid": bvid},
             )
             if isinstance(pages_raw, list):
-                pages_data = [dict(item) for item in pages_raw]
+                pages_data = [dict(item) for item in pages_raw if isinstance(item, dict)]
         except BilibiliAPIError:
             logger.debug("pagelist fetch failed for bvid=%s", bvid, exc_info=True)
 
@@ -1186,13 +1250,13 @@ class BilibiliAPIClient:
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             raise self._sanitized_http_error("GET", "passport/qrcode/generate", exc) from exc
-        payload = _json_object(resp.json())
+        payload = self._decode_json_payload(resp, "passport/qrcode/generate")
         if int(payload.get("code", 0) or 0) != 0:
             raise BilibiliAPIError(
                 str(payload.get("message", "generate qrcode failed")),
                 code=int(payload.get("code", 0) or 0),
             )
-        return cast("dict[str, Any]", payload.get("data", {}) or {})
+        return _json_object(payload.get("data", {}))
 
     async def poll_qrcode(self, qrcode_key: str) -> dict[str, Any]:
         """Poll a Bilibili web QR login key and return a normalized status."""
@@ -1205,7 +1269,7 @@ class BilibiliAPIClient:
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             raise self._sanitized_http_error("GET", "passport/qrcode/poll", exc) from exc
-        payload = _json_object(resp.json())
+        payload = self._decode_json_payload(resp, "passport/qrcode/poll")
         if int(payload.get("code", 0) or 0) != 0:
             raise BilibiliAPIError(
                 str(payload.get("message", "poll qrcode failed")),
@@ -1417,6 +1481,7 @@ class BilibiliAPIClient:
 
         items: list[dict[str, Any]] = []
         cursor_params: dict[str, Any] = {"type": "archive"}
+        seen_cursors: set[tuple[Any, Any]] = set()
         while max_items == 0 or len(items) < max_items:
             data = await self._get_json(
                 "/x/web-interface/history/cursor",
@@ -1431,6 +1496,10 @@ class BilibiliAPIClient:
             next_view_at = cursor.get("view_at")
             if not next_max or not next_view_at:
                 break
+            cursor_key = (next_max, next_view_at)
+            if cursor_key in seen_cursors:
+                break
+            seen_cursors.add(cursor_key)
             cursor_params = {
                 "type": "archive",
                 "max": next_max,
@@ -1699,7 +1768,7 @@ class BilibiliAPIClient:
                     return
                 members: dict[str, str] = {}
                 for page in range(1, 6):
-                    payload: object = await self._get_json(
+                    payload: object = await self._get_raw_data(
                         "/x/relation/tag", params={"tagid": -10, "pn": page, "ps": 50}
                     )
                     if self._cookie != cookie:
@@ -1844,13 +1913,11 @@ class BilibiliAPIClient:
         Returns:
             List of related video dicts.
         """
-        resp = await self._client.get(
-            f"{self._BASE_URL}/x/web-interface/archive/related",
+        data = await self._get_raw_data(
+            "/x/web-interface/archive/related",
             params={"bvid": bvid},
         )
-        resp.raise_for_status()
-        payload = _json_object(resp.json())
-        return _json_list(payload.get("data", []))
+        return _json_list(data)
 
     async def get_ranking(self, rid: int = 0) -> list[dict[str, Any]]:
         """Get ranking/trending videos.
@@ -1861,13 +1928,10 @@ class BilibiliAPIClient:
         Returns:
             List of ranking item dicts.
         """
-        resp = await self._client.get(
-            f"{self._BASE_URL}/x/web-interface/ranking/v2",
+        data = await self._get_json(
+            "/x/web-interface/ranking/v2",
             params={"rid": rid, "type": "all"},
         )
-        resp.raise_for_status()
-        payload = _json_object(resp.json())
-        data = _json_object(payload.get("data", {}))
         return _json_list(data.get("list", []))
 
     async def get_video_comments(self, bvid: str, limit: int = 20) -> list[CommentInfo]:

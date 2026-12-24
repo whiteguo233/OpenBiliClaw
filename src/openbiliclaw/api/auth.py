@@ -10,6 +10,7 @@ See ``docs/plans/2026-05-30-web-password-auth-design.md``.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -60,8 +61,9 @@ _CSRF_GET_EXACT = frozenset(
         "/api/sources/instagram/next-task",
         "/api/sources/tiktok/next-task",
         "/api/recommendations",
-        # A confirmed QR attempt can save Bilibili credentials.
+        # Confirmed QR polling can mutate stored credentials.
         "/api/bilibili/auth/qrcode/poll",
+        "/api/fish/account/qrcode/poll",
     }
 )
 _CSRF_GET_PREFIXES = ("/api/chat/turns/",)  # GET /api/chat/turns/{id} resumes a pending turn
@@ -410,14 +412,24 @@ def make_auth_middleware(get_gate: GateGetter, *, recommendation_proxy_token: st
 
 def websocket_session_token(gate: AuthGate, websocket: Any) -> str | None:
     """Return the permitted session token for a WebSocket handshake or lifecycle check."""
-    _used_cookie, token = gate.pick_token(websocket)
+    used_cookie, token = gate.pick_token(websocket)
     if token:
-        return token
+        if used_cookie:
+            origin = websocket.headers.get("origin")
+            parsed = auth_core.parse_origin(origin)
+            if auth_core.same_origin(parsed, gate.effective(websocket)):
+                return token
+            # Cookie presented from a non-same-origin page is never trusted as a
+            # WS credential; fall through to explicit bearer/query token only if
+            # the origin is explicitly allowed for bearer auth.
+            token = None
+        else:
+            return token
     origin = websocket.headers.get("origin")
     if auth_core.is_extension_origin(origin) or auth_core.origin_allowed_for_bearer(
         origin, gate.auth.allowed_bearer_origins
     ):
-        return websocket.query_params.get("token") or None
+        return gate._extract_bearer(websocket) or websocket.query_params.get("token") or None
     return None
 
 
@@ -429,31 +441,49 @@ def authorize_websocket(gate: AuthGate, websocket: Any) -> bool:
     WebSocket handshake. WebSocket exposes the same ``client`` / ``headers`` /
     ``cookies`` / ``query_params`` / ``url`` attributes the gate reads.
 
-    Header bearer tokens follow :meth:`AuthGate.pick_token`. Browser WebSocket
-    handshakes cannot set that header, so their query token is accepted only
-    from an extension Origin or an explicitly allowed bearer Origin.
+    Cookie-backed sessions MUST satisfy same-origin (CSWSH defense) before the
+    token is accepted. Header bearer tokens follow :meth:`AuthGate.pick_token`.
+    Browser WebSocket handshakes cannot set that header, so their query token is
+    accepted only from an extension Origin or an explicitly allowed bearer
+    Origin.
     """
     if not gate.auth.enabled:
         return gate.is_trusted_local(websocket)
     if gate.is_trusted_local(websocket):
         return True
-    token = websocket_session_token(gate, websocket)
-    try:
-        if token and gate.token_valid(token):
-            return True
-    except Exception:
-        logger.warning(
-            "auth: websocket token validation failed; falling back to origin check", exc_info=True
-        )
+    used_cookie, token = gate.pick_token(websocket)
     origin = websocket.headers.get("origin")
-    if auth_core.is_extension_origin(origin):
-        return False
-    # No query token is allowed for ordinary Web origins. Cookie sessions keep
-    # the existing same-origin / allow-list CSWSH check below.
-    parsed = auth_core.parse_origin(origin)
-    same = auth_core.same_origin(parsed, gate.effective(websocket))
-    allowed_bearer = auth_core.origin_allowed_for_bearer(origin, gate.auth.allowed_bearer_origins)
-    if not (same or allowed_bearer):
+    if used_cookie:
+        if auth_core.is_extension_origin(origin):
+            return False
+        parsed = auth_core.parse_origin(origin)
+        same = auth_core.same_origin(parsed, gate.effective(websocket))
+        if same:
+            try:
+                return gate.token_valid(token)
+            except Exception:
+                logger.warning("auth: websocket epoch read failed; failing closed", exc_info=True)
+                return False
+        # Cross-origin WebSocket carrying a cookie (CSWSH): reject the cookie
+        # and only allow if the origin is an explicitly allowed bearer origin
+        # presenting an explicit non-cookie token.
+        if not auth_core.origin_allowed_for_bearer(origin, gate.auth.allowed_bearer_origins):
+            return False
+        explicit_token = (
+            gate._extract_bearer(websocket) or websocket.query_params.get("token") or None
+        )
+        try:
+            return gate.token_valid(explicit_token)
+        except Exception:
+            logger.warning("auth: websocket epoch read failed; failing closed", exc_info=True)
+            return False
+
+    if not token and (
+        auth_core.is_extension_origin(origin)
+        or auth_core.origin_allowed_for_bearer(origin, gate.auth.allowed_bearer_origins)
+    ):
+        token = websocket.query_params.get("token") or None
+    if not token:
         return False
     try:
         return gate.token_valid(token)
@@ -572,9 +602,10 @@ def register_auth_routes(app: FastAPI, get_gate: GateGetter) -> None:
         except Exception:
             body = {}
         password = str(body.get("password", "")) if isinstance(body, dict) else ""
-        if not gate.auth.password_hash or not auth_core.verify_password(
-            password, gate.auth.password_hash
-        ):
+        password_ok = bool(gate.auth.password_hash) and await asyncio.to_thread(
+            auth_core.verify_password, password, gate.auth.password_hash
+        )
+        if not password_ok:
             gate.rate.record_failure(rate_key)
             return JSONResponse({"ok": False}, status_code=401)
         gate.rate.reset(rate_key)
@@ -587,10 +618,15 @@ def register_auth_routes(app: FastAPI, get_gate: GateGetter) -> None:
         origin = request.headers.get("origin", "")
 
         # Same-origin Web login uses a cookie; allowed cross-origin Web origins
-        # receive a finite bearer token.
-        req_origin = auth_core.parse_origin(origin)
+        # receive a finite bearer token. An opaque ``Origin: null`` (e.g.
+        # sandboxed iframe) MUST NOT be treated as an absent Origin.
+        origin_stripped = origin.strip()
         eff = gate.effective(request)
-        is_same = req_origin is None or auth_core.same_origin(req_origin, eff)
+        if not origin_stripped:
+            is_same = True
+        else:
+            req_origin = auth_core.parse_origin(origin_stripped)
+            is_same = req_origin is not None and auth_core.same_origin(req_origin, eff)
         token = auth_core.sign_token(gate.auth.session_secret, epoch=epoch, ttl_hours=ttl)
         if is_same:
             resp = JSONResponse({"ok": True})

@@ -48,8 +48,18 @@ interface MainWorldMessageData {
  */
 export function isValidDouyinBootstrapMessage(
   event: MessageEvent,
+  target: Window | undefined = typeof window !== "undefined" ? window : undefined,
 ): event is MessageEvent<MainWorldMessageData> {
-  const data: unknown = event?.data;
+  if (!event) return false;
+  if (target) {
+    if (event.source !== target) return false;
+    const expectedOrigin = target.location?.origin;
+    if (expectedOrigin && event.origin !== expectedOrigin) return false;
+  } else {
+    if (event.source !== undefined && event.source !== null) return false;
+    if (typeof event.origin === "string" && event.origin !== "") return false;
+  }
+  const data: unknown = event.data;
   if (!data || typeof data !== "object") return false;
   const obj = data as Record<string, unknown>;
   if (obj.type !== DOUYIN_BOOTSTRAP_AWEME_PAGE) return false;

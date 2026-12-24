@@ -500,6 +500,8 @@ export async function verifySource(slug) {
 export async function startInit({
   force = false,
   sources,
+  resetCognition = false,
+  reset_cognition: resetCognitionLegacy = false,
   bangumiUsername = null,
   bangumiToken = null,
   githubUsername = null,
@@ -511,6 +513,9 @@ export async function startInit({
   init_timeout_minutes: initTimeoutMinutesLegacy = null,
 } = {}) {
   const payload = { force };
+  if (Boolean(resetCognition || resetCognitionLegacy)) {
+    payload.reset_cognition = true;
+  }
   const effectiveLlmConcurrency = llmConcurrency ?? llmConcurrencyLegacy;
   if (Number.isFinite(Number(effectiveLlmConcurrency)) && Number(effectiveLlmConcurrency) >= 1) {
     payload.llm_concurrency = Number(effectiveLlmConcurrency);
@@ -874,33 +879,35 @@ export async function streamChatTurn({
   onDone,
   watchdogMs,
 } = {}) {
-  const backendUrl = await getBackendBaseUrl();
   const watchdog = agentChatShared().createSseReadWatchdog(
     watchdogMs > 0 ? { timeoutMs: watchdogMs } : undefined,
   );
-  const response = await globalThis.fetch(`${backendUrl}/chat/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      turn_id: turnId,
-      session,
-      scope,
-      subject_id: subjectId,
-      subject_title: subjectTitle,
-      reply_to_turn_id: replyToTurnId,
-      message,
-    }),
-    signal: watchdog.signal,
-  });
-  if (!response.ok) {
+  let response;
+  try {
+    response = await postAuthenticatedSse(
+      "/chat/stream",
+      {
+        turn_id: turnId,
+        session,
+        scope,
+        subject_id: subjectId,
+        subject_title: subjectTitle,
+        reply_to_turn_id: replyToTurnId,
+        message,
+      },
+      { signal: watchdog.signal },
+    );
+  } catch (error) {
     watchdog.cancel();
-    throw new Error(`chat stream failed: ${response.status}`);
+    throw error;
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
   let currentEvent = "";
   let currentData = "";
+  let gotDone = false;
+  let streamError = null;
   const dispatch = () => {
     if (!currentEvent || !currentData) return;
     try {
@@ -909,10 +916,13 @@ export async function streamChatTurn({
         onContent(String(data.delta || ""));
       } else if (currentEvent === "tool_call" && typeof onToolCall === "function") {
         onToolCall(data);
-      } else if (currentEvent === "done" && typeof onDone === "function") {
-        onDone(data);
+      } else if (currentEvent === "done") {
+        gotDone = true;
+        if (typeof onDone === "function") onDone(data);
       } else if (currentEvent === "phase" && typeof onPhase === "function") {
         onPhase(data);
+      } else if (currentEvent === "error") {
+        streamError = new Error(String(data?.error || data?.message || "chat stream error"));
       }
     } catch {
       // Ignore malformed SSE lines; keep the stream alive.
@@ -939,8 +949,21 @@ export async function streamChatTurn({
         }
       }
     }
+    if (buffer.trim()) {
+      const line = buffer.trim();
+      if (line.startsWith("data:")) {
+        currentData = line.slice(5).trim();
+        dispatch();
+      }
+    }
   } finally {
     watchdog.cancel();
+  }
+  if (streamError) {
+    throw streamError;
+  }
+  if (!gotDone) {
+    throw new Error("chat stream ended before done event");
   }
 }
 
@@ -1362,6 +1385,28 @@ function savedListPath(listKind) {
   return `/saved/${listKind}`;
 }
 
+function defaultSavedContentType(sourcePlatform) {
+  const normalized = String(sourcePlatform || "").trim().toLowerCase();
+  if (
+    normalized === "bilibili" ||
+    normalized === "youtube" ||
+    normalized === "douyin" ||
+    normalized === "tiktok"
+  ) {
+    return "video";
+  }
+  if (normalized === "xiaohongshu") return "note";
+  if (normalized === "twitter" || normalized === "x") return "tweet";
+  if (normalized === "zhihu") return "article";
+  if (normalized === "linuxdo" || normalized === "v2ex") return "topic";
+  if (normalized === "bangumi") return "subject";
+  if (normalized === "github") return "repo";
+  if (normalized === "reddit" || normalized === "weibo" || normalized === "instagram") {
+    return "post";
+  }
+  return "item";
+}
+
 /** Keep platform routing on the backend; clients only normalize identity fields. */
 export function normalizeSavedItemInput(item = {}) {
   const sourcePlatform = String(item.source_platform || item.platform || "bilibili").trim();
@@ -1369,13 +1414,12 @@ export function normalizeSavedItemInput(item = {}) {
   const contentId = String(
     item.content_id || (legacyId && !legacyId.includes(":") ? legacyId : ""),
   ).trim();
+  const explicitContentType = String(item.content_type || "").trim();
   return {
     source_platform: sourcePlatform,
     content_id: contentId,
     content_url: String(item.content_url || item.url || "").trim(),
-    content_type: String(
-      item.content_type || (sourcePlatform === "bilibili" && contentId ? "video" : ""),
-    ).trim(),
+    content_type: explicitContentType || defaultSavedContentType(sourcePlatform),
     title: String(item.title || "").trim(),
     author_name: String(item.author_name || item.up_name || item.author || "").trim(),
     cover_url: String(item.cover_url || "").trim(),

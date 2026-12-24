@@ -65,25 +65,50 @@ class ServeOutbox:
             raise ValueError("Invalid serve outbox batch")
         return records
 
+    @staticmethod
+    def _quarantine_corrupt_batch(path: Path, exc: Exception) -> None:
+        """Move a corrupt shard out of the active spool so healthy shards proceed."""
+        corrupt_path = path.with_name(f"{path.name}.corrupt-{uuid.uuid4().hex[:8]}")
+        logger.warning(
+            "Quarantining corrupt serve outbox batch %s -> %s: %s",
+            path.name,
+            corrupt_path.name,
+            exc,
+        )
+        with contextlib.suppress(OSError):
+            path.rename(corrupt_path)
+
     def read_all(self) -> list[dict[str, Any]]:
         """Read published records, including the pre-upgrade JSONL file."""
-        return [
-            record
-            for path in [self.path, *sorted(self.spool.glob("*.jsonl"))]
-            for record in self._read(path)
-        ]
+        records: list[dict[str, Any]] = []
+        for path in [self.path, *sorted(self.spool.glob("*.jsonl"))]:
+            try:
+                records.extend(self._read(path))
+            except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+                logger.warning("Skipping unreadable serve outbox shard %s: %s", path.name, exc)
+        return records
 
     def claim_batches(self) -> list[tuple[Path, list[dict[str, Any]]]]:
         """Freeze legacy input and return independently acknowledgeable batches.
 
         New writers only publish to the spool, so renaming the legacy file is
         safe after upgrading/restarting the old API and worker together.
+        Corrupt shards are quarantined individually so they cannot starve
+        subsequent healthy batches.
         """
         if self.path.exists():
             self.spool.mkdir(mode=0o700, parents=True, exist_ok=True)
             with contextlib.suppress(FileNotFoundError):
                 self.path.rename(self.spool / f"legacy-{uuid.uuid4().hex}.jsonl")
-        return [(path, self._read(path)) for path in sorted(self.spool.glob("*.jsonl"))]
+        claimed: list[tuple[Path, list[dict[str, Any]]]] = []
+        for path in sorted(self.spool.glob("*.jsonl")):
+            try:
+                records = self._read(path)
+            except (json.JSONDecodeError, ValueError, UnicodeDecodeError) as exc:
+                self._quarantine_corrupt_batch(path, exc)
+                continue
+            claimed.append((path, records))
+        return claimed
 
     def acknowledge(self, batch: Path) -> None:
         """Delete only the successfully committed immutable batch."""

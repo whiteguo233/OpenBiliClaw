@@ -20,14 +20,11 @@ cost-aware throttle so LLM spend stays bounded.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
-import os
 import re
 import unicodedata
 from collections import Counter
-from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -551,7 +548,10 @@ class CognitionCycle:
                 existing = self._load_awareness_notes()
                 merged = self._awareness_analyzer.merge_notes(existing, new_notes)
                 total_added += max(0, len(merged) - len(existing))
-                self._save_awareness_notes(merged)
+                dropped = self._save_awareness_notes(merged)
+                if dropped > 0:
+                    prev_idx = _coerce_int(state.get("last_insight_awareness_index", 0))
+                    state["last_insight_awareness_index"] = max(0, prev_idx - dropped)
             if confusion_candidates:
                 try:
                     self._confusion_manager().create_from_awareness_candidates(confusion_candidates)
@@ -685,8 +685,11 @@ class CognitionCycle:
                 )
                 break
             if new_insights:
-                merged = self._insight_analyzer.merge_insights(existing, new_insights)
-                total_added += max(0, len(merged) - len(existing))
+                # Re-read latest insights AFTER the LLM await so concurrent
+                # feedback verdicts (apply_feedback_object) are never clobbered.
+                latest_existing = self._load_insights()
+                merged = self._insight_analyzer.merge_insights(latest_existing, new_insights)
+                total_added += max(0, len(merged) - len(latest_existing))
                 self._save_insights(merged)
             processed += len(batch)
             state["last_insight_awareness_index"] = processed
@@ -827,15 +830,19 @@ class CognitionCycle:
         notes = layer_data.get("notes", [])
         return [awareness_note_from_dict(item) for item in notes if isinstance(item, dict)]
 
-    def _save_awareness_notes(self, notes: list[AwarenessNote]) -> None:
+    def _save_awareness_notes(self, notes: list[AwarenessNote]) -> int:
+        max_notes = 500
+        dropped = max(0, len(notes) - max_notes)
+        bounded = notes[-max_notes:] if dropped else notes
         layer = self._memory.get_layer("awareness")
         layer.data.clear()
         layer.data.update(
             {
-                "notes": [awareness_note_to_dict(item) for item in notes],
+                "notes": [awareness_note_to_dict(item) for item in bounded],
             }
         )
         layer.save()
+        return dropped
 
     def _load_insights(self) -> list[InsightHypothesis]:
         layer_data = self._memory.get_layer("insight").data
@@ -843,11 +850,26 @@ class CognitionCycle:
         return [insight_hypothesis_from_dict(item) for item in hypotheses if isinstance(item, dict)]
 
     def _save_insights(self, insights: list[InsightHypothesis]) -> None:
+        max_insights = 300
+        bounded = insights
+        if len(bounded) > max_insights:
+            judged_count = sum(1 for item in bounded if item.user_verdict)
+            if judged_count >= max_insights:
+                bounded = [item for item in bounded if item.user_verdict][-max_insights:]
+            else:
+                budget_unjudged = max_insights - judged_count
+                unjudged_indices = [i for i, item in enumerate(bounded) if not item.user_verdict]
+                keep_unjudged = set(unjudged_indices[-budget_unjudged:])
+                bounded = [
+                    item
+                    for i, item in enumerate(bounded)
+                    if item.user_verdict or i in keep_unjudged
+                ]
         layer = self._memory.get_layer("insight")
         layer.data.clear()
         layer.data.update(
             {
-                "hypotheses": [insight_hypothesis_to_dict(item) for item in insights],
+                "hypotheses": [insight_hypothesis_to_dict(item) for item in bounded],
             }
         )
         layer.save()
@@ -865,32 +887,26 @@ class CognitionCycle:
         if path is None or not path.exists():
             return {}
         try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (json.JSONDecodeError, OSError):
+            from openbiliclaw.memory.json_state import read_json_state
+
+            return read_json_state(
+                path,
+                default_factory=dict,
+                normalize=lambda raw: dict(raw) if isinstance(raw, dict) else {},
+            )
+        except OSError:
             return {}
-        return data if isinstance(data, dict) else {}
 
     def _save_state(self, state: dict[str, Any]) -> None:
         path = self._state_path()
         if path is None:
             return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic write (Phase 5): serialize to a sibling temp file, then rename
-        # over the target. A crash mid-write leaves the previous state intact
-        # instead of a truncated/corrupt JSON that would reset the watermark.
-        tmp_path = path.with_name(f"{path.name}.tmp")
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, path)
+            from openbiliclaw.memory.json_state import write_json_atomic
+
+            write_json_atomic(path, state)
         except OSError:
             logger.debug("Failed to save cognition cycle state", exc_info=True)
-            with suppress(OSError):
-                if tmp_path.exists():
-                    tmp_path.unlink()
 
 
 def _select_fixed_insight_prompt_context(

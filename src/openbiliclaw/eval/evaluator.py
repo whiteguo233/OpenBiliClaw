@@ -30,6 +30,7 @@ _LAYER_WEIGHTS: dict[str, float] = {
 FIELD_TO_PARAM: dict[str, str] = {
     "core.core_traits": "soul_profile_prompt",
     "core.deep_needs": "soul_profile_prompt",
+    "core.mbti": "soul_profile_prompt",
     "core.mbti.type": "soul_profile_prompt",
     "core.mbti.dimensions": "soul_profile_prompt",
     "values.values": "soul_profile_prompt",
@@ -43,6 +44,7 @@ FIELD_TO_PARAM: dict[str, str] = {
     "surface.depth_preference": "preference_analysis_prompt",
     "surface.exploration_openness": "preference_analysis_prompt",
     "portrait": "soul_profile_prompt",
+    "portrait.personality_portrait": "soul_profile_prompt",
 }
 
 # Field → pipeline code attribution (used by expanded optimizer)
@@ -132,20 +134,19 @@ class EvalReport:
 # Scoring functions (per field type)
 # ---------------------------------------------------------------------------
 
-# Cache for LLM scoring results within one evaluation run
-_llm_score_cache: dict[str, tuple[float, str]] = {}
-
 
 async def _llm_semantic_score(
     field_name: str,
     expected: object,
     predicted: object,
     instruction: str,
+    *,
+    cache: dict[str, tuple[float, str]] | None = None,
 ) -> tuple[float, str]:
     """Use Claude Agent SDK to score semantic similarity between two values."""
     cache_key = f"{field_name}:{expected}:{predicted}"
-    if cache_key in _llm_score_cache:
-        return _llm_score_cache[cache_key]
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
 
     try:
         from openbiliclaw.eval.agents import _collect_text, _extract_json
@@ -171,17 +172,20 @@ async def _llm_semantic_score(
             ),
         )
         data = _extract_json(text)
-        score = max(0.0, min(1.0, float(data.get("score", 0.5))))
+        raw_score = data.get("score")
+        score = max(0.0, min(1.0, 0.5 if raw_score is None else float(raw_score)))
         deviation = str(data.get("deviation", ""))
         result = (score, deviation)
     except Exception:
         logger.warning("LLM scoring failed for %s, falling back", field_name)
-        result = _score_string_list_fallback(
+        # Never cache transient LLM fallback scores.
+        return _score_string_list_fallback(
             expected if isinstance(expected, list) else [str(expected)],
             predicted if isinstance(predicted, list) else [str(predicted)],
         )
 
-    _llm_score_cache[cache_key] = result
+    if cache is not None:
+        cache[cache_key] = result
     return result
 
 
@@ -275,8 +279,10 @@ def _score_mbti_dimensions(
         exp_dim = expected.get(key, {})
         pred_dim = predicted.get(key, {})
         if isinstance(exp_dim, dict) and isinstance(pred_dim, dict):
-            exp_s = float(exp_dim.get("strength", 0.5) or 0.5)
-            pred_s = float(pred_dim.get("strength", 0.5) or 0.5)
+            raw_exp = exp_dim.get("strength")
+            raw_pred = pred_dim.get("strength")
+            exp_s = 0.5 if raw_exp is None else float(raw_exp)
+            pred_s = 0.5 if raw_pred is None else float(raw_pred)
             diff = abs(exp_s - pred_s)
             total_diff += diff
             count += 1
@@ -327,8 +333,10 @@ def _score_interest_tree(
         pred_d = pred_domains[domain_name]
 
         # Weight comparison
-        exp_w = float(exp_d.get("weight", 0.5) or 0.5)
-        pred_w = float(pred_d.get("weight", 0.5) or 0.5)
+        raw_exp_w = exp_d.get("weight")
+        raw_pred_w = pred_d.get("weight")
+        exp_w = 0.5 if raw_exp_w is None else float(raw_exp_w)
+        pred_w = 0.5 if raw_pred_w is None else float(raw_pred_w)
         weight_diffs.append(abs(exp_w - pred_w))
 
         # Specifics comparison
@@ -345,8 +353,14 @@ def _score_interest_tree(
             if missing_specs:
                 missing_parts.append(f"{domain_name} 缺少: {', '.join(sorted(missing_specs))}")
 
-    weight_score = max(0.0, 1.0 - (sum(weight_diffs) / len(weight_diffs))) if weight_diffs else 1.0
-    specifics_score = sum(specifics_scores) / len(specifics_scores) if specifics_scores else 1.0
+    if not matched_domains:
+        weight_score = 0.0
+        specifics_score = 0.0
+    else:
+        weight_score = (
+            max(0.0, 1.0 - (sum(weight_diffs) / len(weight_diffs))) if weight_diffs else 0.0
+        )
+        specifics_score = sum(specifics_scores) / len(specifics_scores) if specifics_scores else 1.0
 
     # Weighted combination: domain recall 40%, specifics 40%, weight accuracy 20%
     score = domain_recall * 0.4 + specifics_score * 0.4 + weight_score * 0.2
@@ -386,13 +400,13 @@ class ProfileEvaluator:
         predicted: OnionProfile,
     ) -> EvalReport:
         """Full evaluation: compare all layers and fields."""
-        # Clear LLM score cache for each evaluation run
-        _llm_score_cache.clear()
+        # Use a run-local cache so concurrent evaluate() calls never race or clobber each other.
+        run_cache: dict[str, tuple[float, str]] = {}
 
         layer_scores: list[LayerScore] = []
 
         # Core layer
-        core_fields = await self._eval_core(expected, predicted)
+        core_fields = await self._eval_core(expected, predicted, cache=run_cache)
         layer_scores.append(
             LayerScore(
                 layer="core",
@@ -402,7 +416,7 @@ class ProfileEvaluator:
         )
 
         # Values layer
-        values_fields = await self._eval_values(expected, predicted)
+        values_fields = await self._eval_values(expected, predicted, cache=run_cache)
         layer_scores.append(
             LayerScore(
                 layer="values",
@@ -422,7 +436,7 @@ class ProfileEvaluator:
         )
 
         # Role layer
-        role_fields = await self._eval_role(expected, predicted)
+        role_fields = await self._eval_role(expected, predicted, cache=run_cache)
         layer_scores.append(
             LayerScore(
                 layer="role",
@@ -432,7 +446,7 @@ class ProfileEvaluator:
         )
 
         # Surface layer
-        surface_fields = await self._eval_surface(expected, predicted)
+        surface_fields = await self._eval_surface(expected, predicted, cache=run_cache)
         layer_scores.append(
             LayerScore(
                 layer="surface",
@@ -442,7 +456,7 @@ class ProfileEvaluator:
         )
 
         # Portrait
-        portrait_fields = await self._eval_portrait(expected, predicted)
+        portrait_fields = await self._eval_portrait(expected, predicted, cache=run_cache)
         layer_scores.append(
             LayerScore(
                 layer="portrait",
@@ -496,7 +510,8 @@ class ProfileEvaluator:
             parts = key.split(".", 1)
             layer = parts[0]
             field_name = parts[1] if len(parts) > 1 else layer
-            score = float(fb.get("score", 0.5) or 0.5)
+            raw_score = fb.get("score")
+            score = 0.5 if raw_score is None else float(raw_score)
             all_fields.append(
                 FieldScore(
                     layer=layer,
@@ -519,7 +534,13 @@ class ProfileEvaluator:
             for layer, fields in layer_map.items()
         ]
 
-        overall = sum(ls.score * self._layer_weights.get(ls.layer, 0.1) for ls in layer_scores)
+        total_weight = sum(self._layer_weights.get(ls.layer, 0.1) for ls in layer_scores)
+        overall = (
+            sum(ls.score * self._layer_weights.get(ls.layer, 0.1) for ls in layer_scores)
+            / total_weight
+            if total_weight > 0
+            else 0.0
+        )
         worst = sorted(all_fields, key=lambda f: f.score)[:5]
         attributions = [
             f"{f.layer}.{f.field}: {f.deviation}"
@@ -538,7 +559,13 @@ class ProfileEvaluator:
 
     # -- Per-layer evaluation methods -----------------------------------------
 
-    async def _eval_core(self, exp: OnionProfile, pred: OnionProfile) -> list[FieldScore]:
+    async def _eval_core(
+        self,
+        exp: OnionProfile,
+        pred: OnionProfile,
+        *,
+        cache: dict[str, tuple[float, str]] | None = None,
+    ) -> list[FieldScore]:
         fields: list[FieldScore] = []
 
         # core_traits — LLM semantic matching
@@ -549,6 +576,7 @@ class ProfileEvaluator:
             "这是人格特质列表。判断预测的特质是否在语义上覆盖了期望的特质。"
             "'底层逻辑导向'和'分析型思维'算部分重叠(0.6-0.7)。"
             "'理性'和'感性'才算完全不匹配(0-0.2)。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -569,6 +597,7 @@ class ProfileEvaluator:
             pred.core.deep_needs,
             "这是深层心理需求。判断预测的需求是否在本质上与期望需求一致。"
             "'掌控感'和'认知穿透力'有语义关联(0.5-0.7)。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -598,7 +627,13 @@ class ProfileEvaluator:
 
         return fields
 
-    async def _eval_values(self, exp: OnionProfile, pred: OnionProfile) -> list[FieldScore]:
+    async def _eval_values(
+        self,
+        exp: OnionProfile,
+        pred: OnionProfile,
+        *,
+        cache: dict[str, tuple[float, str]] | None = None,
+    ) -> list[FieldScore]:
         fields: list[FieldScore] = []
 
         s, d = await _llm_semantic_score(
@@ -607,6 +642,7 @@ class ProfileEvaluator:
             pred.values_layer.values,
             "这是核心价值观。'真实性'和'追求真相'算高度重叠(0.8+)。"
             "'独立性'和'自主'也算重叠(0.7+)。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -625,6 +661,7 @@ class ProfileEvaluator:
             exp.values_layer.motivational_drivers,
             pred.values_layer.motivational_drivers,
             "这是内在动机驱动力。判断预测的驱动力是否和期望的本质相同。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -681,7 +718,13 @@ class ProfileEvaluator:
 
         return fields
 
-    async def _eval_role(self, exp: OnionProfile, pred: OnionProfile) -> list[FieldScore]:
+    async def _eval_role(
+        self,
+        exp: OnionProfile,
+        pred: OnionProfile,
+        *,
+        cache: dict[str, tuple[float, str]] | None = None,
+    ) -> list[FieldScore]:
         fields: list[FieldScore] = []
 
         s, d = await _llm_semantic_score(
@@ -690,6 +733,7 @@ class ProfileEvaluator:
             pred.role.life_stage,
             "这是生活阶段描述。'学生阶段'和'大学在读'算高度匹配(0.9)。"
             "'职场初期'和'学生'算部分匹配(0.3-0.5)。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -702,6 +746,7 @@ class ProfileEvaluator:
             exp.role.current_phase,
             pred.role.current_phase,
             "这是当前状态描述。判断两者描述的是否是同一种生活状态。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -717,7 +762,13 @@ class ProfileEvaluator:
 
         return fields
 
-    async def _eval_surface(self, exp: OnionProfile, pred: OnionProfile) -> list[FieldScore]:
+    async def _eval_surface(
+        self,
+        exp: OnionProfile,
+        pred: OnionProfile,
+        *,
+        cache: dict[str, tuple[float, str]] | None = None,
+    ) -> list[FieldScore]:
         fields: list[FieldScore] = []
 
         # cognitive_style — LLM semantic matching
@@ -729,6 +780,7 @@ class ProfileEvaluator:
             "'具象思维优先'和'偏好直观形象'算高度重叠(0.7-0.9)。"
             "'发散联想型'和'创意发散'算部分重叠(0.5-0.7)。"
             "'逻辑严密'和'直觉驱动'才算完全不匹配(0-0.2)。",
+            cache=cache,
         )
         fields.append(
             FieldScore(
@@ -773,7 +825,13 @@ class ProfileEvaluator:
 
         return fields
 
-    async def _eval_portrait(self, exp: OnionProfile, pred: OnionProfile) -> list[FieldScore]:
+    async def _eval_portrait(
+        self,
+        exp: OnionProfile,
+        pred: OnionProfile,
+        *,
+        cache: dict[str, tuple[float, str]] | None = None,
+    ) -> list[FieldScore]:
         """Evaluate portrait using LLM semantic comparison."""
         s, d = await _llm_semantic_score(
             "personality_portrait",
@@ -782,6 +840,7 @@ class ProfileEvaluator:
             "这是综合人格叙事。判断预测的画像是否抓住了期望画像的核心洞察。"
             "不要求措辞相同，但核心人格特征、认知模式和生活状态应该一致。"
             "如果核心结论一致但表达不同，给 0.7-0.9。",
+            cache=cache,
         )
         return [
             FieldScore(

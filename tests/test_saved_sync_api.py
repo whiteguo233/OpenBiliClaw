@@ -348,7 +348,7 @@ def test_linuxdo_topic_save_accepts_typed_content_id(
 
     assert saved.status_code == 200
     assert saved.json()["item_key"] == item_key
-    assert saved.json()["sync_status"] == "pending"
+    assert saved.json()["sync_status"] == "unsupported"
     assert database.get_saved_membership("watch_later", item_key) is not None
     assert adapter.calls == []
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -117,6 +118,34 @@ def build_custom_source_tools(ctx: Any) -> list[Tool]:
             f"推荐比例：{share}；抓取间隔：{interval} 分钟{merge_note}"
         )
 
+    def activation_fingerprint(args: dict[str, Any]) -> str:
+        """Bind draft approval to the exact reviewed workflow definition (anti-TOCTOU)."""
+        draft = service().store.get_draft(args["draft_id"])
+        presentation = workflow_presentation(draft)
+        snapshot = {
+            "draft_id": str(draft.get("draft_id") or args["draft_id"]),
+            "name": str(draft.get("name") or ""),
+            "entry_url": str(draft.get("entry_url") or ""),
+            "intent": str(draft.get("intent") or ""),
+            "source_id": str(draft.get("source_id") or ""),
+            "workflow_id": str(draft.get("workflow_id") or ""),
+            "separate_source": bool(draft.get("separate_source", False)),
+            "executor": str(draft.get("executor") or ""),
+            "status": str(draft.get("status") or ""),
+            "trial_success": bool(draft.get("trial_success", False)),
+            "presentation": presentation,
+            "plan": draft.get("plan"),
+            "workflow": draft.get("workflow"),
+            "spec": draft.get("spec"),
+            "steps": draft.get("steps"),
+            "request_origins": draft.get("request_origins"),
+            "content_origins": draft.get("content_origins"),
+            "allowed_origins": draft.get("allowed_origins"),
+            "updated_at": str(draft.get("updated_at") or ""),
+        }
+        canonical = json.dumps(snapshot, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
     def management_summary(args: dict[str, Any]) -> str:
         source = service().sources.get_source(args["source_id"])
         if source is None or source.get("archived"):
@@ -203,6 +232,7 @@ def build_custom_source_tools(ctx: Any) -> list[Tool]:
             name="activate_discovery_source",
             permission_level="hard_write",
             approval_summary=activation_summary,
+            approval_fingerprint=activation_fingerprint,
             handler=activate,
             description=(
                 "将试跑成功的草稿启用为 Discover 来源或更新指定既有流程；"

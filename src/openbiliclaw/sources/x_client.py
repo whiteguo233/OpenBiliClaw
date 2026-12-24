@@ -38,8 +38,9 @@ import asyncio
 import logging
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING, Any, cast
+from urllib.parse import urlparse
 
 from openbiliclaw.network import outbound_cli_proxy_url
 
@@ -164,9 +165,15 @@ class XClient:
         with _TWITTER_TRANSPORT_LOCK:
             marker = getattr(twitter_client, "_openbiliclaw_proxy", _MISSING)
             if marker is _MISSING or marker != proxy:
-                # twitter-cli caches one curl_cffi session globally. Reset it
-                # when runtime config changes so direct/custom/system takes
-                # effect without restarting the backend.
+                # twitter-cli caches one curl_cffi session globally. Close and
+                # reset it when runtime config changes so direct/custom/system
+                # takes effect without restarting the backend or leaking handles.
+                old_session = getattr(twitter_client, "_cffi_session", None)
+                if old_session is not None:
+                    close_session = getattr(old_session, "close", None)
+                    if callable(close_session):
+                        with suppress(Exception):
+                            close_session()
                 twitter_client._cffi_session = None
                 twitter_client._openbiliclaw_proxy = proxy
             with _twitter_proxy_environment(proxy):
@@ -212,12 +219,20 @@ class XClient:
             )
 
             session = _get_cffi_session()
-            headers = dict(generate_headers())
-            headers["cookie"] = self._cookie
-            home = session.get("https://x.com/home", headers=headers, timeout=15)
+            base_headers = dict(generate_headers())
+            home_headers = dict(base_headers)
+            home_headers["cookie"] = self._cookie
+            home = session.get("https://x.com/home", headers=home_headers, timeout=15)
             soup = bs4.BeautifulSoup(home.content, "html.parser")
-            ondemand_url = get_ondemand_file_url(response=soup)
-            ondemand = session.get(ondemand_url, headers=headers, timeout=15)
+            ondemand_url = str(get_ondemand_file_url(response=soup) or "").strip()
+            parsed_ondemand = urlparse(ondemand_url)
+            ondemand_host = (parsed_ondemand.hostname or "").lower().rstrip(".")
+            if parsed_ondemand.scheme.lower() != "https" or ondemand_host != "abs.twimg.com":
+                raise ValueError(f"unexpected ondemand_url host/scheme: {ondemand_url!r}")
+            ondemand_headers = {
+                key: value for key, value in base_headers.items() if key.lower() != "cookie"
+            }
+            ondemand = session.get(ondemand_url, headers=ondemand_headers, timeout=15)
             transaction = ClientTransaction(
                 home_page_response=soup,
                 ondemand_file_response=ondemand.text,
@@ -332,10 +347,13 @@ class XClient:
 
 def _map_exception(exc: Exception) -> XClientError:
     """Translate a ``twitter_cli`` exception into the local typed hierarchy."""
-    # Imported lazily so a non-X install can still import this module to map
-    # nothing (the except path only runs once twitter_cli is in play).
-    from twitter_cli.client import TwitterAPIError
-    from twitter_cli.exceptions import AuthenticationError
+    # Imported lazily so a non-X install can still import this module and map
+    # missing optional dependency errors cleanly into XClientError.
+    try:
+        from twitter_cli.client import TwitterAPIError
+        from twitter_cli.exceptions import AuthenticationError
+    except ImportError:
+        return XClientError(str(exc))
 
     if isinstance(exc, TwitterAPIError):
         status = getattr(exc, "status_code", None)

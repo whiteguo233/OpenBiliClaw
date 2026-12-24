@@ -673,7 +673,10 @@ class WeiboDiscoveryProducer:
         )
 
     def _ensure_tables(self) -> None:
-        self.database.conn.executescript(
+        conn = self.database.conn
+        if getattr(self, "_tables_initialized_conn", None) is conn:
+            return
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS weibo_discovery_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -683,17 +686,26 @@ class WeiboDiscoveryProducer:
                 reason TEXT NOT NULL DEFAULT 'ok',
                 error_code TEXT NOT NULL DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_weibo_runs_mode_created
-                ON weibo_discovery_runs(mode, created_at);
+                ON weibo_discovery_runs(mode, created_at)
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS weibo_discovery_state (
                 state_key TEXT PRIMARY KEY,
                 cooldown_until TEXT NOT NULL DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
+            )
             """
         )
-        self.database.conn.commit()
+        conn.commit()
+        self._tables_initialized_conn = conn
 
     def _skip(self, reason: str) -> dict[str, object]:
         if reason != self._last_skip_reason:

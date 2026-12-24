@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -45,6 +46,8 @@ from openbiliclaw.runtime.ollama_supervisor import (
     ollama_required,
 )
 from openbiliclaw.soul.preference_analyzer import DEFAULT_PREFERENCE_EVENT_CHUNK_SIZE
+
+logger = logging.getLogger(__name__)
 
 # ── Init stage ceilings ──────────────────────────────────────────────────
 #
@@ -1252,8 +1255,9 @@ def _spawn_background_child(name: str, module: str, env: dict[str, str]) -> subp
 
     log_dir = load_config().logging.directory_path
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = open(log_dir / f"child-{name}.log", "a", encoding="utf-8")  # noqa: SIM115 - 句柄须交给子进程,进程生命周期内保持打开
-    try:
+    # Close the parent's copy of the FD right after Popen duplicates it to the
+    # child so restarts never leak file descriptors or lock the log on Windows.
+    with open(log_dir / f"child-{name}.log", "a", encoding="utf-8") as log_file:
         return subprocess.Popen(
             [sys.executable, "-m", module],
             cwd=os.getcwd(),
@@ -1261,9 +1265,6 @@ def _spawn_background_child(name: str, module: str, env: dict[str, str]) -> subp
             stdout=log_file,
             stderr=subprocess.STDOUT,
         )
-    except Exception:
-        log_file.close()
-        raise
 
 
 def _raise_systemexit_on_signal(signum: int, frame: Any) -> None:
@@ -1355,67 +1356,69 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
         create_wildcard_listener_sockets,
     )
 
-    tailnet_supervisor = _start_tailnet_runtime_best_effort(
-        load_config(),
-        port,
-        api_host=host,
-    )
-    children: list[ManagedChild] = []
-    if worker_requested:
-        children.extend(
-            [
-                ManagedChild(
-                    "worker",
-                    lambda: _spawn_background_child(
-                        "worker",
-                        "openbiliclaw.worker",
-                        backend_child_env(api_app, OPENBILICLAW_FULL_WORKER="1"),
-                    ),
-                ),
-                ManagedChild(
-                    "discovery-worker",
-                    lambda: _spawn_background_child(
-                        "discovery-worker",
-                        "openbiliclaw.discovery_worker",
-                        backend_child_env(
-                            api_app, OPENBILICLAW_DISCOVERY_WORKER="1", OPENBILICLAW_FULL_WORKER="1"
-                        ),
-                    ),
-                ),
-                ManagedChild(
-                    "recommendation",
-                    lambda: _spawn_background_child(
-                        "recommendation",
-                        "openbiliclaw.recommendation_server",
-                        backend_child_env(
-                            api_app,
-                            OPENBILICLAW_RECOMMENDATION_ONLY="1",
-                            OPENBILICLAW_FULL_WORKER="1",
-                        ),
-                    ),
-                ),
-            ]
-        )
-    # The image service prefers its configured port but falls back to the next
-    # free one. It publishes whichever port it bound to this file; the parent
-    # must read it back instead of assuming the configured value.
-    image_service_port_file = port_file_path(load_config().logging.directory_path)
-    clear_published_port(image_service_port_file)
-    children.append(
-        ManagedChild(
-            "image-service",
-            lambda: _spawn_background_child(
-                "image-service", "openbiliclaw.image_service", backend_child_env(api_app)
-            ),
-        )
-    )
-    child_supervisor = ChildProcessSupervisor(
-        children, config_generation_provider=lambda: backend_config_generation(api_app)
-    )
-    # 必须在 uvicorn 启动前装上,uvicorn 保存/恢复的"原始处理器"才是钩子;
-    # 两条 uvicorn 启动路径(uvicorn.run / server.run)都被外层 finally 覆盖。
     restore_sigterm_handler = _install_sigterm_cleanup_hook()
+    tailnet_supervisor = None
+    child_supervisor = None
     try:
+        tailnet_supervisor = _start_tailnet_runtime_best_effort(
+            load_config(),
+            port,
+            api_host=host,
+        )
+        children: list[ManagedChild] = []
+        if worker_requested:
+            children.extend(
+                [
+                    ManagedChild(
+                        "worker",
+                        lambda: _spawn_background_child(
+                            "worker",
+                            "openbiliclaw.worker",
+                            backend_child_env(api_app, OPENBILICLAW_FULL_WORKER="1"),
+                        ),
+                    ),
+                    ManagedChild(
+                        "discovery-worker",
+                        lambda: _spawn_background_child(
+                            "discovery-worker",
+                            "openbiliclaw.discovery_worker",
+                            backend_child_env(
+                                api_app,
+                                OPENBILICLAW_DISCOVERY_WORKER="1",
+                                OPENBILICLAW_FULL_WORKER="1",
+                            ),
+                        ),
+                    ),
+                    ManagedChild(
+                        "recommendation",
+                        lambda: _spawn_background_child(
+                            "recommendation",
+                            "openbiliclaw.recommendation_server",
+                            backend_child_env(
+                                api_app,
+                                OPENBILICLAW_RECOMMENDATION_ONLY="1",
+                                OPENBILICLAW_FULL_WORKER="1",
+                            ),
+                        ),
+                    ),
+                ]
+            )
+        # The image service prefers its configured port but falls back to the next
+        # free one. It publishes whichever port it bound to this file; the parent
+        # must read it back instead of assuming the configured value.
+        image_service_port_file = port_file_path(load_config().logging.directory_path)
+        clear_published_port(image_service_port_file)
+        children.append(
+            ManagedChild(
+                "image-service",
+                lambda: _spawn_background_child(
+                    "image-service", "openbiliclaw.image_service", backend_child_env(api_app)
+                ),
+            )
+        )
+        child_supervisor = ChildProcessSupervisor(
+            children, config_generation_provider=lambda: backend_config_generation(api_app)
+        )
         child_supervisor.start()
         child_pids = child_supervisor.pids
         if worker_requested:
@@ -1486,9 +1489,16 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
         # SIGTERM 应走默认处置立即退出,而不是在 finally 里再抛异常
         # 打断剩余子进程的 terminate。
         restore_sigterm_handler()
-        child_supervisor.stop()
+        if child_supervisor is not None:
+            try:
+                child_supervisor.stop()
+            except Exception:
+                logger.warning("Failed to stop child supervisor cleanly", exc_info=True)
         if tailnet_supervisor is not None:
-            tailnet_supervisor.stop()
+            try:
+                tailnet_supervisor.stop()
+            except Exception:
+                logger.warning("Failed to stop tailnet supervisor cleanly", exc_info=True)
 
 
 def _build_memory_manager() -> Any:
@@ -3539,7 +3549,7 @@ def _interactive_auth_setup(auth_manager: Any) -> Any:
         raise typer.Exit(code=0)
 
     while True:
-        cookie_value = typer.prompt("请粘贴 B 站 Cookie", prompt_suffix=": ")
+        cookie_value = typer.prompt("请粘贴 B 站 Cookie", prompt_suffix=": ", hide_input=True)
         status = asyncio.run(auth_manager.validate_cookie(cookie_value))
         if status.authenticated:
             auth_manager.set_cookie(cookie_value)
@@ -7462,7 +7472,11 @@ def _start_agent(*, host: str, port: int) -> None:
             )
     _preflight_loopback_ollama(cfg)
     _self_heal_autostart_registration(cfg)
-    _run_api_server(host=effective_host, port=effective_port)
+    tls_server = _start_tls_proxy_if_enabled(effective_host, effective_port, None)
+    try:
+        _run_api_server(host=effective_host, port=effective_port)
+    finally:
+        _stop_tls_proxy_server(tls_server)
 
 
 def _bump_auth_epoch(cfg: Any) -> bool:
@@ -8414,6 +8428,46 @@ def serve_api(
         guard.release()
 
 
+def _redact_proxy_url(proxy_url: str) -> str:
+    """Mask embedded username/password credentials in a proxy URL before display."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    raw = proxy_url.strip()
+    if "://" not in raw or "@" not in raw:
+        return proxy_url
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return "***"
+    if not (parsed.username or parsed.password):
+        return proxy_url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"***:***@{host}"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _stop_tls_proxy_server(server: Any | None) -> None:
+    """Best-effort shutdown of the optional local TLS proxy server."""
+    if server is None:
+        return
+    try:
+        shutdown = getattr(server, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
+    except Exception:
+        logger.debug("TLS proxy shutdown failed", exc_info=True)
+    try:
+        close = getattr(server, "server_close", None)
+        if callable(close):
+            close()
+    except Exception:
+        logger.debug("TLS proxy socket close failed", exc_info=True)
+
+
 def _serve_api(*, host: str, port: int, tls_port: int | None) -> None:
     _print_page_title("启动 OpenBiliClaw", "容器 API 服务")
     _print_status_panel(
@@ -8431,8 +8485,11 @@ def _serve_api(*, host: str, port: int, tls_port: int | None) -> None:
             "（宿主机执行 `docker exec -it openbiliclaw-backend openbiliclaw init`）。",
         )
     _warn_if_pause_on_disconnect_requires_presence()
-    _start_tls_proxy_if_enabled(host, port, tls_port)
-    _run_api_server(host=host, port=port)
+    tls_server = _start_tls_proxy_if_enabled(host, port, tls_port)
+    try:
+        _run_api_server(host=host, port=port)
+    finally:
+        _stop_tls_proxy_server(tls_server)
 
 
 @app.command("db-repair")
@@ -19326,7 +19383,9 @@ def config_show() -> None:
         ),
         (
             tr("cli.config_show.row.network_proxy"),
-            cfg.network.proxy or tr("cli.config_show.value.unset"),
+            _redact_proxy_url(cfg.network.proxy)
+            if cfg.network.proxy
+            else tr("cli.config_show.value.unset"),
         ),
         (
             tr("cli.config_show.row.saved_sync"),
@@ -19480,7 +19539,7 @@ def auth_login(
 ) -> None:
     """交互式设置并验证 B 站 Cookie."""
     manager = _build_auth_manager()
-    cookie_value = cookie or typer.prompt("请输入 B 站 Cookie", prompt_suffix=": ")
+    cookie_value = cookie or typer.prompt("请输入 B 站 Cookie", prompt_suffix=": ", hide_input=True)
     status = asyncio.run(manager.validate_cookie(cookie_value))
     if not status.authenticated:
         console.print("[bold red]认证失败[/bold red]")

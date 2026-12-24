@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
+import time
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -44,6 +46,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_AGENT_LOOP_MAX_STEPS = 64
 DEFAULT_TOOL_RESULT_MAX_CHARS = 4000
+DEFAULT_TOOL_TIMEOUT_SECONDS = 60.0
+DEFAULT_LOOP_TOTAL_TIMEOUT_SECONDS = 300.0
+_MAX_TOOL_CALLS_PER_HOP = 16
 
 AgentEventType = Literal[
     "thinking",
@@ -79,6 +84,11 @@ _REPEATED_READ_INSTRUCTION = (
     "同一组只读工具和参数已经连续成功执行两次，结果完全相同。"
     "第三次相同读取没有执行。本轮不再提供工具，请根据已经获得的结果直接回答原请求，"
     "信息缺失时如实说明，不能把未完成的步骤说成已完成。"
+)
+
+_REPEATED_NONPROGRESS_INSTRUCTION = (
+    "同一组工具调用已连续多次失败或处于待审批状态且没有新的进展。"
+    "本轮不再提供工具，请根据当前已知结果直接向用户说明情况与下一步建议。"
 )
 
 
@@ -224,6 +234,8 @@ class AgentLoop:
         max_tokens: int = 4096,
         bypass_semaphore: bool = False,
         approval_gate: SupportsApprovalGate | None = None,
+        tool_timeout_seconds: float = DEFAULT_TOOL_TIMEOUT_SECONDS,
+        total_timeout_seconds: float = DEFAULT_LOOP_TOTAL_TIMEOUT_SECONDS,
     ) -> None:
         self._llm = llm
         self._tools = tools
@@ -234,6 +246,8 @@ class AgentLoop:
         self._max_tokens = max_tokens
         self._bypass_semaphore = bypass_semaphore
         self._approval_gate = approval_gate
+        self._tool_timeout_seconds = max(0.05, float(tool_timeout_seconds))
+        self._total_timeout_seconds = max(0.05, float(total_timeout_seconds))
 
     @classmethod
     def from_config(
@@ -351,9 +365,31 @@ class AgentLoop:
 
         research_deadline = asyncio.get_running_loop().time() + research.turn_model_deadline
         step = 0
+        started_at = time.monotonic()
+        deadline = started_at + self._total_timeout_seconds
         previous_read_round: tuple[str, tuple[str, ...]] | None = None
         repeated_read_plan: str | None = None
+        previous_nonprogress_round: tuple[str, tuple[str, ...]] | None = None
+        repeated_nonprogress_plan: str | None = None
+        submitted_approvals: dict[str, str] = {}
         while step < self._max_steps:
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Agent loop total timeout reached after %.1fs (step=%d)",
+                    time.monotonic() - started_at,
+                    step,
+                )
+                yield AgentEvent(
+                    type="step_limit_reached",
+                    step=step,
+                    text=f"本次任务已达到总执行时限（{self._total_timeout_seconds:g} 秒）。",
+                )
+                yield AgentEvent(
+                    type="final",
+                    step=step,
+                    text="本次任务耗时超过上限，已停止继续调用工具。上面的中间结果均已保留，请根据需要缩小范围或稍后重试。",
+                )
+                return
             step += 1
             terminal: list[LLMResponse] = []
             reasoning_details: list[dict[str, Any]] | None = None
@@ -469,6 +505,13 @@ class AgentLoop:
                     yield AgentEvent(type="delta", step=step, text=note)
                 yield AgentEvent(type="final", step=step, text=text + note)
                 return
+            if len(calls) > _MAX_TOOL_CALLS_PER_HOP:
+                logger.warning(
+                    "Agent hop truncated excessive tool calls: %d -> %d",
+                    len(calls),
+                    _MAX_TOOL_CALLS_PER_HOP,
+                )
+                calls = calls[:_MAX_TOOL_CALLS_PER_HOP]
             plan = json.dumps(
                 [[call.name, call.arguments] for call in calls], sort_keys=True, ensure_ascii=False
             )
@@ -508,6 +551,37 @@ class AgentLoop:
                     yield AgentEvent(type="delta", step=step, text=note)
                 yield AgentEvent(type="final", step=step, text=answer.content.strip() + note)
                 return
+            if plan == repeated_nonprogress_plan:
+                logger.warning(
+                    "Agent stopped repeated non-progress/hard_write tool calls (model=%s)",
+                    response.model,
+                )
+                yield AgentEvent(
+                    type="thinking",
+                    step=step,
+                    text="连续重复的工具调用没有新进展，正在汇总当前状态。",
+                )
+                terminal = []
+                try:
+                    async for event in self._stream_hop(
+                        [*messages, {"role": "user", "content": _REPEATED_NONPROGRESS_INSTRUCTION}],
+                        [],
+                        step=step,
+                        terminal=terminal,
+                        tool_names=tool_names,
+                        preserve_tool_text=preserve_tool_text,
+                    ):
+                        yield event
+                    wrap_answer = (terminal[0].content or "").strip() if terminal else ""
+                except Exception:
+                    wrap_answer = ""
+                yield AgentEvent(
+                    type="final",
+                    step=step,
+                    text=wrap_answer
+                    or "工具调用连续未取得新进展或已提交审批等待确认，已停止重复尝试。",
+                )
+                return
             # Assistant text accompanying tool calls is intermediate
             # reasoning, not the reply — surface it as a thinking step.
             if text and not research.guarded:
@@ -515,19 +589,39 @@ class AgentLoop:
 
             messages.append(self._assistant_message(text, calls, reasoning, reasoning_details))
             only_reads = True
-            read_results: list[str] = []
+            nonprogress_round = True
+            round_results: list[str] = []
             # Only independent automatic read-only searches can run together.
             # Use distinct step IDs so live and replayed events pair with the
             # right channel even when several calls have the same tool name.
             parallel = len(scheduled) > 1
             if parallel:
+                from .tools.registry import ToolResult
+
+                async def _run_parallel_tool(name: str, args: dict[str, Any]) -> ToolResult:
+                    remaining_total = max(0.01, deadline - time.monotonic())
+                    call_timeout = min(self._tool_timeout_seconds, remaining_total)
+                    try:
+                        return await asyncio.wait_for(
+                            research.dispatch(name, args),
+                            timeout=call_timeout,
+                        )
+                    except TimeoutError:
+                        logger.warning("Agent loop tool timeout (%.1fs): %s", call_timeout, name)
+                        return ToolResult(
+                            ok=False,
+                            content=f"工具 {name} 执行超时（超过 {call_timeout:g} 秒）。",
+                            error="tool_timeout",
+                        )
+
                 for i, call in enumerate(calls):
                     yield _call_event(call, step + i)
                 message_token = tool_user_message.set(raw_request)
                 try:
                     async with asyncio.TaskGroup() as group:
                         pending = [
-                            group.create_task(research.dispatch(c.name, c.arguments)) for c in calls
+                            group.create_task(_run_parallel_tool(c.name, c.arguments))
+                            for c in calls
                         ]
                 finally:
                     tool_user_message.reset(message_token)
@@ -553,12 +647,33 @@ class AgentLoop:
                     errors = validate_tool_arguments(tool.parameters, call.arguments)
                     if errors:
                         content = "参数校验失败: " + "；".join(errors)
+                        round_results.append(hashlib.sha256(content.encode()).hexdigest())
                         yield AgentEvent(
                             type="tool_result",
                             step=step,
                             tool_name=call.name,
                             text=content,
                             ok=False,
+                        )
+                        messages.append(
+                            {"role": "tool", "tool_call_id": call.id, "content": content}
+                        )
+                        continue
+                    dedup_key = json.dumps(
+                        [call.name, call.arguments], sort_keys=True, ensure_ascii=False, default=str
+                    )
+                    existing_approval_id = submitted_approvals.get(dedup_key)
+                    if existing_approval_id:
+                        content = _APPROVAL_PENDING_FEEDBACK.format(
+                            approval_id=existing_approval_id
+                        )
+                        round_results.append(hashlib.sha256(content.encode()).hexdigest())
+                        yield AgentEvent(
+                            type="tool_result",
+                            step=step,
+                            tool_name=call.name,
+                            text=content,
+                            ok=True,
                         )
                         messages.append(
                             {"role": "tool", "tool_call_id": call.id, "content": content}
@@ -575,20 +690,37 @@ class AgentLoop:
                             ):
                                 raise ValueError("审批摘要为空，操作未执行")
                             summary = resolved_summary.strip()
-                        record = self._approval_gate.submit(
-                            tool_name=call.name,
-                            arguments=call.arguments,
-                            summary=summary,
-                            reason=str(call.arguments.get("reason") or ""),
-                            impact=tool.impact_hint,
-                            session=str(approval_context.get("session", "")),
-                            session_id=str(approval_context.get("session_id", "")),
-                            turn_id=str(approval_context.get("turn_id", "")),
-                        )
+                        fingerprint = ""
+                        if tool.approval_fingerprint is not None:
+                            fingerprint = str(tool.approval_fingerprint(dict(call.arguments)) or "")
+                        submit_kwargs: dict[str, Any] = {
+                            "tool_name": call.name,
+                            "arguments": call.arguments,
+                            "summary": summary,
+                            "reason": str(call.arguments.get("reason") or ""),
+                            "impact": tool.impact_hint,
+                            "session": str(approval_context.get("session", "")),
+                            "session_id": str(approval_context.get("session_id", "")),
+                            "turn_id": str(approval_context.get("turn_id", "")),
+                        }
+                        if fingerprint:
+                            try:
+                                sig = inspect.signature(self._approval_gate.submit)
+                                if "content_fingerprint" in sig.parameters or any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD
+                                    for p in sig.parameters.values()
+                                ):
+                                    submit_kwargs["content_fingerprint"] = fingerprint
+                            except (TypeError, ValueError):
+                                pass
+                        record = self._approval_gate.submit(**submit_kwargs)
                         approval_id = str(getattr(record, "approval_id", "") or "")
+                        if approval_id:
+                            submitted_approvals[dedup_key] = approval_id
                     except Exception as exc:
                         logger.exception("Approval gate submission failed: %s", call.name)
                         content = f"审批登记失败，操作未执行: {exc}"
+                        round_results.append(hashlib.sha256(content.encode()).hexdigest())
                         yield AgentEvent(
                             type="tool_result",
                             step=step,
@@ -607,6 +739,7 @@ class AgentLoop:
                             impact=tool.impact_hint,
                         )
                         content = _APPROVAL_PENDING_FEEDBACK.format(approval_id=approval_id)
+                        round_results.append(hashlib.sha256(content.encode()).hexdigest())
                         yield AgentEvent(
                             type="tool_result",
                             step=step,
@@ -625,9 +758,25 @@ class AgentLoop:
                 if parallel:
                     result = pending[i].result()
                 else:
+                    remaining_total = max(0.01, deadline - time.monotonic())
+                    call_timeout = min(self._tool_timeout_seconds, remaining_total)
                     message_token = tool_user_message.set(raw_request)
                     try:
-                        result = await research.dispatch(call.name, call.arguments)
+                        result = await asyncio.wait_for(
+                            research.dispatch(call.name, call.arguments),
+                            timeout=call_timeout,
+                        )
+                    except TimeoutError:
+                        from .tools.registry import ToolResult
+
+                        logger.warning(
+                            "Agent loop tool timeout (%.1fs): %s", call_timeout, call.name
+                        )
+                        result = ToolResult(
+                            ok=False,
+                            content=f"工具 {call.name} 执行超时（超过 {call_timeout:g} 秒）。",
+                            error="tool_timeout",
+                        )
                     finally:
                         tool_user_message.reset(message_token)
                 content, truncated = self._truncate_result(result.content)
@@ -635,7 +784,9 @@ class AgentLoop:
                     call.name, call.arguments, result, result_visible=not truncated
                 )
                 only_reads = only_reads and result.ok
-                read_results.append(hashlib.sha256(result.content.encode()).hexdigest())
+                if result.ok:
+                    nonprogress_round = False
+                round_results.append(hashlib.sha256(result.content.encode()).hexdigest())
                 if not result.ok:
                     logger.info(
                         "Agent loop tool failure (%s): %s -> %s",
@@ -675,11 +826,19 @@ class AgentLoop:
             if not required_tools and (answer_text := research.early_answer()):
                 yield AgentEvent(type="final", step=step, text=answer_text)
                 return
-            read_round = (plan, tuple(read_results)) if only_reads else None
+            read_round = (plan, tuple(round_results)) if only_reads else None
             repeated_read_plan = (
                 plan if read_round is not None and read_round == previous_read_round else None
             )
             previous_read_round = read_round
+
+            curr_nonprogress = (plan, tuple(round_results)) if nonprogress_round else None
+            repeated_nonprogress_plan = (
+                plan
+                if curr_nonprogress is not None and curr_nonprogress == previous_nonprogress_round
+                else None
+            )
+            previous_nonprogress_round = curr_nonprogress
 
         yield AgentEvent(
             type="step_limit_reached",

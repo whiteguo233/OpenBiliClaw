@@ -281,6 +281,10 @@ class RefillAdmissionSemaphore:
             # reservation semantics for the next empty spell.
             self._starvation_relief = False
             self._cancel_starvation_timer()
+        elif self._waiting_maintenance > 0:
+            # Maintenance waiters that queued before inventory became EMPTY
+            # still need the starvation guard armed immediately.
+            self._arm_starvation_timer(LLMTrafficClass.MAINTENANCE)
         self._drain_waiters()
 
     def _arm_starvation_timer(self, traffic: LLMTrafficClass) -> None:

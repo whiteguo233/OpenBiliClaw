@@ -8,10 +8,10 @@ import { apiUrl } from "../shared/backend-endpoint.ts";
 import { authenticatedFetch } from "../shared/auth.ts";
 import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "../shared/native-save.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
+import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
 import { createTaskTab } from "./task-tab.ts";
 import { createDiscoveryReceipt } from "./discovery-task-receipt.ts";
-
-import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const POLL_ALARM_NAME = "openbiliclaw-zhihu-task-poll";
@@ -229,29 +229,32 @@ function onTabReady(tabId: number, callback: () => void, fallbackMs = 10_000): v
 
 function sendExecuteMessage(): void {
   if (!currentTask || taskTabId === null) return;
+  const expectedTask = currentTask;
+  const expectedTabId = taskTabId;
   void chrome.tabs
-    .sendMessage(taskTabId, {
+    .sendMessage(expectedTabId, {
       action: "ZHIHU_BOOTSTRAP_EXECUTE",
       data: {
-        task_id: currentTask.id,
-        type: currentTask.type,
-        scopes: currentTask.scopes,
-        profile_slug: currentTask.profile_slug,
-        max_items_per_scope: currentTask.max_items_per_scope,
-        max_collections: currentTask.max_collections,
-        keywords: currentTask.keywords,
-        max_items_per_keyword: currentTask.max_items_per_keyword,
-        source_keyword_ids: currentTask.source_keyword_ids,
-        max_items: currentTask.max_items,
-        creator_urls: currentTask.creator_urls,
-        max_items_per_creator: currentTask.max_items_per_creator,
-        related_urls: currentTask.related_urls,
-        max_items_per_seed: currentTask.max_items_per_seed,
+        task_id: expectedTask.id,
+        type: expectedTask.type,
+        scopes: expectedTask.scopes,
+        profile_slug: expectedTask.profile_slug,
+        max_items_per_scope: expectedTask.max_items_per_scope,
+        max_collections: expectedTask.max_collections,
+        keywords: expectedTask.keywords,
+        max_items_per_keyword: expectedTask.max_items_per_keyword,
+        source_keyword_ids: expectedTask.source_keyword_ids,
+        max_items: expectedTask.max_items,
+        creator_urls: expectedTask.creator_urls,
+        max_items_per_creator: expectedTask.max_items_per_creator,
+        related_urls: expectedTask.related_urls,
+        max_items_per_seed: expectedTask.max_items_per_seed,
       },
     })
     .catch(() => {
+      if (!currentTask || currentTask.id !== expectedTask.id) return;
       void finishTask({
-        task_id: currentTask!.id,
+        task_id: expectedTask.id,
         status: "failed",
         items: [],
         scope_counts: {},
@@ -264,19 +267,19 @@ export async function executeTask(
   task: ZhihuTask,
   nativeDependencies: ZhihuNativeSaveDispatchDependencies = ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES,
   mutexAlreadyHeld = false,
-): Promise<void> {
+): Promise<boolean> {
   if (task.type === "native_save") {
-    if (taskInFlight) return;
+    if (taskInFlight) return false;
     taskInFlight = true;
     try {
       await dispatchZhihuNativeSaveTask(task, nativeDependencies);
     } finally {
       taskInFlight = false;
     }
-    return;
+    return true;
   }
-  if (taskInFlight) return;
-  if (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("zhihu")) return;
+  if (taskInFlight) return false;
+  if (!mutexAlreadyHeld && !tryAcquireDispatcherMutex("zhihu")) return false;
 
   taskInFlight = true;
   currentTask = task;
@@ -292,7 +295,7 @@ export async function executeTask(
       scope_counts: {},
       error: "tab_create_failed",
     });
-    return;
+    return true;
   }
 
   taskTabId = tab.id ?? null;
@@ -304,11 +307,12 @@ export async function executeTask(
       scope_counts: {},
       error: "tab_id_unknown",
     });
-    return;
+    return true;
   }
 
   armTaskTimeout(task);
   onTabReady(taskTabId, sendExecuteMessage, 12_000);
+  return true;
 }
 
 export async function handleZhihuTaskResult(
@@ -349,7 +353,7 @@ async function pollNextTask(): Promise<void> {
   let transferred = false;
   try {
     await ensureNativeSaveTaskRecovery();
-    if (!await receipt.flush()) {
+    if (!(await receipt.flush())) {
       schedulePoll();
       return;
     }
@@ -367,11 +371,13 @@ async function pollNextTask(): Promise<void> {
     if (task.type === "native_save") {
       releaseDispatcherMutex("zhihu");
       acquired = false;
-      await executeTask(task);
+      await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, false);
       return;
     }
-    transferred = true;
-    await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, true);
+    const accepted = await executeTask(task, ZHIHU_NATIVE_SAVE_DISPATCH_DEPENDENCIES, true);
+    if (accepted) {
+      transferred = true;
+    }
   } finally {
     if (acquired && !transferred) releaseDispatcherMutex("zhihu");
     pollInFlight = false;
@@ -386,8 +392,7 @@ function pollNextTaskBestEffort(): void {
 }
 
 export function startZhihuTaskPolling(): void {
-  if (typeof chrome === "undefined" || !chrome.alarms) return;
-  chrome.alarms.create(POLL_ALARM_NAME, { periodInMinutes: DEFAULT_POLL_INTERVAL_MS / 60_000 });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, DEFAULT_POLL_INTERVAL_MS / 60_000);
 }
 
 export function handleZhihuTaskAlarm(alarmName: string): void {

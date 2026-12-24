@@ -82,6 +82,9 @@ def build_sponsored_embedding_service(config: Config) -> EmbeddingService:
         model=EMBEDDING_MODEL,
         cache_model=EMBEDDING_MODEL,
         persistent_cache=cache,
+        cache_max_bytes=cfg.cache_max_bytes,
+        cache_high_watermark=cfg.cache_high_watermark,
+        cache_low_watermark=cfg.cache_low_watermark,
         multimodal_enabled=False,
         similarity_threshold=cfg.similarity_threshold,
         provenance=build_embedding_provenance(

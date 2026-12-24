@@ -6,9 +6,11 @@ Supports OpenAI API and any compatible APIs (e.g. DeepSeek, local vLLM).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
+from contextlib import suppress
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -28,6 +30,7 @@ from .base import (
     LLMStreamChunk,
     LLMTimeoutError,
     LLMToolCallUnsupportedError,
+    _closing_stream,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,9 +141,64 @@ class OpenAIProvider(LLMProvider):
             **client_kwargs,
         )
 
+    _IMAGE_CAPABLE_PROVIDERS = frozenset(
+        {
+            "openai",
+            "openai_compatible",
+            "openrouter",
+            "orcarouter",
+            "requesty",
+            "api_route",
+            "cheaperinference",
+            "opencode_go",
+        }
+    )
+    _VISION_MODEL_MARKERS = (
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "o3",
+        "o4",
+        "vision",
+        "vl",
+        "qwen-vl",
+        "pixtral",
+        "llava",
+        "gemini",
+        "claude-3",
+        "claude-sonnet-4",
+    )
+
     @property
     def name(self) -> str:
         return self._provider_name
+
+    @property
+    def supports_image_input(self) -> bool:  # type: ignore[override]
+        return self.supports_image_input_for_model(self._model)
+
+    def supports_image_input_for_model(self, model: str | None = None) -> bool:
+        if self._api_flavor == "responses":
+            return False
+        if self._provider_name not in self._IMAGE_CAPABLE_PROVIDERS:
+            return False
+        effective_model = ((model or "").strip() or self._model).lower()
+        return any(marker in effective_model for marker in self._VISION_MODEL_MARKERS)
+
+    async def aclose(self) -> None:
+        """Close the underlying AsyncOpenAI HTTP client pool idempotently."""
+        close_fn = getattr(self._client, "close", None)
+        if callable(close_fn):
+            with suppress(Exception):
+                result = close_fn()
+                if inspect.isawaitable(result):
+                    await result
+
+    def _first_choice(self, response: Any) -> Any:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            raise LLMResponseError(f"{self._provider_name} returned empty choices")
+        return choices[0]
 
     async def complete(
         self,
@@ -216,7 +274,7 @@ class OpenAIProvider(LLMProvider):
                 response = await self._chat_request_with_temperature_compat(**kwargs)
             else:
                 raise
-        choice = response.choices[0]
+        choice = self._first_choice(response)
         content = choice.message.content or ""
         if json_mode and content.strip() and self._length_truncated(choice):
             # The model was cut off mid-JSON by the output cap; the partial
@@ -229,7 +287,7 @@ class OpenAIProvider(LLMProvider):
             )
             if retried is not None:
                 response, max_tokens = retried
-                choice = response.choices[0]
+                choice = self._first_choice(response)
                 content = choice.message.content or ""
         if not content.strip():
             # Some OpenAI-compatible backends return HTTP 200 and report
@@ -246,7 +304,7 @@ class OpenAIProvider(LLMProvider):
                 kwargs.pop("response_format")
                 learned_omit_format = True
                 response = await self._chat_request_with_temperature_compat(**kwargs)
-                choice = response.choices[0]
+                choice = self._first_choice(response)
                 content = choice.message.content or ""
             if (
                 not content.strip()
@@ -273,7 +331,7 @@ class OpenAIProvider(LLMProvider):
                 kwargs["extra_body"] = retry_extra_body
                 learned_disable_thinking = True
                 response = await self._chat_request_with_temperature_compat(**kwargs)
-                choice = response.choices[0]
+                choice = self._first_choice(response)
                 content = choice.message.content or ""
             if not content.strip() and self._length_truncated(choice):
                 # A reasoning-first endpoint spent the whole budget on thinking
@@ -288,7 +346,7 @@ class OpenAIProvider(LLMProvider):
                 )
                 if retried is not None:
                     response, max_tokens = retried
-                    choice = response.choices[0]
+                    choice = self._first_choice(response)
                     content = choice.message.content or ""
             if not content.strip():
                 self._compatibility_hints.pop(hint_key, None)
@@ -375,7 +433,7 @@ class OpenAIProvider(LLMProvider):
             kwargs["extra_body"] = extra_body
 
         response = await self._chat_request_with_temperature_compat(**kwargs)
-        choice = response.choices[0]
+        choice = self._first_choice(response)
         message = choice.message
         content = message.content or ""
         tool_calls = self._parse_native_tool_calls(message)
@@ -391,7 +449,7 @@ class OpenAIProvider(LLMProvider):
             )
             if retried is not None:
                 response, max_tokens = retried
-                choice = response.choices[0]
+                choice = self._first_choice(response)
                 message = choice.message
                 content = message.content or ""
                 tool_calls = self._parse_native_tool_calls(message)
@@ -483,15 +541,18 @@ class OpenAIProvider(LLMProvider):
         still covers failures before the first token.
         """
         if self._api_flavor == "responses" or json_mode:
-            async for chunk in super().stream_complete(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                json_mode=json_mode,
-                reasoning_effort=reasoning_effort,
-                model=model,
-            ):
-                yield chunk
+            async with _closing_stream(
+                super().stream_complete(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    json_mode=json_mode,
+                    reasoning_effort=reasoning_effort,
+                    model=model,
+                )
+            ) as fallback_stream:
+                async for chunk in fallback_stream:
+                    yield chunk
             return
         kwargs = self._chat_completion_kwargs(
             messages,
@@ -507,18 +568,19 @@ class OpenAIProvider(LLMProvider):
         model_seen = ""
         usage: dict[str, int] | None = None
         try:
-            async for event in stream:
-                model_seen = str(getattr(event, "model", "") or model_seen)
-                if getattr(event, "usage", None):
-                    usage = self._chat_usage(event)
-                choices = getattr(event, "choices", None) or []
-                if not choices:
-                    continue
-                delta = getattr(choices[0], "delta", None)
-                content = str(getattr(delta, "content", "") or "")
-                if content:
-                    parts.append(content)
-                    yield LLMStreamChunk(delta=content)
+            async with _closing_stream(stream) as active_stream:
+                async for event in active_stream:
+                    model_seen = str(getattr(event, "model", "") or model_seen)
+                    if getattr(event, "usage", None):
+                        usage = self._chat_usage(event)
+                    choices = getattr(event, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    content = str(getattr(delta, "content", "") or "")
+                    if content:
+                        parts.append(content)
+                        yield LLMStreamChunk(delta=content)
         except Exception as exc:
             raise self._map_error(exc) from exc
         content = "".join(parts)
@@ -574,40 +636,41 @@ class OpenAIProvider(LLMProvider):
         model_seen = ""
         usage: dict[str, int] | None = None
         try:
-            async for event in stream:
-                model_seen = str(getattr(event, "model", "") or model_seen)
-                if getattr(event, "usage", None):
-                    usage = self._chat_usage(event)
-                choices = getattr(event, "choices", None) or []
-                if not choices:
-                    continue
-                delta = getattr(choices[0], "delta", None)
-                if delta is None:
-                    continue
-                content = str(getattr(delta, "content", "") or "")
-                if content:
-                    parts.append(content)
-                    yield LLMStreamChunk(delta=content)
-                reasoning, details = self._minimax_tool_history(kwargs["model"], delta)
-                if reasoning:
-                    reasoning_parts.append(reasoning)
-                reasoning_details.extend(details)
-                for raw_call in getattr(delta, "tool_calls", None) or []:
-                    index = int(getattr(raw_call, "index", 0) or 0)
-                    entry = pending_calls.setdefault(
-                        index, {"id": "", "name": "", "arguments_parts": []}
-                    )
-                    call_id = getattr(raw_call, "id", None)
-                    if call_id:
-                        entry["id"] = str(call_id)
-                    function = getattr(raw_call, "function", None)
-                    if function is not None:
-                        name = getattr(function, "name", None)
-                        if name:
-                            entry["name"] += str(name)
-                        arguments = getattr(function, "arguments", None)
-                        if arguments:
-                            entry["arguments_parts"].append(str(arguments))
+            async with _closing_stream(stream) as active_stream:
+                async for event in active_stream:
+                    model_seen = str(getattr(event, "model", "") or model_seen)
+                    if getattr(event, "usage", None):
+                        usage = self._chat_usage(event)
+                    choices = getattr(event, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    if delta is None:
+                        continue
+                    content = str(getattr(delta, "content", "") or "")
+                    if content:
+                        parts.append(content)
+                        yield LLMStreamChunk(delta=content)
+                    reasoning, details = self._minimax_tool_history(kwargs["model"], delta)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                    reasoning_details.extend(details)
+                    for raw_call in getattr(delta, "tool_calls", None) or []:
+                        index = int(getattr(raw_call, "index", 0) or 0)
+                        entry = pending_calls.setdefault(
+                            index, {"id": "", "name": "", "arguments_parts": []}
+                        )
+                        call_id = getattr(raw_call, "id", None)
+                        if call_id:
+                            entry["id"] = str(call_id)
+                        function = getattr(raw_call, "function", None)
+                        if function is not None:
+                            name = getattr(function, "name", None)
+                            if name:
+                                entry["name"] += str(name)
+                            arguments = getattr(function, "arguments", None)
+                            if arguments:
+                                entry["arguments_parts"].append(str(arguments))
         except Exception as exc:
             raise self._map_error(exc) from exc
         content = "".join(parts)
@@ -728,15 +791,34 @@ class OpenAIProvider(LLMProvider):
         effective_model = (model or "").strip() or self._model
         effective_reasoning_effort = self._effective_reasoning_effort(reasoning_effort)
         instructions = ""
-        input_messages: list[dict[str, str]] = []
+        input_messages: list[dict[str, Any]] = []
         for msg in messages:
+            raw_content: Any = msg.get("content", "")
             if msg["role"] == "system" and not instructions:
-                instructions = msg["content"]
+                if isinstance(raw_content, list):
+                    instructions = "\n".join(
+                        str(part.get("text") or "")
+                        for part in raw_content
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                else:
+                    instructions = str(raw_content or "")
+            elif isinstance(raw_content, list):
+                text_parts = [
+                    str(part.get("text") or "")
+                    for part in raw_content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ]
+                input_messages.append(
+                    {"role": msg["role"], "content": "\n".join(p for p in text_parts if p)}
+                )
             else:
-                input_messages.append(msg)
+                input_messages.append({"role": msg["role"], "content": str(raw_content or "")})
         # Some Responses endpoints validate only input, excluding instructions.
         # Keep the cached system prefix and caller-owned messages intact (#265).
-        if json_mode and not any("json" in msg["content"].lower() for msg in input_messages):
+        if json_mode and not any(
+            "json" in str(msg.get("content") or "").lower() for msg in input_messages
+        ):
             input_messages.append({"role": "user", "content": "Return valid json."})
         kwargs: dict[str, Any] = {
             "model": effective_model,

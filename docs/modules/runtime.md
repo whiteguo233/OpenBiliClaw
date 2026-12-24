@@ -1,5 +1,17 @@
 # Runtime Module
 
+## 运行时安全、容错与生命周期加固（待发布）
+
+| 模块 | 变更行为 |
+| --- | --- |
+| `image_cache.py` | `_validate_content_headers()` 与 `save_extension_cover()` 收紧为显式光栅 MIME 白名单（`jpeg/png/webp/gif/avif`，拒绝 `image/svg+xml`）；`render_cover_for_display()` 在 PIL 解码失败或非白名单类型时抛出 `CoverFetchError(400)`，不再原样回退 SVG；`cleanup_image_cache()` 在 `iter_cover_lifecycle()` 查询异常时中止当次清理以防误删合法封面；缓存探测改为按已知扩展名 O(1) stat。 |
+| `updater.py` | 仅允许 `https://` 与受控 SSH 远端，拒绝明文 `http://`/`git://`；增加跨进程文件锁防 `api`/`worker` 并发更新；依赖同步或赞助组件更新失败时 `git reset --hard` 回滚至升级前 `HEAD`；修复 `_parse_version()` 预发布段截断并按 SemVer 顺序比较；`_restart_process()` 保留当前模块入口，托管 worker 通过 `SIGTERM` 优雅退出交由 supervisor 重启。 |
+| `candidate_eval.py` / `refresh.py` / `task_registry.py` | `CandidateEvalCoordinator.run_forever()` 增加每轮异常隔离与指数退避，`_commit_finished_workers()` 不再吞掉协调器自身的 `CancelledError`；`ContinuousRefreshController` 为全部 25 个后台循环增加独立崩溃监督与退避重启，`finally` 先 `cancel()` + `await` 再关闭协调器，修正 `delight_count_before` 时序、手动刷新取消状态与 naive/aware 时间比较；`BackgroundTaskRegistry` 记录任务异常并排除自取消。 |
+| `feedback_scheduler.py` / `dialogue_reply_scheduler.py` | `EventProcessingScheduler._run()` 结束清空 `_task` 消除 `drain()` 死循环，并发 `pause_and_drain` 改为引用计数屏障；`DialogueExecutionCoordinator` 同步改为暂停计数，`DurableChatReplyScheduler` 在连续非终态失败达到上限后标记失败避免无限队头阻塞。 |
+| `worker/main.py` / `ollama_supervisor.py` / `tailnet_supervisor.py` | `worker/main.py` 注册 `SIGTERM`/`SIGINT` 转协程取消实现优雅停机；`ollama_supervisor.py` 停机加锁、停止 watchdog、支持 `SIGKILL` 升级并在启动超时时清理子进程；`tailnet_supervisor.py` 修复 `start()` TOCTOU、为 `go build` 增加超时、关闭管道并将优雅停机宽限对齐至 `3.0s`。 |
+| 队列 / 包 / 种子 / 自启 / 状态存储 | `serve_outbox` 单坏分片隔离为 `.corrupt-*` 不再饿死健康批次；`sponsored_bundle` 校验前检查非 symlink 与大小并支持损坏目录自愈替换及 `ENOTEMPTY`；`RuntimeEventHub` 使用有界订阅队列；`init_prereqs` 改为 `peek_matching(fingerprint)`；`account_sync` 通过 done callback 清理 `_inflight_sync`；`embedding_seed` 校验路径穿越与 `/var/tmp` 属主/非 symlink；Linux XDG 自启按规范双引号/转义 `%`、拒绝换行并写入 `Path=`，`build_launch_spec` 兼容 `sys.frozen`；`worker_status`/`serve_snapshot`/`presence` 修复 FD 泄漏并补充单调时钟回拨兜底，`activity_feed` 统一 UTC 比较。 |
+| `*_producer.py` | `zhihu`/`reddit`/`linuxdo` 的 `kick_*_task_dispatcher` 改为异步 `httpx.AsyncClient(trust_env=False)` 并读取配置 API 端口；`v2ex_producer` 兼容 `SoulProfile` 对象；`bangumi`/`github`/`reddit`/`tiktok`/`v2ex`/`weibo`/`x`/`youtube` 8 个 producer 移除热路径 `executescript()` 改为按连接一次性幂等 `execute()`。 |
+
 ## 免费 SDK 按契约复用
 
 本地私库构建也能交付：`PYTHONPATH=src python scripts/handoff_local_sdk.py --archives DIR --catalog DIR/catalog.json --core-sha SHA --runtime-sha SHA --output new-catalog.json`。默认仅离线预览；加 `--push` 才推送到主仓 `sdk-input/<commit>`。输入分支是无父提交，只包含五个已签 tar.gz，不包含构建脚本、私库源码或密钥文件。将生成的目录审查后更新至 `src/openbiliclaw/runtime/sponsored_release.json`，主仓现有五平台及 Docker CI 进行原生验收，随后按正常流程打应用包。下载地址固定 40 位提交 SHA，不使用浮动分支；必须保留该输入分支使资产可下载。

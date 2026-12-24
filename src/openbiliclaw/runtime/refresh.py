@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from openbiliclaw.config import SchedulerConfig
@@ -45,7 +45,7 @@ from openbiliclaw.soul.speculator import (
 from openbiliclaw.sources.platforms import source_family as _source_family
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Coroutine
 
     from openbiliclaw.runtime.image_fetch import ImageFetchCoordinator
     from openbiliclaw.runtime.task_registry import BackgroundTaskRegistry
@@ -2254,6 +2254,33 @@ class ContinuousRefreshController:
             logger.exception("prewarm_supergroup_embeddings failed")
             return 0
 
+    async def _supervise_loop(
+        self,
+        name: str,
+        factory: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        """Run one background loop with crash isolation and exponential backoff."""
+        backoff = 1.0
+        max_backoff = 60.0
+        while True:
+            started = time.monotonic()
+            try:
+                await factory()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "background loop %s crashed; restarting after %.1fs backoff",
+                    name,
+                    backoff,
+                )
+                await asyncio.sleep(backoff)
+                if time.monotonic() - started >= 60.0:
+                    backoff = 1.0
+                else:
+                    backoff = min(max_backoff, backoff * 2.0)
+
     async def run_forever(self) -> None:
         """Launch all background tasks as independent concurrent loops.
 
@@ -2303,56 +2330,70 @@ class ContinuousRefreshController:
             if callable(bind_soul):
                 with suppress(Exception):
                     bind_soul(self.soul_engine)
-        candidate_eval_loop = (
-            self.candidate_eval_coordinator.run_forever()
-            if self.candidate_eval_coordinator is not None
-            else self._loop_candidate_eval()
-        )
-        expression_copy_loop = (
-            self.expression_copy_coordinator.run_forever()
-            if self.expression_copy_coordinator is not None
-            else self._loop_pool_precompute()
-        )
-        tasks = [
-            asyncio.create_task(self._loop_refresh()),
-            asyncio.create_task(expression_copy_loop, name="expression_copy"),
-            asyncio.create_task(candidate_eval_loop, name="candidate_eval"),
-            asyncio.create_task(self._loop_soul_pipeline()),
-            asyncio.create_task(self._loop_bilibili_producer()),
-            asyncio.create_task(self._loop_xhs_producer()),
-            asyncio.create_task(self._loop_douyin_producer()),
-            asyncio.create_task(self._loop_youtube_producer()),
-            asyncio.create_task(self._loop_tiktok_producer()),
-            asyncio.create_task(self._loop_x_producer()),
-            asyncio.create_task(self._loop_zhihu_producer()),
-            asyncio.create_task(self._loop_reddit_producer()),
-            asyncio.create_task(self._loop_bangumi_producer()),
-            asyncio.create_task(self._loop_linuxdo_producer()),
-            asyncio.create_task(self._loop_v2ex_producer()),
-            asyncio.create_task(self._loop_web_producer()),
-            asyncio.create_task(self._loop_custom_source_producers()),
-            asyncio.create_task(self._loop_weibo_producer()),
-            asyncio.create_task(self._loop_instagram_producer()),
-            asyncio.create_task(self._loop_github_producer()),
-            asyncio.create_task(self._loop_proactive_push()),
-            asyncio.create_task(self._loop_keyword_planner()),
-            asyncio.create_task(self._loop_image_cache_cleanup()),
-            asyncio.create_task(self._loop_cover_prefetch()),
+        loop_specs: list[tuple[str, Callable[[], Coroutine[Any, Any, None]]]] = [
+            ("refresh", self._loop_refresh),
+            (
+                "expression_copy",
+                (
+                    self.expression_copy_coordinator.run_forever
+                    if self.expression_copy_coordinator is not None
+                    else self._loop_pool_precompute
+                ),
+            ),
+            (
+                "candidate_eval",
+                (
+                    self.candidate_eval_coordinator.run_forever
+                    if self.candidate_eval_coordinator is not None
+                    else self._loop_candidate_eval
+                ),
+            ),
+            ("soul_pipeline", self._loop_soul_pipeline),
+            ("bilibili_producer", self._loop_bilibili_producer),
+            ("xhs_producer", self._loop_xhs_producer),
+            ("douyin_producer", self._loop_douyin_producer),
+            ("youtube_producer", self._loop_youtube_producer),
+            ("tiktok_producer", self._loop_tiktok_producer),
+            ("x_producer", self._loop_x_producer),
+            ("zhihu_producer", self._loop_zhihu_producer),
+            ("reddit_producer", self._loop_reddit_producer),
+            ("bangumi_producer", self._loop_bangumi_producer),
+            ("linuxdo_producer", self._loop_linuxdo_producer),
+            ("v2ex_producer", self._loop_v2ex_producer),
+            ("web_producer", self._loop_web_producer),
+            ("custom_source_producers", self._loop_custom_source_producers),
+            ("weibo_producer", self._loop_weibo_producer),
+            ("instagram_producer", self._loop_instagram_producer),
+            ("github_producer", self._loop_github_producer),
+            ("proactive_push", self._loop_proactive_push),
+            ("keyword_planner", self._loop_keyword_planner),
+            ("image_cache_cleanup", self._loop_image_cache_cleanup),
+            ("cover_prefetch", self._loop_cover_prefetch),
         ]
         if self.source_incremental_sync is not None:
-            tasks.append(asyncio.create_task(self._loop_source_incremental_sync()))
+            loop_specs.append(("source_incremental_sync", self._loop_source_incremental_sync))
+        tasks = [
+            asyncio.create_task(self._supervise_loop(name, factory), name=name)
+            for name, factory in loop_specs
+        ]
         try:
             await asyncio.gather(*tasks)
         finally:
-            candidate_stop = getattr(self.candidate_eval_coordinator, "stop", None)
-            if callable(candidate_stop):
-                await candidate_stop()
-            expression_stop = getattr(self.expression_copy_coordinator, "stop", None)
-            if callable(expression_stop):
-                await expression_stop()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            candidate_stop = getattr(self.candidate_eval_coordinator, "stop", None)
+            if callable(candidate_stop):
+                try:
+                    await candidate_stop()
+                except Exception:
+                    logger.warning("candidate_eval_coordinator.stop() failed", exc_info=True)
+            expression_stop = getattr(self.expression_copy_coordinator, "stop", None)
+            if callable(expression_stop):
+                try:
+                    await expression_stop()
+                except Exception:
+                    logger.warning("expression_copy_coordinator.stop() failed", exc_info=True)
 
     async def _loop_source_incremental_sync(self) -> None:
         """Poll the extension-online account refresh scheduler independently.
@@ -2807,11 +2848,11 @@ class ContinuousRefreshController:
             # branch. ``prepare_delight_candidates`` calls precompute_pool_copy
             # with limit=0, which still runs precompute_delight_scores on
             # the up-to-50 un-scored items (relevance >= 0.55).
-            with suppress(Exception):
-                await self.prepare_delight_candidates()
             # Snapshot delight count BEFORE prepare so we can detect a
             # net new above-threshold delight (popup re-fetch trigger).
             delight_count_before = self._safe_count_delight_candidates()
+            with suppress(Exception):
+                await self.prepare_delight_candidates()
             with suppress(Exception):
                 await self._publish_delight_if_available()
             with suppress(Exception):
@@ -3420,6 +3461,11 @@ class ContinuousRefreshController:
                     }
                 )
                 return
+        except asyncio.CancelledError:
+            self._manual_refresh_state = "failed"
+            self._manual_refresh_message = "这次补货被中断了，可以稍后重试。"
+            self._manual_refresh_finished_at = self._now().isoformat()
+            raise
         except Exception as exc:
             self._manual_refresh_state = "failed"
             self._manual_refresh_message = f"这次补货没跑通：{exc}"
@@ -4817,13 +4863,21 @@ class ContinuousRefreshController:
                 return int(value)
         return 0
 
+    def _align_now_for(self, reference: datetime) -> datetime:
+        now = self._now()
+        if reference.tzinfo is not None and now.tzinfo is None:
+            return now.replace(tzinfo=UTC)
+        if reference.tzinfo is None and now.tzinfo is not None:
+            return now.astimezone(UTC).replace(tzinfo=None)
+        return now
+
     def _is_due(self, value: str, *, minutes: int) -> bool:
         if minutes <= 0:
             return True
         last_run = self._parse_iso_datetime(value)
         if last_run is None:
             return True
-        return self._now() - last_run >= timedelta(minutes=minutes)
+        return self._align_now_for(last_run) - last_run >= timedelta(minutes=minutes)
 
     def _is_due_soon(self, value: str, *, minutes: int, lead_seconds: int) -> bool:
         if minutes <= 0:
@@ -4832,7 +4886,7 @@ class ContinuousRefreshController:
         if last_run is None:
             return True
         due_at = last_run + timedelta(minutes=minutes)
-        return self._now() >= due_at - timedelta(seconds=max(0, int(lead_seconds)))
+        return self._align_now_for(due_at) >= due_at - timedelta(seconds=max(0, int(lead_seconds)))
 
     @staticmethod
     def _now() -> datetime:

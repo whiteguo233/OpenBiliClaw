@@ -19,6 +19,7 @@ window against.
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
 # xhs note ids are 24 hex chars. All three canonical note URL shapes carry
 # the id as the trailing path segment before any query string.
@@ -50,17 +51,60 @@ def mid_from_url(url: str) -> str:
     return tail.split("/", 1)[0].split("?", 1)[0].strip()
 
 
+_X_HOSTS = frozenset({"x.com", "twitter.com"})
+_V2EX_TOPIC_RE = re.compile(r"^/t/(\d+)(?:/|$)")
+_V2EX_NODE_RE = re.compile(r"^/go/([A-Za-z0-9_.-]+)(?:/|$)")
+
+
+def _parsed_host_and_path(url: str) -> tuple[str, str]:
+    raw = str(url or "").strip()
+    if not raw:
+        return "", ""
+    try:
+        parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    except ValueError:
+        return "", ""
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host, parsed.path or ""
+
+
+def _host_matches(host: str, base_hosts: frozenset[str]) -> bool:
+    return any(host == base or host.endswith(f".{base}") for base in base_hosts)
+
+
 def tweet_id_from_url(url: str) -> str:
-    """Extract the tweet id from the trailing ``/status/<id>`` URL segment.
+    """Extract the tweet id from an X/Twitter ``/status/<id>`` URL segment.
 
     Handles both ``x.com/i/status/<id>`` (extension GraphQL tap) and
-    ``x.com/<handle>/status/<id>`` (server-side events).
+    ``x.com/<handle>/status/<id>`` (server-side events), while rejecting
+    non-X domains such as ``weibo.com/status/<id>``.
     """
-    marker = "/status/"
-    if marker not in url:
+    host, path = _parsed_host_and_path(url)
+    if not host or not _host_matches(host, _X_HOSTS):
         return ""
-    tail = url.split(marker, 1)[1]
+    marker = "/status/"
+    if marker not in path:
+        return ""
+    tail = path.split(marker, 1)[1]
     return tail.split("/", 1)[0].split("?", 1)[0].strip()
+
+
+def v2ex_topic_id_from_url(url: str) -> str:
+    """Extract the numeric topic id from a ``v2ex.com/t/<id>`` URL."""
+    host, path = _parsed_host_and_path(url)
+    if not host or not (host == "v2ex.com" or host.endswith(".v2ex.com")):
+        return ""
+    match = _V2EX_TOPIC_RE.match(path)
+    return match.group(1) if match else ""
+
+
+def v2ex_node_from_url(url: str) -> str:
+    """Extract the lowercased node name from a ``v2ex.com/go/<node>`` URL."""
+    host, path = _parsed_host_and_path(url)
+    if not host or not (host == "v2ex.com" or host.endswith(".v2ex.com")):
+        return ""
+    match = _V2EX_NODE_RE.match(path)
+    return match.group(1).lower() if match else ""
 
 
 def note_id_from_url(url: str) -> str:
@@ -98,4 +142,10 @@ def dedup_key(url: str) -> str:
     instagram_shortcode = instagram_shortcode_from_url(url)
     if instagram_shortcode:
         return f"instagram:{instagram_shortcode}"
+    v2ex_topic_id = v2ex_topic_id_from_url(url)
+    if v2ex_topic_id:
+        return f"v2ex:topic:{v2ex_topic_id}"
+    v2ex_node = v2ex_node_from_url(url)
+    if v2ex_node:
+        return f"v2ex:node:{v2ex_node}"
     return ""

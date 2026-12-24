@@ -18,6 +18,7 @@ export const TASK_TAB_MARKERS: readonly string[] = [
   "openbiliclaw_reddit_task=1",
   "openbiliclaw_linuxdo_task=1",
   "openbiliclaw_weibo_task=1",
+  "openbiliclaw_instagram_task=1",
 ];
 
 export function isTaskTabUrl(rawUrl: string | undefined | null): boolean {

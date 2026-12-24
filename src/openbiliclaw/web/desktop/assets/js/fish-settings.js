@@ -61,6 +61,26 @@
   let busy = false;
   let savedConfig = null;
   let savedForm = "";
+  let qrPollActive = false;
+  let qrPollRunId = 0;
+
+  function resolveApiPrefix() {
+    const path = String(window.location?.pathname || "");
+    const match = path.match(/^(.*?)(?:\/(?:web|m)(?:\/.*)?)$/);
+    const prefix = match ? match[1] : "";
+    if (!prefix || prefix.startsWith("//")) return "";
+    return prefix.replace(/\/+$/, "");
+  }
+
+  const API_PREFIX = resolveApiPrefix();
+
+  function getSessionToken() {
+    try {
+      return sessionStorage.getItem("openbiliclaw.session_token") || "";
+    } catch {
+      return "";
+    }
+  }
 
   function escapeHtml(value) {
     return String(value == null ? "" : value)
@@ -71,10 +91,18 @@
   }
 
   async function api(path, options) {
-    const response = await fetch(path, {
+    const resolvedPath = path.startsWith("/") ? `${API_PREFIX}${path}` : path;
+    const token = getSessionToken();
+    const headers = {
+      "X-OBC-Auth": "1",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+      ...(options?.headers || {}),
+    };
+    const response = await fetch(resolvedPath, {
       credentials: "same-origin",
-      headers: { "content-type": "application/json" },
       ...options,
+      headers,
     });
     let payload = null;
     try {
@@ -84,9 +112,11 @@
     }
     if (!response.ok) {
       const message =
-        (payload && (payload.message || payload.detail)) ||
+        (payload && (payload.message || payload.detail || payload.error)) ||
         `${response.status} ${response.statusText}`;
-      throw new Error(String(message));
+      const error = new Error(String(message));
+      error.status = response.status;
+      throw error;
     }
     return payload || {};
   }
@@ -336,38 +366,64 @@
     });
   });
 
-  async function pollQrLogin(qrcodeKey) {
-    for (let attempt = 0; attempt < 90; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-      let payload = null;
-      try {
-        payload = await api(
-          `/api/fish/account/qrcode/poll?qrcode_key=${encodeURIComponent(qrcodeKey)}`,
-          { method: "GET" },
-        );
-      } catch (error) {
-        el.qrStatus.textContent = `查询失败：${error.message}`;
-        return;
+  function stopQrPolling() {
+    qrPollActive = false;
+    qrPollRunId += 1;
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", stopQrPolling);
+  }
+
+  async function pollQrLogin(qrcodeKey, runId) {
+    qrPollActive = true;
+    try {
+      for (let attempt = 0; attempt < 90; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        if (!qrPollActive || runId !== qrPollRunId) return;
+        let payload = null;
+        try {
+          payload = await api(
+            `/api/fish/account/qrcode/poll?qrcode_key=${encodeURIComponent(qrcodeKey)}`,
+            { method: "GET" },
+          );
+        } catch (error) {
+          if (error?.status === 401 || error?.status === 403) {
+            stopQrPolling();
+            el.qrBox.hidden = true;
+            el.qrStatus.textContent = "登录状态已失效或权限不足，请先重新登录。";
+            return;
+          }
+          el.qrStatus.textContent = `查询失败：${error.message}`;
+          return;
+        }
+        if (!qrPollActive || runId !== qrPollRunId) return;
+        const status = String(payload.status || "");
+        if (status === "scanned") {
+          el.qrStatus.textContent = "已扫码，请在手机上确认登录。";
+          continue;
+        }
+        if (status === "logged_in") {
+          el.qrStatus.textContent = payload.message || "登录成功。";
+          el.qrBox.hidden = true;
+          await loadAll();
+          return;
+        }
+        if (status === "expired" || status === "rejected" || payload.ok === false) {
+          el.qrStatus.textContent = payload.message || "二维码已失效，再点一次「扫码登录」。";
+          el.qrBox.hidden = true;
+          return;
+        }
       }
-      const status = String(payload.status || "");
-      if (status === "scanned") {
-        el.qrStatus.textContent = "已扫码，请在手机上确认登录。";
-        continue;
-      }
-      if (status === "logged_in") {
-        el.qrStatus.textContent = payload.message || "登录成功。";
+      if (qrPollActive && runId === qrPollRunId) {
+        el.qrStatus.textContent = "二维码超时了，再点一次「扫码登录」。";
         el.qrBox.hidden = true;
-        await loadAll();
-        return;
       }
-      if (status === "expired" || status === "rejected" || payload.ok === false) {
-        el.qrStatus.textContent = payload.message || "二维码已失效，再点一次「扫码登录」。";
-        el.qrBox.hidden = true;
-        return;
+    } finally {
+      if (runId === qrPollRunId) {
+        qrPollActive = false;
       }
     }
-    el.qrStatus.textContent = "二维码超时了，再点一次「扫码登录」。";
-    el.qrBox.hidden = true;
   }
 
   el.qrLogin?.addEventListener("click", () => {
@@ -375,6 +431,8 @@
       // Older cached HTML without the QR block: the button would be a no-op.
       return;
     }
+    stopQrPolling();
+    const runId = qrPollRunId;
     void withBusy(el.qrLogin, "生成中…", async () => {
       el.qrStatus.textContent = "正在生成二维码…";
       try {
@@ -385,7 +443,7 @@
         el.qrImage.src = payload.qrcode_image;
         el.qrBox.hidden = false;
         el.qrStatus.textContent = "用手机 B站 扫这张码，确认时选「记住我 / 长期」。";
-        await pollQrLogin(payload.qrcode_key);
+        void pollQrLogin(payload.qrcode_key, runId);
       } catch (error) {
         el.qrStatus.textContent = `二维码生成失败：${error.message}`;
       }

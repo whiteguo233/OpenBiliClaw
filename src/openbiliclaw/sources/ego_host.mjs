@@ -306,6 +306,7 @@ export async function start(config) {
   const proof=(role,nonce)=>createHmac('sha256',key).update(role+':'+nonce).digest('hex');
   const server=net.createServer(connection=>{
     if(socket){connection.destroy();return;}
+    connection.setEncoding('utf8');
     let buffer='', authenticated=!tcp, nonce;
     sockets.add(connection);
     const authDeadline=tcp?setTimeout(()=>connection.destroy(),3000):null;

@@ -57,7 +57,16 @@ class BackgroundTaskRegistry:
         """
         task = asyncio.create_task(coro, name=name)
         self._tasks[task] = name
-        task.add_done_callback(lambda t: self._tasks.pop(t, None))
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._tasks.pop(done_task, None)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning("tracked background task %r failed: %s", name, exc, exc_info=exc)
+
+        task.add_done_callback(_on_done)
         return task
 
     async def cancel_all(
@@ -69,7 +78,10 @@ class BackgroundTaskRegistry:
         — used so a config-driven rebuild doesn't kill the guided-init task
         (gui-init spec §5c). Returns the number of tasks actually cancelled.
         """
-        tasks = [t for t, name in self._tasks.items() if name not in exclude]
+        current_task = asyncio.current_task()
+        tasks = [
+            t for t, name in self._tasks.items() if name not in exclude and t is not current_task
+        ]
         current_loop = asyncio.get_running_loop()
         waitable: list[asyncio.Task[Any]] = []
         done: set[asyncio.Task[Any]] = {task for task in tasks if task.done()}
@@ -109,7 +121,8 @@ class BackgroundTaskRegistry:
         Used to stop a single named background task (e.g. ``guided_init``)
         without touching the rest (gui-init spec §5f).
         """
-        tasks = [t for t, n in self._tasks.items() if n == name]
+        current_task = asyncio.current_task()
+        tasks = [t for t, n in self._tasks.items() if n == name and t is not current_task]
         current_loop = asyncio.get_running_loop()
         waitable: list[asyncio.Task[Any]] = []
         done: set[asyncio.Task[Any]] = {task for task in tasks if task.done()}

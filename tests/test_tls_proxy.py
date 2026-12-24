@@ -89,6 +89,8 @@ class _BackendHandler(BaseHTTPRequestHandler):
             "path": self.path,
             "host": self.headers.get("Host"),
             "origin": self.headers.get("Origin"),
+            "x_forwarded_for": self.headers.get("X-Forwarded-For"),
+            "x_forwarded_proto": self.headers.get("X-Forwarded-Proto"),
             "body": body.decode("utf-8", errors="replace"),
         }
         self.calls.append(record)
@@ -842,7 +844,9 @@ class TestHttpsProxyIntegration:
         assert data == b"method not allowed"
         assert len(_BackendHandler.calls) == before
 
-    def test_real_https_get_rewrites_only_the_web_scheme(self, proxy_stack: dict[str, Any]) -> None:
+    def test_real_https_get_preserves_validated_origin_and_sets_forwarded_headers(
+        self, proxy_stack: dict[str, Any]
+    ) -> None:
         port = proxy_stack["port"]
         response, data = _https_request(
             proxy_stack,
@@ -854,7 +858,9 @@ class TestHttpsProxyIntegration:
         assert response.status == 200
         assert record["path"] == "/echo?value=1"
         assert record["host"] == f"127.0.0.1:{port}"
-        assert record["origin"] == f"http://127.0.0.1:{port}"
+        assert record["origin"] == f"https://127.0.0.1:{port}"
+        assert record["x_forwarded_for"] == "127.0.0.1"
+        assert record["x_forwarded_proto"] == "https"
 
     def test_real_https_post_preserves_body(self, proxy_stack: dict[str, Any]) -> None:
         port = proxy_stack["port"]

@@ -7,11 +7,12 @@ dynamically selecting and switching between providers.
 from __future__ import annotations
 
 import errno
+import inspect
 import logging
 import re
 import time
 from abc import ABC, abstractmethod
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -22,20 +23,24 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
 
+logger = logging.getLogger(__name__)
+
+
 @asynccontextmanager
-async def _closing_stream(
-    stream: AsyncIterator[LLMStreamChunk],
-) -> AsyncIterator[AsyncIterator[LLMStreamChunk]]:
-    """Propagate early closure through registry wrappers to the HTTP provider."""
+async def _closing_stream(stream: Any) -> AsyncIterator[Any]:
+    """Deterministically close an async generator or SDK stream on exit/break."""
     try:
         yield stream
     finally:
-        close = getattr(stream, "aclose", None)
-        if callable(close):
-            await close()
-
-
-logger = logging.getLogger(__name__)
+        aclose = getattr(stream, "aclose", None)
+        if callable(aclose):
+            await aclose()
+        else:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                result = close()
+                if inspect.isawaitable(result):
+                    await result
 
 
 def _classify_llm_error_code(exc: BaseException) -> str:
@@ -668,6 +673,20 @@ class LLMProvider(ABC):
     # ``message.tool_calls`` response parsing). Providers left at False are
     # served by the service layer's prompt-simulation fallback instead.
     supports_tool_calling: bool = False
+
+    # Subclasses override to True (or implement ``supports_image_input_for_model``)
+    # when they genuinely accept OpenAI-style multimodal ``image_url`` message
+    # content blocks without stringifying or rejecting list content.
+    supports_image_input: bool = False
+
+    def supports_image_input_for_model(self, model: str | None = None) -> bool:
+        """Return whether this provider instance accepts image content for *model*."""
+        del model
+        return bool(self.supports_image_input)
+
+    async def aclose(self) -> None:
+        """Release underlying HTTP clients or subprocesses idempotently."""
+        return None
 
     @property
     @abstractmethod
@@ -1343,15 +1362,18 @@ class LLMRegistry:
         reasoning_effort: str | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         """Stream a completion request with sequential provider fallback."""
-        async for chunk in self.stream_chain(
-            self._fallback_order(),
-            messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            json_mode=json_mode,
-            reasoning_effort=reasoning_effort,
-        ):
-            yield chunk
+        async with _closing_stream(
+            self.stream_chain(
+                self._fallback_order(),
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+                reasoning_effort=reasoning_effort,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def stream_chain(
         self,
@@ -1381,8 +1403,9 @@ class LLMRegistry:
                 reasoning_effort=reasoning_effort,
             )
 
-        async for chunk in self._stream_chain(instance_ids, stream_fn=_stream):
-            yield chunk
+        async with _closing_stream(self._stream_chain(instance_ids, stream_fn=_stream)) as stream:
+            async for chunk in stream:
+                yield chunk
 
     async def stream_provider(
         self,
@@ -1413,35 +1436,40 @@ class LLMRegistry:
 
         provider = self.get(target)
         try:
-            async for chunk in provider.stream_complete(
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                json_mode=json_mode,
-                reasoning_effort=reasoning_effort,
-                model=model,
-            ):
-                provider_type = self._provider_types.get(target, "")
-                requested_model = str(model or "").strip()
-                configured_model = (
-                    requested_model
-                    or str(
-                        getattr(provider, "model", None) or getattr(provider, "_model", "") or ""
-                    ).strip()
+            async with _closing_stream(
+                provider.stream_complete(
+                    messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    json_mode=json_mode,
+                    reasoning_effort=reasoning_effort,
+                    model=model,
                 )
-                if chunk.response is not None:
-                    chunk.response.instance_id = target
-                    if not chunk.response.provider:
-                        chunk.response.provider = provider_type
-                    if not chunk.response.model:
-                        chunk.response.model = chunk.model or configured_model
-                if not chunk.provider:
-                    chunk.provider = provider_type
-                if not chunk.model:
-                    chunk.model = configured_model
-                if not chunk.instance_id:
-                    chunk.instance_id = target
-                yield chunk
+            ) as stream:
+                async for chunk in stream:
+                    provider_type = self._provider_types.get(target, "")
+                    requested_model = str(model or "").strip()
+                    configured_model = (
+                        requested_model
+                        or str(
+                            getattr(provider, "model", None)
+                            or getattr(provider, "_model", "")
+                            or ""
+                        ).strip()
+                    )
+                    if chunk.response is not None:
+                        chunk.response.instance_id = target
+                        if not chunk.response.provider:
+                            chunk.response.provider = provider_type
+                        if not chunk.response.model:
+                            chunk.response.model = chunk.model or configured_model
+                    if not chunk.provider:
+                        chunk.provider = provider_type
+                    if not chunk.model:
+                        chunk.model = configured_model
+                    if not chunk.instance_id:
+                        chunk.instance_id = target
+                    yield chunk
         except LLMRateLimitError:
             self._mark_rate_limited(target)
             logger.warning("Provider %s rate-limited exact routed call.", target)
@@ -1778,7 +1806,7 @@ class LLMRegistry:
         self._rate_limit_attempts[provider_name] = attempts
         cooldown = min(
             self._RATE_LIMIT_MAX_COOLDOWN_SECONDS,
-            self._RATE_LIMIT_COOLDOWN_SECONDS * (2 ** (attempts - 1)),
+            self._RATE_LIMIT_COOLDOWN_SECONDS * (2 ** min(attempts - 1, 20)),
         )
         self._rate_limited_until[provider_name] = time.monotonic() + cooldown
         logger.warning(
@@ -1787,3 +1815,15 @@ class LLMRegistry:
             cooldown,
             attempts,
         )
+
+    async def aclose(self) -> None:
+        """Close all registered providers idempotently (best-effort)."""
+        seen: set[int] = set()
+        for provider in list(self._providers.values()):
+            if id(provider) in seen:
+                continue
+            seen.add(id(provider))
+            close_fn = getattr(provider, "aclose", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    await close_fn()

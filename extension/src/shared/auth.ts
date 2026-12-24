@@ -43,15 +43,28 @@ async function exchangeDeviceKey(fetchImpl: FetchLike): Promise<string | null> {
     return null;
   }
   if (!response.ok) {
-    await clearSession();
+    // Only clear an existing session on explicit auth rejection (401/403).
+    // Transient 5xx errors must not wipe a valid cached session.
+    if (response.status === 401 || response.status === 403) {
+      await clearSession();
+    }
     return null;
   }
-  const payload = (await response.json()) as {
+  let payload: {
     ok?: boolean;
     token?: string;
     expires_at?: number;
   };
-  if (!payload.ok || !payload.token || !Number.isFinite(payload.expires_at)) {
+  try {
+    payload = (await response.json()) as {
+      ok?: boolean;
+      token?: string;
+      expires_at?: number;
+    };
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== "object" || !payload.ok || !payload.token || !Number.isFinite(payload.expires_at)) {
     await clearSession();
     return null;
   }

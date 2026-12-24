@@ -306,18 +306,26 @@ class XDiscoveryProducer:
         self.database.conn.commit()
 
     def _ensure_ledger_table(self) -> None:
-        self.database.conn.executescript(
+        conn = self.database.conn
+        if getattr(self, "_ledger_initialized_conn", None) is conn:
+            return
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS x_discovery_runs (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 strategy   TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_x_discovery_runs_strategy_created
-                ON x_discovery_runs(strategy, created_at);
+            )
             """
         )
-        self.database.conn.commit()
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_x_discovery_runs_strategy_created
+                ON x_discovery_runs(strategy, created_at)
+            """
+        )
+        conn.commit()
+        self._ledger_initialized_conn = conn
 
     def _stamp_run(self, discovered: int) -> None:
         """Record this round on the cadence floor.

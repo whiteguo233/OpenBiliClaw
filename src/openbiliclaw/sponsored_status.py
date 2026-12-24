@@ -141,11 +141,12 @@ def sponsored_status(config: Config) -> dict[str, Any]:
         capabilities.append("chat")
     if config.llm.embedding.provider == "siliconflow_free" or settings.uses_cloud_embedding:
         capabilities.append("embedding")
+    from openbiliclaw.runtime.relay_release import validate_relay_url
     from openbiliclaw.runtime.sponsored_bundle import installed_runtime_command
 
     try:
         command = (
-            ["relay", settings.relay_url]
+            ["relay", validate_relay_url(settings.relay_url)]
             if settings.relay_url
             else shlex.split(settings.runtime_path or installed_runtime_command())
         )

@@ -13,13 +13,21 @@ import os
 import re
 import shlex
 import shutil
+import tempfile
+import threading
 import tomllib
+from contextlib import contextmanager, suppress
 from copy import deepcopy
-from dataclasses import MISSING, asdict, dataclass, field, fields
-from datetime import datetime
+from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms (Windows)
+    fcntl = None  # type: ignore[assignment]
 
 from openbiliclaw.discovery.inspiration_backends import (
     DEFAULT_INSPIRATION_SEARCH_BACKENDS,
@@ -32,7 +40,7 @@ from openbiliclaw.sponsored_runtime_state import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +71,7 @@ _SUPPORTED_EMBEDDING_PROVIDERS = {
     "ollama",
     "openai",
     "gemini",
+    "openrouter",
     "openai_compatible",
     # Alibaba DashScope native multimodal embedding (qwen3-vl). Must stay in
     # sync with the registry's dedicated embedding providers — otherwise the
@@ -623,7 +632,7 @@ class EmbeddingConfig:
     """
 
     provider: str = ""  # Empty = embedding disabled until explicitly configured
-    model: str = "gemini-embedding-001"
+    model: str = ""
     api_key: str = ""
     base_url: str = ""
     output_dimensionality: int = 1024
@@ -2372,13 +2381,108 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
-    """Apply environment variable overrides.
+_ENV_SCHEMA_CACHE: dict[str, Any] | None = None
 
-    Environment variables follow the pattern: OPENBILICLAW_SECTION_KEY
-    e.g. OPENBILICLAW_LLM_DEFAULT_PROVIDER=claude
+
+def _build_env_schema_from_instance(obj: object) -> dict[str, Any]:
+    """Build a schema tree from a default dataclass instance for env resolution.
+
+    Branch nodes are dicts mapping TOML table keys to child schemas; leaf nodes
+    store the default Python scalar type (``bool``, ``int``, ``float``, ``str``)
+    or ``object`` for non-scalar leaves.
+    """
+    tree: dict[str, Any] = {}
+    if not is_dataclass(obj):
+        return tree
+    for item in fields(obj):
+        value = getattr(obj, item.name)
+        if is_dataclass(value):
+            tree[item.name] = _build_env_schema_from_instance(value)
+        elif isinstance(value, bool):
+            tree[item.name] = bool
+        elif isinstance(value, int):
+            tree[item.name] = int
+        elif isinstance(value, float):
+            tree[item.name] = float
+        elif isinstance(value, str):
+            tree[item.name] = str
+        else:
+            tree[item.name] = object
+    return tree
+
+
+def _env_schema_tree() -> dict[str, Any]:
+    """Return the cached TOML schema tree used to resolve ``OPENBILICLAW_*`` env vars."""
+    global _ENV_SCHEMA_CACHE
+    if _ENV_SCHEMA_CACHE is not None:
+        return _ENV_SCHEMA_CACHE
+    tree = _build_env_schema_from_instance(Config())
+    tree["general"] = {"language": str, "data_dir": str}
+    if isinstance(tree.get("bilibili"), dict):
+        tree["bilibili"]["browser"] = {"executable": str, "headed": bool}
+    if isinstance(tree.get("sources"), dict):
+        tree["sources"]["browser"] = {"cdp_url": str, "headed": bool}
+    if isinstance(tree.get("llm"), dict):
+        tree["llm"]["routes"] = {
+            bucket: {"inherit": bool, "chain": object}
+            for bucket in ("soul", "discovery", "recommendation", "evaluation")
+        }
+    _ENV_SCHEMA_CACHE = tree
+    return tree
+
+
+def _resolve_env_schema_path(
+    remaining: str,
+    schema: dict[str, Any],
+) -> tuple[list[str], type[Any]] | None:
+    """Resolve a lowercased ``OPENBILICLAW_*`` suffix against the schema tree.
+
+    Matches longest keys first so snake_case keys like ``default_provider``,
+    ``openai_compatible``, and ``plan_ttl_seconds`` stay intact instead of
+    splitting on every underscore.
+    """
+    for key in sorted(schema, key=len, reverse=True):
+        child = schema[key]
+        if isinstance(child, dict):
+            prefix = f"{key}_"
+            if remaining.startswith(prefix):
+                nested = _resolve_env_schema_path(remaining[len(prefix) :], child)
+                if nested is not None:
+                    nested_path, leaf_type = nested
+                    return [key, *nested_path], leaf_type
+        elif remaining == key:
+            return [key], child if isinstance(child, type) else object
+    return None
+
+
+def _coerce_env_value(env_value: str, leaf_type: type[Any]) -> Any:
+    """Coerce an environment string using the resolved schema leaf type."""
+    if leaf_type is bool:
+        return _coerce_bool(env_value, default=False)
+    if leaf_type is int:
+        try:
+            return int(env_value.strip())
+        except ValueError:
+            return env_value
+    if leaf_type is float:
+        try:
+            parsed = float(env_value.strip())
+        except ValueError:
+            return env_value
+        return parsed if math.isfinite(parsed) else env_value
+    return env_value
+
+
+def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
+    """Apply environment variable overrides using schema-aware key splitting.
+
+    Environment variables follow the pattern: ``OPENBILICLAW_SECTION_KEY``,
+    supporting snake_case sections and keys such as
+    ``OPENBILICLAW_LLM_DEFAULT_PROVIDER=claude`` or
+    ``OPENBILICLAW_DIRECTOR_PLAN_TTL_SECONDS=60``.
     """
     prefix = "OPENBILICLAW_"
+    schema = _env_schema_tree()
     for env_key, env_value in os.environ.items():
         if not env_key.startswith(prefix):
             continue
@@ -2389,12 +2493,9 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
             if env_value.strip():
                 raw.setdefault("general", {})["data_dir"] = env_value
             continue
-        # Auth vars are multi-word (PASSWORD_HASH, SESSION_TTL_HOURS, …); the naive
-        # `_` split would mis-nest them — e.g. PASSWORD_HASH → api.auth.password.hash,
-        # injecting a dict at auth.password (later hashed as its repr) or raising
-        # TypeError when an on-disk plaintext `password` string is descended into.
-        # `_build_api_auth` reads every API_AUTH_ENV_VARS var explicitly, so skip
-        # them here entirely (review r7#1).
+        # Auth vars are multi-word (PASSWORD_HASH, SESSION_TTL_HOURS, …); the
+        # dedicated `_build_api_auth` / `_build_tls_proxy` / `_build_tailnet`
+        # builders read these explicitly, so skip them here.
         if (
             env_key in API_AUTH_ENV_VARS
             or env_key in TLS_PROXY_ENV_VARS
@@ -2409,7 +2510,11 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(scheduler, dict):
                 scheduler[incremental_field] = env_value
             continue
-        parts = env_key[len(prefix) :].lower().split("_")
+        suffix = env_key[len(prefix) :].lower()
+        resolved = _resolve_env_schema_path(suffix, schema)
+        if resolved is None:
+            continue
+        parts, leaf_type = resolved
         current: Any = raw
         for part in parts[:-1]:
             if not isinstance(current, dict):
@@ -2420,15 +2525,14 @@ def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
                 nested = {}
                 current[part] = nested
             elif not isinstance(nested, dict):
-                # The name collides with a scalar setting (``fabric.service``
-                # already holds a string): ignore the override instead of
-                # raising from every later ``load_config()``.
+                # The name collides with a scalar setting: ignore the override
+                # instead of raising from every later ``load_config()``.
                 current = None
                 break
             current = nested
         if not isinstance(current, dict):
             continue
-        current[parts[-1]] = env_value
+        current[parts[-1]] = _coerce_env_value(env_value, leaf_type)
     return raw
 
 
@@ -2808,7 +2912,7 @@ def _build_config(
                 else []
             )
             return ModuleLLMConfig(
-                inherit=bool(raw_route.get("inherit", True)),
+                inherit=_coerce_bool(raw_route.get("inherit"), default=True),
                 chain=chain,
             )
         raw_route = llm_raw.get(bucket, {})
@@ -2847,20 +2951,37 @@ def _build_config(
     if not isinstance(sponsored_raw, dict):
         sponsored_raw = {}
     sponsored = SponsoredRuntimeSettings(
-        enabled=bool(sponsored_raw.get("enabled", False)),
+        enabled=_coerce_bool(sponsored_raw.get("enabled"), default=False),
         runtime_path=str(sponsored_raw.get("runtime_path", "") or "").strip(),
         relay_url=str(
             sponsored_raw.get("relay_url", "") or SponsoredRuntimeSettings().relay_url
         ).strip(),
         model=str(sponsored_raw.get("model", "Qwen/Qwen3-8B")),
         embedding_mode=str(sponsored_raw.get("embedding_mode", "cloud")),
-        fallback_to_other_free_model=bool(sponsored_raw.get("fallback_to_other_free_model", True)),
-        fallback_to_user_provider=bool(sponsored_raw.get("fallback_to_user_provider", False)),
-        notify_on_fallback=bool(sponsored_raw.get("notify_on_fallback", True)),
+        fallback_to_other_free_model=_coerce_bool(
+            sponsored_raw.get("fallback_to_other_free_model"), default=True
+        ),
+        fallback_to_user_provider=_coerce_bool(
+            sponsored_raw.get("fallback_to_user_provider"), default=False
+        ),
+        notify_on_fallback=_coerce_bool(sponsored_raw.get("notify_on_fallback"), default=True),
         request_timeout_seconds=_normalize_sponsored_timeout(
             sponsored_raw.get("request_timeout_seconds")
         ),
     )
+    embedding_kwargs = _filter_dataclass_kwargs(
+        EmbeddingConfig,
+        embedding_raw,
+        section="llm.embedding",
+    )
+    if "fallback_enabled" in embedding_kwargs:
+        embedding_kwargs["fallback_enabled"] = _coerce_bool(
+            embedding_kwargs["fallback_enabled"], default=False
+        )
+    if "multimodal_enabled" in embedding_kwargs:
+        embedding_kwargs["multimodal_enabled"] = _coerce_bool(
+            embedding_kwargs["multimodal_enabled"], default=False
+        )
     llm = LLMConfig(
         default_provider=llm_raw.get("default_provider", "deepseek"),
         concurrency=_normalize_llm_concurrency(llm_raw.get("concurrency")),
@@ -2890,13 +3011,7 @@ def _build_config(
         api_route=_provider_config("api_route"),
         cheaperinference=_provider_config("cheaperinference"),
         opencode_go=_provider_config("opencode_go"),
-        embedding=EmbeddingConfig(
-            **_filter_dataclass_kwargs(
-                EmbeddingConfig,
-                embedding_raw,
-                section="llm.embedding",
-            )
-        ),
+        embedding=EmbeddingConfig(**embedding_kwargs),
         soul=_module_config("soul"),
         discovery=_module_config("discovery"),
         recommendation=_module_config("recommendation"),
@@ -2942,7 +3057,7 @@ def _build_config(
         cookie=bili_raw.get("cookie", ""),
         proxy=bili_raw.get("proxy", ""),
         browser_executable=browser_raw.get("executable", ""),
-        browser_headed=browser_raw.get("headed", False),
+        browser_headed=_coerce_bool(browser_raw.get("headed"), default=False),
     )
 
     sources_browser_raw = sources_raw.get("browser", {})
@@ -2963,22 +3078,22 @@ def _build_config(
     instagram_raw = sources_raw.get("instagram", {})
     sources = SourcesConfig(
         browser_cdp_url=sources_browser_raw.get("cdp_url", ""),
-        browser_headed=sources_browser_raw.get("headed", False),
+        browser_headed=_coerce_bool(sources_browser_raw.get("headed"), default=False),
         bilibili=BilibiliSourceConfig(
-            enabled=bool(bilibili_source_raw.get("enabled", True)),
+            enabled=_coerce_bool(bilibili_source_raw.get("enabled"), default=True),
             min_interval_minutes=max(0, int(bilibili_source_raw.get("min_interval_minutes", 3))),
         ),
         xiaohongshu=XiaohongshuSourceConfig(
-            enabled=bool(xhs_raw.get("enabled", False)),
-            incremental_enabled=bool(xhs_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(xhs_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(xhs_raw.get("incremental_enabled"), default=False),
             daily_search_budget=int(xhs_raw.get("daily_search_budget", 20)),
             daily_creator_budget=int(xhs_raw.get("daily_creator_budget", 0)),
             task_interval_seconds=int(xhs_raw.get("task_interval_seconds", 1200)),
             min_interval_minutes=max(0, int(xhs_raw.get("min_interval_minutes", 20))),
         ),
         douyin=DouyinSourceConfig(
-            enabled=bool(douyin_raw.get("enabled", False)),
-            incremental_enabled=bool(douyin_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(douyin_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(douyin_raw.get("incremental_enabled"), default=False),
             mode=str(douyin_raw.get("mode", "direct")),
             cookie_env=str(douyin_raw.get("cookie_env", "OPENBILICLAW_DOUYIN_COOKIE")),
             daily_search_budget=int(douyin_raw.get("daily_search_budget", 0)),
@@ -2988,8 +3103,8 @@ def _build_config(
             min_interval_minutes=max(0, int(douyin_raw.get("min_interval_minutes", 3))),
         ),
         youtube=YoutubeSourceConfig(
-            enabled=bool(youtube_raw.get("enabled", False)),
-            incremental_enabled=bool(youtube_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(youtube_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(youtube_raw.get("incremental_enabled"), default=False),
             daily_search_budget=int(youtube_raw.get("daily_search_budget", 0)),
             daily_trending_budget=int(youtube_raw.get("daily_trending_budget", 0)),
             daily_channel_budget=int(youtube_raw.get("daily_channel_budget", 0)),
@@ -2997,8 +3112,8 @@ def _build_config(
             min_interval_minutes=max(0, int(youtube_raw.get("min_interval_minutes", 3))),
         ),
         tiktok=TiktokSourceConfig(
-            enabled=bool(tiktok_raw.get("enabled", False)),
-            incremental_enabled=bool(tiktok_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(tiktok_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(tiktok_raw.get("incremental_enabled"), default=False),
             mode=str(tiktok_raw.get("mode", "auto")),
             cookie_env=str(tiktok_raw.get("cookie_env", "OPENBILICLAW_TIKTOK_COOKIE")),
             # Empty geo values are meaningless and would gate every request;
@@ -3015,7 +3130,7 @@ def _build_config(
             min_interval_minutes=max(0, int(tiktok_raw.get("min_interval_minutes", 3))),
         ),
         twitter=TwitterSourceConfig(
-            enabled=bool(twitter_raw.get("enabled", False)),
+            enabled=_coerce_bool(twitter_raw.get("enabled"), default=False),
             mode=str(twitter_raw.get("mode", "cookie")),
             cookie_env=str(twitter_raw.get("cookie_env", "OPENBILICLAW_X_COOKIE")),
             daily_search_budget=int(twitter_raw.get("daily_search_budget", 0)),
@@ -3025,8 +3140,8 @@ def _build_config(
             min_interval_minutes=max(0, int(twitter_raw.get("min_interval_minutes", 3))),
         ),
         zhihu=ZhihuSourceConfig(
-            enabled=bool(zhihu_raw.get("enabled", False)),
-            incremental_enabled=bool(zhihu_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(zhihu_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(zhihu_raw.get("incremental_enabled"), default=False),
             source_modes=tuple(
                 mode
                 for mode in _coerce_str_list(
@@ -3044,8 +3159,8 @@ def _build_config(
             min_interval_minutes=max(0, int(zhihu_raw.get("min_interval_minutes", 3))),
         ),
         reddit=RedditSourceConfig(
-            enabled=bool(reddit_raw.get("enabled", False)),
-            incremental_enabled=bool(reddit_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(reddit_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(reddit_raw.get("incremental_enabled"), default=False),
             backend=str(reddit_raw.get("backend", "rdt") or "rdt"),
             source_modes=tuple(
                 mode
@@ -3063,7 +3178,7 @@ def _build_config(
             min_interval_minutes=max(0, int(reddit_raw.get("min_interval_minutes", 3))),
         ),
         bangumi=BangumiSourceConfig(
-            enabled=bool(bangumi_raw.get("enabled", False)),
+            enabled=_coerce_bool(bangumi_raw.get("enabled"), default=False),
             username=str(bangumi_raw.get("username", "") or "").strip(),
             access_token=str(bangumi_raw.get("access_token", "") or "").strip(),
             subject_types=tuple(
@@ -3090,7 +3205,7 @@ def _build_config(
             bootstrap_limit=min(1000, max(1, int(bangumi_raw.get("bootstrap_limit", 300)))),
         ),
         github=GitHubSourceConfig(
-            enabled=bool(github_raw.get("enabled", False)),
+            enabled=_coerce_bool(github_raw.get("enabled"), default=False),
             username=str(github_raw.get("username", "") or "").strip(),
             access_token=str(github_raw.get("access_token", "") or "").strip(),
             token_env=str(github_raw.get("token_env", GITHUB_TOKEN_ENV) or "").strip(),
@@ -3113,8 +3228,8 @@ def _build_config(
             bootstrap_max_pages=min(100, max(1, int(github_raw.get("bootstrap_max_pages", 10)))),
         ),
         linuxdo=LinuxdoSourceConfig(
-            enabled=bool(linuxdo_raw.get("enabled", False)),
-            incremental_enabled=bool(linuxdo_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(linuxdo_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(linuxdo_raw.get("incremental_enabled"), default=False),
             source_modes=tuple(
                 mode
                 for mode in _coerce_str_list(
@@ -3135,8 +3250,8 @@ def _build_config(
             bootstrap_limit=min(300, max(1, int(linuxdo_raw.get("bootstrap_limit", 300)))),
         ),
         v2ex=V2EXSourceConfig(
-            enabled=bool(v2ex_raw.get("enabled", False)),
-            incremental_enabled=bool(v2ex_raw.get("incremental_enabled", False)),
+            enabled=_coerce_bool(v2ex_raw.get("enabled"), default=False),
+            incremental_enabled=_coerce_bool(v2ex_raw.get("incremental_enabled"), default=False),
             username=str(v2ex_raw.get("username", "") or "").strip(),
             access_token=str(v2ex_raw.get("access_token", "") or "").strip(),
             token_env=str(v2ex_raw.get("token_env", "OPENBILICLAW_V2EX_TOKEN") or "").strip()
@@ -3206,7 +3321,7 @@ def _build_config(
             ),
         ),
         web=WebSourceConfig(
-            enabled=bool(web_raw.get("enabled", True)),
+            enabled=_coerce_bool(web_raw.get("enabled"), default=True),
             request_timeout_seconds=min(
                 60, max(1, int(web_raw.get("request_timeout_seconds", 15)))
             ),
@@ -3217,7 +3332,7 @@ def _build_config(
             lease_seconds=min(3600, max(30, int(web_raw.get("lease_seconds", 300)))),
         ),
         weibo=WeiboSourceConfig(
-            enabled=bool(weibo_raw.get("enabled", False)),
+            enabled=_coerce_bool(weibo_raw.get("enabled"), default=False),
             source_modes=_normalize_weibo_source_modes(
                 weibo_raw.get("source_modes", ["search", "hot", "creator"])
             ),
@@ -3238,7 +3353,7 @@ def _build_config(
             ),
         ),
         instagram=InstagramSourceConfig(
-            enabled=bool(instagram_raw.get("enabled", False)),
+            enabled=_coerce_bool(instagram_raw.get("enabled"), default=False),
             source_modes=_normalize_instagram_source_modes(
                 instagram_raw.get("source_modes", ["topic", "creator"])
             ),
@@ -3322,15 +3437,17 @@ def _build_config(
     raw_dialogue_tone_prompt = str(soul_raw.get("dialogue_tone_prompt", "") or "").strip()
     soul = SoulConfig(
         preference=SoulPreferenceConfig(
-            satisfaction_filter_enabled=bool(
-                soul_preference_raw.get("satisfaction_filter_enabled", True)
+            satisfaction_filter_enabled=_coerce_bool(
+                soul_preference_raw.get("satisfaction_filter_enabled"), default=True
             ),
         ),
         preference_prompt_view=raw_preference_prompt_view,
         awareness_prompt_view=raw_awareness_prompt_view,
         insight_prompt_view=raw_insight_prompt_view,
         posture_gate_mode=raw_gate_mode if raw_gate_mode in _POSTURE_GATE_MODES else "shadow",
-        posture_gate_force_enforce=bool(soul_raw.get("posture_gate_force_enforce", False)),
+        posture_gate_force_enforce=_coerce_bool(
+            soul_raw.get("posture_gate_force_enforce"), default=False
+        ),
         topic_lifecycle_serialization=(
             raw_lifecycle if raw_lifecycle in _TOPIC_LIFECYCLE_SERIALIZATION_MODES else "off"
         ),
@@ -3358,7 +3475,7 @@ def _build_config(
 
     agent_raw = raw.get("agent", {}) if isinstance(raw.get("agent"), dict) else {}
     agent = AgentConfig(
-        loop_enabled=bool(agent_raw.get("loop_enabled", True)),
+        loop_enabled=_coerce_bool(agent_raw.get("loop_enabled"), default=True),
         loop_max_steps=_normalize_scheduler_int(
             agent_raw.get("loop_max_steps"),
             default=64,
@@ -3371,7 +3488,7 @@ def _build_config(
             min_value=200,
             max_value=100000,
         ),
-        session_title_enabled=bool(agent_raw.get("session_title_enabled", True)),
+        session_title_enabled=_coerce_bool(agent_raw.get("session_title_enabled"), default=True),
         task_max_steps=_normalize_scheduler_int(
             agent_raw.get("task_max_steps"),
             default=32,
@@ -4219,7 +4336,7 @@ def _normalize_probability(value: object, *, default: float) -> float:
         score = float(value)
     except (TypeError, ValueError):
         return default
-    if score < _MIN_ADMISSION_MIN_SCORE or score > 1.0:
+    if not math.isfinite(score) or score < _MIN_ADMISSION_MIN_SCORE or score > 1.0:
         return default
     return score
 
@@ -4924,6 +5041,8 @@ def _normalize_api_port(value: object) -> int:
     if isinstance(value, bool):
         return 8420
     if isinstance(value, int | float):
+        if isinstance(value, float) and not math.isfinite(value):
+            return 8420
         port = int(value)
     elif isinstance(value, str):
         try:
@@ -4940,6 +5059,8 @@ def _normalize_llm_concurrency(value: object) -> int:
     if isinstance(value, bool):
         return DEFAULT_LLM_CONCURRENCY
     if isinstance(value, int | float):
+        if isinstance(value, float) and not math.isfinite(value):
+            return DEFAULT_LLM_CONCURRENCY
         normalized = int(value)
     elif isinstance(value, str):
         try:
@@ -4959,6 +5080,8 @@ def _normalize_llm_timeout(value: object) -> int:
     if isinstance(value, bool):
         return _DEFAULT_LLM_TIMEOUT
     if isinstance(value, int | float):
+        if isinstance(value, float) and not math.isfinite(value):
+            return _DEFAULT_LLM_TIMEOUT
         normalized = int(value)
     elif isinstance(value, str):
         try:
@@ -4987,7 +5110,7 @@ def _normalize_sponsored_timeout(value: object) -> float:
             return DEFAULT_SPONSORED_REQUEST_TIMEOUT_SECONDS
     else:
         return DEFAULT_SPONSORED_REQUEST_TIMEOUT_SECONDS
-    if not (1.0 <= normalized <= 3600.0):
+    if not math.isfinite(normalized) or not (1.0 <= normalized <= 3600.0):
         return DEFAULT_SPONSORED_REQUEST_TIMEOUT_SECONDS
     return normalized
 
@@ -5011,11 +5134,13 @@ def _normalize_pool_source_shares(value: object) -> dict[str, int]:
     shares: dict[str, int] = dict(_DEFAULT_POOL_SOURCE_SHARES)
     for key, raw_share in value.items():
         source = str(key).strip().lower()
-        if not source:
+        if not source or isinstance(raw_share, bool):
+            continue
+        if isinstance(raw_share, float) and not math.isfinite(raw_share):
             continue
         try:
             share = int(raw_share)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if share <= 0:
             continue
@@ -5025,7 +5150,11 @@ def _normalize_pool_source_shares(value: object) -> dict[str, int]:
 
 def _normalize_extension_disconnect_grace(value: object) -> int:
     """Normalize extension disconnect grace seconds into a positive int."""
+    if isinstance(value, bool):
+        return _DEFAULT_EXTENSION_DISCONNECT_GRACE_SECONDS
     if isinstance(value, int | float):
+        if isinstance(value, float) and not math.isfinite(value):
+            return _DEFAULT_EXTENSION_DISCONNECT_GRACE_SECONDS
         grace = int(value)
     elif isinstance(value, str):
         try:
@@ -5053,11 +5182,13 @@ def _legacy_hours_to_minutes(raw: dict[str, Any], prefix: str) -> Any:
     if minutes is not None:
         return minutes
     hours = raw.get(f"{prefix}_hours")
-    if hours is None:
+    if hours is None or isinstance(hours, bool):
+        return None
+    if isinstance(hours, float) and not math.isfinite(hours):
         return None
     try:
         return max(1, int(hours) * 60)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -5069,7 +5200,11 @@ def _normalize_scheduler_int(
     max_value: int | None = None,
 ) -> int:
     """Normalize scheduler tuning values into bounded positive ints."""
+    if isinstance(value, bool):
+        return default
     if isinstance(value, int | float):
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
         try:
             normalized = int(value)
         except (OverflowError, ValueError):
@@ -5151,6 +5286,8 @@ def _normalize_scheduler_float(
     max_value: float | None = None,
 ) -> float:
     """Normalize scheduler tuning values into bounded floats."""
+    if isinstance(value, bool):
+        return default
     if isinstance(value, int | float):
         try:
             normalized = float(value)
@@ -5923,7 +6060,7 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
     if config.llm.embedding.provider == "siliconflow_free":
         emb = config.llm.embedding
         if (
-            emb.model != "BAAI/bge-m3"
+            emb.model.strip() not in {"", "BAAI/bge-m3"}
             or emb.api_key
             or emb.base_url
             or emb.multimodal_enabled
@@ -5948,7 +6085,10 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
     ):
         normalized = str(emb_value or "").strip().lower()
         if normalized not in _SUPPORTED_EMBEDDING_PROVIDERS:
-            supported = '"", "ollama", "openai", "gemini", "openai_compatible", "dashscope"'
+            supported = (
+                '"", "siliconflow_free", "ollama", "openai", "gemini", '
+                '"openrouter", "openai_compatible", "dashscope"'
+            )
             issues.append(
                 ConfigIssue(
                     field=f"llm.embedding.{emb_field}",
@@ -6140,7 +6280,7 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
                     )
                 )
 
-    provider_name = config.llm.default_provider
+    provider_name = str(config.llm.default_provider or "").strip().lower()
     provider_configs: dict[str, LLMProviderConfig] = {
         "openai": config.llm.openai,
         "claude": config.llm.claude,
@@ -6161,10 +6301,10 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
         issues.append(
             ConfigIssue(
                 field="llm.default_provider",
-                message=f"不支持的默认 provider: `{provider_name}`。",
+                message=f"不支持的默认 provider: `{config.llm.default_provider}`。",
+                severity="blocking",
             )
         )
-        return issues
 
     for flavor_provider in ("openai", "openai_compatible"):
         flavor = provider_configs[flavor_provider].api_flavor.strip().lower()
@@ -6233,6 +6373,9 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
                     message="未找到 Codex OAuth 凭据，请先运行 `openbiliclaw login codex`。",
                 )
             )
+
+    if provider_config is None:
+        return issues
 
     required_field = _REMOTE_PROVIDER_FIELDS.get(provider_name)
     has_env_fallback = provider_name == "gemini" and bool(_gemini_api_key_from_env())
@@ -6311,11 +6454,14 @@ def posture_gate_enforce_readiness_issue(
         return None
     if config.soul.posture_gate_force_enforce:
         return None
-    now = datetime.now()
-    earliest = None
+    now = datetime.now(UTC)
+    earliest: datetime | None = None
     if earliest_valid_at.strip():
         try:
-            earliest = datetime.fromisoformat(earliest_valid_at)
+            parsed = datetime.fromisoformat(earliest_valid_at.strip().replace("Z", "+00:00"))
+            earliest = (
+                parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+            )
         except ValueError:
             earliest = None
     observation_days = (now - earliest).days if earliest is not None else -1
@@ -6366,7 +6512,14 @@ def _is_codex_oauth_base_url(base_url: str) -> bool:
     raw = base_url.strip()
     if not raw:
         return True
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
+    parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    try:
+        if parsed.port is not None:
+            return False
+    except ValueError:
+        return False
     path = (parsed.path or "").rstrip("/").lower()
     return (
         parsed.scheme == "https"
@@ -6426,6 +6579,8 @@ def load_config_with_diagnostics(
     # _build_discovery ever runs — the values are ignored, never fail-fast.
     diagnostics.issues.extend(_removed_discovery_key_issues(raw))
     config = _build_config(raw, consult_environment=consult_environment)
+    if config_path is None:
+        config.__dict__["_consulted_local_overlay"] = True
     migrate_sponsored_provider_config(config.llm, seed_preset=True)
     install_sponsored_settings(config.llm.sponsored, data_path=config.data_path)
     diagnostics.issues.extend(_collect_config_issues(config))
@@ -6520,12 +6675,73 @@ def _auth_overridden_fields(
     return fields
 
 
-def _read_on_disk_auth(path: Path) -> dict[str, Any]:
-    """Return the raw ``[api.auth]`` table currently persisted at ``path`` ({} if none)."""
+_CONFIG_THREAD_LOCKS_GUARD = threading.Lock()
+_CONFIG_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+
+
+def _config_thread_lock(path: Path) -> threading.RLock:
+    resolved = path.resolve()
+    with _CONFIG_THREAD_LOCKS_GUARD:
+        lock = _CONFIG_THREAD_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _CONFIG_THREAD_LOCKS[resolved] = lock
+        return lock
+
+
+@contextmanager
+def _config_file_lock(path: Path) -> Iterator[None]:
+    """Serialize config saves across threads and processes.
+
+    Uses a per-path reentrant thread lock together with a POSIX ``fcntl.flock``
+    sidecar lock file (gracefully degrading to the thread lock on non-POSIX
+    platforms). The sidecar file is intentionally kept on disk to avoid the
+    classic unlink-race where two processes lock distinct inodes.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    thread_lock = _config_thread_lock(path)
+    with thread_lock:
+        if fcntl is None:
+            yield
+            return
+        lock_path = path.with_name(f".{path.name}.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if os.name != "nt":
+                with suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_on_disk_toml(path: Path) -> dict[str, Any] | None:
+    """Read and parse an existing TOML config file without swallowing corruption.
+
+    Returns ``None`` when the file does not exist. Raises :class:`ConfigError`
+    when the file exists but cannot be decoded as valid UTF-8 TOML so callers
+    like :func:`save_config` refuse to silently overwrite and drop ``[api.auth]``.
+    """
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+    except FileNotFoundError:
+        return None
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise ConfigError(
+            f"现有配置文件 {path} 解析失败（TOML 语法或编码损坏），拒绝覆写以防丢失凭据: {exc}"
+        ) from exc
+    return data if isinstance(data, dict) else {}
+
+
+def _read_on_disk_auth(path: Path) -> dict[str, Any]:
+    """Return the raw ``[api.auth]`` table currently persisted at ``path`` ({} if none)."""
+    data = _read_on_disk_toml(path)
+    if not data:
         return {}
     api = data.get("api")
     auth = api.get("auth") if isinstance(api, dict) else None
@@ -6600,10 +6816,8 @@ def _tls_proxy_overridden_fields(
 
 def _read_on_disk_tls_proxy(path: Path) -> dict[str, Any]:
     """Return the raw base-file ``[tls_proxy]`` table at ``path`` ({} if absent)."""
-    try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+    data = _read_on_disk_toml(path)
+    if not data:
         return {}
     tls_proxy = data.get("tls_proxy")
     return tls_proxy if isinstance(tls_proxy, dict) else {}
@@ -6611,10 +6825,8 @@ def _read_on_disk_tls_proxy(path: Path) -> dict[str, Any]:
 
 def _read_on_disk_tailnet(path: Path) -> dict[str, Any]:
     """Return the raw base-file ``[tailnet]`` table at ``path`` ({} if absent)."""
-    try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+    data = _read_on_disk_toml(path)
+    if not data:
         return {}
     tailnet = data.get("tailnet")
     return tailnet if isinstance(tailnet, dict) else {}
@@ -6622,10 +6834,8 @@ def _read_on_disk_tailnet(path: Path) -> dict[str, Any]:
 
 def _read_on_disk_autostart(path: Path) -> dict[str, Any]:
     """Return the raw ``[autostart]`` table currently persisted at ``path`` ({} if none)."""
-    try:
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-    except (OSError, tomllib.TOMLDecodeError):
+    data = _read_on_disk_toml(path)
+    if not data:
         return {}
     autostart = data.get("autostart")
     return autostart if isinstance(autostart, dict) else {}
@@ -6996,38 +7206,86 @@ def save_config(
     config.tailnet.hostname = normalize_tailnet_hostname(config.tailnet.hostname)
     path = Path(config_path) if config_path is not None else _default_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Capture the on-disk [api.auth] table so the renderer can preserve credential
-    # provenance: env-overridden fields (review r4#1) and an unchanged plaintext
-    # `password` convenience key (review r8). Read on every save (not just when
-    # env-managed) so a normal settings/cookie write can't drop a plaintext
-    # password and flip the reconcile fingerprint basis.
-    on_disk_auth = _read_on_disk_auth(path) if path.exists() else None
-    on_disk_tls_proxy = _read_on_disk_tls_proxy(path) if path.exists() else None
-    on_disk_tailnet = _read_on_disk_tailnet(path) if path.exists() else None
-    on_disk_autostart = _read_on_disk_autostart(path) if path.exists() else None
-    # config.local.toml is merged ONLY when load_config runs with no explicit
-    # path. Match that invocation contract exactly: even an explicit path that
-    # happens to equal the runtime default did not consult config.local.toml, so
-    # its save must not be provenance-gated by that file either.
-    consult_local = config_path is None
-    migrate_sponsored_provider_config(config.llm)
-    rendered = _render_config_toml(
-        config,
-        on_disk_auth=on_disk_auth,
-        on_disk_tls_proxy=on_disk_tls_proxy,
-        on_disk_tailnet=on_disk_tailnet,
-        on_disk_autostart=on_disk_autostart,
-        autostart_authoritative=autostart_authoritative,
-        consult_local=consult_local,
-        consult_environment=preserve_override_provenance,
-        include_api_auth=include_api_auth,
+    # config.local.toml is merged when load_config runs with no explicit path
+    # (which records `_consulted_local_overlay`). Callers that subsequently
+    # save via `save_config(cfg, diagnostics.config_path)` pass the default
+    # path explicitly; honoring `_consulted_local_overlay` when saving back to
+    # the default path prevents baking `config.local.toml` secrets into
+    # `config.toml`, while explicit-path loads/saves elsewhere stay unaffected.
+    consult_local = config_path is None or (
+        bool(config.__dict__.get("_consulted_local_overlay", False))
+        and path.resolve() == _default_config_path().resolve()
     )
-    if config.llm.instance_routing and path.exists():
-        _create_llm_migration_backup(path)
-    if config.decision.providers.jev.api_key:
-        path.touch(mode=0o600, exist_ok=True)
-        path.chmod(0o600)
-    path.write_text(rendered, encoding="utf-8")
+    migrate_sponsored_provider_config(config.llm)
+    with _config_file_lock(path):
+        # Single locked read of the existing file; refuses to overwrite
+        # corrupted TOML so `[api.auth]` and secrets are never silently wiped.
+        on_disk_raw = _read_on_disk_toml(path)
+        if on_disk_raw is not None:
+            raw_api = on_disk_raw.get("api")
+            on_disk_auth: dict[str, Any] | None = (
+                raw_api.get("auth")
+                if isinstance(raw_api, dict) and isinstance(raw_api.get("auth"), dict)
+                else {}
+            )
+            raw_tls = on_disk_raw.get("tls_proxy")
+            on_disk_tls_proxy: dict[str, Any] | None = raw_tls if isinstance(raw_tls, dict) else {}
+            raw_tailnet = on_disk_raw.get("tailnet")
+            on_disk_tailnet: dict[str, Any] | None = (
+                raw_tailnet if isinstance(raw_tailnet, dict) else {}
+            )
+            raw_autostart = on_disk_raw.get("autostart")
+            on_disk_autostart: dict[str, Any] | None = (
+                raw_autostart if isinstance(raw_autostart, dict) else {}
+            )
+            raw_general = on_disk_raw.get("general")
+            on_disk_general: dict[str, Any] | None = (
+                raw_general if isinstance(raw_general, dict) else {}
+            )
+        else:
+            on_disk_auth = None
+            on_disk_tls_proxy = None
+            on_disk_tailnet = None
+            on_disk_autostart = None
+            on_disk_general = None
+
+        rendered = _render_config_toml(
+            config,
+            on_disk_auth=on_disk_auth,
+            on_disk_tls_proxy=on_disk_tls_proxy,
+            on_disk_tailnet=on_disk_tailnet,
+            on_disk_autostart=on_disk_autostart,
+            on_disk_general=on_disk_general,
+            autostart_authoritative=autostart_authoritative,
+            consult_local=consult_local,
+            consult_environment=preserve_override_provenance,
+            include_api_auth=include_api_auth,
+        )
+        try:
+            tomllib.loads(rendered)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"生成的配置 TOML 非法，已拒绝写入 {path}: {exc}") from exc
+
+        if config.llm.instance_routing and on_disk_raw is not None:
+            _create_llm_migration_backup(path)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(rendered)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return path
 
 
@@ -7059,6 +7317,7 @@ def _render_config_toml(
     on_disk_tls_proxy: dict[str, Any] | None = None,
     on_disk_tailnet: dict[str, Any] | None = None,
     on_disk_autostart: dict[str, Any] | None = None,
+    on_disk_general: dict[str, Any] | None = None,
     autostart_authoritative: bool = False,
     consult_local: bool = False,
     consult_environment: bool = True,
@@ -7070,6 +7329,12 @@ def _render_config_toml(
     jev = config.decision.providers.jev
     validate_jev_decision_config(jev)
     validate_director_routes(config)
+    rendered_data_dir = config.data_dir
+    if consult_environment and (os.environ.get("OPENBILICLAW_RUNTIME_DATA_DIR") or "").strip():
+        disk_dir = (on_disk_general or {}).get("data_dir")
+        rendered_data_dir = (
+            str(disk_dir) if isinstance(disk_dir, str) and disk_dir.strip() else "data"
+        )
     api_auth_lines = (
         _api_auth_lines(
             config,
@@ -7140,7 +7405,7 @@ def _render_config_toml(
         ],
         "[general]",
         f"language = {_toml_string(config.language)}",
-        f"data_dir = {_toml_string(config.data_dir)}",
+        f"data_dir = {_toml_string(rendered_data_dir)}",
         "",
         "[api]",
         f"host = {_toml_string(config.api.host)}",
@@ -7809,6 +8074,7 @@ def _render_provider_section(name: str, provider: LLMProviderConfig) -> list[str
     if name in {
         "openai",
         "claude",
+        "gemini",
         "deepseek",
         "ollama",
         "openrouter",
@@ -7829,31 +8095,41 @@ def _render_provider_section(name: str, provider: LLMProviderConfig) -> list[str
     if name == "openrouter":
         lines.append(f"http_referer = {_toml_string(provider.http_referer)}")
         lines.append(f"x_title = {_toml_string(provider.x_title)}")
+    if name == "ollama":
+        lines.append(f"num_ctx = {max(0, int(provider.num_ctx))}")
     lines.append("")
     return lines
 
 
+_TOML_ESCAPE_MAP: dict[int, str] = {
+    ord("\\"): "\\\\",
+    ord('"'): '\\"',
+    0x08: "\\b",
+    0x09: "\\t",
+    0x0A: "\\n",
+    0x0C: "\\f",
+    0x0D: "\\r",
+    **{
+        code: f"\\u{code:04X}"
+        for code in (*range(0x00, 0x20), 0x7F)
+        if code not in (0x08, 0x09, 0x0A, 0x0C, 0x0D)
+    },
+}
+
+
 def _toml_string(value: str) -> str:
-    """Render a TOML string literal."""
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+    """Render a TOML basic string literal with full control-character escaping."""
+    return '"' + value.translate(_TOML_ESCAPE_MAP) + '"'
 
 
 def _toml_multiline_string(value: str) -> str:
-    """Render a TOML basic string that survives embedded newlines.
+    """Render a TOML basic string that survives embedded newlines and control chars.
 
-    Unlike ``_toml_string`` this escapes ``\\n``/``\\r``/``\\t`` so multi-line
-    values (e.g. ``soul.dialogue_tone_prompt``) stay on one physical line and
-    round-trip byte-identically through ``tomllib``.
+    Escapes ``\\b``/``\\t``/``\\n``/``\\f``/``\\r`` and all TOML 1.0 prohibited
+    control characters (U+0000–U+001F, U+007F) so multi-line values stay on one
+    physical line and round-trip byte-identically through ``tomllib``.
     """
-    escaped = (
-        value.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\n", "\\n")
-        .replace("\r", "\\r")
-        .replace("\t", "\\t")
-    )
-    return f'"{escaped}"'
+    return _toml_string(value)
 
 
 def _toml_bool(value: bool) -> str:

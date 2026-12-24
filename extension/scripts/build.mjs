@@ -144,7 +144,9 @@ if (isSafari) {
 // hand-maintained duplicate of the same table.
 // Runs before the Firefox staging step below, which recursively copies popup/.
 const sharedWebDir = resolve(root, "../src/openbiliclaw/web/shared");
-await cp(sharedWebDir, resolve(root, "popup/shared"), { recursive: true });
+const popupSharedDir = resolve(root, "popup/shared");
+await rm(popupSharedDir, { recursive: true, force: true });
+await cp(sharedWebDir, popupSharedDir, { recursive: true });
 console.log(`📁 Copied web/shared/ → popup/shared/`);
 
 // UI locale catalogs share one source of truth with the web surfaces. The
@@ -158,6 +160,8 @@ console.log(`📁 Copied i18n/ui/ → popup/locales/`);
 
 for (const target of entrypoints) {
   await mkdir(dirname(target.outfile), { recursive: true });
+  const isMainWorld =
+    target.entry.includes("/src/main/") || target.entry.includes("\\src\\main\\");
   await build({
     entryPoints: [target.entry],
     outfile: target.outfile,
@@ -176,9 +180,10 @@ for (const target of entrypoints) {
       __OBC_ASSET_PREFIX__: JSON.stringify(isFirefox || isSafari ? "" : "dist/"),
       __OBC_BROWSER_TARGET__: JSON.stringify(targetName),
     },
-    // Safari-only `browser` → `chrome` shim (see above). `banner` is undefined
-    // for Chrome/Firefox so those bundles remain unchanged.
-    banner: isSafari ? { js: safariCompatBanner } : undefined,
+    // Safari-only `browser` → `chrome` shim for extension contexts only
+    // (background/content). Never inject into MAIN-world `main/*.js` scripts,
+    // which run inside host pages and must not mutate host `window.chrome`.
+    banner: isSafari && !isMainWorld ? { js: safariCompatBanner } : undefined,
     // Firefox structured-clones the completion value of MAIN-world file
     // injections and rejects non-clonable results (the script still executes);
     // a trailing `null;` guarantees every bundle ends with a clonable value.
@@ -217,6 +222,21 @@ if (isFirefox || isSafari) {
   // must be present there.
   await cp(resolve(root, "popup"), resolve(root, `${outDir}/popup`), { recursive: true });
   await cp(resolve(root, "icons"), resolve(root, `${outDir}/icons`), { recursive: true });
+  if (isSafari) {
+    // Inject Safari's `browser` → `chrome` shim into extension popup pages
+    // (never into MAIN-world host scripts).
+    const compatPath = resolve(root, `${outDir}/popup/safari-compat.js`);
+    await writeFile(compatPath, safariCompatBanner, "utf-8");
+    const popupHtmlPath = resolve(root, `${outDir}/popup/popup.html`);
+    const popupHtml = await readFile(popupHtmlPath, "utf-8");
+    if (!popupHtml.includes('src="safari-compat.js"')) {
+      const patched = popupHtml.replace(
+        /<script\s+src="shared\/i18n\.js"><\/script>/,
+        `<script src="safari-compat.js"></script>\n  <script src="shared/i18n.js"></script>`,
+      );
+      await writeFile(popupHtmlPath, patched, "utf-8");
+    }
+  }
   console.log(`📁 Copied popup/ → ${outDir}/popup/`);
   console.log(`📁 Copied icons/ → ${outDir}/icons/`);
 }

@@ -16,7 +16,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Any, ParamSpec
 
@@ -32,7 +32,8 @@ DEFAULT_WEIBO_BOOTSTRAP_DEDUPE_HOURS = 6.0
 DEFAULT_INSTAGRAM_BOOTSTRAP_DEDUPE_HOURS = 6.0
 DEFAULT_TIKTOK_BOOTSTRAP_DEDUPE_HOURS = 6.0
 
-_RECENT_TASK_STATUSES = ("pending", "in_progress", "completed", "failed")
+_RECENT_TASK_STATUSES = ("pending", "in_progress", "completed")
+DEFAULT_BOOTSTRAP_STALE_IN_PROGRESS_SECONDS = 900.0
 Notify = Callable[[str], None]
 _P = ParamSpec("_P")
 
@@ -54,6 +55,131 @@ _BOOTSTRAP_TASK_TABLES: tuple[tuple[str, str, str], ...] = (
     ("instagram", "instagram_tasks", "bootstrap_events"),
     ("tiktok", "tiktok_tasks", "bootstrap_profile"),
 )
+
+
+def _env_int(
+    env_var: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    raw = os.environ.get(env_var, "")
+    if not str(raw).strip():
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def _env_float(
+    env_var: str,
+    default: float,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float:
+    raw = os.environ.get(env_var, "")
+    if not str(raw).strip():
+        value = default
+    else:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = default
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def _stale_in_progress_seconds_for_source(source: str) -> float:
+    if source == "yt":
+        from openbiliclaw.sources.yt_tasks import _yt_stale_in_progress_seconds
+
+        return _yt_stale_in_progress_seconds()
+    return _env_float(
+        "OPENBILICLAW_BOOTSTRAP_STALE_IN_PROGRESS_SECONDS",
+        DEFAULT_BOOTSTRAP_STALE_IN_PROGRESS_SECONDS,
+        minimum=1.0,
+    )
+
+
+def expire_stale_bootstrap_tasks(database: Any) -> dict[str, int]:
+    """Reclaim expired ``in_progress`` bootstrap leases across all 10 platforms.
+
+    A sleeping MV3 service worker can drop its timeout callback and leave an
+    ``in_progress`` row wedged indefinitely. Because ``_find_active_bootstrap_task``
+    scans all 10 tables globally, expiring stale leases across every platform
+    prevents a single stuck task from deadlocking all other platforms.
+    """
+    conn = getattr(database, "conn", None)
+    if not isinstance(conn, sqlite3.Connection):
+        return {}
+    now = datetime.now(UTC)
+    reclaimed: dict[str, int] = {}
+    participating = bool(conn.in_transaction)
+    for source, table, task_type in _BOOTSTRAP_TASK_TABLES:
+        threshold = _stale_in_progress_seconds_for_source(source)
+        cutoff = (now - timedelta(seconds=threshold)).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT id, result_json FROM {table}
+                WHERE type = ?
+                  AND status = 'in_progress'
+                  AND (claimed_at IS NULL OR claimed_at < ?)
+                  AND COALESCE(result_json, '') NOT LIKE '%"_openbiliclaw_terminal_status"%'
+                """,  # noqa: S608
+                (task_type, cutoff),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower() or "no such column" in str(exc).lower():
+                continue
+            raise
+        if not rows:
+            continue
+        expired_count = 0
+        for row in rows:
+            task_id = str(row["id"] or "").strip()
+            if not task_id:
+                continue
+            existing_payload: dict[str, Any] = {}
+            raw_result = row["result_json"]
+            if raw_result:
+                try:
+                    parsed = json.loads(str(raw_result))
+                    if isinstance(parsed, dict):
+                        existing_payload = parsed
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    existing_payload = {}
+            existing_payload["error"] = "stale_in_progress"
+            cursor = conn.execute(
+                f"""
+                UPDATE {table}
+                SET status = 'failed',
+                    result_json = ?,
+                    completed_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                  AND status = 'in_progress'
+                  AND COALESCE(result_json, '') NOT LIKE '%"_openbiliclaw_terminal_status"%'
+                """,  # noqa: S608
+                (json.dumps(existing_payload, ensure_ascii=False), task_id),
+            )
+            expired_count += int(cursor.rowcount or 0)
+        if expired_count:
+            reclaimed[source] = expired_count
+    if reclaimed and not participating:
+        conn.commit()
+    return reclaimed
 
 
 @contextmanager
@@ -81,6 +207,7 @@ def _bootstrap_admission_transaction(database: Any) -> Iterator[None]:
     else:
         execute("BEGIN IMMEDIATE")
     try:
+        expire_stale_bootstrap_tasks(database)
         yield
     except BaseException:
         if nested:
@@ -469,6 +596,7 @@ def seed_guided_init_attempts(
         ("yt", statuses.get("yt")),
         ("zhihu", statuses.get("zhihu")),
         ("tiktok", statuses.get("tiktok")),
+        ("weibo", statuses.get("weibo")),
     ):
         if str(status or "").strip().lower() == "ok":
             eligible.append(source)
@@ -526,12 +654,11 @@ def enqueue_xhs_bootstrap(
     """Enqueue the XHS ``bootstrap_profile`` task without dispatching it."""
     from openbiliclaw.sources.xhs_tasks import XhsTaskQueue
 
-    scroll_rounds = int(os.environ.get("OPENBILICLAW_XHS_BOOTSTRAP_SCROLL_ROUNDS", "15"))
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_XHS_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    scroll_rounds = _env_int("OPENBILICLAW_XHS_BOOTSTRAP_SCROLL_ROUNDS", 15, minimum=0)
+    max_items = _env_int(
+        "OPENBILICLAW_XHS_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
 
     try:
@@ -598,12 +725,11 @@ def enqueue_dy_bootstrap(
     """Enqueue the Douyin ``bootstrap_profile`` task without dispatching it."""
     from openbiliclaw.sources.dy_tasks import DyTaskQueue
 
-    scroll_rounds = int(os.environ.get("OPENBILICLAW_DY_BOOTSTRAP_SCROLL_ROUNDS", "15"))
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_DY_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    scroll_rounds = _env_int("OPENBILICLAW_DY_BOOTSTRAP_SCROLL_ROUNDS", 15, minimum=0)
+    max_items = _env_int(
+        "OPENBILICLAW_DY_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
 
     try:
@@ -748,12 +874,11 @@ def enqueue_tiktok_bootstrap(
     """Enqueue likes, favorites and following without requiring web watch history."""
     from openbiliclaw.sources.tiktok_tasks import TiktokTaskQueue
 
-    scroll_rounds = int(os.environ.get("OPENBILICLAW_TIKTOK_BOOTSTRAP_SCROLL_ROUNDS", "15"))
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_TIKTOK_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    scroll_rounds = _env_int("OPENBILICLAW_TIKTOK_BOOTSTRAP_SCROLL_ROUNDS", 15, minimum=0)
+    max_items = _env_int(
+        "OPENBILICLAW_TIKTOK_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
 
     payload = _incremental_payload(
@@ -818,12 +943,11 @@ def enqueue_yt_bootstrap(
     """Enqueue the YouTube ``bootstrap_profile`` task without dispatching it."""
     from openbiliclaw.sources.yt_tasks import YtTaskQueue
 
-    scroll_rounds = int(os.environ.get("OPENBILICLAW_YT_BOOTSTRAP_SCROLL_ROUNDS", "10"))
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_YT_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    scroll_rounds = _env_int("OPENBILICLAW_YT_BOOTSTRAP_SCROLL_ROUNDS", 10, minimum=0)
+    max_items = _env_int(
+        "OPENBILICLAW_YT_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
 
     try:
@@ -900,13 +1024,12 @@ def enqueue_zhihu_bootstrap(
     """Enqueue the Zhihu ``bootstrap_events`` task without dispatching it."""
     from openbiliclaw.sources.zhihu_tasks import ZhihuTaskQueue
 
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_ZHIHU_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    max_items = _env_int(
+        "OPENBILICLAW_ZHIHU_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
-    max_collections = int(os.environ.get("OPENBILICLAW_ZHIHU_BOOTSTRAP_MAX_COLLECTIONS", "20"))
+    max_collections = _env_int("OPENBILICLAW_ZHIHU_BOOTSTRAP_MAX_COLLECTIONS", 20, minimum=1)
 
     try:
         queue = ZhihuTaskQueue(database)
@@ -982,11 +1105,10 @@ def enqueue_reddit_bootstrap(
     """Enqueue the Reddit ``bootstrap_events`` task without dispatching it."""
     from openbiliclaw.sources.reddit_tasks import RedditTaskQueue
 
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_REDDIT_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    max_items = _env_int(
+        "OPENBILICLAW_REDDIT_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
 
     try:
@@ -1054,11 +1176,10 @@ def enqueue_weibo_bootstrap(
     """Enqueue a read-only, logged-in Weibo bootstrap task."""
     from openbiliclaw.sources.weibo_tasks import WeiboTaskQueue
 
-    max_items = int(
-        os.environ.get(
-            "OPENBILICLAW_WEIBO_BOOTSTRAP_MAX_ITEMS",
-            str(INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE),
-        )
+    max_items = _env_int(
+        "OPENBILICLAW_WEIBO_BOOTSTRAP_MAX_ITEMS",
+        INIT_BOOTSTRAP_MAX_ITEMS_PER_SCOPE,
+        minimum=1,
     )
     try:
         queue = WeiboTaskQueue(database)
@@ -1141,29 +1262,17 @@ def enqueue_linuxdo_bootstrap(
         )
     except Exception:
         pass
-    max_items = min(
-        300,
-        max(
-            1,
-            int(
-                os.environ.get(
-                    "OPENBILICLAW_LINUXDO_BOOTSTRAP_MAX_ITEMS",
-                    str(configured_max_items),
-                )
-            ),
-        ),
+    max_items = _env_int(
+        "OPENBILICLAW_LINUXDO_BOOTSTRAP_MAX_ITEMS",
+        configured_max_items,
+        minimum=1,
+        maximum=300,
     )
-    request_interval_seconds = min(
-        30.0,
-        max(
-            0.0,
-            float(
-                os.environ.get(
-                    "OPENBILICLAW_LINUXDO_REQUEST_INTERVAL_SECONDS",
-                    str(configured_request_interval),
-                )
-            ),
-        ),
+    request_interval_seconds = _env_float(
+        "OPENBILICLAW_LINUXDO_REQUEST_INTERVAL_SECONDS",
+        configured_request_interval,
+        minimum=0.0,
+        maximum=30.0,
     )
 
     try:

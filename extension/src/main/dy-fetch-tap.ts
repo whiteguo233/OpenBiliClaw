@@ -430,6 +430,8 @@ interface DouyinMainBridgeState {
   xhrTap?: XhrTapInstallState;
   apiHarvester?: ApiHarvesterInstallState;
   autoInstallStatus?: "pending" | "installed";
+  internalFetchDepth?: number;
+  internalFetchPaths?: Map<string, number>;
 }
 
 type DouyinMainBridgeWindow = Window & {
@@ -535,11 +537,47 @@ function parseJsonText(text: string): unknown {
 }
 
 async function readJsonResponse(resp: Response): Promise<unknown> {
+  const text = await resp.text();
+  return parseJsonText(text);
+}
+
+function normalizeHarvesterPathKey(url: string): string {
+  const rawPath = url.split("?", 1)[0] ?? "";
   try {
-    return (await resp.clone().json()) as unknown;
+    return new URL(rawPath, "https://www.douyin.com").pathname;
   } catch {
-    const text = await resp.clone().text();
-    return parseJsonText(text);
+    return rawPath;
+  }
+}
+
+async function invokeHarvesterFetch(
+  target: Window,
+  url: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const w = target as unknown as { fetch: FetchLike };
+  const shared = getDouyinMainBridgeState(target);
+  const pathKey = normalizeHarvesterPathKey(url);
+  shared.internalFetchPaths ??= new Map<string, number>();
+  shared.internalFetchPaths.set(pathKey, (shared.internalFetchPaths.get(pathKey) ?? 0) + 1);
+  shared.internalFetchDepth = (shared.internalFetchDepth ?? 0) + 1;
+  let fetchPromise: Promise<Response>;
+  try {
+    fetchPromise = w.fetch.call(target, url, init);
+  } catch (err) {
+    shared.internalFetchDepth = Math.max(0, (shared.internalFetchDepth ?? 1) - 1);
+    const remaining = (shared.internalFetchPaths.get(pathKey) ?? 1) - 1;
+    if (remaining <= 0) shared.internalFetchPaths.delete(pathKey);
+    else shared.internalFetchPaths.set(pathKey, remaining);
+    throw err;
+  }
+  shared.internalFetchDepth = Math.max(0, (shared.internalFetchDepth ?? 1) - 1);
+  try {
+    return await fetchPromise;
+  } finally {
+    const remaining = (shared.internalFetchPaths.get(pathKey) ?? 1) - 1;
+    if (remaining <= 0) shared.internalFetchPaths.delete(pathKey);
+    else shared.internalFetchPaths.set(pathKey, remaining);
   }
 }
 
@@ -645,22 +683,35 @@ export function installFetchTap(
         : input instanceof URL
           ? input.toString()
           : (input as Request).url;
-    const resp = await originalFetch(input, init);
+    const pathKey = normalizeHarvesterPathKey(url);
+    const skipPassive =
+      (shared.internalFetchDepth ?? 0) > 0 ||
+      (shared.internalFetchPaths?.get(pathKey) ?? 0) > 0;
+    const resp = await originalFetch.call(target, input, init);
+    if (skipPassive) return resp;
     const scope = classifyDouyinResponseUrl(url);
     if (scope) {
+      let cloned: Response | null = null;
       try {
-        const json: unknown = await readJsonResponse(resp);
-        const items =
-          scope === "dy_follow"
-            ? parseUserFollowListResponse(json)
-            : parseAwemeListResponse(json, scope);
-        if (items.length > 0) {
-          postBack(items, scope);
-        }
+        cloned = resp.clone();
       } catch {
-        // Body wasn't JSON or already consumed — silent skip is the
-        // right move; we never want to throw inside fetch-tap because
-        // the page's React app would observe the rejection.
+        cloned = null;
+      }
+      if (cloned) {
+        void readJsonResponse(cloned)
+          .then((json: unknown) => {
+            const items =
+              scope === "dy_follow"
+                ? parseUserFollowListResponse(json)
+                : parseAwemeListResponse(json, scope);
+            if (items.length > 0) {
+              postBack(items, scope);
+            }
+          })
+          .catch(() => {
+            // Body wasn't JSON or already consumed — silent skip so the
+            // page's React app never observes a rejection from the tap.
+          });
       }
     } else if (resp.ok && isPassiveDiscoveryResponseUrl(url) && postSearchBack) {
       if (url.split("?", 1)[0]?.includes("/general/search/stream/")) {
@@ -673,14 +724,23 @@ export function installFetchTap(
         }).catch(() => {});
         return resp;
       }
+      let cloned: Response | null = null;
       try {
-        const json: unknown = await readJsonResponse(resp);
-        const discoveryScope = classifyPassiveDiscoveryScope(url);
-        if (discoveryScope && isValidPassiveDiscoveryEnvelope(discoveryScope, json)) {
-          postSearchBack(parsePassiveDiscoveryResponse(url, json), discoveryScope);
-        }
+        cloned = resp.clone();
       } catch {
-        // Best-effort search observation; never disturb the page.
+        cloned = null;
+      }
+      if (cloned) {
+        void readJsonResponse(cloned)
+          .then((json: unknown) => {
+            const discoveryScope = classifyPassiveDiscoveryScope(url);
+            if (discoveryScope && isValidPassiveDiscoveryEnvelope(discoveryScope, json)) {
+              postSearchBack(parsePassiveDiscoveryResponse(url, json), discoveryScope);
+            }
+          })
+          .catch(() => {
+            // Best-effort search observation; never disturb the page.
+          });
       }
     }
     return resp;
@@ -723,50 +783,64 @@ export function installXhrTap(
   }
   const originalOpen = proto.open as unknown as XhrOpenLike;
 
+  const attachedXhrs = new WeakSet<XMLHttpRequest>();
+
   const wrappedOpen: XhrOpenLike = function wrappedOpen(
     this: XMLHttpRequest,
-    method: string,
+    _method: string,
     url: string | URL,
-    async?: boolean,
-    user?: string | null,
-    password?: string | null,
   ) {
     const urlString = typeof url === "string" ? url : url.toString();
     (this as unknown as { __obcUrl?: string }).__obcUrl = urlString;
-    this.addEventListener("readystatechange", () => {
-      if (this.readyState !== 4) return;
-      const u = (this as unknown as { __obcUrl?: string }).__obcUrl ?? urlString;
-      const scope = classifyDouyinResponseUrl(u);
-      if (!scope && !isPassiveDiscoveryResponseUrl(u)) return;
-      try {
-        const httpStatus = Number(this.status);
-        if (Number.isFinite(httpStatus) && httpStatus > 0 && (httpStatus < 200 || httpStatus >= 300)) {
-          return;
+    const matchesTarget =
+      classifyDouyinResponseUrl(urlString) !== null ||
+      isPassiveDiscoveryResponseUrl(urlString);
+    if (matchesTarget && !attachedXhrs.has(this)) {
+      attachedXhrs.add(this);
+      this.addEventListener("readystatechange", () => {
+        if (this.readyState !== 4) return;
+        const u = (this as unknown as { __obcUrl?: string }).__obcUrl ?? urlString;
+        const scope = classifyDouyinResponseUrl(u);
+        if (!scope && !isPassiveDiscoveryResponseUrl(u)) return;
+        try {
+          const httpStatus = Number(this.status);
+          if (Number.isFinite(httpStatus) && httpStatus > 0 && (httpStatus < 200 || httpStatus >= 300)) {
+            return;
+          }
+          let json: unknown;
+          const responseType = (this as unknown as { responseType?: string }).responseType ?? "";
+          if (responseType === "json") {
+            json = (this as unknown as { response?: unknown }).response;
+            if (json === null || json === undefined) return;
+          } else if (responseType === "" || responseType === "text") {
+            const text = this.responseText;
+            if (!text) return;
+            json = parseJsonText(text);
+          } else {
+            return;
+          }
+          if (scope) {
+            const items =
+              scope === "dy_follow"
+                ? parseUserFollowListResponse(json)
+                : parseAwemeListResponse(json, scope);
+            if (items.length > 0) postBack(items, scope);
+            return;
+          }
+          const discoveryScope = classifyPassiveDiscoveryScope(u);
+          if (
+            postSearchBack &&
+            discoveryScope &&
+            isValidPassiveDiscoveryEnvelope(discoveryScope, json)
+          ) {
+            postSearchBack(parsePassiveDiscoveryResponse(u, json), discoveryScope);
+          }
+        } catch {
+          // Best-effort: never throw inside XHR listener.
         }
-        const text = this.responseText;
-        if (!text) return;
-        const json: unknown = parseJsonText(text);
-        if (scope) {
-          const items =
-            scope === "dy_follow"
-              ? parseUserFollowListResponse(json)
-              : parseAwemeListResponse(json, scope);
-          if (items.length > 0) postBack(items, scope);
-          return;
-        }
-        const discoveryScope = classifyPassiveDiscoveryScope(u);
-        if (
-          postSearchBack &&
-          discoveryScope &&
-          isValidPassiveDiscoveryEnvelope(discoveryScope, json)
-        ) {
-          postSearchBack(parsePassiveDiscoveryResponse(u, json), discoveryScope);
-        }
-      } catch {
-        // Best-effort: never throw inside XHR listener.
-      }
-    });
-    return originalOpen.call(this, method, url, async ?? true, user, password);
+      });
+    }
+    return Reflect.apply(originalOpen, this, arguments);
   };
 
   const state: XhrTapInstallState = {
@@ -1025,7 +1099,7 @@ export async function harvestScopeViaApi(
         init.headers = { "Content-Type": "application/json" };
         init.body = JSON.stringify({ cursor: Number(cursor), count: 18 });
       }
-      const resp = await w.fetch(url, init);
+      const resp = await invokeHarvesterFetch(target, url, init);
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       json = (await resp.json()) as unknown;
     } catch (err) {
@@ -1291,7 +1365,7 @@ async function harvestSearchViaApi(
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 15_000);
         try {
-          const resp = await w.fetch(url, {
+          const resp = await invokeHarvesterFetch(target, url, {
             credentials: "include",
             signal: controller.signal,
           });
@@ -1425,7 +1499,7 @@ async function harvestHotRelatedViaApi(
     target,
     buildRelatedApiUrl(target, seedAwemeId, Math.min(20, cap)),
   );
-  const resp = await w.fetch(url, { credentials: "include" });
+  const resp = await invokeHarvesterFetch(target, url, { credentials: "include" });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const json = (await resp.json()) as unknown;
   return {
@@ -1435,12 +1509,11 @@ async function harvestHotRelatedViaApi(
 }
 
 async function harvestFeedViaApi(target: Window, maxItems: number): Promise<SearchApiResult> {
-  const w = target as unknown as { fetch: FetchLike };
   const cap = Math.max(0, Math.floor(maxItems));
   if (cap <= 0) return { items: [], pages_fetched: 0 };
   const requestCount = Math.min(20, Math.max(10, cap * 2));
   const url = applyDouyinApiSignature(target, buildFeedApiUrl(target, requestCount, 1));
-  const resp = await w.fetch(url, { credentials: "include" });
+  const resp = await invokeHarvesterFetch(target, url, { credentials: "include" });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const json = (await resp.json()) as unknown;
   return {
@@ -1642,10 +1715,12 @@ export function installApiHarvester(
     }
     if (data.type !== API_REQUEST_TYPE) return;
     const requestId = String(data.requestId ?? "");
-    const scope = data.scope as DouyinScope;
+    const rawScope = data.scope;
+    if (typeof rawScope !== "string" || !Object.hasOwn(SCOPE_ENDPOINT, rawScope)) return;
+    const scope = rawScope as DouyinScope;
     const secUid = String(data.secUid ?? "");
     const maxItems = Number(data.maxItems ?? 0);
-    if (!requestId || !scope || !secUid) return;
+    if (!requestId || !secUid) return;
     startApiRequestOnce(target, state, API_REQUEST_TYPE, requestId, async (post) => {
       try {
         const result = await harvestScopeViaApi(target, scope, secUid, maxItems);

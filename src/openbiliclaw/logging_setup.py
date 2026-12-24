@@ -79,7 +79,7 @@ def _enforce_size_budget_once(log_file: object, max_file_size_mb: int) -> None:
         return
 
     log_path = Path(str(log_file))
-    if not log_path.exists():
+    if not log_path.exists() or log_path.is_symlink():
         return
 
     try:
@@ -124,6 +124,30 @@ def _is_managed_log(path: Path, managed_filename: str) -> bool:
     return False
 
 
+def _is_log_filename(name: str, managed_filename: str) -> bool:
+    """Return True only for files that clearly look like log files.
+
+    Prevents misconfigured ``logging.directory`` from ever truncating or
+    unlinking arbitrary non-log files (databases, configs, keys, user data).
+    """
+    lowered = name.lower()
+    if lowered.endswith(".log") or ".log." in lowered:
+        return True
+    managed_lower = managed_filename.lower()
+    return bool(
+        managed_lower and (lowered == managed_lower or lowered.startswith(f"{managed_lower}."))
+    )
+
+
+def _is_sweepable_unmanaged_log(path: Path, managed_filename: str) -> bool:
+    """True iff *path* is a regular, non-symlink, unmanaged log file."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    if _is_managed_log(path, managed_filename):
+        return False
+    return _is_log_filename(path.name, managed_filename)
+
+
 def _sweep_unmanaged_logs(
     log_dir: Path,
     *,
@@ -134,7 +158,8 @@ def _sweep_unmanaged_logs(
 ) -> None:
     """Cleanup ``logs/`` files we don't control via RotatingFileHandler.
 
-    Three policies, applied in order:
+    Three policies, applied in order (strictly scoped to regular ``*.log*``
+    files — symlinks and non-log files are never truncated or deleted):
 
     1. **Truncate huge unmanaged files** — if any ``*.log`` file (not the
        managed one) exceeds ``unmanaged_truncate_mb`` MB, truncate it to
@@ -144,10 +169,10 @@ def _sweep_unmanaged_logs(
     2. **Delete stale unmanaged files** — anything older than
        ``unmanaged_max_age_days`` days gets removed entirely. Old
        one-shot logs from past install / debug sessions.
-    3. **Cap aggregate dir size** — total bytes in ``logs/`` (managed +
-       unmanaged) summed up. If over ``aggregate_budget_mb`` MB, delete
-       oldest unmanaged files until under budget. Managed files are
-       kept regardless (RotatingFileHandler is in charge of those).
+    3. **Cap aggregate dir size** — total bytes of log files in ``logs/``
+       (managed + unmanaged) summed up. If over ``aggregate_budget_mb`` MB,
+       delete oldest unmanaged log files until under budget. Managed files
+       are kept regardless (RotatingFileHandler is in charge of those).
 
     Each delete / truncate emits an INFO log so users see what got
     cleaned. All errors are swallowed — startup must not abort because
@@ -157,18 +182,20 @@ def _sweep_unmanaged_logs(
         return
 
     try:
-        entries = [(p, p.stat()) for p in log_dir.iterdir() if p.is_file()]
+        entries = [
+            (p, p.stat())
+            for p in log_dir.iterdir()
+            if _is_sweepable_unmanaged_log(p, managed_filename)
+        ]
     except OSError:
         return
 
     now = time.time()
     age_cutoff = now - unmanaged_max_age_days * 86400 if unmanaged_max_age_days > 0 else 0.0
 
-    # Pass 1: truncate huge unmanaged files
+    # Pass 1: truncate huge unmanaged log files
     truncate_bytes = unmanaged_truncate_mb * 1024 * 1024
     for path, st in entries:
-        if _is_managed_log(path, managed_filename):
-            continue
         if unmanaged_truncate_mb > 0 and st.st_size >= truncate_bytes:
             try:
                 size_mb = st.st_size / (1024 * 1024)
@@ -186,12 +213,12 @@ def _sweep_unmanaged_logs(
             except OSError as exc:
                 logger.debug("Failed to truncate %s: %s", path, exc)
 
-    # Pass 2: delete stale unmanaged files (re-stat after truncate)
+    # Pass 2: delete stale unmanaged log files (re-stat after truncate)
     if unmanaged_max_age_days > 0:
         for path in [p for p, _ in entries]:
-            if _is_managed_log(path, managed_filename):
-                continue
             try:
+                if path.is_symlink():
+                    continue
                 st = path.stat()
             except OSError:
                 continue
@@ -206,20 +233,26 @@ def _sweep_unmanaged_logs(
                 except OSError as exc:
                     logger.debug("Failed to unlink %s: %s", path, exc)
 
-    # Pass 3: enforce aggregate budget by removing oldest unmanaged files
+    # Pass 3: enforce aggregate budget by removing oldest unmanaged log files
     if aggregate_budget_mb <= 0:
         return
     budget_bytes = aggregate_budget_mb * 1024 * 1024
     try:
-        current_entries = [(p, p.stat()) for p in log_dir.iterdir() if p.is_file()]
+        current_entries = [
+            (p, p.stat())
+            for p in log_dir.iterdir()
+            if not p.is_symlink()
+            and p.is_file()
+            and (_is_managed_log(p, managed_filename) or _is_log_filename(p.name, managed_filename))
+        ]
     except OSError:
         return
     total = sum(st.st_size for _, st in current_entries)
     if total <= budget_bytes:
         return
-    # Sort unmanaged by mtime ASC (oldest first) and trim until in budget
+    # Sort unmanaged log files by mtime ASC (oldest first) and trim until in budget
     unmanaged = sorted(
-        [(p, st) for p, st in current_entries if not _is_managed_log(p, managed_filename)],
+        [(p, st) for p, st in current_entries if _is_sweepable_unmanaged_log(p, managed_filename)],
         key=lambda item: item[1].st_mtime,
     )
     for path, st in unmanaged:

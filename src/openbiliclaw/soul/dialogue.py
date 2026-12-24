@@ -55,6 +55,8 @@ logger = logging.getLogger(__name__)
 # prompt bytes are unchanged (baseline test), so provider prompt cache still
 # fires for short sessions.
 DIALOGUE_WINDOW_TURNS = 20
+_MAX_DIALOGUE_HISTORY_TURNS = 200
+_MAX_AGENT_SESSIONS = 64
 
 
 class DialogueLearningMode(StrEnum):
@@ -280,6 +282,7 @@ class SocraticDialogue:
                     timestamp=self._local_now().isoformat(),
                 )
             )
+            self._trim_history(self._history)
             payload: dict[str, object] = {
                 "user_message": user_message,
                 "assistant_reply": reply,
@@ -328,64 +331,68 @@ class SocraticDialogue:
 
         async with self._respond_lock:
             self._ensure_history_loaded()
-            history_length = len(self._history)
             turn_timestamp = self._local_now().isoformat()
             user_turn = DialogueTurn(role="user", content=user_message, timestamp=turn_timestamp)
-            self._history.append(user_turn)
+            history_snapshot = [*self._history, user_turn]
 
-            try:
-                service = self._llm_service or self._build_service()
-                prompt_message = (
-                    binding.render_user_prompt(user_message)
-                    if binding is not None
-                    else user_message
+        # Stream outside self._respond_lock so an abandoned/closed generator
+        # can never pin the lock across a suspended ``yield``.
+        try:
+            service = self._llm_service or self._build_service()
+            prompt_message = (
+                binding.render_user_prompt(user_message) if binding is not None else user_message
+            )
+            link_result = await self._ingest_message_links(user_message)
+            if link_result is not None:
+                if link_result.prompt_block:
+                    prompt_message = f"{prompt_message}\n\n{link_result.prompt_block}"
+                if link_result.relation_hint:
+                    user_turn.relation_prefix = link_result.relation_hint
+            prompt_user_message = self._user_prompt_with_current_time(prompt_message)
+            prompt_history = self._history_to_messages(history_snapshot)
+
+            # If tools are configured, keep the one-shot tool-calling
+            # path: whether the reply is a tool_call payload is known
+            # only after the full text, so it cannot stream live.
+            if self._tools and self._tool_dispatcher:
+                reply = await self._respond_with_tools(
+                    service,
+                    prompt_user_message,
+                    progress=progress,
+                    history_messages=prompt_history,
                 )
-                link_result = await self._ingest_message_links(user_message)
-                if link_result is not None:
-                    if link_result.prompt_block:
-                        prompt_message = f"{prompt_message}\n\n{link_result.prompt_block}"
-                    if link_result.relation_hint:
-                        user_turn.relation_prefix = link_result.relation_hint
-                prompt_user_message = self._user_prompt_with_current_time(prompt_message)
-
-                # If tools are configured, keep the one-shot tool-calling
-                # path: whether the reply is a tool_call payload is known
-                # only after the full text, so it cannot stream live.
-                if self._tools and self._tool_dispatcher:
-                    reply = await self._respond_with_tools(
-                        service, prompt_user_message, progress=progress
-                    )
-                    yield reply
+                yield reply
+            else:
+                reply_parts: list[str] = []
+                response_content = ""
+                stream_fn = getattr(service, "stream_socratic_dialogue", None)
+                if callable(stream_fn):
+                    async for chunk in stream_fn(
+                        user_message=prompt_user_message,
+                        history=prompt_history,
+                        caller="soul.dialogue",
+                    ):
+                        if chunk.delta:
+                            reply_parts.append(chunk.delta)
+                            yield chunk.delta
+                        if chunk.response is not None:
+                            response_content = chunk.response.content
+                    reply = response_content or "".join(reply_parts)
                 else:
-                    reply_parts: list[str] = []
-                    response_content = ""
-                    stream_fn = getattr(service, "stream_socratic_dialogue", None)
-                    if callable(stream_fn):
-                        async for chunk in stream_fn(
-                            user_message=prompt_user_message,
-                            history=self._history_to_messages(),
-                            caller="soul.dialogue",
-                        ):
-                            if chunk.delta:
-                                reply_parts.append(chunk.delta)
-                                yield chunk.delta
-                            if chunk.response is not None:
-                                response_content = chunk.response.content
-                        reply = response_content or "".join(reply_parts)
-                    else:
-                        # Duck-typed doubles predating token streaming.
-                        response = await service.complete_socratic_dialogue(
-                            user_message=prompt_user_message,
-                            history=self._history_to_messages(),
-                            caller="soul.dialogue",
-                        )
-                        reply = response.content
-                        yield reply
-            except BaseException:
-                del self._history[history_length:]
-                logger.exception("Failed to generate Socratic dialogue response.")
-                raise
+                    # Duck-typed doubles predating token streaming.
+                    response = await service.complete_socratic_dialogue(
+                        user_message=prompt_user_message,
+                        history=prompt_history,
+                        caller="soul.dialogue",
+                    )
+                    reply = response.content
+                    yield reply
+        except BaseException:
+            logger.exception("Failed to generate Socratic dialogue response.")
+            raise
 
+        async with self._respond_lock:
+            self._history.append(user_turn)
             self._history.append(
                 DialogueTurn(
                     role="agent",
@@ -393,6 +400,7 @@ class SocraticDialogue:
                     timestamp=self._local_now().isoformat(),
                 )
             )
+            self._trim_history(self._history)
             payload: dict[str, object] = {
                 "user_message": user_message,
                 "assistant_reply": reply,
@@ -597,173 +605,175 @@ class SocraticDialogue:
 
         async with self._respond_lock:
             history = self._agent_history(session_id, refresh_durable=bool(turn_id))
-            history_length = len(history)
             user_turn = DialogueTurn(
                 role="user", content=user_message, timestamp=self._local_now().isoformat()
             )
-            history.append(user_turn)
-            try:
-                service = self._llm_service or self._build_service()
-                prompt_message = (
-                    binding.render_user_prompt(user_message)
-                    if binding is not None
-                    else user_message
-                )
-                from openbiliclaw.agent.skill import DEFAULT_SKILL_NAME
+            history_snapshot = [*history, user_turn]
 
-                sources = source_scope(
-                    user_message, (t.content for t in history[:-1] if t.role == "user")
+        # Stream outside self._respond_lock so an abandoned/closed generator
+        # never holds the lock across a suspended ``yield``.
+        research_incomplete = False
+        try:
+            service = self._llm_service or self._build_service()
+            prompt_message = (
+                binding.render_user_prompt(user_message) if binding is not None else user_message
+            )
+            from openbiliclaw.agent.skill import DEFAULT_SKILL_NAME
+
+            sources = source_scope(
+                user_message, (t.content for t in history_snapshot[:-1] if t.role == "user")
+            )
+            # Restricted links go through the same checked, recorded reads as search hits.
+            link_result = (
+                None if sources.restricted else await self._ingest_message_links(user_message)
+            )
+            if link_result is not None:
+                if link_result.prompt_block:
+                    prompt_message = f"{prompt_message}\n\n{link_result.prompt_block}"
+                if link_result.relation_hint:
+                    user_turn.relation_prefix = link_result.relation_hint
+            prompt_user_message = self._user_prompt_with_current_time(prompt_message)
+            # Explicitly saved notes are shared reference data, not system
+            # instructions or another conversation's transcript. Keep them
+            # out of persisted user messages and the learning payload.
+            if (
+                not sources.restricted
+                and scope == "chat"
+                and (skill is None or "read_memory" in skill.tools)
+            ):
+                memory = getattr(service, "memory", None)
+                render_notes = getattr(memory, "render_agent_notes_prompt", None)
+                if callable(render_notes):
+                    notes = render_notes()
+                    if isinstance(notes, str) and notes:
+                        prompt_user_message = f"{notes}\n\n{prompt_user_message}"
+            tone_profile = None
+            build_tone = getattr(service, "_build_dialogue_tone_profile", None)
+            if callable(build_tone):
+                tone_profile = build_tone()
+            prompt_history = self._history_to_messages(history_snapshot, as_transcript=True)
+            prompt_messages = build_socratic_dialogue_prompt(
+                user_message=prompt_user_message,
+                history=prompt_history,
+                core_memory_text="",
+                tone_profile=tone_profile,
+                reply_style=str(getattr(service, "reply_style", "") or ""),
+                dialogue_tone_prompt=str(getattr(service, "dialogue_tone_prompt", "") or ""),
+                socratic=False,
+            )
+            base_system = prompt_messages[0]["content"] if prompt_messages else ""
+            persona_instruction = chat_persona_instruction(persona_id) if scope == "chat" else ""
+
+            def system_for(role: SkillDefinition | None, guide: str = "") -> str:
+                system = base_system
+                if role is not None:
+                    system = _layer_skill_system_prompt(system, role, skill_switch_guide=guide)
+                if persona_instruction:
+                    system = f"{system}\n\n{persona_instruction}"
+                return (
+                    f"{system}\n\n{_AGENT_LOOP_GROUND_RULES}"
+                    if system
+                    else _AGENT_LOOP_GROUND_RULES
                 )
-                # Restricted links go through the same checked, recorded reads as search hits.
-                link_result = (
-                    None if sources.restricted else await self._ingest_message_links(user_message)
+
+            # The locale directive travels in the user message so the
+            # system prompt (and its provider cache prefix) stays stable.
+            localized_user_message = append_output_language(
+                prompt_user_message, str(getattr(service, "output_language", "") or "")
+            )
+            reply = ""
+            from openbiliclaw.agent.purchase_research import purchase_request
+            from openbiliclaw.agent.research_followups import (
+                previous_item_url,
+                resume_transcription,
+            )
+
+            prior_answer = next(
+                (t.content for t in reversed(history_snapshot[:-1]) if t.role == "agent"), ""
+            )
+            reference_url = previous_item_url(user_message, prior_answer)
+            research_request = user_message
+            if (
+                not sources.local
+                and len(history_snapshot) >= 3
+                and history_snapshot[-2].role == "agent"
+                and history_snapshot[-3].role == "user"
+            ):
+                research_request = resume_transcription(
+                    user_message,
+                    history_snapshot[-3].content,
+                    prior_answer,
+                    earlier=(
+                        (history_snapshot[i].content, history_snapshot[i + 1].content)
+                        if history_snapshot[i].role == "user"
+                        and history_snapshot[i + 1].role == "agent"
+                        else ("", "")
+                        for i in range(len(history_snapshot) - 5, -1, -2)
+                    ),
                 )
-                if link_result is not None:
-                    if link_result.prompt_block:
-                        prompt_message = f"{prompt_message}\n\n{link_result.prompt_block}"
-                    if link_result.relation_hint:
-                        user_turn.relation_prefix = link_result.relation_hint
-                prompt_user_message = self._user_prompt_with_current_time(prompt_message)
-                # Explicitly saved notes are shared reference data, not system
-                # instructions or another conversation's transcript. Keep them
-                # out of persisted user messages and the learning payload.
-                if (
-                    not sources.restricted
-                    and scope == "chat"
-                    and (skill is None or "read_memory" in skill.tools)
-                ):
-                    memory = getattr(service, "memory", None)
-                    render_notes = getattr(memory, "render_agent_notes_prompt", None)
-                    if callable(render_notes):
-                        notes = render_notes()
-                        if isinstance(notes, str) and notes:
-                            prompt_user_message = f"{notes}\n\n{prompt_user_message}"
-                tone_profile = None
-                build_tone = getattr(service, "_build_dialogue_tone_profile", None)
-                if callable(build_tone):
-                    tone_profile = build_tone()
-                prompt_history = self._history_to_messages(history, as_transcript=True)
-                prompt_messages = build_socratic_dialogue_prompt(
-                    user_message=prompt_user_message,
+            buying = ""
+            for turn in history_snapshot[-(DIALOGUE_WINDOW_TURNS * 2) :]:
+                if turn.role == "user":
+                    buying = purchase_request(turn.content, buying)
+            context: _ResearchContext = {}
+            if sources.restricted and not sources.local:
+                context["sources"] = sources
+            if (
+                scope == "chat"
+                and sources.links_only
+                and skill is not None
+                and skill.builtin
+                and skill.name == DEFAULT_SKILL_NAME
+            ):
+                # Only the shipped tool catalogue is replaceable, never a
+                # same-name user override, the persona or the ground rules.
+                context["fixed_synthesis_instruction"] = system_for(
+                    replace(skill, system_prompt=_FIXED_LINK_SYNTHESIS)
+                )
+            if reference_url:
+                context["reference_url"] = reference_url
+            if buying:
+                context["purchase_context"] = buying
+            async with aclosing(
+                agent_loop.run(
+                    system_instruction=system_for(skill, skill_switch_guide),
+                    user_message=localized_user_message,
+                    original_user_message=research_request,
+                    saved_scope=sources.local,
+                    **context,
                     history=prompt_history,
-                    core_memory_text="",
-                    tone_profile=tone_profile,
-                    reply_style=str(getattr(service, "reply_style", "") or ""),
-                    dialogue_tone_prompt=str(getattr(service, "dialogue_tone_prompt", "") or ""),
-                    socratic=False,
+                    tools=tools,
+                    approval_context={
+                        "session": session.strip() or self._session,
+                        "session_id": session_id.strip(),
+                        "turn_id": turn_id,
+                    },
                 )
-                base_system = prompt_messages[0]["content"] if prompt_messages else ""
-                persona_instruction = (
-                    chat_persona_instruction(persona_id) if scope == "chat" else ""
-                )
+            ) as events:
+                async for event in events:
+                    if event.type == "final":
+                        reply = event.text
+                        research_incomplete = getattr(event, "research_incomplete", False)
+                    yield event
+            if not reply.strip():
+                from openbiliclaw.llm.service import LLMResponseContentError
 
-                def system_for(role: SkillDefinition | None, guide: str = "") -> str:
-                    system = base_system
-                    if role is not None:
-                        system = _layer_skill_system_prompt(system, role, skill_switch_guide=guide)
-                    if persona_instruction:
-                        system = f"{system}\n\n{persona_instruction}"
-                    return (
-                        f"{system}\n\n{_AGENT_LOOP_GROUND_RULES}"
-                        if system
-                        else _AGENT_LOOP_GROUND_RULES
-                    )
+                raise LLMResponseContentError("LLM returned an empty response")
+        except BaseException:
+            logger.exception("Failed to generate agent dialogue response.")
+            raise
 
-                # The locale directive travels in the user message so the
-                # system prompt (and its provider cache prefix) stays stable.
-                localized_user_message = append_output_language(
-                    prompt_user_message, str(getattr(service, "output_language", "") or "")
-                )
-                reply = ""
-                research_incomplete = False
-                from openbiliclaw.agent.purchase_research import purchase_request
-                from openbiliclaw.agent.research_followups import (
-                    previous_item_url,
-                    resume_transcription,
-                )
-
-                prior_answer = next(
-                    (t.content for t in reversed(history[:-1]) if t.role == "agent"), ""
-                )
-                reference_url = previous_item_url(user_message, prior_answer)
-                research_request = user_message
-                if (
-                    not sources.local
-                    and len(history) >= 3
-                    and history[-2].role == "agent"
-                    and history[-3].role == "user"
-                ):
-                    research_request = resume_transcription(
-                        user_message,
-                        history[-3].content,
-                        prior_answer,
-                        earlier=(
-                            (history[i].content, history[i + 1].content)
-                            if history[i].role == "user" and history[i + 1].role == "agent"
-                            else ("", "")
-                            for i in range(len(history) - 5, -1, -2)
-                        ),
-                    )
-                buying = ""
-                for turn in history[-(DIALOGUE_WINDOW_TURNS * 2) :]:
-                    if turn.role == "user":
-                        buying = purchase_request(turn.content, buying)
-                context: _ResearchContext = {}
-                if sources.restricted and not sources.local:
-                    context["sources"] = sources
-                if (
-                    scope == "chat"
-                    and sources.links_only
-                    and skill is not None
-                    and skill.builtin
-                    and skill.name == DEFAULT_SKILL_NAME
-                ):
-                    # Only the shipped tool catalogue is replaceable, never a
-                    # same-name user override, the persona or the ground rules.
-                    context["fixed_synthesis_instruction"] = system_for(
-                        replace(skill, system_prompt=_FIXED_LINK_SYNTHESIS)
-                    )
-                if reference_url:
-                    context["reference_url"] = reference_url
-                if buying:
-                    context["purchase_context"] = buying
-                async with aclosing(
-                    agent_loop.run(
-                        system_instruction=system_for(skill, skill_switch_guide),
-                        user_message=localized_user_message,
-                        original_user_message=research_request,
-                        saved_scope=sources.local,
-                        **context,
-                        history=prompt_history,
-                        tools=tools,
-                        approval_context={
-                            "session": session.strip() or self._session,
-                            "session_id": session_id.strip(),
-                            "turn_id": turn_id,
-                        },
-                    )
-                ) as events:
-                    async for event in events:
-                        if event.type == "final":
-                            reply = event.text
-                            research_incomplete = getattr(event, "research_incomplete", False)
-                        yield event
-                if not reply.strip():
-                    from openbiliclaw.llm.service import LLMResponseContentError
-
-                    raise LLMResponseContentError("LLM returned an empty response")
-            except BaseException:
-                del history[history_length:]
-                logger.exception("Failed to generate agent dialogue response.")
-                raise
-
-            history.append(
+        async with self._respond_lock:
+            target_history = self._agent_history(session_id, refresh_durable=False)
+            target_history.append(user_turn)
+            target_history.append(
                 DialogueTurn(
                     role="agent",
                     content=reply,
                     timestamp=self._local_now().isoformat(),
                 )
             )
+            self._trim_history(target_history)
             # A degraded research receipt is durable user-visible evidence, not
             # model-reviewed material for background taste learning.
             if scope == "chat" and research_incomplete:
@@ -797,7 +807,12 @@ class SocraticDialogue:
         return result if result.links else None
 
     async def _respond_with_tools(
-        self, service: Any, user_message: str, progress: Any = None
+        self,
+        service: Any,
+        user_message: str,
+        progress: Any = None,
+        *,
+        history_messages: list[dict[str, str]] | None = None,
     ) -> str:
         """Attempt a tool-calling response, falling back to normal dialogue.
 
@@ -817,9 +832,12 @@ class SocraticDialogue:
         build_tone = getattr(service, "_build_dialogue_tone_profile", None)
         if callable(build_tone):
             tone_profile = build_tone()
+        prior_messages = (
+            list(history_messages) if history_messages is not None else self._history_to_messages()
+        )
         prompt_messages = build_socratic_dialogue_prompt(
             user_message=user_message,
-            history=self._history_to_messages(),
+            history=prior_messages,
             core_memory_text=core_memory,
             tone_profile=tone_profile,
             reply_style=str(getattr(service, "reply_style", "") or ""),
@@ -833,7 +851,7 @@ class SocraticDialogue:
                 user_message, str(getattr(service, "output_language", "") or "")
             ),
             tools=self._tools,
-            history=self._history_to_messages(),
+            history=prior_messages,
             caller="soul.dialogue.tools",
             bypass_semaphore=True,
         )
@@ -857,7 +875,7 @@ class SocraticDialogue:
             # Feed tool result back to get a natural reply
             followup = await service.complete_socratic_dialogue(
                 user_message=f"[工具执行结果] {tool_result}",
-                history=self._history_to_messages()
+                history=prior_messages
                 + [
                     {"role": "user", "content": user_message},
                     {"role": "assistant", "content": f"（调用了工具 {tool_call.get('name')}）"},
@@ -891,6 +909,11 @@ class SocraticDialogue:
         self._history.clear()
         self._agent_session_histories.clear()
 
+    @staticmethod
+    def _trim_history(history: list[DialogueTurn]) -> None:
+        if len(history) > _MAX_DIALOGUE_HISTORY_TURNS:
+            del history[:-_MAX_DIALOGUE_HISTORY_TURNS]
+
     def _agent_history(
         self, session_id: str, *, refresh_durable: bool = False
     ) -> list[DialogueTurn]:
@@ -903,7 +926,9 @@ class SocraticDialogue:
         if normalized in self._agent_session_histories and not (
             refresh_durable and callable(lister)
         ):
-            return self._agent_session_histories[normalized]
+            cached = self._agent_session_histories.pop(normalized)
+            self._agent_session_histories[normalized] = cached
+            return cached
         history: list[DialogueTurn] = []
         if callable(lister):
             try:
@@ -911,7 +936,12 @@ class SocraticDialogue:
                 self._append_durable_history(history, rows)
             except Exception:
                 logger.debug("Failed to load agent conversation history", exc_info=True)
+        self._trim_history(history)
+        self._agent_session_histories.pop(normalized, None)
         self._agent_session_histories[normalized] = history
+        while len(self._agent_session_histories) > _MAX_AGENT_SESSIONS:
+            oldest_key = next(iter(self._agent_session_histories))
+            self._agent_session_histories.pop(oldest_key, None)
         return history
 
     def _ensure_history_loaded(self) -> None:

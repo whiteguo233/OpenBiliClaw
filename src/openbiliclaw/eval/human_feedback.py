@@ -93,7 +93,7 @@ def feedback_to_optimizer_report(
         layer_key = layer_fb["layer"]
         # Map layer to representative fields
         field_map = {
-            "core": ["core_traits", "mbti"],
+            "core": ["core_traits", "mbti.type"],
             "values_layer": ["values", "motivational_drivers"],
             "interest": ["likes", "dislikes"],
             "role": ["life_stage", "current_phase"],

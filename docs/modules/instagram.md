@@ -175,4 +175,4 @@ Instagram 属海外来源；页面和静态资源默认沿用浏览器的系统/
 - `extension/src/main/instagram-response-tap.ts` — MAIN-world 有界 response tap（若构建启用）
 - `tests/test_instagram_*.py` 与 `extension/tests/instagram-*.test.ts` — contract、queue、producer、extension safety
 
-真实登录态、真实 challenge、Chrome/Firefox 已安装构建和 Meta 使用许可均不能由静态测试证明；其状态在 [`platform-source-acceptance.instagram.md`](../platform-source-acceptance.instagram.md) 中单独记录，未执行项保持 `NOT_RUN`。
+真实登录态、真实 challenge、Chrome/Firefox 已安装构建和 Meta 使用许可均不能由静态测试证明；其状态在 [`platform-source-acceptance.instagram.md`](../platform-source-acceptance.instagram.md) 中单独记录，未执行项保持 `NOT_RUN`。`InstagramTaskQueue` 已改为按 DB 实例一次性幂等建表（无 `executescript()`），并通过 `task_result_protocol` 强制拒绝空 `claim_token` 绕过及支持全平台 `in_progress` 过期租约回收。

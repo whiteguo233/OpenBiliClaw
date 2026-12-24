@@ -23,46 +23,64 @@ class WorkflowStore:
     """Persist workflow lifecycle in the application's existing SQLite database."""
 
     def __init__(self, database: Any) -> None:
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
         self.database = database
-        database.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS custom_workflow_drafts (
-                draft_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
-                created_at REAL NOT NULL, updated_at REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS custom_workflows (
-                workflow_id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
-                active_version INTEGER NOT NULL, intent TEXT NOT NULL,
-                updated_at REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS custom_workflow_versions (
-                workflow_id TEXT NOT NULL, version INTEGER NOT NULL,
-                payload TEXT NOT NULL, created_at REAL NOT NULL,
-                PRIMARY KEY(workflow_id, version)
-            );
-            CREATE TABLE IF NOT EXISTS custom_workflow_state (
-                workflow_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'ready',
-                next_run_at REAL NOT NULL DEFAULT 0,
-                lease_token TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT '', last_success_at REAL NOT NULL DEFAULT 0,
-                consecutive_failures INTEGER NOT NULL DEFAULT 0,
-                cursor_json TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE TABLE IF NOT EXISTS custom_workflow_runs (
-                run_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, version INTEGER NOT NULL,
-                lease_token TEXT NOT NULL, executor TEXT NOT NULL, parameters TEXT NOT NULL,
-                status TEXT NOT NULL, started_at REAL NOT NULL, completed_at REAL,
-                discovered_count INTEGER NOT NULL DEFAULT 0,
-                enqueued_count INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS custom_runs_workflow_time
-                ON custom_workflow_runs(workflow_id, started_at);
-            CREATE TABLE IF NOT EXISTS custom_workflow_seen (
-                workflow_id TEXT NOT NULL, item_key TEXT NOT NULL, seen_at REAL NOT NULL,
-                PRIMARY KEY(workflow_id, item_key)
-            );
-        """
-            + ALERT_SCHEMA
+        ensure_schema_once(
+            database,
+            "workflow_store",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS custom_workflow_drafts (
+                    draft_id TEXT PRIMARY KEY, payload TEXT NOT NULL,
+                    created_at REAL NOT NULL, updated_at REAL NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS custom_workflows (
+                    workflow_id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
+                    active_version INTEGER NOT NULL, intent TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS custom_workflow_versions (
+                    workflow_id TEXT NOT NULL, version INTEGER NOT NULL,
+                    payload TEXT NOT NULL, created_at REAL NOT NULL,
+                    PRIMARY KEY(workflow_id, version)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS custom_workflow_state (
+                    workflow_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'ready',
+                    next_run_at REAL NOT NULL DEFAULT 0,
+                    lease_token TEXT NOT NULL DEFAULT '', lease_until REAL NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '', last_success_at REAL NOT NULL DEFAULT 0,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    cursor_json TEXT NOT NULL DEFAULT '{}'
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS custom_workflow_runs (
+                    run_id TEXT PRIMARY KEY, workflow_id TEXT NOT NULL, version INTEGER NOT NULL,
+                    lease_token TEXT NOT NULL, executor TEXT NOT NULL, parameters TEXT NOT NULL,
+                    status TEXT NOT NULL, started_at REAL NOT NULL, completed_at REAL,
+                    discovered_count INTEGER NOT NULL DEFAULT 0,
+                    enqueued_count INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS custom_runs_workflow_time
+                    ON custom_workflow_runs(workflow_id, started_at)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS custom_workflow_seen (
+                    workflow_id TEXT NOT NULL, item_key TEXT NOT NULL, seen_at REAL NOT NULL,
+                    PRIMARY KEY(workflow_id, item_key)
+                )
+                """,
+                *(stmt for stmt in ALERT_SCHEMA.split(";") if stmt.strip()),
+            ),
         )
 
     @contextmanager

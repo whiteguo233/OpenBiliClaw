@@ -132,6 +132,15 @@
         },
         {
             "matches": [
+                "https://*.instagram.com/*"
+            ],
+            "js": [
+                "content/instagram.js"
+            ],
+            "run_at": "document_start"
+        },
+        {
+            "matches": [
                 "*://*.x.com/*",
                 "*://*.twitter.com/*"
             ],
@@ -155,6 +164,7 @@
                 "*://*.bilibili.com/*",
                 "*://*.xiaohongshu.com/*",
                 "*://*.douyin.com/*",
+                "https://*.instagram.com/*",
                 "*://*.x.com/*",
                 "*://*.twitter.com/*",
                 "*://*.bgm.tv/*",
@@ -191,6 +201,14 @@
             ],
             "matches": [
                 "*://*.douyin.com/*"
+            ]
+        },
+        {
+            "resources": [
+                "main/instagram-response-tap.js"
+            ],
+            "matches": [
+                "https://*.instagram.com/*"
             ]
         },
         {

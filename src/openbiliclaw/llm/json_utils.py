@@ -59,7 +59,7 @@ _DEFAULT_OBJECT_WRAPPER_KEYS = ("result", "item", "data", "output")
 
 
 def strip_json_fences(text: str) -> str:
-    """Remove Markdown ``` / ```json fences if present.
+    """Remove Markdown ``` / ```json fences (case-insensitive) if present.
 
     Many LLMs wrap JSON output in a code block even when asked for pure JSON;
     this normalizes the common cases so downstream ``json.loads`` succeeds.
@@ -67,7 +67,7 @@ def strip_json_fences(text: str) -> str:
     s = text.strip()
     if s.startswith("```"):
         s = s.strip("`")
-        if s.startswith("json"):
+        if s[:4].lower() == "json":
             s = s[4:].lstrip()
     return s
 
@@ -114,7 +114,7 @@ def extract_llm_json_list(
     direct = _coerce_candidate_list(
         parsed,
         wrapper_keys=keys,
-        allow_singleton=allow_singleton,
+        allow_singleton=False,
         item_predicate=item_predicate,
     )
     if direct is not None:
@@ -124,7 +124,7 @@ def extract_llm_json_list(
         candidate = _coerce_candidate_list(
             parse_llm_json_tolerant(snippet),
             wrapper_keys=keys,
-            allow_singleton=allow_singleton,
+            allow_singleton=False,
             item_predicate=item_predicate,
         )
         if candidate is not None:
@@ -135,6 +135,14 @@ def extract_llm_json_list(
         return jsonl_candidate
 
     if allow_singleton:
+        singleton = _coerce_candidate_list(
+            parsed,
+            wrapper_keys=keys,
+            allow_singleton=True,
+            item_predicate=item_predicate,
+        )
+        if singleton is not None:
+            return singleton
         for snippet in reversed(_extract_json_object_snippets(content)):
             candidate = _coerce_candidate_list(
                 parse_llm_json_tolerant(snippet),
@@ -206,7 +214,7 @@ def _salvage_container(text: str, *, open_ch: str) -> JSONContainer | None:
     depth_stack: list[str] = []
     in_string = False
     escape = False
-    last_safe: int | None = None
+    safe_points: list[int] = []
 
     for i in range(start, len(text)):
         ch = text[i]
@@ -229,23 +237,30 @@ def _salvage_container(text: str, *, open_ch: str) -> JSONContainer | None:
                 continue
             depth_stack.pop()
             if not depth_stack:
-                last_safe = i + 1
+                safe_points.append(i + 1)
             continue
         if ch == "," and depth_stack:
-            last_safe = i
+            safe_points.append(i)
 
     candidates: list[str] = []
-    if last_safe is not None:
-        candidates.append(text[start:last_safe])
+    # First try closing the whole tail if it ended cleanly outside a string.
+    trimmed = text[start:].rstrip()
+    if trimmed:
+        tail_prefix = trimmed.rstrip(",")
+        tail_closers = _remaining_closers(tail_prefix)
+        if tail_closers is not None:
+            candidates.append(tail_prefix + tail_closers)
 
-    trimmed = text[start:]
-    for cut_char in (",", "{", "["):
-        idx = trimmed.rfind(cut_char)
-        if idx >= 0:
-            candidate_tail = trimmed[: idx + (0 if cut_char == "," else 1)]
-            closers = _remaining_closers(candidate_tail)
-            if closers is not None:
-                candidates.append(candidate_tail + closers)
+    # Walk string-aware safe boundaries from longest to shortest, appending
+    # the exact remaining closers so we never slice inside a string literal
+    # or fabricate trailing empty objects.
+    for safe_pos in reversed(safe_points):
+        prefix = text[start:safe_pos].rstrip()
+        if not prefix:
+            continue
+        closers = _remaining_closers(prefix)
+        if closers is not None:
+            candidates.append(prefix + closers)
 
     for candidate in candidates:
         candidate = candidate.strip().rstrip(",")

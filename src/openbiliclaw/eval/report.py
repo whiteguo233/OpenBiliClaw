@@ -68,9 +68,9 @@ def save_training_curve(result: dict[str, Any], data_dir: Path) -> Path:
         "accepted": [],
     }
     for h in result.get("history", []):
-        curve["epochs"].append(h["epoch"])
-        curve["train_scores"].append(h["train_mean"])
-        curve["val_scores"].append(h["val_mean"])
+        curve["epochs"].append(h.get("epoch", 0))
+        curve["train_scores"].append(h.get("train_mean", 0.0))
+        curve["val_scores"].append(h.get("val_mean", h.get("train_mean", 0.0)))
         curve["accepted"].append(h.get("accepted", False))
 
     with open(path, "w", encoding="utf-8") as f:

@@ -424,6 +424,14 @@ class ParallelInspirationProvider:
                             result = self._decode_rpc(b"\n".join(lines), request_id)
                             if result is not None:
                                 return result
+            if media_type == "text/event-stream" and pending.strip():
+                lines = [
+                    line[5:].lstrip() for line in pending.splitlines() if line.startswith(b"data:")
+                ]
+                if lines:
+                    result = self._decode_rpc(b"\n".join(lines), request_id)
+                    if result is not None:
+                        return result
             if media_type == "application/json":
                 result = self._decode_rpc(bytes(data), request_id)
                 if result is not None:
@@ -1916,11 +1924,24 @@ def _xhs_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
 
 
 def _zhihu_preview(row: dict[str, Any]) -> ExaPreviewItem | None:
-    raw_id = _first_text(row.get("content_id"), row.get("id"), row.get("answer_id"))
+    question_id = _first_text(row.get("question_id"))
+    answer_id = _first_text(row.get("answer_id"))
+    raw_id = _first_text(row.get("content_id"), row.get("id"))
+    item_type = _first_text(row.get("type"), row.get("content_type")).lower()
     title = _first_text(row.get("title"), row.get("question_title"), row.get("name"))
     url = _first_text(row.get("url"), row.get("content_url"), row.get("link"))
-    if not url and raw_id:
-        url = f"https://www.zhihu.com/question/{raw_id}"
+    if not url:
+        if question_id and answer_id:
+            url = f"https://www.zhihu.com/question/{question_id}/answer/{answer_id}"
+        elif answer_id:
+            url = f"https://www.zhihu.com/answer/{answer_id}"
+        elif question_id:
+            url = f"https://www.zhihu.com/question/{question_id}"
+        elif raw_id:
+            if item_type == "answer":
+                url = f"https://www.zhihu.com/answer/{raw_id}"
+            else:
+                url = f"https://www.zhihu.com/question/{raw_id}"
     summary = _first_text(row.get("summary"), row.get("excerpt"), row.get("description"))
     author = _first_text(row.get("author"), row.get("author_name"))
     if not title or not url:
@@ -2048,6 +2069,60 @@ def _statistics_highlight(value: object) -> str:
     return ", ".join(parts)
 
 
+def _default_tiktok_client_factory(config: object, tt_cfg: object) -> object:
+    """Build a TikTok client directly from sources/ without importing api/."""
+    from openbiliclaw.sources.tiktok import TiktokClient
+    from openbiliclaw.sources.tiktok_web import (
+        _TIKTOK_MODES,
+        TiktokRouterClient,
+        TiktokWebClient,
+        TiktokWebIdentity,
+    )
+
+    mode = str(getattr(tt_cfg, "mode", "auto") or "auto").strip().lower()
+    if mode not in _TIKTOK_MODES:
+        mode = "auto"
+
+    web_client: Any = None
+    data_path = getattr(config, "data_path", None)
+    if mode in {"auto", "web"} and data_path is not None:
+        try:
+            from openbiliclaw.network import outbound_ytdlp_proxy
+            from openbiliclaw.sources.tiktok_auth import (
+                TIKTOK_COOKIE_ENV,
+                resolve_tiktok_cookie,
+            )
+            from openbiliclaw.sources.tiktok_state import TiktokRequestState
+
+            cookie_env = str(getattr(tt_cfg, "cookie_env", TIKTOK_COOKIE_ENV) or TIKTOK_COOKIE_ENV)
+            cookie = ""
+            try:
+                cookie = resolve_tiktok_cookie(
+                    data_dir=data_path,
+                    cookie_env=cookie_env,
+                )
+            except Exception as exc:
+                logger.debug("tiktok cookie resolution failed (guest mode): %s", exc)
+            identity = TiktokWebIdentity(
+                request_state=TiktokRequestState(
+                    data_path / "tiktok_request_state.sqlite3",
+                    interval_seconds=float(getattr(tt_cfg, "request_interval_seconds", 2)),
+                ),
+                proxy=outbound_ytdlp_proxy(),
+                login_cookie=cookie,
+                region=str(getattr(tt_cfg, "region", "JP") or "JP").strip() or "JP",
+                tz_name=str(getattr(tt_cfg, "tz_name", "Asia/Tokyo") or "Asia/Tokyo").strip()
+                or "Asia/Tokyo",
+            )
+            web_client = TiktokWebClient(identity=identity)
+        except ImportError:
+            if mode == "web":
+                raise
+            logger.info("tiktok web backend unavailable (curl_cffi?); yt-dlp only")
+
+    return TiktokRouterClient(web=web_client, ytdlp=TiktokClient(), mode=mode)
+
+
 def build_platform_source_backends(
     config: object,
     *,
@@ -2059,6 +2134,7 @@ def build_platform_source_backends(
     reddit_runner: object | None = None,
     douyin_client: object | None = None,
     tiktok_client: object | None = None,
+    tiktok_client_factory: Callable[[object, object], object] | None = None,
     xhs_search: PlatformSearchCallable | None = None,
     zhihu_search: PlatformSearchCallable | None = None,
     bangumi_client: object | None = None,
@@ -2099,10 +2175,9 @@ def build_platform_source_backends(
     if bool(getattr(tiktok_cfg, "enabled", False)):
         tt_client = tiktok_client
         if tt_client is None:
+            factory = tiktok_client_factory or _default_tiktok_client_factory
             try:
-                from openbiliclaw.api.runtime_context import _build_tiktok_client
-
-                tt_client = _build_tiktok_client(config, tiktok_cfg)
+                tt_client = factory(config, tiktok_cfg)
             except Exception:
                 logger.debug("tiktok inspiration backend unavailable", exc_info=True)
                 tt_client = None
@@ -2561,7 +2636,9 @@ def _youtube_text(value: object) -> str:
             return _clean_title(simple)
         runs = value.get("runs")
         if isinstance(runs, list):
-            return _clean_title("".join(str(item.get("text", "")) for item in runs))
+            return _clean_title(
+                "".join(str(item.get("text", "")) for item in runs if isinstance(item, dict))
+            )
     return ""
 
 
@@ -2598,22 +2675,26 @@ def _extract_mcporter_text(payload: str) -> list[str]:
         elif line.startswith("_meta:") or line.startswith("}") or line.startswith("]"):
             break
 
-        match = re.match(r"'((?:\\.|[^'\\])*)'(?:\s*\+)?(?:,)?$", line)
+        match = re.match(r"""(?P<quote>['"])((?:\\.|(?!\1)[^\\])*)\1(?:\s*\+)?(?:,)?$""", line)
         if not match:
-            if in_text and line and not line.startswith("'"):
+            if in_text and line and not line.startswith(("'", '"')):
                 break
             continue
-        chunks.append(_decode_js_single_quoted(match.group(1)))
+        chunks.append(_decode_js_quoted(match.group(2), quote=match.group("quote")))
     text = "".join(chunks).strip()
     return [text] if text else []
 
 
-def _decode_js_single_quoted(value: str) -> str:
+def _decode_js_quoted(value: str, *, quote: str = "'") -> str:
     try:
-        decoded = ast.literal_eval("'" + value + "'")
+        decoded = ast.literal_eval(quote + value + quote)
     except (SyntaxError, ValueError):
         return value.replace("\\n", "\n")
     return str(decoded)
+
+
+def _decode_js_single_quoted(value: str) -> str:
+    return _decode_js_quoted(value, quote="'")
 
 
 def _parse_exa_text_results(text: str) -> list[ExaPreviewItem]:

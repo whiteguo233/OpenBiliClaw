@@ -42,17 +42,26 @@ COPY src ./src
 RUN pip install --no-deps .
 
 # Native multi-arch build resolves only the matching Core-pinned signed SDK.
-RUN python -m openbiliclaw.runtime.sponsored_bundle --stage /opt/openbiliclaw-sponsored
+RUN python -m openbiliclaw.runtime.sponsored_bundle --stage /opt/openbiliclaw-sponsored \
+    && rm -rf /app/.sponsored
 ENV OPENBILICLAW_SPONSORED_BUNDLE=/opt/openbiliclaw-sponsored
+
+# Run the backend as a dedicated non-root user.
+RUN groupadd --gid 10001 openbiliclaw \
+    && useradd --uid 10001 --gid 10001 --home-dir /app --shell /usr/sbin/nologin openbiliclaw \
+    && mkdir -p /app/runtime/data /app/runtime/logs \
+    && chown -R openbiliclaw:openbiliclaw /app /opt/openbiliclaw-browsers /opt/openbiliclaw-sponsored
+
+USER openbiliclaw
 
 EXPOSE 8420
 
-# Healthcheck via Python stdlib so we don't bloat the image with curl.
-# Hits /api/health every 30s after a 20s warmup. Docker / Compose use
-# this to report whether the backend is actually ready, not just running.
+# Healthcheck via Python stdlib (bypassing HTTP(S)_PROXY via ProxyHandler({}))
+# so proxy env vars cannot hijack loopback /api/health checks.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import urllib.request,sys; \
-sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8420/api/health', timeout=4).status == 200 else 1)" \
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({})); \
+sys.exit(0 if opener.open('http://127.0.0.1:8420/api/health', timeout=4).status == 200 else 1)" \
     || exit 1
 
 CMD ["python", "-m", "openbiliclaw.docker_runtime", "openbiliclaw", "serve-api", "--host", "0.0.0.0", "--port", "8420"]

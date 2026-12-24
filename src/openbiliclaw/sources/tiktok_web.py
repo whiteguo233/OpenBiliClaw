@@ -40,7 +40,9 @@ import asyncio
 import json
 import logging
 import random
+import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -207,6 +209,7 @@ class TiktokWebIdentity:
     session_factory: Any = None
     _session: Any = field(default=None, init=False, repr=False)
     _bootstrapped: bool = field(default=False, init=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         # Fail fast at construction so the runtime can fall back to the
@@ -238,10 +241,11 @@ class TiktokWebIdentity:
         return session
 
     def _ensure_session(self) -> Any:
-        if self._session is None:
-            self._session = self._create_session()
-            self._load_login_cookie(self._session)
-        return self._session
+        with self._lock:
+            if self._session is None:
+                self._session = self._create_session()
+                self._load_login_cookie(self._session)
+            return self._session
 
     def _load_login_cookie(self, session: Any) -> None:
         cookie = self.login_cookie.strip()
@@ -255,12 +259,13 @@ class TiktokWebIdentity:
 
     def ms_token(self) -> str:
         """The session's real ``msToken`` (never fabricated), or ``""``."""
-        if self._session is None:
-            return ""
-        try:
-            return str(self._session.cookies.get("msToken") or "")
-        except Exception:  # pragma: no cover - defensive
-            return ""
+        with self._lock:
+            if self._session is None:
+                return ""
+            try:
+                return str(self._session.cookies.get("msToken") or "")
+            except Exception:  # pragma: no cover - defensive
+                return ""
 
     def base_params(self, from_page: str) -> dict[str, str]:
         """The proven base parameter set for one endpoint family."""
@@ -280,14 +285,15 @@ class TiktokWebIdentity:
         A gated response is returned as-is for the caller to interpret (it is
         not a transport problem and must not be retried unchanged).
         """
-        session = self._ensure_session()
         attempts = max(1, int(self.max_attempts))
         last_error: Exception | None = None
         for attempt in range(attempts):
             if self.request_state is not None:
                 self.request_state.before_request()
             try:
-                response = session.get(url, impersonate="chrome", timeout=self.request_timeout)
+                with self._lock:
+                    session = self._ensure_session()
+                    response = session.get(url, impersonate="chrome", timeout=self.request_timeout)
                 return TiktokWebResponse(
                     status_code=int(response.status_code),
                     body=bytes(response.content),
@@ -308,12 +314,13 @@ class TiktokWebIdentity:
 
     def signed_get(self, path: str, params: dict[str, str]) -> TiktokWebResponse:
         """One signed GET (X-Dynosaur / msToken / X-Bogus / X-Gnarly)."""
-        # The session must exist before signing: ``ms_token()`` reads the jar.
-        self._ensure_session()
-        query, _parameters = tiktok_sign.sign(
-            list(params.items()), self.user_agent, ms_token=self.ms_token()
-        )
-        return self._get_with_retries(path, f"{_TIKTOK_BASE_URL}{path}?{query}")
+        with self._lock:
+            # The session must exist before signing: ``ms_token()`` reads the jar.
+            self._ensure_session()
+            query, _parameters = tiktok_sign.sign(
+                list(params.items()), self.user_agent, ms_token=self.ms_token()
+            )
+            return self._get_with_retries(path, f"{_TIKTOK_BASE_URL}{path}?{query}")
 
     def unsigned_get(self, path: str, params: dict[str, str]) -> TiktokWebResponse:
         """One plain GET — for endpoints TikTok serves without the webmssdk
@@ -323,35 +330,61 @@ class TiktokWebIdentity:
 
     def ensure_bootstrapped(self) -> bool:
         """Mint the guest identity once (one anonymous feed request)."""
-        if self._bootstrapped:
+        with self._lock:
+            if self._bootstrapped:
+                return True
+            try:
+                response = self.signed_get(
+                    "/api/recommend/item_list/",
+                    {**self.base_params("fyp"), "count": "10", "itemType": "0"},
+                )
+            except TiktokRequestError:
+                raise
+            except Exception as exc:
+                logger.warning("tiktok web bootstrap transport failed: %s", exc)
+                return False
+            _validate_response(response, self.request_state)
+            if not response.body:
+                logger.warning(
+                    "tiktok web bootstrap refused: empty body (orcas=%s)",
+                    response.headers.get(_GATED_HEADER, "-"),
+                )
+                return False
+            self._bootstrapped = True
+            logger.info(
+                "tiktok web identity bootstrapped (msToken %s)",
+                "minted" if self.ms_token() else "absent",
+            )
             return True
-        try:
-            response = self.signed_get(
-                "/api/recommend/item_list/",
-                {**self.base_params("fyp"), "count": "10", "itemType": "0"},
-            )
-        except TiktokRequestError:
-            raise
-        except Exception as exc:
-            logger.warning("tiktok web bootstrap transport failed: %s", exc)
-            return False
-        _validate_response(response, self.request_state)
-        if not response.body:
-            logger.warning(
-                "tiktok web bootstrap refused: empty body (orcas=%s)",
-                response.headers.get(_GATED_HEADER, "-"),
-            )
-            return False
-        self._bootstrapped = True
-        logger.info(
-            "tiktok web identity bootstrapped (msToken %s)",
-            "minted" if self.ms_token() else "absent",
-        )
-        return True
+
+    def close(self) -> None:
+        """Close the owned ``curl_cffi`` session if present."""
+        with self._lock:
+            session = self._session
+            self._session = None
+            self._bootstrapped = False
+            if session is not None:
+                close_fn = getattr(session, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        logger.debug("tiktok web session close failed", exc_info=True)
 
     def invalidate(self) -> None:
-        """Force a re-bootstrap on the next request (gated response seen)."""
-        self._bootstrapped = False
+        """Force a clean re-bootstrap: drop stale ``msToken`` and rotate ``device_id``."""
+        with self._lock:
+            session = self._session
+            if session is not None:
+                cookies = getattr(session, "cookies", None)
+                if cookies is not None:
+                    for remover in ("delete", "pop"):
+                        fn = getattr(cookies, remover, None)
+                        if callable(fn):
+                            with suppress(Exception):
+                                fn("msToken")
+            self.close()
+            self.device_id = _new_device_id()
 
 
 # ---------------------------------------------------------------------------
@@ -401,14 +434,19 @@ def _probe_tiktok_sync(
         session_factory=session_factory,
     )
     try:
-        response = identity.unsigned_get(LOGIN_PROBE_PATH, dict(_LOGIN_PROBE_PARAMS))
-    except Exception as exc:
-        return TiktokAuthStatus(
-            has_cookie=True,
-            authenticated=False,
-            network_error=True,
-            message=f"TikTok 登录态探测失败（网络 / 代理 / 风控）：{exc}",
-        )
+        try:
+            response = identity.unsigned_get(LOGIN_PROBE_PATH, dict(_LOGIN_PROBE_PARAMS))
+        except Exception as exc:
+            return TiktokAuthStatus(
+                has_cookie=True,
+                authenticated=False,
+                network_error=True,
+                message=f"TikTok 登录态探测失败（网络 / 代理 / 风控）：{exc}",
+            )
+    finally:
+        close_fn = getattr(identity, "close", None)
+        if callable(close_fn):
+            close_fn()
 
     if response.gated:
         return TiktokAuthStatus(

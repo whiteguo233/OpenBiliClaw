@@ -21,6 +21,7 @@ from .base import (
     LLMResponse,
     LLMStreamChunk,
     LLMToolCallUnsupportedError,
+    _closing_stream,
 )
 from .concurrency import (
     DEFAULT_TOTAL_LLM_CONCURRENCY,
@@ -820,17 +821,20 @@ class LLMService:
                     async for chunk in stream:
                         yield chunk
                 return
-            async for chunk in stream_project_completion(
-                cast("Any", messages),
-                provider=self.sponsored_provider,
-                fallback=_route_user_stream,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                caller=caller,
-                json_mode=json_mode,
-                reasoning_effort=effective_reasoning_effort,
-            ):
-                yield chunk
+            async with _closing_stream(
+                stream_project_completion(
+                    cast("Any", messages),
+                    provider=self.sponsored_provider,
+                    fallback=_route_user_stream,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    caller=caller,
+                    json_mode=json_mode,
+                    reasoning_effort=effective_reasoning_effort,
+                )
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
 
         terminal: LLMResponse | None = None
         delta_text = ""
@@ -842,16 +846,17 @@ class LLMService:
                 bypass_background=(bypass_semaphore or _BACKGROUND_ADMISSION_BYPASS.get()),
             ):
                 try:
-                    async for chunk in _route_stream():
-                        if chunk.provider:
-                            stream_provider = chunk.provider
-                        if chunk.model:
-                            stream_model = chunk.model
-                        if chunk.delta:
-                            delta_text += chunk.delta
-                        if chunk.response is not None:
-                            terminal = chunk.response
-                        yield chunk
+                    async with _closing_stream(_route_stream()) as stream:
+                        async for chunk in stream:
+                            if chunk.provider:
+                                stream_provider = chunk.provider
+                            if chunk.model:
+                                stream_model = chunk.model
+                            if chunk.delta:
+                                delta_text += chunk.delta
+                            if chunk.response is not None:
+                                terminal = chunk.response
+                            yield chunk
                 finally:
                     if terminal is not None and terminal.content.strip():
                         if not terminal.provider:
@@ -1118,15 +1123,25 @@ class LLMService:
         with bypass_sponsored():
             return await complete_application_prompt()
 
-    async def aclose(self) -> None:
-        """Release the Sponsored Runtime child process, when one exists."""
+    async def aclose(self, *, close_shared: bool = False) -> None:
+        """Release owned provider resources without tearing down shared pools.
 
+        Process-shared sponsored pools (shared with EmbeddingService and other
+        services on the same loop) are left alive unless ``close_shared=True``.
+        """
         provider = self.sponsored_provider
         if provider is not None:
-            await provider.aclose()
-        from .sponsored_router import close_shared_provider
+            from .sponsored_router import is_shared_sponsored_provider
 
-        await close_shared_provider()
+            if close_shared or not is_shared_sponsored_provider(provider):
+                await provider.aclose()
+        registry_close = getattr(self.registry, "aclose", None)
+        if callable(registry_close):
+            await registry_close()
+        if close_shared:
+            from .sponsored_router import close_shared_provider
+
+            await close_shared_provider()
 
     async def complete_structured_task(
         self,
@@ -1165,7 +1180,7 @@ class LLMService:
         )
 
     def supports_image_input(self, caller: str = "discovery.evaluate_batch") -> bool:
-        """Best-effort check for OpenAI-compatible vision-capable routes."""
+        """Check whether the resolved provider instance genuinely supports image input."""
         if self.sponsored_provider is not None:
             return bool(getattr(self.sponsored_provider, "supports_image_input", False))
         routed_chain = self._resolve_module_chain(caller)
@@ -1183,6 +1198,24 @@ class LLMService:
             if routed is not None
             else self.registry.default_provider
         ).strip()
+        if not provider_name:
+            return False
+
+        provider_obj: object | None = None
+        get_provider = getattr(self.registry, "get", None)
+        if callable(get_provider):
+            with suppress(Exception):
+                provider_obj = get_provider(provider_name)
+
+        override_model = routed[1] if routed is not None and routed[1] else None
+        if provider_obj is not None:
+            checker = getattr(provider_obj, "supports_image_input_for_model", None)
+            if callable(checker):
+                return bool(checker(override_model))
+            # If the provider explicitly declares supports_image_input, trust it.
+            if hasattr(provider_obj, "supports_image_input"):
+                return bool(getattr(provider_obj, "supports_image_input", False))
+
         provider_type = getattr(self.registry, "provider_type", None)
         provider_key = (
             str(provider_type(provider_name) or "").strip().lower()
@@ -1201,16 +1234,9 @@ class LLMService:
         }:
             return False
 
-        provider_obj: object | None = None
-        get_provider = getattr(self.registry, "get", None)
-        if callable(get_provider):
-            with suppress(Exception):
-                provider_obj = get_provider(provider_name)
-        model = ""
-        if routed is not None and routed[1]:
-            model = routed[1]
-        elif provider_obj is not None:
-            model = str(getattr(provider_obj, "_model", "") or "")
+        model = override_model or (
+            str(getattr(provider_obj, "_model", "") or "") if provider_obj is not None else ""
+        )
         model_lower = model.lower()
         vision_markers = (
             "gpt-4o",
@@ -1241,6 +1267,7 @@ class LLMService:
         caller: str = "",
         reasoning_effort: str | None = None,
         inject_core_memory: bool = True,
+        bypass_semaphore: bool = False,
     ) -> LLMResponse:
         """Execute a JSON-mode task with user text plus image inputs."""
         # Multimodal batch evaluation pays the same reasoning-budget tax as
@@ -1333,7 +1360,10 @@ class LLMService:
                 return await _do_user_call()
 
         try:
-            async with self._provider_slot(caller=caller):
+            async with self._provider_slot(
+                caller=caller,
+                bypass_background=(bypass_semaphore or _BACKGROUND_ADMISSION_BYPASS.get()),
+            ):
                 response = await _do_llm_call()
                 if response.content.strip():
                     self._record_usage(response, caller=caller)
@@ -1764,7 +1794,7 @@ class LLMService:
                     async for chunk in stream:
                         yield chunk
                 return
-            async with aclosing(
+            async with _closing_stream(
                 stream_project_completion(
                     cast("Any", messages),
                     provider=self.sponsored_provider,
@@ -1789,7 +1819,7 @@ class LLMService:
                 bypass_background=(bypass_semaphore or _BACKGROUND_ADMISSION_BYPASS.get()),
             ):
                 try:
-                    async with aclosing(_route_stream()) as stream:
+                    async with _closing_stream(_route_stream()) as stream:
                         async for chunk in stream:
                             if chunk.provider:
                                 stream_provider = chunk.provider
@@ -1899,13 +1929,16 @@ class LLMService:
             dialogue_tone_prompt=self.dialogue_tone_prompt,
             output_language=self.output_language,
         )
-        async for chunk in self.stream_complete_with_core_memory(
-            system_instruction=prompt_messages[0]["content"],
-            user_input=prompt_messages[-1]["content"],
-            history=history,
-            caller=caller,
-        ):
-            yield chunk
+        async with _closing_stream(
+            self.stream_complete_with_core_memory(
+                system_instruction=prompt_messages[0]["content"],
+                user_input=prompt_messages[-1]["content"],
+                history=history,
+                caller=caller,
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
     def _build_dialogue_tone_profile(self) -> ToneProfile:
         """Infer tone profile for dialogue from persisted memory."""

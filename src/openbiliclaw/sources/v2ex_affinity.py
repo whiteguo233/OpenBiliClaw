@@ -245,44 +245,56 @@ class V2EXNodeAffinityStore:
         self.database.conn.commit()
 
     def ensure_table(self) -> None:
-        self._migrate_unscoped_tables()
-        self.database.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS v2ex_node_affinity (
-                username_key TEXT NOT NULL,
-                username TEXT NOT NULL DEFAULT '',
-                node_name TEXT NOT NULL,
-                node_title TEXT NOT NULL DEFAULT '',
-                score REAL NOT NULL DEFAULT 0,
-                favorite_node INTEGER NOT NULL DEFAULT 0,
-                favorite_topic_count INTEGER NOT NULL DEFAULT 0,
-                published_topic_count INTEGER NOT NULL DEFAULT 0,
-                discussion_topic_count INTEGER NOT NULL DEFAULT 0,
-                engaged_view_count INTEGER NOT NULL DEFAULT 0,
-                latest_evidence_at TEXT NOT NULL DEFAULT '',
-                intent_mix_json TEXT NOT NULL DEFAULT '{}',
-                evidence_level TEXT NOT NULL DEFAULT 'observed_secondary',
-                PRIMARY KEY (username_key, node_name)
-            );
-            CREATE INDEX IF NOT EXISTS idx_v2ex_node_affinity_score
-                ON v2ex_node_affinity (username_key, score DESC, node_name ASC);
-            CREATE TABLE IF NOT EXISTS v2ex_affinity_evidence (
-                username_key TEXT NOT NULL,
-                item_key TEXT NOT NULL,
-                node_name TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                PRIMARY KEY (username_key, item_key)
-            );
-            CREATE TABLE IF NOT EXISTS v2ex_affinity_snapshot_effects (
-                effect_key TEXT PRIMARY KEY,
-                username_key TEXT NOT NULL,
-                node_name TEXT NOT NULL,
-                scope TEXT NOT NULL,
-                action TEXT NOT NULL,
-                applied_at TEXT NOT NULL
-            );
-            """
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        ensure_schema_once(
+            self.database,
+            "v2ex_affinity",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_node_affinity (
+                    username_key TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT '',
+                    node_name TEXT NOT NULL,
+                    node_title TEXT NOT NULL DEFAULT '',
+                    score REAL NOT NULL DEFAULT 0,
+                    favorite_node INTEGER NOT NULL DEFAULT 0,
+                    favorite_topic_count INTEGER NOT NULL DEFAULT 0,
+                    published_topic_count INTEGER NOT NULL DEFAULT 0,
+                    discussion_topic_count INTEGER NOT NULL DEFAULT 0,
+                    engaged_view_count INTEGER NOT NULL DEFAULT 0,
+                    latest_evidence_at TEXT NOT NULL DEFAULT '',
+                    intent_mix_json TEXT NOT NULL DEFAULT '{}',
+                    evidence_level TEXT NOT NULL DEFAULT 'observed_secondary',
+                    PRIMARY KEY (username_key, node_name)
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_v2ex_node_affinity_score
+                    ON v2ex_node_affinity (username_key, score DESC, node_name ASC)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_affinity_evidence (
+                    username_key TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (username_key, item_key)
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS v2ex_affinity_snapshot_effects (
+                    effect_key TEXT PRIMARY KEY,
+                    username_key TEXT NOT NULL,
+                    node_name TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+                """,
+            ),
+            pre_init=lambda _conn: self._migrate_unscoped_tables(),
         )
 
     def record_items(self, items: list[dict[str, Any]], *, username: str = "") -> int:

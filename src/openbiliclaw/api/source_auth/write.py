@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
     from openbiliclaw.config import Config
 
 logger = logging.getLogger(__name__)
+_BILIBILI_CONFIG_WRITE_LOCK = threading.RLock()
 
 #: Platforms whose own background loop re-validates the stored credential on
 #: every cycle (B站 account sync turns a dead cookie into ``auth_expired``),
@@ -934,15 +936,17 @@ def persist_credential(
         # config.toml stays a mirror so ``config-show`` and the settings page
         # agree with the runtime store. Reloaded rather than reusing *cfg* so a
         # caller holding a partially-mutated config cannot flush its edits here
-        # as a side effect of saving a cookie.
-        fresh, diagnostics = load_config_with_diagnostics()
-        configured = fresh.bilibili.cookie.strip()
+        # as a side effect of saving a cookie. Serialized with a module lock so
+        # concurrent thread-pool / sync callers cannot race on config.toml.
+        with _BILIBILI_CONFIG_WRITE_LOCK:
+            fresh, diagnostics = load_config_with_diagnostics()
+            configured = fresh.bilibili.cookie.strip()
 
-        if stored != text:
-            manager.set_cookie(text)
-        if configured != text:
-            fresh.bilibili.cookie = text
-            save_config(fresh, diagnostics.config_path)
+            if stored != text:
+                manager.set_cookie(text)
+            if configured != text:
+                fresh.bilibili.cookie = text
+                save_config(fresh, diagnostics.config_path)
 
         return PersistResult(
             persisted=stored != text or configured != text,

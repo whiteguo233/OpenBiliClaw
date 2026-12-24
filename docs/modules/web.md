@@ -1,5 +1,11 @@
 # 通用 Web 来源
 
+## 移动与共享前端外链协议校验（2026-12-24）
+
+| 已实现功能 | 公共接口与行为 |
+| --- | --- |
+| `sanitizeExternalUrl()` | 共享模块 `web/shared/url-sanitizer.js` 与移动 `web/js/view-models.js` 统一仅放行 `http:`/`https:` URL，拒绝 `javascript:`/`data:` 及控制字符混淆；`web/js/app-launch.js`、`web/js/views/history.js` 与桌面/Setup 入口共用该边界，且所有 `window.open` 与回退外链统一附带 `noopener,noreferrer`。 |
+
 移动 Web 的研究聊天沿用桌面与扩展的工具事件。已有工具进度时收起重复的等待提示，展开后可核对命中数、作品标题、实际读到的材料类型，链接旁显示目标域名。
 
 ## 研究资料与过程（PR #150）

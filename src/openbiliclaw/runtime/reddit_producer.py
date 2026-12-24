@@ -6,12 +6,14 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from urllib import error, request
+
+import httpx
 
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_REDDIT
 from openbiliclaw.runtime.pool_gate import candidate_pool_full_for_source
@@ -642,7 +644,10 @@ class RedditDiscoveryProducer:
     def _ensure_ledger_table(self) -> None:
         if self.database is None or not hasattr(self.database, "conn"):
             return
-        self.database.conn.executescript(
+        conn = self.database.conn
+        if getattr(self, "_ledger_initialized_conn", None) is conn:
+            return
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS reddit_discovery_runs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -651,12 +656,17 @@ class RedditDiscoveryProducer:
                 discovered INTEGER NOT NULL DEFAULT 0,
                 reason TEXT NOT NULL DEFAULT 'ok',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_reddit_discovery_runs_source_created
-                ON reddit_discovery_runs(source, created_at);
+            )
             """
         )
-        self.database.conn.commit()
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_reddit_discovery_runs_source_created
+                ON reddit_discovery_runs(source, created_at)
+            """
+        )
+        conn.commit()
+        self._ledger_initialized_conn = conn
 
     def _stamp_run(self, discovered: int) -> None:
         """Record this round on the cadence floor.
@@ -730,15 +740,29 @@ def build_reddit_discovery_producer(
     )
 
 
-def kick_reddit_task_dispatcher() -> None:
-    """Best-effort wake-up for the OpenBiliClaw Reddit extension dispatcher."""
-    req = request.Request(
-        "http://127.0.0.1:8420/api/sources/reddit/kick",
-        method="POST",
-        data=b"",
-    )
-    with suppress(error.URLError, TimeoutError, OSError):
-        request.urlopen(req, timeout=1.0).close()
+def _resolve_local_api_port() -> int:
+    env_port = os.environ.get("OPENBILICLAW_API_PORT", "").strip()
+    if env_port.isdigit():
+        port = int(env_port)
+        if 1 <= port <= 65535:
+            return port
+    try:
+        from openbiliclaw.config import load_config
+
+        port = int(load_config().api.port)
+        if 1 <= port <= 65535:
+            return port
+    except Exception:
+        pass
+    return 8420
+
+
+async def kick_reddit_task_dispatcher() -> None:
+    """Best-effort async wake-up for the OpenBiliClaw Reddit extension dispatcher."""
+    port = _resolve_local_api_port()
+    with suppress(httpx.HTTPError, TimeoutError, OSError):
+        async with httpx.AsyncClient(timeout=1.0, trust_env=False) as client:
+            await client.post(f"http://127.0.0.1:{port}/api/sources/reddit/kick")
 
 
 def _is_extension_backend(backend: Any) -> bool:

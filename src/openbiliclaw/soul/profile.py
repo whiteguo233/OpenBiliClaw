@@ -6,10 +6,7 @@ Defines the structured representation of user understanding at each layer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from datetime import datetime
+from datetime import datetime
 
 
 @dataclass
@@ -311,12 +308,26 @@ def interest_tag_to_dict(tag: InterestTag) -> dict[str, object]:
     return data
 
 
+def _as_optional_datetime(raw_value: object) -> datetime | None:
+    """Parse an optional ISO datetime string; return ``None`` if absent/invalid."""
+    if isinstance(raw_value, datetime):
+        return raw_value
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw_value.strip())
+    except ValueError:
+        return None
+
+
 def interest_tag_from_dict(raw_data: dict[str, object]) -> InterestTag:
     """Build an interest tag from persisted JSON data."""
     return InterestTag(
         name=str(raw_data.get("name", "")),
         category=str(raw_data.get("category", "")),
         weight=_as_float(raw_data.get("weight", 1.0), 1.0),
+        first_seen=_as_optional_datetime(raw_data.get("first_seen")),
+        last_seen=_as_optional_datetime(raw_data.get("last_seen")),
         source=str(raw_data.get("source", "")),
         state=_as_lifecycle_state(raw_data.get("state")),
         evidence_count=_as_int(raw_data.get("evidence_count", 0)),
@@ -717,10 +728,14 @@ class OnionProfile:
         domain_map: dict[str, InterestDomain] = {}
         for tag in pref.interests:
             key = tag.category or tag.name
+            first_seen_str = tag.first_seen.isoformat() if tag.first_seen else ""
+            last_seen_str = tag.last_seen.isoformat() if tag.last_seen else ""
             if key not in domain_map:
                 domain_map[key] = InterestDomain(
                     domain=key,
                     weight=tag.weight,
+                    first_seen=first_seen_str,
+                    last_seen=last_seen_str,
                     source=tag.source,
                 )
             dom = domain_map[key]
@@ -732,6 +747,12 @@ class OnionProfile:
                 dom.evidence_count = tag.evidence_count
                 dom.last_evidence_at = tag.last_evidence_at
                 dom.parent_topic = tag.parent_topic
+                if tag.source and not dom.source:
+                    dom.source = tag.source
+            if first_seen_str and not dom.first_seen:
+                dom.first_seen = first_seen_str
+            if last_seen_str and (not dom.last_seen or last_seen_str > dom.last_seen):
+                dom.last_seen = last_seen_str
             if tag.weight > dom.weight:
                 dom.weight = tag.weight
         self.interest = InterestLayer(

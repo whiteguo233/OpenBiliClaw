@@ -64,6 +64,13 @@ _PROFILE_ALLOCATION = "mandatory-plus-optional-third-positive-v2"
 _BATCH_PACKING = "first-fit-open-batches-v1"
 _UNKNOWN = "u"
 _TEXT_FIELDS = TEXT_FIELDS
+# Storage re-grounds persisted temporal evidence with ``description[:400]``
+# (``Database._persist_discovery_candidate_evaluation``). Aligning Jev's
+# temporal grounding projection to the same 400-char cap prevents Jev from
+# accepting a deadline/expiry excerpt past char 400 that storage later rejects
+# or downgrades, while still keeping full description spans visible for
+# relevance scoring.
+_GROUNDING_DESCRIPTION_LIMIT = 400
 _FAILURE_REASONS = frozenset(
     {
         "provider_closed",
@@ -283,6 +290,43 @@ def _deadline_values(texts: list[str]) -> dict[str, str]:
     return values
 
 
+def _grounding_content_text(item: dict[str, object]) -> dict[str, object]:
+    """Return the storage-aligned text projection used for temporal grounding."""
+    projected = dict(item)
+    description = projected.get("description")
+    if isinstance(description, str) and len(description) > _GROUNDING_DESCRIPTION_LIMIT:
+        projected["description"] = description[:_GROUNDING_DESCRIPTION_LIMIT]
+    return projected
+
+
+def _groundable_excerpt_refs(view: CandidateTextView) -> set[str]:
+    """Return excerpt refs guaranteed to survive storage's description[:400] grounding."""
+    raw_spans = view.content.get("text_spans")
+    if not isinstance(raw_spans, dict):
+        return set(view.excerpts)
+    allowed: set[str] = set()
+    for ref in view.excerpts:
+        span = raw_spans.get(ref)
+        if not isinstance(span, dict):
+            allowed.add(ref)
+            continue
+        origins = span.get("origins")
+        if not isinstance(origins, list) or not origins:
+            allowed.add(ref)
+            continue
+        for origin in origins:
+            if not isinstance(origin, dict):
+                continue
+            field = origin.get("field")
+            end = origin.get("end")
+            if field != "description" or (
+                isinstance(end, int) and end <= _GROUNDING_DESCRIPTION_LIMIT
+            ):
+                allowed.add(ref)
+                break
+    return allowed
+
+
 def _temporal_options(view: CandidateTextView) -> dict[str, TemporalEvaluation] | None:
     """Offer coherent outcomes with source-bound hard claims.
 
@@ -297,15 +341,19 @@ def _temporal_options(view: CandidateTextView) -> dict[str, TemporalEvaluation] 
     outcomes can split support and bias the unknown/durable choices.
     """
     options: dict[str, TemporalEvaluation] = {}
+    groundable_refs = _groundable_excerpt_refs(view)
+    groundable_excerpts = {
+        ref: text for ref, text in view.excerpts.items() if ref in groundable_refs
+    }
     for temporal_class, claims in _CLASS_CLAIMS.items():
         for claim in claims:
             mode, scope, state = _VALIDITY[claim]
             if mode == "freshness_only" and (
-                not view.excerpts
+                not groundable_excerpts
                 or (temporal_class in {"breaking", "current", "versioned"} and scope != "core")
             ):
                 continue
-            excerpts = {"": ""} if mode in {"none", "freshness_only"} else view.excerpts
+            excerpts = {"": ""} if mode in {"none", "freshness_only"} else groundable_excerpts
             for ref, excerpt in excerpts.items():
                 dates = list(_deadline_values([excerpt])) if mode == "explicit_deadline" else [""]
                 for index, until in enumerate(dates):
@@ -790,6 +838,12 @@ class JevContentEvaluator:
 
         selected = candidate.temporal_options[choice("temporal")]
         temporal_class = selected.temporal_class
+        grounding_text = _grounding_content_text(candidate.item)
+        evidence_excerpt = (
+            candidate.text_view.excerpts.get(choice("evidence"), "")
+            if selected.temporal_validity_mode == "freshness_only"
+            else selected.temporal_evidence
+        )
         temporal: dict[str, Any] = {
             "temporal_class": temporal_class,
             "temporal_confidence": (
@@ -799,15 +853,36 @@ class JevContentEvaluator:
             "temporal_validity_mode": selected.temporal_validity_mode,
             "temporal_valid_until": selected.temporal_valid_until,
             "temporal_scope": selected.temporal_scope,
-            "temporal_evidence": (
-                candidate.text_view.excerpts.get(choice("evidence"), "")
-                if selected.temporal_validity_mode == "freshness_only"
-                else selected.temporal_evidence
-            ),
+            "temporal_evidence": evidence_excerpt,
             "temporal_state": selected.temporal_state,
         }
         parsed = parse_temporal_evaluation(temporal)
-        grounded = ground_temporal_evaluation(parsed, content_text=candidate.item)
+        grounded = ground_temporal_evaluation(parsed, content_text=grounding_text)
+        if (
+            selected.temporal_validity_mode == "freshness_only"
+            and parsed.evidence_complete
+            and grounded != parsed
+        ):
+            # If the chosen freshness excerpt came from beyond the storage
+            # grounding description cap, fall back to the first excerpt that
+            # survives the storage-aligned grounding projection.
+            for fallback_excerpt in candidate.text_view.excerpts.values():
+                if not fallback_excerpt or fallback_excerpt == evidence_excerpt:
+                    continue
+                candidate_temporal = {**temporal, "temporal_evidence": fallback_excerpt}
+                candidate_parsed = parse_temporal_evaluation(candidate_temporal)
+                candidate_grounded = ground_temporal_evaluation(
+                    candidate_parsed, content_text=grounding_text
+                )
+                if (
+                    candidate_parsed.evidence_complete
+                    and candidate_grounded == candidate_parsed
+                    and candidate_grounded.evidence_complete
+                ):
+                    temporal = candidate_temporal
+                    parsed = candidate_parsed
+                    grounded = candidate_grounded
+                    break
         if not parsed.evidence_complete or grounded != parsed or not grounded.evidence_complete:
             logger.warning("Jev full evaluator candidate failed: inconsistent_temporal_evidence")
             return InvalidEvaluationEvidence()

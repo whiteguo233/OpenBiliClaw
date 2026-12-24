@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Protocol
@@ -181,6 +182,18 @@ class _StructuredLLM(Protocol):
         reasoning_effort: str | None = None,
         inject_core_memory: bool = True,
     ) -> LLMResponse: ...
+
+
+_JSON_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\r?\n?(.*?)\r?\n?```\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _strip_json_code_fence(text: str) -> str:
+    """Strip an outer Markdown ```json ... ``` fence when an LLM wraps JSON."""
+    match = _JSON_FENCE_RE.match(text)
+    return match.group(1).strip() if match is not None else text
 
 
 class _ScreenOutput(_Model):
@@ -454,7 +467,8 @@ class HorizonPlanner:
             try:
                 # Parse once to reject duplicate keys and NaN before typed JSON
                 # validation, whose JSON mode correctly converts arrays to tuples.
-                raw = json.loads(response.content, object_pairs_hook=_no_duplicate_keys)
+                cleaned_content = _strip_json_code_fence(response.content)
+                raw = json.loads(cleaned_content, object_pairs_hook=_no_duplicate_keys)
                 stage = "invalid_schema"
                 shaped_raw = (
                     _CompactPlannerOutput.model_validate_json(canonical_json(raw)).grouped_output()

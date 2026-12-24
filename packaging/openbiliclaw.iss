@@ -84,6 +84,11 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; Remove any legacy bundled sponsored runtime directory on upgrade so
+; relay-only builds never trip packaging/entry.py's stale-directory guard.
+Type: filesandordirs; Name: "{app}\sponsored"
+
 [Files]
 ; Whole PyInstaller onedir tree, including the staged ollama.exe + lib\ runners.
 Source: "dist\OpenBiliClaw\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion

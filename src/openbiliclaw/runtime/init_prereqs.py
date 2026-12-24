@@ -329,12 +329,22 @@ class InitPrereqs:
             self._bili_unprobed_detail = "后端还没有收到 B站 Cookie。"
             return "failed"
 
-        verdict = probes.peek("bilibili")
+        fingerprint = self._bili_fingerprint(cookie)
+        peek_matching = getattr(probes, "peek_matching", None)
+        verdict = (
+            peek_matching("bilibili", fingerprint)
+            if callable(peek_matching)
+            else probes.peek("bilibili")
+        )
         if verdict is not None and verdict.is_current():
             return "ok" if verdict.authenticated else "failed"
 
         async with self._bili_lock:
-            verdict = probes.peek("bilibili")
+            verdict = (
+                peek_matching("bilibili", fingerprint)
+                if callable(peek_matching)
+                else probes.peek("bilibili")
+            )
             if verdict is not None and verdict.is_current():
                 return "ok" if verdict.authenticated else "failed"
             proxy = str(getattr(getattr(cfg, "bilibili", None), "proxy", "") or "").strip()
@@ -347,7 +357,6 @@ class InitPrereqs:
                 if proxy
                 else _BILI_NETWORK_HINT
             )
-            fingerprint = self._bili_fingerprint(cookie)
             try:
                 manager = AuthManager(data_dir=cfg.data_path, proxy=proxy or None)
                 status = await asyncio.wait_for(

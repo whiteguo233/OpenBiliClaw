@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlparse
 
 from openbiliclaw.published_time import normalize_published_time
+from openbiliclaw.sources._schema_once import ensure_schema_once
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -1078,44 +1079,56 @@ class LinuxdoTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS linuxdo_tasks (
-                id           TEXT PRIMARY KEY,
-                type         TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status       TEXT NOT NULL DEFAULT 'pending',
-                result_json  TEXT,
-                created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                completed_at TIMESTAMP,
-                claimed_at   TIMESTAMP,
-                claim_token  TEXT,
-                retained_count INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_linuxdo_tasks_status
-                ON linuxdo_tasks (status, created_at);
-            CREATE INDEX IF NOT EXISTS idx_linuxdo_tasks_type_created
-                ON linuxdo_tasks (type, created_at);
-            CREATE TABLE IF NOT EXISTS linuxdo_discovery_state (
-                key        TEXT PRIMARY KEY,
-                value      TEXT NOT NULL DEFAULT '',
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            """
+        def _migrate_columns(conn: Any) -> None:
+            columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(linuxdo_tasks)").fetchall()
+            }
+            if "claimed_at" not in columns:
+                conn.execute("ALTER TABLE linuxdo_tasks ADD COLUMN claimed_at TIMESTAMP")
+            if "claim_token" not in columns:
+                conn.execute("ALTER TABLE linuxdo_tasks ADD COLUMN claim_token TEXT")
+            if "retained_count" not in columns:
+                conn.execute(
+                    "ALTER TABLE linuxdo_tasks ADD COLUMN retained_count INTEGER NOT NULL DEFAULT 0"
+                )
+
+        ensure_schema_once(
+            self._db,
+            "linuxdo_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS linuxdo_tasks (
+                    id           TEXT PRIMARY KEY,
+                    type         TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status       TEXT NOT NULL DEFAULT 'pending',
+                    result_json  TEXT,
+                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TIMESTAMP,
+                    claimed_at   TIMESTAMP,
+                    claim_token  TEXT,
+                    retained_count INTEGER NOT NULL DEFAULT 0
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_linuxdo_tasks_status
+                    ON linuxdo_tasks (status, created_at)
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_linuxdo_tasks_type_created
+                    ON linuxdo_tasks (type, created_at)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS linuxdo_discovery_state (
+                    key        TEXT PRIMARY KEY,
+                    value      TEXT NOT NULL DEFAULT '',
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """,
+            ),
+            post_init=_migrate_columns,
         )
-        columns = {
-            str(row["name"])
-            for row in self._db.conn.execute("PRAGMA table_info(linuxdo_tasks)").fetchall()
-        }
-        if "claimed_at" not in columns:
-            self._db.conn.execute("ALTER TABLE linuxdo_tasks ADD COLUMN claimed_at TIMESTAMP")
-        if "claim_token" not in columns:
-            self._db.conn.execute("ALTER TABLE linuxdo_tasks ADD COLUMN claim_token TEXT")
-        if "retained_count" not in columns:
-            self._db.conn.execute(
-                "ALTER TABLE linuxdo_tasks ADD COLUMN retained_count INTEGER NOT NULL DEFAULT 0"
-            )
-        self._db.conn.commit()
 
     def enqueue_with_id(
         self,
@@ -1547,6 +1560,7 @@ class LinuxdoTaskQueue:
         *,
         error: str = "",
         debug: dict[str, Any] | None = None,
+        expected_claim_token: str | None = None,
     ) -> bool:
         from openbiliclaw.sources.task_result_protocol import staged_terminal_status
 
@@ -1555,13 +1569,17 @@ class LinuxdoTaskQueue:
             terminal_status="failed",
             debug=debug,
             error=error,
+            expected_claim_token=expected_claim_token,
         )
         if staged_terminal_status(canonical) != "failed":
             return False
         task = self.get(task_id) or {}
         if str(task.get("status", "")) == "failed":
             return False
-        return self.complete_staged_result(task_id)
+        return self.complete_staged_result(
+            task_id,
+            expected_claim_token=expected_claim_token,
+        )
 
 
 # Readable aliases for callers that preserve the product's ``Linux.do`` case.

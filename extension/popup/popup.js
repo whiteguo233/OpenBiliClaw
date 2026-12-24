@@ -5587,14 +5587,17 @@ function bindProfileEditToggle() {
 
 async function applyProfileEdit(payload) {
   const panel = elements.profileEditPanel;
+  const disabledControls = [];
   if (panel instanceof HTMLElement) {
     panel.querySelectorAll("button, input, textarea").forEach((el) => {
       if (
-        el instanceof HTMLButtonElement ||
-        el instanceof HTMLInputElement ||
-        el instanceof HTMLTextAreaElement
+        (el instanceof HTMLButtonElement ||
+          el instanceof HTMLInputElement ||
+          el instanceof HTMLTextAreaElement) &&
+        !el.disabled
       ) {
         el.disabled = true;
+        disabledControls.push(el);
       }
     });
   }
@@ -5607,7 +5610,13 @@ async function applyProfileEdit(payload) {
     renderEditPanel(panel, next);
   } catch (err) {
     console.error("profile edit failed:", err);
-    void refreshEditPanel();
+    await refreshEditPanel();
+  } finally {
+    // Re-enable controls still mounted in the panel so an offline failure
+    // never leaves the profile edit form permanently locked.
+    for (const el of disabledControls) {
+      if (el.isConnected) el.disabled = false;
+    }
   }
 }
 
@@ -6960,7 +6969,19 @@ function renderChatTurn(turn) {
       const slot = document.createElement("div");
       slot.dataset.turnId = turn.turn_id;
       slot.dataset.part = "task-summary";
-      slot.innerHTML = renderAgentTaskSummaryMarkup(turn.payload, { markdown: renderMarkdown });
+      const safePayload =
+        turn.payload && typeof turn.payload === "object"
+          ? {
+              ...turn.payload,
+              task_status: String(turn.payload.task_status || "completed")
+                .replaceAll("&", "&amp;")
+                .replaceAll("<", "&lt;")
+                .replaceAll(">", "&gt;")
+                .replaceAll('"', "&quot;")
+                .replaceAll("'", "&#39;"),
+            }
+          : turn.payload;
+      slot.innerHTML = renderAgentTaskSummaryMarkup(safePayload, { markdown: renderMarkdown });
       const assistantPart = findChatTurnElement(turn.turn_id, "assistant");
       if (assistantPart instanceof HTMLElement) assistantPart.after(slot);
       else elements.chatMessages.append(slot);

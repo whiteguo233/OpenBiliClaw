@@ -447,46 +447,61 @@ class XhsTaskQueue:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS xhs_tasks (
-                id           TEXT PRIMARY KEY,
-                type         TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status       TEXT NOT NULL DEFAULT 'pending',
-                result_json  TEXT,
-                created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                claimed_at   TIMESTAMP,
-                completed_at TIMESTAMP
-            );
-            CREATE INDEX IF NOT EXISTS idx_xhs_tasks_status
-                ON xhs_tasks (status, created_at);
-            CREATE TABLE IF NOT EXISTS xhs_task_runtime_state (
-                singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
-                next_claim_at   TIMESTAMP,
-                cooldown_until  TIMESTAMP,
-                cooldown_reason TEXT NOT NULL DEFAULT '',
-                rate_limit_strikes INTEGER NOT NULL DEFAULT 0,
-                updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            );
-            INSERT OR IGNORE INTO xhs_task_runtime_state(singleton)
-            VALUES (1);
-        """)
-        columns = {
-            str(row["name"])
-            for row in self._db.conn.execute("PRAGMA table_info(xhs_tasks)").fetchall()
-        }
-        if "claimed_at" not in columns:
-            self._db.conn.execute("ALTER TABLE xhs_tasks ADD COLUMN claimed_at TIMESTAMP")
-        runtime_columns = {
-            str(row["name"])
-            for row in self._db.conn.execute("PRAGMA table_info(xhs_task_runtime_state)").fetchall()
-        }
-        if "rate_limit_strikes" not in runtime_columns:
-            self._db.conn.execute(
-                "ALTER TABLE xhs_task_runtime_state "
-                "ADD COLUMN rate_limit_strikes INTEGER NOT NULL DEFAULT 0"
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        def _migrate_columns(conn: Any) -> None:
+            columns = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(xhs_tasks)").fetchall()
+            }
+            if "claimed_at" not in columns:
+                conn.execute("ALTER TABLE xhs_tasks ADD COLUMN claimed_at TIMESTAMP")
+            runtime_columns = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(xhs_task_runtime_state)").fetchall()
+            }
+            if "rate_limit_strikes" not in runtime_columns:
+                conn.execute(
+                    "ALTER TABLE xhs_task_runtime_state "
+                    "ADD COLUMN rate_limit_strikes INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute(
+                "INSERT OR IGNORE INTO xhs_task_runtime_state (singleton) VALUES (?)",
+                (_XHS_RUNTIME_STATE_ROW_ID,),
             )
-        self._db.conn.commit()
+
+        ensure_schema_once(
+            self._db,
+            "xhs_tasks",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS xhs_tasks (
+                    id           TEXT PRIMARY KEY,
+                    type         TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status       TEXT NOT NULL DEFAULT 'pending',
+                    result_json  TEXT,
+                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    claimed_at   TIMESTAMP,
+                    completed_at TIMESTAMP
+                )
+                """,
+                """
+                CREATE INDEX IF NOT EXISTS idx_xhs_tasks_status
+                    ON xhs_tasks (status, created_at)
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS xhs_task_runtime_state (
+                    singleton       INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    next_claim_at   TIMESTAMP,
+                    cooldown_until  TIMESTAMP,
+                    cooldown_reason TEXT NOT NULL DEFAULT '',
+                    rate_limit_strikes INTEGER NOT NULL DEFAULT 0,
+                    updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """,
+            ),
+            post_init=_migrate_columns,
+        )
 
     def enqueue(
         self,
@@ -845,14 +860,16 @@ class XhsTaskQueue:
                 next_claim_at = current + timedelta(seconds=paced_seconds)
                 conn.execute(
                     """
-                    UPDATE xhs_task_runtime_state
-                    SET next_claim_at = ?, updated_at = ?
-                    WHERE singleton = ?
+                    INSERT INTO xhs_task_runtime_state(singleton, next_claim_at, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET
+                        next_claim_at = excluded.next_claim_at,
+                        updated_at = excluded.updated_at
                     """,
                     (
+                        _XHS_RUNTIME_STATE_ROW_ID,
                         _format_sqlite_timestamp(next_claim_at),
                         _format_sqlite_timestamp(current),
-                        _XHS_RUNTIME_STATE_ROW_ID,
                     ),
                 )
             claimed = conn.execute("SELECT * FROM xhs_tasks WHERE id = ?", (task_id,)).fetchone()
@@ -1159,16 +1176,24 @@ class XhsCreatorStore:
         self._ensure_table()
 
     def _ensure_table(self) -> None:
-        self._db.conn.executescript("""
-            CREATE TABLE IF NOT EXISTS xhs_creator_subscriptions (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                creator_id      TEXT NOT NULL UNIQUE,
-                creator_url     TEXT NOT NULL,
-                display_name    TEXT NOT NULL DEFAULT '',
-                added_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_fetched_at TIMESTAMP
-            );
-        """)
+        from openbiliclaw.sources._schema_once import ensure_schema_once
+
+        ensure_schema_once(
+            self._db,
+            "xhs_creator_subscriptions",
+            (
+                """
+                CREATE TABLE IF NOT EXISTS xhs_creator_subscriptions (
+                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                    creator_id      TEXT NOT NULL UNIQUE,
+                    creator_url     TEXT NOT NULL,
+                    display_name    TEXT NOT NULL DEFAULT '',
+                    added_at        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_fetched_at TIMESTAMP
+                )
+                """,
+            ),
+        )
 
     def add(
         self,

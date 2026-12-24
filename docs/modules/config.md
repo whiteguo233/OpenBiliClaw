@@ -10,6 +10,13 @@ Instagram 与其它平台共用 `recommendation_date_preset/start/end/weight`，
 
 原生免费与自有 Key 的 LLM 实例统一继承 `[llm].timeout`（秒，默认 1200，现有校验范围 10..1200）。`[llm.sponsored].request_timeout_seconds` 的兼容默认同步为 1200，供直接 SDK / 中继使用；原生免费 LLM 实例以全局值为准，不修改持久化的旧字段。Embedding 请求独立限制为最多 180 秒。旧 Rust SDK 仍受自身 180 秒限制，需更新随包 SDK。
 
+## 配置写入完整性与环境变量覆写（2026-12-24，待发布）
+
+- **TOML 字符串完整转义与落盘校验**：`_toml_string` / `_toml_multiline_string` 统一转义 `\b`/`\t`/`\n`/`\f`/`\r` 及全部 TOML 1.0 控制字符（`U+0000`–`U+001F`、`U+007F`）；`save_config()` 在写盘前先用 `tomllib.loads()` 校验生成内容合法，拒绝写入损坏配置。
+- **原子替换、跨进程锁与 `0600` 权限**：`save_config()` 使用每路径线程锁 + POSIX `fcntl.flock`（非 POSIX 降级线程锁）、同目录 `0o600` 临时文件 + `fsync` + `os.replace()` 原子落盘，所有持久化配置统一强制 `0600`（不再仅在 `jev.api_key` 非空时设置）。读取已有磁盘配置遇 `TOMLDecodeError` / `UnicodeDecodeError` 时显式抛 `ConfigError` 拒绝覆写，避免静默清空 `[api.auth]`。
+- **叠加层来源保留**：通过 `load_config_with_diagnostics()` 加载后以 `save_config(cfg, diag.config_path)` 保存回默认路径时，仍识别 `config.local.toml` 覆盖关系不将其烘焙回 `config.toml`；存在 `OPENBILICLAW_RUNTIME_DATA_DIR` 时保留磁盘 `general.data_dir`。
+- **Schema 感知环境变量解析与校验补齐**：`_apply_env_overrides` 按 `Config` schema 树最长键匹配拆分 `OPENBILICLAW_*`（支持含下划线的字段如 `OPENBILICLAW_LLM_DEFAULT_PROVIDER`、`OPENBILICLAW_DIRECTOR_PLAN_TTL_SECONDS`），并将布尔字符串（`"false"`/`"0"`/`"no"` → `False`）统一经 `_coerce_bool` 转换；`EmbeddingConfig.model` 默认值改为 `""`（与 `config.example.toml` 对齐）；`config.example.toml` 补齐 `[llm.sponsored]` 与 `[soul]` 字段；Embedding 校验支持 `openrouter`，v1 渲染保留 `ollama.num_ctx` 与 `gemini.base_url`，数值归一化拒绝 `NaN`/`Inf`/`bool`，`posture_gate_enforce_readiness_issue` 统一 UTC 比较，非法 `default_provider` 升为 blocking 且不再跳过 `codex_oauth` 端点防泄漏校验。
+
 ## 快速开始
 
 ```bash

@@ -417,11 +417,60 @@ class ProfileConsolidator:
             and state.get("policy_version") == _CONSOLIDATION_POLICY_VERSION
             and not self._is_like_inventory_over_target()
         ):
+            # Time-driven topic lifecycle transitions (trial graduation, 30d
+            # decay, 60d archive) must still run during quiet periods even when
+            # the static input digest is unchanged.
+            lifecycle_applied = self._run_quiet_lifecycle_scan(current)
             state["last_run_at"] = current.isoformat()
+            state["last_lifecycle_scan_at"] = current.isoformat()
+            if lifecycle_applied:
+                state["last_input_digest"] = self._input_digest()
             self._save_state(state)
+            if lifecycle_applied:
+                return ConsolidationReport(
+                    ran=True,
+                    dry_run=False,
+                    run_id=current.strftime("%Y%m%d-%H%M%S"),
+                    skipped_clean=False,
+                )
             return ConsolidationReport(skipped_clean=True)
 
         return await self.run(dry_run=False, now=current)
+
+    def _run_quiet_lifecycle_scan(self, now: datetime) -> bool:
+        """Run time-driven ``scan_lifecycle`` during digest-clean ticks."""
+        preference_layer = self._memory.get_layer("preference")
+        raw_interests = preference_layer.data.get("interests", [])
+        if not isinstance(raw_interests, list) or not raw_interests:
+            return False
+        interests = [
+            dict(item)
+            for item in raw_interests
+            if isinstance(item, dict) and str(item.get("name", "")).strip()
+        ]
+        if not interests:
+            return False
+        scanned, transitions = self._scan_topic_lifecycle(interests, now, record=True)
+        if not transitions:
+            return False
+        preference_layer.data["interests"] = scanned
+        preference_layer.save()
+        soul_layer = self._memory.get_layer("soul")
+        if soul_layer.data:
+            try:
+                from openbiliclaw.soul.profile import OnionProfile
+
+                profile = OnionProfile.from_dict(soul_layer.data)
+                profile.populate_from_flat_preference(preference_layer.data)
+                soul_layer.data.clear()
+                soul_layer.data.update(profile.to_dict())
+                soul_layer.save()
+                self._memory.sync_profile_files(profile)
+            except Exception:
+                logger.debug(
+                    "Failed to sync soul profile after quiet lifecycle scan", exc_info=True
+                )
+        return True
 
     async def run(self, *, dry_run: bool, now: datetime | None = None) -> ConsolidationReport:
         """Execute one consolidation pass. ``dry_run`` never writes anything."""
@@ -1677,8 +1726,13 @@ class ProfileConsolidator:
         if path is None or not path.exists():
             return {}
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            return loaded if isinstance(loaded, dict) else {}
+            from openbiliclaw.memory.json_state import read_json_state
+
+            return read_json_state(
+                path,
+                default_factory=dict,
+                normalize=lambda raw: dict(raw) if isinstance(raw, dict) else {},
+            )
         except Exception:
             return {}
 
@@ -1687,8 +1741,9 @@ class ProfileConsolidator:
         if path is None:
             return
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            from openbiliclaw.memory.json_state import write_json_atomic
+
+            write_json_atomic(path, state)
         except Exception:
             logger.debug("Failed to save consolidation state", exc_info=True)
 
@@ -1743,9 +1798,9 @@ class ProfileConsolidator:
                 "rejected_clusters": report.rejected_clusters,
                 "overrides_before": overrides_before,
             }
-            (runs_dir / f"{report.run_id}.json").write_text(
-                json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
+            from openbiliclaw.memory.json_state import write_json_atomic
+
+            write_json_atomic(runs_dir / f"{report.run_id}.json", record)
         except Exception:
             logger.debug("Failed to write consolidation run record", exc_info=True)
 

@@ -322,16 +322,33 @@ async def _update_interest(
     awareness_notes = [awareness_note_to_dict(n) for n in profile.recent_awareness[-5:]]
     active_insights = [insight_hypothesis_to_dict(i) for i in profile.active_insights[-5:]]
 
-    try:
-        updated_preference = await preference_analyzer.analyze_events(
-            events=events,
-            existing_preference=existing_preference,
-            awareness_notes=awareness_notes or None,
-            active_insights=active_insights or None,
-        )
-    except Exception:
-        logger.exception("PreferenceAnalyzer failed during interest update")
-        return LayerUpdateResult(layer=OnionLayer.INTEREST, changed=False)
+    updated_preference = await preference_analyzer.analyze_events(
+        events=events,
+        existing_preference=existing_preference,
+        awareness_notes=awareness_notes or None,
+        active_insights=active_insights or None,
+    )
+
+    # Topic freeze (Phase 2): hold back new/upgraded weights on topics under an
+    # open confusion so main behavior/feedback updates cannot bypass the freeze.
+    database = getattr(memory, "_database", None)
+    if database is not None:
+        try:
+            from openbiliclaw.soul.confusion import ConfusionManager, apply_confusion_freeze
+            from openbiliclaw.soul.ledger import ProfileLedger
+
+            confusion_manager = ConfusionManager(database, ledger=ProfileLedger(database))
+            frozen_topics = confusion_manager.frozen_topics()
+            if frozen_topics:
+                updated_preference, held_updates = apply_confusion_freeze(
+                    before=existing_preference,
+                    after=updated_preference,
+                    frozen_topics=frozen_topics,
+                )
+                if held_updates:
+                    confusion_manager.record_held_updates(held_updates)
+        except Exception:
+            logger.debug("Confusion freeze skipped during interest update", exc_info=True)
 
     # Count this analysis as one unit of lifecycle evidence before persisting,
     # so pipeline-born topics enter `trial` like every other write path.
@@ -500,28 +517,19 @@ async def _update_role(
         evidence=evidence_parts,
     )
 
-    try:
-        # Intentionally carries core memory: this updates the profile's own role
-        # layer, and the injected "who the user is" context (portrait / current
-        # traits / awareness) helps the LLM connect new evidence to the user's life
-        # situation before proposing a delta. Kept per the Task 8 audit.
-        response = await profile_builder.registry.complete_structured_task(
-            system_instruction=messages[0]["content"],
-            user_input=messages[1]["content"],
-            max_tokens=DEFAULT_STRUCTURED_MAX_TOKENS,
-            caller="soul.role_update",
-        )
-        result = parse_llm_json_tolerant(response.content)
-        if not isinstance(result, dict):
-            raise ValueError("role delta response must be a JSON object")
-    except Exception:
-        logger.exception("Role delta LLM call failed")
-        return LayerUpdateResult(
-            layer=OnionLayer.ROLE,
-            changed=False,
-            signals_consumed=len(signals),
-            timestamp=datetime.now().isoformat(),
-        )
+    # Intentionally carries core memory: this updates the profile's own role
+    # layer, and the injected "who the user is" context (portrait / current
+    # traits / awareness) helps the LLM connect new evidence to the user's life
+    # situation before proposing a delta. Kept per the Task 8 audit.
+    response = await profile_builder.registry.complete_structured_task(
+        system_instruction=messages[0]["content"],
+        user_input=messages[1]["content"],
+        max_tokens=DEFAULT_STRUCTURED_MAX_TOKENS,
+        caller="soul.role_update",
+    )
+    result = parse_llm_json_tolerant(response.content)
+    if not isinstance(result, dict):
+        raise ValueError("role delta response must be a JSON object")
 
     changes: list[str] = []
     if result.get("changed"):

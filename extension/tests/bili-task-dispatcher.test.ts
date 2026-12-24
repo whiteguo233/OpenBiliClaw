@@ -117,9 +117,15 @@ test("buildBiliExecuteMessageData includes only executor fields", () => {
   });
 });
 
-test("pollBiliTaskNow exists as the WS-driven immediate-poll entry point", () => {
-  assert.equal(typeof pollBiliTaskNow, "function");
-  assert.doesNotThrow(() => pollBiliTaskNow());
+test("pollBiliTaskNow exists as the WS-driven immediate-poll entry point", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(null, { status: 204 })) as typeof fetch;
+  try {
+    assert.equal(typeof pollBiliTaskNow, "function");
+    await pollBiliTaskNow();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 interface TabUpdatedListener {

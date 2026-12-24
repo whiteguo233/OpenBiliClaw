@@ -44,6 +44,13 @@ class ExtensionNativeSaveAdapter:
             requires_extension=True,
         )
 
+    @property
+    def timeout_seconds(self) -> float:
+        declared = getattr(self._broker, "timeout_seconds", None)
+        if isinstance(declared, int | float) and not isinstance(declared, bool) and declared > 0:
+            return float(declared)
+        return 430.0
+
     def target_label(self, action: NativeSaveAction) -> str:
         if action == "watch_later" and self._definition.watch_later_target:
             return self._definition.watch_later_target

@@ -15,6 +15,15 @@
 
 详见[蓝鱼实验室](fish.md)。
 
+## 稳定性与生命周期加固（2026-12-24，待发布）
+
+| 已实现功能 | 公共接口与行为 |
+| --- | --- |
+| Sponsored 中继会话与配额 | `SponsoredRelayProvider` 采用 `min(monotonic_exp, wall_exp)` 休眠安全过期判定，同进程按 `(relay_url, device_path)` 共享会话，未产出 delta 前遇 401 清空 token 并加锁重握 `/v1/session` 重试一次；`sponsored_relay.py` 按校验后的 `min(request.max_tokens, contract.max_output_tokens)`（embedding 为 1）预扣配额，并在认证/存储路径将 `sqlite3.Error` 映射为 HTTP 503。 |
+| Sponsored 故障与边界收敛 | `sponsored_provider.py` 将超限 `OperationLimitError` 映射为允许回退的 `SponsoredRequestTooLargeError`；`sponsored_tools.py` 容错畸形 JSON 工具参数；`sponsored_adapter.py` 将 `QUOTA_EXCEEDED`/`BALANCE_LOW` 映射为 `LLMRateLimitError` 触发冷却；`sponsored_status.py` 通过 `validate_relay_url` 规范化 URL 哈希；`RelayDeniedError` 同时继承 `LLMProviderError` 与 `ValueError`；`LLMService.aclose()` 默认不关闭跨服务共享池（需显式 `close_shared=True`）。 |
+| Provider / 并发 / 解析 / 回收 | `OllamaProvider` 强制 `trust_env=False`、单层重试并将 `httpx.TransportError` 包装为 `LLMProviderError`/`LLMTimeoutError`；`GeminiProvider` 保存并透传 `base_url`、安全解析 `status_code`、计入 `thoughts_token_count`；`OpenAIProvider` 检查 `choices` 非空并统一异步流确定性关闭；`LLMProvider`/`LLMRegistry`/`EmbeddingService` 补齐 `aclose()` 回收契约；多模态路由由 Provider 声明能力并在 `responses`/`CodexChatGPTProvider`/`GeminiProvider` 安全处理列表内容，`complete_multimodal_structured_task` 透传 `bypass_background`；`json_utils._salvage_container` 字符串感知截断并补拼 `_remaining_closers`、围栏忽略大小写；`RefillAdmissionSemaphore.update_inventory(EMPTY)` 对已排队维护任务立即武装防饥饿定时器。 |
+| Embedding 并发与校验 | `EmbeddingCache` 将 `_bump_access`、`_meta_set` 与 `_active_models` 全部收拢进 `self._lock` 并限制 `_access_bump` 容量；`EmbeddingService` 对 L2 回填执行 L1 LRU 淘汰，入 L1/L2 前强制校验 `math.isfinite`；`cosine_similarity` 校验维度一致与有限性；`build_sponsored_embedding_service` 透传 `cache_max_bytes` 且 `prepare_for_runtime` 保留已有字节上限。 |
+
 ## 免费画像返回处理（2026-11-11，待发布）
 
 | 已实现功能 | 公共接口与行为 |

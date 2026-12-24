@@ -553,22 +553,21 @@ def test_bundled_rdt_cli_receives_resolved_network_environment(monkeypatch) -> N
         "outbound_cli_environment",
         lambda: {"PATH": "/bin", "ALL_PROXY": "socks5://proxy:1080"},
     )
+    monkeypatch.setattr(reddit_tasks, "_rdt_cli_module_available", lambda: True)
 
-    class FakeRunner:
-        def invoke(self, cli, args, *, env):
-            captured["cli"] = cli
-            captured["args"] = args
-            captured["env"] = env
-            return type("Result", (), {"exit_code": 0, "output": "ok", "exception": None})()
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
-    monkeypatch.setattr("click.testing.CliRunner", FakeRunner)
-    fake_module = type("RdtModule", (), {"cli": object()})()
-    monkeypatch.setattr(reddit_tasks.importlib, "import_module", lambda name: fake_module)
+    monkeypatch.setattr(reddit_tasks.subprocess, "run", fake_run)
 
-    completed = reddit_tasks._run_rdt_cli_in_process(["rdt", "--version"], timeout=5)
+    completed = reddit_tasks._run_bundled_rdt_cli_subprocess(["rdt", "--version"], timeout=5)
 
     assert completed.returncode == 0
     assert captured["env"]["ALL_PROXY"] == "socks5://proxy:1080"
+    assert captured["timeout"] == 5
+    assert "--version" in captured["cmd"]
 
 
 def test_build_reddit_command_uses_real_rdt_cli_syntax() -> None:

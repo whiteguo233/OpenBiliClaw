@@ -54,9 +54,10 @@ def setup_logging(*, log_file: Path | None = None, level: int = logging.INFO) ->
     root = logging.getLogger()
     root.setLevel(level)
 
-    # Remove any existing handlers (e.g. from prior basicConfig)
+    # Remove and close any existing handlers (e.g. from prior basicConfig)
     for h in root.handlers[:]:
         root.removeHandler(h)
+        h.close()
 
     # Console → stderr (always unbuffered)
     console = logging.StreamHandler(sys.stderr)

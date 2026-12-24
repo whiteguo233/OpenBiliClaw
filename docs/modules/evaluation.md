@@ -1,5 +1,14 @@
 # Evaluation 模块
 
+## 优化循环门禁与评测指标校准（2026-12-24）
+
+| 能力 / 模块 | 合同与修复 |
+| --- | --- |
+| `OptimizationLoop` (`eval/loop.py`) | 首轮前先在固定验证集计算真实 baseline 分数；仅在 `apply() > 0` 且通过 `py_compile` 语法检查 + `validate_with_tests()` 测试门禁后执行 `importlib.reload()` 并评测提交，失败或未提升时同步 `rollback()` 并重载恢复模块 |
+| `PromptOptimizer` (`eval/optimizer.py`) | 连续参数修改绑定 `accessor` 与数值词边界（禁止裸子串替换破坏邻近字面量），`.py` 写入前 `ast.parse` 校验；`rollback()` 同步还原 `ContinuousParam.current`；修复模糊空白替换行尾截断；构造参数使用 `is not None` 避免空列表 `continuous_params=[]` 被默认 Soul 参数覆写，并支持注入 `agent_runner` |
+| `discovery_optimizer.py` | `create_discovery_optimizer()` 保持 `continuous_params=[]` 并接线至 `run_discovery_optimizer_agent` |
+| `evaluator.py` / `discovery_evaluator.py` / `run_logger.py` | 修复 `or 0.5` 将 `0.0` 抬成 `0.5` 与零命中兴趣树反得 `0.60` 的倒挂；`evaluate_with_human` 按参与层权重归一化；`_llm_semantic_score` 改用单次运行局部缓存且不缓存 fallback；补全 `portrait.personality_portrait` / `core.mbti` 归因；`_score_diversity` 熵分母改 `math.log(total)`、`_score_novelty` 排除空 `topic_key`、`_score_filter_precision` 计入被滤掉的正例 FN；`setup_logging()` 显式关闭移除的 `FileHandler` |
+
 ## Provider 结构统一（2026-11-06，应用待发布）
 
 | 已实现能力 | 公共接口与行为 |

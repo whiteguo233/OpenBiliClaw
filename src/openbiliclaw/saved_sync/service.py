@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Coroutine, Sequence
@@ -31,7 +32,9 @@ if TYPE_CHECKING:
 TaskStarter = Callable[[str, Coroutine[Any, Any, Any]], asyncio.Task[Any]]
 
 _ACTIVE_STATUSES = frozenset({"pending"})
-_MAX_ADAPTER_TIMEOUT_SECONDS = 240.0
+_DEFAULT_ADAPTER_TIMEOUT_SECONDS = 240.0
+_MAX_ADAPTER_TIMEOUT_SECONDS = 600.0
+_DEFAULT_DETACHED_HARD_DEADLINE_SECONDS = 300.0
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +80,8 @@ class SavedSyncService:
         *,
         claim_heartbeat_interval_seconds: float = 30.0,
         task_heartbeat_interval_seconds: float = 30.0,
-        adapter_timeout_seconds: float = 240.0,
+        adapter_timeout_seconds: float | None = None,
+        detached_hard_deadline_seconds: float = _DEFAULT_DETACHED_HARD_DEADLINE_SECONDS,
     ) -> None:
         self._database = database
         self._router = router
@@ -90,12 +94,42 @@ class SavedSyncService:
             0.001,
             float(task_heartbeat_interval_seconds),
         )
-        self._adapter_timeout_seconds = min(
-            _MAX_ADAPTER_TIMEOUT_SECONDS,
-            max(0.001, float(adapter_timeout_seconds)),
+        if adapter_timeout_seconds is None:
+            self._explicit_adapter_timeout_seconds: float | None = None
+            self._adapter_timeout_seconds = _DEFAULT_ADAPTER_TIMEOUT_SECONDS
+        else:
+            self._explicit_adapter_timeout_seconds = min(
+                _MAX_ADAPTER_TIMEOUT_SECONDS,
+                max(0.001, float(adapter_timeout_seconds)),
+            )
+            self._adapter_timeout_seconds = self._explicit_adapter_timeout_seconds
+        self._detached_hard_deadline_seconds = max(
+            0.001,
+            float(detached_hard_deadline_seconds),
         )
         self._task_run_locks: dict[str, _TaskRunLockEntry] = {}
         self._detached_attempts: set[asyncio.Task[None]] = set()
+
+    def _effective_adapter_timeout(self, adapter: object) -> float:
+        """Resolve timeout from explicit override or adapter-declared budget."""
+        if self._explicit_adapter_timeout_seconds is not None:
+            return self._explicit_adapter_timeout_seconds
+        declared = getattr(adapter, "timeout_seconds", None)
+        if isinstance(declared, int | float) and not isinstance(declared, bool) and declared > 0:
+            return min(_MAX_ADAPTER_TIMEOUT_SECONDS, max(0.001, float(declared)))
+        return self._adapter_timeout_seconds
+
+    async def _db_call_with_retry(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        delay = 0.02
+        for _ in range(10):
+            try:
+                return func(*args, **kwargs)
+            except Exception as exc:
+                if not _is_transient_sqlite_lock(exc):
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2.0, 0.5)
+        return func(*args, **kwargs)
 
     def save_local(
         self,
@@ -251,9 +285,13 @@ class SavedSyncService:
         try:
             async with entry.lock:
                 runner_id = str(uuid.uuid4())
-                if not self._database.claim_native_sync_task_runner(task_id, runner_id):
+                if not await self._db_call_with_retry(
+                    self._database.claim_native_sync_task_runner, task_id, runner_id
+                ):
                     return self.get_sync_task(task_id)
-                self._database.reconcile_stale_native_save_claims(task_id)
+                await self._db_call_with_retry(
+                    self._database.reconcile_stale_native_save_claims, task_id
+                )
                 task_heartbeat = asyncio.create_task(self._heartbeat_sync_task(task_id, runner_id))
                 work: asyncio.Future[list[None]] = asyncio.gather(
                     *(
@@ -297,7 +335,9 @@ class SavedSyncService:
                     await asyncio.gather(work, return_exceptions=True)
                     task_heartbeat.cancel()
                     await asyncio.gather(task_heartbeat, return_exceptions=True)
-                    self._database.release_pending_native_sync_task(task_id, runner_id)
+                    await self._db_call_with_retry(
+                        self._database.release_pending_native_sync_task, task_id, runner_id
+                    )
         finally:
             entry.users -= 1
             if entry.users == 0 and self._task_run_locks.get(task_id) is entry:
@@ -331,22 +371,28 @@ class SavedSyncService:
         for row in rows:
             if str(row["status"]) not in _ACTIVE_STATUSES:
                 continue
-            await self._run_item(row, runner_id)
+            detached = await self._run_item(row, runner_id)
+            if detached:
+                # Preserve strict per-platform serial semantics: do not start the
+                # next item on the same platform while the current attempt is
+                # still running detached in the background.
+                break
 
-    async def _run_item(self, row: dict[str, Any], runner_id: str) -> None:
+    async def _run_item(self, row: dict[str, Any], runner_id: str) -> bool:
         item = self._item_from_row(row)
         list_kind = cast("SavedListKind", str(row["list_kind"]))
         requested_action = cast("NativeSaveAction", str(row["requested_action"]))
         task_id = str(row["task_id"])
         execution_id = str(uuid.uuid4())
-        if not self._database.claim_native_save_item(
+        if not await self._db_call_with_retry(
+            self._database.claim_native_save_item,
             list_kind,
             item.item_key,
             task_id,
             runner_id,
             execution_id,
         ):
-            return
+            return False
         try:
             adapter, route = self._router.route(item.platform, requested_action)
         except InvalidNativeSaveAdapterResultError:
@@ -364,7 +410,7 @@ class SavedSyncService:
                 execution_id=execution_id,
                 requested_action=requested_action,
             )
-            return
+            return False
         except UnsupportedNativeSaveError:
             await self._persist_result(
                 list_kind,
@@ -380,7 +426,7 @@ class SavedSyncService:
                 execution_id=execution_id,
                 requested_action=requested_action,
             )
-            return
+            return False
         except Exception:
             await self._persist_result(
                 list_kind,
@@ -396,9 +442,10 @@ class SavedSyncService:
                 execution_id=execution_id,
                 requested_action=requested_action,
             )
-            return
+            return False
 
-        route_persisted = self._database.update_native_save_claim_route(
+        route_persisted = await self._db_call_with_retry(
+            self._database.update_native_save_claim_route,
             list_kind,
             item.item_key,
             task_id,
@@ -407,7 +454,8 @@ class SavedSyncService:
             resolved_target=route.resolved_target,
         )
         if not route_persisted:
-            return
+            return False
+        adapter_timeout = self._effective_adapter_timeout(adapter)
         try:
             adapter_result = await self._save_with_live_claim(
                 adapter.save(item, route),
@@ -418,6 +466,7 @@ class SavedSyncService:
                 requested_action=requested_action,
                 resolved_action=route.resolved_action,
                 resolved_target=route.resolved_target,
+                timeout_seconds=adapter_timeout,
             )
             result = self._normalize_adapter_result(
                 item.item_key,
@@ -446,9 +495,9 @@ class SavedSyncService:
             )
             raise
         except _NativeSaveAttemptDetachedError:
-            return
+            return True
         except _NativeSaveClaimLostError:
-            return
+            return False
         except Exception:
             result = NativeSaveResult(
                 item_key=item.item_key,
@@ -465,6 +514,7 @@ class SavedSyncService:
             execution_id=execution_id,
             requested_action=requested_action,
         )
+        return False
 
     async def _save_with_live_claim(
         self,
@@ -477,7 +527,11 @@ class SavedSyncService:
         requested_action: NativeSaveAction,
         resolved_action: NativeSaveAction,
         resolved_target: str,
+        timeout_seconds: float | None = None,
     ) -> NativeSaveResult:
+        effective_timeout = (
+            self._adapter_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
         heartbeat = asyncio.create_task(
             self._heartbeat_claim(list_kind, item_key, task_id, execution_id)
         )
@@ -485,7 +539,7 @@ class SavedSyncService:
         try:
             done, _ = await asyncio.wait(
                 {heartbeat, save_task},
-                timeout=self._adapter_timeout_seconds,
+                timeout=effective_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         except asyncio.CancelledError:
@@ -555,8 +609,19 @@ class SavedSyncService:
             )
             raise _NativeSaveAttemptDetachedError
         if heartbeat in done:
+            heartbeat_exc: BaseException | None = None
+            if not heartbeat.cancelled():
+                heartbeat_exc = heartbeat.exception()
             save_task.cancel()
             await asyncio.gather(heartbeat, return_exceptions=True)
+            if isinstance(heartbeat_exc, _NativeSaveClaimLostError):
+                # Lease was explicitly lost (item deleted or reclaimed); abort
+                # only this item without spawning a retrying heartbeat or
+                # failing the rest of the multi-platform sync batch.
+                await asyncio.wait({save_task}, timeout=0.05)
+                if save_task.done() and not save_task.cancelled():
+                    save_task.exception()
+                raise _NativeSaveClaimLostError from None
             heartbeat_failure = NativeSaveResult(
                 item_key=item_key,
                 status="failed",
@@ -642,31 +707,53 @@ class SavedSyncService:
         requested_action: NativeSaveAction,
         result: NativeSaveResult,
     ) -> None:
+        hard_deadline = time.monotonic() + self._detached_hard_deadline_seconds
         retrying_heartbeat = asyncio.create_task(
             self._heartbeat_claim_with_retry(
                 list_kind,
                 item_key,
                 task_id,
                 execution_id,
+                deadline=hard_deadline,
             )
         )
         heartbeat.cancel()
         await asyncio.gather(heartbeat, return_exceptions=True)
         final_result = result
         try:
-            adapter_result = await save_task
-        except BaseException:
-            pass
-        else:
-            final_result = self._normalize_adapter_result(
-                result.item_key,
-                adapter_result,
-                resolved_action=result.resolved_action,
-                resolved_target=result.resolved_target,
-            )
+            remaining = max(0.0, hard_deadline - time.monotonic())
+            done, _ = await asyncio.wait({save_task}, timeout=remaining)
+            if save_task in done:
+                if not save_task.cancelled():
+                    try:
+                        adapter_result = save_task.result()
+                    except BaseException as exc:
+                        logger.warning(
+                            "Detached native-save attempt ended with %s for %s",
+                            type(exc).__name__,
+                            item_key,
+                        )
+                    else:
+                        final_result = self._normalize_adapter_result(
+                            result.item_key,
+                            adapter_result,
+                            resolved_action=result.resolved_action,
+                            resolved_target=result.resolved_target,
+                        )
+            else:
+                logger.warning(
+                    "Detached native-save attempt exceeded hard deadline (%.1fs) for %s; "
+                    "stopping lease renewal and persisting failure",
+                    self._detached_hard_deadline_seconds,
+                    item_key,
+                )
+                save_task.cancel()
+                await asyncio.wait({save_task}, timeout=0.05)
+                if save_task.done() and not save_task.cancelled():
+                    save_task.exception()
         finally:
             retrying_heartbeat.cancel()
-            await asyncio.gather(retrying_heartbeat, save_task, return_exceptions=True)
+            await asyncio.gather(retrying_heartbeat, return_exceptions=True)
         await self._persist_result(
             list_kind,
             final_result,
@@ -678,7 +765,13 @@ class SavedSyncService:
     def _consume_detached_attempt(self, task: asyncio.Task[None]) -> None:
         self._detached_attempts.discard(task)
         if not task.cancelled():
-            task.exception()
+            exc = task.exception()
+            if exc is not None:
+                logger.warning(
+                    "Detached native-save watchdog failed (%s)",
+                    type(exc).__name__,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
 
     @staticmethod
     def _normalize_adapter_result(
@@ -752,7 +845,7 @@ class SavedSyncService:
                     continue
                 raise
             if not alive:
-                return
+                raise _NativeSaveClaimLostError("Native save execution lease was lost")
 
     async def _heartbeat_claim_with_retry(
         self,
@@ -760,10 +853,20 @@ class SavedSyncService:
         item_key: str,
         task_id: str,
         execution_id: str,
+        *,
+        deadline: float | None = None,
     ) -> None:
         delay = self._claim_heartbeat_interval_seconds
         while True:
-            await asyncio.sleep(delay)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                await asyncio.sleep(min(delay, remaining))
+                if time.monotonic() >= deadline:
+                    return
+            else:
+                await asyncio.sleep(delay)
             try:
                 alive = await asyncio.to_thread(
                     self._database.heartbeat_native_save_claim,

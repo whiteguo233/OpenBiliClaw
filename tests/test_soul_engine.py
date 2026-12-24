@@ -4285,7 +4285,9 @@ async def test_rebuild_marker_write_failure_blocks_settlement_publication_and_cl
             "state": "pending",
         },
     )
-    real_replace = FilePath.replace
+    import os as _os
+
+    real_replace = _os.replace
     object_mutations = 0
     real_save_insights = engine._save_insights
 
@@ -4294,13 +4296,13 @@ async def test_rebuild_marker_write_failure_blocks_settlement_publication_and_cl
         object_mutations += 1
         real_save_insights(hypotheses)  # type: ignore[arg-type]
 
-    def fail_rebuild_marker_replace(self: FilePath, target: FilePath) -> FilePath:
-        if self.name == "rebuild_pending_state.json.tmp":
+    def fail_rebuild_marker_replace(src: object, dst: object) -> None:
+        if FilePath(str(dst)).name == "rebuild_pending_state.json":
             raise OSError("injected marker replace failure")
-        return real_replace(self, target)
+        real_replace(str(src), str(dst))
 
     monkeypatch.setattr(engine, "_save_insights", count_object_mutation)
-    monkeypatch.setattr(FilePath, "replace", fail_rebuild_marker_replace)
+    monkeypatch.setattr(_os, "replace", fail_rebuild_marker_replace)
     async with _test_dialogue_runtime(engine):
         with pytest.raises(OSError, match="injected marker replace failure"):
             await engine.submit_hypothesis_settlement(
@@ -4322,9 +4324,9 @@ async def test_rebuild_marker_write_failure_blocks_settlement_publication_and_cl
         )
         marker_path = tmp_path / "memory" / "rebuild_pending_state.json"
         assert not marker_path.exists()
-        assert not marker_path.with_name(f"{marker_path.name}.tmp").exists()
+        assert not list(marker_path.parent.glob("*rebuild_pending_state.json*.tmp"))
 
-        monkeypatch.setattr(FilePath, "replace", real_replace)
+        monkeypatch.setattr(_os, "replace", real_replace)
         recovered = await engine.submit_hypothesis_settlement(
             ref=ref,
             hypothesis=hypothesis,
@@ -5762,7 +5764,7 @@ class TestFeedbackBatchContract:
             ],
         )
         manager.resolve(confusion_id, resolution="real_interest")
-        assert manager.get(confusion_id).held_updates[0].state == "replaying"
+        assert manager.get(confusion_id).held_updates[0].state == "held"
 
         await self._seed_feedback(
             memory,

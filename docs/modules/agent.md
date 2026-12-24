@@ -1,5 +1,14 @@
 # 聊天 Agent Loop（聊一聊）
 
+## 审批 Fail-Closed、防 TOCTOU 与循环预算加固（待发布）
+
+| 已实现能力 | 合同 |
+| --- | --- |
+| `ToolRegistry.dispatch` 默认 fail-closed | `hard_write` 工具未获显式 `approved=True`、有效 `approval_gate` 授权或活跃 `ApprovalStore` `executing` 租约时，一律返回 `error="approval_required"` 拒绝执行；拒绝非 dict 参数；`validate_tool_arguments()` 强制校验 `minimum`/`maximum`/`minLength`/`maxLength` 与有限数值。 |
+| `update_config` 显式白名单 & 代理脱敏 | `agent/tools/config_tools.py` 改为显式允许修改的安全标量白名单，拒绝 `bilibili.browser_executable`、`api.auth.enabled`、`llm.*.base_url`、`network.proxy`、`logging.directory`/`filename`、`storage.*` 等高危键；`get_config` 对代理 URL 中的 `user:pass` 脱敏。 |
+| 自定义来源审批防 TOCTOU | `activate_discovery_source` 通过 `Tool.approval_fingerprint` 将草稿内容 SHA-256 绑定至 `ApprovalRecord.content_fingerprint`，批准执行前重算比对，草稿被篡改时以 `approval_fingerprint_mismatch` 中止。 |
+| `AgentLoop` 超时与非进展熔断 | 增补单工具超时（默认 60s）、单轮总超时（默认 300s）与单跳工具上限；同轮重复 `hard_write` 审批自动去重不刷卡，连续相同失败或已提交审批的调用触发非进展熔断并无工具收尾。 |
+
 MiniMax M4 / Flash 经 OpenRouter 调用工具时，将该轮的结构化推理块按原序带回下一次请求，不混入回复正文，也不复用到后续工具轮次。
 
 ## 长记忆精确读取（2026-11-06）

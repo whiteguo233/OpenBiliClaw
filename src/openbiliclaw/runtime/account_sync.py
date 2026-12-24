@@ -6,6 +6,7 @@ import asyncio
 import errno
 import hashlib
 import logging
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -309,11 +310,16 @@ class AccountSyncService:
             return await asyncio.shield(inflight)
         task = asyncio.ensure_future(self._sync_now_guarded())
         self._inflight_sync = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._inflight_sync is task:
+
+        def _clear_inflight(done: asyncio.Task[dict[str, object]]) -> None:
+            if self._inflight_sync is done:
                 self._inflight_sync = None
+            if not done.cancelled():
+                with suppress(Exception):
+                    done.exception()
+
+        task.add_done_callback(_clear_inflight)
+        return await asyncio.shield(task)
 
     async def _sync_now_guarded(self) -> dict[str, object]:
         """Hold the cross-process run lock for one sync, if it is free."""

@@ -20,18 +20,11 @@
  * fetch command.
  */
 
-// Cross-source mutex via globalThis. Both XHS and DY dispatchers
-// inline the same helper and write/read the same fields on
-// globalThis, so they coordinate without needing to import a
-// shared module — sidesteps the node:test ESM-resolver issue with
-// .js→.ts paths. See dispatcher-mutex.ts for the rationale and
-// the canonical Single-File reference (kept as documentation, not
-// an actual import target).
-import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
-
 import { apiUrl } from "../shared/backend-endpoint.ts";
 import { authenticatedFetch } from "../shared/auth.ts";
 import { isNativeSaveTask, type NativeSaveResult, type NativeSaveTask } from "../shared/native-save.ts";
+import { ensurePeriodicAlarm } from "./alarms.ts";
+import { releaseDispatcherMutex, tryAcquireDispatcherMutex } from "./dispatcher-mutex.ts";
 import { withTaskTabMarker } from "../shared/task-tab.ts";
 import { ensureNativeSaveTaskRecovery, runNativeSaveTask } from "./native-save-task-runner.ts";
 import { createTaskTab } from "./task-tab.ts";
@@ -288,7 +281,7 @@ async function reportTaskResult(result: XhsTaskResult): Promise<void> {
 
 export interface XhsNativeSaveResultTransport {
   resolveUrl: (path: string) => Promise<string>;
-  fetch: (input: string, init: RequestInit) => Promise<unknown>;
+  fetch: (input: string, init: RequestInit) => Promise<{ ok?: boolean; status?: number }>;
 }
 
 const XHS_NATIVE_SAVE_RESULT_TRANSPORT: XhsNativeSaveResultTransport = {
@@ -298,16 +291,19 @@ const XHS_NATIVE_SAVE_RESULT_TRANSPORT: XhsNativeSaveResultTransport = {
 
 export async function postXhsNativeSaveResult(
   result: NativeSaveResult,
+  signal?: AbortSignal,
   transport: XhsNativeSaveResultTransport = XHS_NATIVE_SAVE_RESULT_TRANSPORT,
 ): Promise<void> {
-  try {
-    await transport.fetch(await transport.resolveUrl("/sources/xhs/task-result"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(result),
-    });
-  } catch {
-    // Backend transient unavailability should not crash the service worker.
+  const response = await transport.fetch(await transport.resolveUrl("/sources/xhs/task-result"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(result),
+    signal,
+  });
+  if (response?.ok !== true) {
+    throw new Error(
+      `XHS native-save result was not acknowledged (HTTP ${response?.status ?? "unknown"})`,
+    );
   }
 }
 
@@ -315,9 +311,9 @@ export interface XhsNativeSaveDispatchDependencies {
   run: (
     task: NativeSaveTask,
     platformSlug: "xhs",
-    postResult: (result: NativeSaveResult) => Promise<void>,
+    postResult: (result: NativeSaveResult, signal?: AbortSignal) => Promise<void>,
   ) => Promise<void>;
-  postResult: (result: NativeSaveResult) => Promise<void>;
+  postResult: (result: NativeSaveResult, signal?: AbortSignal) => Promise<void>;
 }
 
 /** Behavior seam used by executeTask and tests to keep native-result closure explicit. */
@@ -438,20 +434,44 @@ function armTaskLoadListener(task: XhsLegacyTask): void {
     taskUpdateListener = null;
   }
 
-  const listener = (updatedTabId: number, changeInfo: { status?: string }): void => {
-    if (updatedTabId !== taskTabId || changeInfo.status !== "complete") return;
-    if (currentTaskId !== task.id) return;
+  let dispatched = false;
+  const triggerExecute = (readyTabId: number): void => {
+    if (dispatched || currentTaskId !== task.id || taskTabId !== readyTabId) return;
+    dispatched = true;
     // Detach immediately so intra-page navigations don't re-trigger the handshake.
     chrome.tabs.onUpdated.removeListener(listener);
     if (taskUpdateListener === listener) taskUpdateListener = null;
     clearNavigationFallback();
-    recordDispatcherDebug("tab_load_complete", { tab_id: updatedTabId });
-    void sendExecuteMessageToTab(updatedTabId, task).catch(() =>
+    recordDispatcherDebug("tab_load_complete", { tab_id: readyTabId });
+    void sendExecuteMessageToTab(readyTabId, task).catch(() =>
       handleExecuteMessageFailure(task),
     );
   };
+
+  const listener = (updatedTabId: number, changeInfo: { status?: string }): void => {
+    if (updatedTabId !== taskTabId || changeInfo.status !== "complete") return;
+    triggerExecute(updatedTabId);
+  };
   taskUpdateListener = listener;
   chrome.tabs.onUpdated.addListener(listener);
+
+  if (
+    taskTabId !== null &&
+    typeof chrome !== "undefined" &&
+    typeof chrome.tabs?.get === "function"
+  ) {
+    const expectedTabId = taskTabId;
+    void chrome.tabs
+      .get(expectedTabId)
+      .then((tab) => {
+        if (tab?.status === "complete") {
+          triggerExecute(expectedTabId);
+        }
+      })
+      .catch(() => {
+        // Tab may close before the status probe settles; task timeout handles cleanup.
+      });
+  }
 }
 
 export async function executeTask(
@@ -600,9 +620,7 @@ export function pollXhsTaskOnce(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 export function startXhsTaskPolling(intervalMs: number = DEFAULT_POLL_INTERVAL_MS): void {
-  chrome.alarms.create(POLL_ALARM_NAME, {
-    periodInMinutes: intervalMs / 60_000,
-  });
+  ensurePeriodicAlarm(POLL_ALARM_NAME, intervalMs / 60_000);
 }
 
 export function handleXhsTaskAlarm(alarmName: string): void {

@@ -1465,21 +1465,41 @@ export function installLinuxdoMessageListener(): void {
       const task = asRecord(payload.data) as unknown as LinuxdoExecuteMessage;
       const taskId = str(task.task_id);
       const existing = globalState[TASK_EXECUTION_SENTINEL] as
-        | { taskId: string; delivery: Promise<void> }
+        | { taskId: string; execution: Promise<LinuxdoTaskResult>; delivery: Promise<void> | null }
         | undefined;
       if (existing && existing.taskId !== taskId) {
         sendResponse({ ok: false, error: "linuxdo_task_already_running" });
         return true;
       }
-      const delivery = existing?.delivery ?? executeLinuxdoTask(task).then((result) =>
-        sendLinuxdoTaskResult({ ...result, claim_token: str(task.claim_token) })
-      );
+      const entry = existing ?? {
+        taskId,
+        execution: executeLinuxdoTask(task),
+        delivery: null,
+      };
       if (!existing) {
-        globalState[TASK_EXECUTION_SENTINEL] = { taskId, delivery };
+        globalState[TASK_EXECUTION_SENTINEL] = entry;
       }
+      const delivery = entry.delivery ?? entry.execution.then((result) =>
+        sendLinuxdoTaskResult({ ...result, claim_token: str(task.claim_token) }),
+      );
+      entry.delivery = delivery;
+      let succeeded = false;
       void delivery
-        .then(() => sendResponse({ ok: true }))
-        .catch(() => sendResponse({ ok: false, error: "linuxdo_result_transport_failed" }));
+        .then(() => {
+          succeeded = true;
+          sendResponse({ ok: true });
+        })
+        .catch(() => {
+          sendResponse({ ok: false, error: "linuxdo_result_transport_failed" });
+        })
+        .finally(() => {
+          if (entry.delivery === delivery) {
+            entry.delivery = null;
+          }
+          if (succeeded && globalState[TASK_EXECUTION_SENTINEL] === entry) {
+            delete globalState[TASK_EXECUTION_SENTINEL];
+          }
+        });
       return true;
     },
   );
