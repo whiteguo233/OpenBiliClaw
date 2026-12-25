@@ -471,6 +471,37 @@ def _get_scalar_field(profile: OnionProfile, path: str) -> float:
     return 0.0
 
 
+def _collect_manual_dislikes(
+    domains: list[InterestDomain], edit: InterestPolarityEdit
+) -> frozenset[str]:
+    """Return normalized keys of manual dislike domains/specifics that survived merge."""
+    surviving_by_key = {
+        _norm(dom.domain): {_norm(spec.name) for spec in dom.specifics if _norm(spec.name)}
+        for dom in domains
+        if _norm(dom.domain)
+    }
+    manual_keys: set[str] = set()
+    for dom in edit.add_domains:
+        dom_key = _norm(dom.domain)
+        if not dom_key or dom_key not in surviving_by_key:
+            continue
+        manual_keys.add(dom_key)
+        surviving_specs = surviving_by_key[dom_key]
+        for spec_name in dom.specifics:
+            spec_key = _norm(spec_name)
+            if spec_key and spec_key in surviving_specs:
+                manual_keys.add(spec_key)
+    for dom_name, list_edit in edit.specific_edits.items():
+        parent_specs = surviving_by_key.get(_norm(dom_name))
+        if parent_specs is None:
+            continue
+        for spec_name in list_edit.add:
+            spec_key = _norm(spec_name)
+            if spec_key and spec_key in parent_specs:
+                manual_keys.add(spec_key)
+    return frozenset(manual_keys)
+
+
 def apply_overrides(profile: OnionProfile, overrides: ProfileOverrides) -> OnionProfile:
     """Return the effective profile = AI ``profile`` ⊕ user ``overrides``.
 
@@ -490,6 +521,13 @@ def apply_overrides(profile: OnionProfile, overrides: ProfileOverrides) -> Onion
             result.interest.likes = _apply_interest_edit(result.interest.likes, interest_edit)
         elif polarity == "dislikes":
             result.interest.dislikes = _apply_interest_edit(result.interest.dislikes, interest_edit)
+
+    dislikes_edit = overrides.interest_edits.get("dislikes")
+    if dislikes_edit is not None:
+        # Lets the capped prompt views keep what the user added by hand.
+        manual_dislikes = _collect_manual_dislikes(result.interest.dislikes, dislikes_edit)
+        if manual_dislikes:
+            result._manual_dislikes = manual_dislikes  # type: ignore[attr-defined]
 
     for path, scalar_pin in overrides.scalar_pins.items():
         _set_scalar_field(result, path, scalar_pin.value)

@@ -768,6 +768,26 @@ def _summarize_active_insights(profile: SoulProfile) -> list[dict[str, object]]:
     return insights
 
 
+def _is_manual_dislike(profile: SoulProfile, topic: str) -> bool:
+    return topic.strip().lower() in getattr(profile, "_manual_dislikes", ())
+
+
+def _manual_dislikes_first(profile: SoulProfile) -> list[str]:
+    topics = profile.preferences.disliked_topics
+    manual: list[str] = []
+    seen_manual: set[str] = set()
+    others: list[str] = []
+    for topic in topics:
+        if _is_manual_dislike(profile, topic):
+            key = topic.strip().lower()
+            if key not in seen_manual:
+                seen_manual.add(key)
+                manual.append(topic)
+        else:
+            others.append(topic)
+    return manual + others
+
+
 def build_profile_summary(
     profile: SoulProfile,
     *,
@@ -813,7 +833,7 @@ def build_profile_summary(
         # only invited the model to back-derive interests from creator names.
         # The user's UP list still lives in /api/profile-summary (their own
         # view) and seeds related_chain directly — just not here.
-        "disliked_topics": profile.preferences.disliked_topics[:_DISLIKED_TOPICS_CAP],
+        "disliked_topics": _manual_dislikes_first(profile)[:_DISLIKED_TOPICS_CAP],
         "deep_needs": profile.deep_needs[:30],
         "style": {
             "preferred_duration": profile.preferences.style.preferred_duration,
@@ -1731,6 +1751,8 @@ def _compact_query_interests(
             )
         )
 
+    if not candidates:
+        return []
     disliked_candidates = _query_text_candidates(
         disliked_topics,
         cap=_QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
@@ -1773,8 +1795,9 @@ def _compact_query_disliked_topics(
     value: object,
     *,
     embedding_lookup: Callable[[str], list[float] | None] | None,
+    cap: int = _QUERY_DISLIKED_TOPICS_CAP,
 ) -> list[str]:
-    if not isinstance(value, list):
+    if not isinstance(value, list) or cap <= 0:
         return []
     candidates = _query_text_candidates(
         [str(item).strip() for item in value if str(item).strip()],
@@ -1785,7 +1808,7 @@ def _compact_query_disliked_topics(
         candidate.text
         for candidate in _select_diverse_query_texts(
             candidates,
-            cap=_QUERY_DISLIKED_TOPICS_CAP,
+            cap=cap,
         )
     ]
 
@@ -1827,6 +1850,20 @@ def build_query_generation_profile_summary(
         full.get("disliked_topics"),
         _QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
     )
+    # Manual dislikes take their slots first; diversity selection fills the rest.
+    manual_dislikes = [t for t in disliked_topic_candidates if _is_manual_dislike(profile, t)][
+        :_QUERY_DISLIKED_TOPICS_CAP
+    ]
+    remaining_dislike_slots = _QUERY_DISLIKED_TOPICS_CAP - len(manual_dislikes)
+    other_dislikes = (
+        _compact_query_disliked_topics(
+            [t for t in disliked_topic_candidates if not _is_manual_dislike(profile, t)],
+            embedding_lookup=embedding_lookup,
+            cap=remaining_dislike_slots,
+        )
+        if remaining_dislike_slots > 0
+        else []
+    )
     summary: dict[str, object] = {
         "core_traits": _compact_query_str_list(full.get("core_traits"), _QUERY_PROFILE_LIST_CAP),
         "cognitive_style": _compact_query_str_list(
@@ -1844,10 +1881,7 @@ def build_query_generation_profile_summary(
             disliked_topics=disliked_topic_candidates,
             embedding_lookup=embedding_lookup,
         ),
-        "disliked_topics": _compact_query_disliked_topics(
-            disliked_topic_candidates,
-            embedding_lookup=embedding_lookup,
-        ),
+        "disliked_topics": manual_dislikes + other_dislikes,
         "deep_needs": _compact_query_str_list(full.get("deep_needs"), _QUERY_PROFILE_LIST_CAP),
         "style": full.get("style", {}),
         "exploration_openness": full.get("exploration_openness", 0.0),

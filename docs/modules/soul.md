@@ -124,6 +124,9 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 这份即时画像供 discovery evaluator 和 RecommendationEngine 使用。异步 exact/semantic pool purge 仍负责清理已有
 库存，但普通 dislike 不撤销关键词或抓取任务；推荐历史缓存与最终展示出口另行读取同一权威快照保证即时一致性。
 
+画像摘要有长度上限（`build_profile_summary` 128 条，检索摘要 64 条）。`apply_overrides()` 记下用户手动新增的避雷
+领域和二级项，两个摘要都先放这些手动项，再用自动推断项填满余下名额；手动项自身超过上限时仍会截断。
+
 ## 已实现功能
 
 免费方案归并可靠性（2026-11-05）：单请求最多8簇，保留全部候选和顺序；接受模型将多个保留项写成 `keep.members` 的等价格式，但每个引用仍必须存在且全簇恰好覆盖一次。未知成员、重复引用、缺失项和违反已确认不合并关系的merge仍整簇拒绝，保留原数据等待重试。
