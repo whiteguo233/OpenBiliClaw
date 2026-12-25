@@ -1413,6 +1413,7 @@ class SchedulerConfig:
     peak_refill_floor: int = _DEFAULT_PEAK_REFILL_FLOOR
     discovery_cron: str = "0 */8 * * *"
     pool_target_count: int = 300
+    batch_platform_cap: int = 0
     copy_ready_target_count: int = _DEFAULT_COPY_READY_TARGET_COUNT
     pool_source_shares: dict[str, int] = field(
         default_factory=lambda: dict(_DEFAULT_POOL_SOURCE_SHARES)
@@ -3628,6 +3629,9 @@ def _build_config(
                         sched_raw.get("tiktok_incremental_hours"),
                         default=None,
                         allow_none=True,
+                    ),
+                    "batch_platform_cap": _normalize_scheduler_int(
+                        sched_raw.get("batch_platform_cap"), default=0, min_value=0, max_value=10
                     ),
                     "copy_ready_target_count": _normalize_scheduler_int(
                         sched_raw.get("copy_ready_target_count"),
@@ -6116,6 +6120,14 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
             )
         )
 
+    if not 0 <= config.scheduler.batch_platform_cap <= 10:
+        issues.append(
+            ConfigIssue(
+                field="scheduler.batch_platform_cap",
+                message="每十条推荐的同平台软上限必须在 0..10 之间。",
+            )
+        )
+
     if not (_MIN_POOL_TARGET_COUNT <= config.scheduler.pool_target_count <= _MAX_POOL_TARGET_COUNT):
         issues.append(
             ConfigIssue(
@@ -7793,6 +7805,7 @@ def _render_config_toml(
             f"{config.scheduler.extension_disconnect_grace_seconds}",
             f"discovery_cron = {_toml_string(config.scheduler.discovery_cron)}",
             f"pool_target_count = {config.scheduler.pool_target_count}",
+            f"batch_platform_cap = {config.scheduler.batch_platform_cap}",
             f"copy_ready_target_count = {config.scheduler.copy_ready_target_count}",
             f"account_sync_interval_hours = {config.scheduler.account_sync_interval_hours}",
             "source_incremental_enabled = "

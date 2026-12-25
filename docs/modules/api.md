@@ -1,5 +1,9 @@
 # 后端 API
 
+## 推荐批次的平台分散（待发布）
+
+调度配置的读取和保存支持 `scheduler.batch_platform_cap`（0–10，默认 0）。客户端可省略该字段，沿用已保存值。
+
 ## B 站搜索任务回调耐久性（待发布）
 
 `GET /api/sources/bili/next-task` 返回 opaque lease ID；`POST /api/sources/bili/task-result` 原样回传该 ID，partial/final/fail 都进行 fencing，过期 ID 返回 409。canonical receipt 先落盘，再幂等投影候选，终态与关键词共同提交；已入库前的失败可重试。费用状态新增 `llm_daily_budget_state=unavailable`，不等于零花费。

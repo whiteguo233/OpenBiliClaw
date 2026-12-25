@@ -252,6 +252,14 @@ class TestConfigDefaults:
     ) -> None:
         assert config_module._normalize_llm_timeout(raw) == expected
 
+    def test_batch_platform_cap_round_trip(self, tmp_path: Path) -> None:
+        config = Config()
+        assert config.scheduler.batch_platform_cap == 0
+        config.scheduler.batch_platform_cap = 3
+        path = tmp_path / "config.toml"
+        save_config(config, path)
+        assert load_config(path).scheduler.batch_platform_cap == 3
+
     def test_saved_sync_defaults_off_and_round_trips(self, tmp_path: Path) -> None:
         config = Config()
         assert config.saved_sync.auto_sync_enabled is False

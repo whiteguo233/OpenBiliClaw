@@ -2207,6 +2207,46 @@ def test_monoculture_pool_capped_by_broad_topic_not_platform() -> None:
     assert len(picked) <= 6
 
 
+@pytest.mark.parametrize("mmr", [False, True])
+@pytest.mark.parametrize("override", [False, True])
+def test_optional_platform_spread(mmr: bool, override: bool) -> None:
+    cards = [
+        DiscoveredContent(
+            bvid=f"BVspread{i:02d}",
+            title=f"sample {i}",
+            source_strategy="search",
+            source_platform=platform,
+            topic_group=f"group_{i}",
+            topic_key=f"topic_{i}",
+            style_key=f"style_{i}",
+            relevance_score=0.95 - i * 0.001,
+        )
+        for i, platform in enumerate(
+            ["bilibili"] * 10 + ["youtube"] * 3 + ["zhihu"] * 3 + ["douyin"]
+        )
+    ]
+    vectors = {x.scoring_key: [1.0, 0.0] for x in cards} if mmr else None
+    scores = {x.scoring_key: x.relevance_score for x in cards} if override else None
+
+    def pick(items: list[DiscoveredContent], cap: int) -> list[DiscoveredContent]:
+        return RecommendationEngine._select_diversified_batch(
+            items, limit=10, embeddings=vectors, score_override=scores, batch_platform_cap=cap
+        )
+
+    assert pick(cards, 0) == cards[:10]
+    assert pick(cards[:10], 3) == cards[:10]
+    result = pick(cards, 3)
+    platforms = [x.source_platform for x in result]
+    assert len({x.bvid for x in result}) == 10
+    assert max(platforms.count(p) for p in platforms) == 3
+    assert all(a != b for a, b in zip(platforms, platforms[1:], strict=False))
+    for x in cards[10:]:
+        x.relevance_score = 0.1
+        if scores is not None:
+            scores[x.scoring_key] = 0.1
+    assert pick(cards, 3) == cards[:10]
+
+
 def test_content_diversity_treats_platforms_equally() -> None:
     """Batch selector never discriminates by platform — it picks whatever
     maximizes content-level diversity. An xhs item with rich classification

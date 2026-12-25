@@ -22692,6 +22692,7 @@ def create_app(
                 extension_disconnect_grace_seconds=cfg.scheduler.extension_disconnect_grace_seconds,
                 discovery_cron=cfg.scheduler.discovery_cron,
                 pool_target_count=cfg.scheduler.pool_target_count,
+                batch_platform_cap=cfg.scheduler.batch_platform_cap,
                 copy_ready_target_count=cfg.scheduler.copy_ready_target_count,
                 pool_source_shares=_normalized_config_pool_source_shares(
                     cfg.scheduler.pool_source_shares
@@ -26223,6 +26224,7 @@ def create_app(
                     _MIN_EVAL_MIN_BATCH_SIZE,
                     _MAX_EVAL_MIN_BATCH_SIZE,
                 ),
+                "batch_platform_cap": (0, 0, 10),
                 "copy_ready_target_count": (
                     _DEFAULT_COPY_READY_TARGET_COUNT,
                     _MIN_COPY_READY_TARGET_COUNT,
@@ -26264,6 +26266,7 @@ def create_app(
                 "extension_disconnect_grace_seconds",
                 "discovery_cron",
                 "pool_target_count",
+                "batch_platform_cap",
                 "copy_ready_target_count",
                 "account_sync_interval_hours",
                 "source_incremental_enabled",
