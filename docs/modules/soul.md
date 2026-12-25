@@ -4,8 +4,8 @@
 
 | 已实现能力 | 公共接口与行为 |
 | --- | --- |
-| 原始行为时间分流 | `PreferenceAnalyzer.analyze_events()` 在日常调用中识别账户同步/导入库存事件：带原始行为时间的关注按 90 天窗口区分近期与历史，缺失时间或仅知入库时间的同步记录按历史库存处理；混合批次按近期与历史拆成独立分析批次，避免历史导入产生近期证据。普通无日期实时事件与反馈仍走原有合并路径。 |
-| 历史批次合并 | 仅含历史导入证据的批次沿用 `merge_preferences(..., historical_init=True)`：未见主题以零权重进入 `archived_interests`，不写 `first_seen` / `last_seen` / `last_decay_at`；已有活跃或用户固定兴趣及其证据时钟保持不变，重复同步不重复追加、不复活已归档背景。近期关注与近期主动行为仍按普通合并激活兴趣。 |
+| 原始行为时间分流 | `event_provenance.py` 公开共享常量 `INIT_RECENT_EVIDENCE_WINDOW`（90 天）与 `SOURCE_TIME_CLOCK_SKEW_TOLERANCE`（10 分钟时钟偏移容忍）。`PreferenceAnalyzer.analyze_events()` 在日常调用及 `SoulEngine.analyze_events()` 非归档初始化回退路径（`ground_init_awareness=True, archive_historical_interests=False`）中，仅对带导入/同步来源标记的事件按原始行为时间分流：超出 90 天窗口或远超偏移容忍的异常未来时间按历史背景处理；缺失时间或仅知入库/快照时间的记录仅在属于显式 `snapshot`、`import_source` 或导入关注类库存时归入历史背景。实时无日期事件、非导入关注及无时间戳的增量点赞/收藏（如 X `account_sync` 增量点赞/书签）仍走正常活跃合并；混合批次按近期/活跃/历史拆成独立分析批次，并防止首同步 `snapshot=True` 中的近期关注在活跃批次提示词里被错误折叠为历史存量。 |
+| 历史批次合并 | 仅含历史导入证据的批次沿用 `merge_preferences(..., historical_init=True)`：未见主题以零权重进入 `archived_interests`，不写 `first_seen` / `last_seen` / `last_decay_at`；已有活跃或用户固定兴趣不触发时间衰减，其权重、证据时钟及实时 `style` / `context` / `exploration_openness` / `cognitive_style` / `source_platform_mix` 均保持不变，重复同步不重复追加、不复活已归档背景。近期关注与近期主动行为仍按普通合并激活兴趣。 |
 
 ## 认知管线一致性、并发安全与持久化可靠性加固（审计修复）
 

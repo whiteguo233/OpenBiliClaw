@@ -2330,11 +2330,18 @@ async def test_sqlite_preference_prompt_does_not_misdate_source_time(tmp_path) -
     finally:
         db.close()
 
+
 class MarkerDispatchStructuredService:
     """Return deterministic interests for whichever event titles are present."""
 
-    def __init__(self, marker_interests: dict[str, tuple[str, float]]) -> None:
+    def __init__(
+        self,
+        marker_interests: dict[str, tuple[str, float]],
+        *,
+        extra_payload: dict[str, object] | None = None,
+    ) -> None:
         self._marker_interests = marker_interests
+        self._extra_payload = extra_payload or {}
         self.calls: list[str] = []
 
     async def complete_structured_task(
@@ -2354,11 +2361,12 @@ class MarkerDispatchStructuredService:
         for marker, (name, weight) in self._marker_interests.items():
             if marker in user_input:
                 weights[name] = max(weights.get(name, 0.0), weight)
-        payload = {
+        payload: dict[str, object] = {
+            **self._extra_payload,
             "interests": [
                 {"name": name, "category": "topic", "weight": weight, "source": "follow"}
                 for name, weight in weights.items()
-            ]
+            ],
         }
         return LLMResponse(
             content=json.dumps(payload, ensure_ascii=False),
@@ -2366,11 +2374,21 @@ class MarkerDispatchStructuredService:
         )
 
 
-def _daily_follow_event(title: str, *, mtime: int | None = None) -> dict[str, object]:
+def _daily_follow_event(
+    title: str,
+    *,
+    mtime: int | None = None,
+    snapshot: bool = False,
+    time_quality: str | None = None,
+) -> dict[str, object]:
     metadata: dict[str, object] = {"source": "account_sync", "signal_strength": 0.6}
     if mtime is not None:
         metadata["mtime"] = mtime
         metadata["timestamp"] = mtime
+    if snapshot:
+        metadata["snapshot"] = True
+    if time_quality is not None:
+        metadata["time_quality"] = time_quality
     return {"event_type": "follow", "title": title, "metadata": metadata}
 
 
@@ -2499,21 +2517,59 @@ async def test_daily_historical_batch_preserves_fixed_live_interest_and_clocks()
 
     now = datetime.now(UTC)
     old_mtime = int((now - timedelta(days=1000)).timestamp())
+    # Realistic past decay clock: historical-only sync must neither decay live
+    # weight nor mutate live taste/style/platform-mix state.
     fixed_interest = {
         "name": "PinnedInterest",
         "category": "其他",
         "weight": 0.95,
         "first_seen": "2020-01-01T00:00:00+00:00",
         "last_seen": "2026-06-01T00:00:00+00:00",
-        "last_decay_at": (now + timedelta(days=1)).isoformat(),
+        "last_decay_at": (now - timedelta(days=21)).isoformat(),
         "source": "user",
     }
-    existing = {"interests": [dict(fixed_interest)], "archived_interests": []}
+    existing = {
+        "interests": [dict(fixed_interest)],
+        "archived_interests": [],
+        "style": {
+            "preferred_duration": "long",
+            "preferred_pace": "slow",
+            "quality_sensitivity": 0.85,
+            "humor_preference": 0.3,
+            "depth_preference": 0.9,
+        },
+        "context": {
+            "weekday_patterns": "晚上看长视频",
+            "weekend_patterns": "深度纪录片",
+            "time_of_day_patterns": "夜间",
+            "session_type": "deep",
+        },
+        "exploration_openness": 0.72,
+        "cognitive_style": ["结构化分析"],
+        "source_platform_mix": {"youtube": 0.8, "bilibili": 0.2},
+    }
     service = MarkerDispatchStructuredService(
         {
             "old follow marker": ("PinnedInterest", 0.99),
             "other old marker": ("OldOnly", 0.9),
-        }
+        },
+        extra_payload={
+            "style": {
+                "preferred_duration": "short",
+                "preferred_pace": "fast",
+                "quality_sensitivity": 0.1,
+                "humor_preference": 0.95,
+                "depth_preference": 0.1,
+            },
+            "context": {
+                "weekday_patterns": "碎片刷屏",
+                "weekend_patterns": "娱乐短片",
+                "time_of_day_patterns": "午休",
+                "session_type": "quick",
+            },
+            "exploration_openness": 0.15,
+            "cognitive_style": ["快节奏娱乐"],
+        },
     )
 
     result = await PreferenceAnalyzer(service).analyze_events(
@@ -2527,3 +2583,231 @@ async def test_daily_historical_batch_preserves_fixed_live_interest_and_clocks()
     assert result["interests"] == [fixed_interest]
     assert [row["name"] for row in result["archived_interests"]] == ["OldOnly"]
     assert result["archived_interests"][0]["weight"] == 0
+    assert result["style"] == existing["style"]
+    assert result["context"] == existing["context"]
+    assert result["exploration_openness"] == pytest.approx(0.72)
+    assert result["cognitive_style"] == ["结构化分析"]
+    assert result["source_platform_mix"] == {"youtube": 0.8, "bilibili": 0.2}
+
+
+@pytest.mark.asyncio
+async def test_daily_x_incremental_account_sync_likes_and_bookmarks_stay_live() -> None:
+    """X account_sync likes/bookmarks carry no API timestamp and must stay live."""
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=900)).timestamp())
+    x_like = {
+        "event_type": "like",
+        "title": "x incremental like marker",
+        "source_platform": "twitter",
+        "metadata": {
+            "tweet_id": "123456",
+            "source": "account_sync",
+            "source_platform": "twitter",
+            "event_namespace": "import",
+            "profile_update_owner": "generic",
+        },
+    }
+    x_bookmark = {
+        "event_type": "favorite",
+        "title": "x incremental bookmark marker",
+        "source_platform": "twitter",
+        "metadata": {
+            "tweet_id": "654321",
+            "source": "account_sync",
+            "source_platform": "twitter",
+            "event_namespace": "import",
+            "profile_update_owner": "generic",
+        },
+    }
+    service = MarkerDispatchStructuredService(
+        {
+            "x incremental like marker": ("RustCompilers", 0.82),
+            "x incremental bookmark marker": ("DistributedSystems", 0.78),
+            "old follow marker": ("AncientFollow", 0.95),
+        }
+    )
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[
+            x_like,
+            x_bookmark,
+            _daily_follow_event("old follow marker", mtime=old_mtime),
+        ],
+        existing_preference={},
+    )
+
+    active = {row["name"]: row for row in result["interests"]}
+    archived = {row["name"]: row for row in result["archived_interests"]}
+    assert set(active) == {"RustCompilers", "DistributedSystems"}
+    assert active["RustCompilers"]["weight"] == pytest.approx(0.82)
+    assert active["DistributedSystems"]["weight"] == pytest.approx(0.78)
+    assert set(archived) == {"AncientFollow"}
+    assert archived["AncientFollow"]["weight"] == 0
+    assert result["source_platform_mix"] == {"twitter": 1.0}
+
+
+@pytest.mark.asyncio
+async def test_soul_engine_ground_init_awareness_without_archive_still_guards_old_follows() -> None:
+    """SoulEngine.analyze_events() passes ground_init_awareness=True, archive=False."""
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=800)).timestamp())
+    recent_view_ts = int((now - timedelta(hours=3)).timestamp())
+    service = MarkerDispatchStructuredService(
+        {
+            "recent view marker": ("RecentTopic", 0.75),
+            "x like marker": ("XLiveTopic", 0.7),
+            "old follow marker": ("LegacyFollow", 0.99),
+        },
+        extra_payload={
+            "awareness_candidates": [
+                {"observation": "最近专注看技术解析", "trend": "稳定", "emotion_guess": "好奇"}
+            ]
+        },
+    )
+    events = [
+        {
+            "event_type": "view",
+            "title": "recent view marker",
+            "metadata": {"timestamp": recent_view_ts, "source_platform": "bilibili"},
+        },
+        {
+            "event_type": "like",
+            "title": "x like marker",
+            "source_platform": "twitter",
+            "metadata": {
+                "source": "account_sync",
+                "event_namespace": "import",
+                "source_platform": "twitter",
+            },
+        },
+        _daily_follow_event("old follow marker", mtime=old_mtime),
+    ]
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=events,
+        existing_preference={},
+        ground_init_awareness=True,
+        archive_historical_interests=False,
+    )
+
+    active = {row["name"]: row for row in result["interests"]}
+    archived = {row["name"]: row for row in result["archived_interests"]}
+    assert set(active) == {"RecentTopic", "XLiveTopic"}
+    assert set(archived) == {"LegacyFollow"}
+    assert archived["LegacyFollow"]["weight"] == 0
+    # Awareness draft survives only from the grounded recent-view chunk.
+    init_ctx = result.get("_init_cognition_context")
+    assert isinstance(init_ctx, dict)
+    assert len(init_ctx.get("awareness", [])) == 1
+    assert init_ctx["awareness"][0]["date"] == (now - timedelta(hours=3)).date().isoformat()
+
+
+@pytest.mark.asyncio
+async def test_live_non_import_follow_and_minor_clock_skew_stay_live() -> None:
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    slight_skew_mtime = int((now + timedelta(minutes=2)).timestamp())
+    far_future_mtime = int((now + timedelta(days=2)).timestamp())
+    live_extension_follow = {
+        "event_type": "follow",
+        "title": "live undated follow marker",
+        "metadata": {
+            "event_namespace": "content",
+            "source_platform": "bilibili",
+        },
+    }
+    service = MarkerDispatchStructuredService(
+        {
+            "live undated follow marker": ("LiveFollow", 0.72),
+            "skewed sync follow marker": ("FreshSyncFollow", 0.68),
+            "corrupt future follow marker": ("CorruptFutureFollow", 0.95),
+        }
+    )
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[
+            live_extension_follow,
+            _daily_follow_event("skewed sync follow marker", mtime=slight_skew_mtime),
+            _daily_follow_event("corrupt future follow marker", mtime=far_future_mtime),
+        ],
+        existing_preference={},
+    )
+
+    active = {row["name"]: row for row in result["interests"]}
+    archived = {row["name"]: row for row in result["archived_interests"]}
+    assert set(active) == {"LiveFollow", "FreshSyncFollow"}
+    assert set(archived) == {"CorruptFutureFollow"}
+    assert archived["CorruptFutureFollow"]["weight"] == 0
+
+
+@pytest.mark.asyncio
+async def test_daily_ingest_time_quality_follow_with_recent_timestamp_archives() -> None:
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    recent_ts = int((now - timedelta(hours=1)).timestamp())
+    service = MarkerDispatchStructuredService({"ingest follow marker": ("IngestOnly", 0.9)})
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[
+            _daily_follow_event(
+                "ingest follow marker",
+                mtime=recent_ts,
+                time_quality="ingest",
+            )
+        ],
+        existing_preference={},
+    )
+
+    assert result["interests"] == []
+    assert [row["name"] for row in result["archived_interests"]] == ["IngestOnly"]
+    assert result["archived_interests"][0]["weight"] == 0
+
+
+@pytest.mark.asyncio
+async def test_daily_first_sync_snapshot_mixed_follows_keep_recent_prompt_live() -> None:
+    """First-time account_sync stamps snapshot=True on all follows; recent ones stay live."""
+    from datetime import UTC
+
+    now = datetime.now(UTC)
+    old_mtime = int((now - timedelta(days=900)).timestamp())
+    recent_mtime = int((now - timedelta(days=2)).timestamp())
+    events = [
+        _daily_follow_event("old snap one", mtime=old_mtime, snapshot=True),
+        _daily_follow_event("old snap two", mtime=old_mtime, snapshot=True),
+        _daily_follow_event("recent snap one", mtime=recent_mtime, snapshot=True),
+        _daily_follow_event("recent snap two", mtime=recent_mtime, snapshot=True),
+    ]
+    before_json = json.dumps(events, ensure_ascii=False, sort_keys=True)
+    service = MarkerDispatchStructuredService(
+        {
+            "old snap one": ("OldSnapA", 0.95),
+            "old snap two": ("OldSnapB", 0.92),
+            "recent snap one": ("RecentSnapA", 0.74),
+            "recent snap two": ("RecentSnapB", 0.71),
+        }
+    )
+
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=events,
+        existing_preference={},
+    )
+
+    # Caller-owned event dicts must remain untouched.
+    assert json.dumps(events, ensure_ascii=False, sort_keys=True) == before_json
+    active = {row["name"]: row for row in result["interests"]}
+    archived = {row["name"]: row for row in result["archived_interests"]}
+    assert set(active) == {"RecentSnapA", "RecentSnapB"}
+    assert set(archived) == {"OldSnapA", "OldSnapB"}
+    assert len(service.calls) == 2
+    recent_prompt = next(call for call in service.calls if "recent snap one" in call)
+    historical_prompt = next(call for call in service.calls if "old snap one" in call)
+    assert "不是最近发生的行为" not in recent_prompt
+    assert '"time_quality": "source"' in recent_prompt
+    assert "账号导入存量" in historical_prompt
+    assert "不是最近发生的行为" in historical_prompt

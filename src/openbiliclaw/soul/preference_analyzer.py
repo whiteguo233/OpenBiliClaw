@@ -25,11 +25,17 @@ from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_mem
 from openbiliclaw.soul.event_filters import filter_events_by_satisfaction
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
 from openbiliclaw.soul.event_provenance import (
+    CREATOR_SNAPSHOT_EVENT_TYPES,
+    IMPORT_SOURCE_METADATA_KEY,
     INIT_RECENT_EVIDENCE_WINDOW,
+    SNAPSHOT_METADATA_KEY,
+    SNAPSHOT_TOTAL_METADATA_KEY,
+    SOURCE_TIME_CLOCK_SKEW_TOLERANCE,
+    TIME_QUALITY_METADATA_KEY,
+    TIME_QUALITY_SOURCE,
     event_metadata,
     event_source_time,
     event_type_of,
-    is_snapshot_event,
     normalize_ledger_view,
     recent_init_evidence_time,
 )
@@ -229,44 +235,48 @@ class PreferenceAnalyzer:
         """
         events = self._maybe_filter_events(events)
         now_reference = datetime.now(UTC)
-        init_historical_mode = ground_init_awareness or archive_historical_interests
+        awareness_reference: datetime | None = (
+            now_reference if ground_init_awareness or archive_historical_interests else None
+        )
+        # Daily syncs (including SoulEngine.analyze_events fallback paths where
+        # ground_init_awareness=True and archive_historical_interests=False) can
+        # import years-old follows whose rows were written just now. Evaluate
+        # import provenance in a single pass whenever full historical-init
+        # archival is not already active.
+        import_reference: datetime | None = None if archive_historical_interests else now_reference
         historical_import_guard = False
-        if init_historical_mode:
-            recent_reference: datetime | None = now_reference
+        if archive_historical_interests:
+            partition_keys = {
+                0 if recent_init_evidence_time(event, now_reference) is not None else 2
+                for event in events
+            }
         else:
-            # Daily syncs can import years-old follows whose rows were written
-            # just now. Provenance (source time, or import/snapshot markers when
-            # time is missing) decides whether a row is historical background;
-            # generic undated live events keep the normal snapshot-only path.
-            historical_import_guard = any(
-                self._is_historical_import_evidence(event, now_reference) for event in events
-            )
-            recent_reference = now_reference if historical_import_guard else None
-        # Never let a mixed historical/recent prompt produce a "recent" draft
-        # with no way to tell which row supported it. Split it at the source-time
-        # boundary even when it would otherwise fit in a single request.
-        if recent_reference is not None and historical_import_guard:
-            historical_count = sum(
-                self._is_historical_import_evidence(event, recent_reference) for event in events
-            )
-            mixed_awareness_window = 0 < historical_count < len(events)
-        else:
-            recent_count = (
-                sum(
-                    recent_init_evidence_time(event, recent_reference) is not None
-                    for event in events
-                )
-                if recent_reference is not None
-                else 0
-            )
-            mixed_awareness_window = 0 < recent_count < len(events)
+            partition_keys = set()
+            for event in events:
+                if self._is_historical_import_evidence(event, now_reference):
+                    historical_import_guard = True
+                    partition_keys.add(2)
+                elif awareness_reference is not None:
+                    partition_keys.add(
+                        0
+                        if recent_init_evidence_time(event, awareness_reference) is not None
+                        else 1
+                    )
+                else:
+                    partition_keys.add(0)
+        # Never let a mixed historical/recent or grounded/ungrounded prompt
+        # produce a live/recent draft with no way to tell which row supported
+        # it. Split at the provenance boundary even when it fits in one call.
+        mixed_awareness_window = len(partition_keys) > 1
         if mixed_awareness_window or (event_chunk_size > 0 and len(events) >= event_chunk_size):
             planned_chunks = self._plan_fitting_independent_chunks(
                 events=events,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 max_chunk_size=event_chunk_size,
-                recent_reference=recent_reference,
+                recent_reference=awareness_reference,
+                import_reference=import_reference,
+                archive_historical_interests=archive_historical_interests,
                 historical_import_guard=historical_import_guard,
             )
             return await self._analyze_events_chunked(
@@ -278,13 +288,27 @@ class PreferenceAnalyzer:
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 llm_concurrency=llm_concurrency,
-                recent_reference=recent_reference,
+                recent_reference=awareness_reference,
+                import_reference=import_reference,
                 archive_historical_interests=archive_historical_interests,
                 historical_import_guard=historical_import_guard,
             )
 
+        whole_batch_historical = self._merges_as_historical_init(
+            events,
+            awareness_reference,
+            import_reference=import_reference,
+            archive_historical_interests=archive_historical_interests,
+            historical_import_guard=historical_import_guard,
+        )
+        whole_batch_events = self._prepare_chunk_events_for_prompt(
+            events,
+            is_historical_merge=whole_batch_historical,
+            archive_historical_interests=archive_historical_interests,
+            import_reference=import_reference,
+        )
         whole_batch_prompt = build_preference_analysis_prompt(
-            events=events,
+            events=whole_batch_events,
             existing_preference=existing_preference,
             awareness_notes=awareness_notes,
             active_insights=active_insights,
@@ -297,7 +321,9 @@ class PreferenceAnalyzer:
                 events=events,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
-                recent_reference=recent_reference,
+                recent_reference=awareness_reference,
+                import_reference=import_reference,
+                archive_historical_interests=archive_historical_interests,
                 historical_import_guard=historical_import_guard,
             )
             return await self._analyze_events_chunked(
@@ -309,7 +335,8 @@ class PreferenceAnalyzer:
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 llm_concurrency=llm_concurrency,
-                recent_reference=recent_reference,
+                recent_reference=awareness_reference,
+                import_reference=import_reference,
                 archive_historical_interests=archive_historical_interests,
                 historical_import_guard=historical_import_guard,
             )
@@ -318,7 +345,8 @@ class PreferenceAnalyzer:
             existing_preference=existing_preference,
             awareness_notes=awareness_notes,
             active_insights=active_insights,
-            recent_reference=recent_reference,
+            recent_reference=awareness_reference,
+            import_reference=import_reference,
             archive_historical_interests=archive_historical_interests,
             historical_import_guard=historical_import_guard,
         )
@@ -352,34 +380,115 @@ class PreferenceAnalyzer:
             ),
         )
 
-    def _is_historical_import_evidence(
-        self, event: dict[str, object], reference: datetime
-    ) -> bool:
+    def _is_historical_import_evidence(self, event: dict[str, object], reference: datetime) -> bool:
         """Whether provenance marks a daily row as old/imported, not live evidence.
 
-        A row with a real interaction time keeps that time: recent actions stay
-        live even though a sync job wrote the row today. Rows outside the
-        recent-evidence window are historical. Undated rows are historical only
-        when import provenance identifies them as account inventory; generic
-        undated live events keep the existing normal merge path.
+        Only rows carrying import/snapshot provenance enter this gate; live
+        collector or manual events (including undated live follows) keep the
+        existing normal merge path. Among imported rows:
+
+        - A trusted source interaction time inside
+          ``[reference - INIT_RECENT_EVIDENCE_WINDOW,
+          reference + SOURCE_TIME_CLOCK_SKEW_TOLERANCE]`` remains live evidence.
+        - A source time outside that window (older than 90 days or far in the
+          future beyond clock-skew tolerance) is historical background.
+        - Undated rows or rows with non-source ``time_quality`` (``ingest`` /
+          ``snapshot``) are treated as historical only when they are inventory
+          or snapshot imports (explicit ``snapshot=True`` / ``snapshot_total``,
+          ``import_source``, or imported ``follow`` / ``subscribe`` /
+          ``subscription``). Incremental non-snapshot ``like`` / ``favorite`` /
+          ``view`` deltas without platform timestamps (such as X
+          ``account_sync`` likes/bookmarks) remain live evidence.
         """
         metadata = event_metadata(event)
         source = str(metadata.get("source") or "").strip().lower()
         namespace = str(metadata.get("event_namespace") or "").strip().lower()
-        is_import_inventory = (
-            is_snapshot_event(event)
+        explicit_snapshot = (
+            metadata.get(SNAPSHOT_METADATA_KEY) is True or SNAPSHOT_TOTAL_METADATA_KEY in metadata
+        )
+        has_import_source = bool(str(metadata.get(IMPORT_SOURCE_METADATA_KEY) or "").strip())
+        has_import_provenance = (
+            explicit_snapshot
+            or has_import_source
             or source == "account_sync"
             or namespace in {"import", "source_import"}
-            or bool(str(metadata.get("import_source") or "").strip())
-            or event_type_of(event) in {"follow", "subscribe", "subscription"}
         )
-        if not is_import_inventory:
+        if not has_import_provenance:
             return False
-        quality = str(metadata.get("time_quality") or "").strip().lower()
+        quality = str(metadata.get(TIME_QUALITY_METADATA_KEY) or "").strip().lower()
         when = event_source_time(event)
-        if when is None or quality not in ("", "source"):
-            return True
-        return when > reference or when < reference - INIT_RECENT_EVIDENCE_WINDOW
+        if when is None or quality not in ("", TIME_QUALITY_SOURCE):
+            return (
+                explicit_snapshot
+                or has_import_source
+                or event_type_of(event) in CREATOR_SNAPSHOT_EVENT_TYPES
+            )
+        return (
+            when > reference + SOURCE_TIME_CLOCK_SKEW_TOLERANCE
+            or when < reference - INIT_RECENT_EVIDENCE_WINDOW
+        )
+
+    def _evidence_partition_key(
+        self,
+        event: dict[str, object],
+        *,
+        awareness_reference: datetime | None,
+        archive_historical_interests: bool,
+        import_reference: datetime | None,
+        historical_import_guard: bool,
+    ) -> int:
+        """Partition events so live/historical and grounded/ungrounded rows never mix."""
+        if archive_historical_interests and awareness_reference is not None:
+            return 0 if recent_init_evidence_time(event, awareness_reference) is not None else 2
+        if historical_import_guard and import_reference is not None:
+            if self._is_historical_import_evidence(event, import_reference):
+                return 2
+            if awareness_reference is not None:
+                return 0 if recent_init_evidence_time(event, awareness_reference) is not None else 1
+            return 0
+        if awareness_reference is not None:
+            return 0 if recent_init_evidence_time(event, awareness_reference) is not None else 1
+        return 0
+
+    def _prepare_chunk_events_for_prompt(
+        self,
+        chunk: list[dict[str, object]],
+        *,
+        is_historical_merge: bool,
+        archive_historical_interests: bool,
+        import_reference: datetime | None,
+    ) -> list[dict[str, object]]:
+        """Keep recent follow rows in live chunks from collapsing as old inventory.
+
+        First-time ``account_sync`` stamps ``snapshot=True`` on every follow in
+        the initial fetch, including creators followed days ago. Once daily
+        provenance partitioning routes genuinely old follows into historical
+        chunks, any remaining recent follows in a live chunk are genuine recent
+        actions and must not be collapsed into an "账号导入存量 ... 不是最近发生的
+        行为" inventory row inside the live prompt. Caller-owned event dicts are
+        never mutated.
+        """
+        if archive_historical_interests or is_historical_merge or import_reference is None:
+            return chunk
+        projected: list[dict[str, object]] = []
+        for event in chunk:
+            metadata = event_metadata(event)
+            if (
+                event_type_of(event) in CREATOR_SNAPSHOT_EVENT_TYPES
+                and SNAPSHOT_TOTAL_METADATA_KEY not in metadata
+                and (
+                    metadata.get(SNAPSHOT_METADATA_KEY) is True
+                    or bool(str(metadata.get(IMPORT_SOURCE_METADATA_KEY) or "").strip())
+                )
+                and not self._is_historical_import_evidence(event, import_reference)
+            ):
+                cleaned_meta = dict(metadata)
+                cleaned_meta.pop(SNAPSHOT_METADATA_KEY, None)
+                cleaned_meta.pop(IMPORT_SOURCE_METADATA_KEY, None)
+                projected.append({**event, "metadata": cleaned_meta})
+            else:
+                projected.append(event)
+        return projected
 
     def _historical_init_evidence(
         self,
@@ -396,23 +505,23 @@ class PreferenceAnalyzer:
             )
         # Init already partitions batches at this boundary. For compacted
         # retries use the original evidence, not the synthetic prompt row.
-        return not (
-            evidence and all(recent_init_evidence_time(row, reference) for row in evidence)
-        )
+        return not (evidence and all(recent_init_evidence_time(row, reference) for row in evidence))
 
     def _merges_as_historical_init(
         self,
         evidence: list[dict[str, object]],
         reference: datetime | None,
         *,
+        import_reference: datetime | None = None,
         archive_historical_interests: bool,
         historical_import_guard: bool,
     ) -> bool:
-        if reference is None:
-            return False
+        if archive_historical_interests:
+            return self._historical_init_evidence(evidence, reference)
         if historical_import_guard:
-            return self._historical_init_evidence(evidence, reference, import_guard=True)
-        return archive_historical_interests and self._historical_init_evidence(evidence, reference)
+            effective_ref = import_reference if import_reference is not None else reference
+            return self._historical_init_evidence(evidence, effective_ref, import_guard=True)
+        return False
 
     def _ground_init_awareness(
         self,
@@ -500,11 +609,25 @@ class PreferenceAnalyzer:
         awareness_notes: list[dict[str, object]] | None = None,
         active_insights: list[dict[str, object]] | None = None,
         recent_reference: datetime | None = None,
+        import_reference: datetime | None = None,
         archive_historical_interests: bool = False,
         historical_import_guard: bool = False,
     ) -> dict[str, object]:
+        is_historical_merge = self._merges_as_historical_init(
+            events,
+            recent_reference,
+            import_reference=import_reference,
+            archive_historical_interests=archive_historical_interests,
+            historical_import_guard=historical_import_guard,
+        )
+        prompt_events = self._prepare_chunk_events_for_prompt(
+            events,
+            is_historical_merge=is_historical_merge,
+            archive_historical_interests=archive_historical_interests,
+            import_reference=import_reference,
+        )
         messages = build_preference_analysis_prompt(
-            events=events,
+            events=prompt_events,
             existing_preference=existing_preference,
             awareness_notes=awareness_notes,
             active_insights=active_insights,
@@ -540,6 +663,7 @@ class PreferenceAnalyzer:
                         transient_recovery=not free_transient,
                         llm_concurrency=1 if free_transient else None,
                         recent_reference=recent_reference,
+                        import_reference=import_reference,
                         archive_historical_interests=archive_historical_interests,
                         historical_import_guard=historical_import_guard,
                     )
@@ -551,12 +675,7 @@ class PreferenceAnalyzer:
             existing_preference,
             normalized,
             now=datetime.now(),
-            historical_init=self._merges_as_historical_init(
-                events,
-                recent_reference,
-                archive_historical_interests=archive_historical_interests,
-                historical_import_guard=historical_import_guard,
-            ),
+            historical_init=is_historical_merge,
         )
         init_cognition = self._extract_init_cognition_context(
             self._ground_init_awareness(raw_preference, events, recent_reference)
@@ -565,10 +684,11 @@ class PreferenceAnalyzer:
             merged[INIT_COGNITION_CONTEXT_KEY] = init_cognition
         merged["source_platform_mix"] = self._merge_source_mix(
             existing_preference.get("source_platform_mix"),
-            self.compute_source_platform_mix(events),
+            {} if is_historical_merge else self.compute_source_platform_mix(events),
         )
-        # Preserve cognitive_style from LLM output (not modeled in PreferenceLayer)
-        raw_cs = raw_preference.get("cognitive_style")
+        # Preserve cognitive_style from LLM output (not modeled in PreferenceLayer),
+        # but never let a historical-only background batch overwrite live style.
+        raw_cs = None if is_historical_merge else raw_preference.get("cognitive_style")
         if isinstance(raw_cs, list):
             merged["cognitive_style"] = [str(s) for s in raw_cs if s]
         elif "cognitive_style" not in merged:
@@ -672,7 +792,10 @@ class PreferenceAnalyzer:
         active_insights: list[dict[str, object]] | None,
         max_chunk_size: int = 0,
         recent_reference: datetime | None = None,
+        import_reference: datetime | None = None,
+        archive_historical_interests: bool = False,
         historical_import_guard: bool = False,
+        _prompt_events_override: list[dict[str, object]] | None = None,
     ) -> list[list[dict[str, object]]]:
         """Greedily pack each automatic chunk against its exact prompt shape.
 
@@ -683,33 +806,49 @@ class PreferenceAnalyzer:
         top-level chunk within budget and leaves only an individually oversized
         event to the existing compaction recovery path.
         """
-        if recent_reference is not None:
-            recent: list[dict[str, object]] = []
-            historical: list[dict[str, object]] = []
+        if recent_reference is not None or (
+            historical_import_guard and import_reference is not None
+        ):
+            buckets: dict[int, list[dict[str, object]]] = {0: [], 1: [], 2: []}
             for event in events:
-                if historical_import_guard:
-                    is_historical = self._is_historical_import_evidence(event, recent_reference)
-                else:
-                    is_historical = recent_init_evidence_time(event, recent_reference) is None
-                (historical if is_historical else recent).append(event)
-            return [
-                chunk
-                for evidence in (recent, historical)
-                for chunk in self._plan_fitting_independent_chunks(
-                    events=evidence,
-                    awareness_notes=awareness_notes,
-                    active_insights=active_insights,
-                    max_chunk_size=max_chunk_size,
+                key = self._evidence_partition_key(
+                    event,
+                    awareness_reference=recent_reference,
+                    archive_historical_interests=archive_historical_interests,
+                    import_reference=import_reference,
+                    historical_import_guard=historical_import_guard,
                 )
-            ]
+                buckets[key].append(event)
+            planned: list[list[dict[str, object]]] = []
+            for bucket_id in (0, 1, 2):
+                evidence = buckets[bucket_id]
+                if not evidence:
+                    continue
+                prompt_override = self._prepare_chunk_events_for_prompt(
+                    evidence,
+                    is_historical_merge=(bucket_id == 2),
+                    archive_historical_interests=archive_historical_interests,
+                    import_reference=import_reference,
+                )
+                planned.extend(
+                    self._plan_fitting_independent_chunks(
+                        events=evidence,
+                        awareness_notes=awareness_notes,
+                        active_insights=active_insights,
+                        max_chunk_size=max_chunk_size,
+                        _prompt_events_override=prompt_override,
+                    )
+                )
+            return planned
+        prompt_events = _prompt_events_override if _prompt_events_override is not None else events
         chunks: list[list[dict[str, object]]] = []
         offset = 0
         while offset < len(events):
-            remaining = (
-                events[offset : offset + max_chunk_size] if max_chunk_size > 0 else events[offset:]
-            )
+            end = offset + max_chunk_size if max_chunk_size > 0 else len(events)
+            remaining = events[offset:end]
+            remaining_prompt = prompt_events[offset:end]
             chunk_size = self._largest_fitting_independent_chunk_size(
-                events=remaining,
+                events=remaining_prompt,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
             )
@@ -855,6 +994,7 @@ class PreferenceAnalyzer:
         llm_concurrency: int | None = None,
         transient_recovery: bool = True,
         recent_reference: datetime | None = None,
+        import_reference: datetime | None = None,
         archive_historical_interests: bool = False,
         historical_import_guard: bool = False,
     ) -> dict[str, object]:
@@ -864,13 +1004,17 @@ class PreferenceAnalyzer:
         chunk_size = max(1, chunk_size)
         if planned_chunks is not None:
             chunks = planned_chunks
-        elif recent_reference is not None:
+        elif recent_reference is not None or (
+            historical_import_guard and import_reference is not None
+        ):
             chunks = self._plan_fitting_independent_chunks(
                 events=events,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
                 max_chunk_size=chunk_size,
                 recent_reference=recent_reference,
+                import_reference=import_reference,
+                archive_historical_interests=archive_historical_interests,
                 historical_import_guard=historical_import_guard,
             )
         else:
@@ -893,8 +1037,26 @@ class PreferenceAnalyzer:
             *,
             original_evidence: list[dict[str, object]] | None = None,
         ) -> tuple[dict[str, object], dict[str, object], bool]:
+            evidence = original_evidence if original_evidence is not None else chunk
+            is_historical_merge = self._merges_as_historical_init(
+                evidence,
+                recent_reference,
+                import_reference=import_reference,
+                archive_historical_interests=archive_historical_interests,
+                historical_import_guard=historical_import_guard,
+            )
+            prompt_chunk = (
+                chunk
+                if original_evidence is not None
+                else self._prepare_chunk_events_for_prompt(
+                    chunk,
+                    is_historical_merge=is_historical_merge,
+                    archive_historical_interests=archive_historical_interests,
+                    import_reference=import_reference,
+                )
+            )
             messages = build_preference_analysis_prompt(
-                events=chunk,
+                events=prompt_chunk,
                 existing_preference={},
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
@@ -967,17 +1129,11 @@ class PreferenceAnalyzer:
             if response is None:  # pragma: no cover - loop always returns or raises
                 raise PreferenceAnalysisError("preference chunk returned no response")
             raw = self._parse_response(response.content, log_error=False)
-            evidence = original_evidence if original_evidence is not None else chunk
             grounded = self._ground_init_awareness(raw, evidence, recent_reference)
             return (
                 grounded,
                 await self._normalize_and_resolve(raw),
-                self._merges_as_historical_init(
-                    evidence,
-                    recent_reference,
-                    archive_historical_interests=archive_historical_interests,
-                    historical_import_guard=historical_import_guard,
-                ),
+                is_historical_merge,
             )
 
         async def _retry_single_event_without_context(
@@ -1073,8 +1229,21 @@ class PreferenceAnalyzer:
             *,
             transient_recovery: bool = True,
         ) -> list[tuple[dict[str, object], dict[str, object], bool]]:
+            is_historical_merge = self._merges_as_historical_init(
+                chunk,
+                recent_reference,
+                import_reference=import_reference,
+                archive_historical_interests=archive_historical_interests,
+                historical_import_guard=historical_import_guard,
+            )
+            prompt_chunk = self._prepare_chunk_events_for_prompt(
+                chunk,
+                is_historical_merge=is_historical_merge,
+                archive_historical_interests=archive_historical_interests,
+                import_reference=import_reference,
+            )
             messages = build_preference_analysis_prompt(
-                events=chunk,
+                events=prompt_chunk,
                 existing_preference={},
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
@@ -1243,15 +1412,28 @@ class PreferenceAnalyzer:
             merged = self.merge_preferences(
                 merged, normalized, now=datetime.now(), historical_init=historical_init
             )
-            raw_cs = raw_preference.get("cognitive_style")
-            if isinstance(raw_cs, list):
-                for item in raw_cs:
-                    if item and str(item) not in cognitive_style_union:
-                        cognitive_style_union.append(str(item))
+            if not historical_init:
+                raw_cs = raw_preference.get("cognitive_style")
+                if isinstance(raw_cs, list):
+                    for item in raw_cs:
+                        if item and str(item) not in cognitive_style_union:
+                            cognitive_style_union.append(str(item))
 
+        live_mix_events = [
+            event
+            for event in events
+            if self._evidence_partition_key(
+                event,
+                awareness_reference=recent_reference,
+                archive_historical_interests=archive_historical_interests,
+                import_reference=import_reference,
+                historical_import_guard=historical_import_guard,
+            )
+            != 2
+        ]
         merged["source_platform_mix"] = self._merge_source_mix(
             existing_preference.get("source_platform_mix"),
-            self.compute_source_platform_mix(events),
+            self.compute_source_platform_mix(live_mix_events),
         )
         if cognitive_style_union:
             merged["cognitive_style"] = cognitive_style_union
@@ -1491,10 +1673,19 @@ class PreferenceAnalyzer:
         historical_init: bool = False,
     ) -> dict[str, object]:
         """Merge and decay preference state."""
-        existing_interests = self._decay_interests(
-            existing_preference.get("interests", []),
-            now=now,
-        )
+        if historical_init:
+            # Historical background chunks must not decay existing live
+            # interests or advance their decay clocks.
+            existing_interests = [
+                self._normalize_interest(item)
+                for item in self._as_list(existing_preference.get("interests", []))
+                if isinstance(item, dict)
+            ]
+        else:
+            existing_interests = self._decay_interests(
+                existing_preference.get("interests", []),
+                now=now,
+            )
         merged_interests: dict[tuple[str, str], dict[str, object]] = {
             (str(item["name"]), str(item["category"])): item for item in existing_interests
         }
@@ -1618,35 +1809,37 @@ class PreferenceAnalyzer:
 
         style_raw = self._as_dict(default_preference["style"]).copy()
         style_raw.update(self._as_dict(existing_preference.get("style", {})))
-        new_style = self._as_dict(new_preference.get("style", {}))
-        for style_key, value in new_style.items():
-            if explicit_style is not None:
-                if style_key not in explicit_style:
+        if not historical_init:
+            new_style = self._as_dict(new_preference.get("style", {}))
+            for style_key, value in new_style.items():
+                if explicit_style is not None:
+                    if style_key not in explicit_style:
+                        continue
+                elif (
+                    isinstance(value, str)
+                    and not value.strip()
+                    and str(style_raw.get(style_key, "")).strip()
+                ):
                     continue
-            elif (
-                isinstance(value, str)
-                and not value.strip()
-                and str(style_raw.get(style_key, "")).strip()
-            ):
-                continue
-            style_raw[style_key] = value
+                style_raw[style_key] = value
 
         context_raw = self._as_dict(default_preference["context"]).copy()
         context_raw.update(self._as_dict(existing_preference.get("context", {})))
-        new_context = self._as_dict(new_preference.get("context", {}))
-        for context_key, value in new_context.items():
-            if explicit_context is not None:
-                if context_key not in explicit_context:
+        if not historical_init:
+            new_context = self._as_dict(new_preference.get("context", {}))
+            for context_key, value in new_context.items():
+                if explicit_context is not None:
+                    if context_key not in explicit_context:
+                        continue
+                elif (
+                    isinstance(value, str)
+                    and not value.strip()
+                    and str(context_raw.get(context_key, "")).strip()
+                ):
                     continue
-            elif (
-                isinstance(value, str)
-                and not value.strip()
-                and str(context_raw.get(context_key, "")).strip()
-            ):
-                continue
-            context_raw[context_key] = value
+                context_raw[context_key] = value
 
-        if explicit_openness and "exploration_openness" in new_preference:
+        if not historical_init and explicit_openness and "exploration_openness" in new_preference:
             openness_raw = new_preference["exploration_openness"]
         else:
             openness_raw = existing_preference.get("exploration_openness", 0.5)
