@@ -148,7 +148,21 @@ def event_source_time(
     ) or parse_event_timestamp(dict(event), not_after=not_after)
 
 
-_INIT_RECENT_EVIDENCE_WINDOW = timedelta(days=90)
+# Calibration (2026-12-18, commit 083d197d1 / issue #368; reused for daily
+# account_sync provenance partitioning in issue #381): 90 days separates active
+# taste signals from multi-year account inventory without erasing seasonal
+# interests. Reopen calibration if portrait decay windows or provider-side
+# recency prompts change (CLAUDE.md Pitfall #3).
+INIT_RECENT_EVIDENCE_WINDOW = timedelta(days=90)
+# Backward-compatible private alias for older imports.
+_INIT_RECENT_EVIDENCE_WINDOW = INIT_RECENT_EVIDENCE_WINDOW
+
+# Calibration (issue #381): tolerate small upstream/client clock skew (e.g.
+# Bilibili server mtime or browser timestamps slightly ahead of the local
+# machine) so freshly created follows stay live while corrupted far-future
+# timestamps fail closed as historical background. Reopen if cross-host sync
+# skew diagnostics change (CLAUDE.md Pitfall #3).
+SOURCE_TIME_CLOCK_SKEW_TOLERANCE = timedelta(minutes=10)
 
 
 def recent_init_evidence_time(event: Mapping[str, Any], reference: datetime) -> datetime | None:
@@ -165,7 +179,7 @@ def recent_init_evidence_time(event: Mapping[str, Any], reference: datetime) -> 
     ):
         return None
     when = event_source_time(event)
-    if when is None or not reference - _INIT_RECENT_EVIDENCE_WINDOW <= when <= reference:
+    if when is None or not reference - INIT_RECENT_EVIDENCE_WINDOW <= when <= reference:
         return None
     return when.astimezone(UTC)
 
