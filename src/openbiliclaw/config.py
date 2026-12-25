@@ -286,6 +286,11 @@ _REMOTE_PROVIDER_FIELDS = {
     # gpt-5-nano, openai_compatible = Groq for fast Llama drafting).
     "openai_compatible": "llm.openai_compatible.api_key",
 }
+# Providers whose api_key may stay empty. Self-hosted OpenAI-compatible servers
+# (vLLM, LM Studio, llama.cpp server, ...) often run without authentication;
+# ``openai_compatible`` already requires an explicit base_url, and
+# llm/registry.py sends a placeholder key so the OpenAI SDK can be built.
+_KEY_OPTIONAL_PROVIDERS = frozenset({"openai_compatible"})
 
 
 class ConfigError(ValueError):
@@ -905,7 +910,16 @@ def migrate_sponsored_provider_config(llm: LLMConfig, *, seed_preset: bool = Fal
             if (
                 not settings.fallback_to_user_provider
                 and instance.provider_type in _REMOTE_PROVIDER_FIELDS
-                and (not instance.api_key.strip() or not instance.model.strip())
+                and (
+                    (
+                        not instance.api_key.strip()
+                        and (
+                            instance.provider_type not in _KEY_OPTIONAL_PROVIDERS
+                            or not instance.base_url.strip()
+                        )
+                    )
+                    or not instance.model.strip()
+                )
                 and not (instance.provider_type == "openai" and instance.auth_mode == "codex_oauth")
                 and not (instance.provider_type == "gemini" and _gemini_api_key_from_env())
             ):
@@ -5549,6 +5563,7 @@ def _collect_llm_instance_routing_issues(llm: LLMConfig) -> list[ConfigIssue]:
         has_env_key = provider_type == "gemini" and bool(_gemini_api_key_from_env())
         if (
             provider_type in _REMOTE_PROVIDER_FIELDS
+            and provider_type not in _KEY_OPTIONAL_PROVIDERS
             and not str(instance.api_key or "").strip()
             and not uses_codex_oauth
             and not has_env_key
@@ -6232,6 +6247,7 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
             )
             if (
                 fallback_required_field
+                and fallback_name not in _KEY_OPTIONAL_PROVIDERS
                 and fallback_cfg is not None
                 and not fallback_cfg.api_key.strip()
                 and not fallback_has_env_key
@@ -6383,6 +6399,7 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
     if (
         user_provider_required
         and required_field
+        and provider_name not in _KEY_OPTIONAL_PROVIDERS
         and not provider_config.api_key.strip()
         and not has_env_fallback
         and not provider_uses_codex_oauth

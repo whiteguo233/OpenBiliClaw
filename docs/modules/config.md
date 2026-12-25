@@ -664,7 +664,7 @@ OpenCode Go 是 OpenCode 的订阅网关（Go / Go Plus，$10/月起），走 Op
 
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
-| `api_key` | string | `""` | 上游服务的 API Key |
+| `api_key` | string | `""` | 上游服务的 API Key；可留空——不鉴权的自建服务（vLLM / LM Studio / llama.cpp server 等）无需填写，适配器会发送占位 Key |
 | `model` | string | `""` | 上游服务的模型名（如 `llama-3.1-70b-versatile`、`Qwen/Qwen2.5-72B-Instruct-Turbo`、Azure 部署名等） |
 | `base_url` | string | `""` | **必填**。上游服务的 OpenAI 协议端点；缺失时配置校验会指向具体实例并拒绝保存 |
 | `api_flavor` | string | `""` | API 端点协议（issue #72）：`""` / `"chat_completions"` 走 `/v1/chat/completions`（默认）；`"responses"` 走 `/v1/responses`——部分第三方网关的 GPT 模型只开放这个端点 |

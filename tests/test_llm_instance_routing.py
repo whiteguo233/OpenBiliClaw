@@ -801,3 +801,48 @@ def test_supports_image_input_recognizes_opencode_go_vision_route() -> None:
 class _ModelStub:
     def __init__(self, model: str) -> None:
         self._model = model
+
+
+def test_keyless_openai_compatible_instance_is_valid_and_registered() -> None:
+    """Self-hosted OpenAI-compatible servers (vLLM, LM Studio, llama.cpp
+    server, ...) often run without authentication. A keyless instance with an
+    explicit base_url must neither be blocked at validation time nor be
+    silently dropped from the registry."""
+    config = Config(
+        llm=LLMConfig(
+            instance_routing=True,
+            instances={
+                "local": _instance(
+                    "本地",
+                    api_key="",
+                    base_url="http://127.0.0.1:8000/v1",
+                ),
+            },
+            default_chain=["local"],
+        )
+    )
+
+    blocking = [
+        issue.field for issue in _collect_config_issues(config) if issue.severity == "blocking"
+    ]
+    assert "llm.instances.local.api_key" not in blocking
+
+    registry = build_llm_registry(config)
+    provider = registry.get("local")
+    assert provider is not None
+    assert provider.base_url == "http://127.0.0.1:8000/v1"
+
+
+def test_keyless_openai_compatible_instance_still_requires_base_url() -> None:
+    config = Config(
+        llm=LLMConfig(
+            instance_routing=True,
+            instances={"local": _instance("本地", api_key="", base_url="")},
+            default_chain=["local"],
+        )
+    )
+
+    blocking = {
+        issue.field for issue in _collect_config_issues(config) if issue.severity == "blocking"
+    }
+    assert "llm.instances.local.base_url" in blocking

@@ -11684,7 +11684,7 @@ ${cardFeedbackBarHtml()}`;
       const effectiveKey = $("#llmInstanceClearApiKey")?.checked
         ? ""
         : typedKey || current.api_key || "";
-      if (enabled && !["ollama", "gemini", "siliconflow_free"].includes(providerType) && !(providerType === "openai" && authMode === "codex_oauth") && !effectiveKey) {
+      if (enabled && !["ollama", "gemini", "siliconflow_free", "openai_compatible"].includes(providerType) && !(providerType === "openai" && authMode === "codex_oauth") && !effectiveKey) {
         error.textContent = "启用的远端实例需要 API Key。";
         $("#llmInstanceApiKey")?.focus();
         return;
