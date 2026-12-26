@@ -1413,7 +1413,7 @@ class SchedulerConfig:
     peak_refill_floor: int = _DEFAULT_PEAK_REFILL_FLOOR
     discovery_cron: str = "0 */8 * * *"
     pool_target_count: int = 300
-    batch_platform_cap: int = 0
+    batch_platform_cap: int = field(default=0, kw_only=True)
     copy_ready_target_count: int = _DEFAULT_COPY_READY_TARGET_COUNT
     pool_source_shares: dict[str, int] = field(
         default_factory=lambda: dict(_DEFAULT_POOL_SOURCE_SHARES)
@@ -3630,8 +3630,8 @@ def _build_config(
                         default=None,
                         allow_none=True,
                     ),
-                    "batch_platform_cap": _normalize_scheduler_int(
-                        sched_raw.get("batch_platform_cap"), default=0, min_value=0, max_value=10
+                    "batch_platform_cap": _load_batch_platform_cap(
+                        sched_raw.get("batch_platform_cap", 0)
                     ),
                     "copy_ready_target_count": _normalize_scheduler_int(
                         sched_raw.get("copy_ready_target_count"),
@@ -5370,6 +5370,22 @@ def _normalize_auto_update_allowed_remotes(value: object) -> list[str]:
     return remotes or list(_DEFAULT_AUTO_UPDATE_ALLOWED_REMOTES)
 
 
+def _load_batch_platform_cap(value: object) -> int:
+    """Enable the experimental ranker only for a valid integer setting."""
+    try:
+        return _validate_batch_platform_cap(value)
+    except ConfigError:
+        logger.warning("Invalid scheduler.batch_platform_cap, keeping platform spread disabled")
+        return 0
+
+
+def _validate_batch_platform_cap(value: object) -> int:
+    """Reject invalid writes before scheduler normalization can silently disable the cap."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10:
+        raise ConfigError("scheduler.batch_platform_cap 必须是 0..10 之间的整数")
+    return value
+
+
 def _validate_auto_update_check_interval(value: object) -> int:
     """Reject unsafe save-time updater intervals instead of silently coercing them."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -6120,12 +6136,11 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
             )
         )
 
-    if not 0 <= config.scheduler.batch_platform_cap <= 10:
+    try:
+        _validate_batch_platform_cap(config.scheduler.batch_platform_cap)
+    except ConfigError as exc:
         issues.append(
-            ConfigIssue(
-                field="scheduler.batch_platform_cap",
-                message="每十条推荐的同平台软上限必须在 0..10 之间。",
-            )
+            ConfigIssue(field="scheduler.batch_platform_cap", message=str(exc), severity="blocking")
         )
 
     if not (_MIN_POOL_TARGET_COUNT <= config.scheduler.pool_target_count <= _MAX_POOL_TARGET_COUNT):
@@ -7169,6 +7184,7 @@ def save_config(
         raise ConfigError(f"{first_issue.field}: {first_issue.message}")
 
     _validate_auto_update_check_interval(config.scheduler.auto_update_check_interval_hours)
+    _validate_batch_platform_cap(config.scheduler.batch_platform_cap)
     for field_name, allow_none in (
         ("source_incremental_hours", False),
         ("xhs_incremental_hours", True),

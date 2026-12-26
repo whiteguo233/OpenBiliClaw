@@ -253,12 +253,35 @@ class TestConfigDefaults:
         assert config_module._normalize_llm_timeout(raw) == expected
 
     def test_batch_platform_cap_round_trip(self, tmp_path: Path) -> None:
-        config = Config()
+        path = tmp_path / "config.toml"
+        path.write_text("[scheduler]\ncopy_ready_target_count = 47\n", encoding="utf-8")
+        config = load_config(path, consult_environment=False)
         assert config.scheduler.batch_platform_cap == 0
         config.scheduler.batch_platform_cap = 3
-        path = tmp_path / "config.toml"
         save_config(config, path)
-        assert load_config(path).scheduler.batch_platform_cap == 3
+        reloaded = load_config(path, consult_environment=False)
+        assert reloaded.scheduler.batch_platform_cap == 3
+        assert reloaded.scheduler.copy_ready_target_count == 47
+
+    @pytest.mark.parametrize("invalid", ["true", "3.9", '"3"', "-1", "11"])
+    def test_malformed_platform_cap_stays_disabled(self, tmp_path: Path, invalid: str) -> None:
+        path = tmp_path / "config.toml"
+        path.write_text(f"[scheduler]\nbatch_platform_cap = {invalid}\n", encoding="utf-8")
+        assert load_config(path, consult_environment=False).scheduler.batch_platform_cap == 0
+
+    def test_batch_platform_cap_preserves_scheduler_positional_arguments(self) -> None:
+        scheduler = SchedulerConfig(
+            True, False, 90, 100, 3600, 0.0, "warn", 0.1, "off", "", 480, 0, "0 */8 * * *", 300, 47
+        )
+        assert scheduler.copy_ready_target_count == 47
+        assert scheduler.batch_platform_cap == 0
+
+    def test_save_config_rejects_invalid_batch_platform_cap(self, tmp_path: Path) -> None:
+        path = tmp_path / "config.toml"
+        config = Config(scheduler=SchedulerConfig(batch_platform_cap=11))
+        with pytest.raises(ConfigError, match="scheduler.batch_platform_cap"):
+            save_config(config, path)
+        assert not path.exists()
 
     def test_saved_sync_defaults_off_and_round_trips(self, tmp_path: Path) -> None:
         config = Config()

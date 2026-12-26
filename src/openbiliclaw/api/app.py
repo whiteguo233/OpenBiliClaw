@@ -22692,7 +22692,7 @@ def create_app(
                 extension_disconnect_grace_seconds=cfg.scheduler.extension_disconnect_grace_seconds,
                 discovery_cron=cfg.scheduler.discovery_cron,
                 pool_target_count=cfg.scheduler.pool_target_count,
-                batch_platform_cap=cfg.scheduler.batch_platform_cap,
+                batch_platform_cap=getattr(cfg.scheduler, "batch_platform_cap", 0),
                 copy_ready_target_count=cfg.scheduler.copy_ready_target_count,
                 pool_source_shares=_normalized_config_pool_source_shares(
                     cfg.scheduler.pool_source_shares
@@ -24704,6 +24704,7 @@ def create_app(
             _normalize_scheduler_int,
             _normalize_source_incremental_hours,
             _validate_auto_update_check_interval,
+            _validate_batch_platform_cap,
             build_jev_evaluation_config,
             decision_routes_enabled,
             load_config,
@@ -26224,7 +26225,6 @@ def create_app(
                     _MIN_EVAL_MIN_BATCH_SIZE,
                     _MAX_EVAL_MIN_BATCH_SIZE,
                 ),
-                "batch_platform_cap": (0, 0, 10),
                 "copy_ready_target_count": (
                     _DEFAULT_COPY_READY_TARGET_COUNT,
                     _MIN_COPY_READY_TARGET_COUNT,
@@ -26328,6 +26328,13 @@ def create_app(
                             key,
                             _normalize_extension_disconnect_grace(sdata[key]),
                         )
+                    elif key == "batch_platform_cap":
+                        try:
+                            cfg.scheduler.batch_platform_cap = _validate_batch_platform_cap(
+                                sdata[key]
+                            )
+                        except ConfigError as exc:
+                            raise HTTPException(status_code=400, detail=str(exc)) from exc
                     elif key == "auto_update_check_interval_hours":
                         try:
                             interval = _validate_auto_update_check_interval(sdata[key])

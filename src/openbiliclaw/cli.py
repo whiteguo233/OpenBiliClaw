@@ -1074,6 +1074,7 @@ def _build_recommendation_engine() -> Any:
         embedding_service=embedding_service,
         xhs_self_info_provider=_xhs_self_info_provider,
         content_evaluator=content_evaluator,
+        batch_platform_cap=getattr(cfg.scheduler, "batch_platform_cap", 0),
         copy_ready_target_count=effective_copy_target,
         pool_available_target_count=max(
             0,

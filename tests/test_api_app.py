@@ -625,6 +625,7 @@ async def test_copy_ready_target_clamps_and_rebinds_provider_on_rebuild(tmp_path
     initial.llm.ollama.model = "llama3"
     initial.scheduler.pool_target_count = 10
     initial.scheduler.copy_ready_target_count = 25
+    initial.scheduler.batch_platform_cap = 3
     initial.soul.preference_prompt_view = "compact-v1"
     initial.soul.awareness_prompt_view = "legacy"
     initial.soul.insight_prompt_view = "compact-v1"
@@ -647,6 +648,7 @@ async def test_copy_ready_target_clamps_and_rebinds_provider_on_rebuild(tmp_path
     assert old_soul_engine._awareness_prompt_view == "legacy"
     assert old_soul_engine._insight_prompt_view == "compact-v1"
     assert old_engine.copy_ready_target_count == 10
+    assert old_engine.batch_platform_cap == 3
     assert old_engine.pool_available_target_count == 10
     assert getattr(old_provider, "__self__", None) is old_engine
     assert old_provider() == 4
@@ -672,6 +674,7 @@ async def test_copy_ready_target_clamps_and_rebinds_provider_on_rebuild(tmp_path
     assert new_soul_engine._insight_prompt_view == "legacy"
     assert new_coordinator is not old_coordinator
     assert new_engine.copy_ready_target_count == 2
+    assert new_engine.batch_platform_cap == 0
     assert new_engine.pool_available_target_count == 2
     assert getattr(new_provider, "__self__", None) is new_engine
     assert new_provider() == 2
@@ -16352,6 +16355,43 @@ class TestEmbeddingAndCompatProviderE2E:
         assert response.status_code == 400
         expected = 24 if field == "source_incremental_hours" else None
         assert getattr(cfg.scheduler, field) == expected
+
+    def test_batch_platform_cap_rejects_invalid_updates_without_writing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig
+
+        cfg = Config(llm=LLMConfig(openai=LLMProviderConfig(api_key="sk-openai")))
+        cfg.scheduler.batch_platform_cap = 3
+        client = self._make_client(monkeypatch, tmp_path, cfg)
+        path = tmp_path / "config.toml"
+        saved = path.read_bytes()
+        for invalid in (-1, 11, True, False, 3.0, 3.9, "3", "bad", None, [], {}):
+            response = client.put(
+                "/api/config", json={"scheduler": {"batch_platform_cap": invalid}}
+            )
+            assert response.status_code == 400, invalid
+            assert "scheduler.batch_platform_cap" in response.json()["detail"]
+            assert cfg.scheduler.batch_platform_cap == 3
+            assert path.read_bytes() == saved
+
+    def test_batch_platform_cap_accepts_bounds_and_preserves_omitted_updates(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig
+
+        cfg = Config(llm=LLMConfig(openai=LLMProviderConfig(api_key="sk-openai")))
+        client = self._make_client(monkeypatch, tmp_path, cfg)
+        assert client.get("/api/config").json()["scheduler"]["batch_platform_cap"] == 0
+        for update, expected in [
+            ({"batch_platform_cap": 10}, 10),
+            ({"copy_ready_target_count": 47}, 10),
+            ({"batch_platform_cap": 0}, 0),
+        ]:
+            response = client.put("/api/config", json={"scheduler": update})
+            assert response.status_code == 202
+            assert response.json()["config"]["scheduler"]["batch_platform_cap"] == expected
+            assert cfg.scheduler.batch_platform_cap == expected
 
     def test_copy_ready_target_round_trips_through_config_api(self, monkeypatch, tmp_path) -> None:
         from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig

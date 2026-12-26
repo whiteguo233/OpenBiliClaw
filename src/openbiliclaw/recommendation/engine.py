@@ -466,11 +466,6 @@ class PersonalTopic:
     recommendations: list[Recommendation] = field(default_factory=list)
 
 
-# Initial opt-in heuristic: only trade up to five points on a 0–100
-# relevance scale for source variety. No model-specific calibration yet.
-_PLATFORM_OVERFLOW_PENALTY = 0.05
-
-
 class RecommendationEngine:
     """Produces warm, personalized recommendations.
 
@@ -512,6 +507,7 @@ class RecommendationEngine:
         self._llm = llm
         self._content_evaluator = content_evaluator
         self._database = database
+        self.batch_platform_cap = batch_platform_cap
         self._curator = curator
         self._embedding_service = embedding_service
         self._visual_profile_enabled = bool(visual_profile_enabled)
@@ -553,7 +549,6 @@ class RecommendationEngine:
         # candidate-pool target; the engine enforces that ready-copy high
         # watermark together with the eligible public-availability gap and
         # never deletes already-generated copy.
-        self.batch_platform_cap = batch_platform_cap
         self.copy_ready_target_count = max(0, int(copy_ready_target_count or 0))
         # The public pool target is independent from the unrestricted
         # ``copy_ready`` watermark: per-topic display caps can leave public
@@ -4857,6 +4852,7 @@ class RecommendationEngine:
         mmr_alpha: float = 0.5,
         mmr_beta: float = 0.5,
         relevance_bonus: dict[str, float] | None = None,
+        batch_platform_cap: int = 0,
     ) -> list[DiscoveredContent]:
         """Run CPU-heavy ranking in a worker thread to preserve responsiveness."""
         result, _, _ = await cls._select_diversified_batch_with_timing_async(
@@ -4868,6 +4864,7 @@ class RecommendationEngine:
             mmr_alpha=mmr_alpha,
             mmr_beta=mmr_beta,
             relevance_bonus=relevance_bonus,
+            batch_platform_cap=batch_platform_cap,
         )
         return result
 
@@ -4951,10 +4948,56 @@ class RecommendationEngine:
         if limit <= 1 or len(ranked) <= 1:
             return ranked[:limit]
 
-        # A setting of 3 means three places per ten cards, rounded up.
-        platform_cap = (limit * batch_platform_cap + 9) // 10
-        if platform_cap and len({cls._platform_token(item) for item in ranked}) == 1:
-            platform_cap = 0
+        pair_cache: dict[tuple[str, str], float] = {}
+
+        def spread(batch: list[DiscoveredContent]) -> list[DiscoveredContent]:
+            if not batch_platform_cap or len(batch) < 2:
+                return batch
+            if len({cls._platform_token(item) for item in ranked}) < 2:
+                return batch
+
+            from openbiliclaw.recommendation.platform_spread import (
+                SpreadCandidate,
+                spread_platforms,
+            )
+
+            guarded = cls._normalize_amplification_guard(amplification_guard)
+
+            def describe(item: DiscoveredContent) -> SpreadCandidate:
+                topic = cls._broad_topic_token(item)
+                style = cls._style_token(item)
+                buckets = {("style", style, cls._style_cap(limit))}
+                if topic:
+                    buckets.add(("broad", topic, cls._broad_topic_cap(limit)))
+                for token in cls._diversity_tokens(item):
+                    buckets.add(("topic", token, cls._topic_cap(limit)))
+                if guarded:
+                    for key in cls._candidate_amplification_keys(item) & guarded:
+                        buckets.add(("guard", key, cls._amplification_cap(limit)))
+                score = (
+                    score_override.get(item.scoring_key, 0.0)
+                    if score_override
+                    else item.relevance_score
+                )
+                score += effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
+                return SpreadCandidate(
+                    item=item,
+                    platform=cls._platform_token(item),
+                    topic=topic,
+                    score=score,
+                    accessible=cls._accessible_style_priority(item) > 0,
+                    buckets=frozenset(buckets),
+                )
+
+            return spread_platforms(
+                batch,
+                ranked,
+                cap=(limit * batch_platform_cap + 9) // 10,
+                relevance_weight=effective_bonus_scale if score_override else 1.0,
+                describe=describe,
+                embeddings=embeddings,
+                similarities=pair_cache,
+            )
 
         # MMR path (v0.3.44+): when embeddings are available, replace the
         # simple relevance-ordered greedy selection with Maximum Marginal
@@ -4965,7 +5008,7 @@ class RecommendationEngine:
         # rows tagged "人工智能" / "AI 趋势" / "AI 应用" that are
         # semantically the same content tier).
         if embeddings:
-            return cls._select_with_mmr(
+            batch = cls._select_with_mmr(
                 ranked,
                 limit=limit,
                 score_override=score_override,
@@ -4974,9 +5017,10 @@ class RecommendationEngine:
                 alpha=mmr_alpha,
                 beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
-                platform_cap=platform_cap,
                 bonus_scale=effective_bonus_scale,
+                pair_similarity=pair_cache,
             )
+            return spread(batch)
 
         def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
             items = cls._ensure_accessible_entry(
@@ -4985,7 +5029,7 @@ class RecommendationEngine:
                 limit=limit,
                 score_override=score_override,
             )
-            return cls._interleave_by_topic(items[:limit], spread_platforms=bool(platform_cap))
+            return spread(cls._interleave_by_topic(items[:limit]))
 
         per_topic_cap = cls._topic_cap(limit)
         soft_topic_cap = cls._soft_topic_cap(limit)
@@ -5018,27 +5062,6 @@ class RecommendationEngine:
         def _track_amplification(item: DiscoveredContent) -> None:
             for key in cls._candidate_amplification_keys(item) & guard:
                 amplification_counts[key] = amplification_counts.get(key, 0) + 1
-
-        if platform_cap:
-            # Preserve tier precedence and the initial tie order. Only the
-            # leading entries of each platform receive full priority.
-            counts: Counter[str] = Counter()
-
-            def platform_key(item: DiscoveredContent) -> tuple[int, float]:
-                platform = cls._platform_token(item)
-                counts[platform] += 1
-                if score_override:
-                    tier = 0
-                    score = score_override.get(item.scoring_key, 0.0)
-                    score += effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
-                else:
-                    tier = 0 if item.candidate_tier == "primary" else 1
-                    score = item.relevance_score + bonus.get(item.scoring_key, 0.0)
-                if counts[platform] > platform_cap:
-                    score -= _PLATFORM_OVERFLOW_PENALTY
-                return tier, -score
-
-            ranked = sorted(ranked, key=platform_key)
 
         for item in ranked:
             tokens = cls._diversity_tokens(item)
@@ -5173,7 +5196,7 @@ class RecommendationEngine:
         beta: float,
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
-        platform_cap: int = 0,
+        pair_similarity: dict[tuple[str, str], float] | None = None,
     ) -> list[DiscoveredContent]:
         """Greedy Maximum Marginal Relevance pick with existing string caps.
 
@@ -5205,11 +5228,7 @@ class RecommendationEngine:
             bt = cls._broad_topic_token(item)
             return bool(bt) and broad_topic_counts.get(bt, 0) >= broad_cap
 
-        platform_counts: Counter[str] = Counter()
-
         def _track(item: DiscoveredContent) -> None:
-            if platform_cap:
-                platform_counts[cls._platform_token(item)] += 1
             for token in cls._diversity_tokens(item):
                 topic_counts[token] = topic_counts.get(token, 0) + 1
             bt = cls._broad_topic_token(item)
@@ -5251,7 +5270,8 @@ class RecommendationEngine:
         # Same vectors and cosine implementation throughout this selection.
         # Cache exact pair results locally; never share scores across batches.
         # Caps, relevance weights, tie order and fallback passes stay intact.
-        pair_similarity: dict[tuple[str, str], float] = {}
+        if pair_similarity is None:
+            pair_similarity = {}
 
         def _max_cos_to_picked(
             cand: DiscoveredContent,
@@ -5286,8 +5306,6 @@ class RecommendationEngine:
             best_score = -1e9
             for idx, cand in enumerate(remaining):
                 rel = _relevance(cand)
-                if platform_cap and platform_counts[cls._platform_token(cand)] >= platform_cap:
-                    rel -= _PLATFORM_OVERFLOW_PENALTY
                 penalty = _max_cos_to_picked(cand, selected)
                 mmr = alpha * rel - beta * penalty
                 if mmr > best_score:
@@ -5355,7 +5373,7 @@ class RecommendationEngine:
             limit=limit,
             score_override=score_override,
         )
-        return cls._interleave_by_topic(finalized[:limit], spread_platforms=bool(platform_cap))
+        return cls._interleave_by_topic(finalized[:limit])
 
     @classmethod
     def _ensure_accessible_entry(
@@ -5527,8 +5545,6 @@ class RecommendationEngine:
     def _interleave_by_topic(
         cls,
         items: list[DiscoveredContent],
-        *,
-        spread_platforms: bool = False,
     ) -> list[DiscoveredContent]:
         """Reorder items so same-topic content is maximally spread apart.
 
@@ -5547,38 +5563,6 @@ class RecommendationEngine:
                 if bucket:
                     result.append(bucket.pop(0))
             buckets = [b for b in buckets if b]
-        if spread_platforms:
-            # Only move cards already selected. Protect the topic boundaries
-            # at the insertion point and where the card was removed.
-            def same_topic(a: DiscoveredContent, b: DiscoveredContent) -> bool:
-                topic = cls._broad_topic_token(a)
-                return bool(topic) and topic == cls._broad_topic_token(b)
-
-            remaining = Counter(cls._platform_token(item) for item in result)
-            for i in range(1, len(result) - 1):
-                previous = cls._platform_token(result[i - 1])
-                remaining[previous] -= 1
-                if cls._platform_token(result[i]) != previous:
-                    continue
-                # Prefer the most numerous alternative to avoid stranding a
-                # run of one source at the tail. Ranking breaks equal counts.
-                best = i
-                for j in range(i + 1, len(result)):
-                    item = result[j]
-                    platform = cls._platform_token(item)
-                    if platform == previous:
-                        continue
-                    if same_topic(result[i - 1], item) or same_topic(item, result[i]):
-                        continue
-                    if j + 1 < len(result) and same_topic(result[j - 1], result[j + 1]):
-                        continue
-                    if (
-                        best == i
-                        or remaining[platform] > remaining[cls._platform_token(result[best])]
-                    ):
-                        best = j
-                if best != i:
-                    result.insert(i, result.pop(best))
         return result
 
     @staticmethod

@@ -2,7 +2,9 @@
 
 ## 推荐批次的平台分散（待发布）
 
-构建推荐引擎时传入 `scheduler.batch_platform_cap`。旧配置缺省为 0，沿用原排序。
+| 功能 | 接口与行为 |
+| --- | --- |
+| 经典推荐批次 | `RuntimeContext.rebuild_from_config()` 在启动和热重载时将 `scheduler.batch_platform_cap` 传入 `RecommendationEngine`。CLI 和 OpenClaw 构建引擎时读取同一字段，旧配置缺省为 0。 |
 
 ## 搜索任务恢复及费用准入（待发布）
 

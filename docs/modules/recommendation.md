@@ -2,7 +2,13 @@
 
 ## 推荐批次的平台分散（待发布）
 
-经典推荐批次可通过 `scheduler.batch_platform_cap` 开启平台分散。超过软上限时，普通排序和 MMR 将相关度下调 0.05。选出卡片后，在不增加相邻同主题冲突的条件下尝试交错平台。单平台候选沿用原排序，不因配额丢弃卡片。
+目标是减少一批卡片里的平台集中和连排，同时限制为此付出的相关度损失。经典推荐在普通排序或 [MMR](https://www.cs.cmu.edu/afs/cs/Web/People/jgc/publication/MMR_DiversityBased_Reranking_SIGIR_1998.pdf) 完成选片、补位与主题交错后，才按实际入选结果计算平台数。参考[带多样性约束的推荐优化](https://ijcai.org/proceedings/2015/248)，这里采用保守的局部交换。平台由 `source_platform` 决定，与发现策略 `source_strategy` 和补池份额分开。
+
+1. 设软上限 `C = ceil(limit × batch_platform_cap / 10)`。只从超额平台换出，向尚有余量的平台换入。每次交换将各平台超额之和 `Σ max(0, count − C)` 减一。优先尝试综合分损失小的交换，固定首卡和批次大小，保留原始打分和用户记录。若没有合格的替代项，允许超额。
+2. 仅交换同一候选层级的卡片。原始相关度最多损失 0.05，含加成的排序分最多损失 `0.05 × 相关度权重`（普通分为 0.05，默认 Curator 为 0.015）。这个容差沿用 #385 的实验假设，仍需用反馈校准。保留轻量入口，不扩大主题、风格和新兴趣保护的超限。若有向量，替换不能丢掉原卡的向量信息，也不能提高对其余卡片的最大正余弦相似度。
+3. 同层近分卡片可前移，前提是同平台相邻数严格下降，移动处没有新增相同大主题相邻。最终同平台相邻数或相邻卡片最高正余弦相似度高于原批次时，返回原批次。算法只搜索局部可行解，不保证达成全部配额。
+
+用 `python -m pytest -q tests/test_platform_spread.py` 回放合成样例。四个平台各有十张近分同风格卡片，设上限为 3 时，普通和 MMR 均选出 3、3、3、1 张。若两平台原始相关度分别为 0.92 和 0.80，保留十张 0.92 的卡片。
 
 ## 审计稳定性修复（2026-12，待发布）
 
@@ -83,6 +89,7 @@ HTTPS URL。
 | PC Web 自动续页滚动稳定 | ✅ | 平台 Tab 即使在用户用滚轮 / 触控板浏览到列表底部后仍持有键盘焦点，续页完成重绘 Tab 库存徽标时也只恢复焦点、不把离屏 Tab 滚回视口；推荐卡增量追加、当前 `scrollY` 与键盘可达性同时保留。 |
 | Web 空失败态恢复 | ✅ | 移动与桌面 Web 会把推荐/库存读取失败与真实空结果分开：瞬时超时进入 1/2/4/8 秒、最多四次的单飞恢复；成功空数组终止推荐重试；`refresh.pool_updated` 只在当前列表仍为空且上次推荐读取失败时触发条件恢复，已有或追加卡片不会被覆盖。库存状态可由含 `pool_available_count` 的实时快照独立恢复，不再把未知状态渲染成零库存。 |
 | M122 来源优先补齐 | ✅ | 推荐选片时会先补齐不同 `source`，再限制重复 `style`，避免 `explore` 把 `search/trending` 挤出同一批结果 |
+| 经典批次平台分散（#385） | ✅ | 默认关闭。混合平台批次可在补位后按软上限做近分替换，交错时保留首卡与主题边界。 |
 | 平台定向推荐（PC Web） | ✅ | `serve / reshuffle / append`（含 `*_with_result`）新增默认空的 keyword-only `source_platform`。非空时只装载该 canonical 平台的候选、跳过跨平台保底补位，其余 curator 打分、amplification guard、embedding/MMR、topic/style/broad-topic 多样性、视觉加成、持久化与 shown 提交全部复用既有实现——平台作用域只缩小候选集合，绝不是"先生成混合批次再过滤结果"。返回前经 `_enforce_platform_scope()` 校验，发现跨平台行记 ERROR 并丢弃，不让泄漏进响应。省略该参数时调用形状与行为与引入前完全一致（对签名不确定的兼容对象也只在真的带平台时才传新关键字）。**仅 PC Web 有该交互**：移动 Web、扩展 popup / side panel 与 CLI 没有平台 Tab，继续走不带平台的兼容路径，行为不变 |
 | 平台库存徽标（PC Web） | ✅ | `GET /api/recommendations/platform-availability` 返回 `{total_available, by_platform}`，来自 storage 的单次隔离快照，`total_available == sum(by_platform)` 恒成立，且与平台定向选片同一 servability 口径。读取失败返回可诊断 5xx，前端保留上一次成功快照，绝不把失败当成全零 |
 | 恢复标签页读取合并 | ✅ | `GET /api/recommendations` 使用最长 1 秒的进程内快照与 `asyncio.Lock` single-flight，把浏览器恢复几十个旧标签页时的同形昂贵历史读取合并为一次；桌面 Web 本地已有卡片时恢复水合直接跳过该 GET，仅同步 runtime / 库存，避免首屏补池副作用；空列表和明确刷新仍走读取。返回前逐行复核 temporal v2 三态，并把快照 deadline 截短到最早一条内容的 deadline 或 `next_review_at`。deadline 先锚定 monotonic clock、再读取 wall clock，两个时钟采样之间的调度延迟只会缩短缓存而不会越过 hold/expiry 边界；返回值 deep-copy，reshuffle / append / feedback 会立即失效快照。逐卡 `/api/saved/{list_kind}/status` 采用同窗口有界短缓存，并在 save/remove 时按 item 失效，不改变交互一致性。 |
@@ -160,6 +167,8 @@ HTTPS URL。
 cover bonus 仍由前者单独控制。
 
 ## 公开 API
+
+`RecommendationEngine(..., batch_platform_cap=0)` 接受每十张卡片的同平台软上限，配置入口为 [scheduler.batch_platform_cap](config.md#推荐批次的平台分散待发布)。零值和单平台候选沿用旧选择器。此选项仅影响经典推荐的新批次，Director、历史展示、反馈键、`serve` / `reshuffle` / `append` 的参数与返回结构均保持原样。
 
 ### 自定义网站归属
 

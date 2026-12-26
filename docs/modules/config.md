@@ -2,7 +2,7 @@
 
 ## 推荐批次的平台分散（待发布）
 
-[scheduler] 下的 `batch_platform_cap` 接受 0–10 的整数。默认 0 保持原排序。设为 3 时，每 10 张同平台约 3 张，按批量向上取整。恢复为 0 可关闭。
+在 `[scheduler]` 下设置 `batch_platform_cap = 3`，每 10 张推荐里同一平台的软上限为 3 张，按请求数量向上取整。请求 5 张时上限为 2 张，候选分差较大时仍可超出。旧配置无需迁移，默认 0 保持原排序。手写 TOML 中字段类型或范围无效时，加载会记录警告并按 0 处理。API 和保存操作会拒绝无效值。
 
 ## 每日预算账本故障语义（待发布）
 
@@ -1426,6 +1426,7 @@ TOML 与显式环境变量覆盖在构造 `SchedulerConfig` 前统一归一为�
 | `extension_disconnect_grace_seconds` | int | `90` | 插件最后一个 `runtime-stream` 连接断开后的宽限秒数；小于等于 0 或无法解析时回退到 `90` |
 | `discovery_cron` | string | `"0 */8 * * *"` | 兼容旧配置的保留字段；当前 runtime 不消费这个 cron，发现补池由轮询、候选池缺口、行为阈值和下方策略间隔驱动。插件与桌面 Web 设置页均不再暴露该字段，只能通过手改 `config.toml` 保留 |
 | `pool_target_count` | int | `300` | 前端真实可换候选目标；允许范围 `1..600`。`count_pool_candidates()`（含预生成 / 分类 / 可打开 / 最近看过过滤 / topic window）达到目标时 refresh（含 `force_refresh`）返回 `pool_at_cap` 不再 discover；后台定时 refresh 采用约 90% 的低水位，略低于目标时不立即跑 discovery，等库存真正低于水位再补货。raw 素材库存由独立 raw ceiling `max(pool_target_count * 2, pool_target_count + 120)` 控制，不再被压成与可换目标相同 |
+| `batch_platform_cap` | int | `0` | 经典推荐每 10 张卡片的同平台软上限，取值 `0..10`。`0` 关闭平台分散。`save_config()` 拒绝非整数和越界值。 |
 | `account_sync_interval_hours` | int | `6` | 账户侧长期信号同步间隔；运行时会低频拉取 history / favorites / following |
 | `source_incremental_enabled` | bool | `false` | 八源扩展账号周期回拉的显式总开关。默认关闭，避免需要前台任务页的平台定期切换标签页并抢走焦点；旧配置未包含该字段时同样按关闭处理。只影响 runtime 自动入队，不影响手动初始化、手动 `fetch-*` 或正常 discovery |
 | `source_incremental_hours` | int | `24` | `source_incremental_enabled=true` 后使用的全局周期（小时），范围 `0..168`；`0` 仍会关闭八源周期回拉。它复用浏览器登录态，不是无浏览器后台同步 |
