@@ -1063,7 +1063,8 @@ class AgentLoop:
     def _truncate_result(self, content: str) -> tuple[str, bool]:
         if len(content) <= self._tool_result_max_chars:
             return content, False
-        return content[: self._tool_result_max_chars] + "…（结果已截断）", True
+        marker = "…（结果已截断）"
+        return content[: self._tool_result_max_chars - len(marker)] + marker, True
 
 
 def _summarize_tool_call(name: str, arguments: dict[str, Any], *, max_chars: int = 120) -> str:

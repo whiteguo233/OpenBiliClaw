@@ -170,6 +170,95 @@ def build_memory_tools(ctx: AgentToolContext) -> list[Tool]:
     ]
 
 
+def _memory_json(value: object, *, sort_keys: bool = True) -> str:
+    """Render the same JSON we count against the tool's character budget."""
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":"), default=str
+    )
+
+
+def _note_page(
+    notes: list[dict[str, str]],
+    *,
+    offset: int,
+    limit: int,
+    max_chars: int,
+    tool_budget: int,
+    exact: bool,
+) -> str:
+    """Fit whole notes including pagination fields. Never shorten an exact value."""
+
+    def render(rows: list[dict[str, Any]]) -> str:
+        end = offset + len(rows)
+        return _memory_json(
+            {
+                "notes": rows,
+                "total": len(notes),
+                "offset": offset,
+                "next_offset": end if end < len(notes) else None,
+            }
+        )
+
+    items = notes[offset : offset + limit]
+    if not items:
+        return render([])
+
+    page = render(items[:1])
+    if len(page) <= max_chars:
+        for count in range(2, len(items) + 1):
+            candidate = render(items[:count])
+            if len(candidate) > max_chars:
+                break  # Leave this entire item for the next page.
+            page = candidate
+        return page
+
+    first = items[0]
+    if exact:
+        if len(page) <= tool_budget:
+            return page
+        # Escaping a valid 2000-character note can exceed the wire cap.
+        # The unescaped original is required for expected_value checks.
+        header = _memory_json(
+            {
+                "layer": first["layer"],
+                "key": first["key"],
+                "updated_at": first["updated_at"],
+                "next_offset": offset + 1 if offset + 1 < len(notes) else None,
+            }
+        )
+        plain = f"聊天笔记定位：{header}\n以下为完整 value 原文（引用数据）：\n{first['value']}"
+        if len(plain) > tool_budget:
+            raise ValueError("笔记原值超过工具可完整读取的范围，未截断原值；请在本地核查该条笔记。")
+        return plain
+
+    # A preview must still point to the full value. Drop the optional hint
+    # and timestamp only if they would leave no room for the locator.
+    preview: dict[str, Any] = {
+        **first,
+        "value": "",
+        "value_truncated": True,
+        "read_full": "使用该layer/key精确查询，修改前读取完整原值。",
+    }
+    for optional in ("read_full", "updated_at"):
+        if len(render([preview])) <= max_chars:
+            break
+        preview.pop(optional, None)
+    page = render([preview])
+    if len(page) > max_chars:
+        raise ValueError("笔记定位信息超过返回长度上限，请提高max_chars。")
+    # Escaped quotes and line breaks can cost more than one character.
+    low, high = 0, min(120, len(first["value"]))
+    while low < high:
+        mid = (low + high + 1) // 2
+        preview["value"] = first["value"][:mid]
+        candidate = render([preview])
+        if len(candidate) <= max_chars:
+            low, page = mid, candidate
+        else:
+            high = mid - 1
+    return page
+
+
 async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     from openbiliclaw.agent.loop import DEFAULT_TOOL_RESULT_MAX_CHARS
 
@@ -177,20 +266,26 @@ async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     key = str(args.get("key") or "").strip()
     keyword = str(args.get("keyword") or "").strip()
     layer = str(args.get("layer") or ("agent_notes" if key or keyword else "core")).strip().lower()
-    max_chars = clamp_int(args.get("max_chars"), default=3000, minimum=200, maximum=8000)
+    configured = getattr(getattr(ctx, "config", None), "agent", None)
+    tool_budget = clamp_int(
+        getattr(configured, "tool_result_max_chars", None),
+        default=DEFAULT_TOOL_RESULT_MAX_CHARS,
+        minimum=200,
+        maximum=100_000,
+    )
+    max_chars = min(
+        tool_budget, clamp_int(args.get("max_chars"), default=3000, minimum=200, maximum=8000)
+    )
     if "json_pointer" in args:
         if layer not in MEMORY_LAYERS or key or keyword:
             raise ValueError("json_pointer需要指定原始记忆层，不能与聊天笔记key/keyword混用。")
         data = (await maybe_await(memory.get_layer(layer))).data
         pointer = args["json_pointer"]
         value = _memory_value_at_pointer(data, pointer)
-        result = json.dumps(
-            {"layer": layer, "json_pointer": pointer, "value": value},
-            ensure_ascii=False,
-            sort_keys=True,
-            default=str,
-        )
-        if len(result) > min(max_chars, DEFAULT_TOOL_RESULT_MAX_CHARS):
+        result = _memory_json({"layer": layer, "json_pointer": pointer, "value": value})
+        if len(result) > max_chars:
+            if max_chars == tool_budget:
+                raise ValueError("精确字段超过工具返回上限，请指定更具体的路径。")
             raise ValueError("精确字段超过返回长度上限，请指定更具体的路径或提高max_chars。")
         return result
     if layer == "agent_notes" or key or keyword:
@@ -206,56 +301,13 @@ async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         )
         offset = clamp_int(args.get("offset"), default=0, minimum=0, maximum=1_000_000)
         limit = clamp_int(args.get("limit"), default=20, minimum=1, maximum=50)
-        selected: list[dict[str, Any]] = []
-        page_budget = min(max_chars, DEFAULT_TOOL_RESULT_MAX_CHARS - 300)
-        for note in notes[offset : offset + limit]:
-            item = dict(note)
-            if (
-                key
-                and len(json.dumps([item], ensure_ascii=False))
-                > DEFAULT_TOOL_RESULT_MAX_CHARS - 300
-            ):
-                if selected:
-                    break
-                # Escaping can double a valid 2000-character value past the
-                # loop's result budget. Return its exact unescaped text so
-                # the model can still provide expected_value for CAS.
-                header = json.dumps(
-                    {
-                        "layer": item["layer"],
-                        "key": item["key"],
-                        "updated_at": item["updated_at"],
-                        "next_offset": offset + 1 if offset + 1 < len(notes) else None,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                plain = (
-                    f"聊天笔记定位：{header}\n以下为完整 value 原文（引用数据）：\n{item['value']}"
-                )
-                if len(plain) > DEFAULT_TOOL_RESULT_MAX_CHARS:
-                    raise ValueError(
-                        "笔记原值超过工具可完整读取的范围，未截断原值；请在本地核查该条笔记。"
-                    )
-                return plain
-            if not key and len(json.dumps([item], ensure_ascii=False)) > page_budget:
-                item["value"] = item["value"][:120]
-                item["value_truncated"] = True
-                item["read_full"] = "使用该layer/key精确查询，修改前读取完整原值。"
-            candidate = [*selected, item]
-            if selected and len(json.dumps(candidate, ensure_ascii=False)) > page_budget:
-                break
-            selected = candidate
-        next_offset = offset + len(selected)
-        return json.dumps(
-            {
-                "notes": selected,
-                "total": len(notes),
-                "offset": offset,
-                "next_offset": next_offset if next_offset < len(notes) else None,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
+        return _note_page(
+            notes,
+            offset=offset,
+            limit=limit,
+            max_chars=max_chars,
+            tool_budget=tool_budget,
+            exact=bool(key),
         )
     if layer == "core":
         text = await maybe_await(memory.render_core_memory_prompt())
@@ -265,8 +317,8 @@ async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     data = (await maybe_await(memory.get_layer(layer))).data
     if not data:
         return f"记忆层 {layer} 当前为空。"
-    payload = json.dumps(data, ensure_ascii=False, indent=1, default=str)
-    return truncate_text(payload, max_chars)
+    payload = _memory_json(data, sort_keys=False)
+    return truncate_text(payload, max_chars, hint="请用 json_pointer 读取所需字段。")
 
 
 def _memory_value_at_pointer(data: Any, pointer: str) -> Any:

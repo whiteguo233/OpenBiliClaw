@@ -1123,20 +1123,29 @@ class MemoryManager:
         # 3000 characters avoid growing every simple chat with the full store.
         # Values are shortened individually, never by cutting serialized JSON.
         selected: list[dict[str, Any]] = []
-        payload: dict[str, Any] = {"notes": selected, "total": len(notes), "more_available": True}
+
+        def render(items: list[dict[str, Any]]) -> str:
+            payload = {
+                "notes": items,
+                "total": len(notes),
+                "more_available": len(items) < len(notes),
+            }
+            return prefix + json.dumps(
+                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+
+        result = render(selected)
         for note in notes[:8]:
             candidate: dict[str, Any] = dict(note)
             if len(note["value"]) > 240:
                 candidate["value"] = note["value"][:240]
                 candidate["value_truncated"] = True
-            payload["notes"] = [*selected, candidate]
-            rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            if len(prefix) + len(rendered) > 3000:
+            rendered = render([*selected, candidate])
+            if len(rendered) > 3000:
                 break
             selected.append(candidate)
-        payload["notes"] = selected
-        payload["more_available"] = len(selected) < len(notes)
-        return prefix + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            result = rendered
+        return result
 
     def render_core_memory_blocks(self) -> tuple[str, str]:
         """Render core memory into a ``(stable_block, volatile_block)`` pair.

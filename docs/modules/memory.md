@@ -102,6 +102,7 @@
 | 4.4 觉察层 + 洞察层 | ✅ | 觉察笔记、洞察假设、反馈更新 |
 | 4.5 核心记忆加载 | ✅ | 统一摘要裁剪。按写入顺序取最近 5 条有效观察，当前洞察排除用户已否定的判断。 |
 | 9.2 画像更新 | ✅ | 反馈达到阈值后自动重分析偏好，并持久化反馈处理状态 |
+| 后续聊天引用 | ✅ | 按紧凑 JSON 实际字符数计算引用上限，保留转义后的原值、截短标记和剩余记录提示。 |
 | 显式聊天笔记 | ✅ | agent_notes 命名空间支持检索、带旧值校验的写/删；文件锁内原子发布，普通系统重建保留笔记，旧快照不能复活已删项；有界引用用于后续 Agent chat |
 | 对话学习状态 | ✅ | `dialogue` 事件 + `insight_candidates.json`，支撑聊天信号的受控学习 |
 | 持续刷新状态 | ✅ | `discovery_runtime.json` 记录候选池刷新、通知游标、最近处理事件位置、正向/负向 probe 冷却、probe distance 历史和短期探索 buffer |
@@ -539,6 +540,6 @@ def render_agent_notes_prompt(self) -> str: ...
 
 `layer` 的可写值为 `event`、`preference`、`awareness`、`insight`；查询时空字符串表示跨四层。查询按更新时间倒序返回 `layer/key/value/updated_at`，`key` 精确匹配，`keyword` 搜索键名与正文。创建或无原值条件的同值重试不覆盖已有不同内容；更正须匹配 `expected_value`，删除经工具审批后仍重新校验原值。失败抛出真实错误，原子落盘成功前不发布内存更改。
 
-`render_agent_notes_prompt()` 无笔记返回空字符串；否则返回引用数据说明及完整 JSON，最多 8 条、整体 3,000 字符，单条长正文标记 `value_truncated`；完整值通过 `read_memory` 查询。该方法不改变 `render_core_memory_prompt()`，由聊天入口按 `read_memory` 权限注入 user context。
+`render_agent_notes_prompt()` 无笔记返回空字符串；否则返回引用数据说明及紧凑 JSON，最多 8 条、整体 3,000 字符，包含前缀、转义字符和 `more_available`。单条正文超过 240 字符时保留开头并标记 `value_truncated`；完整值通过 `read_memory` 查询。该方法不改变 `render_core_memory_prompt()`，由聊天入口按 `read_memory` 权限注入 user context。
 
-`read_memory` 的笔记列表保留有界 JSON 分页；精确 `layer/key` 查询若 JSON 转义使完整原值超过 Agent 工具结果预算，返回定位信息头及完整未转义正文，不截断用于 `expected_value` 的内容。`write_memory` 成功结果回显刚保存的完整新值。上下文笔记标明是本轮开始快照，本轮后续成功工具结果优先，不能把旧快照解读成存储回退。
+`read_memory` 的笔记列表按包含 `offset`、`next_offset` 和 `total` 的完整 JSON 分页。首条放不下时提供有标记的预览和完整定位信息。精确 `layer/key` 查询若 JSON 转义使完整原值超过 Agent 工具结果预算，返回定位信息头及完整未转义正文，不截断用于 `expected_value` 的内容。`write_memory` 成功结果回显刚保存的完整新值。上下文笔记标明是本轮开始快照，本轮后续成功工具结果优先，不能把旧快照解读成存储回退。

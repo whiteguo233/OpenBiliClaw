@@ -260,6 +260,33 @@ async def test_exact_memory_path_reads_middle_record_without_serializing_whole_l
     assert len(result.content) < 200
 
 
+async def test_memory_reads_fit_complete_records_at_the_serialized_limit() -> None:
+    import json
+
+    memory = _FakeMemoryManager()
+    registry = _registry(build_memory_tools, ctx=AgentToolContext(memory_manager=memory))
+    rows = [{"title": f"第 {i} 条\n  原文", "tags": ["a", '"b"'], "seen": False} for i in range(18)]
+    memory.layers["event"].update("records", rows)
+    for args, expected in [
+        ({"layer": "event"}, {"records": rows}),
+        (
+            {"layer": "event", "json_pointer": "/records"},
+            {"layer": "event", "json_pointer": "/records", "value": rows},
+        ),
+    ]:
+        budget = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
+        result = await registry.dispatch("read_memory", {**args, "max_chars": budget})
+        assert result.ok and len(result.content) <= budget
+        assert json.loads(result.content) == expected
+        too_small = await registry.dispatch("read_memory", {**args, "max_chars": budget - 1})
+        if "json_pointer" in args:
+            assert not too_small.ok and "超过" in too_small.content
+        else:
+            assert too_small.ok and "已截断" in too_small.content
+            assert "json_pointer" in too_small.content
+            assert len(too_small.content) <= budget - 1
+
+
 async def test_exact_memory_path_escaping_missing_keys_and_oversize_values():
     import json
 

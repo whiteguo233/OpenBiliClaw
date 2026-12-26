@@ -46,11 +46,14 @@ def clamp_int(value: Any, *, default: int, minimum: int = 1, maximum: int = 100)
     return max(minimum, min(maximum, number))
 
 
-def truncate_text(text: str, max_chars: int) -> str:
-    """Bound tool output size; append an explicit truncation marker."""
+def truncate_text(text: str, max_chars: int, *, hint: str = "") -> str:
+    """Bound tool output size, including the explicit truncation marker."""
     if len(text) <= max_chars:
         return text
-    return text[:max_chars] + f"\n…（已截断，共 {len(text)} 字符）"
+    marker = f"\n…（已截断，共 {len(text)} 字符）{hint}"
+    if max_chars < len(marker):
+        return marker[: max(0, max_chars)]
+    return text[: max_chars - len(marker)] + marker
 
 
 def short(value: Any, limit: int = 80) -> str:

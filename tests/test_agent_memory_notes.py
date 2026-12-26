@@ -326,6 +326,80 @@ async def test_corrupt_note_storage_fails_without_erasing_it(
     assert path.read_text(encoding="utf-8") == invalid_data
 
 
+async def test_note_pages_include_envelope_in_budget_and_preserve_every_value(
+    tmp_path: Path,
+) -> None:
+    memory = _memory(tmp_path)
+    for i in range(9):
+        memory.write_agent_note("event", f"key_{i:02}", f'原文 {i} "甲"\n  乙' * 7)
+    registry = _tools(memory)
+    notes = memory.list_agent_notes()
+    first_page = {"notes": notes[:4], "total": 9, "offset": 0, "next_offset": 4}
+    budget = len(json.dumps(first_page, ensure_ascii=False, separators=(",", ":")))
+    seen = []
+    while len(seen) < len(notes):
+        result = await registry.dispatch(
+            "read_memory", {"layer": "agent_notes", "max_chars": budget, "offset": len(seen)}
+        )
+        assert result.ok and len(result.content) <= budget
+        page = json.loads(result.content)
+        assert page["notes"] and page["offset"] == len(seen)
+        if not seen:
+            assert page == first_page
+        seen.extend(page["notes"])
+        assert page["next_offset"] == (len(seen) if len(seen) < len(notes) else None)
+    assert seen == notes
+    prompt = memory.render_agent_notes_prompt()
+    data = prompt.split("\n", 1)[1]
+    assert json.loads(data)["notes"] == notes[:8]
+    assert data == json.dumps(
+        json.loads(data), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+
+
+async def test_tiny_preview_budget_keeps_the_exact_read_available(tmp_path: Path) -> None:
+    memory = _memory(tmp_path)
+    value = '原话  "引号"\n' * 65
+    memory.write_agent_note("event", "quote", value)
+    registry = _tools(memory)
+    result = await registry.dispatch("read_memory", {"layer": "agent_notes", "max_chars": 200})
+    assert result.ok and len(result.content) <= 200
+    preview = json.loads(result.content)["notes"][0]
+    assert preview["value_truncated"] and value.startswith(preview["value"])
+    exact = await registry.dispatch(
+        "read_memory", {"layer": preview["layer"], "key": preview["key"], "max_chars": 200}
+    )
+    assert json.loads(exact.content)["notes"][0]["value"] == value
+    assert memory.list_agent_notes()[0]["value"] == value
+
+
+async def test_memory_reads_respect_the_configured_tool_result_limit(tmp_path: Path) -> None:
+    from openbiliclaw.config import AgentConfig, Config
+
+    memory = _memory(tmp_path)
+    config = Config(agent=AgentConfig(tool_result_max_chars=320))
+    registry = ToolRegistry(
+        build_memory_tools(AgentToolContext(memory_manager=memory, config=config))
+    )
+    value = "原始笔记" * 120
+    memory.write_agent_note("event", "long", value)
+    memory.get_layer("event").update("records", [value])
+    preview = await registry.dispatch("read_memory", {"layer": "agent_notes"})
+    assert preview.ok and len(preview.content) <= 320
+    assert json.loads(preview.content)["notes"][0]["value_truncated"]
+    raw = await registry.dispatch("read_memory", {"layer": "event", "max_chars": 8000})
+    assert raw.ok and len(raw.content) <= 320 and "json_pointer" in raw.content
+    for args in ({"key": "long"}, {"json_pointer": "/records/0"}):
+        exact = await registry.dispatch("read_memory", {"layer": "event", **args})
+        assert not exact.ok and "超过" in exact.content and value[:20] not in exact.content
+    config.agent.tool_result_max_chars = 8000
+    memory.get_layer("event").update("records", [value] * 10)
+    large = await registry.dispatch(
+        "read_memory", {"layer": "event", "json_pointer": "/records", "max_chars": 8000}
+    )
+    assert large.ok and json.loads(large.content)["value"] == [value] * 10
+
+
 async def test_queries_page_complete_values_and_prompt_is_bounded_quoted_data(
     tmp_path: Path,
 ) -> None:

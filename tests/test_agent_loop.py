@@ -274,7 +274,8 @@ class TestAgentLoopToolFailures:
         events = await _collect(loop, system_instruction="s", user_message="u")
         result_event = events[1]
         assert result_event.truncated
-        assert len(result_event.text) < 600
+        assert len(result_event.text) == 500
+        assert result_event.text.endswith("…（结果已截断）")
         # The truncated text, not the full one, is fed back to the model.
         assert llm.calls[1]["messages"][-1]["content"] == result_event.text
 
