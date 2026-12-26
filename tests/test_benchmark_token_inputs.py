@@ -12,6 +12,20 @@ from scripts.benchmark_token_inputs import (
     run_retry_stress,
 )
 
+# Bytes from the same fixtures at 39fdb8482. Test each path independently
+# so a smaller portrait cannot hide a regression in a much shorter request.
+# These are offline payload comparisons, not provider token counts.
+_ORIGINAL_INPUT_BYTES = {
+    "portrait": 123_041,
+    "chat": 13_461,
+    "probe": 13_461,
+    "search": 13_541,
+    "explore": 13_055,
+    "live_copy": 47_155,
+    "pool_copy": 22_451,
+    "partial_evaluation": 147_634,
+}
+
 
 @pytest.mark.asyncio
 async def test_insight_benchmark_preserves_every_decoded_field_and_verdict() -> None:
@@ -30,6 +44,11 @@ async def test_insight_benchmark_preserves_every_decoded_field_and_verdict() -> 
         key.removeprefix("insight_"): row["data_sha256"] for key, row in report.items()
     } == expected
     assert len({row["system_sha256"] for row in report.values()}) == 1
+    # Compare each view with its own three-window total at a39abebc5.
+    for view, original_bytes in (("legacy", 197_160), ("compact-v1", 179_293)):
+        rows = [row for key, row in report.items() if key.startswith(f"insight_{view}_")]
+        assert len(rows) == 3
+        assert sum(row["input_bytes"] for row in rows) < original_bytes
     for key, row in report.items():
         assert row["calls"] == 1 and row["input_tokens"] == row["input_chars"]
         assert row["notes"] == int(key.rsplit("_", 1)[1]) and row["last_note_preserved"]
@@ -47,9 +66,11 @@ async def test_awareness_benchmark_preserves_complete_inputs_and_exact_reference
         300: (34, 33, "9ae2a7d3b13eeca7f80fbdc87ba0840cb4c28acf5e7cc81457fd222ea310d6d1"),
     }
     report = await run_awareness_benchmark(count_tokens=len)
+    original_bytes = {6: 50_969, 100: 96_497, 300: 193_883}
     for size, (negatives, retracted, digest) in expected.items():
         stats = report[f"awareness_{size}"]
         assert stats["semantic_sha256"] == digest
+        assert stats["input_bytes"] < original_bytes[size]
         assert stats["calls"] == 1 and stats["events"] == size
         assert stats["input_tokens"] == stats["input_chars"]
         assert stats["ordered_ids"] and stats["exact_citations"]
@@ -61,6 +82,8 @@ async def test_awareness_benchmark_preserves_complete_inputs_and_exact_reference
 @pytest.mark.asyncio
 async def test_benchmark_preserves_grounding_and_limits_replay_work() -> None:
     report = await run_benchmark()
+    assert report.keys() == _ORIGINAL_INPUT_BYTES.keys()
+    assert sum(stats["calls"] for stats in report.values()) <= 9
     assert report["portrait"]["recent_notes"] == 30
     assert report["portrait"]["latest_preserved"]
     assert report["portrait"]["confirmed_preserved"] == 24
@@ -77,8 +100,9 @@ async def test_benchmark_preserves_grounding_and_limits_replay_work() -> None:
     assert report["pool_copy"]["correct_cards"] == 5
     assert report["pool_copy"]["body_repeats"] == 0
     assert report["pool_copy"]["wrong_platforms"] == 0
-    for stats in report.values():
+    for name, stats in report.items():
         assert stats["calls"] > 0
+        assert stats["input_bytes"] < _ORIGINAL_INPUT_BYTES[name], name
         assert stats["input_bytes"] >= stats["input_chars"] > 0
         assert "input_tokens" not in stats
     rendered = json.dumps(report, ensure_ascii=False)
@@ -96,6 +120,12 @@ async def test_benchmark_supports_a_counter_without_a_tokenizer_dependency() -> 
 @pytest.mark.asyncio
 async def test_retry_stress_counts_failed_input_and_recovers_valid_siblings() -> None:
     report = await run_retry_stress(count_tokens=len)
+    # 27 of the 179 items are deliberately unrecoverable. The input total
+    # includes failed requests and retries, even for the all-invalid case.
+    assert len(report) == 13
+    assert sum(stats["correct_scores"] for stats in report.values()) == 152
+    assert sum(stats["calls"] for stats in report.values()) <= 38
+    assert sum(stats["input_bytes"] for stats in report.values()) < 2_659_577
     assert report["healthy"]["correct_scores"] == 16
     assert report["healthy"]["batch_sizes"] == [16]
     assert report["singleton"]["batch_sizes"] == [1]
