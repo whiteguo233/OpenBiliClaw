@@ -250,7 +250,7 @@ async def test_custom_source_ids_do_not_change_canonical_web_identity(database):
 
 
 @pytest.mark.parametrize("list_kind", ["favorite", "watch_later"])
-async def test_custom_web_native_save_is_unsupported(database, list_kind):
+def test_custom_web_native_save_is_unsupported(database, list_kind):
     """Media native-save cannot mutate an upstream Web account; local saves still work."""
     broker, bili_client = Mock(), Mock()
     router = NativeSaveRouter(
@@ -264,13 +264,16 @@ async def test_custom_web_native_save_is_unsupported(database, list_kind):
         content_type="article",
         title="Local saved article",
     )
-    assert service.save_local(list_kind, item).saved
-    task = service.create_sync_task(list_kind, [item.item_key], "manual")
-    result = await service.run_sync_task(task.task_id)
-    assert len(result.items) == 1
-    assert result.items[0].status == "unsupported"
-    assert result.items[0].error_code == "unsupported_adapter_missing"
-    assert database.get_saved_membership(list_kind, item.item_key) is not None
+    saved = service.save_local(list_kind, item, auto_sync=True)
+    assert saved.saved and saved.sync_status == "unsupported"
+    assert saved.sync_task_id == ""
+    with pytest.raises(ValueError, match="local-only"):
+        service.create_sync_task(list_kind, [item.item_key], "manual")
+    membership = database.get_saved_membership(list_kind, item.item_key)
+    assert membership is not None
+    assert membership["sync_status"] == "unsupported"
+    assert membership["last_error_code"] == "local_only_source"
+    assert database.conn.execute("SELECT COUNT(*) FROM native_save_tasks").fetchone()[0] == 0
     assert not broker.mock_calls and not bili_client.mock_calls
 
 

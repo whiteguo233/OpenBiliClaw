@@ -50,7 +50,11 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
-from openbiliclaw.sources.platforms import normalize_source_platform, source_family
+from openbiliclaw.sources.platforms import (
+    CANONICAL_SOURCE_FAMILIES,
+    normalize_source_platform,
+    source_family,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping
@@ -483,6 +487,7 @@ class RecommendationEngine:
         xhs_self_info_provider: Callable[[], dict[str, object] | None] | None = None,
         pool_inventory_commit_callback: Callable[..., object] | None = None,
         expression_batch_concurrency: int = _DEFAULT_EXPRESSION_BATCH_CONCURRENCY,
+        batch_platform_cap: int = 0,
         copy_ready_target_count: int | None = 0,
         pool_available_target_count: int | None = 0,
         visual_profile_enabled: bool = False,
@@ -502,6 +507,7 @@ class RecommendationEngine:
         self._llm = llm
         self._content_evaluator = content_evaluator
         self._database = database
+        self.batch_platform_cap = batch_platform_cap
         self._curator = curator
         self._embedding_service = embedding_service
         self._visual_profile_enabled = bool(visual_profile_enabled)
@@ -1145,6 +1151,7 @@ class RecommendationEngine:
             embeddings=embeddings,
             amplification_guard=amplification_guard,
             relevance_bonus=combined_bonus,
+            batch_platform_cap=self.batch_platform_cap,
             bonus_scale=curator_relevance_weight,
         )
         if logger.isEnabledFor(logging.DEBUG):
@@ -4633,12 +4640,14 @@ class RecommendationEngine:
         *,
         feedback_type: str,
         note: str = "",
+        event_id: int | None = None,
     ) -> None:
-        """Persist explicit user feedback for a recommendation."""
+        """Persist a direct action or repair the projection of a committed event."""
         self._database.update_recommendation_feedback(
             recommendation_id,
             feedback_type=feedback_type,
             feedback_note=note,
+            event_id=event_id,
         )
 
     def get_recommendation(self, recommendation_id: int) -> dict[str, object] | None:
@@ -4783,6 +4792,7 @@ class RecommendationEngine:
         mmr_alpha: float = 0.5,
         mmr_beta: float = 0.5,
         relevance_bonus: dict[str, float] | None = None,
+        batch_platform_cap: int = 0,
     ) -> list[DiscoveredContent]:
         """Run CPU-heavy ranking in a worker thread to preserve responsiveness."""
         result, _, _ = await cls._select_diversified_batch_with_timing_async(
@@ -4794,6 +4804,7 @@ class RecommendationEngine:
             mmr_alpha=mmr_alpha,
             mmr_beta=mmr_beta,
             relevance_bonus=relevance_bonus,
+            batch_platform_cap=batch_platform_cap,
         )
         return result
 
@@ -4810,6 +4821,7 @@ class RecommendationEngine:
         mmr_beta: float = 0.5,
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
+        batch_platform_cap: int = 0,
     ) -> tuple[list[DiscoveredContent], float, float]:
         """Return ranking plus worker CPU/wall and loop-resume delay timings."""
 
@@ -4824,6 +4836,7 @@ class RecommendationEngine:
                 mmr_alpha=mmr_alpha,
                 mmr_beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
+                batch_platform_cap=batch_platform_cap,
                 bonus_scale=bonus_scale,
             )
             worker_finished = time.perf_counter()
@@ -4854,6 +4867,7 @@ class RecommendationEngine:
         mmr_beta: float = 0.5,
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
+        batch_platform_cap: int = 0,
     ) -> list[DiscoveredContent]:
         bonus = relevance_bonus or {}
         effective_bonus_scale = (
@@ -4874,6 +4888,60 @@ class RecommendationEngine:
         if limit <= 1 or len(ranked) <= 1:
             return ranked[:limit]
 
+        pair_cache: dict[tuple[str, str], float] = {}
+
+        def spread(batch: list[DiscoveredContent]) -> list[DiscoveredContent]:
+            if not batch_platform_cap or len(batch) < 2:
+                return batch
+            # Older rows can resolve to "unknown" or a raw discovery strategy.
+            # Do not reward missing provenance with a separate platform quota.
+            platforms = {normalize_source_platform(item.source_platform) for item in ranked}
+            if len(platforms) < 2 or not platforms.issubset(CANONICAL_SOURCE_FAMILIES):
+                return batch
+
+            from openbiliclaw.recommendation.platform_spread import (
+                SpreadCandidate,
+                spread_platforms,
+            )
+
+            guarded = cls._normalize_amplification_guard(amplification_guard)
+
+            def describe(item: DiscoveredContent) -> SpreadCandidate:
+                topic = cls._broad_topic_token(item)
+                style = cls._style_token(item)
+                buckets = {("style", style, cls._style_cap(limit))}
+                if topic:
+                    buckets.add(("broad", topic, cls._broad_topic_cap(limit)))
+                for token in cls._diversity_tokens(item):
+                    buckets.add(("topic", token, cls._topic_cap(limit)))
+                if guarded:
+                    for key in cls._candidate_amplification_keys(item) & guarded:
+                        buckets.add(("guard", key, cls._amplification_cap(limit)))
+                score = (
+                    score_override.get(item.scoring_key, 0.0)
+                    if score_override
+                    else item.relevance_score
+                )
+                score += effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
+                return SpreadCandidate(
+                    item=item,
+                    platform=normalize_source_platform(item.source_platform),
+                    topic=topic,
+                    score=score,
+                    accessible=cls._accessible_style_priority(item) > 0,
+                    buckets=frozenset(buckets),
+                )
+
+            return spread_platforms(
+                batch,
+                ranked,
+                cap=(limit * batch_platform_cap + 9) // 10,
+                relevance_weight=effective_bonus_scale if score_override else 1.0,
+                describe=describe,
+                embeddings=embeddings,
+                similarities=pair_cache,
+            )
+
         # MMR path (v0.3.44+): when embeddings are available, replace the
         # simple relevance-ordered greedy selection with Maximum Marginal
         # Relevance — each pick balances "high relevance" against "low
@@ -4883,7 +4951,7 @@ class RecommendationEngine:
         # rows tagged "人工智能" / "AI 趋势" / "AI 应用" that are
         # semantically the same content tier).
         if embeddings:
-            return cls._select_with_mmr(
+            batch = cls._select_with_mmr(
                 ranked,
                 limit=limit,
                 score_override=score_override,
@@ -4893,7 +4961,9 @@ class RecommendationEngine:
                 beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
                 bonus_scale=effective_bonus_scale,
+                pair_similarity=pair_cache,
             )
+            return spread(batch)
 
         def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
             items = cls._ensure_accessible_entry(
@@ -4902,7 +4972,7 @@ class RecommendationEngine:
                 limit=limit,
                 score_override=score_override,
             )
-            return cls._interleave_by_topic(items[:limit])
+            return spread(cls._interleave_by_topic(items[:limit]))
 
         per_topic_cap = cls._topic_cap(limit)
         soft_topic_cap = cls._soft_topic_cap(limit)
@@ -5069,6 +5139,7 @@ class RecommendationEngine:
         beta: float,
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
+        pair_similarity: dict[tuple[str, str], float] | None = None,
     ) -> list[DiscoveredContent]:
         """Greedy Maximum Marginal Relevance pick with existing string caps.
 
@@ -5142,7 +5213,8 @@ class RecommendationEngine:
         # Same vectors and cosine implementation throughout this selection.
         # Cache exact pair results locally; never share scores across batches.
         # Caps, relevance weights, tie order and fallback passes stay intact.
-        pair_similarity: dict[tuple[str, str], float] = {}
+        if pair_similarity is None:
+            pair_similarity = {}
 
         def _max_cos_to_picked(
             cand: DiscoveredContent,
@@ -5458,12 +5530,7 @@ class RecommendationEngine:
 
     @staticmethod
     def _platform_token(item: DiscoveredContent) -> str:
-        """Platform label for observability only — not used to filter picks.
-
-        Diversity and caps are driven by content features (topic and style).
-        Exposed in ``_build_debug_summary`` so log readers can still see the
-        platform split per round.
-        """
+        """Normalized source for batch diagnostics and opt-in platform spreading."""
         platform = (item.source_platform or "").strip().lower()
         return platform or "bilibili"
 

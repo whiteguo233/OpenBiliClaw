@@ -1782,6 +1782,7 @@ class RuntimeContext:
             embedding_service=new_embedding_service,
             task_registry=self.task_registry,
             xhs_self_info_provider=_xhs_self_info_provider,
+            batch_platform_cap=getattr(new_config.scheduler, "batch_platform_cap", 0),
             copy_ready_target_count=effective_copy_target,
             pool_available_target_count=max(
                 0,

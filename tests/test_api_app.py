@@ -625,6 +625,7 @@ async def test_copy_ready_target_clamps_and_rebinds_provider_on_rebuild(tmp_path
     initial.llm.ollama.model = "llama3"
     initial.scheduler.pool_target_count = 10
     initial.scheduler.copy_ready_target_count = 25
+    initial.scheduler.batch_platform_cap = 3
     initial.soul.preference_prompt_view = "compact-v1"
     initial.soul.awareness_prompt_view = "legacy"
     initial.soul.insight_prompt_view = "compact-v1"
@@ -647,6 +648,7 @@ async def test_copy_ready_target_clamps_and_rebinds_provider_on_rebuild(tmp_path
     assert old_soul_engine._awareness_prompt_view == "legacy"
     assert old_soul_engine._insight_prompt_view == "compact-v1"
     assert old_engine.copy_ready_target_count == 10
+    assert old_engine.batch_platform_cap == 3
     assert old_engine.pool_available_target_count == 10
     assert getattr(old_provider, "__self__", None) is old_engine
     assert old_provider() == 4
@@ -672,6 +674,7 @@ async def test_copy_ready_target_clamps_and_rebinds_provider_on_rebuild(tmp_path
     assert new_soul_engine._insight_prompt_view == "legacy"
     assert new_coordinator is not old_coordinator
     assert new_engine.copy_ready_target_count == 2
+    assert new_engine.batch_platform_cap == 0
     assert new_engine.pool_available_target_count == 2
     assert getattr(new_provider, "__self__", None) is new_engine
     assert new_provider() == 2
@@ -1197,6 +1200,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.calls.append(f"update:{recommendation_id}:{feedback_type}:{feedback_note}")
 
@@ -1319,6 +1323,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.updated.append((recommendation_id, feedback_type, feedback_note))
 
@@ -1418,6 +1423,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 pass
 
@@ -1593,6 +1599,7 @@ class TestBackendAPI:
             *,
             feedback_type: str,
             feedback_note: str = "",
+            event_id: int | None = None,
         ) -> None:
             nonlocal attempts
             attempts += 1
@@ -1602,6 +1609,7 @@ class TestBackendAPI:
                 current_recommendation_id,
                 feedback_type=feedback_type,
                 feedback_note=feedback_note,
+                event_id=event_id,
             )
 
         monkeypatch.setattr(
@@ -8080,6 +8088,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.updated.append((recommendation_id, feedback_type, feedback_note))
 
@@ -8137,6 +8146,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.updated.append((recommendation_id, feedback_type, feedback_note))
 
@@ -8194,6 +8204,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8243,6 +8254,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8297,6 +8309,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8530,6 +8543,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8594,6 +8608,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -16353,6 +16368,65 @@ class TestEmbeddingAndCompatProviderE2E:
         expected = 24 if field == "source_incremental_hours" else None
         assert getattr(cfg.scheduler, field) == expected
 
+    def test_batch_platform_cap_rejects_invalid_updates_without_writing(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig
+
+        cfg = Config(llm=LLMConfig(openai=LLMProviderConfig(api_key="sk-openai")))
+        cfg.scheduler.batch_platform_cap = 3
+        client = self._make_client(monkeypatch, tmp_path, cfg)
+        path = tmp_path / "config.toml"
+        saved = path.read_bytes()
+        for invalid in (-1, 11, True, False, 3.0, 3.9, "3", "bad", None, [], {}):
+            response = client.put(
+                "/api/config", json={"scheduler": {"batch_platform_cap": invalid}}
+            )
+            assert response.status_code == 400, invalid
+            assert "scheduler.batch_platform_cap" in response.json()["detail"]
+            assert cfg.scheduler.batch_platform_cap == 3
+            assert path.read_bytes() == saved
+
+    def test_batch_platform_cap_accepts_bounds_and_preserves_omitted_updates(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig
+
+        cfg = Config(llm=LLMConfig(openai=LLMProviderConfig(api_key="sk-openai")))
+        client = self._make_client(monkeypatch, tmp_path, cfg)
+        assert client.get("/api/config").json()["scheduler"]["batch_platform_cap"] == 0
+        for update, expected in [
+            ({"batch_platform_cap": 10}, 10),
+            ({"copy_ready_target_count": 47}, 10),
+            ({"batch_platform_cap": 0}, 0),
+        ]:
+            response = client.put("/api/config", json={"scheduler": update})
+            assert response.status_code == 202
+            assert response.json()["config"]["scheduler"]["batch_platform_cap"] == expected
+            assert cfg.scheduler.batch_platform_cap == expected
+
+    def test_old_scheduler_form_keeps_omitted_platform_weights_and_spread(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig, load_config
+
+        cfg = Config(llm=LLMConfig(openai=LLMProviderConfig(api_key="sk-openai")))
+        cfg.scheduler.batch_platform_cap = 3
+        cfg.scheduler.pool_source_shares["weibo"] = 8
+        client = self._make_client(monkeypatch, tmp_path, cfg)
+        # Older extensions only send the shares of platforms they know.
+        response = client.put(
+            "/api/config", json={"scheduler": {"pool_source_shares": {"bilibili": 7}}}
+        )
+        assert response.status_code == 202
+        for scheduler in (
+            cfg.scheduler,
+            load_config(tmp_path / "config.toml", consult_environment=False).scheduler,
+        ):
+            assert scheduler.batch_platform_cap == 3
+            assert scheduler.pool_source_shares["bilibili"] == 7
+            assert scheduler.pool_source_shares["weibo"] == 8
+
     def test_copy_ready_target_round_trips_through_config_api(self, monkeypatch, tmp_path) -> None:
         from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig
 
@@ -20159,6 +20233,49 @@ class TestGuidedInitEndpoints:
         assert body["prerequisites"]["embedding_ready"] is False
         assert body["prerequisites"]["embedding_required"] is True
 
+    def test_init_status_keeps_the_current_free_embedding_error_without_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from fastapi.testclient import TestClient
+
+        import openbiliclaw.api.app as appmod
+        from openbiliclaw.llm.embedding import EmbeddingService
+        from openbiliclaw.llm.sponsored_embedding import SponsoredEmbeddingAdapter
+        from openbiliclaw.llm.sponsored_errors import error_from_payload
+
+        prereqs = _FakeInitPrereqs(bili="ok", chat=True, platforms=["github"])
+        app, _ = self._make_app(tmp_path, prereqs=prereqs, embedding_provider="siliconflow_free")
+        provider = SponsoredEmbeddingAdapter()
+        embed = AsyncMock(
+            side_effect=[
+                error_from_payload(
+                    {"code": "BALANCE_LOW", "message": "upstream account balance is insufficient"}
+                ),
+                [],
+                [1.0],
+            ]
+        )
+        monkeypatch.setattr(provider, "embed", embed)
+        service = EmbeddingService(provider, model="BAAI/bge-m3")
+        app.state.runtime_context.soul_engine._embedding_service = service
+
+        with TestClient(app) as client:
+            assert not client.get("/api/health").json()["embedding_ready"]
+            failed = client.get("/api/init-status").json()
+            embed.assert_awaited_once()
+            assert failed["reason"] == "embedding_not_ready"
+            assert "共享" in failed["prerequisites"]["embedding_detail"]
+            assert failed["detail"] == failed["prerequisites"]["embedding_detail"]
+            assert "API Key" not in failed["prerequisites"]["embedding_detail"]
+            monkeypatch.setattr(appmod, "_EMBEDDING_FAIL_TTL_SECONDS", 0)
+            empty = client.get("/api/init-status").json()["prerequisites"]
+            assert not empty["embedding_ready"] and "共享" not in empty["embedding_detail"]
+            healthy = client.get("/api/init-status").json()["prerequisites"]
+            assert healthy["embedding_ready"] and healthy["embedding_detail"] == ""
+            assert embed.await_count == 3
+
     def test_init_status_keeps_cached_loopback_ollama_timeout_strict(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -20303,6 +20420,30 @@ class TestRecommendationsFirstPageTopUp:
         app.state.auth_gate.is_trusted_local = lambda request: True
         app.state.runtime_context.recommendation_engine = _FakeRec()
         return app, served
+
+    def test_preview_never_serves_or_suppresses_a_following_top_up(self, tmp_path: Path) -> None:
+        from fastapi.testclient import TestClient
+
+        app, served = self._make_app(tmp_path, history_rows=3)
+        url = "/api/recommendations/preview"
+        with TestClient(app) as client:
+            response = client.get(url, params={"limit": 1, "source_platform": "bilibili"})
+            assert response.status_code == 200
+            assert len(response.json()["items"]) == 1
+            assert not client.get(url, params={"source_platform": "youtube"}).json()["items"]
+            for limit in (0, 21):
+                assert client.get(url, params={"limit": limit}).status_code == 422
+            assert not served
+            assert client.get("/api/recommendations").status_code == 200
+            assert served == [10]
+
+    def test_preview_of_empty_history_does_not_bootstrap(self, tmp_path: Path) -> None:
+        from fastapi.testclient import TestClient
+
+        app, served = self._make_app(tmp_path, history_rows=0)
+        with TestClient(app) as client:
+            assert client.get("/api/recommendations/preview").json()["items"] == []
+            assert not served
 
     def test_thin_history_tops_up_from_pool(self, tmp_path: Path) -> None:
         from fastapi.testclient import TestClient
@@ -22568,6 +22709,7 @@ class TestUnifiedInterestLineFeedbackIngestion:
             *,
             feedback_type: str,
             feedback_note: str = "",
+            event_id: int | None = None,
         ) -> None:
             return None
 
@@ -22986,6 +23128,33 @@ def test_recommendation_response_returns_exact_platform_inventory(action: str) -
     assert status["pool_available_count"] == sum(status["platform_available_counts"].values())
     assert status["pool_available_count"] == 37
     assert status["pool_status_version"] > 0
+
+
+@pytest.mark.parametrize("action", ["append", "reshuffle"])
+async def test_local_recommendation_event_reuses_response_inventory(action: str) -> None:
+    """A single mutation must relay the same read even if refill changes the pool."""
+    import httpx
+
+    class ChangingInventory(_AvailabilityDatabase):
+        async def load_pool_platform_availability_async(self, **kwargs: object) -> object:
+            self.calls += 1
+            count = 12 - self.calls
+            return SimpleNamespace(total_available=count, by_platform={"github": count})
+
+    database = ChangingInventory()
+    app = _scoped_app(_ScopedResultEngine(), _ScopedFakeRuntimeController(), database)
+    queue = await app.state.runtime_context.event_hub.subscribe()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        response = await client.post(f"/api/recommendations/{action}", json={"excluded_bvids": []})
+        response.raise_for_status()
+        event = await asyncio.wait_for(queue.get(), timeout=2)
+    status = response.json()["pool_status"]
+    assert event["type"] == "refresh.pool_updated"
+    assert {key: event[key] for key in status} == status
+    assert status["platform_available_counts"] == {"github": 11}
+    assert database.calls == 1
 
 
 async def test_recommendation_proxy_relays_inventory_to_main_event_hub(monkeypatch) -> None:

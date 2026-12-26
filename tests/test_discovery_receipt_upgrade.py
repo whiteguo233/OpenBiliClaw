@@ -146,3 +146,99 @@ def test_legacy_result_cannot_change_task_reclaimed_before_write(
     finally:
         api.close()
         db.close()
+
+
+@pytest.mark.parametrize(
+    ("site", "queue_type"), [("zhihu", ZhihuTaskQueue), ("reddit", RedditTaskQueue)]
+)
+def test_tokenless_discovery_receipts_require_current_legacy_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str, queue_type: type
+) -> None:
+    cfg = Config(data_dir=str(tmp_path / "data"))
+    cfg.sources.zhihu.enabled = cfg.sources.reddit.enabled = True
+    monkeypatch.setattr("openbiliclaw.config.load_config", lambda *_a, **_kw: cfg)
+    db = Database(tmp_path / "queue.db")
+    db.initialize()
+    # backend-v0.3.241 stored in-flight claims without a claim_token column.
+    db.conn.executescript(
+        f"""
+        CREATE TABLE {site}_tasks (
+            id TEXT PRIMARY KEY, type TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{{}}',
+            status TEXT NOT NULL DEFAULT 'pending', result_json TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, completed_at TIMESTAMP,
+            claimed_at TIMESTAMP
+        );
+        INSERT INTO {site}_tasks (id, type, status, claimed_at)
+        VALUES ('pre-upgrade', 'hot', 'in_progress', CURRENT_TIMESTAMP);
+        """
+    )
+    app = create_app(database=db, memory_manager=object(), soul_engine=object())
+    app.state.runtime_context.config = cfg
+    api = TestClient(app, base_url="http://127.0.0.1:8420", client=("127.0.0.1", 5000))
+    queue = queue_type(db)
+    claim = f"/api/sources/{site}/next-task"
+    callback = f"/api/sources/{site}/task-result"
+    try:
+        old = {"task_id": "pre-upgrade", "status": "failed", "error": "offline"}
+        assert api.post(callback, json=old).status_code == 200
+        migrated = queue.get("pre-upgrade")
+        assert migrated["status"] == "failed" and migrated["claim_token"] == ""
+        assert json.loads(migrated["result_json"])["error"] == "offline"
+
+        task_id = queue.enqueue_with_id("hot", {})
+        partial = {"task_id": task_id, "status": "partial", "items": [{"content_id": "one"}]}
+        assert api.post(callback, json=partial).status_code == 409
+        assert queue.get(task_id)["status"] == "pending"
+        assert api.get(claim).json() == {"id": task_id, "type": "hot"}
+        assert api.post(callback, json=partial).status_code == 200
+        active = queue.get(task_id)
+        assert active["status"] == "in_progress"
+        assert json.loads(active["result_json"])["items"] == partial["items"]
+        for invalid in ({}, {"status": " "}, {"status": "unknown"}):
+            rejected = api.post(callback, json={"task_id": task_id, **invalid})
+            assert rejected.status_code == 422
+            assert rejected.json() == {"detail": "invalid_task_status"}
+            assert queue.get(task_id) == active
+        final = {"task_id": task_id, "status": "ok", "items": [{"content_id": "two"}]}
+        assert api.post(callback, json=final).status_code == 200
+        saved = queue.get(task_id)
+        assert saved["status"] == "completed"
+        assert json.loads(saved["result_json"])["items"] == partial["items"] + final["items"]
+        assert api.post(callback, json=partial).json() == {"ok": True, "ignored": True}
+        assert queue.get(task_id)["result_json"] == saved["result_json"]
+
+        # A retry only repairs an existing staged final, even without a new status.
+        staged_id = queue.enqueue_with_id("hot", {})
+        assert api.get(claim).json()["id"] == staged_id
+        queue.stage_final_result(staged_id, terminal_status="ok", items=partial["items"])
+        staged = queue.get(staged_id)["result_json"]
+        assert api.post(callback, json={"task_id": staged_id}).status_code == 200
+        assert queue.get(staged_id)["status"] == "completed"
+        assert queue.get(staged_id)["result_json"] == staged
+
+        stale_id = queue.enqueue_with_id("hot", {})
+        assert api.get(claim).json()["id"] == stale_id
+        late = {"task_id": stale_id, "status": "failed", "error": "late"}
+        # Expire an unleased claim, then expire its leased replacement.
+        tokens: list[str] = []
+        for _ in range(2):
+            db.conn.execute(
+                f"UPDATE {site}_tasks SET claimed_at=datetime('now','-16 minutes') WHERE id=?",
+                (stale_id,),
+            )
+            db.conn.commit()
+            assert api.get(claim).status_code == 204
+            assert api.post(callback, json=late).status_code == 409
+            assert queue.get(stale_id)["result_json"] is None
+            claimed = api.get(claim, params={"discovery_lease": True}).json()
+            assert claimed["id"] == stale_id and claimed["claim_token"]
+            tokens.append(claimed["claim_token"])
+        previous, current = tokens
+        assert previous != current
+        assert api.post(callback, json=late).status_code == 409
+        assert api.post(callback, json={**late, "claim_token": previous}).status_code == 409
+        assert api.post(callback, json={**late, "claim_token": current}).status_code == 200
+        assert queue.get(stale_id)["status"] == "failed"
+    finally:
+        api.close()
+        db.close()

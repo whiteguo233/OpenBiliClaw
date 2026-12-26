@@ -286,6 +286,11 @@ _REMOTE_PROVIDER_FIELDS = {
     # gpt-5-nano, openai_compatible = Groq for fast Llama drafting).
     "openai_compatible": "llm.openai_compatible.api_key",
 }
+# Providers whose api_key may stay empty. Self-hosted OpenAI-compatible servers
+# (vLLM, LM Studio, llama.cpp server, ...) often run without authentication;
+# ``openai_compatible`` already requires an explicit base_url, and
+# llm/registry.py sends a placeholder key so the OpenAI SDK can be built.
+_KEY_OPTIONAL_PROVIDERS = frozenset({"openai_compatible"})
 
 
 class ConfigError(ValueError):
@@ -905,7 +910,16 @@ def migrate_sponsored_provider_config(llm: LLMConfig, *, seed_preset: bool = Fal
             if (
                 not settings.fallback_to_user_provider
                 and instance.provider_type in _REMOTE_PROVIDER_FIELDS
-                and (not instance.api_key.strip() or not instance.model.strip())
+                and (
+                    (
+                        not instance.api_key.strip()
+                        and (
+                            instance.provider_type not in _KEY_OPTIONAL_PROVIDERS
+                            or not instance.base_url.strip()
+                        )
+                    )
+                    or not instance.model.strip()
+                )
                 and not (instance.provider_type == "openai" and instance.auth_mode == "codex_oauth")
                 and not (instance.provider_type == "gemini" and _gemini_api_key_from_env())
             ):
@@ -1413,6 +1427,7 @@ class SchedulerConfig:
     peak_refill_floor: int = _DEFAULT_PEAK_REFILL_FLOOR
     discovery_cron: str = "0 */8 * * *"
     pool_target_count: int = 300
+    batch_platform_cap: int = field(default=0, kw_only=True)
     copy_ready_target_count: int = _DEFAULT_COPY_READY_TARGET_COUNT
     pool_source_shares: dict[str, int] = field(
         default_factory=lambda: dict(_DEFAULT_POOL_SOURCE_SHARES)
@@ -3629,6 +3644,9 @@ def _build_config(
                         default=None,
                         allow_none=True,
                     ),
+                    "batch_platform_cap": _load_batch_platform_cap(
+                        sched_raw.get("batch_platform_cap", 0)
+                    ),
                     "copy_ready_target_count": _normalize_scheduler_int(
                         sched_raw.get("copy_ready_target_count"),
                         default=_DEFAULT_COPY_READY_TARGET_COUNT,
@@ -5366,6 +5384,22 @@ def _normalize_auto_update_allowed_remotes(value: object) -> list[str]:
     return remotes or list(_DEFAULT_AUTO_UPDATE_ALLOWED_REMOTES)
 
 
+def _load_batch_platform_cap(value: object) -> int:
+    """Enable the experimental ranker only for a valid integer setting."""
+    try:
+        return _validate_batch_platform_cap(value)
+    except ConfigError:
+        logger.warning("Invalid scheduler.batch_platform_cap, keeping platform spread disabled")
+        return 0
+
+
+def _validate_batch_platform_cap(value: object) -> int:
+    """Reject invalid writes before scheduler normalization can silently disable the cap."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10:
+        raise ConfigError("scheduler.batch_platform_cap 必须是 0..10 之间的整数")
+    return value
+
+
 def _validate_auto_update_check_interval(value: object) -> int:
     """Reject unsafe save-time updater intervals instead of silently coercing them."""
     if isinstance(value, bool) or not isinstance(value, int):
@@ -5549,6 +5583,7 @@ def _collect_llm_instance_routing_issues(llm: LLMConfig) -> list[ConfigIssue]:
         has_env_key = provider_type == "gemini" and bool(_gemini_api_key_from_env())
         if (
             provider_type in _REMOTE_PROVIDER_FIELDS
+            and provider_type not in _KEY_OPTIONAL_PROVIDERS
             and not str(instance.api_key or "").strip()
             and not uses_codex_oauth
             and not has_env_key
@@ -6116,6 +6151,13 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
             )
         )
 
+    try:
+        _validate_batch_platform_cap(config.scheduler.batch_platform_cap)
+    except ConfigError as exc:
+        issues.append(
+            ConfigIssue(field="scheduler.batch_platform_cap", message=str(exc), severity="blocking")
+        )
+
     if not (_MIN_POOL_TARGET_COUNT <= config.scheduler.pool_target_count <= _MAX_POOL_TARGET_COUNT):
         issues.append(
             ConfigIssue(
@@ -6232,6 +6274,7 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
             )
             if (
                 fallback_required_field
+                and fallback_name not in _KEY_OPTIONAL_PROVIDERS
                 and fallback_cfg is not None
                 and not fallback_cfg.api_key.strip()
                 and not fallback_has_env_key
@@ -6383,6 +6426,7 @@ def _collect_config_issues(config: Config) -> list[ConfigIssue]:
     if (
         user_provider_required
         and required_field
+        and provider_name not in _KEY_OPTIONAL_PROVIDERS
         and not provider_config.api_key.strip()
         and not has_env_fallback
         and not provider_uses_codex_oauth
@@ -7157,6 +7201,7 @@ def save_config(
         raise ConfigError(f"{first_issue.field}: {first_issue.message}")
 
     _validate_auto_update_check_interval(config.scheduler.auto_update_check_interval_hours)
+    _validate_batch_platform_cap(config.scheduler.batch_platform_cap)
     for field_name, allow_none in (
         ("source_incremental_hours", False),
         ("xhs_incremental_hours", True),
@@ -7287,6 +7332,193 @@ def save_config(
             tmp_path.unlink(missing_ok=True)
             raise
     return path
+
+
+# Frozen from backend-v0.3.180. Its reader passes whole TOML tables to dataclass
+# constructors, so derive this export from the old contract, never current fields.
+_V180_CHAT = ("openai", "claude", "gemini", "deepseek", "ollama", "openrouter", "openai_compatible")
+_V180_FIELDS = {
+    **{
+        f"llm.{provider}": (
+            "api_key model base_url auth_mode api_flavor http_referer x_title "
+            "reasoning_effort num_ctx"
+        )
+        for provider in _V180_CHAT
+    },
+    "general": "language data_dir",
+    "api": "host port",
+    "api.auth": (
+        "enabled password_hash session_secret session_ttl_hours trust_loopback trusted_proxies "
+        "allowed_bearer_origins extension_access_enabled extension_access_keys "
+        "extension_token_ttl_hours password"
+    ),
+    "llm": "default_provider concurrency timeout fallback_provider",
+    "llm.embedding": (
+        "provider model api_key base_url output_dimensionality similarity_threshold "
+        "fallback_enabled fallback_provider multimodal_enabled"
+    ),
+    "llm.soul": "provider model",
+    "llm.discovery": "provider model",
+    "llm.recommendation": "provider model",
+    "llm.evaluation": "provider model",
+    "bilibili": "auth_method cookie proxy",
+    "bilibili.browser": "executable headed",
+    "network": "mode proxy",
+    "sources.browser": "cdp_url headed",
+    "sources.bilibili": "enabled",
+    "sources.xiaohongshu": (
+        "enabled daily_search_budget daily_creator_budget task_interval_seconds"
+    ),
+    "sources.douyin": (
+        "enabled mode cookie_env daily_search_budget daily_hot_budget daily_feed_budget "
+        "request_interval_seconds"
+    ),
+    "sources.youtube": (
+        "enabled daily_search_budget daily_trending_budget daily_channel_budget "
+        "request_interval_seconds min_interval_minutes"
+    ),
+    "sources.twitter": (
+        "enabled mode cookie_env daily_search_budget daily_feed_budget daily_creator_budget "
+        "request_interval_seconds min_interval_minutes"
+    ),
+    "sources.zhihu": (
+        "enabled source_modes daily_search_budget daily_hot_budget daily_feed_budget "
+        "daily_creator_budget daily_related_budget request_interval_seconds "
+        "min_interval_minutes"
+    ),
+    "sources.reddit": (
+        "enabled backend source_modes daily_search_budget daily_hot_budget "
+        "daily_subreddit_budget daily_related_budget request_interval_seconds "
+        "min_interval_minutes"
+    ),
+    "sources.bangumi": (
+        "enabled username access_token subject_types source_modes daily_search_budget "
+        "daily_ranked_budget daily_latest_budget request_interval_seconds min_interval_minutes "
+        "bootstrap_limit"
+    ),
+    "scheduler": (
+        "enabled pause_on_extension_disconnect extension_disconnect_grace_seconds "
+        "discovery_cron pool_target_count account_sync_interval_hours "
+        "refresh_check_interval_seconds signal_event_threshold trending_refresh_hours "
+        "explore_refresh_hours discovery_limit delight_queue_limit "
+        "proactive_push_interval_seconds speculator_idle_interval_minutes "
+        "profile_consolidation_enabled profile_consolidation_interval_hours "
+        "profile_consolidation_like_target_upper profile_consolidation_like_target_soft "
+        "profile_consolidation_archive_enabled speculation_interval_minutes "
+        "speculation_ttl_days speculation_cooldown_days speculation_confirmation_threshold "
+        "speculation_max_active speculation_max_primary_interests "
+        "speculation_max_secondary_interests avoidance_speculation_interval_minutes "
+        "avoidance_speculation_ttl_days avoidance_speculation_cooldown_days "
+        "avoidance_speculation_confirmation_threshold avoidance_speculation_max_active "
+        "feedback_batch_threshold auto_update_enabled auto_update_check_interval_hours "
+        "auto_update_allow_prerelease auto_update_allowed_remotes"
+    ),
+    "scheduler.pool_source_shares": (
+        "bilibili xiaohongshu douyin youtube twitter zhihu reddit bangumi"
+    ),
+    "discovery": (
+        "unified_keyword_planner_enabled kw_cache_high kw_cache_low gen_batch fetch_batch "
+        "history_window_size history_window_hours claim_lease_minutes planner_poll_seconds "
+        "plan_ttl_hours admission_min_score candidate_eval_concurrency "
+        "inspiration_search_enabled inspiration_search_backends "
+        "inspiration_replace_merged_keywords inspiration_breadth multimodal_evaluation_enabled "
+        "multimodal_batch_size multimodal_image_max_px multimodal_image_quality "
+        "multimodal_image_timeout_seconds"
+    ),
+    "autostart": "enabled manage_ollama",
+    "saved_sync": "auto_sync_enabled",
+    "storage": "db_path",
+    "logging": (
+        "level file_level directory filename max_file_size_mb backup_count aggregate_budget_mb "
+        "unmanaged_truncate_mb unmanaged_max_age_days"
+    ),
+    "soul.preference": "satisfaction_filter_enabled",
+}
+
+
+def load_legacy_export_source(path: Path) -> Config:
+    """Read a rollback source without creating it or merging runtime overrides."""
+    raw = _read_on_disk_toml(path)
+    if not raw:
+        raise ConfigError("config.toml 不存在或为空，无法导出旧版配置。")
+    try:
+        config = _build_config(raw, consult_environment=False)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ConfigError("config.toml 结构无效，无法导出旧版配置。") from exc
+    # Check before projection: dropping a free primary can promote a paid fallback.
+    if uses_siliconflow_free(config.llm):
+        raise ConfigError("0.3.180 不支持当前免费模型路由，为避免切换至付费模型，已拒绝导出。")
+    return config
+
+
+def render_legacy_180_export(config: Config) -> str:
+    """Render an already projected fixed-provider configuration for v0.3.180."""
+    llm = config.llm
+    routes = [llm.fallback_provider, *(getattr(llm, key).provider for key in _LLM_MODULE_BUCKETS)]
+    if (
+        llm.instance_routing
+        or llm.default_provider not in _V180_CHAT
+        or any(name and name not in _V180_CHAT for name in routes)
+    ):
+        raise ConfigError("0.3.180 不支持当前聊天模型路由，请先选择旧版本支持的模型。")
+    embedding = llm.embedding
+    supported = {"", "ollama", "openai", "gemini", "openai_compatible", "dashscope"}
+    if embedding.provider not in supported or (
+        embedding.fallback_enabled and embedding.fallback_provider not in supported
+    ):
+        raise ConfigError("0.3.180 不支持当前 Embedding 路由，请先选择旧版本支持的模型。")
+
+    raw = tomllib.loads(_render_config_toml(config, consult_environment=False))
+    if "openai_compatible" in (llm.default_provider, *routes):
+        # 0.3.180 silently drops keyless chat providers during registration.
+        # Match the current SDK placeholder only in this versioned copy.
+        compatible = raw["llm"]["openai_compatible"]
+        if not compatible.get("base_url", "").strip():
+            raise ConfigError("0.3.180 的 openai_compatible 聊天路由必须配置 base_url。")
+        if not compatible.get("api_key", "").strip():
+            compatible["api_key"] = "not-needed"
+    # The old validator checks this field even when fallback is disabled.
+    if embedding.fallback_provider not in supported:
+        raw["llm"]["embedding"]["fallback_provider"] = ""
+    # An empty or wholly unknown list makes 0.3.180 silently enable its
+    # default search services, even if the user selected none of them.
+    discovery = raw["discovery"]
+    backends = [
+        name
+        for name in discovery["inspiration_search_backends"]
+        if name in {"local_cache", "platform_sources", "exa", "you"}
+    ]
+    if discovery["inspiration_search_enabled"] and not backends:
+        raise ConfigError("0.3.180 不支持已启用的灵感搜索来源，无法安全导出。")
+    discovery["inspiration_search_backends"] = backends
+    scheduler = raw["scheduler"]
+    for key in ("trending_refresh", "explore_refresh"):
+        # Never increase the request rate when reverting to whole hours.
+        scheduler[key + "_hours"] = max(1, (scheduler[key + "_minutes"] + 59) // 60)
+
+    lines: list[str] = []
+    for table, names in _V180_FIELDS.items():
+        section = raw
+        for part in table.split("."):
+            section = section[part]
+        lines.append(f"[{table}]")
+        for name in names.split():
+            if name not in section:
+                continue
+            value = section[name]
+            if isinstance(value, str):
+                literal = _toml_string(value)
+            elif isinstance(value, bool):
+                literal = _toml_bool(value)
+            elif isinstance(value, int | float):
+                literal = str(value)
+            elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+                literal = _toml_str_list(value)
+            else:
+                raise ConfigError(f"0.3.180 不支持导出 {table}.{name} 的值类型。")
+            lines.append(f"{name} = {literal}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def _render_source_date_preference_lines(source_cfg: object) -> list[str]:
@@ -7793,6 +8025,7 @@ def _render_config_toml(
             f"{config.scheduler.extension_disconnect_grace_seconds}",
             f"discovery_cron = {_toml_string(config.scheduler.discovery_cron)}",
             f"pool_target_count = {config.scheduler.pool_target_count}",
+            f"batch_platform_cap = {config.scheduler.batch_platform_cap}",
             f"copy_ready_target_count = {config.scheduler.copy_ready_target_count}",
             f"account_sync_interval_hours = {config.scheduler.account_sync_interval_hours}",
             "source_incremental_enabled = "

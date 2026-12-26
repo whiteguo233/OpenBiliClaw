@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -117,16 +119,32 @@ async def test_web_ticker_uses_source_deficit_and_formal_producer() -> None:
     }
 
 
-def test_web_is_in_every_refresh_producer_roster() -> None:
+@pytest.mark.asyncio
+async def test_web_is_in_every_refresh_producer_roster(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _PLATFORM_SOURCE_ORDER.count("web") == 1
     assert _PLATFORM_SOURCE_ORDER[-1] == "web"
 
-    deficit_source = inspect.getsource(ContinuousRefreshController._run_deficit_producers_once)
-    forever_source = inspect.getsource(ContinuousRefreshController.run_forever)
-    loop_source = inspect.getsource(ContinuousRefreshController._loop_web_producer)
-    assert '"web": self._tick_web_producer' in deficit_source
-    assert "self._loop_web_producer()" in forever_source
-    assert "await self._tick_web_producer()" in loop_source
+    controller = _controller(web_producer=_Producer())
+    tick = AsyncMock(return_value={"source_family": "web"})
+    monkeypatch.setattr(controller, "_tick_web_producer", tick)
+    results = await controller._run_deficit_producers_once()
+    assert results["web"] == {"source_family": "web"}
+    tick.assert_awaited_once_with()
+
+    # Observe actual registrations without starting any long-lived workers.
+    supervise = AsyncMock()
+    monkeypatch.setattr(controller, "_supervise_loop", supervise)
+    monkeypatch.setattr(controller, "_llm_work_allowed", lambda: False)
+    await controller.run_forever()
+    supervise.assert_any_await("web_producer", controller._loop_web_producer)
+
+    # Stop at the first actual tick, before the periodic loop sleeps.
+    monkeypatch.setattr(controller, "_llm_work_allowed", lambda: True)
+    tick.reset_mock()
+    tick.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(controller._loop_web_producer(), timeout=1)
+    tick.assert_awaited_once_with()
 
 
 def test_refresh_stranded_share_check_names_missing_web_producer(

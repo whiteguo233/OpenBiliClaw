@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from openbiliclaw.agent.approvals import ApprovalStore
 from openbiliclaw.agent.loop import AgentLoop
-from openbiliclaw.agent.tools import AgentToolContext, build_agent_tool_registry
+from openbiliclaw.agent.tools import AgentToolContext, ToolRegistry, build_agent_tool_registry
 from openbiliclaw.llm.base import LLMResponse
 from openbiliclaw.storage.database import Database
 from tests.test_agent_loop import FakeAgentLLM, _collect, _tool_call
@@ -47,6 +49,29 @@ async def test_new_chat_web_creation_redirects_before_any_approval(database, sou
     assert not any(event.type == "approval_request" for event in events)
 
 
+async def _execute_source_approval(
+    store: ApprovalStore, approval_id: str, registry: ToolRegistry
+) -> None:
+    """Only the executing phase may dispatch the recorded creation request."""
+    record = store.approve(approval_id)
+    assert record.status == "approved"
+    denied = await registry.dispatch(record.tool_name, record.arguments)
+    assert not denied.ok and denied.error == "approval_required"
+
+    store.mark_executing(approval_id)
+    result = None
+    try:
+        changed = {**record.arguments, "name": "Different subscription"}
+        denied = await registry.dispatch(record.tool_name, changed)
+        assert not denied.ok and denied.error == "approval_required"
+        result = await registry.dispatch(record.tool_name, dict(record.arguments))
+    finally:
+        store.mark_executed(approval_id, ok=result is not None and result.ok)
+    assert result.ok, result.content
+    replay = await registry.dispatch(record.tool_name, record.arguments)
+    assert not replay.ok and replay.error == "approval_required"
+
+
 async def test_native_platform_keyword_subscription_keeps_approval(database):
     args = {
         "source_type": "bilibili",
@@ -69,28 +94,42 @@ async def test_native_platform_keyword_subscription_keeps_approval(database):
     )
     request = next(event for event in events if event.type == "approval_request")
     assert "Python教程" in request.summary
-    assert len(store.list()) == 1
+    assert len(store.list(status="pending")) == 1
     assert database.get_all_recipes() == []
-    result = await registry.dispatch("create_source", args)
-    assert result.ok, result.content
-    assert database.get_all_recipes()[0]["config"]["query"] == "Python"
+    denied = await registry.dispatch("create_source", args)
+    assert not denied.ok and denied.error == "approval_required"
+    await _execute_source_approval(store, request.approval_id, registry)
+    (recipe,) = database.get_all_recipes()
+    assert recipe["config"]["query"] == "Python"
 
 
-async def test_persisted_legacy_web_approval_can_still_execute(database):
-    # Approval execution dispatches the already-reviewed payload; it never invokes
-    # the summary callback that guards newly submitted chat actions.
-    registry = build_agent_tool_registry(AgentToolContext(database=database))
-    result = await registry.dispatch(
-        "create_source",
-        {
+async def test_persisted_legacy_web_approval_can_still_execute(database, tmp_path):
+    # Version 1 records predate the dynamic feed flow and content fingerprints.
+    path = tmp_path / "chat_approvals.json"
+    legacy = {
+        "approval_id": "ap_legacy_web",
+        "tool_name": "create_source",
+        "status": "approved",
+        "summary": "Previously approved",
+        "arguments": {
             "source_type": "web",
             "name": "Previously approved",
             "strategy": "feed",
             "url": "https://example.com/feed",
         },
-    )
-    assert result.ok, result.content
-    assert database.get_all_recipes()[0]["source_type"] == "web"
+    }
+    path.write_text(json.dumps({"version": 1, "approvals": [legacy]}), encoding="utf-8")
+    store = ApprovalStore(path)
+    (restored,) = store.list(status="approved")
+    assert restored.arguments == legacy["arguments"]
+    registry = build_agent_tool_registry(AgentToolContext(database=database))
+    assert database.get_all_recipes() == []
+    await _execute_source_approval(store, restored.approval_id, registry)
+    (settled,) = ApprovalStore(path).list(status="executed")
+    assert settled.approval_id == legacy["approval_id"]
+    (recipe,) = database.get_all_recipes()
+    assert recipe["source_type"] == "web"
+    assert recipe["config"]["entry_url"] == legacy["arguments"]["url"]
 
 
 async def test_platform_label_cannot_route_feed_into_legacy_platform_recipes(database):
@@ -126,8 +165,6 @@ async def test_platform_label_cannot_route_feed_into_legacy_platform_recipes(dat
 
 
 async def test_chat_item_limit_survives_model_omitting_it_from_tool_intent(database, monkeypatch):
-    import json
-
     import httpx
 
     from tests.test_custom_feed_workflow import FEED_URL, _service

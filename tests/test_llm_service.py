@@ -147,6 +147,12 @@ def test_is_llm_rate_limit_error_detects_wrapped_provider_backoff() -> None:
             raise LLMProviderExecutionError("All providers failed") from err
     except LLMProviderExecutionError as wrapped:
         assert is_llm_rate_limit_error(wrapped)
+        assert is_llm_rate_limit_error(wrapped, retryable_only=True)
+
+    wrapped_billing = LLMProviderExecutionError("rate limit exceeded")
+    wrapped_billing.__cause__ = LLMRateLimitError("HTTP 402: insufficient balance")
+    assert is_llm_rate_limit_error(wrapped_billing)
+    assert not is_llm_rate_limit_error(wrapped_billing, retryable_only=True)
 
     assert is_llm_rate_limit_error(
         LLMProviderExecutionError("Provider gemini is cooling down after 429")

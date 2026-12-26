@@ -135,7 +135,12 @@ class _FakeFeedbackDatabase:
         return self._recommendation
 
     def update_recommendation_feedback(
-        self, recommendation_id: int, *, feedback_type: str, feedback_note: str = ""
+        self,
+        recommendation_id: int,
+        *,
+        feedback_type: str,
+        feedback_note: str = "",
+        event_id: int | None = None,
     ) -> None:
         self.projections.append(
             {
@@ -207,16 +212,26 @@ class TestSubmitFeedback:
             {"feedback_type": "dislike", "title": "机械键盘入门指南", "note": "太水了"}
         ]
 
-    async def test_duplicate_is_not_reprojected(self) -> None:
+    async def test_duplicate_can_repair_projection_without_repeating_cognition(self) -> None:
         db = _FakeFeedbackDatabase(recommendation=dict(_RECOMMENDATION))
-        ctx = AgentToolContext(database=db, event_ingress=_make_ingress(duplicate=True))
+        calls: list[dict[str, Any]] = []
+        ctx = AgentToolContext(
+            database=db,
+            event_ingress=_make_ingress(duplicate=True),
+            soul_engine=SimpleNamespace(
+                record_immediate_feedback_cognition=lambda **kwargs: calls.append(kwargs)
+            ),
+        )
         result = await _registry(build_feedback_tools, ctx=ctx).dispatch(
             "submit_feedback",
             {"recommendation_id": 7, "feedback_type": "like", "request_id": "fixed-key"},
         )
         assert result.ok
         assert "幂等去重" in result.content
-        assert db.projections == []
+        assert db.projections == [
+            {"recommendation_id": 7, "feedback_type": "like", "feedback_note": ""}
+        ]
+        assert calls == []
 
     async def test_comment_requires_note(self) -> None:
         ctx = AgentToolContext(

@@ -1559,8 +1559,8 @@ class EmbeddingService:
         self._store_vector(key, vector)
         return vector
 
-    async def probe(self) -> bool:
-        """Live readiness check — bypasses the cache and hits the provider once.
+    async def probe(self, *, raise_on_error: bool = False) -> bool:
+        """Bypass the cache, optionally preserving the cause for interactive probes.
 
         Returns ``True`` only when the provider currently returns a
         non-empty vector. The L1/L2 cache is bypassed on purpose: a
@@ -1577,6 +1577,8 @@ class EmbeddingService:
                 vector = await self._provider.embed(self._PROBE_TEXT, model=self._model)
             except Exception:
                 self._register_embedding_failure()
+                if raise_on_error:
+                    raise
                 return False
         if not vector:
             self._register_embedding_failure()

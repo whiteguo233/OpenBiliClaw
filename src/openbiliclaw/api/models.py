@@ -2782,6 +2782,7 @@ class SchedulerConfigOut(BaseModel):
     extension_disconnect_grace_seconds: int = 90
     discovery_cron: str = "0 */8 * * *"
     pool_target_count: int = 300
+    batch_platform_cap: int = Field(default=0, ge=0, le=10)
     copy_ready_target_count: int = Field(default=90, ge=0, le=600)
     pool_source_shares: dict[str, int] = Field(default_factory=dict)
     account_sync_interval_hours: int = 6

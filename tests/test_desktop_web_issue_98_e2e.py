@@ -8,9 +8,12 @@ import time
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 playwright_api = pytest.importorskip("playwright.sync_api")
 Page = playwright_api.Page
@@ -83,6 +86,8 @@ class Issue98Stub:
         self.feedback_received = threading.Event()
         self.feedback_delay_seconds = 0.0
         self.feedback_status = 200
+        self.profile_ready = threading.Event()
+        self.profile_ready.set()
         self.probe_posts: list[dict[str, Any]] = []
         self.probe_received = threading.Event()
         self.probe_status = 200
@@ -209,6 +214,8 @@ def issue_98_server() -> tuple[str, Issue98Stub]:
                     },
                 )
             if path == "/api/profile-summary":
+                if not state.profile_ready.wait(timeout=30):
+                    return _json_response(self, {"error": "profile not released"}, 504)
                 return _json_response(
                     self,
                     {
@@ -327,11 +334,20 @@ def issue_98_server() -> tuple[str, Issue98Stub]:
         thread.join(timeout=5)
 
 
+@pytest.fixture(scope="module")
+def chromium_browser() -> Iterator[playwright_api.Browser]:
+    with (
+        sync_playwright() as playwright,
+        playwright.chromium.launch(channel="chrome", headless=True) as browser,
+    ):
+        yield browser
+
+
 @pytest.fixture()
-def chromium_page() -> Page:
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(channel="chrome", headless=True)
-        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+def chromium_page(chromium_browser: playwright_api.Browser) -> Iterator[Page]:
+    # Reuse Chrome startup only. Keep cookies, storage and pending requests per case.
+    with chromium_browser.new_context(viewport={"width": 1440, "height": 1000}) as context:
+        page = context.new_page()
         page.add_init_script(
             """
             // Production keeps undo available for 10 seconds. Use a shorter but
@@ -363,7 +379,6 @@ def chromium_page() -> Page:
             """
         )
         yield page
-        browser.close()
 
 
 def _card_position(card: Any) -> tuple[float, float]:
@@ -914,16 +929,47 @@ def test_recommendation_cover_requests_are_bounded_before_scroll(
     assert 4 <= stub.image_proxy_reads < 80
 
 
+def test_open_inbox_populates_when_initial_profile_arrives(
+    issue_98_server: tuple[str, Issue98Stub],
+    chromium_page: Page,
+) -> None:
+    base_url, stub = issue_98_server
+    # Hold both the boot request and any refresh triggered by opening the inbox.
+    stub.profile_ready.clear()
+    try:
+        with chromium_page.expect_request("**/api/profile-summary"):
+            chromium_page.goto(f"{base_url}/web/", wait_until="domcontentloaded")
+        chromium_page.locator("#messagesBtn").click()
+        drawer = chromium_page.locator("#messagesDrawer")
+        expect(drawer).to_be_visible()
+        expect(drawer.locator(".message-item")).to_have_count(0)
+    finally:
+        stub.profile_ready.set()
+
+    expect(drawer.locator(".message-item.is-interest-probe")).to_contain_text("系统设计")
+    expect(drawer.locator(".message-item.is-avoidance-probe")).to_contain_text("标题党")
+    expect(chromium_page.locator("#metricUnread")).to_have_text("2")
+    expect(drawer).to_be_visible()
+    assert stub.probe_posts == []
+
+
+def _open_probe_inbox(page: Page, base_url: str) -> Any:
+    page.goto(f"{base_url}/web/")
+    # Opening the drawer snapshots its current messages. The page load event
+    # can precede profile hydration, so wait for both fixture probes first.
+    expect(page.locator("#metricUnread")).to_have_text("2")
+    page.locator("#messagesBtn").click()
+    drawer = page.locator("#messagesDrawer")
+    expect(drawer).to_be_visible()
+    return drawer
+
+
 def test_interest_and_avoidance_probe_actions_are_immediate_and_undoable(
     issue_98_server: tuple[str, Issue98Stub],
     chromium_page: Page,
 ) -> None:
     base_url, stub = issue_98_server
-    chromium_page.goto(f"{base_url}/web/")
-
-    chromium_page.locator("#messagesBtn").click()
-    drawer = chromium_page.locator("#messagesDrawer")
-    expect(drawer).to_be_visible()
+    drawer = _open_probe_inbox(chromium_page, base_url)
     interest = drawer.locator(".message-item.is-interest-probe")
     expect(interest).to_have_count(1)
     expect(interest.locator('[data-probe="confirm"]')).to_have_text("确认喜欢")
@@ -976,10 +1022,8 @@ def test_committed_probe_toast_names_its_domain(
     chromium_page: Page,
 ) -> None:
     base_url, stub = issue_98_server
-    chromium_page.goto(f"{base_url}/web/")
-
-    chromium_page.locator("#messagesBtn").click()
-    interest = chromium_page.locator("#messagesDrawer .message-item.is-interest-probe")
+    drawer = _open_probe_inbox(chromium_page, base_url)
+    interest = drawer.locator(".message-item.is-interest-probe")
     expect(interest).to_have_count(1)
     interest.locator('[data-probe="confirm"]').click()
 

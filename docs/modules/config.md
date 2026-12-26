@@ -1,5 +1,20 @@
 # 配置参考
 
+## 推荐批次的平台分散（待发布）
+
+在 `[scheduler]` 下设置 `batch_platform_cap = 3`，每 10 张推荐里同一平台的软上限为 3 张，按请求数量向上取整。请求 5 张时上限为 2 张，候选分差较大时仍可超出。旧配置无需迁移，默认 0 保持原排序。手写 TOML 中字段类型或范围无效时，加载会记录警告并按 0 处理。API 和保存操作会拒绝无效值。
+
+### 旧版配置升级与回退
+
+旧客户端调用 `PUT /api/config` 更新其他调度项时，省略 `batch_platform_cap` 会保留当前值。`pool_source_shares` 按提交的平台更新，旧表单未列出的平台保留已保存权重。`load_config()` 读取旧文件时不改写原文件，`save_config()` 保存时才写入新字段。此开关不改变数据目录或数据库结构。
+
+以下结果来自各发布标签的 `save_config()` 生成的合成 TOML，使用新版加载、保存，再交给对应旧版读取。
+
+| 后端版本 | 升级 | 回退 |
+| --- | --- | --- |
+| 0.3.241、0.3.220、0.3.200 | 默认关闭，保留候选池目标、文案水位、已有来源权重和刷新周期 | 旧版忽略新字段，可正常读取。若用旧版再次保存，新字段会被移除，下次升级后需重新开启。 |
+| 0.3.180 | 默认关闭，按既有规则把小时刷新周期转换为分钟 | 恢复升级前的 `config.toml` 备份，或使用 `config-export-legacy --target-version 0.3.180` 另存兼容副本。该版无法识别新版已有的 `llm_budget_max_calls` 等字段，即使关闭平台分散也无法直接读取新版保存的配置。 |
+
 ## 每日预算账本故障语义（待发布）
 
 既有 scheduler 金额和预留配置字段不变。共享账本无法读取/预留时，pause/stop 的准入约束不再降级为各进程独立计数；仅已确认的内置免费调用在故障中可继续，warn 延续提醒模式。
@@ -664,7 +679,7 @@ OpenCode Go 是 OpenCode 的订阅网关（Go / Go Plus，$10/月起），走 Op
 
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
-| `api_key` | string | `""` | 上游服务的 API Key |
+| `api_key` | string | `""` | 上游服务的 API Key；可留空——不鉴权的自建服务（vLLM / LM Studio / llama.cpp server 等）无需填写，适配器会发送占位 Key |
 | `model` | string | `""` | 上游服务的模型名（如 `llama-3.1-70b-versatile`、`Qwen/Qwen2.5-72B-Instruct-Turbo`、Azure 部署名等） |
 | `base_url` | string | `""` | **必填**。上游服务的 OpenAI 协议端点；缺失时配置校验会指向具体实例并拒绝保存 |
 | `api_flavor` | string | `""` | API 端点协议（issue #72）：`""` / `"chat_completions"` 走 `/v1/chat/completions`（默认）；`"responses"` 走 `/v1/responses`——部分第三方网关的 GPT 模型只开放这个端点 |
@@ -913,6 +928,20 @@ schema，命令会逐项告警，不会静默宣称无损。Embedding 的独立�
 daemon，保留当前 v2 文件和自动备份，再由操作者显式把导出副本换成旧版本使用的
 `config.toml`。导出文件含明文凭据：POSIX 权限会收紧为 `0600`；Windows 上应放在仅当前账户
 可访问的目录。完整参数与操作示例见 [CLI 文档](cli.md#openbiliclaw-config-export-legacy)。
+
+**回退到 0.3.180** 时，该版本会拒绝 `[scheduler]` 中的未知字段。
+使用 `openbiliclaw config-export-legacy --target-version 0.3.180` 生成独立副本。
+旧版会跳过空密钥的 OpenAI 兼容聊天端点。`render_legacy_180_export()` 只在主、备或模块路由选中了该端点且密钥为空时，向副本写入公开占位值 `not-needed`。已有密钥、未选用的端点和源文件保持原样。选中端点必须显式配置 `base_url`。
+`load_legacy_export_source(path)` 仅读取已有的主配置，避免把环境变量或
+`config.local.toml` 中的临时凭据和目录写入副本。源配置缺失、为空或损坏时拒绝导出。
+若主配置开启旧免费开关，或在全局链、独立模块链、Embedding 中使用硅基流动免费模型，
+命令会在投影前拒绝导出，避免将付费备选提升为默认模型。未使用的内置免费实例不受影响。
+`render_legacy_180_export(projected)` 接受 `project_config_to_legacy` 投影后的配置，
+仅写旧版支持的字段。热门、探索刷新周期从分钟换算为整小时，向上取整，最低一小时。
+例如 180 分钟仍是 3 小时，61 分钟改为 2 小时。旧版缺少新版的预算与限流、峰时策略、
+平台分散、新增平台和对应权重，使用副本前请核对费用、访问控制和环境变量。
+灵感搜索仅保留旧版支持的来源及原顺序。如果已开启灵感搜索且所选来源均不受支持，导出会中止，避免旧版自动启用其他服务。
+该命令不会新增迁移备份。设置页的 `config.toml.bak` 会随保存更新，不能用作长期恢复点。
 
 旧版扩展仍可写固定 Provider 字段：后端只更新同类型的第一个匹配实例，不会删除、合并或重排其它同类型实例。新版扩展直接读写 v2 `instances` / `default_chain` / `routes`：可维护端点身份和全局链，保存时会完整回传模块路由，因而不会把 PC Web 配置的模块链压回旧格式；模块链本身仍由 PC Web 编辑。
 
@@ -1422,6 +1451,7 @@ TOML 与显式环境变量覆盖在构造 `SchedulerConfig` 前统一归一为�
 | `extension_disconnect_grace_seconds` | int | `90` | 插件最后一个 `runtime-stream` 连接断开后的宽限秒数；小于等于 0 或无法解析时回退到 `90` |
 | `discovery_cron` | string | `"0 */8 * * *"` | 兼容旧配置的保留字段；当前 runtime 不消费这个 cron，发现补池由轮询、候选池缺口、行为阈值和下方策略间隔驱动。插件与桌面 Web 设置页均不再暴露该字段，只能通过手改 `config.toml` 保留 |
 | `pool_target_count` | int | `300` | 前端真实可换候选目标；允许范围 `1..600`。`count_pool_candidates()`（含预生成 / 分类 / 可打开 / 最近看过过滤 / topic window）达到目标时 refresh（含 `force_refresh`）返回 `pool_at_cap` 不再 discover；后台定时 refresh 采用约 90% 的低水位，略低于目标时不立即跑 discovery，等库存真正低于水位再补货。raw 素材库存由独立 raw ceiling `max(pool_target_count * 2, pool_target_count + 120)` 控制，不再被压成与可换目标相同 |
+| `batch_platform_cap` | int | `0` | 经典推荐每 10 张卡片的同平台软上限，取值 `0..10`。`0` 关闭平台分散。`save_config()` 拒绝非整数和越界值。 |
 | `account_sync_interval_hours` | int | `6` | 账户侧长期信号同步间隔；运行时会低频拉取 history / favorites / following |
 | `source_incremental_enabled` | bool | `false` | 八源扩展账号周期回拉的显式总开关。默认关闭，避免需要前台任务页的平台定期切换标签页并抢走焦点；旧配置未包含该字段时同样按关闭处理。只影响 runtime 自动入队，不影响手动初始化、手动 `fetch-*` 或正常 discovery |
 | `source_incremental_hours` | int | `24` | `source_incremental_enabled=true` 后使用的全局周期（小时），范围 `0..168`；`0` 仍会关闭八源周期回拉。它复用浏览器登录态，不是无浏览器后台同步 |

@@ -1,4 +1,5 @@
 import re
+import subprocess
 from pathlib import Path
 
 
@@ -135,17 +136,30 @@ def test_desktop_source_status_poll_keeps_dashboard_current() -> None:
     app_js = Path("src/openbiliclaw/web/desktop/assets/js/app.js").read_text(encoding="utf-8")
 
     poll = re.search(
-        r"// Login happens outside this page.*?"
-        r"setInterval\(\(\) => \{(?P<body>.*?)\n    \}, 30000\);",
+        r"sourceStatusPollTimer\s*=\s*window\.setInterval\(\(\) => \{"
+        r"(?P<body>.*?)\n    \}, 30000\);",
         app_js,
         flags=re.S,
     )
     assert poll is not None, "desktop source-status fallback poll not found"
     body = poll.group("body")
-    assert "if (document.hidden) return;" in body
-    assert "void renderSourcesStatus();" in body
-    assert "sourceStatusList" not in body
-    assert "offsetParent" not in body
+    # Exercise the actual callback without a DOM. A reference to a settings
+    # drawer or its layout would break dashboard-only polling.
+    script = (
+        f"function poll(document, _authOverlayShown) {{{body}}}"
+        + """
+        const assert = require("node:assert/strict");
+        let polls = 0;
+        function renderSourcesStatus() { polls++; }
+        function refreshSourceAttention() {}
+        poll({hidden: true}, false);
+        poll({hidden: false}, true);
+        assert.equal(polls, 0);
+        poll({hidden: false}, false);
+        assert.equal(polls, 1);
+    """
+    )
+    subprocess.run(["node", "--input-type=commonjs", "-e", script], check=True, timeout=10)
 
 
 def test_desktop_sync_error_chip_uses_readable_theme_foreground() -> None:

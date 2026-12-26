@@ -227,13 +227,10 @@ class LLMProviderExecutionError(LLMServiceError):
     """Raised when the underlying provider or registry call fails."""
 
 
-_RATE_LIMIT_ERROR_MARKERS = (
-    "rate limit",
-    "429",
+# Legacy providers can surface payment errors as text alone, sometimes
+# beneath an otherwise generic "429" wrapper.
+_BILLING_ERROR_MARKERS = (
     "402",
-    "cooling down",
-    "too many requests",
-    "resource exhausted",
     "quota exceeded",
     "payment required",
     "insufficient balance",
@@ -243,26 +240,44 @@ _RATE_LIMIT_ERROR_MARKERS = (
     "余额不足",
     "账户余额",
 )
+_RATE_LIMIT_ERROR_MARKERS = (
+    "rate limit",
+    "429",
+    "cooling down",
+    "too many requests",
+    "resource exhausted",
+    *_BILLING_ERROR_MARKERS,
+)
 
 
-def is_llm_rate_limit_error(exc: BaseException) -> bool:
+def is_llm_rate_limit_error(exc: BaseException, *, retryable_only: bool = False) -> bool:
     """Return True when an exception chain represents provider backoff.
 
     Batch callers use this to avoid exploding one provider-limit event
     into N doomed per-item calls while the registry is already cooling
-    down.
+    down. For a delayed retry, inspect the typed cause even when a wrapper
+    already contains the generic "rate limit" text.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
+    matched = False
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, LLMRateLimitError):
-            return True
         message = str(current).lower()
-        if any(marker in message for marker in _RATE_LIMIT_ERROR_MARKERS):
+        if isinstance(current, LLMRateLimitError):
+            if retryable_only and not current.retry_after_backoff:
+                return False
+            matched = True
+        if retryable_only and (
+            "insufficient_quota" in message
+            or any(marker in message for marker in _BILLING_ERROR_MARKERS)
+        ):
+            return False
+        matched = matched or any(marker in message for marker in _RATE_LIMIT_ERROR_MARKERS)
+        if matched and not retryable_only:
             return True
         current = current.__cause__ or current.__context__
-    return False
+    return matched
 
 
 @dataclass(frozen=True)

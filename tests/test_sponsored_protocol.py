@@ -82,3 +82,28 @@ def test_unknown_error_code_maps_to_upstream_error() -> None:
     assert isinstance(error, SponsoredUpstreamError)
     assert error.actual_code == "SOMETHING_NEW"
     assert is_fallback_allowed(error)
+
+
+@pytest.mark.parametrize(
+    ("message", "cause"),
+    [
+        ("upstream account balance is insufficient", "上游"),
+        ("account balance below the stop floor", "组件"),
+        ("conservation mode: only core tasks are enabled", "核心任务"),
+        ("unexpected private detail http://private.example", "共享"),
+    ],
+)
+def test_balance_diagnostics_preserve_only_known_causes(message: str, cause: str) -> None:
+    from openbiliclaw.llm.base import LLMRateLimitError, safe_llm_failure_message
+    from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+
+    error = error_from_payload({"code": "BALANCE_LOW", "message": message})
+    assert isinstance(error, SponsoredBalanceLowError)
+    with pytest.raises(LLMRateLimitError) as raised:
+        SponsoredChatAdapter._raise(error)
+    assert not raised.value.retry_after_backoff
+    display = safe_llm_failure_message(raised.value)
+    assert cause in display and "429" not in display
+    assert message not in display and message not in str(error)
+    assert "402" not in display
+    assert "429" in safe_llm_failure_message(LLMRateLimitError("BALANCE_LOW"))

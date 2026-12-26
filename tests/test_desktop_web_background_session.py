@@ -1,4 +1,5 @@
 import re
+import subprocess
 from pathlib import Path
 
 APP_JS = Path("src/openbiliclaw/web/desktop/assets/js/app.js").read_text(encoding="utf-8")
@@ -24,9 +25,32 @@ def test_hidden_desktop_tab_does_not_hydrate_or_open_runtime_stream() -> None:
     # path (forceHydrate) is allowed to seed/replace it.
     assert "await hydrateFromBackend({ replaceRecommendations: forceHydrate });" in start
     assert "if (!document.hidden) connectRuntimeStream();" in start
-    assert "if (document.hidden) return;" in stream
-    assert "WebSocket.CONNECTING" in stream
-    assert "WebSocket.OPEN" in stream
+    script = (
+        f"function connect(document, _authOverlayShown) {{{stream}}}"
+        + """
+        const assert = require("node:assert/strict");
+        let desktopRuntimeReconnectTimer = null;
+        const state = {};
+        const getRuntimeStreamUrl = () => "ws://localhost/runtime";
+        let connections = 0;
+        class WebSocket {
+          static CONNECTING = 0;
+          static OPEN = 1;
+          constructor() { connections++; this.readyState = WebSocket.CONNECTING; }
+          addEventListener() {}
+        }
+        connect({hidden: true}, false);
+        connect({hidden: false}, true);
+        assert.equal(connections, 0);
+        connect({hidden: false}, false);
+        connect({hidden: false}, false);
+        state.runtimeSocket.readyState = WebSocket.OPEN;
+        connect({hidden: false}, false);
+        assert.equal(connections, 1);
+    """
+    )
+    subprocess.run(["node", "--input-type=commonjs", "-e", script], check=True, timeout=10)
+
     # Boot uses the visibility-aware session boundary instead of directly
     # hydrating and connecting every restored browser tab.
     assert "void startDesktopBackendSession({ forceHydrate: true });" in APP_JS

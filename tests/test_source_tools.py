@@ -26,19 +26,18 @@ class TestSourceToolDispatcher:
         db = self._make_db(tmp_path)
         dispatcher = SourceToolDispatcher(db)
 
-        result = dispatcher.dispatch(
-            {
-                "name": "create_source",
-                "arguments": {
-                    "source_type": "xiaohongshu",
-                    "name": "小红书-机械键盘",
-                    "strategy": "search",
-                    "query": "机械键盘",
-                },
-            }
-        )
+        args = {
+            "source_type": "xiaohongshu",
+            "name": "小红书-机械键盘",
+            "strategy": "search",
+            "query": "机械键盘",
+        }
+        denied = dispatcher.dispatch({"name": "create_source", "arguments": args})
+        assert "需要用户审批" in denied
+        assert db.get_all_recipes() == []
 
-        assert "小红书-机械键盘" in result
+        result = build_source_tool_registry(db).dispatch_sync("create_source", args, approved=True)
+        assert result.ok and "小红书-机械键盘" in result.content
         recipes = db.get_all_recipes()
         assert len(recipes) == 1
         assert recipes[0]["source_type"] == "xiaohongshu"
@@ -67,14 +66,16 @@ class TestSourceToolDispatcher:
         self, tmp_path: Path
     ) -> None:
         db = self._make_db(tmp_path)
-        build_source_tool_registry(db).dispatch_sync(
+        created = build_source_tool_registry(db).dispatch_sync(
             "create_source",
             {
                 "source_type": "web",
                 "url": "https://news.example.com/feed.xml",
                 "strategy": "feed",
             },
+            approved=True,
         )
+        assert created.ok, created.content
         recipe = db.get_all_recipes()[0]
         result = SourceToolDispatcher(db).dispatch(
             {
@@ -123,26 +124,26 @@ class TestSourceToolDispatcher:
         )
         dispatcher = SourceToolDispatcher(db)
 
-        result = dispatcher.dispatch(
-            {
-                "name": "toggle_source",
-                "arguments": {"id": "r1", "enabled": False},
-            }
-        )
-        assert "禁用" in result
+        args = {"id": "r1", "enabled": False}
+        denied = dispatcher.dispatch({"name": "toggle_source", "arguments": args})
+        assert "需要用户审批" in denied
+        assert db.get_all_recipes()[0]["enabled"]
+
+        result = build_source_tool_registry(db).dispatch_sync("toggle_source", args, approved=True)
+        assert result.ok and "禁用" in result.content
         assert db.get_enabled_recipes() == []
 
     def test_toggle_nonexistent(self, tmp_path: Path) -> None:
         db = self._make_db(tmp_path)
         dispatcher = SourceToolDispatcher(db)
 
-        result = dispatcher.dispatch(
-            {
-                "name": "toggle_source",
-                "arguments": {"id": "nope", "enabled": True},
-            }
-        )
-        assert "未找到" in result
+        args = {"id": "nope", "enabled": True}
+        denied = dispatcher.dispatch({"name": "toggle_source", "arguments": args})
+        assert "需要用户审批" in denied
+
+        result = build_source_tool_registry(db).dispatch_sync("toggle_source", args, approved=True)
+        assert "未找到" in result.content
+        assert db.get_all_recipes() == []
 
     def test_unknown_tool(self, tmp_path: Path) -> None:
         db = self._make_db(tmp_path)

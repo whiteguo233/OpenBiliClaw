@@ -919,6 +919,7 @@ class OpenClawAdapter:
                 stored_recommendation_id,
                 feedback_type=stored_feedback_type,
                 feedback_note=stored_note,
+                event_id=item_receipt.event_id,
             )
             project_feedback(
                 self.services.database,

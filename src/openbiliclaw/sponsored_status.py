@@ -26,6 +26,8 @@ if TYPE_CHECKING:
 UPDATE_URL = "https://github.com/whiteguo233/OpenBiliClaw/releases/latest"
 _directory: Path | None = None
 
+FREE_EMBEDDING_UNAVAILABLE = "免费向量服务探测失败，请在模型设置中重新测试连接。"
+
 GUIDANCE = {
     "AUTH_FAILED": (
         "免费方案凭据不可用",
@@ -44,8 +46,23 @@ GUIDANCE = {
         "这不是凭据过期，更新版本不保证恢复额度。",
     ),
     "BALANCE_LOW": (
-        "免费服务额度不足",
-        "免费服务账户当前额度不足，请稍后重试，或在模型设置改用自己的 API Key。",
+        "免费服务共享账户暂不可用",
+        "免费模型共用项目账户。请联系项目维护者检查共享账户状态和余额，恢复后再测试连接。",
+    ),
+}
+
+
+# IPC v2 has no separate source field. Only these exact runtime messages
+# identify a cause. Never forward provider text or infer an HTTP status.
+BALANCE_MESSAGES = {
+    "upstream account balance is insufficient": (
+        "硅基流动上游拒绝了免费模型请求。请联系项目维护者检查共享账户的余额和可用状态。"
+    ),
+    "account balance below the stop floor": (
+        "免费组件因共享账户状态异常或余额低于保护下限暂停请求。请联系项目维护者。"
+    ),
+    "conservation mode: only core tasks are enabled": (
+        "免费组件已启用余额保护，当前仅允许核心任务。请等待共享账户恢复。"
     ),
 }
 

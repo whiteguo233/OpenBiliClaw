@@ -211,7 +211,9 @@ def test_chat_toast_does_not_cover_composer(chromium_page: Page, width: int, hei
     composer = chromium_page.locator("#chatForm").bounding_box()
     assert toast is not None and composer is not None
     assert toast["y"] + toast["height"] <= composer["y"], "toast covers chat composer"
-    chromium_page.get_by_role("button", name="发送", exact=True).click(timeout=1000)
+    send = chromium_page.locator("#chatForm").get_by_role("button", name="发送", exact=True)
+    playwright_api.expect(send).to_be_in_viewport()
+    send.click()
     assert chromium_page.evaluate("window.submissions") == 1
 
 

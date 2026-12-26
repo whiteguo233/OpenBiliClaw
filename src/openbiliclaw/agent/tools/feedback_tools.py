@@ -156,9 +156,6 @@ async def _submit_feedback(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     item_receipt = receipt.items[0]
 
     label = _FEEDBACK_TYPE_LABELS[feedback_type]
-    if item_receipt.duplicate:
-        return f"该反馈已提交过（幂等去重），未重复记录：「{short(title, 40)}」的{label}。"
-
     # Durable first write is the commit boundary; the projection is a
     # retryable repair, same shape as the OpenClaw adapter path.
     await maybe_await(
@@ -166,8 +163,12 @@ async def _submit_feedback(ctx: AgentToolContext, args: dict[str, Any]) -> str:
             recommendation_id,
             feedback_type=feedback_type,
             feedback_note=note,
+            event_id=item_receipt.event_id,
         )
     )
+
+    if item_receipt.duplicate:
+        return f"该反馈已提交过（幂等去重），未重复记录：「{short(title, 40)}」的{label}。"
 
     hook = getattr(ctx.soul_engine, "record_immediate_feedback_cognition", None)
     if item_receipt.inserted and callable(hook):

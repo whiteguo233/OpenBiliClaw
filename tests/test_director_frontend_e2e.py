@@ -168,6 +168,7 @@ def _route_api(
 
 _INIT = """
 window.__directorHidden = false;
+window.__OBC_TEST_UNDO_WINDOW_MS = 100;
 Object.defineProperty(document, 'hidden', {configurable:true,get:()=>window.__directorHidden});
 window.WebSocket = class FakeWebSocket {
   static OPEN=1;
@@ -193,19 +194,25 @@ def test_initial_generation_and_exact_batch_feedback_in_real_browser(
         page.add_init_script(_INIT)
         calls = _route_api(page, needs_generation=True)
         try:
-            page.goto(f"{director_asset_server}/{surface}/")
+            with page.expect_response("**/api/recommendations/director/present") as receipt:
+                page.goto(f"{director_asset_server}/{surface}/")
+            assert receipt.value.ok
             cards = page.locator('[data-batch-ref="batch_director_fixture"]')
             playwright_api.expect(cards).to_have_count(10, timeout=20000)
-            playwright_api.expect(cards.first).to_be_visible()
-            page.wait_for_timeout(500)
+            playwright_api.expect(cards.first).to_be_in_viewport()
+            playwright_api.expect(cards.last).not_to_be_in_viewport()
             generated = [call for call in calls if call["path"].endswith("/generate")]
             assert len(generated) == 1
             assert generated[0]["body"]["request_id"]
+            with page.expect_response("**/api/feedback") as response:
+                cards.first.get_by_role("button", name="喜欢", exact=True).click()
+            assert response.value.ok
             presented = [call for call in calls if call["path"].endswith("/present")]
             assert 0 < len(presented) < 10
             assert all(call["body"]["batch_ref"] == "batch_director_fixture" for call in presented)
-            cards.first.get_by_role("button", name="喜欢", exact=True).click()
-            page.wait_for_timeout(10500 if surface == "web" else 300)
+            seen = {key for call in presented for key in call["body"]["item_keys"]}
+            assert "bilibili:BV1DIR1" in seen
+            assert "bilibili:BV1DIR10" not in seen
             feedback = [call for call in calls if call["path"] == "/feedback"]
             assert len(feedback) == 1
             assert feedback[0]["body"]["recommendation_id"] == 1
@@ -229,13 +236,14 @@ def test_hidden_restored_cards_not_acknowledged_until_foreground(
             page.goto(f"{director_asset_server}/{surface}/")
             cards = page.locator('[data-batch-ref="batch_director_fixture"]')
             playwright_api.expect(cards).to_have_count(10, timeout=20000)
-            page.wait_for_timeout(500)
+            playwright_api.expect(cards.first).to_be_in_viewport()
             assert not [call for call in calls if call["path"].endswith("/present")]
-            page.evaluate(
-                "window.__directorHidden=false;"
-                "document.dispatchEvent(new Event('visibilitychange'))"
-            )
-            page.wait_for_timeout(500)
+            with page.expect_response("**/api/recommendations/director/present") as receipt:
+                page.evaluate(
+                    "window.__directorHidden=false;"
+                    "document.dispatchEvent(new Event('visibilitychange'))"
+                )
+            assert receipt.value.ok
             assert [call for call in calls if call["path"].endswith("/present")]
             assert not [call for call in calls if call["path"].endswith("/generate")]
         finally:

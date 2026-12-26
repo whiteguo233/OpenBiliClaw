@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import secrets
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import Callable
 
     from openbiliclaw.storage.database import Database
@@ -29,14 +31,50 @@ _TASK_TABLES = frozenset(
 )
 
 
-def _verify_claim_token(row: Any, expected_claim_token: str | None) -> None:
-    """Enforce non-empty constant-time claim token matching when requested."""
-    if expected_claim_token is None:
-        return
-    actual = str(row["claim_token"] or "").strip()
-    expected = str(expected_claim_token or "").strip()
-    if not actual or not expected or not secrets.compare_digest(actual, expected):
-        raise PermissionError("task_claim_conflict")
+@dataclass(frozen=True)
+class LegacyDiscoveryClaim:
+    """Snapshot of the first tokenless Reddit or Zhihu discovery claim."""
+
+    claimed_at: str
+
+
+def _read_for_update(
+    conn: sqlite3.Connection,
+    table: str,
+    task_id: str,
+    expected_claim_token: str | LegacyDiscoveryClaim | None,
+) -> sqlite3.Row:
+    """Recheck ownership under the same write lock as every receipt mutation."""
+    row: sqlite3.Row | None
+    if isinstance(expected_claim_token, LegacyDiscoveryClaim):
+        if table not in {"reddit_tasks", "zhihu_tasks"}:
+            raise PermissionError("task_claim_conflict")
+        row = conn.execute(
+            f"""
+            SELECT status, result_json FROM {table}
+            WHERE id = ? AND type <> 'bootstrap_events' AND status = 'in_progress'
+              AND claim_token = '' AND claimed_at = ?
+              AND datetime(claimed_at) > datetime('now', '-15 minutes')
+            """,  # noqa: S608
+            (task_id, expected_claim_token.claimed_at),
+        ).fetchone()
+        if row is None:
+            raise PermissionError("task_claim_conflict")
+        return row
+
+    claim_column = ", claim_token" if expected_claim_token is not None else ""
+    row = conn.execute(
+        f"SELECT status, result_json{claim_column} FROM {table} WHERE id = ?",  # noqa: S608
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(task_id)
+    if expected_claim_token is not None:
+        actual = str(row["claim_token"] or "").strip()
+        expected = expected_claim_token.strip()
+        if not actual or not expected or not secrets.compare_digest(actual, expected):
+            raise PermissionError("task_claim_conflict")
+    return row
 
 
 def parse_task_result(raw: object) -> dict[str, Any]:
@@ -63,7 +101,7 @@ def mutate_unstaged_result(
     task_id: str,
     mutate: Callable[[dict[str, Any]], dict[str, Any]],
     terminal_status: str | None = None,
-    expected_claim_token: str | None = None,
+    expected_claim_token: str | LegacyDiscoveryClaim | None = None,
     finish_staged: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """Serialize one legacy mutation and reject it after a final is staged.
@@ -81,19 +119,16 @@ def mutate_unstaged_result(
     normalized_terminal = str(terminal_status or "").strip()
     if normalized_terminal and normalized_terminal not in {"completed", "failed"}:
         raise ValueError(f"unsupported terminal task status: {normalized_terminal}")
-    if finish_staged and (not expected_claim_token or not normalized_terminal):
+    if finish_staged and (
+        not isinstance(expected_claim_token, str)
+        or not expected_claim_token
+        or not normalized_terminal
+    ):
         raise ValueError("finishing a staged receipt requires a fenced terminal result")
     conn = database.open_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        claim_column = ", claim_token" if expected_claim_token is not None else ""
-        row = conn.execute(
-            f"SELECT status, result_json{claim_column} FROM {table} WHERE id = ?",  # noqa: S608
-            (task_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(task_id)
-        _verify_claim_token(row, expected_claim_token)
+        row = _read_for_update(conn, table, task_id, expected_claim_token)
         current = parse_task_result(row["result_json"])
         if str(row["status"] or "").strip() in {"completed", "failed"}:
             conn.commit()
@@ -144,7 +179,7 @@ def stage_terminal_result(
     task_id: str,
     terminal_status: str,
     merge: Callable[[dict[str, Any]], dict[str, Any]],
-    expected_claim_token: str | None = None,
+    expected_claim_token: str | LegacyDiscoveryClaim | None = None,
 ) -> dict[str, Any]:
     """Publish a canonical final payload while leaving the task nonterminal.
 
@@ -160,14 +195,7 @@ def stage_terminal_result(
     conn = database.open_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        claim_column = ", claim_token" if expected_claim_token is not None else ""
-        row = conn.execute(
-            f"SELECT status, result_json{claim_column} FROM {table} WHERE id = ?",  # noqa: S608
-            (task_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(task_id)
-        _verify_claim_token(row, expected_claim_token)
+        row = _read_for_update(conn, table, task_id, expected_claim_token)
         current = parse_task_result(row["result_json"])
         if str(row["status"] or "").strip() in {"completed", "failed"}:
             conn.commit()
@@ -199,7 +227,7 @@ def complete_staged_result(
     *,
     table: str,
     task_id: str,
-    expected_claim_token: str | None = None,
+    expected_claim_token: str | LegacyDiscoveryClaim | None = None,
 ) -> bool:
     """Flip an already-staged task terminal without replacing result_json."""
     if table not in _TASK_TABLES:
@@ -207,14 +235,7 @@ def complete_staged_result(
     conn = database.open_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        claim_column = ", claim_token" if expected_claim_token is not None else ""
-        row = conn.execute(
-            f"SELECT status, result_json{claim_column} FROM {table} WHERE id = ?",  # noqa: S608
-            (task_id,),
-        ).fetchone()
-        if row is None:
-            raise KeyError(task_id)
-        _verify_claim_token(row, expected_claim_token)
+        row = _read_for_update(conn, table, task_id, expected_claim_token)
         status = str(row["status"] or "").strip()
         if status == "completed":
             conn.commit()

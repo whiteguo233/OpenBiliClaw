@@ -1147,18 +1147,18 @@ def _maybe_openai_compatible_provider(
     keep cost / model accounting separate. Refuses to register without a
     ``base_url`` — that's the whole point of this provider; without it
     the call would just hit api.openai.com and would be indistinguishable
-    from ``[llm.openai]`` (and would 401 against the wrong key)."""
+    from ``[llm.openai]`` (and would 401 against the wrong key). The key is
+    optional: self-hosted servers (vLLM / LM Studio / llama.cpp server, ...)
+    often run without authentication, so an empty key sends a placeholder."""
     if "openai_compatible" in overrides:
         return overrides["openai_compatible"]
     cfg = config.llm.openai_compatible
-    if not cfg.api_key.strip():
-        return None
     if not cfg.base_url.strip():
         # Surfaced as a ConfigIssue in _collect_config_issues; here we
         # just refuse to construct a misconfigured provider.
         return None
     return OpenAIProvider(
-        api_key=cfg.api_key,
+        api_key=cfg.api_key.strip() or _NO_AUTH_OPENAI_API_KEY,
         model=cfg.model or "gpt-4o-mini",
         base_url=cfg.base_url,
         provider_name="openai_compatible",
