@@ -132,6 +132,15 @@ class InsightAnalyzer:
             for item in payload
             if isinstance(item, dict) and model_text(item.get("hypothesis"))
         ]
+        # A model can quote a rejected claim or cite its own answer. Only
+        # exempt a verbatim observation, never a substring of a user denial.
+        claims = {self._normalize_text(row.hypothesis) for row in existing_insights or ()}
+        claims.update(self._normalize_text(row.hypothesis) for row in hypotheses)
+        claims.difference_update(self._normalize_text(row.observation) for row in awareness_notes)
+        for item in hypotheses:
+            item.evidence = [
+                line for line in item.evidence if self._normalize_text(line) not in claims
+            ]
         # Normalization can discard every evidence element, e.g. when a model
         # copies note objects or emits only placeholders. Do not promote a
         # guess or consume the batch if it produced no supported hypotheses.
@@ -367,7 +376,7 @@ class InsightAnalyzer:
 
     @staticmethod
     def _normalize_text(value: str) -> str:
-        return "".join(value.split())
+        return " ".join(value.split()).rstrip("。.!！?？ ")
 
     @staticmethod
     def _clamp_confidence(raw_value: object) -> float:

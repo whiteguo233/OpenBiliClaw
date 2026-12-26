@@ -565,6 +565,88 @@ async def test_new_insights_keep_behavior_without_recycling_profile_labels(neste
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "include_prior"),
+    [
+        ("用户沉迷看明星娱乐八卦。", True),
+        ("用户沉迷看明星娱乐八卦。", False),
+        ("用户可能也关注明星访谈。", True),
+    ],
+)
+async def test_claim_copy_cannot_be_its_own_or_a_prior_source(
+    title: str, include_prior: bool
+) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    rejected = InsightHypothesis(
+        hypothesis="用户沉迷看明星娱乐八卦。", confidence=0.36, user_verdict="rejected"
+    )
+    service = FakeStructuredService(
+        json.dumps(
+            {
+                "hypotheses": [
+                    {
+                        "hypothesis": title,
+                        "evidence": ["用户沉迷看明星娱乐八卦。"],
+                        "confidence": 0.36,
+                    }
+                ]
+            }
+        )
+    )
+    with pytest.raises(InsightGenerationError, match="text evidence"):
+        await InsightAnalyzer(service).analyze(
+            awareness_notes=[
+                AwarenessNote(
+                    observation="用户说并不喜欢明星八卦，之前看访谈只为听摄影师讲现场布光。"
+                )
+            ],
+            existing_insights=[rejected] if include_prior else [],
+            preference={},
+            soul_profile={},
+        )
+    assert len(service.calls) == 1
+    assert rejected.evidence == [] and rejected.user_verdict == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_claim_filter_keeps_independent_evidence_and_direct_observations() -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
+
+    service = FakeStructuredService(
+        json.dumps(
+            [
+                {"hypothesis": "喜欢八卦", "evidence": ["喜欢八卦。"]},
+                {"hypothesis": "想学 MIDI 音序", "evidence": ["打算作曲。"]},
+                {"hypothesis": "打算作曲", "evidence": ["想学  MIDI 音序"]},
+                {
+                    "hypothesis": "对摄影感兴趣。",
+                    "evidence": ["喜欢八卦！", "对摄影感兴趣", "不喜欢八卦", "收藏了布光演示"],
+                },
+                {"hypothesis": "在学摄影。", "evidence": ["在学摄影。"]},
+            ]
+        )
+    )
+    results = await InsightAnalyzer(service).analyze(
+        awareness_notes=[
+            AwarenessNote(observation="不喜欢八卦，收藏了布光演示"),
+            AwarenessNote(observation="在学摄影"),
+        ],
+        existing_insights=[
+            InsightHypothesis(hypothesis="喜欢八卦。", user_verdict="rejected"),
+            InsightHypothesis(hypothesis="在学摄影。"),
+        ],
+        preference={},
+        soul_profile={},
+    )
+    assert [(row.hypothesis, row.evidence) for row in results] == [
+        ("对摄影感兴趣。", ["不喜欢八卦", "收藏了布光演示"]),
+        ("在学摄影。", ["在学摄影。"]),
+    ]
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_no_update_notices_do_not_become_user_insights_or_require_a_call() -> None:
     from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
 
