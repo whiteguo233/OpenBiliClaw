@@ -15,7 +15,7 @@
 | 中间件顺序与 `lifespan` 迁移 | `CORSMiddleware` 移至最外层，`proxy_recommendation_api` 置于 `_init_active_write_guard` 与 `_degraded_mode_guard` 内层；`api/app.py` 与 `api/custom_sources.py` 全部 7 处已废弃 `on_event` 迁移至 FastAPI `lifespan`，补全停机/热重载/probe 资源与任务清理；scrypt 与同步 Ollama 启停下沉至 `asyncio.to_thread`。 |
 | 日志清理白名单 | `logging_setup.py` 的 `_sweep_unmanaged_logs` 仅操作非符号链接的常规 `*.log*`（或配置日志前缀）文件，绝不截断或删除目录内任意非日志文件。 |
 
-知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展回执如果恰在落库前被新租约接手，数据库拒绝变更并同样返回 409。 如果旧扩展已经暂存首个终态、但在提交状态前中断，新扩展重领后使用新 token 原子完成该终态，保留旧的 canonical 内容。旧扩展、个人行为导入和 native save 保留既有契约。
+知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展仍可按任务 ID 回传首次领取的发现结果。未领取、领取已满 15 分钟，或写入前已由新租约接手的旧回执返回 409。发现任务过期后仅支持带 `discovery_lease=true` 的扩展重领，避免旧回执覆盖新结果。旧扩展已暂存首个终态但未提交状态时，新扩展重领后使用新 token 原子完成该终态并保留已暂存的内容。个人行为导入和原生保存沿用各自协议。
 
 ## B 站主账号扫码登录（待发布）
 
@@ -751,6 +751,7 @@ Web／扩展沿用「设置 → 日志 → 异常报警」；原生 App 使用�
 
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
+| `POST /api/sources/{reddit,zhihu}/task-result` | ✅ | 发现任务支持旧扩展已领取的无令牌回执和新扩展的租约回执。旧扩展可在首次领取后 15 分钟内回传 `partial`、`ok`、`empty` 或 `failed`。缺失或未知状态返回 422（`invalid_task_status`），保留已有分批结果和任务状态。若已暂存终态，重试只按已存结果完成任务。任务被新租约接手后，旧回执返回 409。 |
 | `GET /api/sources/zhihu/next-task` | ✅ | native-save job 仍是用户显式动作；自动 bootstrap / discovery 在每次 claim 前动态检查 `sources.zhihu.enabled` 与全局 scheduler / 增量总开关。来源关闭时返回 bodyless 204，scheduler-owned 的增量任务会被标记 `failed`（避免卡住其它来源的调度），手动 pending 任务保留为 `pending`，重新开启后可继续领取；扩展因此不会因已排队任务打开知乎前台页。 |
 
 ## 对话确认端点

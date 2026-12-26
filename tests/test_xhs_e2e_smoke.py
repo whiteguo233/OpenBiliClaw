@@ -1,7 +1,7 @@
 """End-to-end smoke test for the xhs safe-discovery pipeline.
 
-Guarded by ``XHS_E2E_SMOKE=1`` so CI and local dev default do not need
-docker. Tests the backend API endpoints for xhs content ingestion.
+Set ``XHS_E2E_SMOKE=1`` to exercise the API and SQLite queue locally.
+No external account or running server is required.
 
 Usage::
 
@@ -10,85 +10,88 @@ Usage::
 
 from __future__ import annotations
 
+import json
 import os
 from typing import TYPE_CHECKING
 
 import pytest
 from fastapi.testclient import TestClient
 
+from openbiliclaw.api.app import create_app
+from openbiliclaw.config import Config
+from openbiliclaw.sources.xhs_tasks import XhsTaskQueue
+from openbiliclaw.storage.database import Database
+
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 _SMOKE_ENABLED = os.environ.get("XHS_E2E_SMOKE", "") == "1"
 
 pytestmark = pytest.mark.skipif(
     not _SMOKE_ENABLED,
-    reason="XHS_E2E_SMOKE=1 not set; skipping live test",
+    reason="XHS_E2E_SMOKE=1 not set; skipping local smoke test",
 )
 
 
 @pytest.fixture
-def smoke_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    from types import SimpleNamespace
-
-    from openbiliclaw.storage.database import Database
-
+def smoke_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+    config = Config(data_dir=str(tmp_path / "data"))
+    config.sources.xiaohongshu.enabled = True
+    config.scheduler.enabled = True
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setattr("openbiliclaw.config.load_config", lambda *_a, **_kw: config)
     db = Database(tmp_path / "smoke.db")
     db.initialize()
-
-    fake_config = SimpleNamespace(
-        data_path=tmp_path,
-        bilibili=SimpleNamespace(cookie="", browser_executable="", browser_headed=False),
-        sources=SimpleNamespace(
-            browser_cdp_url="",
-            browser_headed=False,
-            xiaohongshu=SimpleNamespace(
-                daily_search_budget=20,
-                daily_creator_budget=10,
-                task_interval_seconds=45,
-            ),
-        ),
-        scheduler=SimpleNamespace(pool_target_count=300, account_sync_interval_hours=24),
-    )
-    monkeypatch.setattr("openbiliclaw.config.load_config", lambda: fake_config)
-    monkeypatch.setattr("openbiliclaw.llm.build_llm_registry", lambda config: "registry")
-    monkeypatch.setattr("openbiliclaw.bilibili.auth.resolve_runtime_cookie", lambda **_: "")
-
-    from openbiliclaw.api.app import create_app
-
-    app = create_app(database=db)
-    return TestClient(app)
+    app = create_app(database=db, memory_manager=object(), soul_engine=object())
+    app.state.runtime_context.config = config
+    client = TestClient(app)
+    try:
+        yield client
+    finally:
+        client.close()
+        db.close()
 
 
 @pytest.mark.integration
 def test_observed_urls_accepted(smoke_client: TestClient) -> None:
     """Backend accepts observed xhs URLs and stores them."""
+    url = "https://www.xiaohongshu.com/explore/abc123def456"
     resp = smoke_client.post(
-        "/api/sources/xhs/observed-urls",
-        json={
-            "urls": ["https://www.xiaohongshu.com/explore/abc123def456"],
-            "page_type": "search",
-        },
+        "/api/sources/xhs/observed-urls", json={"urls": [url], "page_type": "search"}
     )
     assert resp.status_code == 200
     assert resp.json()["ok"] is True
+    assert resp.json()["accepted"] == 1
+    db = smoke_client.app.state.runtime_context.database
+    row = db.conn.execute(
+        "SELECT page_type FROM xhs_observed_urls WHERE url = ?", (url,)
+    ).fetchone()
+    assert row is not None and row["page_type"] == "search"
 
 
 @pytest.mark.integration
 def test_task_queue_round_trip(smoke_client: TestClient) -> None:
-    """Task queue: no tasks → 204, then result posted → 200."""
-    resp = smoke_client.get("/api/sources/xhs/next-task")
-    assert resp.status_code == 204
+    """Claim a real task and verify only its acknowledged result is stored."""
+    prefix = "/api/sources/xhs"
+    queue = XhsTaskQueue(smoke_client.app.state.runtime_context.database)
+    assert smoke_client.get(f"{prefix}/next-task").status_code == 204
+    task_id = queue.enqueue_with_id("search", {"keyword": "smoke"}, daily_budget=0)
+    assert task_id
+    claimed = smoke_client.get(f"{prefix}/next-task")
+    assert claimed.status_code == 200
+    assert claimed.json()["id"] == task_id
 
-    resp = smoke_client.post(
-        "/api/sources/xhs/task-result",
-        json={
-            "task_id": "e2e-fake",
-            "status": "ok",
-            "urls": ["https://www.xiaohongshu.com/explore/e2etest"],
-        },
-    )
+    url = "https://www.xiaohongshu.com/explore/e2etest"
+    result = {"task_id": "e2e-fake", "status": "ok", "urls": [url]}
+    assert smoke_client.post(f"{prefix}/task-result", json=result).status_code == 409
+    assert queue.get(task_id)["status"] == "in_progress"
+    result["task_id"] = task_id
+    resp = smoke_client.post(f"{prefix}/task-result", json=result)
     assert resp.status_code == 200
+    stored = queue.get(task_id)
+    assert stored is not None and stored["status"] == "completed"
+    assert json.loads(stored["result_json"])["urls"] == [url]
 
 
 @pytest.mark.integration

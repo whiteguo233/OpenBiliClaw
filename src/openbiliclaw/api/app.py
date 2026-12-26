@@ -20398,11 +20398,16 @@ def create_app(
         incremental = bool(task_payload.get("incremental"))
 
         from openbiliclaw.sources.task_result_protocol import (
+            LegacyDiscoveryClaim,
             parse_task_result,
             staged_terminal_status,
         )
 
-        expected_legacy_claim = "" if task_type != "bootstrap_events" else None
+        expected_legacy_claim = (
+            LegacyDiscoveryClaim(str(task.get("claimed_at") or ""))
+            if task_type != "bootstrap_events"
+            else None
+        )
         canonical_result = parse_task_result(task.get("result_json"))
         staged_status = staged_terminal_status(canonical_result)
         if staged_status or status in {"partial", "ok", "empty"}:
@@ -20471,6 +20476,8 @@ def create_app(
                         task_id, expected_claim_token=expected_legacy_claim
                     )
         else:
+            if expected_legacy_claim is not None and status != "failed":
+                raise HTTPException(status_code=422, detail="invalid_task_status")
             with _map_discovery_claim_conflict():
                 legacy_queue.fail(
                     task_id,
@@ -20879,11 +20886,16 @@ def create_app(
         incremental = bool(task_payload.get("incremental"))
 
         from openbiliclaw.sources.task_result_protocol import (
+            LegacyDiscoveryClaim,
             parse_task_result,
             staged_terminal_status,
         )
 
-        expected_legacy_claim = "" if task_type != "bootstrap_events" else None
+        expected_legacy_claim = (
+            LegacyDiscoveryClaim(str(task.get("claimed_at") or ""))
+            if task_type != "bootstrap_events"
+            else None
+        )
         canonical_result = parse_task_result(task.get("result_json"))
         staged_status = staged_terminal_status(canonical_result)
 
@@ -20947,6 +20959,8 @@ def create_app(
                         task_id, expected_claim_token=expected_legacy_claim
                     )
         else:
+            if expected_legacy_claim is not None and status != "failed":
+                raise HTTPException(status_code=422, detail="invalid_task_status")
             with _map_discovery_claim_conflict():
                 legacy_queue.fail(
                     task_id,
