@@ -191,6 +191,75 @@ async def test_profile_build_does_not_resend_history_for_provider_failures(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "AUTH_FAILED",
+        "POLICY_INVALID",
+        "LEDGER_TAMPERED",
+        "QUOTA_EXCEEDED",
+        "BALANCE_LOW",
+        "RATE_LIMITED",
+        "CONTRACT_MISMATCH",
+        "UNSUPPORTED_TASK",
+    ],
+)
+async def test_profile_build_does_not_repair_typed_sponsored_rejections(code: str) -> None:
+    from openbiliclaw.llm.sponsored_errors import error_from_payload
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    cause = error_from_payload({"code": code})
+
+    class _Rejected:
+        calls = 0
+
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            self.calls += 1
+            raise LLMProviderExecutionError("structured task failed") from cause
+
+    service = _Rejected()
+    with pytest.raises(SoulProfileBuildError) as failure:
+        await ProfileBuilder(service).build(
+            history=[{"title": "胶片扫描"}] * 120,
+            preference={},
+            awareness_notes=[],
+            active_insights=[],
+        )
+    assert service.calls == 1
+    assert failure.value.__cause__ is not None
+    assert failure.value.__cause__.__cause__ is cause
+
+
+@pytest.mark.asyncio
+async def test_smaller_profile_can_recover_from_a_sponsored_input_limit() -> None:
+    from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    class _Oversized:
+        sizes: list[int]
+
+        def __init__(self) -> None:
+            self.sizes = []
+
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            self.sizes.append(len(str(kwargs["user_input"])))
+            if len(self.sizes) == 1:
+                raise LLMProviderExecutionError("task failed") from SponsoredRequestTooLargeError()
+            return LLMResponse(content=_VALID_PROFILE_PAYLOAD)
+
+    service = _Oversized()
+    result = await ProfileBuilder(service).build(
+        history=[{"title": f"摄影教程{index}"} for index in range(120)],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    assert result.personality_portrait
+    assert len(service.sizes) == 2
+    assert service.sizes[1] < service.sizes[0]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", '{"personality_portrait":"string"}\n'])
 async def test_profile_build_recovers_wrapped_valid_answer_without_replay(prefix: str) -> None:
     from openbiliclaw.soul.profile_builder import ProfileBuilder

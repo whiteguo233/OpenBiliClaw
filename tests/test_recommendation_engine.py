@@ -6875,6 +6875,41 @@ async def test_realtime_large_request_caps_groups_and_stops_during_cooldown(
 
 
 @pytest.mark.asyncio
+async def test_realtime_stops_after_confirmed_sponsored_policy_failure() -> None:
+    from openbiliclaw.llm.service import LLMProviderExecutionError
+    from openbiliclaw.llm.sponsored_errors import SponsoredPolicyInvalidError
+    from openbiliclaw.recommendation.engine import Recommendation
+
+    class _Rejected:
+        calls = 0
+
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            self.calls += 1
+            raise LLMProviderExecutionError("task failed") from SponsoredPolicyInvalidError()
+
+    model = _Rejected()
+    engine = RecommendationEngine(llm=model, database=None)  # type: ignore[arg-type]
+    recs = [
+        Recommendation(
+            content=DiscoveredContent(
+                bvid=f"BV{index}",
+                title=f"第{index}篇",
+                pool_expression=f"内容{index}",
+                pool_topic_label=f"标签{index}",
+            )
+        )
+        for index in range(61)
+    ]
+    await engine._write_realtime_copy(recs, _build_profile())
+    assert model.calls == 1
+    for rec in recs:
+        assert (rec.expression, rec.topic_label) == (
+            rec.content.pool_expression,
+            rec.content.pool_topic_label,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["partial", "empty", "duplicated", "unknown", "quota"])
 async def test_realtime_batch_falls_back_to_matching_complete_pool_pair(failure: str) -> None:
     rows = [_pool_row("BV1", "bilibili"), _pool_row("BV2", "zhihu")]

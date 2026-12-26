@@ -257,6 +257,31 @@ def test_classify_llm_failure_kind(error: BaseException, expected: str | None) -
     assert classify_llm_failure_kind(error) == expected
 
 
+def test_structured_repair_only_trusts_typed_sponsored_rejections() -> None:
+    from openbiliclaw.llm.base import blocks_structured_repair
+    from openbiliclaw.llm.sponsored_errors import (
+        SponsoredKeychainInteractionError,
+        SponsoredRequestTooLargeError,
+        SponsoredUnavailableError,
+        SponsoredUpstreamError,
+    )
+
+    wrapped = LLMProviderExecutionError("task failed")
+    wrapped.__cause__ = SponsoredKeychainInteractionError()
+    assert blocks_structured_repair(wrapped)
+    for recoverable in (
+        SponsoredRequestTooLargeError(),
+        SponsoredUnavailableError(),
+        SponsoredUpstreamError("POLICY_INVALID"),
+        LLMResponseError("unexpected JSON: POLICY_INVALID"),
+    ):
+        wrapped.__cause__ = recoverable
+        assert not blocks_structured_repair(wrapped)
+    # Do not hang if an adapter introduces a cycle while wrapping errors.
+    wrapped.__cause__ = wrapped
+    assert not blocks_structured_repair(wrapped)
+
+
 def test_classify_llm_failure_kind_walks_wrapped_chain() -> None:
     try:
         try:

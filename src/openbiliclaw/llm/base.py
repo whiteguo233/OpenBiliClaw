@@ -19,7 +19,11 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from openbiliclaw.diagnostics_alerts import record_diagnostics_alert
-from openbiliclaw.llm.sponsored_errors import error_from_payload, sponsored_budget_failure
+from openbiliclaw.llm.sponsored_errors import (
+    blocks_sponsored_repair,
+    error_from_payload,
+    sponsored_budget_failure,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -432,7 +436,7 @@ def blocks_structured_repair(exc: BaseException) -> bool:
     Applies to immediate schema and evidence repairs. Provider-level backoff
     and the next scheduled pass have their own policies.
     """
-    return classify_llm_failure_kind(exc) in {
+    return blocks_sponsored_repair(exc) or classify_llm_failure_kind(exc) in {
         "auth_failed",
         "model_not_found",
         "no_provider",

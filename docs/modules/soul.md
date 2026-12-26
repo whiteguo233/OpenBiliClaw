@@ -178,6 +178,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 画像与认知错误恢复 | 已实现 | 有效画像被包在返回对象中时直接提取，不把嵌套数组转成自述。画像和觉察遇到鉴权、额度或路由错误不立即重发，偏好分片也不会把本地预算耗尽当成短期限流。 |
 | 已确认兴趣轮换（#387） | 仅离线 | 完整历史按等待时长轮换，缺省保留 30 天窗口。无线上画像、推荐或存储变更。 |
 | 空库存时的内容反馈 | 已实现 | 兴趣层累计的明确反馈达到 `scheduler.feedback_batch_threshold` 后，即使推荐池为空，也可以利用空闲后台名额分析偏好。普通浏览和未达到阈值的反馈仍按原规则调度。 |
+| 画像与觉察即时修复 | 已实现 | 免费组件的认证、策略、额度、任务契约等明确拒绝不再触发第二次生成。输入过长仍可缩减后重试。 |
 | 免费画像与觉察证据约束 | 已实现 | 被动历史仅生成有来源支持的信息偏好；缺少自述不保存身份/经历/心理特质，E/I强度保持中性。觉察的显式批外事件引用触发重试，失败不推进消费水位。 |
 | 可选 Sponsored SDK（组件已发布，主程序待发布） | 已接线 | 画像初始化、分析、合并、觉察、洞察、推测与对话统一走 LLMService；合并保留 contract2 簇数据入口，其余业务使用完整 SDK，默认关闭 |
 | 按需画像公共 API | ✅ | `build_profile_catalog` / `select_profile_context` 分离本地全集与预算视图；确定性词法检索、整条事实选择、完整负偏好底线，供 Jev 评估和导演共享 |
@@ -1486,6 +1487,8 @@ assert onion.core_traits == legacy_soul.core_traits
 ```
 
 ### ProfileBuilder / OnionProfile 构建
+
+`ProfileBuilder.build()` 与觉察链路通过 `blocks_structured_repair()` 检查服务层异常链。免费组件明确拒绝任务时，保留原始失败和已有画像，避免立即再发完整或缩减历史。后续调度和已配置的服务回退不变。
 
 ```python
 from openbiliclaw.soul.profile_builder import ProfileBuilder
