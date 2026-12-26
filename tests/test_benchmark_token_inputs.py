@@ -9,6 +9,7 @@ from scripts.benchmark_token_inputs import (
     run_awareness_benchmark,
     run_benchmark,
     run_insight_benchmark,
+    run_retry_positions,
     run_retry_stress,
 )
 
@@ -150,3 +151,22 @@ async def test_retry_stress_counts_failed_input_and_recovers_valid_siblings() ->
         assert stats["calls"] == len(stats["batch_sizes"]) <= 7
         assert stats["input_tokens"] == stats["input_chars"]
         assert stats["invalid_accepted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_retry_positions_keep_complete_siblings_across_both_reply_orders() -> None:
+    report = await run_retry_positions()
+    assert len(report) == 6 * 2 * 16
+    for name, stats in report.items():
+        fault, order, raw_position = name.rsplit("_", 2)
+        assert order in {"reversed", "shuffled"}
+        assert stats["correct_scores"] == 16 and stats["invalid_accepted"] == 0, name
+        sizes = stats["batch_sizes"]
+        assert sizes[0] == 16
+        if fault in {"truncated", "keyed_cut"}:
+            # Only rows preceding the damaged one were fully emitted.
+            assert sum(sizes[1:]) == 16 - int(raw_position), name
+        elif fault == "comma":
+            assert sizes == [16], name
+        else:
+            assert sizes == [16, 1], name

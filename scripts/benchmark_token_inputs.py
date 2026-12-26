@@ -12,9 +12,10 @@ import argparse
 import asyncio
 import hashlib
 import json
+import random
 import tempfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
@@ -80,6 +81,8 @@ class _RetryCase:
         "keyed_syntax",
         "wrapped_map",
     ] = ""
+    position: int | None = None
+    shuffled: bool = False
 
     def rejects(self, rows: list[dict[str, Any]]) -> bool:
         bad_titles = {f"样本{i}" for i in range(self.bad_prefix)}
@@ -87,6 +90,13 @@ class _RetryCase:
 
     def damaged_reply(self, results: list[dict[str, object] | None]) -> str:
         """Exercise list and ID-keyed replies using the same result rows."""
+        cut = self.fault in {"truncated", "keyed_cut"}
+        position = self.position if self.position is not None else (len(results) - 1 if cut else 2)
+        if self.shuffled:
+            results = results.copy()
+            random.Random(1227 + position).shuffle(results)
+        if cut:
+            results = results[: position + 1]
         encoded = [json.dumps(row, ensure_ascii=False) for row in results]
         if self.fault in {"keyed_cut", "keyed_syntax", "wrapped_map"}:
             members = []
@@ -99,18 +109,18 @@ class _RetryCase:
                 members[-1] = members[-1].split('"score":', 1)[0] + '"score":0'
                 return "{" + ",".join(members)
             if self.fault == "keyed_syntax":
-                members[2] = members[2].split('"reason":', 1)[0] + '"reason":}'
+                members[position] = members[position].split('"reason":', 1)[0] + '"reason":}'
                 return "{" + ",".join(members) + "}"
             return '{"data":{"scores":{' + ",".join(members) + "}}}"
         if self.fault == "truncated":
             encoded[-1] = encoded[-1].split('"reason":', 1)[0] + '"reason":"未完成'
             return '{"results":[' + ",".join(encoded)
         if self.fault == "syntax":
-            encoded[2] = encoded[2].split('"reason":', 1)[0] + '"reason":}'
+            encoded[position] = encoded[position].split('"reason":', 1)[0] + '"reason":}'
         elif self.fault == "comma":
-            encoded[2] = encoded[2][:-1] + ",}"
+            encoded[position] = encoded[position][:-1] + ",}"
         elif self.fault == "duplicate_score":
-            encoded[2] = encoded[2][:-1] + ',"score":0.11}'
+            encoded[position] = encoded[position][:-1] + ',"score":0.11}'
         return '{"results":[' + ",".join(encoded) + "]}"
 
 
@@ -422,6 +432,33 @@ async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Rep
         "keyed_syntax": _RetryCase(fault="keyed_syntax"),
         "wrapped_map": _RetryCase(fault="wrapped_map"),
     }
+    return await _run_retry_cases(cases, count_tokens)
+
+
+async def run_retry_positions(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Damage each slot of the first reply, in reversed and seeded shuffled order."""
+    faults = (
+        _RetryCase(fault="syntax"),
+        _RetryCase(fault="keyed_syntax"),
+        _RetryCase(fault="comma"),
+        _RetryCase(fault="duplicate_score"),
+        _RetryCase(fault="truncated"),
+        _RetryCase(fault="keyed_cut"),
+    )
+    cases = {
+        f"{case.fault}_{order}_{position:02}": replace(
+            case, position=position, shuffled=order == "shuffled"
+        )
+        for case in faults
+        for order in ("reversed", "shuffled")
+        for position in range(case.size)
+    }
+    return await _run_retry_cases(cases, count_tokens)
+
+
+async def _run_retry_cases(
+    cases: dict[str, _RetryCase], count_tokens: _TokenCounter | None
+) -> _Report:
     report: _Report = {}
     for name, case in cases.items():
         recorder = _Recorder(count_tokens, retry=case)
@@ -516,6 +553,11 @@ def main() -> None:
         help="Run long-input failure and recovery scenarios separately.",
     )
     suite.add_argument(
+        "--retry-positions",
+        action="store_true",
+        help="Sweep six reply faults across every result position and two row orders.",
+    )
+    suite.add_argument(
         "--awareness",
         action="store_true",
         help="Compare full profiles, cross-platform events and event citations.",
@@ -539,7 +581,9 @@ def main() -> None:
 
         counter = count
     run = run_retry_stress if args.retry_stress else run_benchmark
-    if args.awareness:
+    if args.retry_positions:
+        run = run_retry_positions
+    elif args.awareness:
         run = run_awareness_benchmark
     elif args.insight:
         run = run_insight_benchmark
