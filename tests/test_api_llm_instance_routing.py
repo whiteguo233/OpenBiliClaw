@@ -16,6 +16,7 @@ from openbiliclaw.config import (
     LLMInstanceConfig,
     LLMProviderConfig,
     ModuleLLMConfig,
+    _collect_config_issues,
     llm_migration_backup_path,
     load_config,
     save_config,
@@ -316,11 +317,10 @@ def test_discover_models_binds_masked_secret_to_original_endpoint_without_write(
     draft_key: str | None,
     expected_key: str | None,
 ) -> None:
-    observed: dict[str, str] = {}
+    observed: list[tuple[str, str]] = []
 
     async def fake_list_models(self: Any) -> list[str]:
-        observed["api_key"] = str(self._client.api_key)
-        observed["base_url"] = str(self.base_url)
+        observed.append((str(self.base_url), str(self._client.api_key)))
         return ["model-a", "model-b"]
 
     monkeypatch.setattr(
@@ -349,11 +349,22 @@ def test_discover_models_binds_masked_secret_to_original_endpoint_without_write(
     assert path.read_bytes() == before
     assert not (tmp_path / "config.toml.bak").exists()
     assert body["instance_id"] == "gateway-a"
+    assert "secret-a" not in response.text
+    assert "secret-b" not in response.text
     if expected_key is None:
-        assert body["ok"] is False
-        assert not observed
-        assert "secret-a" not in response.text
-        return
+        # Discovery must match the config policy for an explicitly keyless
+        # endpoint. The masked key belongs only to the original URL.
+        keyless = _native_config()
+        keyless.llm.instances["gateway-a"].base_url = endpoint
+        keyless.llm.instances["gateway-a"].api_key = ""
+        if any(
+            issue.field == "llm.instances.gateway-a.api_key" and issue.severity == "blocking"
+            for issue in _collect_config_issues(keyless)
+        ):
+            assert body["ok"] is False
+            assert not observed
+            return
+        expected_key = "not-needed"
     assert body["ok"] is True
     assert body["provider"] == "openai_compatible"
     assert body["models"] == ["model-a", "model-b"]
@@ -367,7 +378,7 @@ def test_discover_models_binds_masked_secret_to_original_endpoint_without_write(
         "max",
     ]
     assert body["reasoning_efforts_source"] == "local_advisory"
-    assert observed == {"api_key": expected_key, "base_url": endpoint}
+    assert observed == [(endpoint, expected_key)]
 
 
 def test_discover_models_redacts_provider_secret_on_failure(
