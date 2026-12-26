@@ -20304,6 +20304,30 @@ class TestRecommendationsFirstPageTopUp:
         app.state.runtime_context.recommendation_engine = _FakeRec()
         return app, served
 
+    def test_preview_never_serves_or_suppresses_a_following_top_up(self, tmp_path: Path) -> None:
+        from fastapi.testclient import TestClient
+
+        app, served = self._make_app(tmp_path, history_rows=3)
+        url = "/api/recommendations/preview"
+        with TestClient(app) as client:
+            response = client.get(url, params={"limit": 1, "source_platform": "bilibili"})
+            assert response.status_code == 200
+            assert len(response.json()["items"]) == 1
+            assert not client.get(url, params={"source_platform": "youtube"}).json()["items"]
+            for limit in (0, 21):
+                assert client.get(url, params={"limit": limit}).status_code == 422
+            assert not served
+            assert client.get("/api/recommendations").status_code == 200
+            assert served == [10]
+
+    def test_preview_of_empty_history_does_not_bootstrap(self, tmp_path: Path) -> None:
+        from fastapi.testclient import TestClient
+
+        app, served = self._make_app(tmp_path, history_rows=0)
+        with TestClient(app) as client:
+            assert client.get("/api/recommendations/preview").json()["items"] == []
+            assert not served
+
     def test_thin_history_tops_up_from_pool(self, tmp_path: Path) -> None:
         from fastapi.testclient import TestClient
 

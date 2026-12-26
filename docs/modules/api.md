@@ -607,6 +607,7 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
+| `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
 | `GET /api/recommendations` | ✅ | 只读未处理历史；1 秒 snapshot 只有在 TTL 与 effective dislike digest 都未变化时复用。加载期间 dislike 变化会按新快照重读，再在 franchise cap 前过滤。 |
 | `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
 | `GET /api/notifications/pending` | ✅ | 单条候选在返回前按最新 dislike 复核；模糊命中时不使用多卡窗口的“全灭恢复”保护。 |
