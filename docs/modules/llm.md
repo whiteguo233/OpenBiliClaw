@@ -177,6 +177,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | OpenAI-compatible 成功兼容参数复用 | ✅ | `complete()` 首次仍走既有标准请求和有界空响应回退；只有回退成功（JSON 模式还须返回合法 object/list）才在当前 provider 实例内记忆去除 `response_format` / 显式关闭 thinking。按模型、effort、是否显式传 effort、JSON 模式隔离，最多 32 组、不落盘；provider 重建即清空，已记忆参数的请求失败/仍为空时清除。默认链、模型、token 上限、429 cooldown 和业务准入不变，不保证解决上游额度或所有空响应。 |
 | Agent 聊天按需深度 | ✅ | `build_socratic_dialogue_prompt(..., socratic=False)` 让简单问题简答、复杂任务充分展开，新旧入口共享对话收敛规则，角色与语气不能要求无限追问；不新增分类调用，不覆盖实例 reasoning 或压低输出预算。默认 `True` 仅在用户主动探索时使用苏格拉底风格 |
 | 画像整理裁决 prompt | ✅ | `build_profile_consolidation_prompt()` 保持静态 system + 确定性 user JSON；likes 从“仅严格同义”调整为“是否重复占用同一推荐意图”，允许合并“搞笑 / 娱乐搞笑”这类无新增选择价值的同粒度标签，同时明确保留“篮球 / NBA”“AI技术 / AI视频技术”等会改变召回范围的父子兴趣。每个簇携带 `known_distinct_pairs`，模型不得重判或合并用户回滚 / 当前策略已确认分开的 pair；代码侧仍作相同约束的强校验。dislikes 继续只合并近乎同义项并严禁向上泛化 |
+| 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
 | v0.3.182+ 对话结算在线内所有权 | ✅ | API runtime 的 `SocraticDialogue(mode=queued)` 在唯一 `DialogueSettlementQueue` worker 内 await 回复后的完整 `learn_from_dialogue`，普通 chat settles 与锚 relation 在同一 worker 直接 apply；不 detached、不进 task registry，也不为整项套 300 秒队列 timeout，provider 自身有限 timeout 与 total gate 不变。探针对话的 sentiment classifier 也只在 `probe.reply.apply` job 内调用一次；弱正向只把 typed `ExplorationIntent` 交回 dispatcher，真实 exploration 写入在 permit 外沿用既有路径。CLI/OpenClaw 两处 `legacy_direct` 继续既有 detached learning，不进入此所有权域。 |
@@ -788,6 +789,8 @@ messages = build_awareness_with_confusions_prompt(
 只改变 user message 的确定性投影和区块顺序；模块级 system message 与结构化输出契约不变。
 生产 `SoulEngine` 的三个 task-scoped 配置值决定 Preference、Awareness-with-confusions 与
 Insight，plain Awareness 则固定传 `legacy`；replay 显式传入两臂，不读取生产默认值。
+
+`build_awareness_with_confusions_prompt(input_view="compact-v1", ...)` 的画像和偏好使用 `_compact_task_json`，近期觉察、活跃洞察、已有疑惑、本批事件使用 `_compact_task_rows` 分行。各段仍为标准 JSON。`scripts/benchmark_token_inputs.py --awareness` 比对系统指令、六段数据和当前事件引用。见[三种批量的输入回放](../testing/2026-12-27-token-quality.md#带疑惑的觉察输入)。此前的真实服务测试覆盖视图选择，本次排版仅做离线验证。
 
 Phase 3 在 builder 之外收紧**请求集合**，不新增模型专用格式：Preference 自动预算回退从
 每个剩余 offset 对实际独立 chunk prompt 做精确最大前缀搜索，避免把只存在于完整请求的旧

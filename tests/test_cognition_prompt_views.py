@@ -466,6 +466,50 @@ def test_cognition_prompts_never_serialize_the_archived_interest_ledger() -> Non
     assert fixture == before
 
 
+def test_awareness_compacts_whitespace_and_keeps_one_ordered_record_per_line() -> None:
+    fixture = _fixture()
+    prior = [
+        {"observation": '甲  乙\n"下一行"', "evidence_refs": [501, 500]},
+        {"topic": "原样保留\t符号", "observation": "}, { 符号"},
+    ]
+    kwargs = dict(
+        events=fixture["events"],
+        preference_summary=fixture["preference"],
+        soul_profile=fixture["soul_profile"],
+        existing_confusions=prior,
+    )
+    compact = build_awareness_with_confusions_prompt(**kwargs, input_view="compact-v1")
+    legacy = build_awareness_with_confusions_prompt(**kwargs, input_view="legacy")
+    assert compact[0] == legacy[0]
+    user = compact[1]["content"]
+    tags = (
+        "soul_profile",
+        "preference_summary",
+        "recent_awareness",
+        "active_insights",
+        "existing_confusions",
+        "recent_events",
+    )
+    pretty = user
+    for tag in tags:
+        raw = user.split(f"<{tag}>")[1].split(f"</{tag}>")[0].strip()
+        value = json.loads(raw)
+        if tag == "existing_confusions":
+            assert value == prior
+        if tag == "recent_events":
+            assert [event["id"] for event in value] == list(range(101, 110))
+            assert "(已撤销)" in value[3]["context"]
+        if isinstance(value, list):
+            assert len(raw.split("\n")) == len(value)
+        else:
+            assert "\n" not in raw
+        pretty = pretty.replace(
+            raw, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+        )
+    assert len(user) < 0.8 * len(pretty)
+    assert '"evidence_refs": [' in legacy[1]["content"]
+
+
 def test_compact_cognition_prompt_bytes_are_independent_of_archive_size() -> None:
     fixture = _fixture()
     soul = fixture["soul_profile"]

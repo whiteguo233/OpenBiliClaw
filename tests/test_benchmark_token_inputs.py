@@ -5,7 +5,28 @@ from __future__ import annotations
 import json
 
 import pytest
-from scripts.benchmark_token_inputs import run_benchmark, run_retry_stress
+from scripts.benchmark_token_inputs import run_awareness_benchmark, run_benchmark, run_retry_stress
+
+
+@pytest.mark.asyncio
+async def test_awareness_benchmark_preserves_complete_inputs_and_exact_references() -> None:
+    # The digest covers the system prompt and the six decoded sections from
+    # the pre-compaction version. No fixture text is emitted by the recorder.
+    expected = {
+        6: (1, 1, "26ae82628a787a2d483fa1c5f96eec84ab58b28f5f3ed426e31b96b6e439a0c1"),
+        100: (11, 11, "c10293b81919dd03db24ba23df9ed7fee1c95bb52de8542f9f52460db51f181f"),
+        300: (34, 33, "9ae2a7d3b13eeca7f80fbdc87ba0840cb4c28acf5e7cc81457fd222ea310d6d1"),
+    }
+    report = await run_awareness_benchmark(count_tokens=len)
+    for size, (negatives, retracted, digest) in expected.items():
+        stats = report[f"awareness_{size}"]
+        assert stats["semantic_sha256"] == digest
+        assert stats["calls"] == 1 and stats["events"] == size
+        assert stats["input_tokens"] == stats["input_chars"]
+        assert stats["ordered_ids"] and stats["exact_citations"]
+        assert (stats["negatives"], stats["retracted"]) == (negatives, retracted)
+        assert (stats["interests"], stats["authors"], stats["dislikes"]) == (108, 503, 128)
+    assert "示例作者" not in json.dumps(report, ensure_ascii=False)
 
 
 @pytest.mark.asyncio

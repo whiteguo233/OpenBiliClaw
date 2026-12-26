@@ -9,6 +9,7 @@
 ```bash
 python -m scripts.benchmark_token_inputs
 python -m scripts.benchmark_token_inputs --retry-stress
+python -m scripts.benchmark_token_inputs --awareness
 pytest -q tests/test_benchmark_token_inputs.py
 ```
 
@@ -24,6 +25,7 @@ for encoding in o200k_base cl100k_base; do
         if [ "$revision" = base ]; then source_dir="$bench_dir/src"; fi
         PYTHONPATH="$source_dir:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" > "$bench_dir/$revision-$encoding.json"
         PYTHONPATH="$source_dir:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" --retry-stress > "$bench_dir/stress-$revision-$encoding.json"
+        PYTHONPATH="$source_dir:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" --awareness > "$bench_dir/awareness-$revision-$encoding.json"
     done
 done
 printf '%s\n' "$bench_dir"
@@ -116,6 +118,21 @@ printf '%s\n' "$bench_dir"
 | 带历史引用 | 232,468 / 218,144 | 273,631 / 259,160 | 29,319 / 13,580 | 1,334 / 1,334 |
 
 当前素材中 707 条使用短标识。模拟回复只包含方向和引用，不生成搜索词，也不计思考开销。真实回复未必引用每条证据。完整与截断结果、外部编号冲突、跨兴趣引用、分集参数和无标题素材的回归用例在 `tests/test_keyword_planner.py`。
+
+## 带疑惑的觉察输入
+
+`--awareness` 单独复用 `tests/fixtures/cognition_prompt_view_v1.json` 的九种跨平台事件，按序循环并重新编号。每批使用 108 项兴趣、503 个作者和 128 个回避话题组成的虚构画像，另有既往觉察、洞察和疑惑。走 `AwarenessAnalyzer.analyze_with_confusions` 的 `compact-v1` 路径。旧版和新版各调用一次，结果不并入八场景。起点 `94f40174` 和 `a7b1f9bbe` 的计数一致。
+
+| 事件数 | 负反馈 / 已撤销 | o200k_base 输入 | 降幅 | cl100k_base 输入 | 降幅 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 | 1 / 1 | 16,598 → 11,706 | 29.5% | 17,470 → 12,557 | 28.1% |
+| 100 | 11 / 11 | 30,074 → 21,357 | 29.0% | 32,247 → 23,415 | 27.4% |
+| 300 | 34 / 33 | 58,910 → 42,005 | 28.7% | 63,872 → 46,652 | 27.0% |
+| 合计 | 46 / 45 | 105,582 → 75,068 | 28.9% | 113,589 → 82,624 | 27.3% |
+
+对系统指令和六段解码后的 JSON 排序计算 `semantic_sha256`，三批均与旧版相同。事件、既往觉察、洞察和疑惑每条独占一行，字符串内的原始空白保持不变。固定回复引用负反馈事件，三批均保留原有顺序和准确归属。脚本没有评判生成的观察是否合理。2026 年 8 月的真实服务测试在本次格式调整前完成，对新格式只做了离线校验。
+
+另取本机已有画像在内存中只读渲染，不记录原文，不调用模型。使用 `o200k_base`，无新事件时系统与用户输入合计从 20,012 降到 15,344。叠加前述 300 条虚构事件后从 63,258 降到 46,311。对照的 `legacy` 提示文字逐字相同。此项依赖本机样本，不计入合成回放。
 
 ## 多组数组的截断回放
 

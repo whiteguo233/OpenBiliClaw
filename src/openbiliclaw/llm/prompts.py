@@ -35,6 +35,8 @@ from .consolidation_prompt import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from openbiliclaw.soul.tone import ToneProfile
 
 
@@ -42,6 +44,16 @@ _PLATFORM_DISPLAY_NAMES: dict[str, str] = {
     "bilibili": "B 站",
     "xiaohongshu": "小红书",
 }
+
+
+def _compact_task_json(value: object) -> str:
+    """Preserve every field, array position and string in a stable task input."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _compact_task_rows(rows: Sequence[object]) -> str:
+    """Separate evidence records visually without indenting nested fields."""
+    return "[" + ",\n".join(_compact_task_json(row) for row in rows) + "]"
 
 
 def content_evaluation_clock(*, now: datetime | None = None) -> tuple[str, str]:
@@ -1196,65 +1208,23 @@ def build_awareness_with_confusions_prompt(
         )
         sections = [
             "<soul_profile>",
-            json.dumps(
-                profile_view.stable_soul,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
+            _compact_task_json(profile_view.stable_soul),
             "</soul_profile>",
             "<preference_summary>",
-            json.dumps(
-                profile_view.stable_preference,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
+            _compact_task_json(profile_view.stable_preference),
             "</preference_summary>",
         ]
-        if profile_view.recent_awareness:
-            sections += [
-                "<recent_awareness>",
-                json.dumps(
-                    profile_view.recent_awareness,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-                "</recent_awareness>",
-            ]
-        if profile_view.active_insights:
-            sections += [
-                "<active_insights>",
-                json.dumps(
-                    profile_view.active_insights,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-                "</active_insights>",
-            ]
-        if existing_confusions:
-            sections += [
-                "<existing_confusions>",
-                json.dumps(
-                    existing_confusions,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-                "</existing_confusions>",
-            ]
-        sections += [
-            "<recent_events>",
-            json.dumps(
-                build_cognition_event_view_v1(rendered_events).as_list(),
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</recent_events>",
-        ]
+        for tag, rows in (
+            ("recent_awareness", profile_view.recent_awareness),
+            ("active_insights", profile_view.active_insights),
+            ("existing_confusions", existing_confusions),
+        ):
+            if rows:
+                sections.extend((f"<{tag}>", _compact_task_rows(rows), f"</{tag}>"))
+        events_view = build_cognition_event_view_v1(rendered_events)
+        sections.extend(
+            ("<recent_events>", _compact_task_rows(events_view.events), "</recent_events>")
+        )
         return [
             {"role": "system", "content": _AWARENESS_WITH_CONFUSIONS_SYSTEM_PROMPT},
             {"role": "user", "content": "\n\n".join(sections)},
@@ -1534,11 +1504,6 @@ _DIALOGUE_ANCHOR_USER_CONTRACT = """
 归锚内容禁止重复写进 candidates，不用 settles 结算锚对象。
 </anchor_contract>
 """.strip()
-
-
-def _compact_task_json(value: object) -> str:
-    """Preserve every field, array position and string in a stable task input."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def build_dialogue_insight_prompt(

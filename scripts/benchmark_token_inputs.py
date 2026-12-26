@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import tempfile
 from collections.abc import Callable
@@ -29,6 +30,7 @@ from openbiliclaw.llm.prompts import (
 )
 from openbiliclaw.memory.manager import MemoryManager
 from openbiliclaw.recommendation.engine import RecommendationEngine
+from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
 from openbiliclaw.soul.engine import SoulEngine
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.soul.profile_builder import ProfileBuilder
@@ -132,6 +134,8 @@ class _Recorder:
     async def complete_structured_task(
         self, *, system_instruction: str, user_input: str, caller: str = "", **kwargs: Any
     ) -> LLMResponse:
+        if caller == "soul.awareness_confusions":
+            return self._awareness(system_instruction, user_input)
         case = {
             "soul.profile_build": "portrait",
             "discovery.evaluate_batch": "partial_evaluation",
@@ -178,6 +182,38 @@ class _Recorder:
         else:
             data = self._copy(user_input, stats, case)
         return LLMResponse(content=json.dumps(data, ensure_ascii=False), provider="test")
+
+    def _awareness(self, system: str, user: str) -> LLMResponse:
+        stats = self.record(self.scope, system + user)
+        blocks = {
+            tag: _section(user, tag)
+            for tag in (
+                "soul_profile",
+                "preference_summary",
+                "recent_awareness",
+                "active_insights",
+                "existing_confusions",
+                "recent_events",
+            )
+        }
+        events = blocks["recent_events"]
+        preference = blocks["preference_summary"]
+        negatives = [
+            item["id"] for item in events if item.get("inferred_satisfaction") == "negative"
+        ]
+        canonical = json.dumps([system, blocks], ensure_ascii=False, sort_keys=True)
+        stats.update(
+            semantic_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+            interests=len(preference["interests"]),
+            authors=len(preference["favorite_up_users"]),
+            dislikes=len(preference["disliked_topics"]),
+            events=len(events),
+            ordered_ids=[event["id"] for event in events] == list(range(101, 101 + len(events))),
+            negatives=len(negatives),
+            retracted=sum("(已撤销)" in item.get("context", "") for item in events),
+        )
+        note = {"observation": "用户对夸张标题给了负反馈。", "source_event_ids": negatives}
+        return LLMResponse(content=json.dumps({"notes": [note], "confusions": []}), provider="test")
 
     @staticmethod
     def _copy(user: str, stats: dict[str, Any], case: str) -> object:
@@ -357,14 +393,51 @@ async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Rep
     return report
 
 
+async def run_awareness_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Compare the same profile and cross-source evidence at three batch sizes."""
+    path = Path(__file__).resolve().parents[1] / "tests/fixtures/cognition_prompt_view_v1.json"
+    fixture = json.loads(path.read_text(encoding="utf-8"))
+    rows = fixture["events"]
+    preference = fixture["preference"]
+    preference.update(
+        interests=[{**preference["interests"][0], "name": f"专题 {i}"} for i in range(108)],
+        favorite_up_users=[f"示例作者 {i}" for i in range(503)],
+        disliked_topics=[f"回避话题 {i}" for i in range(128)],
+    )
+    recorder = _Recorder(count_tokens)
+    analyzer = AwarenessAnalyzer(recorder, confusions_prompt_view="compact-v1")
+    for size in (6, 100, 300):
+        recorder.scope = f"awareness_{size}"
+        events = [{**rows[i % len(rows)], "id": 101 + i} for i in range(size)]
+        notes, _ = await analyzer.analyze_with_confusions(
+            events=events,
+            preference=preference,
+            soul_profile=fixture["soul_profile"],
+            existing_confusions=[{"topic": "器材", "observation": "看过两次试听，意图未知。"}],
+        )
+        expected = [row["id"] for row in events if row.get("inferred_satisfaction") == "negative"]
+        recorder.report[recorder.scope]["exact_citations"] = (
+            len(notes) == 1
+            and notes[0].source_event_ids == expected
+            and not notes[0].source_event_ids_approximate
+        )
+    return recorder.report
+
+
 def main() -> None:
     """Print one aggregate JSON report for the selected checkout."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
-    parser.add_argument(
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument(
         "--retry-stress",
         action="store_true",
         help="Run long-input failure and recovery scenarios separately.",
+    )
+    suite.add_argument(
+        "--awareness",
+        action="store_true",
+        help="Compare full profiles, cross-platform events and event citations.",
     )
     args = parser.parse_args()
     counter = None
@@ -380,6 +453,8 @@ def main() -> None:
 
         counter = count
     run = run_retry_stress if args.retry_stress else run_benchmark
+    if args.awareness:
+        run = run_awareness_benchmark
     report = asyncio.run(run(count_tokens=counter))
     print(json.dumps({"encoding": args.encoding, "cases": report}, indent=2, sort_keys=True))
 
