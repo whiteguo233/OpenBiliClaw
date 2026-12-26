@@ -143,6 +143,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
+| 按缺口补词 | 已实现 | 统一规划保留各平台的历史搜索词和完整画像字段，按近期词族过滤后再应用平台缺口。扩展搜索与直接搜索共用同一结构化解析。 |
 | 免费模型组件安装/升级 | 已实现，SDK组件已发布 | Core固定信任根、验签后自检、版本目录原子激活，Git/Docker/桌面共用；失败保留原组件。 |
 | 抖音 partial 失败与共享冷却 | ✅ | 有有效视频也保留 failed / timeout，不能清掉退避。`produce_if_due()` 在关键词领取前读取同一 `dy_tasks` 冷却，进程重启和 `min_interval_minutes=0` 都不会消耗新关键词后才发现暂停。 |
 | 抖音正式入口热词轮换 | ✅ | `build_douyin_discovery_producer()` 每轮仍安全重建 direct/plugin client，但新 client 会读取既有 hot 任务选择记录，6 小时轮换不再仅依赖单个 transport 对象。 |
@@ -276,6 +277,12 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 后新 embedding provenance 会重新筛选待处理池。
 
 ## 公开 API
+
+### 搜索词回填
+
+`KeywordPlanner.run_once()` 保留原有返回结构。非空数组只有包含有效字符串才算答复，明确的 `[]` 仍代表本轮弃权。全空、遗漏平台或格式无效的批次不会复用到下一轮。本轮能使用的结果照常处理，缺失平台仍有本地兴趣名称兜底。对常规词按近期词族去重后，单平台最多插入本轮展示给模型的 `need` 个新词，原有库存复用策略不变。
+
+`generate_bili_search_keywords(..., count=5)` 将数量传给模型，非正数直接返回空列表。模型回复和普通 B 站搜索共用 `parse_search_queries()`。
 
 `resolve_public_addresses(host, *, proxy=None, use_public_dns=False)` 的新增开关仅供已识别
 合成 DNS 的调用方显式使用。它使 DNS 验证走固定 Cloudflare DoH；`proxy` 仍控制此查询

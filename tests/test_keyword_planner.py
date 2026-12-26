@@ -2049,7 +2049,9 @@ async def test_inspiration_dry_run_reports_intermediate_keywords_without_inserti
 
     assert report["query_kind"] == "regular"
     assert report["selected_secondary_interests"][0]["label"] == "Switch 独立游戏"
-    assert report["brainstorm_branches"][0]["branch_id"] == "grounding-switch-switch"
+    # Mixed-script probe labels carry a suffix so distinct Chinese titles
+    # with the same ASCII words cannot share a grounding record.
+    assert report["brainstorm_branches"][0]["branch_id"] == "grounding-switch-switch-b40939aa"
     assert report["grounding_records"][0]["probe_query"] == "Switch 独立游戏"
     assert report["grounding_ledger"]["searches"] == 1
     assert report["platform_keywords"] == {
@@ -2546,6 +2548,56 @@ async def test_missing_platform_in_result_falls_back(db: Database) -> None:
 
 
 # ── P2.2 decline vs failure ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad_payload", [{}, {_BILI: [None, False, {}, []]}])
+async def test_bad_merged_reply_cannot_block_recovery_on_next_cycle(
+    db: Database,
+    bad_payload: dict[str, object],
+) -> None:
+    profile = _profile()
+    llm = _FakeLLM(payload=bad_payload)
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 10})
+    )
+    assert await planner.run_once() == {_BILI: 0}
+    llm.payload = {_BILI: ["桥梁 纪录片"]}
+    assert await planner.run_once() == {_BILI: 1}
+    assert len(llm.calls) == 2
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == ["桥梁 纪录片"]
+
+
+async def test_sole_decline_skips_current_cycle_then_reconsiders(db: Database) -> None:
+    profile = _profile(("园艺", 0.9))
+    llm = _FakeLLM(payload={_BILI: []})
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 10})
+    )
+    assert await planner.run_once() == {_BILI: 0}
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == []
+    llm.payload = {_BILI: ["阳台 盆栽 种植"]}
+    assert await planner.run_once() == {_BILI: 1}
+    assert len(llm.calls) == 2
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == ["阳台 盆栽 种植"]
+
+
+async def test_merged_reply_fills_real_deficit_after_novelty_filter(db: Database) -> None:
+    profile = _profile(("城市", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市 公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={_BILI: ["城市 公园 盘点", "桥梁 纪录片", "街拍 构图", "额外"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=2, kw_cache_low=1, gen_batch=30),
+    )
+    assert await planner.run_once() == {_BILI: 2}
+    assert '"need": 2' in llm.calls[0]["user"]
+    assert _pending(db, _BILI, digest) == ["桥梁 纪录片", "街拍 构图"]
 
 
 async def test_explicit_empty_platform_declines_no_fallback(db: Database) -> None:

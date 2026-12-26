@@ -41,6 +41,7 @@ through the DB-level planner lock, whose write transaction is released
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -1369,7 +1370,7 @@ class KeywordPlanner:
                         embedding_lookup=cached_embedding_lookup(self._embedding_service),
                     )
                     profile_blocks = self._profile_prompt_cache.render_json_layers(
-                        profile_prompt_layers(profile_summary)
+                        profile_prompt_layers(profile_summary), compact=True
                     )
                     messages = build_merged_keywords_prompt(
                         profile_summary=profile_summary,
@@ -1407,7 +1408,12 @@ class KeywordPlanner:
                             target_platforms,
                             per_platform_cap=gen_batch,
                         )
-                    self._store_generation(cache_key, generated, present, explore_domains)
+                    # A malformed or omitted platform must get a fresh chance
+                    # next cycle. A deliberate [] still declines this cycle.
+                    if set(target_platforms) == present and (
+                        any(generated.values()) or explore_domains
+                    ):
+                        self._store_generation(cache_key, generated, present, explore_domains)
                 except Exception:
                     logger.exception(
                         "keyword planner merged generation failed; "
@@ -1447,7 +1453,7 @@ class KeywordPlanner:
                 continue
 
             inspiration_platforms.append(platform)
-            inserted = self._insert(platform, words, digest)
+            inserted = self._insert(platform, words, digest, limit=min(needs[platform], gen_batch))
             if inserted <= 0:
                 # Sparse profile: generation + fallback produced nothing new
                 # for a due platform → recycle its oldest used keywords so the
@@ -1622,7 +1628,7 @@ class KeywordPlanner:
         return (
             {platform: list(words) for platform, words in generated.items()},
             set(present),
-            [dict(domain) for domain in explore_domains],
+            copy.deepcopy(explore_domains),
         )
 
     def _store_generation(
@@ -1636,7 +1642,7 @@ class KeywordPlanner:
             time.monotonic() + self._generation_cache_ttl_seconds(),
             {platform: list(words) for platform, words in generated.items()},
             set(present),
-            [dict(domain) for domain in (explore_domains or [])],
+            copy.deepcopy(explore_domains or []),
         )
 
     # ── per-cycle observability ledger (P1.9) ───────────────────────────
@@ -2003,6 +2009,7 @@ class KeywordPlanner:
         digest: str,
         *,
         keyword_kind: str = "regular",
+        limit: int | None = None,
         metadata_by_keyword: dict[str, dict[str, object]] | None = None,
     ) -> int:
         if not words:
@@ -2012,6 +2019,9 @@ class KeywordPlanner:
             words,
             keyword_kind=keyword_kind,
         )
+        if limit is not None:
+            # Old families must not consume the few slots that are still open.
+            filtered = filtered[:limit]
         if not filtered:
             return 0
         try:

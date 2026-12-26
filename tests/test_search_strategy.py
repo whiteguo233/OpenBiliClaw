@@ -427,6 +427,51 @@ async def test_search_strategy_reuses_queries_for_same_profile_and_pool_hints() 
 
 
 @pytest.mark.asyncio
+async def test_search_honors_limit_and_recovers_usable_queries_from_fenced_json() -> None:
+    from openbiliclaw.discovery.strategies.strategies import SearchStrategy
+
+    llm = FakeLLMService(
+        '```json\n{"queries":[null,{},true,["坏词"]," 镜头 选择 ","镜头 选择","街拍","灯光"]}\n```'
+    )
+    strategy = SearchStrategy(
+        llm_service=llm, bilibili_client=FakeBilibiliClient({}), queries_per_run=2
+    )
+    assert await strategy._generate_queries(_build_profile()) == ["镜头 选择", "街拍"]
+    assert "<query_count>\n\n2\n\n</query_count>" in str(llm.calls[0]["user_input"])
+    strategy.queries_per_run = 1
+    assert await strategy._generate_queries(_build_profile()) == ["镜头 选择"]
+    assert len(llm.calls) == 2
+    assert llm.calls[0]["system_instruction"] == llm.calls[1]["system_instruction"]
+    strategy.queries_per_run = 0
+    assert await strategy._generate_queries(_build_profile()) == []
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_reuses_equivalent_prompt_hints_but_respects_changed_topics() -> None:
+    from openbiliclaw.discovery.strategies.strategies import SearchStrategy
+
+    class Snapshot:
+        def __init__(self, **hints: object) -> None:
+            self.hints = hints
+
+        def to_prompt_hints(self) -> dict[str, object]:
+            return self.hints
+
+    llm = FakeLLMService('{"queries":["城市夜景"]}')
+    strategy = SearchStrategy(llm_service=llm, bilibili_client=FakeBilibiliClient({}))
+    profile = _build_profile()
+    first = Snapshot(avoid_styles=["lifestyle"], avoid_topics=[])
+    equivalent = Snapshot(avoid_styles=["daily_wander"], prefer_axes=None)
+    assert await strategy._generate_queries(profile, pool_snapshot=first) == ["城市夜景"]
+    assert await strategy._generate_queries(profile, pool_snapshot=equivalent) == ["城市夜景"]
+    assert len(llm.calls) == 1
+    changed = Snapshot(avoid_styles=["daily_wander"], avoid_topics=["城市夜景"])
+    await strategy._generate_queries(profile, pool_snapshot=changed)
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_search_query_generation_uses_low_cost_structured_call() -> None:
     from openbiliclaw.discovery.strategies.strategies import SearchStrategy
 

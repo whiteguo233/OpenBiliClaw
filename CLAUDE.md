@@ -124,7 +124,10 @@ byte-identical across calls**. So:
    insight references. Keep each hash, hypothesis, and array order intact.
    For single and batch recommendation copy, render the existing profile
    layers with `PromptLayerRenderCache.render_json_layers(..., compact=True)`.
-   The evaluation prompts keep their own serialization contracts.
+   The unified keyword planner uses the same compact layer renderer. Bilibili
+   search, explore and merged keyword data use `_query_json()` to keep sorted
+   keys and intact string arrays without indentation. The evaluation prompts
+   keep their own serialization contracts.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a

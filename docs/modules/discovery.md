@@ -855,6 +855,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 搜索与探索按需生成 | 已实现 | B 站搜索和跨域探索把实际需要的数量交给模型。搜索按归一化池提示和数量复用，探索先验证词条再占用方向名额。空结果不进缓存。 |
 | 公开 Web 网络策略声明 | ✅ | `SourceFamilyRule.routed_by_network_mode=True` 与实际 HTTP 传输保持一致；来源地域不固定，`requires_overseas_network=False`。Ego 仍由宿主控制出口。 |
 | 动态流程采集预算 | ✅ | 正式执行复用试采的受限计划；后台修复携带持久化 `scope_limits`，模型重编制不能提高用户明确上限。 |
 | 动态来源身份贯通 | ✅ | `DiscoveredContent` 与候选写入携带 `source_id/source_name`；共享 pipeline 按实例做配额，按 canonical URL 去重，保留跨来源 provenance。 |
@@ -952,6 +953,12 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 推荐预热只在安全成功条件下写完成状态，便于下一轮重试失败的 source / sprite / embedding。
 
 ## 公开 API
+
+### 搜索与探索的生成边界
+
+`SearchStrategy` 与 `ExploreStrategy` 保持原有接口。单轮搜索最多消费 `min(queries_per_run, 10)` 个词，跨域探索按 `max_domains` 与 `queries_per_domain` 请求。任一对应上限为零时不发模型请求。解析容忍模型附带的代码围栏，忽略空白、嵌套对象和非字符串词条。无可用词的方向不占名额，同名的后续有效结果仍可入选。
+
+搜索缓存使用提示里的规范风格名并忽略空提示，数量改变或有效的主题提示发生变化时重新生成。探索缓存返回独立的方向和词列表，调用方修改列表不会改变下一轮的缓存。普通 dislike 仍由候选评估与推荐处理。
 
 `TiktokPlatformSearchBackend.search_surface` 说明实际搜索面，返回 `keyword` 或 `hashtag`。聊天工具据此标注检索覆盖。
 

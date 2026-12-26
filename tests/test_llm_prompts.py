@@ -352,6 +352,32 @@ def test_build_soul_profile_prompt_avoids_report_tone() -> None:
     assert "0 到 6 条" in messages[0]["content"]
 
 
+@pytest.mark.parametrize("kind", ["search", "explore", "merged"])
+def test_keyword_prompt_compacts_profile_without_changing_its_values(kind: str) -> None:
+    profile = {
+        "interests": [{"weight": i / 100, "name": f"手艺 {i}"} for i in range(64)],
+        "disliked_topics": ["重复剪辑", "无来源断言"],
+        "style": {"preferred_duration": "short", "humor_preference": 0},
+    }
+
+    def render(data: dict[str, object]) -> list[dict[str, str]]:
+        if kind == "search":
+            return build_search_queries_prompt(profile_summary=data)
+        if kind == "explore":
+            return build_explore_domains_prompt(profile_summary=data)
+        return build_merged_keywords_prompt(
+            profile_summary=data, platform_blocks=[{"platform": "bilibili", "need": 5}]
+        )
+
+    messages = render(profile)
+    assert messages == render(dict(reversed(list(profile.items()))))
+    user = messages[1]["content"]
+    block = user.split("<profile_summary>")[1].split("</profile_summary>")[0].strip()
+    assert json.loads(block) == profile
+    assert len(block) < len(json.dumps(profile, ensure_ascii=False, indent=2)) * 0.75
+    assert "手艺 63" not in messages[0]["content"]
+
+
 def test_search_prompt_includes_pool_distribution_hints() -> None:
     messages = build_search_queries_prompt(
         profile_summary={"interests": [{"name": "AI", "weight": 0.9}]},
@@ -2491,6 +2517,28 @@ def test_parse_merged_keywords_with_presence_and_explore_domains() -> None:
             "queries": ["工业 影像 解说"],
         },
     ]
+
+
+def test_merged_malformed_entries_are_neither_queries_nor_explicit_declines() -> None:
+    keywords, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        json.dumps(
+            {
+                "bilibili": [None, False, {"name": "无效"}, "  "],
+                "reddit": [True, "  city walks  ", ["junk"]],
+                "twitter": [],
+                "explore_domains": [
+                    {"domain": None, "queries": ["无主题"]},
+                    {"domain": "市集", "queries": [{"title": "错"}]},
+                    {"domain": "市集", "queries": [False, "真实生活 vlog"]},
+                ],
+            }
+        ),
+        ["bilibili", "reddit", "twitter"],
+        per_platform_cap=3,
+    )
+    assert keywords == {"bilibili": [], "reddit": ["city walks"], "twitter": []}
+    assert present == {"reddit", "twitter"}
+    assert [(d["domain"], d["queries"]) for d in domains] == [("市集", ["真实生活 vlog"])]
 
 
 def test_parse_merged_keywords_with_presence_non_list_is_not_present() -> None:

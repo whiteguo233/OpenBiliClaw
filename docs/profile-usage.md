@@ -69,10 +69,10 @@ Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 | Jev full candidate evaluator | Selected instead of full LLM evaluation; single, batch and legacy recovery | Local `build_profile_catalog` → per-candidate `select_profile_context`; `candidate_profiles.cN` | Selected-model dual byte guards; mandatory baseline plus optional-interest allowance, borrowing actual room before reducing whole-source excerpts. Never silently erase all positive interests from a nonempty catalog. Independent of batch peers; irreducible input refusal is typed and parked until context changes, not transient missing. Full source/policy/budget identities prevent stale cache | No | Yes (typed decision; no generative fallback) |
 | Jev settings draft probe | Explicit user click only | `build_profile_catalog` of a fixed synthetic `SoulProfile` — `api/jev_probe.py` | One synthetic interest and candidate, full 8 questions, current selected-model dual guards. Does not load the real user profile, save settings or create pool records | No | Yes (one native HTTP attempt; no chat fallback) |
 | Discovery evaluation digest (cache key) | Per candidate batch | `_evaluation_profile_digest` — `discovery/engine.py:1862`; used `discovery/engine.py:1542`, `:2119` | digest over the compact prompt-visible slice | No | No (cache key) |
-| Search keyword generation | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/search.py:547`, `:550` | query-trimmed | No | Yes |
-| Explore domain generation | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/explore.py:428` | query-trimmed | No | Yes |
-| Keyword planner | Per planning batch | `build_query_generation_profile_summary` — `runtime/keyword_planner.py:1221` | query-trimmed | No | Yes |
-| Bilibili extension search fallback | Per producer run | `build_query_generation_profile_summary` — `runtime/bilibili_producer.py:41` | query-trimmed | No | Yes |
+| Search keyword generation | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/search.py` | query-trimmed | No | Yes |
+| Explore domain generation | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/explore.py` | query-trimmed | No | Yes |
+| Keyword planner | Per planning batch | `build_query_generation_profile_summary` — `runtime/keyword_planner.py` | query-trimmed | No | Yes |
+| Bilibili extension search fallback | Per producer run | `build_query_generation_profile_summary` — `runtime/bilibili_producer.py` | query-trimmed | No | Yes |
 | Douyin direct keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/douyin_direct.py:71` | query-trimmed | No | Yes |
 | YouTube keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/youtube.py:155` | query-trimmed | No | Yes |
 | X keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/x.py:247` | query-trimmed | No | Yes |
@@ -96,6 +96,11 @@ Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 | `/api/profile-summary` (UI) | On request | direct read — `api/app.py:3990` | full profile incl. portrait | Yes | No |
 | Agent Bridge `get_profile` | On request | `ProfileResponse` — `integrations/openclaw/operations.py:get_profile` | portrait + 5 traits / 5 needs / 5 interests | Yes (external) | No |
 | Delight scoring | Per candidate | embeddings only — `recommendation/delight.py` (no LLM profile prompt; spec D8) | (embedding vectors) | No | No |
+
+Bilibili search and explore, extension fallback and the merged planner preserve
+the query view and all supplied histories. Their JSON omits indentation, and
+the planner uses the compact profile layer cache. Generation limits live after
+the profile so a change in demand does not disturb the stable profile prefix.
 
 ## Portrait boundary (invariant)
 

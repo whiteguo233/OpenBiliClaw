@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
@@ -30,6 +31,7 @@ from openbiliclaw.discovery.strategies._utils import (
     search_cooldown_remaining,
 )
 from openbiliclaw.discovery.strategies.search import SearchStrategy
+from openbiliclaw.llm.json_utils import extract_llm_json_object
 from openbiliclaw.llm.prompts import build_explore_domains_prompt
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.runtime.keyword_fetch import (
@@ -394,6 +396,8 @@ class ExploreStrategy(DiscoveryStrategy):
         return results
 
     async def _generate_domains(self, profile: SoulProfile) -> list[dict[str, object]]:
+        if self.max_domains <= 0 or self.queries_per_domain <= 0:
+            return []
         # v0.3.31+: feed already-saturated topic_groups to the LLM as
         # "blind-spot guide" so it doesn't re-propose well-covered
         # areas. Soft-fails to None on any DB error; the prompt's
@@ -433,6 +437,8 @@ class ExploreStrategy(DiscoveryStrategy):
             )
             | {"exploration_openness": profile.preferences.exploration_openness},
             covered_topic_groups=covered_topic_groups,
+            max_domains=self.max_domains,
+            queries_per_domain=self.queries_per_domain,
         )
         try:
             complete_structured = self.llm_service.complete_structured_task
@@ -444,12 +450,16 @@ class ExploreStrategy(DiscoveryStrategy):
                 reasoning_effort=None,
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = json.loads(str(getattr(response, "content", "")).strip())
+            parsed = extract_llm_json_object(
+                str(getattr(response, "content", "")),
+                item_predicate=lambda item: isinstance(item.get("domains"), list),
+            )
         except Exception:
             logger.exception("Explore domain generation failed.")
             return []
 
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("domains"), list):
+        raw_domains = parsed.get("domains") if parsed else None
+        if not isinstance(raw_domains, list):
             return []
 
         current_interests = {
@@ -460,12 +470,16 @@ class ExploreStrategy(DiscoveryStrategy):
         anchor_set = self._interest_anchor_set(profile)
         domains: list[dict[str, object]] = []
         seen_domains: set[str] = set()
-        for item in parsed["domains"]:
+        for item in raw_domains:
             if not isinstance(item, dict):
                 continue
-            domain = str(item.get("domain", "")).strip()
+            name = item.get("domain")
+            if not isinstance(name, str):
+                continue
+            domain = name.strip()
             normalized = self._normalize_domain_key(domain)
-            if not domain or normalized in seen_domains:
+            queries = self._clean_queries(item.get("queries"))
+            if not domain or normalized in seen_domains or not queries:
                 continue
             if await self._looks_too_similar_async(normalized, current_interests):
                 continue
@@ -475,14 +489,14 @@ class ExploreStrategy(DiscoveryStrategy):
                     "domain": domain,
                     "why_it_might_resonate": str(item.get("why_it_might_resonate", "")).strip(),
                     "novelty_level": self._clamp_novelty(item.get("novelty_level", 0.5)),
-                    "queries": self._clean_queries(item.get("queries", [])),
+                    "queries": queries,
                 }
             )
             if len(domains) >= self.max_domains:
                 break
-        prioritized = self._prioritize_domains(domains, anchor_set)
-        result = [domain for domain in prioritized if domain["queries"]]
-        self._store_domains(cache_key, result)
+        result = self._prioritize_domains(domains, anchor_set)
+        if result:
+            self._store_domains(cache_key, result)
         return result
 
     def _domain_cache_key(
@@ -507,7 +521,7 @@ class ExploreStrategy(DiscoveryStrategy):
         if time.monotonic() >= expires_at:
             self._domain_cache.pop(cache_key, None)
             return None
-        return [dict(domain) for domain in domains]
+        return copy.deepcopy(domains)
 
     def _store_domains(self, cache_key: str, domains: list[dict[str, object]]) -> None:
         ttl = max(0.0, float(self.domain_cache_ttl_seconds))
@@ -515,7 +529,7 @@ class ExploreStrategy(DiscoveryStrategy):
             return
         self._domain_cache[cache_key] = (
             time.monotonic() + ttl,
-            [dict(domain) for domain in domains],
+            copy.deepcopy(domains),
         )
 
     async def _looks_too_similar_async(self, domain: str, current_interests: set[str]) -> bool:
@@ -631,7 +645,9 @@ class ExploreStrategy(DiscoveryStrategy):
         queries: list[str] = []
         seen: set[str] = set()
         for item in raw_value:
-            query = str(item).strip()
+            if not isinstance(item, str):
+                continue
+            query = item.strip()
             lowered = query.lower()
             if not query or lowered in seen:
                 continue

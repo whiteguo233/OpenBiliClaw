@@ -32,7 +32,11 @@ from openbiliclaw.discovery.strategies._utils import (
     search_cooldown_remaining,
     to_int,
 )
-from openbiliclaw.llm.prompts import build_search_queries_prompt
+from openbiliclaw.llm.prompts import (
+    build_search_queries_prompt,
+    parse_search_queries,
+    search_pool_prompt_hints,
+)
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.published_time import normalize_published_time
 from openbiliclaw.recommendation.publication_preference import (
@@ -596,6 +600,9 @@ class SearchStrategy(DiscoveryStrategy):
         *,
         pool_snapshot: object | None = None,
     ) -> list[str]:
+        query_count = min(self.queries_per_run, 10)
+        if query_count <= 0:
+            return []
         pool_hints: dict[str, object] | None = None
         to_prompt_hints = getattr(pool_snapshot, "to_prompt_hints", None)
         if callable(to_prompt_hints):
@@ -625,6 +632,7 @@ class SearchStrategy(DiscoveryStrategy):
             try:
                 prompt_messages = build_search_queries_prompt(
                     profile_summary=self._query_profile_summary(profile),
+                    query_count=query_count,
                     pool_hints=pool_hints,
                 )
             except (TypeError, ValueError) as exc:
@@ -636,6 +644,7 @@ class SearchStrategy(DiscoveryStrategy):
                 )
                 prompt_messages = build_search_queries_prompt(
                     profile_summary=self._query_profile_summary(profile),
+                    query_count=query_count,
                     pool_hints=None,
                 )
             complete_structured = self.llm_service.complete_structured_task
@@ -647,7 +656,7 @@ class SearchStrategy(DiscoveryStrategy):
                 reasoning_effort=None,
                 **without_core_memory_kwargs(complete_structured),
             )
-            queries = self._parse_queries(str(getattr(response, "content", "")))
+            queries = parse_search_queries(str(getattr(response, "content", "")), limit=query_count)
             if queries:
                 if cache_key is not None:
                     self._store_queries(cache_key, queries)
@@ -663,15 +672,15 @@ class SearchStrategy(DiscoveryStrategy):
     ) -> str | None:
         try:
             hints_blob = json.dumps(
-                pool_hints or {},
+                search_pool_prompt_hints(pool_hints),
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
             )
-        except TypeError:
+        except (TypeError, ValueError):
             return None
         hints_digest = hashlib.sha256(hints_blob.encode("utf-8")).hexdigest()[:12]
-        return f"{profile_kw_digest(profile)}:{hints_digest}"
+        return f"{profile_kw_digest(profile)}:{min(self.queries_per_run, 10)}:{hints_digest}"
 
     def _cached_queries(self, cache_key: str) -> list[str] | None:
         cached = self._query_cache.get(cache_key)
@@ -701,28 +710,6 @@ class SearchStrategy(DiscoveryStrategy):
             seen.add(query)
             deduped.append(query)
         return deduped
-
-    def _parse_queries(self, content: str) -> list[str]:
-        text = content.strip()
-        if not text:
-            return []
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            return []
-        raw_queries = parsed.get("queries", [])
-        if not isinstance(raw_queries, list):
-            return []
-        queries: list[str] = []
-        seen: set[str] = set()
-        for item in raw_queries:
-            query = str(item).strip()
-            if not query or query in seen:
-                continue
-            seen.add(query)
-            queries.append(query)
-            if len(queries) >= min(self.queries_per_run, 10):
-                break
-        return queries
 
     def _fallback_queries(self, profile: SoulProfile) -> list[str]:
         queries: list[str] = []

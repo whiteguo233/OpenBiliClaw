@@ -12,8 +12,12 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     resolve_publication_window,
 )
-from openbiliclaw.runtime.bilibili_producer import BilibiliExtensionSearchProducer
+from openbiliclaw.runtime.bilibili_producer import (
+    BilibiliExtensionSearchProducer,
+    generate_bili_search_keywords,
+)
 from openbiliclaw.runtime.keyword_fetch import KeywordFetchCoordinator
+from openbiliclaw.soul.profile import SoulProfile
 from openbiliclaw.sources.bili_tasks import BiliTaskQueue
 from openbiliclaw.storage.database import Database
 
@@ -31,6 +35,27 @@ def db(tmp_path: Path) -> Database:
 @pytest.fixture
 def queue(db: Database) -> BiliTaskQueue:
     return BiliTaskQueue(db)
+
+
+@pytest.mark.asyncio
+async def test_extension_generation_uses_only_requested_valid_search_terms() -> None:
+    from openbiliclaw.llm.base import LLMResponse
+
+    class _LLM:
+        calls: list[str] = []
+
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            self.calls.append(user_input)
+            return LLMResponse(
+                content='{"queries":[null,true,{"title":"无效"},"水彩 教程","后续"]}',
+                provider="test",
+            )
+
+    llm = _LLM()
+    assert await generate_bili_search_keywords(llm, SoulProfile(), count=0) == []
+    assert not llm.calls
+    assert await generate_bili_search_keywords(llm, SoulProfile(), count=1) == ["水彩 教程"]
+    assert "<query_count>\n\n1\n\n</query_count>" in llm.calls[0]
 
 
 class _Presence:

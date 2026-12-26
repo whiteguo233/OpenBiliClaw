@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.discovery.style_keys import STYLE_KEY_PROMPT_TEXT, normalize_style_key
 from openbiliclaw.i18n.output_language import append_output_language
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
+from openbiliclaw.llm.json_utils import extract_llm_json_object, parse_llm_json_tolerant
 from openbiliclaw.soul.event_prompt_views import (
     build_cognition_event_view_v1,
     build_portrait_history_view,
@@ -171,11 +171,12 @@ def _normalize_content_style_fields(content: dict[str, object]) -> dict[str, obj
     return normalized
 
 
-def _normalize_pool_hints(pool_hints: dict[str, object] | None) -> dict[str, object]:
+def search_pool_prompt_hints(pool_hints: dict[str, object] | None) -> dict[str, object]:
+    """Return exactly the nonempty pool hints used in query text and cache keys."""
     normalized = dict(pool_hints or {})
     if "avoid_styles" in normalized:
         normalized["avoid_styles"] = _normalize_prompt_style_list(normalized.get("avoid_styles"))
-    return normalized
+    return {key: value for key, value in normalized.items() if value not in (None, "", [], {}, ())}
 
 
 def _normalize_platform_blocks(platform_blocks: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -1403,121 +1404,93 @@ def build_insight_prompt(
     ]
 
 
+def _query_json(value: object) -> str:
+    """Stable keyword input, with one space after keys and no array indentation."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ": "))
+
+
+def _query_profile_blocks(summary: dict[str, object], layers: list[str] | None = None) -> list[str]:
+    if layers:
+        return list(layers)
+    return ["<profile_summary>", _query_json(summary), "</profile_summary>"]
+
+
 def build_search_queries_prompt(
     *,
     profile_summary: dict[str, object],
     pool_hints: dict[str, object] | None = None,
+    query_count: int = 8,
 ) -> list[dict[str, str]]:
-    """Build a structured prompt for search query generation."""
-    system_prompt = """
+    """Generate Bilibili search terms up to the number the caller will use."""
+    user_sections = [
+        *_query_profile_blocks(profile_summary),
+        "<query_count>",
+        str(query_count),
+        "</query_count>",
+    ]
+    visible_hints = search_pool_prompt_hints(pool_hints)
+    if visible_hints:
+        user_sections.extend(
+            ["<pool_distribution_hints>", _query_json(visible_hints), "</pool_distribution_hints>"]
+        )
+    return [
+        {"role": "system", "content": _SEARCH_QUERIES_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(user_sections)},
+    ]
+
+
+_SEARCH_QUERIES_SYSTEM_PROMPT = """
 <task>
-你要为 B 站内容发现生成一组可搜索的关键词组合。
+根据 user 消息的 <profile_summary> 为 B 站生成搜索词。目标数量见 <query_count>，不得超过。
 </task>
 
 <rules>
-1. 输出必须是严格 JSON，不要附带解释。
-2. query 必须是适合 B 站搜索的短词或短组合，不要写成长句。
-3. 优先组合"兴趣主题 + 内容风格/需求"，避免过泛的词。
-4. queries 数量控制在 5 到 10 个。
-5. 用户画像中包含 interest_domains（一级兴趣域）、interests（二级具体兴趣）
-   以及可选的 speculative_interests（猜测兴趣——系统推测用户可能感兴趣但尚未确认的方向）。
-   你必须保证 query 主题分布均匀，避免集中在用户最强兴趣上：
-   - 约 25% query 使用一级兴趣域名称搜索（如 "科技 盘点" "游戏 推荐"），
-     目的是发现该域中用户尚未接触的新内容。
-   - 约 25% query 使用二级兴趣的细分角度（非直接重复现有词条）。
-   - 约 25% query 基于 speculative_interests 生成（如果画像中存在），
-     直接用猜测兴趣的 domain 作为核心主题词组合搜索。
-     若不存在 speculative_interests 则将此配额分配给跨域探索。
-   - 约 25% query 跨域探索（桥接用户认知风格或深层需求到相邻但陌生的领域）。
-   跨域 query 不需要完全脱离用户认知范围，但核心主题词必须不在用户任何
-   interest_domains / interests 中出现。
-6. query 的内容风格必须多样化，不要全部偏向"深度/学术/原理"。
-   应该混合使用不同风格词，如 盘点/推荐/日常/吐槽/测评/入门/体验/挑战/合集 等，
-   整组 query 中带"深度/原理/解析/机制"等学术向关键词的不得超过 2 个。
-7. 多样性双向保护：
-   - 如果 depth_preference 偏低、preferred_duration 偏短，或 humor_preference 偏高，
-     就进一步减少"原理/解析/机制"这类硬入口，优先使用更轻、更好点开的形式词；
-     不要把"理解力强"误翻译成"必须更学术"。
-   - 反过来，如果 depth_preference 偏高、preferred_duration 偏长，
-     但 humor_preference >= 0.4、exploration_openness >= 0.6，
-     或 cognitive_style 里有"兼顾/调节/穿插轻松"这类描述，
-     仍要至少保证 30% query 用 "盘点/合集/吐槽/日常/挑战/体验/vlog" 这类放松形式词，
-     不能因为画像深就只发硬 query；用户硬不代表 24 小时都想看硬内容。
-8. 所有 query 的核心主题词（第一个实词）必须两两不同，
-   禁止同一概念换皮出现多次。
-9. 如果 user 消息包含 <pool_distribution_hints>，这些是当前推荐池已经拥挤或欠覆盖的方向。
-   avoid_topics / avoid_styles / avoid_franchises 是软避让信号；prefer_axes 是优先补货方向。
-   avoid_styles 是封闭 style_key 观看模式，不是题材标签。
-   source_deficits 是平台/来源缺口信号，不是内容轴；不要把平台名当成 query 主题。
-   不要为了避让而生成与用户画像无关的 query。
-10. 冷启动保护：如果 <pool_distribution_hints> 里 cold_start=true，
-   表示当前还没有足够历史 discovery / pool 分布可参考，avoid_topics 不是用户讨厌的内容，
-   而是画像里权重最高、最容易让首批内容过度集中的主题。此时：
-   - avoid_topics 中的主题整组最多 2 个 query 可以直接使用，不能占满搜索词；
-   - 至少一半 query 必须来自 prefer_axes、较低权重兴趣、一级兴趣域的其它切面或跨域探索；
-   - prefer_axes 是冷启动时优先补广度的内容轴，应该优先覆盖，但不要生造无关主题；
-   - 仍要保留少量高权重兴趣入口，让首批内容有命中感，不要完全避开用户最喜欢的方向。
+1. 只输出严格 JSON。每条用搜索框能直接输入的短组合，写清主题和内容形式，不写解释。
+2. 主题词两两不同。同一概念换修饰词仍算重复。不要直接照搬已有细分标签。
+3. 数量允许时，以下四类尽量各占约四分之一，数量少时优先覆盖不同兴趣与形式。
+   - interest_domains 中的一级兴趣域，搭配新的角度，例如“科技 新品 盘点”。
+   - interests 中细分兴趣的具体应用或新切面，例如“冷战 外交 故事”。
+   - 基于 speculative_interests 中尚待验证的 domain，缺失时将份额分给跨域探索。
+   - 从认知风格或深层需求找到相邻领域，核心词不能出现在已有兴趣和兴趣域里。
+4. 混合使用测评、日常、挑战、vlog、盘点、体验等形式。带深度、原理、解析、机制等
+   学术词的 query 最多 2 个。偏短、偏轻松或喜欢幽默时，优先轻松形式。即使偏长偏深，
+   只要 humor_preference >= 0.4、exploration_openness >= 0.6 或偏好穿插放松，
+   轻松形式也至少占 30%。
+5. 可选的 <pool_distribution_hints> 反映当前池分布。avoid_topics / avoid_styles /
+   avoid_franchises 是软避让信号，prefer_axes 为优先补充方向。avoid_styles 表示观看
+   风格，source_deficits 表示平台缺口，不能直接当成选题。保持与画像有关。
+6. 冷启动时 cold_start=true，avoid_topics 是容易过度集中的高权重兴趣。保留少量入口，
+   整组最多 2 个 query 直接使用，至少一半来自 prefer_axes、低权重兴趣、兴趣域的其它
+   切面或跨域探索。不能把拥挤主题当作用户厌恶。
 </rules>
 
 <output_schema>
-{
-  "queries": [
-    "摄影 入门 推荐",
-    "历史 冷知识 盘点",
-    "科技 新品 测评",
-    "城市规划 纪录片",
-    "认知科学 科普"
-  ]
-}
+{"queries":["摄影 镜头 实测","历史 冷知识 盘点","城市规划 纪录片"]}
 </output_schema>
-
-<examples>
-假设用户 interest_domains 包含 [科技(强化学习, ppo), 历史(纪录片)]，
-认知风格偏好"结构化分析、高信息密度"：
-
-一级域 query（~40%）：
-- "科技 新品 盘点"（用域名搜索，覆盖用户未知的科技子领域）
-- "历史 冷知识 讲解"（用域名搜索，发现域内新角度）
-- "游戏 推荐 合集"（如果画像有游戏域）
-
-二级细分 query（~30%）：
-- "冷战 外交 故事"（历史域内的细分角度，非直接重复）
-- "强化学习 应用 案例"（具体兴趣的新切面）
-
-跨域探索 query（~30%）：
-- "心理学 日常 科普"（相邻学科，桥接：对人行为的好奇）
-- "城市探索 vlog"（相邻领域，桥接：纪录片风格+系统视角）
-
-坏的 query：
-- "强化学习 ppo"（和已有二级兴趣完全重合，无新意）
-- "美食"（与用户认知风格无桥接关系，随机发散）
-- "博弈论 纳什均衡 策略模型"（三个 query 本质相同，浪费多样性配额）
-- "科技 深度 解析" + "历史 深度 解读" + "哲学 深度 讨论"（全部偏学术，风格单一）
-</examples>
 """.strip()
-    user_sections = [
-        "<profile_summary>",
-        json.dumps(profile_summary, ensure_ascii=False, indent=2),
-        "</profile_summary>",
-    ]
-    compact_pool_hints = {
-        key: value
-        for key, value in _normalize_pool_hints(pool_hints).items()
-        if value not in (None, "", [], {}, ())
-    }
-    if compact_pool_hints:
-        user_sections.extend(
-            [
-                "<pool_distribution_hints>",
-                json.dumps(compact_pool_hints, ensure_ascii=False, indent=2),
-                "</pool_distribution_hints>",
-            ]
-        )
-    user_prompt = "\n\n".join(user_sections)
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
+
+
+def parse_search_queries(content: str, *, limit: int) -> list[str]:
+    """Extract distinct nonempty query strings from a structured Bilibili reply."""
+    if limit <= 0:
+        return []
+    parsed = extract_llm_json_object(
+        content, item_predicate=lambda item: isinstance(item.get("queries"), list)
+    )
+    return _query_strings(parsed.get("queries") if parsed else None, limit)
+
+
+def _query_strings(value: object, limit: int) -> list[str]:
+    """A response can contain nested objects, booleans or nulls alongside valid terms."""
+    if not isinstance(value, list) or limit <= 0:
+        return []
+    terms: dict[str, None] = {}
+    for item in value:
+        if isinstance(item, str) and (term := item.strip()):
+            terms[term] = None
+            if len(terms) >= limit:
+                break
+    return list(terms)
 
 
 # 100% static system prompt for dialogue-insight extraction (v0.3.174+
@@ -2544,128 +2517,60 @@ def build_explore_domains_prompt(
     *,
     profile_summary: dict[str, object],
     covered_topic_groups: list[str] | None = None,
+    max_domains: int = 5,
+    queries_per_domain: int = 3,
 ) -> list[dict[str, str]]:
-    """Build a structured prompt for cross-domain exploration ideas.
+    """Build a bounded cross-domain prompt, avoiding up to 12 saturated topics."""
+    request = _normalize_explore_domains_block(
+        {
+            "need_domains": max_domains,
+            "queries_per_domain": queries_per_domain,
+            "covered_topic_groups": covered_topic_groups,
+        }
+    )
+    covered = request.pop("covered_topic_groups")
+    user_parts = [
+        *_query_profile_blocks(profile_summary),
+        "<explore_domains>",
+        _query_json(request),
+        "</explore_domains>",
+    ]
+    if covered:
+        user_parts.extend(
+            ["<covered_topic_groups>", _query_json(covered), "</covered_topic_groups>"]
+        )
+    return [
+        {"role": "system", "content": _EXPLORE_DOMAINS_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ]
 
-    ``covered_topic_groups`` (v0.3.31+) lists topic_group labels that
-    are already well-represented in the user's active recommendation
-    pool. The LLM uses this as a "blind-spot guide" — it MUST avoid
-    proposing domains whose evaluator-visible topic_group would land
-    on any of these. Without this, explore tended to keep re-proposing
-    well-covered areas (e.g. "AI 编程"、"认知科学"), and 30 candidate
-    items would collapse into 8 distinct topic_groups instead of
-    ~25-30. Passing the empty list / None falls back to the original
-    open-ended exploration prompt.
-    """
-    system_prompt = """
+
+_EXPLORE_DOMAINS_SYSTEM_PROMPT = """
 <task>
-你要为这个用户设计 3 到 5 个“高相关但有陌生感”的跨领域探索方向。
+依据 user 消息的 <profile_summary> 为 B 站寻找相关又陌生的跨领域内容。
+按 <explore_domains> 的 need_domains 给出方向，每个方向最多 queries_per_domain 个搜索词。
 </task>
 
 <rules>
-1. 输出必须是严格 JSON，不要附带解释。
-2. domain 不能直接重复用户现有高权重兴趣词。
-3. 如果画像中存在 speculative_interests（猜测兴趣），至少 1 个 domain 应基于
-   猜测兴趣的 domain 展开（可以细化或拓展，但核心方向要对应）。
-   这些是系统推测用户可能喜欢但尚未确认的方向，优先用于探索。
-4. domains 至少覆盖 3 类不同内容方向，
-   例如知识解释、现实观察、审美体验、人物叙事、技术机制、社会文化；
-   不要都落在同一个抽象轴上。
-5. 同一母题的换皮变体最多只能保留 1 个，
-   例如”博弈论 / 桌游机制 / 纳什均衡 / 策略模型”这类本质相同的方向不能同时出现。
-6. 输出保持短 JSON：每个 domain 只包含 domain、novelty_level、queries 三个字段，
-   不要输出解释、分类、原因或其它长文本字段。
-7. novelty_level 范围必须在 0.65 到 0.95 之间；至少 3 个 domain 的 novelty_level ≥ 0.75。
-8. 每个 domain 生成 2 到 3 个适合 B 站搜索的 query，query 必须具体到可直接搜索的细分话题，禁止只写宽泛大词。
-9. 不同 domain 的 query 之间词汇重叠率要低；每个 query 必须包含一个内容形式词
-   （如 盘点/推荐/测评/vlog/日常/吐槽/科普/体验/挑战/合集/纪录片/解说/手书/混剪），
-   不同 domain 必须使用不同的形式词，以保证搜索结果在风格维度上有差异。
-   整组 query 中"深度讲解/深度解析/原理"等学术向形式词最多只能出现 1 次，
-   优先使用轻松、大众化的形式词。
-10. 反信息茧房：不同 domain 的 query 第一个实词（核心主题词）必须两两不同，
-   禁止仅替换修饰词而保留相同核心名词；至少 4 个 domain 必须来自用户
-   已有兴趣领域之外的全新方向（即用户画像中未出现的领域）。
-   不同 domain 之间不得共享同一个上位概念（如"城市空间"与"城市规划"共享"城市"）。
-11. 心理诉求轴多样性（核心规则，违反即视为失败）：
-   每个 domain 必须对应**不同**的心理诉求轴，每个轴最多只能出现一次。
-   定义清单：
-     - 拆解·系统·结构  ：精密机械、数学、算法、博弈、底层原理、工艺拆解
-     - 感官·沉浸·审美    ：视觉/听觉/材质/光影/空间体验、ASMR、风景、艺术
-     - 情绪·叙事·人物    ：纪录片人物、剧情、日常 vlog、生活故事、情感讨论
-     - 文化·社会·议题    ：社会观察、亚文化、地域文化、历史人文
-     - 实操·生活·烟火    ：美食、生活技能、家居、旅行、宠物、亲子
-     - 运动·身体·动手    ：体育、健身、户外、动手实验
-     - 幽默·吐槽·消遣    ：搞笑、鬼畜、整活、轻松吐槽
-   例：5 个 domain 不许全在"拆解·系统·结构"轴里换皮（钟表/榫卯/开发板/电路/模型
-   都属于同一个轴——拆解结构——这种安排是错的）；必须把 5 个槽位分散到至少 4 个不同的轴。
-12. 重要：判断用户兴趣方向时**只能依赖 `interests` / `interest_domains` 字段中的明确标签**，
-   不要从 core_traits、deep_needs 等人格/心理描述里的比喻或例子反推出兴趣目标
-   （例如看到"钻研""精密"这类字眼就臆造出"机械结构""精密拆解"之类 domain）。
-   应该看 interests 实际有什么、并在心理诉求轴清单里挑一个**还没被占用**的轴去拓展。
-13. **盲区优先 (v0.3.31+)**: 如果 user 消息里给了 `<covered_topic_groups>` 块，
-   表示这些 topic_group 在用户推荐池里已经堆积，本轮探索**尽量绕开**这些方向，
-   优先去探索没被覆盖的领域。如果实在某条 domain 跟 covered 列表里的方向有重合，
-   仍要尽量挑边缘切入点（例：covered 含"认知科学" → 不要出"思维模型/元认知"这种正中靶心的
-   domain，改去"声音设计 / 城市民俗 / 工业纪录"等其它轴）。这是软规则，
-   不要因此放弃生成 domain — 至少给出 5 个 domain，宁可有一个落在 covered 边缘也别返回空。
+1. 只输出严格 JSON，每个方向只包含 domain、novelty_level、queries 三个字段，
+   不写解释或其它长文本字段。novelty_level 在 0.65 到 0.95 之间，尽量有 3 个方向达到 0.75。
+2. 只从 interests 和 interest_domains 的明确标签判断已有兴趣，不要从人格描述的比喻、
+   例子反推兴趣。不得照搬高权重词。有 speculative_interests 时，选一个尚未确认的方向拓展。
+3. 同一母题的换皮变体最多只能保留 1 个，例如不要同时给出城市空间和城市规划。
+   数量允许时至少覆盖 3 类不同内容方向。生成 5 个以上方向时，至少 4 个来自已有兴趣之外。
+4. 每个方向选不同的心理诉求轴。可选系统与结构、感官与审美、情绪与人物、文化与社会、
+   生活与实操、运动与动手、幽默与消遣。不要把拆解钟表、榫卯、电路当作三个不同的轴。
+5. queries 必须是能在 B 站直接搜索的具体短组合。跨方向的核心主题词不能重复，
+   不同方向选不同形式词，如纪录片、体验、vlog、测评、科普、挑战、混剪。
+   深度解析、原理等学术形式整组最多 1 次。不要使用“热门”“推荐”“必看”。
+6. 盲区优先。可选的 <covered_topic_groups> 列出推荐池已饱和的方向，应尽量绕开。
+   实在重合时选边缘切面，例如认知科学已饱和时试试声音设计，不要因此返回空列表。
 </rules>
 
 <output_schema>
-{
-  "domains": [
-    {
-      "domain": "城市空间与建筑叙事",
-      "novelty_level": 0.72,
-      "queries": ["上海 里弄 改造 纪录片", "创意 建筑 盘点", "废墟 探险 vlog"]
-    }
-  ]
-}
+{"domains":[{"domain":"城市声音采样","novelty_level":0.82,"queries":["街头 拟音 纪录片"]}]}
 </output_schema>
 """.strip()
-    user_prompt_parts = [
-        "<profile_summary>",
-        json.dumps(profile_summary, ensure_ascii=False, indent=2),
-        "</profile_summary>",
-    ]
-    # v0.3.31+: covered_topic_groups tells the LLM which topic_group
-    # labels are already over-represented in the active pool. Combined
-    # with the system-side rule "avoid covered_topic_groups", this
-    # forces explore to actually explore — not re-propose 认知科学 /
-    # AI编程 / 体育预测 each cycle when they're already in the pool.
-    if covered_topic_groups:
-        # Deduplicate + cap to top 12. Initially tried 30 + a hard
-        # "禁止" tone in the system rule; observed DeepSeek returning
-        # empty content on ~50% of explore cycles when the constraint
-        # set got that tight. Top 12 is enough avoidance signal for
-        # the highest-saturation topics while leaving the model room
-        # to maneuver.
-        seen: set[str] = set()
-        unique_covered: list[str] = []
-        for label in covered_topic_groups:
-            normalized = (label or "").strip()
-            if not normalized or normalized in seen:
-                continue
-            seen.add(normalized)
-            unique_covered.append(normalized)
-            if len(unique_covered) >= 12:
-                break
-        if unique_covered:
-            user_prompt_parts.extend(
-                [
-                    "<covered_topic_groups>",
-                    "下面这些 topic_group 在用户当前推荐池里已经堆积，本轮 explore 尽量绕开 ——"
-                    "如果某条 domain 不可避免地会跟其中之一相关，挑边缘切入点（例：covered 含"
-                    "「认知科学」→ 不出「思维模型/元认知」这种正中的，改去「声音设计/工业纪录」等"
-                    "其它轴）。这是软提示，不要因此返回空 domain。",
-                    json.dumps(unique_covered, ensure_ascii=False, indent=2),
-                    "</covered_topic_groups>",
-                ]
-            )
-    user_prompt = "\n\n".join(user_prompt_parts)
-    return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
 
 
 def build_speculation_generation_prompt(
@@ -3064,7 +2969,7 @@ def render_platform_supply_advantages(platforms: list[str] | tuple[str, ...] | N
 _MERGED_KEYWORDS_SYSTEM_PROMPT = (
     "<task>\n"
     "你要为多个平台的内容发现一次性生成搜索关键词。\n"
-    "见 user 消息里的 <profile_summary>(用户画像,只发一次)和 <platforms>"
+    "见 user 消息的 <profile_summary> 或分层的 <profile_*> (用户画像)和 <platforms>"
     "(本轮需要补词的平台数组)。<platforms> 里每个平台块给出 platform、need"
     "(要生成多少个该平台关键词)、recent_keywords(最近已经搜过、不要再出的词)、"
     "avoid_topics / avoid_styles / avoid_franchises(当前推荐池已饱和、要避开的方向)、"
@@ -3083,9 +2988,8 @@ _MERGED_KEYWORDS_SYSTEM_PROMPT = (
     "</supply_advantage>\n\n"
     "<rules>\n"
     "1. 输出必须是严格 JSON 对象,不要附带解释。\n"
-    "2. JSON 的 key 必须是 <platforms> 里出现的 platform 标识符"
-    "(bilibili / xiaohongshu / douyin / youtube / tiktok / twitter / github / zhihu / reddit / "
-    "bangumi / linuxdo / v2ex / weibo / instagram),"
+    "2. 原样使用 <platforms> 里每个 platform 标识符作为 JSON 的 key。"
+    "自定义来源按 source_name、source_origin、source_intent 判断搜索范围，不能把站名当成 key。"
     "每个 key 的值是一个"
     "字符串数组。**只输出本轮 <platforms> 里给到的平台**,不要凭空加平台。"
     "唯一例外:只有 user 消息含 <explore_domains> 时,才可以额外输出"
@@ -3347,26 +3251,16 @@ def build_merged_keywords_prompt(
     sort_keys=True``.
     """
     user_blocks = [
-        *_profile_prompt_blocks(profile_summary, profile_blocks),
+        *_query_profile_blocks(profile_summary, profile_blocks),
         "<platforms>",
-        json.dumps(
-            _normalize_platform_blocks(platform_blocks),
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        ),
+        _query_json(_normalize_platform_blocks(platform_blocks)),
         "</platforms>",
     ]
     if explore_domains_block is not None:
         user_blocks.extend(
             [
                 "<explore_domains>",
-                json.dumps(
-                    _normalize_explore_domains_block(explore_domains_block),
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
+                _query_json(_normalize_explore_domains_block(explore_domains_block)),
                 "</explore_domains>",
             ]
         )
@@ -3422,44 +3316,29 @@ def parse_merged_keywords_with_presence(
     trigger the interest-name fallback (skip the platform this cycle); the
     second still falls back.
 
-    A platform counts as "present" when the parsed payload is a dict and that
-    platform's value is a JSON list (``[]`` included). A non-list value
-    (``"x"`` / ``42`` / missing) is NOT present → omission → fallback. With
-    ``per_platform_cap <= 0`` nothing is parsed and no platform is present.
-
-    Returns:
-        ``(keywords_by_platform, present_platforms)`` where ``keywords`` has a
-        key for every requested platform (deduped, capped) and
-        ``present_platforms`` is the subset whose value was an explicit list.
+    Only an explicit empty array or an array containing a usable term
+    counts as present. A malformed nonempty array is not a decline.
     """
+    payload = parse_llm_json_tolerant(content) if per_platform_cap > 0 else None
+    return _parse_platform_keywords(payload, platforms, per_platform_cap)
+
+
+def _parse_platform_keywords(
+    payload: object, platforms: list[str], per_platform_cap: int
+) -> tuple[dict[str, list[str]], set[str]]:
     result: dict[str, list[str]] = {platform: [] for platform in platforms}
     present: set[str] = set()
-    if per_platform_cap <= 0:
-        return result, present
-
-    payload = parse_llm_json_tolerant(content)
-    if not isinstance(payload, dict):
+    if per_platform_cap <= 0 or not isinstance(payload, dict):
         return result, present
 
     for platform in platforms:
         raw = payload.get(platform)
         if not isinstance(raw, list):
             continue
-        # An explicit list (even empty) means the model addressed this platform.
-        present.add(platform)
-        seen: set[str] = set()
-        keywords: list[str] = []
-        for item in raw:
-            if not isinstance(item, (str, int, float)):
-                continue
-            text = str(item).strip()
-            if not text or text in seen:
-                continue
-            seen.add(text)
-            keywords.append(text)
-            if len(keywords) >= per_platform_cap:
-                break
-        result[platform] = keywords
+        terms = _query_strings(raw, per_platform_cap)
+        if not raw or terms:
+            present.add(platform)
+        result[platform] = terms
     return result, present
 
 
@@ -3477,13 +3356,9 @@ def parse_merged_keywords_with_presence_and_explore_domains(
     the unified planner a way to consume the optional exploratory Bilibili query
     block requested by ``build_merged_keywords_prompt(..., explore_domains_block=...)``.
     """
-    keywords, present = parse_merged_keywords_with_presence(
-        content,
-        platforms,
-        per_platform_cap=per_platform_cap,
-    )
     payload = parse_llm_json_tolerant(content)
-    if not isinstance(payload, dict):
+    keywords, present = _parse_platform_keywords(payload, platforms, per_platform_cap)
+    if not isinstance(payload, dict) or max_explore_domains <= 0 or queries_per_domain <= 0:
         return keywords, present, []
     raw_domains = payload.get("explore_domains")
     if not isinstance(raw_domains, list):
@@ -3491,16 +3366,17 @@ def parse_merged_keywords_with_presence_and_explore_domains(
 
     domains: list[dict[str, object]] = []
     seen_domains: set[str] = set()
-    max_domains = max(0, int(max_explore_domains))
-    query_cap = max(1, int(queries_per_domain))
     for raw_item in raw_domains:
         if not isinstance(raw_item, dict):
             continue
-        domain = str(raw_item.get("domain", "")).strip()
+        name = raw_item.get("domain")
+        if not isinstance(name, str):
+            continue
+        domain = name.strip()
         normalized_domain = "".join(domain.split()).lower()
         if not domain or normalized_domain in seen_domains:
             continue
-        queries = _clean_explore_domain_queries(raw_item.get("queries"), query_cap)
+        queries = _query_strings(raw_item.get("queries"), queries_per_domain)
         if not queries:
             continue
         seen_domains.add(normalized_domain)
@@ -3511,27 +3387,9 @@ def parse_merged_keywords_with_presence_and_explore_domains(
                 "queries": queries,
             }
         )
-        if len(domains) >= max_domains:
+        if len(domains) >= max_explore_domains:
             break
     return keywords, present, domains
-
-
-def _clean_explore_domain_queries(value: object, cap: int) -> list[str]:
-    if not isinstance(value, (list, tuple)):
-        return []
-    seen: set[str] = set()
-    queries: list[str] = []
-    for item in value:
-        if not isinstance(item, (str, int, float)):
-            continue
-        text = str(item).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        queries.append(text)
-        if len(queries) >= cap:
-            break
-    return queries
 
 
 def _clamp_explore_novelty(value: object) -> float:

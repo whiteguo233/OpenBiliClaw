@@ -321,6 +321,40 @@ async def test_explore_strategy_reuses_domains_when_profile_and_pool_unchanged()
 
 
 @pytest.mark.asyncio
+async def test_explore_validates_queries_before_domain_cap_and_recovers_after_empty() -> None:
+    from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
+
+    llm = FakeLLMService(
+        [
+            '{"domains":[{"domain":"城市","queries":["热门推荐"]}]}',
+            '```json\n{"domains":['
+            '{"domain":null,"queries":["伪造主题"]},'
+            '{"domain":"声音","queries":[null,{},["无效"],false]},'
+            '{"domain":"声音","queries":["海浪 录音 vlog","手工 拟音 教程"]}'
+            "]}\n```",
+        ]
+    )
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=FakeBilibiliClient({}),
+        max_domains=1,
+        queries_per_domain=1,
+    )
+    assert await strategy._generate_domains(_build_profile()) == []
+    recovered = await strategy._generate_domains(_build_profile())
+    assert [item["domain"] for item in recovered] == ["声音"]
+    assert recovered[0]["queries"] == ["海浪 录音 vlog"]
+    assert '"need_domains": 1' in str(llm.calls[1]["user_input"])
+    assert '"queries_per_domain": 1' in str(llm.calls[1]["user_input"])
+    recovered[0]["queries"].append("不应污染缓存")
+    cached = await strategy._generate_domains(_build_profile())
+    assert cached[0]["queries"] == ["海浪 录音 vlog"]
+    strategy.queries_per_domain = 0
+    assert await strategy._generate_domains(_build_profile()) == []
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_prioritizes_interest_anchored_domains() -> None:
     from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
 
