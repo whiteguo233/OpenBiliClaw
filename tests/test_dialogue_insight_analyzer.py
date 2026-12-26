@@ -1,0 +1,142 @@
+"""Dialogue learning must only use complete, independent evidence from this turn."""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import pytest
+
+from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.soul.dialogue_insight_analyzer import (
+    DialogueInsightAnalysisError,
+    DialogueInsightAnalyzer,
+)
+
+
+def _wire(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+class _Reply:
+    def __init__(self, payload: object = None) -> None:
+        self.payload = payload
+        self.calls = 0
+
+    async def complete_structured_task(self, **_: object) -> LLMResponse:
+        self.calls += 1
+        return LLMResponse(content=_wire(self.payload))
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("order", ["before", "after", "ordinary"])
+def test_dialogue_only_uses_finished_records_at_each_reply_boundary(
+    wrapped: bool, order: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.CRITICAL)
+    analyzer = DialogueInsightAnalyzer(_Reply())
+    candidate = {
+        "kind": "interest",
+        "content": '留意带引号"和逗号,的字幕',
+        "confidence": 0.75,
+        "evidence": "用户常看",
+    }
+    anchor = {
+        "relation": "revise",
+        "interpretation": "",
+        "derived": [{"content": "只想听历史课", "confidence": 0.7, "evidence": "明确修正"}],
+    }
+    settle = {"kind": "insight", "ref": "8d079022", "verdict": "reject", "note": "用户否定"}
+    reply: dict[str, object] = {"candidates": [candidate]}
+    if order == "before":
+        reply = {"anchor": anchor, **reply}
+    elif order == "after":
+        reply["anchor"] = anchor
+    else:
+        reply["settles"] = [settle]
+    raw = _wire({"result": {"data": reply}} if wrapped else reply)
+    for cut in range(len(raw) + 1):
+        prefix = raw[:cut]
+        try:
+            result = analyzer._parse_response(
+                prefix, anchor_kind="" if order == "ordinary" else "hypothesis"
+            )
+        except DialogueInsightAnalysisError:
+            result = {}
+        assert result.get("candidates", []) == ([candidate] if _wire(candidate) in prefix else [])
+        assert result.get("settles", []) == ([settle] if _wire(settle) in prefix else [])
+        assert result.get("anchor") == (anchor if _wire(anchor) in prefix else None)
+
+
+def test_dialogue_rejects_repeated_decision_fields_and_keeps_complete_siblings() -> None:
+    raw = (
+        '{"settles":[{"kind":"insight","ref":"a","verdict":"reject","verdict":"confirm"},'
+        '{"kind":"confusion","ref":7,"verdict":"confirm","note":null}],'
+        '"anchor":{"relation":"support","relation":"contradict"}}'
+    )
+    result = DialogueInsightAnalyzer(_Reply())._parse_response(raw, anchor_kind="hypothesis")
+    assert result["anchor"] is None
+    assert result["settles"] == [
+        {"kind": "confusion", "ref": "7", "verdict": "confirm", "note": ""}
+    ]
+
+
+def test_conflicting_settles_never_choose_an_answer_by_array_order() -> None:
+    a = {"kind": "insight", "ref": "a", "verdict": "confirm"}
+    b = {"kind": "speculation", "ref": "a", "verdict": "confirm"}
+    c = {"kind": "confusion", "ref": 42, "verdict": "reject"}
+    rows = [a, b, {**a, "verdict": "reject"}, c, a, b]
+    rows += [{**c, "ref": bad} for bad in (None, [], {}, True, 3.5)]
+    result = DialogueInsightAnalyzer(_Reply())._parse_response(_wire({"settles": rows}))
+    assert result["settles"] == [{**b, "note": ""}, {**c, "ref": "42", "note": ""}]
+
+
+@pytest.mark.parametrize("bad", [None, False, True, "NaN", "Infinity", 2.5, -1, {}, 10**400])
+def test_malformed_signals_do_not_count_as_confirmations(bad: object) -> None:
+    row = {"kind": "interest", "content": "字幕", "confidence": "0.65324", "evidence": None}
+    rows = [
+        {**row, "content": None},
+        {**row, "content": {"text": "字幕"}},
+        {**row, "kind": "inferred"},
+        {**row, "confidence": bad},
+        row,
+    ]
+    result = DialogueInsightAnalyzer(_Reply())._parse_response(
+        _wire(
+            {"candidates": rows, "anchor": {"relation": "revise", "derived": rows[:2] + rows[3:]}}
+        ),
+        anchor_kind="hypothesis",
+    )
+    signal = {"content": "字幕", "confidence": 0.6532, "evidence": ""}
+    assert result["candidates"] == [{"kind": "interest", **signal}]
+    assert result["anchor"] == {"relation": "revise", "interpretation": "", "derived": [signal]}
+
+
+@pytest.mark.asyncio
+async def test_dialogue_caps_unique_candidates_after_filtering_usage_and_conflicts() -> None:
+    def item(text: str, kind: str = "interest") -> dict[str, object]:
+        return {"kind": kind, "content": text, "confidence": 0.6}
+
+    registry = _Reply(
+        {
+            "candidates": [
+                item("系统配置与测试"),
+                item("音乐"),
+                item("播客"),
+                item("播 客"),
+                item("纪录片"),
+                item("访谈"),
+                item("历史"),
+                item("音乐", "dislike"),
+            ]
+        }
+    )
+    result = await DialogueInsightAnalyzer(registry).extract(
+        user_message="改完 config.toml 测试一下。一直喜欢播客、纪录片、访谈和历史。",
+        assistant_reply="好的。",
+        core_memory={},
+    )
+    assert result["candidates"] == [
+        {**item(text), "evidence": ""} for text in ("播客", "纪录片", "访谈")
+    ]
+    assert registry.calls == 1

@@ -1268,6 +1268,35 @@ async def test_process_feedback_batch_new_dislikes_trigger_pool_purge(
 
 
 @pytest.mark.asyncio
+async def test_repeated_signal_in_one_response_cannot_trigger_second_turn_learning(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    signal = {"kind": "interest", "content": "复古相机", "confidence": 0.65}
+    registry = FakeRegistry(
+        json.dumps({"candidates": [signal, {**signal, "content": "复古 相机"}]})
+    )
+    engine = SoulEngine(llm=registry, memory=memory)
+    result = await engine.learn_from_dialogue(
+        user_message="偶尔也看复古相机。", assistant_reply="明白。", session="cli"
+    )
+    assert len(registry.calls) == 1
+    assert result["candidate_count"] == 1
+    assert not result["preference_updated"]
+    assert not result["profile_rebuilt"]
+    assert [item["occurrences"] for item in memory.load_insight_candidates()] == [1]
+
+    # Independent turns still meet the two-occurrence learning threshold.
+    again = await engine.learn_from_dialogue(
+        user_message="今天又看了复古相机的测评。", assistant_reply="明白。", session="cli"
+    )
+    assert again["preference_updated"]
+    assert len(registry.calls) == 3
+    assert [item["occurrences"] for item in memory.load_insight_candidates()] == [2]
+
+
+@pytest.mark.asyncio
 async def test_learn_from_dialogue_persists_event_and_candidate_below_threshold(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

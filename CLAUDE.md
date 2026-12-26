@@ -120,8 +120,8 @@ byte-identical across calls**. So:
    batch-evaluator candidate block must use
    `render_sparse_evaluation_json()` (canonical sorted compact JSON) and must
    never be reserialized ad hoc at the prompt call site. Dialogue learning
-   also uses canonical compact JSON for `<active_list>` when it contains
-   insight references. Keep each hash, hypothesis, and array order intact.
+   uses `_compact_task_json()` for memory, inventory, anchor and turn.
+   Keep each hash, hypothesis, string and array order intact.
    Sponsored awareness renders `<current_evidence_ids>` as a compact array
    of unique current IDs in first-seen order, separate from read-only history.
    For single and batch recommendation copy, render the existing profile

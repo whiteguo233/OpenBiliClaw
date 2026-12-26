@@ -173,7 +173,7 @@ interest updates: HTTP/source event → durable commit + wake (no pipeline/LLM w
                   │                                               → owner tick_if_buffered → INTEREST
                   │                                                → feedback threshold met → idle background slot after queued refill
                   │  periodic profile maintenance only → tick
-                  └─ dialogue → typed settlement worker → learning
+                  └─ dialogue → typed settlement worker → complete decisions + one claim per turn and topic → learning
                   legacy feedback batch retired; unified_interest_line=false is rollback only
 
 dislike output boundary:
@@ -503,7 +503,7 @@ card action → await local job ≤1s → 200 | 202 processing → popup/mobile/
 direct delight/legacy/probe/avoidance chat ─────────┘ (same lease through post-reply effects)
 CLI/OpenClaw → SocraticDialogue(legacy_direct) → user+agent history
                └─ detached direct learning (outside queue/guard)
-learning → bypass background admission; keep total gate
+learning → validate complete replies by record → deduplicate claims per turn → keep total gate, bypass background admission
          └─ new dislike → shared pool purge
 transient/provider/timeout/cancel → rollback provisional history → durable pending + bounded retry
 explicit invalid/empty response → rollback provisional history → safe error / failed CAS

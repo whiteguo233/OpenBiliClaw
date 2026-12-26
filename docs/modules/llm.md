@@ -143,7 +143,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
 | 结构化生成的失败分流 | 已实现 | 画像、觉察与实时文案遇到不可用路由、认证、限流、预算或明确的免费组件策略拒绝时停止即时重发。请求过长和格式错误仍按各任务规则恢复。 |
 | 结构化标量校验 | 已实现 | 认知和评分共用有限数值校验，自动排除布尔值、无穷值和数值溢出。可选文本和依据列表不再接纳嵌套结构。 |
-| 批量返回值逐项解析 | 已实现 | 数组与逐行 JSON 可选保留异常行的空位。评分映射按编号保留完整成员，忽略重复键。通用截断恢复按需构造前缀。多组数组分别恢复完整条目，不把缺失的尾部解释成空组。 |
+| 批量返回值逐项解析 | 已实现 | 数组与逐行 JSON 可选保留异常行的空位。评分映射按编号保留完整成员，忽略重复键。通用截断恢复按需构造前缀。多组数组及指定的同级对象分别恢复完整条目，不把缺失的尾部解释成空组。 |
 | 推荐语字段校验 | 已实现 | 推荐和存储共用完整响应检测，区分被转成字符串的模型回答和普通代码示例。 |
 | 逐条关联兴趣 | 已实现 | 实时推荐仅在同批兴趣排序不同时给候选附加各自的关联兴趣，避免混用其它候选的兴趣和事实。 |
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
@@ -178,7 +178,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | Agent 聊天按需深度 | ✅ | `build_socratic_dialogue_prompt(..., socratic=False)` 让简单问题简答、复杂任务充分展开，新旧入口共享对话收敛规则，角色与语气不能要求无限追问；不新增分类调用，不覆盖实例 reasoning 或压低输出预算。默认 `True` 仅在用户主动探索时使用苏格拉底风格 |
 | 画像整理裁决 prompt | ✅ | `build_profile_consolidation_prompt()` 保持静态 system + 确定性 user JSON；likes 从“仅严格同义”调整为“是否重复占用同一推荐意图”，允许合并“搞笑 / 娱乐搞笑”这类无新增选择价值的同粒度标签，同时明确保留“篮球 / NBA”“AI技术 / AI视频技术”等会改变召回范围的父子兴趣。每个簇携带 `known_distinct_pairs`，模型不得重判或合并用户回滚 / 当前策略已确认分开的 pair；代码侧仍作相同约束的强校验。dislikes 继续只合并近乎同义项并严禁向上泛化 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
-| 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象，含洞察时对清单使用紧凑、键排序的 JSON。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
+| 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
 | v0.3.182+ 对话结算在线内所有权 | ✅ | API runtime 的 `SocraticDialogue(mode=queued)` 在唯一 `DialogueSettlementQueue` worker 内 await 回复后的完整 `learn_from_dialogue`，普通 chat settles 与锚 relation 在同一 worker 直接 apply；不 detached、不进 task registry，也不为整项套 300 秒队列 timeout，provider 自身有限 timeout 与 total gate 不变。探针对话的 sentiment classifier 也只在 `probe.reply.apply` job 内调用一次；弱正向只把 typed `ExplorationIntent` 交回 dispatcher，真实 exploration 写入在 permit 外沿用既有路径。CLI/OpenClaw 两处 `legacy_direct` 继续既有 detached learning，不进入此所有权域。 |
 | v0.3.164+ OpenAI-compatible JSON-object 合约 | ✅ | `LLMService.complete_structured_task()` 与 `complete_multimodal_structured_task()` 共享最小兼容层：已有大写 `JSON` 仅归一为小写 `json`；完全没有该 token 时只追加 `json`。这满足部分 OpenAI-compatible 端点对 `response_format=json_object` 的字面消息约束，不改变业务规则、画像、阈值、user 内容或 core-memory 排序；非结构化 `complete_with_core_memory()` 完全不改写 prompt。 |
 | v0.3.233+ Codex JSON-object 输入标记（#334） | ✅ | `CodexChatGPTProvider._build_request_body()` 在 `json_mode=True` 且 `input` items 里没有任何大小写不敏感 `json` token 时，于末尾追加一条 `Return valid json.` user 指令。Codex `/responses` 只按 `input`（不含 `instructions`）校验 `text.format=json_object`，缺失时返回 HTTP 200 + SSE error，偏好分析这类「JSON 规则写在 system」的结构化任务因此整块失败。追加点在最尾部，system/instructions 与既有 items 的缓存前缀保持字节一致；已有 JSON 输入和非 `json_mode` 调用不受影响。 |
@@ -303,7 +303,7 @@ Full conversation history remains client-side.
 
 ## 公开 API
 
-`json_utils.extract_llm_json_groups(content, *, group_keys, item_predicate, root_list_key=None)` 适合各组独立、无需按位置回写的响应。优先读取完整对象，遇到语法错误时仅从已知数组中保留完整的字符串或对象。调用者明确指定 `root_list_key` 时才能接收外层数组。补词中完整的空数组代表弃权，只有左括号或一组坏词时仍按缺失处理。评分和文案保留原先的位置与标识校验。见[截断回放](../testing/2026-12-27-token-quality.md#多组数组的截断回放)。
+`json_utils.extract_llm_json_groups(content, *, group_keys, item_predicate, root_list_key=None, object_keys=())` 适合各组独立、无需按位置回写的响应。优先读取完整对象，遇到语法错误时仅从已知数组中保留完整的字符串或对象。调用者明确指定 `root_list_key` 时才能接收外层数组。中断时只恢复 `object_keys` 指定且已经闭合的同级对象，例如对话的 `anchor`。补词中完整的空数组代表弃权，只有左括号或一组坏词时仍按缺失处理。评分和文案保留原先的位置与标识校验。见[截断回放](../testing/2026-12-27-token-quality.md#多组数组的截断回放)。
 
 `keyword_platform_blocks(blocks)` 给 `build_merged_keywords_prompt()` 和规划器缓存键提供同一份标准化平台数据。跳过空提示，保留明确的冷启动标记、自定义来源和供给信号。`parse_merged_keywords_with_presence()` 与带探索方向的 `parse_merged_keywords_with_presence_and_explore_domains()` 接受 `per_platform_cap=None`，由调用方在排除冷却中的词后截取。整数参数、显式弃权 `[]` 和探索方向的独立数量限制不变。
 
@@ -656,7 +656,7 @@ except Exception as exc:
 
 ### Dialogue insight prompt
 
-`build_dialogue_insight_prompt()` 和 `build_posture_gate_prompt()` 通过 `structured_core_memory()` 从觉察副本中去除本地追溯编号。日期、观察、趋势和假设证据仍按原义传入。前者的 `<active_list>` 保留每个对象的原文、引用和顺序，只有存在洞察时省去 JSON 分隔空白。无权结算清单的回合传入 `{}`。
+`build_dialogue_insight_prompt()` 和 `build_posture_gate_prompt()` 通过 `structured_core_memory()` 从觉察副本中去除本地追溯编号。日期、观察、趋势和假设证据仍按原义传入。前者的 `<active_list>` 保留每个对象的原文、引用和顺序，同一请求的记忆、清单、话题与对话段都省去 JSON 分隔空白，原话内部的换行与空格不变。无权结算清单的回合传入 `{}`。
 
 ```python
 from openbiliclaw.llm.prompts import build_dialogue_insight_prompt

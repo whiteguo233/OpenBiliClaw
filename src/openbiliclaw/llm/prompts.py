@@ -1507,82 +1507,38 @@ def _query_strings(value: object, limit: int) -> list[str]:
 # prompt-cache compliance). All per-call data — core memory, the dialogue
 # turn, and the active-list to settle against — lives in the user message.
 _DIALOGUE_INSIGHT_SYSTEM_PROMPT = """
-<task>
-你要从一轮用户对话中做两件事:
-1) 提取少量高价值的候选理解 (candidates),用于后续长期画像更新;
-2) 依据 user 消息里的 <active_list>,判断这轮对话是否结算 (settles) 了其中某些
-   活跃对象 (系统当前的推测兴趣 / 洞察假设 / 疑惑)。
-core_memory、这轮对话、以及 active_list 都在 user 消息里给出。
-</task>
+从 user 消息的 <dialogue_turn> 提取长期画像线索。只依据本轮 user_message；
+assistant_reply、<core_memory> 与 <active_list> 仅供理解，不算用户表态。
+只输出以下结构的严格 JSON，无合格项的数组用 []，不填占位项。
+{"candidates":[{"kind":"","content":"","confidence":0,"evidence":""}],
+ "settles":[{"kind":"","ref":"","verdict":"","note":""}]}
 
-<rules>
-1. 输出必须是严格 JSON,不要附带解释。
-2. 只提取用户明确表达或高度暗示的稳定信号,不要记录瞬时情绪碎片。
-3. candidates 的 kind 只允许: interest, dislike, goal, value, state。
-4. confidence 保持保守,0~1。
-5. 最多返回 3 条 candidates。
-6. settles 只允许引用 <active_list> 中真实出现过的对象:
-   - kind 为 speculation 时,ref 必须是 active_list.speculations[].domain;
-   - kind 为 insight 时,ref 必须是 active_list.insights[].hash;
-   - kind 为 confusion 时,ref 必须是 active_list.confusions[].id。
-   不要凭空编造 ref;不确定就不要写进 settles。
-7. settles[].verdict 只允许: confirm (这轮明确印证), reject (这轮明确否定)。
-   只有用户明确表态才结算,含糊不清时不结算。
-8. 若没有可结算对象,settles 返回空数组。
-9. **用工具不等于兴趣**：用户只是在配置、调试、部署、排障 OpenBiliClaw 本身时,
-   不要生成「系统配置与测试」「参数化调试方法论」这类候选;只有用户明确表达
-   自己长期喜欢的内容或活动才算 interest,对 dislike 同理。提到产品名不代表
-   产品本身是兴趣。
-</rules>
+candidates 最多 3 条，去重。只记明确或高度暗示的稳定信号，忽略瞬时情绪。
+用工具不等于兴趣，配置、调试、部署或排障 OpenBiliClaw 不代表长期喜恶。
+kind 选 interest/dislike/goal/value/state。写清内容，保守估计置信度 0~1，附用户原话依据。
 
-<output_schema>
-{
-  "candidates": [
-    {
-      "kind": "goal",
-      "content": "想更系统地理解国际局势",
-      "confidence": 0.84,
-      "evidence": "用户明确说想把国际新闻看得更透。"
-    }
-  ],
-  "settles": [
-    {
-      "kind": "speculation",
-      "ref": "桌游",
-      "verdict": "confirm",
-      "note": "用户说最近确实在玩。"
-    }
-  ]
-}
-</output_schema>
+settles 仅当用户明确印证(confirm)或否定(reject)才填 verdict，note 简述依据。含糊、冲突或清单外均跳过。
+按 kind 从 <active_list> 原样引用 ref，每个对象至多一次：
+speculation → speculations[].domain，insight → insights[].hash，confusion → confusions[].id。
 """.strip()
 
 
 _DIALOGUE_ANCHOR_USER_CONTRACT = """
 <anchor_contract>
-这轮处于单一话题锚中。除原有 candidates / settles 外，还要返回 anchor 判断：
-- relation 只允许 support / contradict / revise / answer / ambiguous / unrelated；
-- hypothesis 锚只允许 support / contradict / revise / ambiguous / unrelated；
-- confusion 锚只允许 answer / ambiguous / unrelated；
-- confusion 的 answer 必须把 interpretation 写成 real_interest / proxy_behavior / dismissed 之一；
-- revise 可在 derived 中给出修正后的假设；其他 relation 的 derived 返回空数组；
-- 归锚内容禁止重复写进 candidates，也不要再用 settles 结算锚对象；
-- 不确定归属时返回 ambiguous，明确岔题才返回 unrelated。
-
-anchor 字段格式：
-{
-  "relation": "support",
-  "interpretation": "",
-  "derived": [
-    {
-      "content": "修正后的假设",
-      "confidence": 0.82,
-      "evidence": "用户本轮的明确修正"
-    }
-  ]
-}
+另判 <current_anchor>，在同一 JSON 增加 anchor 对象：
+{"relation":"ambiguous","interpretation":"","derived":[]}
+不确定用 ambiguous，明确岔题用 unrelated。其余 relation 按类型选：
+- hypothesis：支持 support，否定 contradict，修正 revise。
+- confusion：回答用 answer，interpretation 必选 real_interest/proxy_behavior/dismissed。
+仅 revise 可给最多 3 条 derived，格式 {"content":"","confidence":0,"evidence":""}。
+归锚内容禁止重复写进 candidates，不用 settles 结算锚对象。
 </anchor_contract>
 """.strip()
+
+
+def _compact_task_json(value: object) -> str:
+    """Preserve every field, array position and string in a stable task input."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def build_dialogue_insight_prompt(
@@ -1600,30 +1556,19 @@ def build_dialogue_insight_prompt(
     ``id``). The system prompt is a module-level constant; all per-call data is
     ordered most-stable-first in the user message (prompt-cache convention).
     """
-    # Insight inventories can contain hundreds of entries. Preserve every
-    # reference and the original list order, without repeating indent tokens
-    # on each row. Keep the historical wire for turns without hypotheses.
-    targets = active_list or {}
-    targets_json = (
-        json.dumps(targets, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        if targets.get("insights")
-        else json.dumps(targets, ensure_ascii=False, indent=2, sort_keys=True)
-    )
     user_sections = [
         "<core_memory>",
-        json.dumps(
-            structured_core_memory(core_memory), ensure_ascii=False, indent=2, sort_keys=True
-        ),
+        _compact_task_json(structured_core_memory(core_memory)),
         "</core_memory>",
         "<active_list>",
-        targets_json,
+        _compact_task_json(active_list or {}),
         "</active_list>",
     ]
     if anchor:
         user_sections.extend(
             [
                 "<current_anchor>",
-                json.dumps(anchor, ensure_ascii=False, indent=2, sort_keys=True),
+                _compact_task_json(anchor),
                 "</current_anchor>",
                 _DIALOGUE_ANCHOR_USER_CONTRACT,
             ]
@@ -1631,15 +1576,7 @@ def build_dialogue_insight_prompt(
     user_sections.extend(
         [
             "<dialogue_turn>",
-            json.dumps(
-                {
-                    "user_message": user_message,
-                    "assistant_reply": assistant_reply,
-                },
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
+            _compact_task_json({"user_message": user_message, "assistant_reply": assistant_reply}),
             "</dialogue_turn>",
         ]
     )

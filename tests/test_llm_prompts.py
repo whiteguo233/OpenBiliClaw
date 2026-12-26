@@ -62,6 +62,29 @@ def test_dialogue_insight_inventory_keeps_every_reference_with_less_json_overhea
     assert len(block) < len(json.dumps(targets, ensure_ascii=False, indent=2)) * 0.8
 
 
+def test_dialogue_learning_compacts_only_wire_whitespace() -> None:
+    turn = {"user_message": '我喜欢  "爵士"\n多于摇滚。', "assistant_reply": "复述：爵士  现场"}
+    core = {"soul_summary": {"values": ["B  A"]}, "empty": [], "count": 0}
+    anchor = {"kind": "hypothesis", "ref": "a", "text": "爵士  乐", "generation": 2}
+    targets = {"speculations": [{"domain": "爵士  乐"}]}
+    user = prompt_module.build_dialogue_insight_prompt(
+        **turn, core_memory=core, active_list=targets, anchor=anchor
+    )[1]["content"]
+    blocks = {
+        "core_memory": core,
+        "active_list": targets,
+        "current_anchor": anchor,
+        "dialogue_turn": turn,
+    }
+    for tag, value in blocks.items():
+        rendered = user.split(f"<{tag}>")[1].split(f"</{tag}>")[0].strip()
+        assert json.loads(rendered) == value
+        assert rendered == json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    assert user.index("<core_memory>") < user.index("<active_list>") < user.index("<dialogue_turn>")
+
+
 def test_structured_core_memory_keeps_observations_without_event_id_arrays() -> None:
     note = {
         "date": "2026-11-02",

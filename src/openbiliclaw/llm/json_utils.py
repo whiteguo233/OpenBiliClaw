@@ -261,16 +261,22 @@ def _recover_group_array(raw: str) -> list[object] | None:
     return valid or None
 
 
-def _recover_groups(raw: str, keys: tuple[str, ...], *, depth: int = 0) -> dict[str, object] | None:
-    """Keep named lists in their own scope, including on an interrupted reply."""
+def _recover_groups(
+    raw: str, keys: tuple[str, ...], object_keys: tuple[str, ...], *, depth: int = 0
+) -> dict[str, object] | None:
+    """Keep named lists and closed sibling objects in their original scope."""
     result: dict[str, object] = {}
     for key, value in _batch_object_fields(raw).items():
         if key in keys and value.startswith("["):
             members = _recover_group_array(value)
             if members is not None:
                 result[key] = members
+        elif key in object_keys and value.startswith("{"):
+            member = _complete_batch_member(value)
+            if isinstance(member, dict):
+                result[key] = member
         elif depth < 2 and key in _DEFAULT_OBJECT_WRAPPER_KEYS and value.startswith("{"):
-            nested = _recover_groups(value, keys, depth=depth + 1)
+            nested = _recover_groups(value, keys, object_keys, depth=depth + 1)
             if nested:
                 result[key] = nested
     return result or None
@@ -282,12 +288,14 @@ def extract_llm_json_groups(
     group_keys: tuple[str, ...],
     item_predicate: JSONDictPredicate,
     root_list_key: str | None = None,
+    object_keys: tuple[str, ...] = (),
 ) -> JSONObject | None:
     """Extract one reply containing independent, non-positional named arrays.
 
     Prefer strict JSON. On syntax errors, recover only complete members of the
-    specified arrays. Never close an unfinished citation, conflate two arrays
-    of similar records or turn an opening bracket into an explicit decline.
+    specified arrays and whole sibling objects requested via ``object_keys``.
+    Never close an unfinished citation, conflate two arrays of similar
+    records or turn an opening bracket into an explicit decline.
     """
     cleaned = strip_json_fences(content)
 
@@ -297,7 +305,7 @@ def extract_llm_json_groups(
             if raw.startswith("[") and root_list_key is not None:
                 value = _recover_group_array(raw)
             elif raw.startswith("{"):
-                value = _recover_groups(raw, group_keys)
+                value = _recover_groups(raw, group_keys, object_keys)
         if isinstance(value, list) and root_list_key is not None:
             value = {root_list_key: value}
         return _coerce_candidate_object(

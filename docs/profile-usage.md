@@ -44,7 +44,10 @@ to the effective core-memory summary. The last five valid observations retain
 their semantic fields, while local provenance links stay in memory. Rejected
 hypotheses cannot appear as positive active insights. Ordinary chat keeps all
 settlement references in a separate inventory. Anchored, detached and probe
-turns cannot settle that inventory and send an empty object.
+turns cannot settle that inventory and send an empty object. Dialogue learning
+renders the view, inventory, current anchor and turn as sorted compact JSON.
+It preserves whitespace inside the user's words. A repeated claim in the
+same reply counts as one observation, even if it differs in whitespace.
 
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A
@@ -148,7 +151,7 @@ in-code as intentionally core-memory-bearing.
 | `soul/layer_updaters.py:538` (core) | keep | Deepest core layer under strongest diff protection; core context helps weigh whether evidence justifies a change. |
 | `soul/category_migration.py:145` | opt-out | Pure taxonomy canonicalization of category labels; no user-specific judgment. |
 | `soul/pool_purge.py:201` | opt-out | Dislike-match judgment fully specified by the user prompt (new dislikes + all dislikes + candidates). |
-| `soul/dialogue_insight_analyzer.py:70` | opt-out | The prompt already serializes the full `core_memory` dict into the user message; injection was an exact duplicate. Model still sees core memory via the explicit param. |
+| `soul/dialogue_insight_analyzer.py:70` | opt-out | The prompt already serializes `structured_core_memory` into the user message; injection was an exact duplicate. Model still sees core memory via the explicit param. |
 | `api/app.py:6244` (probe sentiment) | keep | Chat-adjacent sentiment classification; reading tone in the user's own context is desirable. |
 
 Guarded by `tests/test_maintenance_injection_audit.py` (pool purge + dialogue
