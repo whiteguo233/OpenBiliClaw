@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-from openbiliclaw.llm.json_utils import DEFAULT_STRUCTURED_MAX_TOKENS, parse_llm_json_tolerant
+from openbiliclaw.llm.json_utils import DEFAULT_STRUCTURED_MAX_TOKENS
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul import profile_views
 from openbiliclaw.soul.speculator import (
@@ -21,9 +21,9 @@ from openbiliclaw.soul.speculator import (
     DeferResult,
     _build_event_text,
     _has_probe_term_overlap,
-    _normalize_entry_load,
-    _normalize_experience_mode,
     _normalize_probe_term,
+    _parse_probe_candidates,
+    _probe_request_count,
     _text_matches_keywords,
     build_probe_axis,
     normalize_probe_feedback_history,
@@ -613,25 +613,21 @@ def _compute_source_mode_quota(
     biasing toward modes that are under-represented in the current active set.
     Modes already at ``AVOIDANCE_SOURCE_MODE_ACTIVE_LIMIT`` get 0.
     """
-    current = _source_mode_counts([item for item in active if item.status == "active"])
-    # Remaining capacity per mode before hitting the per-mode cap
-    remaining: dict[str, int] = {}
-    for mode in _ALL_SOURCE_MODES:
-        remaining[mode] = max(0, AVOIDANCE_SOURCE_MODE_ACTIVE_LIMIT - current.get(mode, 0))
+    current = _source_mode_counts(active)
+    remaining = {
+        mode: max(0, AVOIDANCE_SOURCE_MODE_ACTIVE_LIMIT - current.get(mode, 0))
+        for mode in _ALL_SOURCE_MODES
+    }
+    total = sum(remaining.values())
+    if not total or slots <= 0 or count <= 0:
+        return dict.fromkeys(_ALL_SOURCE_MODES, 0)
 
-    total_remaining = sum(remaining.values())
-    if total_remaining == 0:
-        # All modes saturated — ask for 1 each anyway so quality gate can pick
-        return {mode: 1 for mode in _ALL_SOURCE_MODES}
-
-    # Distribute count proportionally to remaining capacity, minimum 1 per
-    # mode that still has capacity
-    quota: dict[str, int] = {}
-    for mode in _ALL_SOURCE_MODES:
-        if remaining[mode] <= 0:
-            quota[mode] = 0
-        else:
-            quota[mode] = max(1, round(count * remaining[mode] / total_remaining))
+    # Largest remainder allocation preserves the exact requested total.
+    # Stable ties follow _ALL_SOURCE_MODES, including on a cold start.
+    quota = {mode: count * capacity // total for mode, capacity in remaining.items()}
+    order = sorted(remaining, key=lambda m: count * remaining[m] % total, reverse=True)
+    for mode in order[: count - sum(quota.values())]:
+        quota[mode] += 1
     return quota
 
 
@@ -866,19 +862,6 @@ def choose_next_avoidance_candidate(
             float(getattr(item, "confidence", 0.0) or 0.0),
         ),
     )
-
-
-def _parse_avoidance_generation_response(content: str) -> list[dict[str, Any]]:
-    """Extract avoidance candidates from an LLM response."""
-    data = parse_llm_json_tolerant(content)
-    if isinstance(data, dict):
-        avoidances = data.get("avoidances", [])
-        if isinstance(avoidances, list):
-            return [item for item in avoidances if isinstance(item, dict)]
-        return []
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    return []
 
 
 class AvoidanceSpeculator:
@@ -1277,8 +1260,13 @@ class AvoidanceSpeculator:
         if llm_service is None:
             return state
 
-        slots = self._max_active - sum(1 for item in state.active if item.status == "active")
+        active_items = [item for item in state.active if item.status == "active"]
+        slots = self._max_active - len(active_items)
         if slots <= 0:
+            return state
+        count = _probe_request_count(slots, limit=7)
+        source_mode_quota = _compute_source_mode_quota(active_items, slots=slots, count=count)
+        if not any(source_mode_quota.values()):
             return state
 
         # ``profile`` is annotated ``OnionProfile`` but the getattr guard is kept
@@ -1302,7 +1290,6 @@ class AvoidanceSpeculator:
             for item in getattr(interest, "likes", []) or []
             if str(getattr(item, "domain", "")).strip()
         ]
-        active_items = [item for item in state.active if item.status == "active"]
         existing_avoidance_details: list[dict[str, object]] = [
             {
                 "domain": item.domain,
@@ -1314,9 +1301,6 @@ class AvoidanceSpeculator:
             }
             for item in active_items
         ]
-        source_mode_quota = _compute_source_mode_quota(
-            active_items, slots=slots, count=min(max(slots * 2, 5), 7)
-        )
         messages = build_avoidance_generation_prompt(
             profile_summary=profile_summary,
             existing_avoidances=[item.domain for item in state.active],
@@ -1324,7 +1308,7 @@ class AvoidanceSpeculator:
             cooldown_domains=[item.domain for item in state.cooldown],
             confirmed_dislikes=confirmed_dislikes,
             confirmed_likes=confirmed_likes,
-            count=min(max(slots * 2, 5), 7),
+            count=count,
             source_mode_quota=source_mode_quota,
         )
 
@@ -1337,7 +1321,7 @@ class AvoidanceSpeculator:
                 caller="soul.avoidance_speculate",
                 **without_core_memory_kwargs(complete_structured),
             )
-            raw = _parse_avoidance_generation_response(response.content)
+            raw = _parse_probe_candidates(response.content, key="avoidances")
         except Exception:
             logger.warning("Avoidance generation failed", exc_info=True)
             return state
@@ -1351,21 +1335,19 @@ class AvoidanceSpeculator:
         candidates: list[SpeculativeAvoidance] = []
         rejected_reasons: list[str] = []
         for item in raw:
-            domain = str(item.get("domain", "")).strip()
-            if not domain or domain.lower() in existing_domains:
+            domain = item.domain
+            if domain.lower() in existing_domains:
                 continue
-            reason = str(item.get("reason", "")).strip()
+            reason = item.reason
             if len(reason) < 20:
                 rejected_reasons.append(f"{domain} (reason<20chars)")
                 continue
-            raw_specifics = item.get("specifics") or []
-            specific_names = [
-                str(specific).strip()
-                for specific in raw_specifics
-                if isinstance(specific, str) and str(specific).strip()
-            ]
-            source_mode = str(item.get("source_mode", "")).strip()
-            source_signal = str(item.get("source_signal", "")).strip()
+            specific_names = list(item.specifics)
+            source_mode = _normalize_avoidance_source_mode(item.source_mode)
+            source_signal = item.source_signal
+            if source_mode not in _ALL_SOURCE_MODES or not source_signal:
+                rejected_reasons.append(f"{domain} (missing source)")
+                continue
             if guard.is_duplicate_candidate(
                 domain,
                 specifics=specific_names,
@@ -1374,12 +1356,12 @@ class AvoidanceSpeculator:
             ):
                 rejected_reasons.append(f"{domain} (duplicate coverage)")
                 continue
-            specific_names = guard.filter_specifics(specific_names)
+            specific_names = guard.filter_specifics(specific_names)[:4]
             specifics = [SpeculativeAvoidanceSpecific(name=name) for name in specific_names]
             if len(specifics) < 2:
                 rejected_reasons.append(f"{domain} (specifics<2)")
                 continue
-            confidence = float(item.get("confidence", 0.4))
+            confidence = item.confidence
             if confidence < 0.3:
                 rejected_reasons.append(f"{domain} (conf={confidence:.2f}<0.3)")
                 continue
@@ -1389,8 +1371,8 @@ class AvoidanceSpeculator:
                     reason=reason,
                     source_mode=source_mode,
                     source_signal=source_signal,
-                    experience_mode=_normalize_experience_mode(item.get("experience_mode")),
-                    entry_load=_normalize_entry_load(item.get("entry_load")),
+                    experience_mode=item.experience_mode,
+                    entry_load=item.entry_load,
                     confidence=confidence,
                     weight=confidence,
                     created_at=now.isoformat(),

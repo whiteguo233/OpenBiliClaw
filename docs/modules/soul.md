@@ -265,6 +265,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | ToneProfile | ✅ | 从 `OnionProfile`、偏好摘要和近期反馈推断 `density/warmth/playfulness/directness`，统一驱动推荐、画像和聊天语气 |
 | Cognition updates | ✅ | 在反馈刷新和聊天学习后生成 `interest_added / dislike_added / profile_shift` 结构化 cognition card，包含 `summary / context_line / source_label / expand_hint / impact / reasoning / evidence / source / created_at`，供插件提醒与画像页展开展示；即时反馈和聊天会尽量指出具体内容或本轮聊天，聚合判断则保守回退到”基于最近几条相关内容” |
 | Layered profile cognition | ✅ | `OnionProfile` 新增 MBTI / Values / Interest 等分层，画像生成会同时消费 `history + preference + awareness + insights`，避免把兴趣 topic 堆成整段画像 |
+| 兴趣和避雷探针补位 | ✅ | 只为有空位的池生成候选。避雷按来源余量分配整数配额。逐条验证置信度、依据、理由和搜索词，损坏的项不影响同批完整的建议。 |
 | 猜测兴趣系统 | ✅ | `InterestSpeculator` 定期通过 LLM 过采样生成猜测兴趣方向，并按 `[scheduler]` 的 generation interval、TTL、cooldown、确认阈值和上限运行；候选带 `probe_mode=near/lateral/bridge/wildcard` 四档距离，普通 `near` 池最多 5 条，`lateral/bridge/wildcard` 挑战池单独最多 3 条；通过事件或用户确认后按来源权重转正为正式兴趣，未确认则拒绝并冷却；`tick/force_tick` 会读取最新 `probe_feedback_history`，确认/拒绝/探针聊天后的 domain 不会被旧快照重新生成 |
 | 探针「暂时忽略」（defer/搁置） | ✅ | 用户对探针点「暂时忽略」（或聊天说「先放着」）时，`user_defer_speculation` 把探针置为 `status="deferred"` 并按阶梯隐藏：第 1 次 7 天、第 2 次 14 天（`PROBE_DEFER_DAYS`），第 3 次（`PROBE_MAX_DEFERS`）耗尽转 `rejected` + 30 天 cooldown（走 TTL 过期语义，记 `defer_exhausted`，**不**进 handled 集，冷却后可重新猜——区别于显式 reject 的永久拉黑）。`deferred` 探针从所有读侧（pending 端点 / WS 推送 / `get_active_speculations`）消失；`tick/force_tick` 维护段的最后一步 `revive_deferred` 在 `deferred_until` 到期后把它复活为 `active`（重置 `created_at` 给新 TTL 窗口、`confirmation_count` 夹到阈值-1，保证复活后先以探针形式再露面而非静默转正）。避雷探针有对称的 `user_defer_avoidance` / `revive_deferred_avoidances`（复活排在 compaction 之后） |
 | 桌面 Web 探针即时反馈与撤销 | ✅ | 正向兴趣和避雷探针的 `confirm / reject / defer` 在消息抽屉与画像页复用同一稳定 action key，先即时隐藏或更新卡片，再保留 10 秒撤销窗口；撤销不调用 respond API，提交失败恢复原卡。`chat` 需要对话回复和情绪分类，继续直接调用后端，不进入可撤销屏障。 |
@@ -1040,6 +1041,10 @@ system prompt 的核心约束是：
 换句话说，系统当前追求的是：**先把“你最近说了什么、做了什么”记稳，再在足够证据累计后，谨慎地改写“你是谁”**。
 
 ## 公开 API
+
+`InterestSpeculator.tick()` 和 `AvoidanceSpeculator.tick()` 在生成阶段按可用空位的两倍请求备选，最少 3 个，兴趣最多 10 个，避雷最多 7 个。空位为零或三种避雷来源全部满额时，对应任务不请求模型。避雷用最大余数法分配候选数，已满来源配额为零，入池仍检查各来源上限。
+
+两类探针只保留有具体方向、至少 20 字理由和至少两个独立搜索词的候选。排除占位值、重复词和已有覆盖后，最多保留四个搜索词。显式置信度须为 0 到 1 的有限数值且达到原有 0.3 门槛，缺省仍按 0.4。避雷还要有合法的 `source_mode` 和非空的 `source_signal`，不据此自动修改偏好。见[探针回放](../testing/2026-12-27-token-quality.md#兴趣与避雷探针)。
 
 `profile_views.legacy_cognition_soul_view(soul_profile, preference_summary)` 接受当前请求实际发送的偏好摘要。仅从画像副本中删除与摘要等价的字段。树状画像的避雷项必须与 `populate_from_flat_preference()` 生成的默认记录整组一致，有日期、非默认权重、下级项或额外字段就整组保留。存储和 `compact-v1` 不变。
 

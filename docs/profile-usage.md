@@ -87,8 +87,8 @@ Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 | X keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/x.py:247` | query-trimmed | No | Yes |
 | Xiaohongshu keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `sources/xhs_keyword_gen.py:49` | query-trimmed | No | Yes |
 | Pool snapshot / diagnostics | On snapshot | `build_profile_summary` — `discovery/pool_snapshot.py:114` | full dict | No | No |
-| Speculative interest generation | 12h speculation | `profile_views.speculation(profile)` — `soul/speculator.py:1386` | string, portrait excluded | No | Yes |
-| Avoidance speculation | 12h speculation | `profile_views.speculation(profile)` — `soul/avoidance_speculator.py:1271` (getattr guard keeps `{}` fallback for non-object profiles) | string, portrait excluded | No | Yes |
+| Speculative interest generation | 12h speculation | `profile_views.speculation(profile)` — `soul/speculator.py` (slot count and exclusions follow the profile) | string, portrait excluded | No | Yes |
+| Avoidance speculation | 12h speculation | `profile_views.speculation(profile)` — `soul/avoidance_speculator.py` (keeps the `{}` fallback for non-object profiles and sends source quotas once) | string, portrait excluded | No | Yes |
 | Page extractor | Per fetched page | none — profile not read; `inject_core_memory=False` — `sources/llm_extractor.py:85` | (none) | No | Yes |
 | Chat (Socratic dialogue) | Per chat turn | `chat_core_memory` via `render_core_memory_blocks` → `complete_with_core_memory` — `llm/service.py` | effective core memory, split: system = portrait + 核心特质/价值观/深层需求/MBTI + 偏好摘要 (stable); user = 近期观察 + 当前洞察 (volatile) | Yes | Yes |
 | Consolidator judge | 12h consolidation | `inject_core_memory=False` (opt-out) — `soul/consolidator.py:814` | none (judges cluster payload only) | No | Yes |

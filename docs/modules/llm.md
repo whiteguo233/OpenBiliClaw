@@ -241,6 +241,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | v0.3.171 Eval reason 减肥 | ✅ | `_SINGLE_CONTENT_EVALUATION_SYSTEM_PROMPT` / `_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT` 明确 reason 仅供内部诊断：`score < 0.5` 写空串，`score >= 0.5` 写不超过 30 个 Unicode code points 的精炼中文。`discovery.eval_reason.normalize_evaluation_reason()` 在 single / batch / cache hit 路径强制同一契约：`None`→空串，其它非字符串 fail closed，高分 strip+截断，低分与 diversity-cap drop 清空；缓存和持久化只接收归一化值。0.5 保持静态 prompt 常量且低于全部 admission 路径，推荐表达 / delight copy 不展示 `relevance_reason`。旧 2026-07-18 PASS 已作废；有效 replay v2 必须基于同一冻结 effective profile（含 overrides/speculations）与候选快照跑重复 A/A+A/B，使用生产 4096 ceiling、30 条 claim grouping 和 `mixed` context，逐 run 验证实际 route、embedding/recall 完整性，并输出 raw scores 与所有 blocking reasons |
 | v0.3.x dislike-aware prompts | ✅ | `build_preference_analysis_prompt` 明确把 negative / dislike / thumbs_down 事件限制为 `disliked_topics` 与风格避让证据，禁止提取为正向兴趣；`build_awareness_prompt` 可从近期 dislike 生成“最近开始避开 X”的保守观察；单条 / 批量推荐表达 prompt 会消费 `profile_summary.disliked_topics`，命中避雷项时不得热情背书 |
 | 负反馈一致性规则（issue #205） | ✅ | 两个 awareness system prompt（含/不含 confusions）均新增「负反馈一致性」规则：笔记声称「点踩 / dislike / 不感兴趣」时，所引事件必须真的存在 `feedback_type=dislike` 或 `inferred_satisfaction=negative`；近期事件里没有负反馈事件就绝不能在笔记中声称用户点踩。防止上游捕捉噪声被 LLM 放大为强负面叙事 |
+| 探针生成 | ✅ | 画像在前，排除项、生成数量与来源配额在后。允许同一强兴趣下的不同细分方向。避雷只依据已有信号提出假设，依据不足时可以少给。 |
 | v0.3.x 避雷探针多样性 prompt | ✅ | `build_avoidance_generation_prompt` 会携带 `existing_avoidance_details`，让 LLM 看到已有 active 的 `source_mode`、`source_signal`、体验轴和 specifics；system prompt 要求同一 `source_mode` + 同一粗主题 / 证据源只生成一个候选，已有 AI positive_boundary 时不再输出 AI 教程 / 测评 / 趋势换皮项 |
 | v0.3.x 第三方 API 网关适配（issue #72） | ✅ | Claude 实例的 `base_url` 可指向任意 Anthropic 协议网关；OpenAI / OpenAI-compatible 实例的 `api_flavor` 可选 Chat Completions 或 Responses。每个实例独立持有渠道 URL / token / model，所以同一 adapter 的多个网关可同时注册并互为降级；非法组合由配置校验 blocking 拦截 |
 | v0.3.162+ 托管 Ollama 生命周期自愈 | ✅ | `runtime/ollama_supervisor.py` 记录托管 daemon 的完整启动规格并新增 watchdog；`with-embedding` 私有 11435 daemon 纳入一键修复与崩溃自动拉起（详见下方[托管 Ollama 生命周期](#托管-ollama-生命周期v03162)） |
@@ -300,6 +301,8 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`build_speculation_generation_prompt()` 区分可继续深入的 `main_axes` 和禁止重复的 `hard_exclude`。`build_avoidance_generation_prompt()` 将 `count` 与可选的 `source_mode_quota` 放在用户消息末尾。已有方向列表与逐条详情的领域完全相同时只传详情，有额外排除项时保留原列表。两者都沿用 `profile_views.speculation()`，签名和输出字段不变。
 
 `build_batch_content_evaluation_prompt(..., local_result_ids=True)` 静态说明输入、相关度、观看方式、时效和字段类型。所有候选、画像、负例与时钟仍在用户消息中。全局标识的回退路径继续使用原提示。见[离线对照](../testing/2026-12-27-token-quality.md)。
 

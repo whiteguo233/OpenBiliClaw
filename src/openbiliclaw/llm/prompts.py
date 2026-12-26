@@ -2540,6 +2540,28 @@ _EXPLORE_DOMAINS_SYSTEM_PROMPT = """
 """.strip()
 
 
+_SPECULATION_GENERATION_SYSTEM_PROMPT = """
+像朋友一样，猜用户下次真想点开的新方向。只依据用户消息里的画像和偏好，不编造经历。
+用 user_profile 中的实际观看和 likes 分布作主要依据（约50%），深层需要和动机约30%，
+特质与认知风格约15%。MBTI 最多占5%，与行为冲突时听从行为。尊重用户休闲时的观看方式。
+
+main_axes 是喜欢的大类，优先向下细分，也可横向找相似体验或跨类组合。
+不要照抄大类、已有兴趣、hard_exclude 中的方向或其同义改写。
+probe_mode_request 指定本轮还需要的距离类型，优先遵守。未指定时以 near 为主，兼顾挑战。
+near 深入已喜欢的具体主题，lateral 找体验相近的相邻主题，
+bridge 将一项爱好和需要或认知风格相连，wildcard 尝试依据较弱但值得看的新方向。
+
+仅输出 JSON 对象，speculations 为数组，数量见用户消息。逐项填写全部字段。
+- domain 是具体、可搜索的新方向。核心主题互不重复。category 填所属大类，强兴趣可有多个不同方向。
+- probe_mode 从上述四种中选一。reason 写一句至少20字的自然推荐语，说明与已有兴趣的具体联系，
+  不写距离标签、人格分析或空泛套话。
+- specifics 列出2至4个互不重复的更窄搜索词，不复述 domain。
+- experience_mode 选 knowledge、aesthetic、hands_on、people_story 或 wander_observe。
+  entry_load 选 light 或 heavy。整批兼顾不同观看体验。
+- confidence 为0.3至0.6的数字，依据弱时取低值。
+""".strip()
+
+
 def build_speculation_generation_prompt(
     *,
     profile_summary: str,
@@ -2550,207 +2572,41 @@ def build_speculation_generation_prompt(
     probe_mode_request: str | None = None,
 ) -> list[dict[str, str]]:
     """Build a prompt for generating speculative interest directions."""
-    system_prompt = (
-        "<task>\n"
-        "你像一个懂 ta 的朋友。看 ta 平时在看什么、玩什么，\n"
-        "猜 ta 还可能喜欢的相似 / 相邻方向。\n"
-        "目标是给出 ta 真的会点开看的内容方向，\n"
-        "不是把 ta 的爱好『分析化 / 学术化』成另一个领域。\n"
-        "</task>\n\n"
-        "<signal_weights>\n"
-        "综合用户信号时按以下权重决策：\n"
-        "  ≈50%  用户的 likes 分布（直接反映 ta 实际在看什么、占比多少）\n"
-        "  ≈30%  deep_needs + motivational_drivers（内在动力）\n"
-        "  ≈15%  core_traits + cognitive_style（处理信息的风格）\n"
-        "   ≤5%  MBTI（**仅作弱参考**）\n"
-        "\n"
-        "MBTI 标签本身带显著语料偏置（网上写 INTP/INTJ 的人远多于 ESFP/ESTP），\n"
-        '看到"拆解 / 原理 / 审慎"这类词不要反射性套"INTP 该看什么"模板。\n'
-        "当 likes 分布与 MBTI 暗示方向冲突时，**永远优先 likes**。\n"
-        "</signal_weights>\n\n"
-        "<rules>\n"
-        "1. 每个猜测必须有 reason，说清楚『为什么 ta 也会喜欢这个』——\n"
-        "   写得像朋友给朋友推荐时的『你也试试，跟你之前看的那些是一路的』那种语感。\n"
-        "   不要写成『ta 喜欢 X，因为 X 反映了对 Y 的深层心理需求』这种学术分析。\n"
-        "2. 不能重复已有兴趣、已在探索中的方向、或冷却期的方向。\n"
-        "3. 方向应具体到可以搜索到内容（不要太抽象）。\n"
-        "4. confidence 范围 0.3-0.6，越有把握越高。\n"
-        "5. 多数猜测应该是『跟 ta 现在看的同一类、再往下走一点』的近距离方向，\n"
-        "   少数可以远一点。近距离方向更容易被实际点击。\n"
-        "6. 人格共振检验：对每个猜测自问『ta 下次打开 B 站，\n"
-        "   真的会点这类内容吗？』如果不确定，降低 confidence 或换方向。\n"
-        "7. 输出严格 JSON，不要附带解释。\n"
-        "8. 分散性：\n"
-        "   - domain 核心主题词必须无重叠（禁止同概念换皮）。\n"
-        "   - 鼓励 category 多样，但**不强制两两不同** ——\n"
-        "     如果用户在某 category（例如『娱乐』）是绝对主轴（权重远高于其他），\n"
-        "     允许该 category 占多条不同 domain 的探针；\n"
-        "     这反而比强行换 category 更贴合 ta 真实行为。\n"
-        "   - experience_mode 必须从\n"
-        "     knowledge / aesthetic / hands_on / people_story / wander_observe 中选择。\n"
-        "   - entry_load 必须从 light / heavy 中选择。\n"
-        "   - 不要让所有猜测都落在同一种观看体感上。\n"
-        "9. **不要把娱乐爱好都翻译成它的『学术 / 解析 / 设计学 / 科学』版本**——\n"
-        "   ta 在看番不一定是为了『考据动画产业』，可能就是想看好看的番。\n"
-        "   ta 喝咖啡不一定是为了『研究萃取曲线』，可能就是喜欢咖啡馆氛围。\n"
-        "   reason 和 specifics 都要尊重 ta 的实际消费姿态，\n"
-        "   而不是你（LLM）作为分析师默认的『更有内容』的版本。\n"
-        "10. **每条探针必须输出 probe_mode 距离带**，四选一：\n"
-        "    - near：贴着用户已经明确喜欢的主题往下钻，几乎是同类内容的更具体版本。\n"
-        "    - lateral：从已有 like 横向跳到相邻主题，消费体感相近，但主题不是同一个词的换皮。\n"
-        "    - bridge：用某个 like 加上一条 deep_need / cognitive_style 自然桥接到较陌生方向。\n"
-        "    - wildcard：证据较弱但可能打破信息茧房的挑战方向，必须保持可搜索、可点击。\n"
-        "    probe_mode 只用于系统理解距离，不要把 near / lateral / bridge / wildcard 写进用户文案。\n"
-        "    默认多给 near，少量给 lateral / bridge / wildcard；不要让所有探针都停在 near。\n"
-        "</rules>\n\n"
-        "<bridge_examples>\n"
-        "（只描述结构性的延伸路径，不写具体 topic 关键词——\n"
-        "具体内容由你根据用户实际 likes 自行判断填入。）\n"
-        "\n"
-        "合法的延伸路径模式：\n"
-        "- 大类 → 小类（drill-down）：\n"
-        "  用户某 category 权重很高 → 钻到该 category 下更具体的子方向。\n"
-        "- 小类 → 兄弟小类（同大类内 lateral）：\n"
-        "  用户某具体 like 旁边 → 同大类下另一个小类。\n"
-        "- 小类 → 兄弟小类（跨大类 lateral）：\n"
-        "  不同大类但消费体感接近的小类互相延伸。\n"
-        "- 大类 + 小类 → 复合方向：\n"
-        "  综合用户大类整体特征和某个具体小类，找一个新方向。\n"
-        "\n"
-        "各路径都是合法延伸。**不要默认某种路径『更深刻 / 更值得推荐』** ——\n"
-        "选哪条由用户实际行为决定，不由 LLM 的『含金量』直觉决定。\n"
-        "\n"
-        "❌ 反面模式（每条都违反 signal_weights 或忽略 ta 实际消费姿态）：\n"
-        "- 把娱乐爱好翻译成它的『学术 / 解析 / 设计学 / 科学』版本\n"
-        "  （ta 看番不是为了考据动画产业，喝咖啡不是为了研究萃取曲线）\n"
-        "- 用户在某 category 上权重 0.95+，结果生成 5/5 都是其他 category\n"
-        "  （漏掉用户主轴，违反 signal_weights）\n"
-        "- 强行 blend：每条都套『因为 ta 有 deep_need X』的同一个心理学模板\n"
-        '- domain 抽象到"经济学 / 心理学 / 社会学 / 科学"层级\n'
-        "  （ta 实际不会在 B 站搜这种学术词）\n"
-        "</bridge_examples>\n\n"
-        "<output_schema>\n"
-        "{\n"
-        '  "speculations": [\n'
-        "    {\n"
-        '      "domain": "一级方向名称（宽泛领域）",\n'
-        '      "category": "所属大类（必须两两不同）",\n'
-        '      "probe_mode": "near|lateral|bridge|wildcard",\n'
-        '      "reason": "朋友式说明为什么这个距离带的方向值得试试（不要露出 probe_mode）",\n'
-        '      "experience_mode": "knowledge|aesthetic|hands_on|people_story|wander_observe",\n'
-        '      "entry_load": "light|heavy",\n'
-        '      "confidence": 0.45,\n'
-        '      "specifics": [\n'
-        '        "可搜索的具体话题1",\n'
-        '        "可搜索的具体话题2"\n'
-        "      ]\n"
-        "    }\n"
-        "  ]\n"
-        "}\n"
-        "</output_schema>\n\n"
-        "<specifics_rules>\n"
-        "每个 domain 必须附带 2-4 个 specifics，代表该方向下可搜索到内容的具体话题。\n"
-        "specifics 不是 domain 的同义词，而是更窄的切入点。\n"
-        "specifics 应该贴近 ta 实际会搜索的关键词，\n"
-        "而不是该领域的『学术化命题』。\n"
-        "例如：\n"
-        '  ✅ domain="独立咖啡馆" → specifics=["上海独立咖啡馆探店", "手冲咖啡师 vlog", "咖啡赛事剪辑"]\n'
-        '  ❌ domain="独立咖啡馆" → specifics=["萃取曲线分析", "烘焙度风味化学"]（过于学术）\n'
-        "</specifics_rules>"
-    )
-
-    # Two semantically different exclude lists:
-    # - existing_speculations + cooldown_domains: hard exclude (don't dive in)
-    # - confirmed_domains (user's actual likes): the user's MAIN AXES.
-    #   These should NOT block the LLM from drilling into them; instead
-    #   they're the most relevant exploration territory.  We tell the LLM
-    #   these are core axes to drill INTO, not to avoid.
-    hard_exclude_list = sorted(set(existing_speculations + cooldown_domains))
-    main_axes_list = sorted(set(confirmed_domains))
-    hard_exclude_text = (
-        "以下 domain 字符串完全相同的方向不要重复（这些是冷却期/已在探索中的方向）：\n"
-        + "、".join(hard_exclude_list)
-        if hard_exclude_list
-        else "无"
-    )
-    main_axes_text = (
-        "以下是用户的主轴 likes（用户已经在这些大类上花最多时间）：\n"
-        + "、".join(main_axes_list)
-        + "\n\n"
-        "**重要**：这些不是排除项 —— 它们是用户最喜欢的轴。\n"
-        "你应该**钻进这些大类**，按 rule 10 lateral 模式的几条路径\n"
-        "（大类→小类 / 小类↔小类 / 大类+小类）生成具体的子方向探针，\n"
-        "而不是绕开它们去找 ta 不太看的小众类。\n"
-        "只是不要把 domain 字段直接写成这些大类名本身（例如不要让 domain 字段\n"
-        "等于 likes 里出现的某个大类字符串）—— domain 应该是该大类下\n"
-        "你自己根据用户实际行为判断出的具体子方向。"
-        if main_axes_list
-        else "（用户尚无明确主轴）"
-    )
     user_sections = [
         "<user_profile>",
         profile_summary,
         "</user_profile>",
         "<main_axes>",
-        main_axes_text,
+        _query_json(sorted(set(confirmed_domains))),
         "</main_axes>",
         "<hard_exclude>",
-        hard_exclude_text,
+        _query_json(sorted(set(existing_speculations + cooldown_domains))),
         "</hard_exclude>",
     ]
     if probe_mode_request:
         user_sections.extend(["<probe_mode_request>", probe_mode_request, "</probe_mode_request>"])
     user_sections.append(f"请生成 {count} 个猜测兴趣方向。")
-    user_prompt = "\n\n".join(user_sections)
     return [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
+        {"role": "system", "content": _SPECULATION_GENERATION_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n".join(user_sections)},
     ]
 
 
 _AVOIDANCE_GENERATION_SYSTEM_PROMPT = """
-<task>
-你要为用户生成“可能不喜欢 / 想避开”的内容方向探针。
-这些探针不是推荐过滤本身，而是需要用户确认的避雷假设。
-</task>
+根据用户消息的 avoidance_generation_context，提出待用户确认的避雷假设。不要直接过滤内容。
+结合 profile_summary、confirmed_dislikes 和 confirmed_likes，指出具体的质量、信息增量、
+节奏或表达问题。不能直接把正向兴趣本身当成讨厌对象。避免给用户贴负面标签或推断敏感人格。
+排除已知反感、existing_avoidances、existing_avoidance_details、cooldown_domains 及其同义改写。
+同一 source_mode + 同一粗主题或证据来源只提一次，兼顾不同领域、观看方式与投入程度。
 
-<source_modes>
-每条候选必须选择一个 source_mode：
-- negative_signal：从显式 dislike、thumbs_down、负向聊天或已确认 disliked_topics 延展。
-- positive_boundary：从用户喜欢的领域推断其可能不喜欢的低质形态或边界。
-- style_boundary：从节奏、质量、表达方式、信息密度等风格偏好推断避雷边界。
-</source_modes>
-
-<rules>
-1. 输出严格 JSON，不要附带解释。
-2. 每条必须是内容形态、质量、节奏、表达方式或信息增量层面的边界。
-3. 不能生成敏感人格判断，不能把用户本人贴负面标签。
-4. 不能重复已有 dislike、已在探测中的 avoidance、冷却期 avoidance。
-5. 不能直接把正向兴趣本身当成讨厌对象；如果来自 positive_boundary，只能问具体低质形态。
-6. domain 必须具体，specifics 必须列 2-4 个更窄的避雷形态。
-7. experience_mode 必须从 knowledge / aesthetic / hands_on / people_story / wander_observe 中选择。
-8. entry_load 必须从 light / heavy 中选择。
-9. confidence 范围 0.3-0.75，越有证据越高。
-10. active set 要保持多样性：同一 source_mode + 同一粗主题 / 证据源只生成一个候选；如果已有 AI positive_boundary，不要再输出 AI 教程 / 测评 / 趋势的换皮候选。
-11. 每批候选要尽量覆盖不同 source_mode、experience_mode、entry_load，不要只围绕 confirmed_likes 中最强的领域扩写。
-</rules>
-
-<output_schema>
-{
-  "avoidances": [
-    {
-      "domain": "浅层热点复读",
-      "reason": "用户可能不喜欢无信息增量、只复读热梗和立场的热点内容。",
-      "source_mode": "negative_signal",
-      "source_signal": "thumbs_down: 热点复读",
-      "experience_mode": "knowledge",
-      "entry_load": "light",
-      "confidence": 0.62,
-      "specifics": ["标题党热点解读", "无信息增量复读", "情绪化站队剪辑"]
-    }
-  ]
-}
-</output_schema>
+只输出 JSON 对象，avoidances 为数组。按 count 和 source_mode_quota 分配，配额为零的来源禁用。
+依据不足可少给，不编造用户反馈。逐项填写以下字段。
+- domain 为具体避雷边界。specifics 是2至4个不同的更窄表现形式。
+- source_mode 选 negative_signal（明确负反馈）、positive_boundary（喜欢领域的低质形态）
+  或 style_boundary（观看风格边界）。source_signal 写出输入中支持该判断的具体线索。
+- reason 用至少20字解释为什么可能想避开，不能把推测写成事实。confidence 为0.3至0.75的数字。
+- experience_mode 选 knowledge、aesthetic、hands_on、people_story 或 wander_observe。
+  entry_load 选 light 或 heavy。
 """.strip()
 
 
@@ -2766,35 +2622,28 @@ def build_avoidance_generation_prompt(
     source_mode_quota: dict[str, int] | None = None,
 ) -> list[dict[str, str]]:
     """Build a prompt for generating speculative avoidance directions."""
+    details = existing_avoidance_details or []
     payload: dict[str, object] = {
         "profile_summary": profile_summary,
-        "existing_avoidances": existing_avoidances,
-        "existing_avoidance_details": existing_avoidance_details or [],
-        "cooldown_domains": cooldown_domains,
         "confirmed_dislikes": confirmed_dislikes,
         "confirmed_likes": confirmed_likes,
-        "count": count,
+        "existing_avoidance_details": details,
     }
+    # Inactive entries can still be excluded without appearing in the
+    # detailed active list. Only omit an exact mirror.
+    if existing_avoidances != [item.get("domain") for item in details]:
+        payload["existing_avoidances"] = existing_avoidances
+    if cooldown_domains:
+        payload["cooldown_domains"] = cooldown_domains
     if source_mode_quota:
         payload["source_mode_quota"] = source_mode_quota
-    user_prompt_parts = [
-        "<avoidance_generation_context>",
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-        "</avoidance_generation_context>",
-    ]
-    if source_mode_quota:
-        quota_lines = [f"  - {mode}: {n} 条" for mode, n in source_mode_quota.items() if n > 0]
-        user_prompt_parts.extend(
-            [
-                "",
-                "<source_mode_distribution>",
-                "本轮请按以下配额分配 source_mode（硬约束，违反即失败）：",
-                *quota_lines,
-                "配额为 0 的 mode 不要生成。",
-                "</source_mode_distribution>",
-            ]
-        )
-    user_prompt = "\n\n".join(user_prompt_parts)
+    payload["count"] = count
+
+    # Keep the fixed field order above (profile first, changing quotas
+    # last), sorting keys within each value independently.
+    fields = [f"{json.dumps(key)}:{_query_json(value)}" for key, value in payload.items()]
+    context = "{" + ",".join(fields) + "}"
+    user_prompt = f"<avoidance_generation_context>\n{context}\n</avoidance_generation_context>"
     return [
         {"role": "system", "content": _AVOIDANCE_GENERATION_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},

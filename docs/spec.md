@@ -775,6 +775,7 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ (词表画像+探针)│ │ (发现+待评估池)│ │ (排序+表达)     │      │
 │  └──────────────┘ └──────────────┘ └────────────────┘      │
 │  ┌──────────────────────────────────────────────────────┐   │
+│  │ 探针空位 → 按来源分配避雷候选 → 逐条校验 → 待确认池 │   │
 │  │     PoolCurator + 双轴 fatigue + per-group 窗口 + 新兴趣放大保护 │ │
 │  │     request_replenishment + 定时/手动补货 + B/XHS/DY/YT/X/Zhihu/Reddit/Linux.do/Bangumi/V2EX/Weibo/GitHub=5/1/1/1/1/1/1/1/1/1/1/1 │ │
 │  │     raw断供 → 欠份额 producer 即时并行唤醒 → 真实新增计数 / 无产出阶梯退避 │ │

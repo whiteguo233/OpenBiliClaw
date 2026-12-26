@@ -18,7 +18,9 @@ from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
-    parse_llm_json_tolerant,
+    extract_llm_json_list,
+    finite_model_number,
+    model_text,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul import profile_views
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _CHALLENGE_PROBE_MODES = {"lateral", "bridge", "wildcard"}
+_PROBE_PLACEHOLDERS = frozenset({"unknown", "none", "null", "n/a", "未知"})
 _DEFAULT_CHALLENGE_MAX_ACTIVE = 3
 
 # Probe "暂时忽略" (defer/snooze) escalation ladder. Deferring a probe hides it
@@ -1479,7 +1482,7 @@ class InterestSpeculator:
             existing_speculations=[s.domain for s in state.active],
             cooldown_domains=cooldown_domains,
             confirmed_domains=confirmed_domains,
-            count=min(max(slots * 2, 5), 10),
+            count=_probe_request_count(slots, limit=10),
             probe_mode_request=_probe_mode_request_for_slots(
                 near_slots=near_slots,
                 challenge_slots=challenge_slots,
@@ -1498,7 +1501,7 @@ class InterestSpeculator:
                 caller="soul.speculate",
                 **without_core_memory_kwargs(complete_structured),
             )
-            raw = _parse_speculation_response(response.content)
+            raw = _parse_probe_candidates(response.content, key="speculations")
         except (LLMProviderError, LLMServiceError):
             logger.warning("Speculation generation LLM call failed", exc_info=True)
             return state
@@ -1524,18 +1527,11 @@ class InterestSpeculator:
         candidates: list[SpeculativeInterest] = []
         rejected_reasons: list[str] = []
         for item in raw:
-            domain = str(item.get("domain", "")).strip()
-            if not domain or domain.lower() in existing_domains:
+            domain = item.domain
+            if domain.lower() in existing_domains:
                 continue
-
-            raw_specifics = item.get("specifics") or []
-            specifics = [
-                SpeculativeSpecific(name=str(s).strip())
-                for s in raw_specifics
-                if isinstance(s, str) and str(s).strip()
-            ]
-            confidence = float(item.get("confidence", 0.4))
-            reason_text = str(item.get("reason", "")).strip()
+            confidence = item.confidence
+            reason_text = item.reason
 
             # ── Quality gate ────────────────────────────────────────
             # Skip low-confidence probes (LLM's own hedges).
@@ -1553,7 +1549,7 @@ class InterestSpeculator:
                 rejected_reasons.append(f"{domain} (duplicate coverage)")
                 continue
             # Skip probes with no actionable specifics.
-            filtered_specific_names = novelty_guard.filter_specifics([s.name for s in specifics])
+            filtered_specific_names = novelty_guard.filter_specifics(list(item.specifics))[:4]
             specifics = [SpeculativeSpecific(name=name) for name in filtered_specific_names]
             if len(specifics) < 2:
                 rejected_reasons.append(f"{domain} (specifics<2)")
@@ -1566,11 +1562,11 @@ class InterestSpeculator:
             candidates.append(
                 SpeculativeInterest(
                     domain=domain,
-                    category=str(item.get("category", "")),
+                    category=item.category,
                     reason=reason_text,
-                    experience_mode=_normalize_experience_mode(item.get("experience_mode")),
-                    entry_load=_normalize_entry_load(item.get("entry_load")),
-                    probe_mode=_normalize_probe_mode(item.get("probe_mode")),
+                    experience_mode=item.experience_mode,
+                    entry_load=item.entry_load,
+                    probe_mode=item.probe_mode,
                     confidence=confidence,
                     weight=confidence,
                     created_at=now.isoformat(),
@@ -1609,21 +1605,82 @@ class InterestSpeculator:
         return state
 
 
-def _parse_speculation_response(content: str) -> list[dict[str, Any]]:
-    """Extract speculations list from an LLM response.
+def _probe_request_count(slots: int, *, limit: int) -> int:
+    """Keep alternatives for novelty filtering and room for three source modes."""
+    # Preserve the existing 2x sampling and per-task caps. A single free
+    # slot still needs a choice across the three avoidance source modes.
+    return min(max(slots * 2, 3), limit) if slots > 0 else 0
 
-    Accepts either a raw list or a ``{"speculations": [...]}`` object, and
-    falls back to truncation salvage for responses that were cut off mid-field.
-    """
-    data = parse_llm_json_tolerant(content)
-    if isinstance(data, dict):
-        speculations = data.get("speculations", [])
-        if isinstance(speculations, list):
-            return [item for item in speculations if isinstance(item, dict)]
-        return []
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    return []
+
+@dataclass(frozen=True)
+class _ProbeCandidate:
+    """Validated fields shared by interest and avoidance generation."""
+
+    domain: str
+    reason: str
+    specifics: tuple[str, ...]
+    confidence: float
+    experience_mode: str
+    entry_load: str
+    category: str
+    probe_mode: str
+    source_mode: str
+    source_signal: str
+
+
+def _probe_text(value: object) -> str:
+    """Read a model field without turning placeholders into probe terms."""
+    text = model_text(value)
+    if (value is not None and not isinstance(value, str)) or text.lower() in _PROBE_PLACEHOLDERS:
+        logger.warning(
+            "Ignoring malformed or placeholder probe text (type=%s)", type(value).__name__
+        )
+        return ""
+    return text
+
+
+def _parse_probe_candidates(content: str, *, key: str) -> list[_ProbeCandidate]:
+    """Keep complete proposals without letting a bad field abort the batch."""
+    rows = extract_llm_json_list(
+        content,
+        wrapper_keys=(key,),
+        allow_singleton=True,
+        preserve_invalid_slots=True,
+        item_predicate=lambda row: "domain" in row,
+    )
+    result: list[_ProbeCandidate] = []
+    for row in rows or ():
+        domain = _probe_text(row.get("domain"))
+        raw_specifics = row.get("specifics")
+        confidence = finite_model_number(row.get("confidence", 0.4))
+        if not domain or not isinstance(raw_specifics, list):
+            continue
+        if confidence is None or not 0 <= confidence <= 1:
+            logger.warning("Discarding candidate with invalid confidence in %s", key)
+            continue
+        seen = {_normalize_probe_term(domain)}
+        specifics: list[str] = []
+        for value in raw_specifics:
+            name = _probe_text(value)
+            normalized = _normalize_probe_term(name)
+            if name and normalized not in seen:
+                specifics.append(name)
+                seen.add(normalized)
+        result.append(
+            _ProbeCandidate(
+                domain=domain,
+                reason=_probe_text(row.get("reason")),
+                specifics=tuple(specifics),
+                confidence=confidence,
+                experience_mode=_normalize_experience_mode(_probe_text(row.get("experience_mode"))),
+                entry_load=_normalize_entry_load(_probe_text(row.get("entry_load"))),
+                category=_probe_text(row.get("category")),
+                probe_mode=_normalize_probe_mode(_probe_text(row.get("probe_mode"))),
+                source_mode=_probe_text(row.get("source_mode")),
+                source_signal=_probe_text(row.get("source_signal")),
+            )
+        )
+    return result
 
 
 def _normalize_experience_mode(value: Any) -> str:
