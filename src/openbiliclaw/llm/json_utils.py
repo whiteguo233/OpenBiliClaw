@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -517,6 +518,29 @@ def _remaining_closers(partial: str) -> str | None:
     if in_string:
         return None
     return "".join("}" if opener == "{" else "]" for opener in reversed(stack))
+
+
+def finite_model_number(value: object) -> float | None:
+    """Parse a numeric response field, excluding booleans, overflow and non-finite values."""
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def model_text(value: object) -> str:
+    """Read optional text without converting a container or a null into prose."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def model_text_items(value: object) -> list[str]:
+    """Keep only nonempty text entries of a model-supplied list, in original order."""
+    if not isinstance(value, list):
+        return []
+    return [text for item in value if (text := model_text(item))]
 
 
 def validated_text_field(

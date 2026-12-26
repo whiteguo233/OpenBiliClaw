@@ -2356,3 +2356,77 @@ async def test_sqlite_preference_prompt_does_not_misdate_source_time(tmp_path) -
         assert db.query_events() == rows
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [0, 2])
+async def test_preference_recovers_wrapped_signal_without_inserting_nontext_memory(
+    chunk_size: int,
+) -> None:
+    preference = {
+        "interests": [
+            {"name": ["不是兴趣"], "category": "知识", "weight": 1},
+            {"name": "摄影", "category": "知识", "aliases": [" 拍照 ", None, {}], "weight": "0.84"},
+            {"name": "科幻", "category": "知识", "weight": "NaN"},
+        ],
+        "speculative_interests": [
+            {"name": {"topic": "空"}},
+            {"name": "天文", "reason": ["坏字段"]},
+        ],
+        "disliked_topics": [None, False, {"x": 1}, " 理财荐股 "],
+        "favorite_up_users": [["错位"], "摄影师"],
+        "style": {"humor_preference": "NaN"},
+        "exploration_openness": True,
+        "awareness_candidates": [
+            {"observation": {"events": [1]}},
+            {"observation": "喜欢摄影", "trend": ["错位"]},
+        ],
+        "insight_candidates": [
+            {"hypothesis": ["错误"]},
+            {"hypothesis": "偏好实拍", "evidence": ["夜景", None, {}], "validated": "false"},
+        ],
+    }
+    service = FakeStructuredService(
+        LLMResponse(content=json.dumps({"result": {"preference": preference}}))
+    )
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[{"event_type": "favorite", "title": "实拍对照"}],
+        event_chunk_size=chunk_size,
+        existing_preference={},
+    )
+    assert len(service.calls) == 1
+    interests = {item["name"]: item for item in result["interests"]}
+    assert "摄影" in interests
+    assert set(interests) <= {"摄影", "科幻"}
+    assert interests["摄影"]["aliases"] == ["拍照"]
+    assert interests.get("科幻", {"weight": 0})["weight"] == 0.0
+    assert result["disliked_topics"] == ["理财荐股"]
+    assert result["favorite_up_users"] == ["摄影师"]
+    assert result["style"]["humor_preference"] == result["exploration_openness"] == 0.5
+    assert [item["name"] for item in result["speculative_interests"]] == ["天文"]
+    assert result["speculative_interests"][0]["reason"] == ""
+    context = result["_init_cognition_context"]
+    assert [item["observation"] for item in context["awareness"]] == ["喜欢摄影"]
+    assert context["awareness"][0]["trend"] == ""
+    assert [item["hypothesis"] for item in context["insights"]] == ["偏好实拍"]
+    assert context["insights"][0]["evidence"] == ["夜景"]
+    assert context["insights"][0]["validated"] is False
+
+
+@pytest.mark.asyncio
+async def test_nested_context_cannot_replace_known_text_or_replay_event_objects() -> None:
+    context = {
+        "session_type": ["不合法", {"events": ["长记录" * 500]}],
+        "weekend_patterns": "周末看长篇",
+        "events": [{"title": "未声明字段"}],
+    }
+    service = FakeStructuredService(LLMResponse(content=json.dumps({"context": context})))
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[{"title": "周末"}],
+        existing_preference={"context": {"session_type": "日常浏览", "custom_field": "旧字段"}},
+        event_chunk_size=0,
+    )
+    assert result["context"]["session_type"] == "日常浏览"
+    assert result["context"]["custom_field"] == "旧字段"
+    assert result["context"]["weekend_patterns"] == "周末看长篇"
+    assert "events" not in result["context"]

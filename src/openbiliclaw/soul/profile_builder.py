@@ -14,7 +14,9 @@ from openbiliclaw.llm.base import LLMProviderError, LLMResponse, blocks_structur
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
     extract_llm_json_object,
+    finite_model_number,
     format_parse_failure,
+    model_text_items,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
@@ -150,13 +152,9 @@ def _has_portrait(payload: Mapping[str, object]) -> bool:
 
 def _mbti_number(raw: object, default: float) -> float:
     """Avoid treating non-numeric values or infinity as confident evidence."""
-    if isinstance(raw, str | int | float) and not isinstance(raw, bool):
-        try:
-            value = float(raw)
-            if math.isfinite(value):
-                return value
-        except (ValueError, OverflowError):
-            pass
+    value = finite_model_number(raw)
+    if value is not None:
+        return value
     logger.warning("Invalid numeric MBTI field, using %s", default)
     return default
 
@@ -967,7 +965,7 @@ class ProfileBuilder:
     def _as_str_list(raw_value: object) -> list[str]:
         if not isinstance(raw_value, list):
             return []
-        items = [item.strip() for item in raw_value if isinstance(item, str) and item.strip()]
+        items = model_text_items(raw_value)
         if len(items) != len(raw_value):
             logger.warning("Discarded empty or non-text profile entries")
         return items

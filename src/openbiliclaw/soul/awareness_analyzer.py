@@ -14,7 +14,10 @@ from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLM
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
     extract_llm_json_list,
+    extract_llm_json_object,
+    finite_model_number,
     format_parse_failure,
+    model_text,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import (
@@ -152,7 +155,7 @@ class AwarenessAnalyzer:
         payload = self._parse_response(response.content)
         self._check_sponsored_citations(response, payload, evidence_ids)
         self._ground_sponsored_dates(response, payload, events, evidence_ids)
-        return [self._build_note(item, evidence_ids) for item in payload if isinstance(item, dict)]
+        return self._build_notes(payload, evidence_ids)
 
     @staticmethod
     def _event_ids_from(events: list[dict[str, object]]) -> list[int]:
@@ -215,10 +218,7 @@ class AwarenessAnalyzer:
         notes_payload, confusions_payload = self._parse_with_confusions(response.content)
         self._check_sponsored_citations(response, notes_payload, evidence_ids)
         self._ground_sponsored_dates(response, notes_payload, events, evidence_ids)
-        notes = [
-            self._build_note(item, evidence_ids) for item in notes_payload if isinstance(item, dict)
-        ]
-        return notes, confusions_payload
+        return self._build_notes(notes_payload, evidence_ids), confusions_payload
 
     def _prompt_events(
         self, events: list[dict[str, object]], evidence_ids: list[int]
@@ -352,6 +352,15 @@ class AwarenessAnalyzer:
                 f"LLM returned invalid JSON for awareness+confusions generation "
                 f"(raw_len={len(content.strip())})"
             )
+        if isinstance(parsed, dict) and not ("notes" in parsed or "confusions" in parsed):
+            # A provider can wrap the whole response, including the
+            # confusions. Keep them together for the same citation checks.
+            parsed = (
+                extract_llm_json_object(
+                    content, item_predicate=lambda row: "notes" in row or "confusions" in row
+                )
+                or parsed
+            )
         if isinstance(parsed, dict) and ("notes" in parsed or "confusions" in parsed):
             raw_notes = parsed.get("notes", [])
             notes = self._coerce_note_list(raw_notes) or []
@@ -369,20 +378,21 @@ class AwarenessAnalyzer:
         for item in raw:
             if not isinstance(item, dict):
                 continue
-            observation = str(item.get("observation", "")).strip()
+            observation = model_text(item.get("observation"))
             if not observation:
                 logger.warning("confusion candidate dropped: empty observation")
                 continue
+            refs = item.get("evidence_refs")
             evidence = [
                 str(ref).strip()
-                for ref in (item.get("evidence_refs") or [])
-                if isinstance(item.get("evidence_refs"), list) and str(ref).strip()
+                for ref in (refs if isinstance(refs, list) else [])
+                if isinstance(ref, str | int) and not isinstance(ref, bool) and str(ref).strip()
             ]
             result.append(
                 {
-                    "topic": str(item.get("topic", "")).strip(),
+                    "topic": model_text(item.get("topic")),
                     "observation": observation,
-                    "interpretation": str(item.get("interpretation", "")).strip(),
+                    "interpretation": model_text(item.get("interpretation")),
                     "interpretation_confidence": _clamp_unit(
                         item.get("interpretation_confidence", 0.0)
                     ),
@@ -414,7 +424,8 @@ class AwarenessAnalyzer:
             content,
             wrapper_keys=_AWARENESS_WRAPPED_ARRAY_KEYS,
             allow_singleton=True,
-            item_predicate=lambda item: "observation" in item,
+            item_predicate=lambda item: bool(model_text(item.get("observation"))),
+            preserve_invalid_slots=True,
         )
         if helper_payload is not None:
             return list(helper_payload)
@@ -458,6 +469,15 @@ class AwarenessAnalyzer:
                 return [value]
         return None
 
+    @classmethod
+    def _build_notes(cls, rows: list[object], evidence_ids: list[int]) -> list[AwarenessNote]:
+        """Validate prose only after checking citations on the entire provider response."""
+        return [
+            cls._build_note(row, evidence_ids)
+            for row in rows
+            if isinstance(row, dict) and model_text(row.get("observation"))
+        ]
+
     @staticmethod
     def _build_note(
         raw_item: dict[str, object],
@@ -485,10 +505,10 @@ class AwarenessAnalyzer:
             else:
                 precise = claimed
         return AwarenessNote(
-            date=str(raw_item.get("date", "")).strip(),
-            observation=str(raw_item.get("observation", "")).strip(),
-            trend=str(raw_item.get("trend", "")).strip(),
-            emotion_guess=str(raw_item.get("emotion_guess", "")).strip(),
+            date=model_text(raw_item.get("date")),
+            observation=model_text(raw_item.get("observation")),
+            trend=model_text(raw_item.get("trend")),
+            emotion_guess=model_text(raw_item.get("emotion_guess")),
             note_id=uuid4().hex[:12],
             source_event_ids=precise or list(source_event_ids),
             # Only a validated per-note citation is exact. Without one the whole
@@ -548,8 +568,5 @@ def _coerce_event_ids(value: object) -> list[int]:
 
 
 def _clamp_unit(value: object) -> float:
-    try:
-        number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0.0
-    return max(0.0, min(1.0, round(number, 4)))
+    number = finite_model_number(value)
+    return max(0.0, min(1.0, round(number, 4))) if number is not None else 0.0

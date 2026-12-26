@@ -17,7 +17,11 @@ from openbiliclaw.llm.base import (
 )
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_object,
+    finite_model_number,
     format_parse_failure,
+    model_text,
+    model_text_items,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import build_preference_analysis_prompt
@@ -1319,16 +1323,16 @@ class PreferenceAnalyzer:
         for raw_item in self._as_list(raw_value):
             if not isinstance(raw_item, dict):
                 continue
-            observation = str(raw_item.get("observation", "")).strip()
+            observation = model_text(raw_item.get("observation"))
             key = self._normalize_context_text(observation)
             if not key or key in seen:
                 continue
             seen.add(key)
             item: dict[str, object] = {
-                "date": str(raw_item.get("date") or "init"),
+                "date": model_text(raw_item.get("date")) or "init",
                 "observation": observation,
-                "trend": str(raw_item.get("trend", "")).strip(),
-                "emotion_guess": str(raw_item.get("emotion_guess", "")).strip(),
+                "trend": model_text(raw_item.get("trend")),
+                "emotion_guess": model_text(raw_item.get("emotion_guess")),
             }
             candidates.append(item)
             if len(candidates) >= _INIT_AWARENESS_CANDIDATES_CAP:
@@ -1341,18 +1345,18 @@ class PreferenceAnalyzer:
         for raw_item in self._as_list(raw_value):
             if not isinstance(raw_item, dict):
                 continue
-            hypothesis = str(raw_item.get("hypothesis", "")).strip()
+            hypothesis = model_text(raw_item.get("hypothesis"))
             key = self._normalize_context_text(hypothesis)
             if not key or key in seen:
                 continue
             seen.add(key)
-            evidence = self._as_str_list(raw_item.get("evidence", []))[:5]
+            evidence = model_text_items(raw_item.get("evidence"))[:5]
             item: dict[str, object] = {
                 "hypothesis": hypothesis,
                 "evidence": evidence,
                 "confidence": self._clamp_weight(self._to_float(raw_item.get("confidence", 0.5))),
-                "validated": bool(raw_item.get("validated", False)),
-                "created_at": str(raw_item.get("created_at") or "init"),
+                "validated": raw_item.get("validated") is True,
+                "created_at": model_text(raw_item.get("created_at")) or "init",
             }
             candidates.append(item)
             if len(candidates) >= _INIT_INSIGHT_CANDIDATES_CAP:
@@ -1697,15 +1701,38 @@ class PreferenceAnalyzer:
             )
         if not isinstance(parsed, dict):
             raise PreferenceAnalysisError("LLM preference response must be a JSON object.")
+        # Keep an explicitly empty preference as a valid no-op. A provider
+        # wrapper, however, must not silently discard the extracted evidence.
+        fields = self._default_preference().keys() | {
+            "awareness_candidates",
+            "insight_candidates",
+            "speculative_interests",
+        }
+        if not fields.intersection(parsed):
+            parsed = (
+                extract_llm_json_object(
+                    content,
+                    wrapper_keys=("preference", "preferences"),
+                    item_predicate=lambda row: bool(fields.intersection(row)),
+                )
+                or parsed
+            )
         return {key: value for key, value in parsed.items()}
 
     def _normalize_preference(self, raw_preference: dict[str, object]) -> dict[str, object]:
         normalized = self._default_preference()
         raw_style_in = self._as_dict(raw_preference.get("style"))
-        raw_context_in = self._as_dict(raw_preference.get("context"))
         style_raw = self._as_dict(normalized["style"]).copy()
         style_raw.update(raw_style_in)
         context_raw = self._as_dict(normalized["context"]).copy()
+        # The model may echo its input events as a nested context member.
+        # Only the four declared text fields can contribute new evidence.
+        # Existing local extensions survive the separate merge step.
+        raw_context_in = {
+            key: value
+            for key, value in self._as_dict(raw_preference.get("context")).items()
+            if key in context_raw and isinstance(value, str)
+        }
         context_raw.update(raw_context_in)
         style, context, exploration_openness = self._finalize_taste(
             style_raw=style_raw,
@@ -1721,14 +1748,7 @@ class PreferenceAnalyzer:
                 _, ok = self._parse_float(raw_style_in.get(key))
                 if ok:
                     explicit_style_fields.add(key)
-        explicit_context_fields: set[str] = set()
-        for key in raw_context_in:
-            val = context.get(key)
-            if isinstance(val, str):
-                if val.strip():
-                    explicit_context_fields.add(key)
-            elif val is not None:
-                explicit_context_fields.add(key)
+        explicit_context_fields = {key for key in raw_context_in if model_text(context.get(key))}
         explicit_openness = False
         if "exploration_openness" in raw_preference:
             _, open_ok = self._parse_float(raw_preference.get("exploration_openness"))
@@ -1738,27 +1758,25 @@ class PreferenceAnalyzer:
             [
                 self._normalize_interest(item)
                 for item in self._as_list(raw_preference.get("interests", []))
-                if isinstance(item, dict)
+                if isinstance(item, dict) and model_text(item.get("name"))
             ]
         )
         normalized["style"] = style
         normalized["context"] = context
         normalized["exploration_openness"] = exploration_openness
-        normalized["disliked_topics"] = self._as_str_list(raw_preference.get("disliked_topics", []))
-        normalized["favorite_up_users"] = self._as_str_list(
-            raw_preference.get("favorite_up_users", [])
-        )
+        normalized["disliked_topics"] = model_text_items(raw_preference.get("disliked_topics"))
+        normalized["favorite_up_users"] = model_text_items(raw_preference.get("favorite_up_users"))
         # Preserve speculative interests from LLM output
         raw_speculative = self._as_list(raw_preference.get("speculative_interests", []))
         normalized["speculative_interests"] = [
             {
-                "name": str(item.get("name", "")).strip(),
-                "category": str(item.get("category", "")).strip(),
+                "name": model_text(item.get("name")),
+                "category": model_text(item.get("category")),
                 "weight": self._clamp_weight(self._to_float(item.get("weight", 0.4))),
-                "reason": str(item.get("reason", "")),
+                "reason": model_text(item.get("reason")),
             }
             for item in raw_speculative
-            if isinstance(item, dict) and str(item.get("name", "")).strip()
+            if isinstance(item, dict) and model_text(item.get("name"))
         ]
         return _NormalizedPreference(
             normalized,
@@ -1809,14 +1827,14 @@ class PreferenceAnalyzer:
         return kept
 
     def _normalize_interest(self, raw_item: dict[str, object]) -> dict[str, object]:
-        name = str(raw_item.get("name", "")).strip()
+        name = model_text(raw_item.get("name"))
         normalized: dict[str, object] = {
             "name": name,
-            "category": str(raw_item.get("category", "")).strip(),
+            "category": model_text(raw_item.get("category")),
             "weight": self._clamp_weight(self._to_float(raw_item.get("weight", 0.0))),
             "first_seen": raw_item.get("first_seen", ""),
             "last_seen": raw_item.get("last_seen", ""),
-            "source": str(raw_item.get("source", "")).strip(),
+            "source": model_text(raw_item.get("source")),
         }
         aliases = self._interest_aliases(raw_item, canonical_name=name)
         if aliases:
@@ -1901,7 +1919,7 @@ class PreferenceAnalyzer:
         seen: set[str] = set()
         canonical_norm = canonical_name.strip().casefold()
         for raw_alias in self._as_list(raw_aliases):
-            alias = str(raw_alias).strip()
+            alias = model_text(raw_alias)
             alias_norm = alias.casefold()
             if not alias or not alias_norm or alias_norm == canonical_norm or alias_norm in seen:
                 continue
@@ -1925,16 +1943,7 @@ class PreferenceAnalyzer:
 
     @staticmethod
     def _to_float(raw_value: object) -> float:
-        if isinstance(raw_value, bool):
-            return float(raw_value)
-        if isinstance(raw_value, (int, float)):
-            return float(raw_value)
-        if isinstance(raw_value, str):
-            try:
-                return float(raw_value)
-            except ValueError:
-                return 0.0
-        return 0.0
+        return finite_model_number(raw_value) or 0.0
 
     @staticmethod
     def _parse_float(raw_value: object) -> tuple[float, bool]:
@@ -1945,16 +1954,8 @@ class PreferenceAnalyzer:
         parsed, so callers can substitute a field-appropriate default instead
         of a misleading 0.0.
         """
-        if isinstance(raw_value, bool):
-            return float(raw_value), True
-        if isinstance(raw_value, (int, float)):
-            return float(raw_value), True
-        if isinstance(raw_value, str):
-            try:
-                return float(raw_value), True
-            except ValueError:
-                return 0.0, False
-        return 0.0, False
+        value = finite_model_number(raw_value)
+        return (value, True) if value is not None else (0.0, False)
 
     def _normalize_style(self, raw_style: object) -> tuple[dict[str, object], list[str]]:
         """Validate a style dict against the schema, returning the clean dict

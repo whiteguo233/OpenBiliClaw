@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
-import math
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.discovery.style_keys import STYLE_KEY_PROMPT_TEXT, normalize_style_key
 from openbiliclaw.i18n.output_language import append_output_language
-from openbiliclaw.llm.json_utils import extract_llm_json_object, parse_llm_json_tolerant
+from openbiliclaw.llm.json_utils import (
+    extract_llm_json_object,
+    finite_model_number,
+    parse_llm_json_tolerant,
+)
 from openbiliclaw.soul.event_prompt_views import (
     build_cognition_event_view_v1,
     build_portrait_history_view,
@@ -3354,13 +3357,8 @@ def parse_merged_keywords_with_presence_and_explore_domains(
 
 
 def _clamp_explore_novelty(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, str | int | float):
-        return 0.65
-    try:
-        novelty = float(value)
-    except (ValueError, OverflowError):
-        return 0.65
-    return max(0.65, min(0.95, novelty)) if math.isfinite(novelty) else 0.65
+    novelty = finite_model_number(value)
+    return max(0.65, min(0.95, novelty)) if novelty is not None else 0.65
 
 
 # ── Blue Fish Lab ─────────────────────────────────────────────────────────

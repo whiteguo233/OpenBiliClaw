@@ -407,3 +407,35 @@ class TestUserVerdictSurvivesLaterAnalysis:
             {"hypothesis": "旧假设", "confidence": 0.7, "validated": False}
         )
         assert item.user_verdict == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confidence", [True, "NaN", "Infinity", 10**400])
+async def test_insight_recovers_valid_siblings_and_rejects_false_confidence(
+    confidence: object,
+) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
+
+    service = FakeStructuredService(
+        json.dumps(
+            {
+                "hypotheses": [
+                    {
+                        "hypothesis": "偏好实拍",
+                        "evidence": [1, "夜景", None, ["错误"]],
+                        "confidence": confidence,
+                    },
+                    None,
+                    {"hypothesis": {"错位": True}, "confidence": 1.0},
+                    {"hypothesis": "偏好排练片段", "confidence": "0.76"},
+                ]
+            }
+        )
+    )
+    results = await InsightAnalyzer(service).analyze(
+        awareness_notes=[AwarenessNote(observation="夜景")], preference={}, soul_profile={}
+    )
+    assert len(service.calls) == 1
+    assert [item.hypothesis for item in results] == ["偏好实拍", "偏好排练片段"]
+    assert results[0].evidence == ["夜景"]
+    assert [item.confidence for item in results] == [0.5, 0.76]

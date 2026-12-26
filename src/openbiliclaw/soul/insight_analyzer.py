@@ -13,7 +13,10 @@ from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLM
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
     extract_llm_json_list,
+    finite_model_number,
     format_parse_failure,
+    model_text,
+    model_text_items,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import build_insight_prompt
@@ -94,7 +97,11 @@ class InsightAnalyzer:
         except (LLMProviderError, LLMServiceError) as exc:
             raise InsightGenerationError(str(exc)) from exc
         payload = self._parse_response(response.content)
-        return [self._build_hypothesis(item) for item in payload if isinstance(item, dict)]
+        return [
+            self._build_hypothesis(item)
+            for item in payload
+            if isinstance(item, dict) and model_text(item.get("hypothesis"))
+        ]
 
     @staticmethod
     def _merge_confidence(
@@ -268,7 +275,8 @@ class InsightAnalyzer:
                 "array",
             ),
             allow_singleton=True,
-            item_predicate=lambda item: "hypothesis" in item or "evidence" in item,
+            item_predicate=lambda item: bool(model_text(item.get("hypothesis"))),
+            preserve_invalid_slots=True,
         )
         if payload is not None:
             return list(payload)
@@ -291,8 +299,8 @@ class InsightAnalyzer:
     def _build_hypothesis(raw_item: dict[str, object]) -> InsightHypothesis:
         today = datetime.now().date().isoformat()
         return InsightHypothesis(
-            hypothesis=str(raw_item.get("hypothesis", "")).strip(),
-            evidence=InsightAnalyzer._as_str_list(raw_item.get("evidence")),
+            hypothesis=model_text(raw_item.get("hypothesis")),
+            evidence=model_text_items(raw_item.get("evidence")),
             confidence=InsightAnalyzer._clamp_confidence(raw_item.get("confidence")),
             validated=False,
             created_at=today,
@@ -323,24 +331,10 @@ class InsightAnalyzer:
         }
 
     @staticmethod
-    def _as_str_list(raw_value: object) -> list[str]:
-        if not isinstance(raw_value, list):
-            return []
-        return [str(item).strip() for item in raw_value if str(item).strip()]
-
-    @staticmethod
     def _normalize_text(value: str) -> str:
         return "".join(value.split())
 
     @staticmethod
     def _clamp_confidence(raw_value: object) -> float:
-        if isinstance(raw_value, bool | int | float):
-            value = float(raw_value)
-        elif isinstance(raw_value, str):
-            try:
-                value = float(raw_value)
-            except ValueError:
-                value = 0.5
-        else:
-            value = 0.5
-        return max(0.0, min(1.0, round(value, 4)))
+        value = finite_model_number(raw_value)
+        return max(0.0, min(1.0, round(value, 4))) if value is not None else 0.5

@@ -15,6 +15,7 @@ from openbiliclaw.llm.evaluation_wire import (
     project_evaluation_source_metadata,
     validate_canonical_evaluation_envelope,
 )
+from openbiliclaw.llm.json_utils import finite_model_number
 
 if TYPE_CHECKING:
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -310,13 +311,8 @@ def _validate_canonical_batch(batch: CanonicalEvaluationBatch) -> None:
 
 def parse_evaluation_score(raw_value: object) -> float | None:
     """Accept only real, finite model scores in the evaluator's unit interval."""
-    if isinstance(raw_value, bool) or not isinstance(raw_value, int | float | str):
-        return None
-    try:
-        value = float(raw_value)
-    except (ValueError, OverflowError):
-        return None
-    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else None
+    value = finite_model_number(raw_value)
+    return value if value is not None and 0.0 <= value <= 1.0 else None
 
 
 def resolve_content_results(

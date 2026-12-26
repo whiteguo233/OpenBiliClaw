@@ -399,3 +399,58 @@ async def test_hallucinated_evidence_ids_fall_back_to_approximate_attribution(
     assert notes[0].source_event_ids_approximate is True
     assert 999 not in notes[0].source_event_ids
     assert "outside the analysed batch" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [True, False])
+async def test_awareness_keeps_valid_siblings_without_persisting_nested_text(wrapped: bool) -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
+
+    payload = {
+        "notes": [
+            None,
+            {"observation": ["内容嵌套"]},
+            {"observation": "连续关注实拍", "trend": False, "source_event_ids": [7]},
+        ],
+        "confusions": [
+            {"observation": {"无效": True}},
+            {"observation": "关注点不明", "interpretation_confidence": "NaN", "evidence_refs": 7},
+            {"observation": "疑惑二", "evidence_refs": [7, True, {}, "n1"]},
+        ],
+    }
+    service = FakeStructuredService(
+        json.dumps({"result": {"data": payload}} if wrapped else payload)
+    )
+    notes, confusions = await AwarenessAnalyzer(service).analyze_with_confusions(
+        events=[{"id": 7, "title": "实拍"}], preference={}, soul_profile={}
+    )
+    assert len(service.calls) == 1
+    assert [note.observation for note in notes] == ["连续关注实拍"]
+    assert notes[0].source_event_ids == [7]
+    assert notes[0].trend == ""
+    assert [row["observation"] for row in confusions] == ["关注点不明", "疑惑二"]
+    assert confusions[0]["interpretation_confidence"] == 0.0
+    assert confusions[0]["evidence_refs"] == []
+    assert confusions[1]["evidence_refs"] == ["7", "n1"]
+
+
+@pytest.mark.asyncio
+async def test_plain_awareness_recovers_siblings_in_mixed_wrapped_array() -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
+
+    service = FakeStructuredService(
+        json.dumps(
+            {
+                "notes": [
+                    {"observation": "一"},
+                    None,
+                    {"observation": {"无效": "二"}},
+                    {"observation": "三"},
+                ]
+            }
+        )
+    )
+    notes = await AwarenessAnalyzer(service).analyze(
+        events=[{"id": 9}], preference={}, soul_profile={}
+    )
+    assert [note.observation for note in notes] == ["一", "三"]

@@ -9,7 +9,8 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 ```text
 Local evidence → sampled history + bounded observations and hypotheses → portrait
                └ user statements and explicit confirmations → personal evidence
-Structured profile / awareness → validate answer → repair format only when the route is available
+Profile / awareness / insight → validate text, evidence & finite scores → store usable rows
+                             → repair format only when the route is available
 Chat learning → recent core memory + permitted targets → validated settlement
                └ bound topic / detached / probe → no inventory settlement
 
@@ -466,6 +467,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 ### User Soul Engine (`soul/`)
 - 画像重建只压缩发给模型的副本。近期觉察和洞察与完整历史分开，确认过的自述独立保留。原始事件和追溯关系仍可在本地读取。
 - 画像与觉察通过统一的模型失败分类决定是否立即修复，额度和路由错误交给已有调度。无效的响应对象不能成为文本特质，觉察只提交成功批次的水位。
+- 偏好、觉察和洞察从包装对象取回同一份回答。写入前核对文字与数值，保留有效的同批记录。服务商的事件引用仍在筛选觉察前检查，模型不能把原始事件列表写进使用情境。
 - 用户否定的洞察留在纠错历史中，先从正向上下文排除再取近期窗口。发现评估按更新后的可见摘要决定是否复用评分，推荐文案和兴趣推测也遵守该边界。
 - 行为数据分析和画像构建；免费初始化以来源校验的信息偏好形成待确认的内容侧画像，并把已有觉察/洞察写入画像快照后再提交，避免摘要接口读取到空快照。MBTI/现实身份保留未知语义。
 - 五层灵魂模型（事件→偏好→觉察→洞察→灵魂）
