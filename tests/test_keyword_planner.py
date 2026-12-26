@@ -2858,6 +2858,52 @@ async def test_merged_reply_fills_real_deficit_after_novelty_filter(db: Database
     assert _pending(db, _BILI, digest) == ["桥梁 纪录片", "街拍 构图"]
 
 
+@pytest.mark.parametrize("with_explore", [False, True])
+async def test_recent_and_same_family_terms_do_not_spend_generation_cap(
+    db: Database, with_explore: bool
+) -> None:
+    profile = _profile(("城市", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(
+        payload={
+            _BILI: ["城市 公园 盘点", "桥梁", "桥梁 复盘", "街拍 构图", "超额"],
+            _XHS: ["城市公园", "胶片 色彩", "日落"],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10, _XHS: 10}, explore_due_soon=with_explore),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=1, gen_batch=2),
+    )
+    assert await planner.run_once() == {_BILI: 2, _XHS: 2}
+    assert len(llm.calls) == 1
+    assert ("<explore_domains>" in llm.calls[0]["user"]) == with_explore
+    assert _pending(db, _BILI, digest) == ["桥梁", "街拍 构图"]
+    assert _pending(db, _XHS, digest) == ["城市公园", "胶片 色彩"]
+
+
+async def test_only_recent_terms_do_not_poison_next_generation(db: Database) -> None:
+    profile = _profile(("城市", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={_BILI: ["城市公园 盘点"]})
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 10})
+    )
+    assert await planner.run_once() == {_BILI: 0}
+    llm.payload = {_BILI: ["立交桥 纪录片"]}
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, digest) == ["立交桥 纪录片"]
+    assert len(llm.calls) == 2
+
+
 async def test_explicit_empty_platform_declines_no_fallback(db: Database) -> None:
     """A SUCCESSFUL merged call where a platform returns an explicit ``[]`` is an
     intentional decline (P2.2): that platform gets NO interest-name fallback and
@@ -3058,6 +3104,10 @@ def test_generation_cache_key_rotates_with_recent_keyword_history(db: Database) 
 
     assert planner._generation_cache_key("same-digest", [base]) != planner._generation_cache_key(
         "same-digest", [changed]
+    )
+    echo = {**base, "recent_keywords": ["露营 装备", "露营 装备"]}
+    assert planner._generation_cache_key("same-digest", [base]) == planner._generation_cache_key(
+        "same-digest", [echo]
     )
 
 

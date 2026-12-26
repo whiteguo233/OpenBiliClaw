@@ -2312,6 +2312,38 @@ def test_merged_keywords_prompt_user_message_carries_profile_once_and_due_platfo
     assert "原神" in user
 
 
+def test_merged_keyword_history_is_exact_ordered_and_local_to_each_platform() -> None:
+    recent = ["曝光 教程", "曝光", "曝光 教程", "光圈"]
+    blocks: list[dict[str, object]] = [
+        {
+            "platform": "bilibili",
+            "need": 6,
+            "cold_start": False,
+            "avoid_topics": [],
+            "avoid_styles": ["", "hands_on", "hands_on"],
+            "recent_keywords": recent,
+        },
+        {
+            "platform": "video_2",
+            "source_name": "我的视频",
+            "source_intent": "看器材测评",
+            "source_origin": "local",
+            "need": 2,
+            "recent_keywords": ["曝光 教程"],
+            "supply_hint": [],
+        },
+    ]
+    system, user = build_merged_keywords_prompt(profile_summary={}, platform_blocks=blocks)
+    payload = json.loads(user["content"].split("<platforms>")[1].split("</platforms>")[0])
+    assert payload[0]["recent_keywords"] == ["曝光 教程", "曝光", "光圈"]
+    assert payload[0]["avoid_styles"] == ["hands_on"]
+    assert "avoid_topics" not in payload[0]
+    assert payload[1] == {k: v for k, v in blocks[1].items() if v}
+    assert recent == ["曝光 教程", "曝光", "曝光 教程", "光圈"]
+    assert "urban photography" not in system["content"]
+    assert "indie game art" not in system["content"]
+
+
 def test_merged_keywords_prompt_can_request_explore_domains() -> None:
     messages = build_merged_keywords_prompt(
         profile_summary={"interests": [{"name": "AI", "weight": 0.9}]},

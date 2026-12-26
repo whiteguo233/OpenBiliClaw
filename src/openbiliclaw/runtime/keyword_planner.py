@@ -75,6 +75,7 @@ from openbiliclaw.discovery.strategies._utils import (
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.prompts import (
     build_merged_keywords_prompt,
+    keyword_platform_blocks,
     parse_merged_keywords_with_presence,
     parse_merged_keywords_with_presence_and_explore_domains,
 )
@@ -1387,7 +1388,7 @@ class KeywordPlanner:
         for platform in due:
             current_pending = self._count_pending(platform, digest)
             need = max(0, self._target_high(platform) - current_pending)
-            # Never ask the model for more than we keep this cycle: the parse caps
+            # Never ask the model for more than we keep this cycle: insertion caps
             # each platform at gen_batch, so asking for the full (possibly dynamic,
             # up to high × _DYNAMIC_HIGH_CAP_MULT) gap only bloats the merged JSON
             # and pushes the trailing platforms toward truncation. Cap the ask.
@@ -1503,7 +1504,7 @@ class KeywordPlanner:
                         ) = parse_merged_keywords_with_presence_and_explore_domains(
                             content,
                             target_platforms,
-                            per_platform_cap=gen_batch,
+                            per_platform_cap=None,
                             max_explore_domains=int(cast("Any", explore_request["need_domains"])),
                             queries_per_domain=int(
                                 cast("Any", explore_request["queries_per_domain"])
@@ -1513,14 +1514,9 @@ class KeywordPlanner:
                         generated, present = parse_merged_keywords_with_presence(
                             content,
                             target_platforms,
-                            per_platform_cap=gen_batch,
+                            per_platform_cap=None,
                         )
-                    # A malformed or omitted platform must get a fresh chance
-                    # next cycle. A deliberate [] still declines this cycle.
-                    if set(target_platforms) == present and (
-                        any(generated.values()) or explore_domains
-                    ):
-                        self._store_generation(cache_key, generated, present, explore_domains)
+                    self._store_generation(cache_key, blocks, generated, present, explore_domains)
                 except Exception:
                     logger.exception(
                         "keyword planner merged generation failed; "
@@ -1668,48 +1664,17 @@ class KeywordPlanner:
             and self._inspiration_provider is not None
         )
 
-    @staticmethod
-    def _match_text(value: object) -> str:
-        return re.sub(r"\s+", " ", str(value or "").strip().casefold())
-
     def _generation_cache_key(
         self,
         digest: str,
         blocks: list[dict[str, object]],
         explore_request: dict[str, object] | None = None,
     ) -> str:
-        cache_blocks: list[dict[str, object]] = []
-        for block in blocks:
-            cache_blocks.append(
-                {
-                    "platform": str(block.get("platform", "")),
-                    **{
-                        key: block[key]
-                        for key in ("source_name", "source_origin", "source_intent")
-                        if key in block
-                    },
-                    "need": int(cast("Any", block.get("need", 0)) or 0),
-                    # The prompt already receives this list. It must also shape
-                    # the cache key: omitting it made a stable profile replay the
-                    # same generated batch for ``plan_ttl_hours`` even after the
-                    # words had been searched and moved into recent history.
-                    "recent_keywords": [
-                        self._match_text(item)
-                        for item in _as_str_list(block.get("recent_keywords"))
-                    ],
-                    "avoid_topics": _as_str_list(block.get("avoid_topics")),
-                    "avoid_styles": _as_str_list(block.get("avoid_styles")),
-                    "avoid_franchises": _as_str_list(block.get("avoid_franchises")),
-                    "prefer_axes": _as_str_list(block.get("prefer_axes")),
-                    "cold_start": bool(block.get("cold_start")),
-                    "supply_hint": _as_str_list(block.get("supply_hint")),
-                }
-            )
         blob = json.dumps(
             {
                 "digest": digest,
                 "gen_batch": int(self._discovery.gen_batch),
-                "blocks": cache_blocks,
+                "blocks": keyword_platform_blocks(blocks),
                 "explore_domains": explore_request or None,
             },
             ensure_ascii=False,
@@ -1741,15 +1706,32 @@ class KeywordPlanner:
     def _store_generation(
         self,
         cache_key: str,
+        blocks: list[dict[str, object]],
         generated: dict[str, list[str]],
         present: set[str],
-        explore_domains: list[dict[str, object]] | None = None,
+        explore_domains: list[dict[str, object]],
     ) -> None:
+        """Cache only complete replies with reusable work for this history."""
+        if not any(generated.values()) and not explore_domains:
+            return
+        selected: dict[str, list[str]] = {}
+        for block in blocks:
+            platform = str(block["platform"])
+            if platform not in present:
+                return
+            words = generated[platform]
+            # A nonempty list of repeats is not an intentional decline.
+            # Preserve the original result for this cycle's recycling logic,
+            # but let the next cycle try again. Insertion rechecks live history.
+            fresh = self._new_keyword_families(words, _as_str_list(block.get("recent_keywords")))
+            if words and not fresh:
+                return
+            selected[platform] = fresh[: int(cast("Any", block["need"]))]
         self._generation_cache[cache_key] = (
             time.monotonic() + self._generation_cache_ttl_seconds(),
-            {platform: list(words) for platform, words in generated.items()},
+            selected,
             set(present),
-            copy.deepcopy(explore_domains or []),
+            copy.deepcopy(explore_domains),
         )
 
     # ── per-cycle observability ledger (P1.9) ───────────────────────────
@@ -2158,19 +2140,8 @@ class KeywordPlanner:
     ) -> list[str]:
         """Remove exact and suffix-only variants of recently consumed queries."""
 
-        recent = {
-            self._keyword_family_key(item)
-            for item in self._history(platform, keyword_kind=keyword_kind)
-            if self._keyword_family_key(item)
-        }
-        filtered: list[str] = []
-        seen: set[str] = set()
-        for word in words:
-            key = self._keyword_family_key(word)
-            if not key or key in recent or key in seen:
-                continue
-            seen.add(key)
-            filtered.append(str(word))
+        history = self._history(platform, keyword_kind=keyword_kind)
+        filtered = self._new_keyword_families(words, history)
         if len(filtered) != len(words):
             logger.info(
                 "keyword planner novelty filter: platform=%s kind=%s input=%d kept=%d",
@@ -2179,6 +2150,18 @@ class KeywordPlanner:
                 len(words),
                 len(filtered),
             )
+        return filtered
+
+    @classmethod
+    def _new_keyword_families(cls, words: Sequence[str], history: Sequence[str]) -> list[str]:
+        """Keep the first distinct wording outside the platform's cooldown."""
+        seen = {cls._keyword_family_key(item) for item in history}
+        filtered: list[str] = []
+        for word in words:
+            key = cls._keyword_family_key(word)
+            if key and key not in seen:
+                seen.add(key)
+                filtered.append(word)
         return filtered
 
     def _recycle(self, platform: str, n: int, digest: str) -> int:

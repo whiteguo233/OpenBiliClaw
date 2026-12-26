@@ -107,8 +107,10 @@ Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 | Delight scoring | Per candidate | embeddings only — `recommendation/delight.py` (no LLM profile prompt; spec D8) | (embedding vectors) | No | No |
 
 Bilibili search and explore, extension fallback and the merged planner preserve
-the query view and all supplied histories. Their JSON omits indentation, and
-the planner uses the compact profile layer cache. Generation limits live after
+the query view and each distinct history term. The planner sends exact repeats
+once per platform, newest first. Its cache uses the same history and nonempty
+platform hints as the request. Query JSON omits indentation. The planner also
+uses the compact profile layer cache. Generation limits live after
 the profile so a change in demand does not disturb the stable profile prefix.
 
 ## Portrait boundary (invariant)

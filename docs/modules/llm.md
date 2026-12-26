@@ -192,6 +192,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | v0.3.160+ Discovery 统一评估契约 | ✅ | 单条与 batch 内容评估 prompt 仅允许 `explore` 保留主题距离例外；`search` / `trending` / `hot` / `feed` / `related_chain` / `channel` / `creator` 及所有平台不得获得基础分、自动加分、较低门槛或事后画像关联，明显不匹配内容允许低于 admission 门槛 |
 | 时间中性相关性 + 语义时效分型 | ✅ | `content_evaluation_clock()` 同时生成精确 UTC 评估时间和独立小时缓存桶；单条 / batch prompt 只把精确值放在 user message 的 `<evaluation_context>.evaluated_at`。`score` 不因内容新旧或缺时间变化，模型另行输出 `breaking/current/versioned/evergreen/historical/unknown`、置信度和简短理由；缺失或非法三元组整体降级为 `unknown/0/''`，不会废弃有效 relevance。system prompt 仍是模块级静态常量，推荐池补分类复用相同契约，eval cache namespace 升至 v4 隔离旧评分语义。 |
 | 4.5 核心记忆加载 | ✅ | 统一 core memory 注入入口，覆盖 Soul 全链路 |
+| 多平台补词输入 | ✅ | 固定的供给表说明各平台的检索语言和内容形式，不提供可照抄的示例词。相同平台内只发送一次完全相同的历史词，保留首次出现顺序与所有不同写法。 |
 | v0.3.149+ 关键词合并 prompt 探索 block | ✅ | `build_merged_keywords_prompt()` 支持可选 `explore_domains_block`，只在 runtime 判断 B 站 explore refresh 到期 / 即将到期且有补货空间时追加；system prompt 明确这些 query 是探索性 B 站搜索方向，不应把常规兴趣关键词换皮成 explore。`parse_merged_keywords_with_presence_and_explore_domains()` 在保留平台关键词 decline / omission 语义的同时清洗 `explore_domains` |
 | v0.3.147+ Prompt layer cache | ✅ | `profile_prompt_layers()` 把结构化画像拆为 `profile_core` / `profile_life_context` / `profile_interests` / `profile_style_context` / `profile_recent_context`，从稳定到易变排序；`PromptLayerRenderCache` 按层 digest 复用已渲染 JSON prompt block，供 discovery eval、推荐分类 / 文案 / delight 和统一关键词 planner 共享，画像核心不变时 provider 看到的前缀保持 byte-stable |
 | v0.3.144+ 缓存前缀保护 | ✅ | `LLMService.complete_with_core_memory()` / `complete_structured_task()` / `complete_multimodal_structured_task()` 支持 `inject_core_memory=False`，供候选 eval、推荐分类 / delight、跨平台关键词生成、awareness / insight / speculation / profile build、初始化偏好分析这类已自带完整结构化上下文的路径跳过重复 memory 注入；`build_soul_profile_prompt()` 也保持静态 system，并把 tone / preference / awareness / insight 放在巨大 history 前，稳定 provider prompt-cache 前缀 |
@@ -301,6 +302,8 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`keyword_platform_blocks(blocks)` 给 `build_merged_keywords_prompt()` 和规划器缓存键提供同一份标准化平台数据。跳过空提示，保留明确的冷启动标记、自定义来源和供给信号。`parse_merged_keywords_with_presence()` 与带探索方向的 `parse_merged_keywords_with_presence_and_explore_domains()` 接受 `per_platform_cap=None`，由调用方在排除冷却中的词后截取。整数参数、显式弃权 `[]` 和探索方向的独立数量限制不变。
 
 `build_speculation_generation_prompt()` 区分可继续深入的 `main_axes` 和禁止重复的 `hard_exclude`。`build_avoidance_generation_prompt()` 将 `count` 与可选的 `source_mode_quota` 放在用户消息末尾。已有方向列表与逐条详情的领域完全相同时只传详情，有额外排除项时保留原列表。两者都沿用 `profile_views.speculation()`，签名和输出字段不变。
 
