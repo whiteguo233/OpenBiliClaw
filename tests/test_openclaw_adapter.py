@@ -1736,6 +1736,7 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
     class BootstrapLLM:
         expression_calls = 0
         expression_batch_sizes: list[int] = []
+        expression_ids: list[str] = []
 
         def __init__(self, **_kwargs: object) -> None:
             pass
@@ -1752,13 +1753,19 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
             batch = json.loads(payload)
             type(self).expression_calls += 1
             type(self).expression_batch_sizes.append(len(batch))
+            # All four Douyin IDs in this fixture equal their bvid. The
+            # prompt carries this identity once, even on a non-Bilibili card.
+            assert all("content_id" not in item for item in batch)
+            type(self).expression_ids.extend(item["bvid"] for item in batch)
             return SimpleNamespace(
                 content=json.dumps(
                     [
                         {
-                            "content_id": str(item["content_id"]),
+                            # Exercise the legacy response alias against the
+                            # one identifier the prompt actually sent.
+                            "content_id": item["bvid"],
                             "expression": (
-                                f"{item['content_id']} 把并发补货讲得很具体，"
+                                f"{item['bvid']} 把并发补货讲得很具体，"
                                 "正好接住你想把系统跑稳的劲头。"
                             ),
                             "topic_label": "把补货链路跑稳",
@@ -1767,7 +1774,7 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
                         # bridge must make this completed subset servable,
                         # rather than spend its interaction budget recursively
                         # split-retrying the remaining durable rows.
-                        for item in batch[:2]
+                        for item in reversed(batch[:2])
                     ],
                     ensure_ascii=False,
                 )
@@ -1975,6 +1982,7 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
     assert callback_calls == 1
     assert BootstrapLLM.expression_calls == 1
     assert BootstrapLLM.expression_batch_sizes == [4]
+    assert set(BootstrapLLM.expression_ids) == {f"dy-openclaw-copy-{i}" for i in range(4)}
     assert copy_drain_calls == [(4, 0)]
 
     adapter = OpenClawAdapter(services=services)
@@ -1983,6 +1991,7 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
     assert len(response.items) == 1
     assert response.items[0].bvid.startswith("dy-openclaw-copy-")
     assert response.items[0].reason
+    assert response.items[0].reason.startswith(response.items[0].bvid + " ")
     assert BootstrapLLM.expression_calls == 1
     await asyncio.sleep(0)
     assert not [
