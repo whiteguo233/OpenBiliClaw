@@ -9,6 +9,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 from contextlib import suppress
 from types import SimpleNamespace
@@ -61,6 +62,42 @@ if TYPE_CHECKING:
 # above 32K).
 _LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens"})
 _LENGTH_RETRY_MAX_TOKENS_CAP = 32768
+
+
+def _has_complete_json_answer(content: str) -> bool:
+    """Recognize a finished JSON answer at the token limit, without repairing it.
+
+    The limit can be reached on the closing delimiter or trailing whitespace.
+    Leave schema checks to the caller, but keep the retry for ambiguous output,
+    empty shells, and partial answers. A false or zero value is meaningful.
+    """
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    try:
+        root = json.loads(content, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(root, (dict, list)):
+        return False
+
+    pending: list[object] = [root]
+    has_value = False
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float) and not math.isfinite(item):
+            return False
+        elif item is not None and (not isinstance(item, str) or item.strip()):
+            has_value = True
+    return has_value
 
 
 def _generic_json_schema_response_format() -> dict[str, Any]:
@@ -276,10 +313,12 @@ class OpenAIProvider(LLMProvider):
                 raise
         choice = self._first_choice(response)
         content = choice.message.content or ""
-        if json_mode and content.strip() and self._length_truncated(choice):
-            # The model was cut off mid-JSON by the output cap; the partial
-            # payload is unparseable for structured callers. Retry once with
-            # a doubled budget instead of handing truncated text downstream.
+        if (
+            json_mode
+            and self._length_truncated(choice)
+            and content.strip()
+            and not _has_complete_json_answer(content)
+        ):
             retried = await self._retry_with_larger_budget(
                 kwargs,
                 max_tokens=max_tokens,
@@ -846,10 +885,12 @@ class OpenAIProvider(LLMProvider):
 
         response = await self._responses_request_dropping_rejected_temperature(kwargs)
         content = self._responses_output_text(response)
-        if json_mode and content.strip() and self._responses_output_truncated(response):
-            # The model was cut off mid-JSON by the output cap; the partial
-            # payload is unparseable for structured callers. Retry once with
-            # a doubled budget instead of handing truncated text downstream.
+        if (
+            json_mode
+            and self._responses_output_truncated(response)
+            and content.strip()
+            and not _has_complete_json_answer(content)
+        ):
             retried = await self._retry_with_larger_budget(
                 kwargs,
                 max_tokens=max_tokens,

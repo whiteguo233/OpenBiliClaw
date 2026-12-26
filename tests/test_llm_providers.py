@@ -675,6 +675,52 @@ async def test_openai_compatible_retries_length_exhausted_reasoning_with_larger_
     assert calls[2]["reasoning_effort"] == "low"
 
 
+@pytest.mark.parametrize("flavor", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("first", "retry"),
+    [
+        ('{"keywords":["并发控制"]}  \n', False),
+        ('[{"score":0,"reason":""}]', False),
+        ('{"ok":false}', False),
+        ('{"results":[{}]}', True),
+        ('{"keywords":[]}', True),
+        ("{}", True),
+        ("[]", True),
+        ('"scalar"', True),
+        ('{"score":0.3,"score":0.6}', True),
+        ('{"score":NaN}', True),
+        ('{"score":1e999}', True),
+        ('{"keywords":["词"]} {"more":', True),
+        ('{"nested":{"score":0.9}', True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_cap_reuses_only_a_complete_json_answer(
+    monkeypatch: pytest.MonkeyPatch, flavor: str, first: str, retry: bool
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", api_flavor=flavor)
+    budgets: list[object] = []
+    repaired = '{"keywords":["补发"]}'
+
+    async def fake_request(**kwargs: object) -> SimpleNamespace:
+        budgets.append(kwargs.get("max_output_tokens", kwargs.get("max_tokens")))
+        initial = len(budgets) == 1
+        text = first if initial else repaired
+        if flavor == "responses":
+            return _responses_response(text, truncated=initial)
+        response = _openai_response(text)
+        response.choices[0].finish_reason = "max_tokens" if initial else "stop"
+        return response
+
+    monkeypatch.setattr(provider._client.responses, "create", fake_request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", fake_request)
+    response = await provider.complete(
+        [{"role": "user", "content": "return json"}], json_mode=True, max_tokens=512
+    )
+    assert budgets == ([512, 1024] if retry else [512])
+    assert response.content.strip() == (repaired if retry else first.strip())
+
+
 @pytest.mark.asyncio
 async def test_openai_provider_retries_length_truncated_json_with_larger_budget(
     monkeypatch: pytest.MonkeyPatch,
