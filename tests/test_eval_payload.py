@@ -10,9 +10,59 @@ from openbiliclaw.discovery.eval_payload import (
     CanonicalEvaluationPayloadError,
     build_canonical_evaluation_batch,
     decode_sparse_evaluation_json,
+    parse_batch_evaluation_payload,
     render_sparse_evaluation_json,
     resolve_local_evaluation_results,
 )
+
+
+def _batch_scores(raw: str) -> dict[str, object]:
+    payload = parse_batch_evaluation_payload(raw)
+    return {item["id"]: item["score"] for item in payload or [] if "score" in item}
+
+
+@pytest.mark.parametrize("prefix", ["", '{"results":', '{"meta":true,"data":{"scores":'])
+def test_evaluation_map_keeps_exactly_closed_members_at_every_cut(prefix: str) -> None:
+    rows = {
+        "0": {"reason": '引号里的 },] 和 "', "score": 0.85},
+        "1": {"reason": "多层", "extra": [True, {"score": 0.1}], "score": 0.64},
+        "2": {"score": 0.77},
+    }
+    text = prefix + "{"
+    boundaries = {}
+    for key, row in rows.items():
+        text += json.dumps(key) + ":" + json.dumps(row, ensure_ascii=False)
+        boundaries[key] = len(text)
+        text += ","
+    text = text[:-1] + "}" * (prefix.count("{") + 1)
+    for end in range(len(prefix) + 1, len(text) + 1):
+        assert _batch_scores(text[:end]) == {
+            key: rows[key]["score"] for key, boundary in boundaries.items() if boundary <= end
+        }
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        '"0":{"id":"1","score":0.95}',
+        '"0":{"content_id":"different","score":0.95}',
+        '"0":{"score":0.3},"0":{"score":0.9}',
+        '"0":{"score":0.3},"0":{"reason":"missing score"}',
+        '"0":{"score":0.6,"score":0.9}',
+        '"0":{"score":0.9,"reason":invalid}',
+        '"0":{"id":true,"score":0.5}',
+        '"":{"score":0.4}',
+    ],
+)
+def test_evaluation_map_discards_conflicting_members_without_losing_neighbors(broken: str) -> None:
+    raw = '{"2":{"score":0.67},' + broken + ',"3":{"score":0.32}}'
+    assert _batch_scores(raw) == {"2": 0.67, "3": 0.32}
+
+
+def test_evaluation_map_allows_only_an_unambiguous_prose_wrapped_answer() -> None:
+    first = '{"response":{"0":{"score":0.65}}}'
+    assert _batch_scores(f"Here are the results:\n{first}\nDone.") == {"0": 0.65}
+    assert _batch_scores(first + '\n{"0":{"score":0.95}}') == {}
 
 
 def test_canonical_sparse_batch_omits_empty_duplicate_and_global_fields() -> None:

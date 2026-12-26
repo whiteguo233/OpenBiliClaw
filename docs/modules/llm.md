@@ -143,7 +143,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
 | 结构化生成的失败分流 | 已实现 | 画像、觉察与实时文案遇到不可用路由、认证、限流、预算或明确的免费组件策略拒绝时停止即时重发。请求过长和格式错误仍按各任务规则恢复。 |
 | 结构化标量校验 | 已实现 | 认知和评分共用有限数值校验，自动排除布尔值、无穷值和数值溢出。可选文本和依据列表不再接纳嵌套结构。 |
-| 批量返回值逐项解析 | 已实现 | 数组中夹杂空值、字符串或子数组时，可选保留空位。评分和文案按行继续校验，普通 JSON 调用沿用严格模式。 |
+| 批量返回值逐项解析 | 已实现 | 数组与逐行 JSON 可选保留异常行的空位。评分映射按编号保留完整成员，忽略重复键。通用截断恢复按需构造前缀。 |
 | 推荐语字段校验 | 已实现 | 推荐和存储共用完整响应检测，区分被转成字符串的模型回答和普通代码示例。 |
 | 逐条关联兴趣 | 已实现 | 实时推荐仅在同批兴趣排序不同时给候选附加各自的关联兴趣，避免混用其它候选的兴趣和事实。 |
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
@@ -698,20 +698,23 @@ from openbiliclaw.llm.json_utils import extract_llm_json_list, extract_llm_json_
 
 scores = extract_llm_json_list(
     response.content,
-    wrapper_aliases=("scores", "evaluations"),
+    wrapper_keys=("scores", "evaluations"),
+    preserve_invalid_slots=True,
     item_predicate=lambda item: isinstance(item, dict) and "score" in item,
 )
 
 profile_delta = extract_llm_json_object(
     response.content,
-    wrapper_aliases=("result", "data"),
-    object_predicate=lambda obj: isinstance(obj, dict) and "summary" in obj,
+    wrapper_keys=("result", "data"),
+    item_predicate=lambda obj: isinstance(obj, dict) and "summary" in obj,
 )
 ```
 
 这些 helper 是 MiMo / OpenAI-compatible / reasoning 模型结构化输出的统一容错边界。`allow_singleton=True` 接受格式化为多行的合法 root object，并把它视为一个列表成员；调用方仍应用 predicate 限定自己真正接受的 shape，避免 schema echo 或 prompt 示例被误当作结果。
 
-启用 `preserve_invalid_slots` 时，标准解析失败后只对根数组或以已知数组键开头的包装尝试分项恢复。只移除对象或数组结尾的多余逗号，保留引号内的标点。成员内部的嵌套和转义不会切行。无法确定边界时不猜测下一项位置。评分和文案仍复核每项 ID 和字段，按原有预算补缺。普通的 `parse_llm_json_tolerant` 及其他调用方保留原有前缀恢复行为。
+启用 `preserve_invalid_slots` 时，数组或逐行 JSON 中的坏记录保留空位。已知数组包装可以有前导元数据或再嵌套一层。有效根对象中的无关数组不作为答案。截断时仅接纳自身完整的成员，重复字段和截断的单个对象不能靠补括号变成有效结果。普通 `parse_llm_json_tolerant` 保留前缀恢复行为，按需从长到短尝试前缀，成功即停止。
+
+`extract_llm_json_keyed_objects(content, *, wrapper_keys=())` 返回按唯一键分组的完整对象。支持两层指定包装及被说明文字包围的一份完整映射。识别嵌套、转义与引号内标点，不在不明确的边界猜测下一条记录。由调用方核对业务标识与字段。
 
 ### Merged keyword prompt
 

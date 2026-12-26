@@ -52,11 +52,18 @@ async def test_retry_stress_counts_failed_input_and_recovers_valid_siblings() ->
     assert report["pair"]["batch_sizes"] == [2, 1, 1]
     assert report["first_half_invalid"]["correct_scores"] == 8
     assert report["capacity_four"]["correct_scores"] == 16
-    for name in ("syntax_error", "truncated_member", "trailing_comma"):
+    for name in (
+        "syntax_error",
+        "truncated_member",
+        "duplicate_score",
+        "keyed_cut",
+        "keyed_syntax",
+    ):
         assert report[name]["correct_scores"] == 16
-    assert report["syntax_error"]["batch_sizes"] == [16, 1]
-    assert report["truncated_member"]["batch_sizes"] == [16, 1]
-    assert report["trailing_comma"]["batch_sizes"] == [16]
+        assert report[name]["batch_sizes"] == [16, 1]
+    for name in ("trailing_comma", "wrapped_map"):
+        assert report[name]["correct_scores"] == 16
+        assert report[name]["batch_sizes"] == [16]
     assert report["all_invalid"]["correct_scores"] == 0
     assert report["all_invalid"]["input_tokens"] > report["healthy"]["input_tokens"]
     for stats in report.values():

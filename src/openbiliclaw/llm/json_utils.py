@@ -22,7 +22,6 @@ import ast
 import json
 import logging
 import math
-import re
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -141,6 +140,14 @@ def _salvage_json_root(cleaned: str) -> JSONContainer | None:
     return _salvage_container(cleaned, open_ch="{") or _salvage_container(cleaned, open_ch="[")
 
 
+def _unique_batch_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Do not let last-key-wins silently relabel a score or a piece of copy."""
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError("duplicate field in a batch response")
+    return values
+
+
 def _complete_batch_member(raw: str) -> object:
     """Decode a whole member. Never turn a prefix into a finished record."""
     raw = raw.strip()
@@ -151,23 +158,22 @@ def _complete_batch_member(raw: str) -> object:
         if prefix.endswith(","):
             raw = prefix[:-1] + "}"
     try:
-        return json.loads(raw)
+        return json.loads(raw, object_pairs_hook=_unique_batch_fields)
     except (ValueError, RecursionError):
         return None
 
 
-def _recover_batch_members(text: str, wrapper_keys: tuple[str, ...]) -> list[object] | None:
-    """Isolate well-delimited siblings after strict decoding fails.
+def _batch_parts(text: str) -> list[str] | None:
+    """Split one array or object at unquoted top-level commas.
 
-    Only a root array or a known array wrapper grants positional meaning.
-    A broken member occupies one slot. If the framing itself is damaged,
-    keep completed siblings and never guess where the next one starts.
+    Keep the raw last part even on truncation so an inner array or map can
+    still supply closed siblings. Individual rows must decode on their own.
     """
-    head = re.match(r'(?:\{\s*"([^"\\]+)"\s*:\s*)?\[', text)
-    if not head or (head[1] and head[1] not in wrapper_keys):
+    if not text.startswith(("[", "{")):
         return None
-    rows: list[object] = []
-    start = head.end()
+    closing = "]" if text[0] == "[" else "}"
+    parts: list[str] = []
+    start = 1
     closers: list[str] = []
     quoted = escaped = False
     for index in range(start, len(text)):
@@ -184,22 +190,86 @@ def _recover_batch_members(text: str, wrapper_keys: tuple[str, ...]) -> list[obj
         elif char in "[{":
             closers.append("]" if char == "[" else "}")
         elif char == "," and not closers:
-            rows.append(_complete_batch_member(text[start:index]))
+            parts.append(text[start:index].strip())
             start = index + 1
-        elif char == "]" and not closers:
-            remainder = text[index + 1 :].strip()
-            if remainder and not (head[1] and remainder == "}"):
-                # Multiple answers or sibling fields: let the standard
-                # extractor look for a complete, schema-matching answer.
+        elif char == closing and not closers:
+            if text[index + 1 :].strip():
+                # Multiple answers. Leave them for the snippet/JSONL path.
                 return None
-            if text[start:index].strip():
-                rows.append(_complete_batch_member(text[start:index]))
-            return rows
+            if last := text[start:index].strip():
+                parts.append(last)
+            return parts
         elif char in "}]" and (not closers or closers.pop() != char):
-            return [*rows, None]
-    if text[start:].strip():
-        rows.append(_complete_batch_member(text[start:]))
-    return rows
+            return [*parts, text[start : index + 1].strip()]
+    if tail := text[start:].strip():
+        parts.append(tail)
+    return parts
+
+
+def _batch_object_fields(text: str) -> dict[str, str]:
+    """Read unambiguous keys without repairing the values they point to."""
+    if not text.startswith("{"):
+        return {}
+    fields: dict[str, str] = {}
+    seen: set[str] = set()
+    decoder = json.JSONDecoder()
+    for part in _batch_parts(text) or ():
+        if not part.startswith('"'):
+            continue
+        try:
+            key, end = decoder.raw_decode(part)
+        except json.JSONDecodeError:
+            continue
+        key = key.strip()
+        if not key or key in seen:
+            fields.pop(key, None)
+            continue
+        seen.add(key)
+        rest = part[end:].lstrip()
+        if rest.startswith(":"):
+            fields[key] = rest[1:].strip()
+    return fields
+
+
+def _recover_batch_members(
+    text: str, wrapper_keys: tuple[str, ...], *, depth: int = 0
+) -> list[object] | None:
+    """Only a root array or a known array wrapper grants positional meaning."""
+    if text.startswith("["):
+        parts = _batch_parts(text)
+        return [_complete_batch_member(part) for part in parts] if parts is not None else None
+    if depth < 2:
+        fields = _batch_object_fields(text)
+        for key in wrapper_keys:
+            if key in fields:
+                rows = _recover_batch_members(fields[key], wrapper_keys, depth=depth + 1)
+                if rows is not None:
+                    return rows
+    return None
+
+
+def extract_llm_json_keyed_objects(
+    content: str, *, wrapper_keys: tuple[str, ...] = ()
+) -> dict[str, JSONObject]:
+    """Read an ID-keyed batch, keeping only unique keys and complete object values."""
+    cleaned = strip_json_fences(content)
+    fields = _batch_object_fields(cleaned)
+    if not fields:
+        snippets = _extract_json_object_snippets(cleaned)
+        if len(snippets) == 1 and snippets[0] != cleaned:
+            fields = _batch_object_fields(snippets[0])
+    for _ in range(2):
+        nested = next((fields[k] for k in wrapper_keys if k in fields), "")
+        if not nested.startswith("{"):
+            break
+        fields = _batch_object_fields(nested)
+    result: dict[str, JSONObject] = {}
+    for key, raw in fields.items():
+        if raw.startswith("{"):
+            value = _coerce_json_value(_complete_batch_member(raw))
+            if isinstance(value, dict):
+                result[key] = value
+    return result
 
 
 def extract_llm_json_list(
@@ -217,6 +287,8 @@ def extract_llm_json_list(
     without treating an invalid row as a score or as an entire lost batch.
     """
     keys = _merge_wrapper_keys(_DEFAULT_LIST_WRAPPER_KEYS, wrapper_keys)
+    if preserve_invalid_slots:
+        keys = _merge_wrapper_keys(keys, ("result", "response", "payload"))
 
     def coerce(value: object, *, singleton: bool = False) -> list[JSONObject] | None:
         return _coerce_candidate_list(
@@ -229,23 +301,49 @@ def extract_llm_json_list(
 
     cleaned = strip_json_fences(content)
     try:
-        parsed = _coerce_json_container(json.loads(cleaned))
-    except json.JSONDecodeError:
+        decoded = json.loads(
+            cleaned, object_pairs_hook=_unique_batch_fields if preserve_invalid_slots else None
+        )
+    except (ValueError, RecursionError):
         if preserve_invalid_slots:
             rows = _recover_batch_members(cleaned, keys)
             if rows is not None:
                 return coerce(rows)
-        parsed = _salvage_json_root(cleaned)
+            # Closing an unfinished singleton can turn the first digit of
+            # a score into a valid result. Only try complete snippets below.
+            if cleaned.startswith("{") and _batch_parts(cleaned) is not None:
+                inner = cleaned[1:].lstrip()
+                if inner.startswith("["):  # MiMo's unnamed array wrapper.
+                    inner = inner.rstrip()
+                    if inner.endswith("}") and inner[:-1].rstrip().endswith("]"):
+                        inner = inner[:-1].rstrip()
+                    return coerce(_recover_batch_members(inner, keys))
+                return coerce(_complete_batch_member(cleaned), singleton=allow_singleton)
+            parsed = None
+        else:
+            parsed = _salvage_json_root(cleaned)
+    else:
+        if preserve_invalid_slots:
+            # A valid root is authoritative. An arbitrary nested score
+            # array inside a member's explanation is not a second answer.
+            return coerce(decoded, singleton=allow_singleton)
+        parsed = _coerce_json_container(decoded)
     direct = coerce(parsed)
     if direct is not None:
         return direct
 
     for snippet in reversed(_extract_json_array_snippets(content)):
-        candidate = coerce(parse_llm_json_tolerant(snippet))
+        candidate = coerce(
+            _recover_batch_members(snippet, keys)
+            if preserve_invalid_slots
+            else parse_llm_json_tolerant(snippet)
+        )
         if candidate is not None:
             return candidate
 
-    jsonl_candidate = _coerce_jsonl_objects(content, item_predicate=item_predicate)
+    jsonl_candidate = _coerce_jsonl_objects(
+        content, item_predicate=item_predicate, preserve_invalid_slots=preserve_invalid_slots
+    )
     if jsonl_candidate is not None:
         return jsonl_candidate
 
@@ -254,7 +352,12 @@ def extract_llm_json_list(
         if singleton is not None:
             return singleton
         for snippet in reversed(_extract_json_object_snippets(content)):
-            candidate = coerce(parse_llm_json_tolerant(snippet), singleton=True)
+            candidate = coerce(
+                _complete_batch_member(snippet)
+                if preserve_invalid_slots
+                else parse_llm_json_tolerant(snippet),
+                singleton=True,
+            )
             if candidate is not None:
                 return candidate
     return None
@@ -308,9 +411,9 @@ def _salvage_container(text: str, *, open_ch: str) -> JSONContainer | None:
     """Best-effort recovery of a JSON object or array cut off mid-value.
 
     Walks ``text`` tracking brace/bracket depth and string state; records
-    the last "safe" truncation point (matching top-level close or a comma
-    at depth ≥1). Then tries progressively longer candidates by either
-    cutting at the safe point or repairing the tail with missing closers.
+    safe truncation points (matching top-level close or a comma at depth
+    ≥1). Try the whole tail, then shorter prefixes until one parses. Do
+    not build every repaired prefix up front for a long response.
     """
     start = text.find(open_ch)
     if start < 0:
@@ -347,32 +450,18 @@ def _salvage_container(text: str, *, open_ch: str) -> JSONContainer | None:
         if ch == "," and depth_stack:
             safe_points.append(i)
 
-    candidates: list[str] = []
-    # First try closing the whole tail if it ended cleanly outside a string.
-    trimmed = text[start:].rstrip()
-    if trimmed:
-        tail_prefix = trimmed.rstrip(",")
-        tail_closers = _remaining_closers(tail_prefix)
-        if tail_closers is not None:
-            candidates.append(tail_prefix + tail_closers)
-
-    # Walk string-aware safe boundaries from longest to shortest, appending
-    # the exact remaining closers so we never slice inside a string literal
-    # or fabricate trailing empty objects.
+    tail_end = start + len(text[start:].rstrip().rstrip(","))
+    if not safe_points or safe_points[-1] != tail_end:
+        safe_points.append(tail_end)
     for safe_pos in reversed(safe_points):
         prefix = text[start:safe_pos].rstrip()
         if not prefix:
             continue
         closers = _remaining_closers(prefix)
-        if closers is not None:
-            candidates.append(prefix + closers)
-
-    for candidate in candidates:
-        candidate = candidate.strip().rstrip(",")
-        if not candidate:
+        if closers is None:
             continue
         try:
-            parsed = _coerce_json_container(json.loads(candidate))
+            parsed = _coerce_json_container(json.loads(prefix + closers))
         except json.JSONDecodeError:
             continue
         if open_ch == "{" and isinstance(parsed, dict):
@@ -532,20 +621,37 @@ def _coerce_jsonl_objects(
     content: str,
     *,
     item_predicate: JSONDictPredicate | None,
+    preserve_invalid_slots: bool,
 ) -> list[dict[str, JSONValue]] | None:
     rows: list[dict[str, JSONValue]] = []
+    has_object = False
     for line in content.splitlines():
         stripped = line.strip().rstrip(",")
-        if not stripped or not stripped.startswith("{"):
+        if not stripped:
             continue
-        try:
-            parsed = json.loads(stripped)
-        except json.JSONDecodeError:
+        if not stripped.startswith("{"):
+            # In a JSONL batch a scalar is still one record. Ignore
+            # surrounding prose and Markdown fences as before.
+            if preserve_invalid_slots and (
+                stripped == "null" or _complete_batch_member(stripped) is not None
+            ):
+                rows.append({})
             continue
+        if preserve_invalid_slots:
+            parsed = _complete_batch_member(stripped)
+            if parsed is None:
+                rows.append({})
+                continue
+        else:
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
         coerced = _coerce_json_value(parsed)
         if isinstance(coerced, dict):
+            has_object = True
             rows.append(coerced)
-    if not rows:
+    if not has_object:
         return None
     if item_predicate is not None and not any(item_predicate(item) for item in rows):
         return None

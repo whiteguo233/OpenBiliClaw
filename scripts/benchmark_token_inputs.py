@@ -61,15 +61,38 @@ class _RetryCase:
     size: int = 16
     bad_prefix: int = 0
     capacity: int = 16
-    fault: Literal["", "syntax", "truncated", "comma"] = ""
+    fault: Literal[
+        "",
+        "syntax",
+        "truncated",
+        "comma",
+        "duplicate_score",
+        "keyed_cut",
+        "keyed_syntax",
+        "wrapped_map",
+    ] = ""
 
     def rejects(self, rows: list[dict[str, Any]]) -> bool:
         bad_titles = {f"样本{i}" for i in range(self.bad_prefix)}
         return len(rows) > self.capacity or any(row["title"] in bad_titles for row in rows)
 
     def damaged_reply(self, results: list[dict[str, object] | None]) -> str:
-        """Inject an invalid reason, an unfinished record, or a trailing comma."""
+        """Exercise list and ID-keyed replies using the same result rows."""
         encoded = [json.dumps(row, ensure_ascii=False) for row in results]
+        if self.fault in {"keyed_cut", "keyed_syntax", "wrapped_map"}:
+            members = []
+            for row in results:
+                assert row is not None
+                name = "id" if "id" in row else "bvid"
+                value = {k: v for k, v in row.items() if k != name}
+                members.append(json.dumps(row[name]) + ":" + json.dumps(value, ensure_ascii=False))
+            if self.fault == "keyed_cut":
+                members[-1] = members[-1].split('"score":', 1)[0] + '"score":0'
+                return "{" + ",".join(members)
+            if self.fault == "keyed_syntax":
+                members[2] = members[2].split('"reason":', 1)[0] + '"reason":}'
+                return "{" + ",".join(members) + "}"
+            return '{"data":{"scores":{' + ",".join(members) + "}}}"
         if self.fault == "truncated":
             encoded[-1] = encoded[-1].split('"reason":', 1)[0] + '"reason":"未完成'
             return '{"results":[' + ",".join(encoded)
@@ -77,6 +100,8 @@ class _RetryCase:
             encoded[2] = encoded[2].split('"reason":', 1)[0] + '"reason":}'
         elif self.fault == "comma":
             encoded[2] = encoded[2][:-1] + ",}"
+        elif self.fault == "duplicate_score":
+            encoded[2] = encoded[2][:-1] + ',"score":0.11}'
         return '{"results":[' + ",".join(encoded) + "]}"
 
 
@@ -319,6 +344,10 @@ async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Rep
         "syntax_error": _RetryCase(fault="syntax"),
         "truncated_member": _RetryCase(fault="truncated"),
         "trailing_comma": _RetryCase(fault="comma"),
+        "duplicate_score": _RetryCase(fault="duplicate_score"),
+        "keyed_cut": _RetryCase(fault="keyed_cut"),
+        "keyed_syntax": _RetryCase(fault="keyed_syntax"),
+        "wrapped_map": _RetryCase(fault="wrapped_map"),
     }
     report: _Report = {}
     for name, case in cases.items():

@@ -18,7 +18,11 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
-from openbiliclaw.discovery.eval_payload import parse_evaluation_score, resolve_content_results
+from openbiliclaw.discovery.eval_payload import (
+    parse_batch_evaluation_payload,
+    parse_evaluation_score,
+    resolve_content_results,
+)
 from openbiliclaw.discovery.strategies._utils import (
     build_profile_summary,
     compact_content_prompt_profile_summary,
@@ -2338,13 +2342,7 @@ class RecommendationEngine:
             **without_core_memory_kwargs(complete_structured),
         )
         raw = str(getattr(response, "content", "")).strip()
-        payload = extract_llm_json_list(
-            raw,
-            wrapper_keys=("results", "items", "evaluations", "scores", "data"),
-            allow_singleton=True,
-            item_predicate=lambda item: "score" in item,
-            preserve_invalid_slots=True,
-        )
+        payload = parse_batch_evaluation_payload(raw)
         if payload is None:
             raise ValueError("Expected classification JSON array or compatible wrapper.")
 

@@ -5332,6 +5332,25 @@ async def test_precompute_batch_drops_expression_shared_across_distinct_videos(
 
 
 @pytest.mark.asyncio
+async def test_classification_keeps_complete_scores_from_a_truncated_object_map() -> None:
+    class _MappedScores:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            return LLMResponse(
+                content='{"results":{"BV2":{"score":0.8,"reason":"这是第二条"},"BV1":{"score":0'
+            )
+
+    batch = [
+        DiscoveredContent(bvid="BV1", title="第一条"),
+        DiscoveredContent(bvid="BV2", title="第二条"),
+    ]
+    engine = RecommendationEngine(llm=_MappedScores(), database=None)  # type: ignore[arg-type]
+    await engine._classify_batch(batch, _build_profile())
+    assert batch[0].relevance_reason == "classification_failed"
+    assert batch[1].relevance_score == 0.8
+    assert batch[1].relevance_reason == "这是第二条"
+
+
+@pytest.mark.asyncio
 async def test_classify_batch_matches_results_by_bvid_when_response_reorders() -> None:
     class _ReorderedClassificationLLM:
         async def complete_structured_task(

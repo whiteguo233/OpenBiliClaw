@@ -28,6 +28,14 @@ def test_parse_llm_json_tolerant_salvages_truncated_object() -> None:
     assert parsed == {"topic": "系统论", "items": ["复杂性"]}
 
 
+def test_tolerant_long_prefix_keeps_all_finished_nested_fields() -> None:
+    rows = [{"text": f'引号"、逗号, 和 ] {i}', "terms": ["a", "b"]} for i in range(180)]
+    raw = json.dumps({"rows": rows}, ensure_ascii=False)
+    for suffix in (" trailing text", ",", ', "more":"未完成'):
+        result = parse_llm_json_tolerant((raw if suffix[0] == " " else raw[:-1]) + suffix)
+        assert result == {"rows": rows}
+
+
 def test_parse_llm_json_tolerant_rejects_scalar_root() -> None:
     assert parse_llm_json_tolerant('"just a string"') is None
 
@@ -163,6 +171,62 @@ def test_extract_llm_json_list_accepts_singleton_when_enabled() -> None:
         allow_singleton=True,
         item_predicate=_has_score,
     ) == [{"score": 0.8}]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"id":"0","score":0',
+        'Here is the result: {"id":"0","score":0.4,"reason":"cut',
+        '{"id":"0","score":0.8,"extra":bogus}',
+        '[{"id":"0","score":0.7,"score":0.2}]',
+        '{"score":0.3,"score":0.6}',
+    ],
+)
+def test_batch_rejects_incomplete_or_ambiguous_singletons(raw: str) -> None:
+    assert (
+        extract_llm_json_list(
+            raw, allow_singleton=True, preserve_invalid_slots=True, item_predicate=_has_score
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "envelope",
+    ["", '{"meta":"escaped \\",[","data":', '{"data":{"note":[1,2],"results":'],
+)
+def test_preserve_batch_slots_after_metadata_and_duplicate_fields(envelope: str) -> None:
+    raw = envelope + '[{"id":"1","score":0.4},{"id":"2","id":"3","score":0.5},{"id":"3","score":0'
+    assert extract_llm_json_list(
+        raw, allow_singleton=True, preserve_invalid_slots=True, item_predicate=_has_score
+    ) == [{"id": "1", "score": 0.4}, {}, {}]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"id":"0","score":0.8,}',
+        '{"response":{"result":[{"id":"0","score":0.8}]}}',
+        '{ [{"id":"0","score":0.8}] }',
+        '{ [{"id":"0","score":0.8}',
+        'Answer:\n{"id":"0","score":0.8}',
+        'Several examples: [{"title":"context"}]\n[{"id":"0","score":0.8}]',
+        '{"other":"one"}\n{"results":[{"id":"0","score":0.8}]}',
+    ],
+)
+def test_batch_still_recognizes_complete_alternate_answers(text: str) -> None:
+    assert extract_llm_json_list(
+        text, preserve_invalid_slots=True, allow_singleton=True, item_predicate=_has_score
+    ) == [{"id": "0", "score": 0.8}]
+
+
+@pytest.mark.parametrize("invalid", ['{"score":invalid}', "false", "null", '"text"', "4.7"])
+def test_preserve_broken_jsonl_slots_in_batch_mode(invalid: str) -> None:
+    raw = '{"score":0.2}\n' + invalid + '\n{"score":0.6}'
+    assert extract_llm_json_list(
+        raw, preserve_invalid_slots=True, allow_singleton=True, item_predicate=_has_score
+    ) == [{"score": 0.2}, {}, {"score": 0.6}]
 
 
 def test_extract_llm_json_list_accepts_markdown_fenced_json() -> None:

@@ -456,7 +456,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → per-card checks → expiry check → history        │
-│  Scoring & copy · match IDs → keep valid rows → retry gaps breadth first      │
+│  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │
 │  Search & explore · balance sources → restore links by interest → deduplicate │
 │  Chat · posts, captions & speech → citations & gaps; archives unverified      │
 │  Buying advice · compare specs, independent reviews and current prices        │

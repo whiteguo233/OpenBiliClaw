@@ -15,7 +15,11 @@ from openbiliclaw.llm.evaluation_wire import (
     project_evaluation_source_metadata,
     validate_canonical_evaluation_envelope,
 )
-from openbiliclaw.llm.json_utils import finite_model_number
+from openbiliclaw.llm.json_utils import (
+    extract_llm_json_keyed_objects,
+    extract_llm_json_list,
+    finite_model_number,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -314,6 +318,43 @@ def _validate_canonical_batch(batch: CanonicalEvaluationBatch) -> None:
         raise CanonicalEvaluationPayloadError(str(exc)) from exc
     if validated != batch.as_payload():
         raise CanonicalEvaluationPayloadError("canonical envelope changed during validation")
+
+
+def parse_batch_evaluation_payload(raw: str) -> list[dict[str, Any]] | None:
+    """Decode scores for discovery and classification before matching request IDs."""
+    wrappers = (
+        "results",
+        "items",
+        "evaluations",
+        "scores",
+        "data",
+        "result",
+        "response",
+        "payload",
+    )
+    payload = extract_llm_json_list(
+        raw,
+        wrapper_keys=wrappers,
+        allow_singleton=True,
+        item_predicate=lambda item: "score" in item,
+        preserve_invalid_slots=True,
+    )
+    if payload is not None:
+        return [dict(item) for item in payload]
+
+    # JSON-object providers may use the candidate ID as the key. Do not
+    # let a contradictory inner ID silently move a score to another card.
+    result: list[dict[str, Any]] = []
+    for key, value in extract_llm_json_keyed_objects(raw, wrapper_keys=wrappers).items():
+        if "score" not in value or any(
+            name in value and value[name] != key for name in ("id", "bvid", "content_id")
+        ):
+            continue
+        item = dict(value, id=key, content_id=key)
+        if key.startswith("BV"):
+            item["bvid"] = key
+        result.append(item)
+    return result or None
 
 
 def parse_evaluation_score(raw_value: object) -> float | None:

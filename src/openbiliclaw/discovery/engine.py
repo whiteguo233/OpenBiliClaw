@@ -33,6 +33,9 @@ from openbiliclaw.discovery.eval_payload import (
     resolve_content_results,
     resolve_local_evaluation_results,
 )
+from openbiliclaw.discovery.eval_payload import (
+    parse_batch_evaluation_payload as _parse_batch_evaluation_payload,
+)
 from openbiliclaw.discovery.eval_reason import normalize_evaluation_reason
 from openbiliclaw.discovery.eval_scorer_audit import (
     LearnedShadowDecision,
@@ -443,36 +446,6 @@ def _stored_json_object(value: object) -> dict[str, object]:
         except json.JSONDecodeError:
             return {}
     return dict(payload) if isinstance(payload, dict) else {}
-
-
-def _parse_batch_evaluation_payload(raw: str) -> list[dict[str, Any]] | None:
-    """Extract the scored result array from a provider response."""
-    payload = extract_llm_json_list(
-        raw,
-        wrapper_keys=("results", "items", "evaluations", "scores", "data"),
-        allow_singleton=True,
-        item_predicate=lambda item: "score" in item,
-        preserve_invalid_slots=True,
-    )
-    if payload is None:
-        parsed = parse_llm_json_tolerant(raw)
-        if isinstance(parsed, dict):
-            mapped_payload: list[dict[str, Any]] = []
-            for key, value in parsed.items():
-                if not isinstance(value, dict) or "score" not in value:
-                    continue
-                item = dict(value)
-                identifier = str(key).strip()
-                if identifier:
-                    item.setdefault("id", identifier)
-                    item.setdefault("content_id", identifier)
-                    if identifier.startswith("BV"):
-                        item.setdefault("bvid", identifier)
-                mapped_payload.append(item)
-            if mapped_payload:
-                return mapped_payload
-        return None
-    return [dict(item) for item in payload]
 
 
 def _apply_temporal_evaluation(
