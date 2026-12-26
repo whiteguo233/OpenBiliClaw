@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING, Any, cast
 from openbiliclaw.discovery.style_keys import STYLE_KEY_PROMPT_TEXT, normalize_style_key
 from openbiliclaw.i18n.output_language import append_output_language
 from openbiliclaw.llm.json_utils import (
+    extract_llm_json_groups,
     extract_llm_json_object,
     finite_model_number,
-    parse_llm_json_tolerant,
 )
 from openbiliclaw.soul.event_prompt_views import (
     build_cognition_event_view_v1,
@@ -3010,8 +3010,8 @@ def parse_merged_keywords(
 ) -> dict[str, list[str]]:
     """Parse the merged keyword-generation response into per-platform lists.
 
-    Tolerant counterpart to :func:`build_merged_keywords_prompt`. Reuses
-    ``parse_llm_json_tolerant`` so truncated / fenced JSON still salvages.
+    Tolerant counterpart to :func:`build_merged_keywords_prompt`. Keeps
+    complete terms from damaged or fenced replies in their own platforms.
     Never raises — a missing, non-list, or garbage value for any requested
     platform yields an empty list for that platform.
 
@@ -3069,12 +3069,8 @@ def _merged_keyword_payload(
             for platform in platforms
         )
 
-    parsed = parse_llm_json_tolerant(content)
-    if isinstance(parsed, list):
-        return None
-    if isinstance(parsed, dict) and has_answer(parsed):
-        return parsed
-    return extract_llm_json_object(content, item_predicate=has_answer)
+    keys = (*platforms, "explore_domains") if explore else tuple(platforms)
+    return extract_llm_json_groups(content, group_keys=keys, item_predicate=has_answer)
 
 
 def _parse_platform_keywords(

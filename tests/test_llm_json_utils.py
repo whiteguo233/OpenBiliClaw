@@ -5,11 +5,43 @@ import json
 import pytest
 
 from openbiliclaw.llm.json_utils import (
+    extract_llm_json_groups,
     extract_llm_json_list,
     extract_llm_json_object,
     is_serialized_llm_payload,
     parse_llm_json_tolerant,
 )
+
+
+def test_grouped_recovery_rejects_nested_answers_and_duplicate_member_fields() -> None:
+    raw = (
+        '{"metadata":{"notes":[{"observation":"示例"}]},'
+        '"notes":[{"observation":"甲","observation":"乙"},'
+        '{"observation":"合格"}],"other":["不相关"]'
+    )
+    result = extract_llm_json_groups(
+        raw, group_keys=("notes",), item_predicate=lambda row: "notes" in row
+    )
+    assert result == {"notes": [{"observation": "合格"}]}
+
+
+def test_grouped_replies_never_promote_a_single_record_from_an_array_in_prose() -> None:
+    raw = '结果如下\n[{"observation":"甲"},{"observation":"乙"}]\n结束'
+    result = extract_llm_json_groups(
+        raw,
+        group_keys=("notes",),
+        root_list_key="notes",
+        item_predicate=lambda row: "notes" in row or "observation" in row,
+    )
+    assert result == {"notes": [{"observation": "甲"}, {"observation": "乙"}]}
+    assert (
+        extract_llm_json_groups(
+            '[{"a":["第一份"]},{"a":["第二份"]}]\n结束',
+            group_keys=("a",),
+            item_predicate=lambda row: "a" in row,
+        )
+        is None
+    )
 
 
 def test_serialized_copy_check_requires_a_complete_model_answer() -> None:

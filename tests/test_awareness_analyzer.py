@@ -488,3 +488,92 @@ def test_awareness_input_evidence_has_only_distinct_positive_integer_ids() -> No
 
     raw = [5, "5", " 6 ", 7.0, 8.4, "9_0", True, -3, 0, None, float("inf"), 1e25]
     assert AwarenessAnalyzer._event_ids_from([{"id": value} for value in raw]) == [5, 6, 7]
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_notes", "expected_confusions"),
+    [
+        (
+            '{"notes":[{"observation":"完整"},{"observation":"未完","source_event_ids":[1',
+            ["完整"],
+            [],
+        ),
+        (
+            '{"data":{"notes":[{"observation":"甲"},broken,{"observation":"乙"}],'
+            '"confusions":[bad,{"observation":"丙"}]}}',
+            ["甲", "乙"],
+            ["丙"],
+        ),
+        (
+            '{"notes":[{"observation":"甲"}],"confusions":[{"observation":"乙"},'
+            '{"observation":"截断","evidence_refs":[1',
+            ["甲"],
+            ["乙"],
+        ),
+        (
+            '[{"observation":"甲"},bad,{"observation":"乙"}]',
+            ["甲", "乙"],
+            [],
+        ),
+        (
+            '{"notes":[{"observation":"冲突","source_event_ids":[2],"source_event_ids":[1]},'
+            '{"observation":"完整"}]}',
+            ["完整"],
+            [],
+        ),
+    ],
+)
+async def test_grouped_awareness_keeps_only_complete_records_in_their_own_section(
+    raw: str, expected_notes: list[str], expected_confusions: list[str]
+) -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
+
+    service = FakeStructuredService(raw)
+    notes, confusions = await AwarenessAnalyzer(service).analyze_with_confusions(
+        events=[{"id": 1}, {"id": 2}], preference={}, soul_profile={}
+    )
+    assert [note.observation for note in notes] == expected_notes
+    assert [row["observation"] for row in confusions] == expected_confusions
+    assert len(service.calls) == 1
+
+
+@pytest.mark.parametrize("with_confusions", [True, False])
+async def test_unfinished_first_note_is_not_a_complete_citation(with_confusions: bool) -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer, AwarenessGenerationError
+
+    analyzer = AwarenessAnalyzer(
+        FakeStructuredService('{"notes":[{"observation":"截断","source_event_ids":[1')
+    )
+    call = analyzer.analyze_with_confusions if with_confusions else analyzer.analyze
+    with pytest.raises(AwarenessGenerationError):
+        await call(events=[{"id": 1}, {"id": 10}], preference={}, soul_profile={})
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_every_awareness_reply_prefix_keeps_only_fully_written_records(wrapped: bool) -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer, AwarenessGenerationError
+
+    def encode(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    analyzer = AwarenessAnalyzer(FakeStructuredService(""))
+    expected_notes = [
+        {"observation": f'观察{i}，带引号"和逗号,', "source_event_ids": [112 + i]} for i in range(4)
+    ]
+    expected_questions = [
+        {"observation": f"疑惑{i}，括号]", "evidence_refs": [122 + i]} for i in range(3)
+    ]
+    payload = {"notes": expected_notes, "confusions": expected_questions}
+    full = encode({"result": {"data": payload}} if wrapped else payload)
+    for cutoff in range(len(full) + 1):
+        raw = full[:cutoff]
+        try:
+            notes, questions = analyzer._parse_with_confusions(raw)
+        except AwarenessGenerationError:
+            notes, questions = [], []
+        assert notes == [item for item in expected_notes if encode(item) in raw], cutoff
+        assert [(q["observation"], q["evidence_refs"]) for q in questions] == [
+            (item["observation"], [str(122 + i)])
+            for i, item in enumerate(expected_questions)
+            if encode(item) in raw
+        ], cutoff

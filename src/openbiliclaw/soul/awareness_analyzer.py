@@ -13,12 +13,12 @@ from uuid import uuid4
 from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLMResponse
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    JSONObject,
+    extract_llm_json_groups,
     extract_llm_json_list,
-    extract_llm_json_object,
     finite_model_number,
     format_parse_failure,
     model_text,
-    parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import (
     build_awareness_prompt,
@@ -338,6 +338,21 @@ class AwarenessAnalyzer:
                 # AwarenessGenerationError and preserves its watermark on failure.
                 raise AwarenessGroundingError("source_event_ids")
 
+    @classmethod
+    def _note_groups(cls, content: str) -> JSONObject | None:
+        """Keep each observation in its original notes or confusions group."""
+        return extract_llm_json_groups(
+            content,
+            group_keys=(*_AWARENESS_WRAPPED_ARRAY_KEYS, "confusions"),
+            root_list_key="notes",
+            item_predicate=lambda row: (
+                not row
+                or "notes" in row
+                or "confusions" in row
+                or cls._coerce_note_list(row) is not None
+            ),
+        )
+
     def _parse_with_confusions(
         self,
         content: str,
@@ -350,7 +365,7 @@ class AwarenessAnalyzer:
         """
         if not content.strip():
             return [], []
-        parsed = parse_llm_json_tolerant(content)
+        parsed = self._note_groups(content)
         if parsed is None:
             exc = ValueError("unrecoverable JSON")
             logger.error(
@@ -361,23 +376,9 @@ class AwarenessAnalyzer:
                 f"LLM returned invalid JSON for awareness+confusions generation "
                 f"(raw_len={len(content.strip())})"
             )
-        if isinstance(parsed, dict) and not ("notes" in parsed or "confusions" in parsed):
-            # A provider can wrap the whole response, including the
-            # confusions. Keep them together for the same citation checks.
-            parsed = (
-                extract_llm_json_object(
-                    content, item_predicate=lambda row: "notes" in row or "confusions" in row
-                )
-                or parsed
-            )
-        if isinstance(parsed, dict) and ("notes" in parsed or "confusions" in parsed):
-            raw_notes = parsed.get("notes", [])
-            notes = self._coerce_note_list(raw_notes) or []
-            confusions = self._validate_confusions(parsed.get("confusions"))
-            return notes, confusions
-        # Legacy: array or wrapped-array of notes, no confusions.
-        notes = self._coerce_note_list(parsed) or []
-        return notes, []
+        raw_notes = parsed.get("notes", [] if "confusions" in parsed else parsed)
+        notes = self._coerce_note_list(raw_notes) or []
+        return notes, self._validate_confusions(parsed.get("confusions"))
 
     @staticmethod
     def _validate_confusions(raw: object) -> list[dict[str, object]]:
@@ -439,7 +440,7 @@ class AwarenessAnalyzer:
         if helper_payload is not None:
             return list(helper_payload)
 
-        parsed = parse_llm_json_tolerant(content)
+        parsed = self._note_groups(content)
         if parsed is None:
             exc = ValueError("unrecoverable JSON")
             logger.error(

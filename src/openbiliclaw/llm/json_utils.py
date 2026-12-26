@@ -248,6 +248,80 @@ def _recover_batch_members(
     return None
 
 
+def _recover_group_array(raw: str) -> list[object] | None:
+    """Recover closed strings or objects. Only a literal [] means no results."""
+    parts = _batch_parts(raw)
+    if not parts:
+        return [] if _complete_batch_member(raw) == [] else None
+    valid: list[object] = []
+    for part in parts:
+        member = _complete_batch_member(part)
+        if isinstance(member, str | dict):
+            valid.append(member)
+    return valid or None
+
+
+def _recover_groups(raw: str, keys: tuple[str, ...], *, depth: int = 0) -> dict[str, object] | None:
+    """Keep named lists in their own scope, including on an interrupted reply."""
+    result: dict[str, object] = {}
+    for key, value in _batch_object_fields(raw).items():
+        if key in keys and value.startswith("["):
+            members = _recover_group_array(value)
+            if members is not None:
+                result[key] = members
+        elif depth < 2 and key in _DEFAULT_OBJECT_WRAPPER_KEYS and value.startswith("{"):
+            nested = _recover_groups(value, keys, depth=depth + 1)
+            if nested:
+                result[key] = nested
+    return result or None
+
+
+def extract_llm_json_groups(
+    content: str,
+    *,
+    group_keys: tuple[str, ...],
+    item_predicate: JSONDictPredicate,
+    root_list_key: str | None = None,
+) -> JSONObject | None:
+    """Extract one reply containing independent, non-positional named arrays.
+
+    Prefer strict JSON. On syntax errors, recover only complete members of the
+    specified arrays. Never close an unfinished citation, conflate two arrays
+    of similar records or turn an opening bracket into an explicit decline.
+    """
+    cleaned = strip_json_fences(content)
+
+    def extract(raw: str) -> JSONObject | None:
+        value = _complete_batch_member(raw)
+        if value is None:
+            if raw.startswith("[") and root_list_key is not None:
+                value = _recover_group_array(raw)
+            elif raw.startswith("{"):
+                value = _recover_groups(raw, group_keys)
+        if isinstance(value, list) and root_list_key is not None:
+            value = {root_list_key: value}
+        return _coerce_candidate_object(
+            value, wrapper_keys=_DEFAULT_OBJECT_WRAPPER_KEYS, item_predicate=item_predicate
+        )
+
+    if cleaned.startswith(("{", "[")):
+        result = extract(cleaned)
+        if result is not None or _batch_parts(cleaned) is not None:
+            return result
+    # Prose around an array does not turn its final entry into a standalone
+    # answer. In particular a list of platform plans cannot be combined.
+    if "[" in cleaned.partition("{")[0]:
+        if root_list_key is None:
+            return None
+        snippets = _extract_json_array_snippets(cleaned)
+    else:
+        snippets = _extract_json_object_snippets(cleaned)
+    for snippet in reversed(snippets):
+        if (result := extract(snippet)) is not None:
+            return result
+    return None
+
+
 def extract_llm_json_keyed_objects(
     content: str, *, wrapper_keys: tuple[str, ...] = ()
 ) -> dict[str, JSONObject]:

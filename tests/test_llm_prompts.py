@@ -2447,6 +2447,67 @@ def test_parse_merged_keywords_partial_truncated_json_salvages() -> None:
     assert parsed["bilibili"] == ["历史 盘点", "摄影 入门"]
 
 
+@pytest.mark.parametrize(
+    ("raw", "first", "second", "present"),
+    [
+        ('{"a":["完成"],"b":[', ["完成"], [], {"a"}),
+        ('{"a":["甲",bad,"乙"],"b":["丙"]}', ["甲", "乙"], ["丙"], {"a", "b"}),
+        ('{"a":["甲"],"b":["乙"],"a":[]}', [], ["乙"], {"b"}),
+        ('{"result":{"data":{"a":[bad],"b":[ ]}}}', [], [], {"b"}),
+        ('{"a":[],"b":["有效","截断', [], ["有效"], {"a", "b"}),
+        ('{"b":["引号\\"与,逗号"],"a":["截断', [], ['引号"与,逗号'], {"b"}),
+    ],
+)
+def test_platform_reply_distinguishes_damage_from_an_explicit_decline(
+    raw: str, first: list[str], second: list[str], present: set[str]
+) -> None:
+    assert parse_merged_keywords_with_presence(raw, ["a", "b"], per_platform_cap=3) == (
+        {"a": first, "b": second},
+        present,
+    )
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_every_keyword_reply_prefix_distinguishes_complete_terms_from_declines(
+    wrapped: bool,
+) -> None:
+    def encode(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    groups = {
+        "aaa": ['引号"和逗号,', "真实\\词", "教程"],
+        "bbb": [],
+        "ccc": ["光圈", "白平衡", "夜景"],
+    }
+    full = encode({"result": {"data": groups}} if wrapped else groups)
+    for cutoff in range(len(full) + 1):
+        raw = full[:cutoff]
+        actual, present = parse_merged_keywords_with_presence(
+            raw, list(groups), per_platform_cap=10
+        )
+        expected = {
+            k: [word for word in words if encode(word) in raw] for k, words in groups.items()
+        }
+        assert actual == expected, cutoff
+        assert present == {
+            k for k, words in expected.items() if words or (k == "bbb" and '"bbb":[]' in raw)
+        }, cutoff
+
+
+def test_damaged_explore_domain_never_overrides_ordinary_platform_terms() -> None:
+    content = (
+        '{"bilibili":["扫街 实拍"],"explore_domains":['
+        '{"domain":"暗房","queries":["冲洗 教程"]},'
+        '{"domain":"截断","queries":["漏光 测试"],"novelty_level":0'
+    )
+    terms, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        content, ["bilibili"], per_platform_cap=2
+    )
+    assert terms == {"bilibili": ["扫街 实拍"]}
+    assert present == {"bilibili"}
+    assert [item["domain"] for item in domains] == ["暗房"]
+
+
 def test_parse_merged_keywords_respects_per_platform_cap() -> None:
     content = '{"bilibili": ["a", "b", "c", "d", "e"]}'
     parsed = parse_merged_keywords(content, ["bilibili"], per_platform_cap=3)

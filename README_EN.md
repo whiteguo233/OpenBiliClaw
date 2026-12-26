@@ -453,7 +453,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
 │  Profile & chat · eligible targets · rejected claims excluded from preferences│
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
-│  Cognition · share exact lists → verify citations → retry recoverable errors  │
+│  Cognition · share preferences → verify complete records and citations → retry│
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → per-card checks → expiry check → history        │
