@@ -1,6 +1,14 @@
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING
+
 import pytest
 
 from openbiliclaw.soul.memory_rotation import evidence_months, promote_one, rotation_order
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_revocation_and_repeated_evidence() -> None:
@@ -122,3 +130,65 @@ def test_fixed_prefix_already_covers_its_topics() -> None:
     assert items == [1, 2, 3, 4, 5]
     with pytest.raises(ValueError):
         promote_one(items, keys, order, fixed_prefix=-1)
+
+
+@pytest.mark.parametrize("release", ["0.3.0", "0.3.182", "0.3.241"])
+def test_legacy_profile_is_read_only_and_does_not_grant_rotation(
+    tmp_path: Path, release: str
+) -> None:
+    """Reduced fixtures from the tagged writers, so CI needs no historical checkout."""
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.soul.profile import (
+        OnionProfile,
+        preference_layer_from_dict,
+        preference_layer_to_dict,
+    )
+
+    stamp = "2025-09-30T23:15:16-08:00"
+    fields: dict[str, object] = {
+        "weight": 0.82,
+        "first_seen": "",
+        "last_seen": stamp,
+        "source": "" if release == "0.3.0" else "probe_confirmed",
+    }
+    if release == "0.3.241":
+        fields.update(state="archived", evidence_count=4, last_evidence_at=stamp)
+    domain = {"domain": "航海", "specifics": [], **fields}
+    tag = {"name": "航海", "category": "航海", **fields}
+    runtime: dict[str, object] = {"recent_pool_topics": ["航海"]}
+    if release != "0.3.0":
+        runtime["probe_feedback_history"] = [
+            {"domain": "航海", "response": "confirm", "created_at": stamp},
+        ]
+
+    folder = tmp_path / "memory"
+    folder.mkdir()
+    for filename, payload in (
+        ("soul.json", {"version": 2, "interest": {"likes": [domain]}}),
+        ("preference.json", {"interests": [tag]}),
+        ("discovery_runtime.json", runtime),
+    ):
+        (folder / filename).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    before = {path: path.read_bytes() for path in folder.glob("*.json")}
+
+    memory = MemoryManager(tmp_path)
+    profile = OnionProfile.from_dict(memory.get_layer("soul").data)
+    prefs = preference_layer_from_dict(memory.get_layer("preference").data)
+    topic = profile.interest.likes[0]
+    assert topic.state == prefs.interests[0].state == fields.get("state", "active")
+    assert preference_layer_to_dict(prefs)["interests"] == [tag]
+    interest = profile.to_dict()["interest"]
+    assert isinstance(interest, dict) and interest["likes"] == [domain]
+
+    # Historical confirmations alone cannot authorize a new rotation.
+    history = memory.load_discovery_runtime_state()["probe_feedback_history"]
+    assert isinstance(history, list) and history == runtime.get("probe_feedback_history", [])
+    references = [(row["domain"], row["created_at"]) for row in history]
+    months = evidence_months(active=[], references=references)
+    assert months == {}
+    assert rotation_order(months, recent=[], complete_history=True) == []
+    if release == "0.3.182":
+        # Only a separate, current approval admits the historical evidence.
+        assert evidence_months([topic.domain], references) == {"航海": {"2025-09"}}
+    assert {path: path.read_bytes() for path in folder.glob("*.json")} == before
+    assert not (tmp_path / "openbiliclaw.db").exists()
