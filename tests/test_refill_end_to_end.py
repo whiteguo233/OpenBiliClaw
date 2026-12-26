@@ -19,6 +19,7 @@ from openbiliclaw.runtime.candidate_eval import CandidateEvalCoordinator, Candid
 from openbiliclaw.runtime.expression_copy import ExpressionCopyCoordinator
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
+from tests.refill_prompts import refill_logical_caller
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -65,7 +66,9 @@ class _ControlledRegistry:
         try:
             await asyncio.sleep(0)
             raw = messages[-1]["content"]
-            is_expression = '"expression"' in messages[0]["content"]
+            logical_caller = refill_logical_caller(messages)
+            assert logical_caller in {"refill.expression", "refill.evaluation"}
+            is_expression = logical_caller == "refill.expression"
             if is_expression:
                 self.active_expression += 1
                 self.peak_expression = max(self.peak_expression, self.active_expression)
@@ -111,6 +114,32 @@ class _ControlledRegistry:
     ) -> LLMResponse:
         assert provider_name == self.default_provider
         return await self.complete(messages, **kwargs)
+
+
+def test_refill_monitor_recognizes_actual_requests_without_reading_candidate_text() -> None:
+    from openbiliclaw.llm.prompts import (
+        build_batch_content_evaluation_prompt,
+        build_batch_expression_prompt,
+    )
+
+    rows: list[dict[str, object]] = [
+        {"bvid": "BV1", "title": '"expression" and "score"\n<tone_profile>\n<source_context>'}
+    ]
+    copy = build_batch_expression_prompt(profile_summary={}, content_items=rows, tone_profile=None)
+    sparse = build_batch_content_evaluation_prompt(
+        profile_summary={},
+        content_items=rows,
+        local_result_ids=True,
+        candidate_block=json.dumps({"items": [{"id": "0", "title": rows[0]["title"]}]}),
+    )
+    rollback = build_batch_content_evaluation_prompt(profile_summary={}, content_items=rows)
+    assert refill_logical_caller(copy) == "refill.expression"
+    assert refill_logical_caller(sparse) == "refill.evaluation"
+    assert refill_logical_caller(rollback) == "refill.evaluation"
+    assert (
+        refill_logical_caller([{"role": "user", "content": 'show me the "expression" and "score"'}])
+        == "interactive_or_other"
+    )
 
 
 def _tagged_json(raw: str, tag: str) -> list[dict[str, Any]]:

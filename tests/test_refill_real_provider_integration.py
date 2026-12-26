@@ -26,6 +26,7 @@ from openbiliclaw.memory.manager import MemoryManager
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import InterestTag, OnionProfile, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
+from tests.refill_prompts import refill_logical_caller
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -243,7 +244,7 @@ class _MonitoredRegistry:
         kwargs: dict[str, object],
     ) -> object:
         self.metrics.observe_gate()
-        logical_caller = self._logical_caller(messages)
+        logical_caller = refill_logical_caller(messages)
         request_fingerprint = self._request_fingerprint(
             logical_caller=logical_caller,
             method=method,
@@ -262,7 +263,7 @@ class _MonitoredRegistry:
         self.metrics.peak_provider_active = max(
             self.metrics.peak_provider_active, self.metrics.provider_active
         )
-        is_expression = '"expression"' in messages[0]["content"]
+        is_expression = logical_caller == "refill.expression"
         if is_expression:
             self.metrics.expression_active += 1
             self.metrics.peak_expression_active = max(
@@ -290,15 +291,6 @@ class _MonitoredRegistry:
             if is_expression:
                 self.metrics.expression_active -= 1
             self.metrics.provider_active -= 1
-
-    @staticmethod
-    def _logical_caller(messages: list[dict[str, str]]) -> str:
-        system = messages[0]["content"] if messages else ""
-        if '"expression"' in system:
-            return "refill.expression"
-        if '"score"' in system:
-            return "refill.evaluation"
-        return "interactive_or_other"
 
     @staticmethod
     def _request_fingerprint(
