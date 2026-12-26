@@ -727,5 +727,6 @@ report: PoolHealthReport = curator.check_pool_health()
 | 独立推荐进程中的原子消费 | 全量排序仍在线程中执行；每次从独立 SQLite 连接读当前候选，推荐历史与 shown 标记在一个短事务完成后才返回真实 ID。旧 worker JSON 快照和 outbox 不再参与交互式选取或写入。 |
 | 同批库存 | `POST /api/recommendations/{reshuffle,append}` 新增可空 `pool_status`，包含 `pool_available_count`、`platform_available_counts`、`pool_status_version`（读取开始时的 Unix 毫秒数）；总量与来源余量由同一次 canonical 查询得到。读取失败保持卡片成功、返回 null，由客户端有界补读，禁止伪造全零。 |
 | 多表面收敛 | 手机 Web、桌面 Web、扩展先应用响应库存并拒绝旧版本覆盖；原生 Flutter 客户端在 OpenBiliClaw-mobile 的配套分支接入。CLI 共用原子消费引擎，无持久库存徽标。 |
+| 同批通知 | 本地换批和追加共用 HTTP 响应里的精确库存向订阅者广播。客户端按版本判断新旧，同一请求期间还可能收到引擎提交或补货通知。 |
 
 公开 API：`serve_with_result()` 保持完整排序与缓存文案；`ServeResult.pool_counts_after` 是内部扣减估计，不能替代 HTTP 的精确 `pool_status`。`fast_path` 实验入口已移除。旧 `serve_snapshot_store` / `serve_outbox` 构造参数仅保留兼容，不再绕过提交。`append.has_more` 优先按请求平台的提交后可用量计算；客户端收到空批次仍暂停自动加载，手动可重试。

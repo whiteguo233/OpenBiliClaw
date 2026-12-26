@@ -11712,8 +11712,17 @@ def create_app(
             counts is None,
         )
 
-    def _schedule_exact_pool_status_snapshot() -> None:
-        """Refresh exact counts after the HTTP response-critical work."""
+    async def _relay_response_inventory(status: RecommendationPoolStatus | None) -> None:
+        """Mirror the HTTP read, including its version, without querying a later pool."""
+        if status is not None:
+            # The runtime hub fans out to local queues. Engine commit callbacks
+            # independently refresh pending/raw counts and the refill gate.
+            try:
+                await _broadcast_recommendation_pool_status(status.model_dump())
+            except Exception:
+                logger.warning("Committed inventory notification failed", exc_info=True)
+            return
+        # Legacy adapters and transient read failures still get a background refresh.
         if (
             os.environ.get("OPENBILICLAW_FULL_WORKER", "").strip() == "1"
             or os.environ.get("OPENBILICLAW_WORKER", "").strip() == "1"
@@ -11895,7 +11904,10 @@ def create_app(
             source = payload or RecommendationReshuffleIn()
             values = source.model_dump()
             values["request_id"] = source.request_id or uuid.uuid4().hex
-            return await generate_screen(ctx, DirectorGenerateIn(**values, intent="STAY"))
+            screen = await generate_screen(ctx, DirectorGenerateIn(**values, intent="STAY"))
+            if screen.pool_status is not None:
+                await _relay_response_inventory(screen.pool_status)
+            return screen
         _invalidate_recommendation_snapshot()
         request_started = time.perf_counter()
         precheck_ms = 0.0
@@ -11975,13 +11987,13 @@ def create_app(
             )
             if reshuffle_receipt.accepted != 1:
                 raise HTTPException(status_code=422, detail="reshuffle event rejected")
-        _schedule_exact_pool_status_snapshot()
         available_after = counts_after.get("available")
         await _trigger_replenishment_if_needed(
             force=available_after == 0 or _scoped_batch_came_up_short(source_platform, items, 10),
             available_count=available_after,
         )
         pool_status = await _read_recommendation_pool_status()
+        await _relay_response_inventory(pool_status)
         logger.info(
             "recommendation_request_timing action=reshuffle precheck_ms=%.1f "
             "profile_ms=%.1f pool_snapshot_ms=%.1f embedding_ms=%.1f "
@@ -12011,7 +12023,10 @@ def create_app(
 
             values = payload.model_dump()
             values["request_id"] = payload.request_id or uuid.uuid4().hex
-            return await generate_screen(ctx, DirectorGenerateIn(**values, intent="NEXT"))
+            screen = await generate_screen(ctx, DirectorGenerateIn(**values, intent="NEXT"))
+            if screen.pool_status is not None:
+                await _relay_response_inventory(screen.pool_status)
+            return screen
         _invalidate_recommendation_snapshot()
         request_started = time.perf_counter()
         precheck_ms = 0.0
@@ -12055,7 +12070,6 @@ def create_app(
             counts_after = {}
             timings = None
         items = _filter_recommendation_objects_for_latest_dislikes(items)
-        _schedule_exact_pool_status_snapshot()
         available_after = counts_after.get("available")
         await _trigger_replenishment_if_needed(
             force=(
@@ -12065,6 +12079,7 @@ def create_app(
             available_count=available_after,
         )
         pool_status = await _read_recommendation_pool_status()
+        await _relay_response_inventory(pool_status)
         logger.info(
             "recommendation_request_timing action=append precheck_ms=%.1f "
             "profile_ms=%.1f pool_snapshot_ms=%.1f embedding_ms=%.1f "

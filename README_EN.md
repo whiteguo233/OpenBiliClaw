@@ -439,6 +439,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 ┌───────────────────────────────────────▼───────────────────────────────────────┐
 │                      Local FastAPI Backend & Runtime Loop                     │
 │   Concurrency Gates · Background Refill · Presence · Cross-Process Budgets    │
+│  Feedback threshold met → one idle slot on an empty pool, refill first        │
 ├───────────────────┬───────────────────┬───────────────────┬───────────────────┤
 │    Soul Engine    │   Memory System   │ Discovery Engine  │  Recommendation   │
 │ 5-Layer Profiling │ Layered Networked │  15-Source Pool   │ Mix · Diversity   │

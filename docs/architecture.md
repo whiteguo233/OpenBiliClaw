@@ -161,6 +161,7 @@ interest updates: HTTP/source event → durable commit + wake (no pipeline/LLM w
                   ├─ profile_events cursor(generic owner) ──────┐
                   ├─ content_feedback cursor(priority owner) ──┴→ atomic buffer+cursor checkpoint
                   │                                               → owner tick_if_buffered → INTEREST
+                  │                                                → feedback threshold met → idle background slot after queued refill
                   │  periodic profile maintenance only → tick
                   └─ dialogue → typed settlement worker → learning
                   legacy feedback batch retired; unified_interest_line=false is rollback only

@@ -23044,6 +23044,33 @@ def test_recommendation_response_returns_exact_platform_inventory(action: str) -
     assert status["pool_status_version"] > 0
 
 
+@pytest.mark.parametrize("action", ["append", "reshuffle"])
+async def test_local_recommendation_event_reuses_response_inventory(action: str) -> None:
+    """A single mutation must relay the same read even if refill changes the pool."""
+    import httpx
+
+    class ChangingInventory(_AvailabilityDatabase):
+        async def load_pool_platform_availability_async(self, **kwargs: object) -> object:
+            self.calls += 1
+            count = 12 - self.calls
+            return SimpleNamespace(total_available=count, by_platform={"github": count})
+
+    database = ChangingInventory()
+    app = _scoped_app(_ScopedResultEngine(), _ScopedFakeRuntimeController(), database)
+    queue = await app.state.runtime_context.event_hub.subscribe()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+    ) as client:
+        response = await client.post(f"/api/recommendations/{action}", json={"excluded_bvids": []})
+        response.raise_for_status()
+        event = await asyncio.wait_for(queue.get(), timeout=2)
+    status = response.json()["pool_status"]
+    assert event["type"] == "refresh.pool_updated"
+    assert {key: event[key] for key in status} == status
+    assert status["platform_available_counts"] == {"github": 11}
+    assert database.calls == 1
+
+
 async def test_recommendation_proxy_relays_inventory_to_main_event_hub(monkeypatch) -> None:
     import httpx
 

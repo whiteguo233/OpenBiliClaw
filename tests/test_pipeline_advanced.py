@@ -3991,3 +3991,40 @@ async def test_unified_line_consumed_batch_is_not_reconsumed(
     await engine.wait_for_pending_edits()
 
     assert calls == [1], "已消费的反馈不得被第二轮重复分析"
+
+
+@pytest.mark.asyncio
+async def test_feedback_threshold_can_analyze_preferences_with_empty_inventory(
+    tmp_path: Path,
+) -> None:
+    """A due feedback batch still uses one budgeted background slot on an empty pool."""
+    from openbiliclaw.llm.concurrency import LLMConcurrencyGate
+
+    gate = LLMConcurrencyGate(2)
+    gate.update_inventory(available=0, target=20)
+    gate.configure_background_budget(max_calls=1, window_seconds=60)
+
+    class GatedService(_RichFakeService):
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            async with gate.slot(caller=kwargs["caller"]):
+                assert gate.status_payload()["llm_maintenance_active"] == 1
+                self.calls.append(kwargs)
+                return LLMResponse(content=_PREF_RESP, provider="fake")
+
+    svc = GatedService()
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    pipeline = ProfileUpdatePipeline(
+        memory=memory,
+        preference_analyzer=PreferenceAnalyzer(registry=svc),
+        profile_builder=ProfileBuilder(registry=svc),
+        unified_interest_line=True,
+        feedback_batch_threshold=3,
+    )
+    pipeline._buffers[OnionLayer.INTEREST.value].last_updated_at = datetime.now().isoformat()
+    await pipeline.ingest_batch([signal_from_feedback("dislike", str(i)) for i in range(2)])
+    assert not svc.calls
+    async with asyncio.timeout(2):
+        result = await pipeline.ingest(signal_from_feedback("like", "third"))
+    assert OnionLayer.INTEREST in [item.layer for item in result.layers_updated]
+    assert len(svc.calls) == gate.background_call_count(60) == 1

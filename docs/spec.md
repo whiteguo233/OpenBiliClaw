@@ -681,6 +681,7 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │普通 events/推荐点击 → generic durable cursor ─┐      │   │
 │  │内容 feedback → content_feedback cursor ───────┴→ atomic buffer+cursor checkpoint│ │
 │  │首启 fence+task admission→listener；后台 owner→tick_if_buffered│ │
+│  │反馈达标 → 偏好分析可用空池闲置名额，补货优先，仍计预算│ │
 │  │热重载 pause/drain/recover→rebind；周期画像维护→tick       │   │
 │  │对话 → typed settlement worker → learning；旧反馈批仅 false 回退│ │
 │  └──────────────────────────────────────────────────────┘   │
