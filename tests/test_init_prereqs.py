@@ -240,10 +240,19 @@ async def test_bilibili_check_ok_and_cached(monkeypatch: Any) -> None:
             return SimpleNamespace(authenticated=True)
 
     monkeypatch.setattr(init_prereqs, "AuthManager", _FakeAuth)
-    pr = InitPrereqs(_ctx(provider=_Provider(ok=True), cookie="sessdata=abc"))
+    ctx = _ctx(provider=_Provider(ok=True), cookie="SESSDATA=abc; bili_jct=csrf; DedeUserID=1")
+    pr = InitPrereqs(ctx)
     assert await pr.bilibili_check() == "ok"
     assert await pr.bilibili_check() == "ok"  # cached (60s success TTL)
     assert calls["n"] == 1
+    ctx.config.bilibili.cookie = "SESSDATA=xyz; bili_jct=csrf; DedeUserID=1"
+    assert await pr.bilibili_check() == "ok"
+    assert calls["n"] == 2
+    # An unrecognised jar must never match a prior positive verdict.
+    ctx.config.bilibili.cookie = "sessdata=abc"
+    assert await pr.bilibili_check() == "ok"
+    assert await pr.bilibili_check() == "ok"
+    assert calls["n"] == 4
 
 
 async def test_bilibili_check_failed_when_unauthenticated(monkeypatch: Any) -> None:

@@ -44,7 +44,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | M1 JSON Schema 工具注册表 | ✅ | `agent/tools/registry.py`：`Tool`（name / description / JSON Schema parameters / permission_level / handler）+ `ToolRegistry`（注册、按 skill 白名单 `subset()`、按权限 `filter_by_permission()`、`llm_schemas()` 渲染 OpenAI 格式、`legacy_schemas()` 渲染旧扁平格式、参数校验 + 同步/异步 dispatch） |
-| M1 SOURCE_TOOLS 迁移 | ✅ | `agent/tools/source_tools.py` 是 probe_web_source / create_source / list_sources / toggle_source 的唯一事实来源（JSON Schema + 权限级：probe/list=read，create/toggle=hard_write）；`sources/tools.py` 保留 `SOURCE_TOOLS` 旧扁平结构与 `SourceToolDispatcher` 同步接口，委托同一组 handler |
+| M1 SOURCE_TOOLS 迁移 | ✅ | `agent/tools/source_tools.py` 是 probe_web_source / create_source / list_sources / toggle_source 的唯一事实来源（JSON Schema + 权限级：probe/list=read，create/toggle=hard_write）；`sources/tools.py` 保留 `SOURCE_TOOLS` 旧扁平结构与 `SourceToolDispatcher` 同步接口。读取沿用原处理器，写入仍需审批 |
 | M1 原生 function calling | ✅ | 见 [llm 模块](llm.md)：OpenAI 系 chat-completions flavor 原生 FC，其余 provider 走 prompt 模拟兜底 |
 | M1 多跳 AgentLoop | ✅ | `agent/loop.py`：`AgentLoop.run()` 异步生成器逐跳产出事件，默认 64 跳上限（`[agent]` 配置），超限后无工具收尾汇报 |
 | 指定链接综合 | ✅ | 内置口味伙伴在指定原文已有可用片段、无需继续调用工具时，精简角色操作说明，提供已读原文引用格式，保留逐页证据和引用检查 |
@@ -292,7 +292,8 @@ registry.filter_by_permission("soft_write")  # 权限上限过滤
 
 result = await registry.dispatch("save_note", {"text": "..."})
 # ToolResult(ok, content, error) — error ∈ "" / unknown_tool /
-# invalid_arguments / handler_error / async_handler
+# invalid_arguments / approval_required / approval_fingerprint_mismatch /
+# handler_error / async_handler
 result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 ```
 
@@ -300,6 +301,10 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 `enum`、`items`、`additionalProperties: false`），刻意不做全量实现；handler 内
 部仍保留各自的防御性检查。`permission_level` 是过滤能力 + M7 审批门依据：
 接线 approval gate 的 loop 会把 hard_write 调用拦截为待审批记录。
+`dispatch` 和 `dispatch_sync` 都检查写入授权。审批记录处于 `pending` 或
+`approved` 时直接调用工具仍返回 `approval_required`。审批执行器进入
+`executing` 后，授权只匹配登记的工具名和完整参数，执行结束即释放。
+旧版 Web 订阅审批可以从已有记录继续执行，无须重新创建订阅提案。
 
 ### v1 标准工具集（M3）
 
@@ -679,7 +684,8 @@ skill?)` 元工具（read 级、无副作用，注册进每个 skill 子集，�
 `SOURCE_TOOLS` 保留三个同步工具；异步 `probe_web_source` 只在 AgentLoop 中注册。
 旧 `/api/chat`、流式回退及 CLI chat 的 `SourceToolDispatcher` 拒绝创建、启停 Web
 recipe，并引导到支持确认卡的新版聊一聊或设置页，防止从无审批入口绕过用户确认。
-其他平台原有同步行为保持兼容。Web probe 根据当前 `agent.tool_result_max_chars`
+旧入口仍可列出各平台的订阅。创建或启停平台订阅也需要用户审批，未授权调用
+不会改变订阅状态。Web probe 根据当前 `agent.tool_result_max_chars`
 预算返回一个完整候选；长样例先整体省略，创建计划本身超预算则明确失败，不向模型发送
 截断的 JSON 或残缺的创建参数。
 

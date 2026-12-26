@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-
 def _instance(
     name: str,
     *,
@@ -302,9 +301,20 @@ def test_probe_exact_instance_and_full_chain_use_distinct_paths_without_write(
     assert not (tmp_path / "config.toml.bak").exists()
 
 
-def test_discover_models_uses_exact_draft_instance_and_preserves_masked_secret_without_write(
+@pytest.mark.parametrize(
+    ("endpoint", "draft_key", "expected_key"),
+    [
+        ("https://a.example/v1", None, "secret-a"),
+        ("https://draft.example/v1", None, None),
+        ("https://draft.example/v1", "new-draft-key", "new-draft-key"),
+    ],
+)
+def test_discover_models_binds_masked_secret_to_original_endpoint_without_write(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    endpoint: str,
+    draft_key: str | None,
+    expected_key: str | None,
 ) -> None:
     observed: dict[str, str] = {}
 
@@ -321,7 +331,10 @@ def test_discover_models_uses_exact_draft_instance_and_preserves_masked_secret_w
     before = path.read_bytes()
     llm = client.get("/api/config").json()["llm"]
     payload = _native_payload_from_get(llm)
-    payload["instances"]["gateway-a"]["base_url"] = "https://draft.example/v1"
+    draft = payload["instances"]["gateway-a"]
+    draft["base_url"] = endpoint
+    if draft_key is not None:
+        draft["api_key"] = draft_key
 
     response = client.post(
         "/api/config/discover-models",
@@ -333,8 +346,15 @@ def test_discover_models_uses_exact_draft_instance_and_preserves_masked_secret_w
 
     assert response.status_code == 200
     body = response.json()
-    assert body["ok"] is True
+    assert path.read_bytes() == before
+    assert not (tmp_path / "config.toml.bak").exists()
     assert body["instance_id"] == "gateway-a"
+    if expected_key is None:
+        assert body["ok"] is False
+        assert not observed
+        assert "secret-a" not in response.text
+        return
+    assert body["ok"] is True
     assert body["provider"] == "openai_compatible"
     assert body["models"] == ["model-a", "model-b"]
     assert body["reasoning_efforts"] == [
@@ -347,12 +367,7 @@ def test_discover_models_uses_exact_draft_instance_and_preserves_masked_secret_w
         "max",
     ]
     assert body["reasoning_efforts_source"] == "local_advisory"
-    assert observed == {
-        "api_key": "secret-a",
-        "base_url": "https://draft.example/v1",
-    }
-    assert path.read_bytes() == before
-    assert not (tmp_path / "config.toml.bak").exists()
+    assert observed == {"api_key": expected_key, "base_url": endpoint}
 
 
 def test_discover_models_redacts_provider_secret_on_failure(
@@ -480,15 +495,15 @@ def test_minimax_model_discovery_does_not_reuse_other_region_key(
     before = path.read_bytes()
     payload = _native_payload_from_get(client.get("/api/config").json()["llm"])
     payload["instances"]["gateway-a"]["base_url"] = endpoint
-    bad = client.post("/api/config/discover-models", json={
-        "instance_id": "gateway-a", "config": {"llm": payload}
-    })
+    bad = client.post(
+        "/api/config/discover-models", json={"instance_id": "gateway-a", "config": {"llm": payload}}
+    )
     assert bad.status_code == 400
     assert not calls
     payload["instances"]["gateway-a"]["api_key"] = "new-region-key"
-    good = client.post("/api/config/discover-models", json={
-        "instance_id": "gateway-a", "config": {"llm": payload}
-    })
+    good = client.post(
+        "/api/config/discover-models", json={"instance_id": "gateway-a", "config": {"llm": payload}}
+    )
     assert good.status_code == 200
     assert good.json()["models"] == ["MiniMax-M4"]
     assert calls == [(endpoint, "new-region-key")]
@@ -536,20 +551,32 @@ async def test_minimax_documented_wire_format_is_openai_compatible(monkeypatch) 
 
     def model_list(request: httpx.Request) -> httpx.Response:
         calls.append((request.method, str(request.url), request.headers["Authorization"]))
-        return httpx.Response(200, json={
-            "object": "list",
-            "data": [{"id": "MiniMax-M4", "object": "model", "created": 1795848530,
-                      "owned_by": "minimax"}],
-        })
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {
+                        "id": "MiniMax-M4",
+                        "object": "model",
+                        "created": 1795848530,
+                        "owned_by": "minimax",
+                    }
+                ],
+            },
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(model_list)) as http:
+
         def sdk(**kwargs: Any) -> AsyncOpenAI:
             kwargs["http_client"] = http
             return AsyncOpenAI(**kwargs)
 
         monkeypatch.setattr(openai_provider, "AsyncOpenAI", sdk)
         provider = openai_provider.OpenAIProvider(
-            api_key="fixture-key", model="MiniMax-M4", base_url="https://api.minimax.cn/v1",
+            api_key="fixture-key",
+            model="MiniMax-M4",
+            base_url="https://api.minimax.cn/v1",
             provider_name="openai_compatible",
         )
         assert await provider.list_models() == ["MiniMax-M4"]

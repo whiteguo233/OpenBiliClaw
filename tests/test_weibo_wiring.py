@@ -11,6 +11,7 @@ import ast
 import inspect
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -173,7 +174,9 @@ def _controller(*, weibo_producer: object | None = None) -> ContinuousRefreshCon
 
 
 @pytest.mark.asyncio
-async def test_runtime_context_and_refresh_ticker_wire_weibo() -> None:
+async def test_runtime_context_and_refresh_ticker_wire_weibo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert "weibo_client" in RuntimeContext.__dataclass_fields__
     assert "weibo_producer" in ContinuousRefreshController.__dataclass_fields__
 
@@ -199,10 +202,16 @@ async def test_runtime_context_and_refresh_ticker_wire_weibo() -> None:
 
     assert await controller._tick_weibo_producer() == {"discovered": 1, "reason": "ok"}
     assert calls == [("weibo", producer)]
-    deficit_source = inspect.getsource(ContinuousRefreshController._run_deficit_producers_once)
-    forever_source = inspect.getsource(ContinuousRefreshController.run_forever)
-    assert '"weibo": self._tick_weibo_producer' in deficit_source
-    assert "self._loop_weibo_producer()" in forever_source
+    calls.clear()
+    results = await controller._run_deficit_producers_once()
+    assert results["weibo"] == {"discovered": 1, "reason": "ok"}
+    assert calls.count(("weibo", producer)) == 1
+
+    supervise = AsyncMock()
+    monkeypatch.setattr(controller, "_supervise_loop", supervise)
+    monkeypatch.setattr(controller, "_llm_work_allowed", lambda: False)
+    await controller.run_forever()
+    supervise.assert_any_await("weibo_producer", controller._loop_weibo_producer)
 
 
 def test_refresh_stranded_share_check_names_missing_weibo_producer(

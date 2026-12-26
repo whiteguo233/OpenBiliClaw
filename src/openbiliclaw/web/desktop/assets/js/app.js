@@ -12983,17 +12983,26 @@ ${cardFeedbackBarHtml()}`;
       }
     }
 
-    async function refreshProfile() {
-      const payload = await requestJson(ENDPOINTS.profile);
-      const profile = payload?.profile || payload;
-      if (profile && profile.initialized !== false) {
-        state.profile = profile;
-        hydrateInboxFromSpeculations(profile.speculative_interests);
-        hydrateInboxFromSpeculations(profile.speculative_avoidances, "avoidance.probe");
-        renderRail();
-        renderProfileDetails();
-        renderMessages();
+    function applyProfileSnapshot(snapshot) {
+      const profile = snapshot?.profile || snapshot;
+      if (!profile || profile.initialized === false) return;
+      const firstProfile = !state.profile;
+      state.profile = profile;
+      hydrateInboxFromSpeculations(profile.speculative_interests);
+      hydrateInboxFromSpeculations(profile.speculative_avoidances, "avoidance.probe");
+      // A drawer opened before the first profile arrived may have frozen an
+      // empty snapshot. Never replace messages already being read or acted on.
+      if (firstProfile && isMessagesDrawerOpen() && state.messageListSnapshot?.length === 0
+          && !state.messageListDomLocked && !isMessageListLocked()) {
+        state.messageListSnapshot = getRenderableMessages();
       }
+      renderRail();
+      renderProfileDetails();
+      renderMessages();
+    }
+
+    async function refreshProfile() {
+      applyProfileSnapshot(await requestJson(ENDPOINTS.profile));
     }
 
     // replaceRecommendations 只留给「用户明确要求换一批列表」的调用方：首屏引导和
@@ -13095,17 +13104,6 @@ ${cardFeedbackBarHtml()}`;
         state.activityHasMore = Boolean(snapshot.has_more && state.activityCursor);
         renderRail();
         renderActivityHistory();
-      }
-
-      function applyProfileSnapshot(snapshot) {
-        const profile = snapshot?.profile || snapshot;
-        if (!profile || profile.initialized === false) return;
-        state.profile = profile;
-        hydrateInboxFromSpeculations(profile.speculative_interests);
-        hydrateInboxFromSpeculations(profile.speculative_avoidances, "avoidance.probe");
-        renderRail();
-        renderProfileDetails();
-        renderMessages();
       }
 
       function applyDelightSnapshot(snapshot) {

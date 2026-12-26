@@ -711,7 +711,14 @@ async def test_agent_config_success_is_retained_by_later_failed_settings_apply(
         config_update_hook=getattr(app.state, "_apply_agent_config_update", None),
     )
     registry = ToolRegistry(build_config_tools(tool_context))
-    changed = await registry.dispatch("update_config", {"key": "language", "value": "en-US"})
+    patch = {"key": "language", "value": "en-US"}
+    before = config_path.read_bytes()
+    denied = await registry.dispatch("update_config", patch)
+    assert not denied.ok and denied.error == "approval_required"
+    assert config_path.read_bytes() == before
+    assert ctx.config.language == tool_context.config.language == load_config(config_path).language
+
+    changed = await registry.dispatch("update_config", patch, approved=True)
     assert changed.ok, changed.content
     assert load_config(config_path).language == "en-US"
 
@@ -759,8 +766,10 @@ async def test_agent_config_reload_failure_rolls_back_and_reports_failure(
     changed = await ToolRegistry(build_config_tools(tool_context)).dispatch(
         "update_config",
         {"key": "language", "value": "en-US"},
+        approved=True,
     )
-    assert not changed.ok
+    assert not changed.ok and changed.error == "handler_error"
+    assert "agent reload failed after publication" in changed.content
     assert load_config(config_path).language == original_language
     assert ctx.config.language == original_language
     assert tool_context.config.language == original_language
@@ -797,6 +806,7 @@ async def test_agent_config_waits_for_handoff_without_mutating_live_config(
         ToolRegistry(build_config_tools(tool_context)).dispatch(
             "update_config",
             {"key": "language", "value": "en-US"},
+            approved=True,
         )
     )
     try:
