@@ -461,6 +461,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 
 ### User Soul Engine (`soul/`)
 - 画像重建只压缩发给模型的副本。近期觉察和洞察与完整历史分开，确认过的自述独立保留。原始事件和追溯关系仍可在本地读取。
+- 用户否定的洞察留在纠错历史中，先从正向上下文排除再取近期窗口。发现评估按更新后的可见摘要决定是否复用评分，推荐文案和兴趣推测也遵守该边界。
 - 行为数据分析和画像构建；免费初始化以来源校验的信息偏好形成待确认的内容侧画像，并把已有觉察/洞察写入画像快照后再提交，避免摘要接口读取到空快照。MBTI/现实身份保留未知语义。
 - 五层灵魂模型（事件→偏好→觉察→洞察→灵魂）
 - Phase 2 cognition prompt 边界由 `CognitionEventViewV1` + `CognitionProfileViewV1` 提供 provider-independent 的确定性投影，并按 stable soul / preference → volatile cognition → current batch 排序。生产配置逐 task 选择视图：只有真实 SenseTime gate 通过的 `soul.awareness_confusions` 默认 compact-v1；Preference、Insight 与 plain `soul.awareness` 均保持 legacy，不能由一个聚合开关整体切换。

@@ -44,6 +44,13 @@ hypotheses cannot appear as positive active insights. Ordinary chat keeps all
 settlement references in a separate inventory. Anchored, detached and probe
 turns cannot settle that inventory and send an empty object.
 
+Profile summaries, recommendation copy and both speculation tasks exclude
+user-rejected hypotheses before applying a positive-context window. A
+verdict-only rejection therefore changes the evaluation digest when the
+claim was visible. Removing an already excluded row does not trigger a
+second request. Historical cognition and settlement inputs still have
+access to the original verdicts.
+
 Portrait generation (`soul.profile_build`) reads the named
 `build_profile_rebuild_preference`, `build_profile_rebuild_awareness` and
 `build_profile_rebuild_insights` views. The latest 30 nonempty observations

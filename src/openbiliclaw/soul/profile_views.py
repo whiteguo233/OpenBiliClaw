@@ -31,6 +31,7 @@ them, and ``soul`` (this layer) must not import ``discovery``.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -392,6 +393,14 @@ def _chat_dict_list(value: object) -> list[dict[str, object]]:
     return [item for item in value if isinstance(item, dict)]
 
 
+def _rejected_insight(item: object) -> bool:
+    """A user rejection wins over confidence in views that omit verdicts."""
+    verdict = (
+        item.get("user_verdict") if isinstance(item, Mapping) else getattr(item, "user_verdict", "")
+    )
+    return str(verdict or "").strip().casefold() == "rejected"
+
+
 def chat_core_memory(core_memory: Mapping[str, object]) -> ChatCoreMemory:
     """Render the chat core-memory dict into stable + volatile prompt blocks.
 
@@ -410,7 +419,11 @@ def chat_core_memory(core_memory: Mapping[str, object]) -> ChatCoreMemory:
     soul = _chat_mapping(core_memory.get("soul_summary"))
     preference = _chat_mapping(core_memory.get("preference_summary"))
     recent_awareness = _chat_dict_list(core_memory.get("recent_awareness"))
-    active_insights = _chat_dict_list(core_memory.get("active_insights"))
+    active_insights = [
+        item
+        for item in _chat_dict_list(core_memory.get("active_insights"))
+        if not _rejected_insight(item)
+    ]
 
     top_interests = _chat_dict_list(preference.get("top_interests"))
     disliked_topics = _chat_str_list(preference.get("disliked_topics"))
@@ -751,6 +764,9 @@ def _observation_without_links(note: Mapping[str, object]) -> dict[str, object]:
 def structured_core_memory(core: Mapping[str, object]) -> dict[str, object]:
     """Project core memory for dialogue learning and posture gates without ledger links."""
     view = dict(core)
+    insights = core.get("active_insights")
+    if isinstance(insights, list):
+        view["active_insights"] = [item for item in insights if not _rejected_insight(item)]
     notes = core.get("recent_awareness")
     if isinstance(notes, list):
         view["recent_awareness"] = [
@@ -800,7 +816,7 @@ def build_profile_rebuild_insights(
     selected = []
     for item in reversed(insights):
         verdict = item.get("user_verdict")
-        if verdict == "rejected" or not str(item.get("hypothesis") or "").strip():
+        if _rejected_insight(item) or not str(item.get("hypothesis") or "").strip():
             continue
         is_judged = verdict == "confirmed" or item.get("validated") is True
         if recent < _REBUILD_RECENT_INSIGHTS or (is_judged and judged < _REBUILD_JUDGED_INSIGHTS):
@@ -831,8 +847,10 @@ def _summarize_recent_awareness(profile: SoulProfile) -> list[dict[str, str]]:
 
 def _summarize_active_insights(profile: SoulProfile) -> list[dict[str, object]]:
     insights: list[dict[str, object]] = []
-    # Chronological window: newest insights are at the tail.
-    for insight in profile.active_insights[-30:]:
+    # Filter before taking the chronological window. These prompts carry no
+    # verdict field, so a rejected item would read as a positive hypothesis.
+    active = [item for item in profile.active_insights if not _rejected_insight(item)]
+    for insight in active[-30:]:
         item: dict[str, object] = {
             "hypothesis": insight.hypothesis,
             "evidence": insight.evidence[:30],
@@ -1010,9 +1028,9 @@ def _compact_interest_domains(value: object) -> list[object]:
 def _compact_active_insights(value: object) -> list[object]:
     if not isinstance(value, list):
         return []
-    insights = list(value[-_CONTENT_PROMPT_RECENT_CAP:])
+    insights = [item for item in value if not _rejected_insight(item)]
     compacted: list[object] = []
-    for insight in insights:
+    for insight in insights[-_CONTENT_PROMPT_RECENT_CAP:]:
         if not isinstance(insight, dict):
             compacted.append(insight)
             continue
@@ -1112,7 +1130,7 @@ def build_director_profile_view(profile: SoulProfile, *, fast: bool = False) -> 
                 "user_verdict": insight.user_verdict,
             }
             for insight in profile.active_insights
-            if insight.user_verdict != "rejected"
+            if not _rejected_insight(insight)
         ][-(3 if fast else 6) :],
         "speculative_interests": _cap_profile_sequence(
             summary.get("speculative_interests", []), 3 if fast else 6
@@ -1183,7 +1201,7 @@ def _profile_catalog_records(
             continue
         if active_only and (
             _is_archived_state(record.get("state"))
-            or str(record.get("user_verdict", "")).casefold() == "rejected"
+            or _rejected_insight(record)
             or str(record.get("status", "")).casefold()
             in {"rejected", "deferred", "archived", "promoted"}
         ):
@@ -1984,14 +2002,19 @@ def speculation(profile: SoulProfile | OnionProfile) -> str:
     speculator (``soul/avoidance_speculator.py``) feed the profile to their LLM
     prompts as a natural-language ``## 段落`` block, not the structured dict the
     content pipeline consumes. This view collects that entry point into the
-    façade (Task 7 / plan Wave C2): it delegates to the profile's own
-    ``to_llm_context(include_portrait=False)`` renderer, so the output is
-    section-for-section identical to the prior in-line call — a pure move with
-    zero behaviour change. ``include_portrait=False`` keeps the free-form
+    façade (Task 7 / plan Wave C2). Exclude rejected claims before delegating
+    to the profile's ``to_llm_context(include_portrait=False)`` renderer.
+    ``include_portrait=False`` keeps the free-form
     ``personality_portrait`` narrative out (portrait boundary, spec invariant
     V2); the guard suite pins both the exclusion and the byte-determinism.
 
     Both call sites pass an ``OnionProfile``; the flat legacy ``SoulProfile``
     renderer is covered too so the fork stays guarded across profile shapes.
     """
+    active = [item for item in profile.active_insights if not _rejected_insight(item)]
+    if len(active) != len(profile.active_insights):
+        # Keep runtime-only attachments such as _active_speculations, while
+        # leaving the source profile and its verdict history intact.
+        profile = copy.copy(profile)
+        profile.active_insights = active
     return profile.to_llm_context(include_portrait=False)

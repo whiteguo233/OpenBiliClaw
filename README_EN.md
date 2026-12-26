@@ -449,7 +449,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
-│  Profile & chat: recent observations · user confirmations · eligible targets  │
+│  Profile & chat · eligible targets · rejected claims excluded from preferences│
 │  Copy · full text and distinct summaries → platform tone → ID matching        │
 │  Search & explore · query targets → validated terms → platform queues         │
 │  Chat · posts, captions & speech → citations & gaps; archives unverified      │

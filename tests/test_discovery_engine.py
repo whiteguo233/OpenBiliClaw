@@ -5369,6 +5369,34 @@ async def test_eval_cache_hits_for_equivalent_profile_objects() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rejected_insight_cannot_survive_an_evaluation_cache_hit() -> None:
+    llm = _RecordingBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, database=_StubNegativeExemplarsDatabase(rows=[])
+    )
+    profile = _build_profile()
+    hint = InsightHypothesis(hypothesis="错误偏好标记", confidence=0.9)
+    profile.active_insights = [hint]
+
+    async def evaluate() -> None:
+        await engine.evaluate_content_batch(
+            [DiscoveredContent(bvid="BVverdict", title="同一候选", source_strategy="search")],
+            profile,
+        )
+
+    await evaluate()
+    assert "错误偏好标记" in llm.user_inputs[0]
+    # Even a legacy verdict-only change must invalidate the old decision.
+    hint.user_verdict = "rejected"
+    await evaluate()
+    assert len(llm.user_inputs) == 2
+    assert "错误偏好标记" not in llm.user_inputs[1]
+    profile.active_insights = []
+    await evaluate()
+    assert len(llm.user_inputs) == 2
+
+
+@pytest.mark.asyncio
 async def test_eval_cache_survives_unrelated_event_id_change() -> None:
     """A non-negative event should not invalidate exact eval results.
 
