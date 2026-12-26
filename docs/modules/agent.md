@@ -333,7 +333,7 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 | `get_config` | read | 配置只读，api_key/cookie/token/password 等键递归打码 |
 | `list_sources` | read | 订阅源列表，含 ID、查询词/URL，支持区分同名订阅后精确开关 |
 | `write_memory` | soft_write | 写记忆到各层 `agent_notes` 命名空间（event/preference/awareness/insight），更正现有项必须提供匹配的 expected_value，不覆盖引擎字段，soul 层禁写 |
-| `submit_feedback` | soft_write | 推荐反馈（like/dislike/dismiss/comment），复用 `POST /api/feedback` 同款 durable 事件流入（event_ingress 幂等 + 推荐行投影 + 轻量认知钩子） |
+| `submit_feedback` | soft_write | 提交推荐反馈（like/dislike/dismiss/comment）。同一请求可补写中断的卡片反馈，按原事件校验载荷，保留较新决定，不重复触发即时认知。 |
 | `save_item` | soft_write | 本地收藏/稍后再看（`SavedSyncService.save_local(auto_sync=False)`，不同步平台账号） |
 | `probe_web_source` | read | 只读探测公开 URL；可用 strategy 筛选方案，返回一个候选、可选策略、最多两个样例与完整 `create_source_arguments`，结果控制在默认 4000 字符内 |
 | `create_source` | hard_write | 创建订阅源；`source_type="web"` 使用共享 typed compiler 校验扁平参数；确认卡批准后才保存，重复相同 recipe 返回已有来源且不重新启用已停用项 |

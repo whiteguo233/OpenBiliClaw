@@ -3663,6 +3663,7 @@ def test_feedback_command_updates_recommendation_and_records_event(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             self.calls.append((recommendation_id, feedback_type, note))
 
@@ -3738,6 +3739,7 @@ def test_feedback_command_trims_and_reuses_explicit_request_id(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             return None
 
@@ -3842,6 +3844,7 @@ def test_feedback_command_supports_comment_with_note(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             self.calls.append((recommendation_id, feedback_type, note))
 
@@ -3922,6 +3925,7 @@ def test_feedback_command_triggers_profile_refresh_check(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             return None
 
@@ -4010,6 +4014,7 @@ def test_feedback_command_keeps_durable_success_when_owner_is_deferred(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             projected.append((recommendation_id, feedback_type, note))
 

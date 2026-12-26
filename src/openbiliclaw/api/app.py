@@ -16501,6 +16501,7 @@ def create_app(
             stored_recommendation_id,
             feedback_type=stored_feedback_type,
             feedback_note=stored_note,
+            event_id=item_receipt.event_id,
         )
         from openbiliclaw.api.director import project_feedback
         from openbiliclaw.recommendation.director.store import StoreConflict

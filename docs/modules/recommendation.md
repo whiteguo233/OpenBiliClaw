@@ -177,6 +177,8 @@ cover bonus 仍由前者单独控制。
 
 ### RecommendationEngine
 
+`record_feedback(..., event_id=...)` 可接收已写入的反馈事件 ID。CLI 传入该 ID，供存储层区分重试和用户后续选择。直接调用者仍可省略。
+
 ```python
 from openbiliclaw.recommendation.engine import RecommendationEngine
 

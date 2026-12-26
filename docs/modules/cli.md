@@ -1337,10 +1337,7 @@ $ openbiliclaw feedback 7 comment --note "方向对，但我想看更深一点�
 
 `--request-id` 会 trim，最长 400 字符。省略或只传空白时命令生成 UUID hex，并在「反馈详情」打印出来；如果终端在 durable commit 后丢失响应、或要在另一次命令中重试，必须把第一次输出的 ID 传回 `--request-id`。同一次进程内盲目再生成新 ID 会被视为新的反馈动作。显式 ID 超过 400 字符会在构造 runtime/写库前退出。
 
-每次反馈执行以下两个写入操作：
-
-- 更新 `recommendations` 表中的 `feedback_type` / `feedback_note` / `feedback_at`
-- 写入一条 `event_type="feedback"` 的事件，供后续记忆系统使用
+命令先写入反馈事件，再使用该事件 ID 更新卡片和内容缓存。重试保留原反馈时间，较早的请求不会把后来提交的选择改回去。
 
 durable event 的首写与 recommendation 投影是命令成功边界；后续即时认知记录、owner drain 或摘要刷新属于可恢复的 follow-up。它们暂时失败时命令仍以退出码 `0` 返回，并明确提示「反馈已记录，画像处理稍后重试」，不会把已经提交的反馈误报为失败。相同 request identity 的重试读取首写 payload；若身份已被不同反馈占用则报冲突，不覆盖原记录。CLI 的 producer namespace 会把该 ID 持久化为 `cli:<request-id>`，用户仍只传/保存未加前缀的输出值。
 

@@ -127,7 +127,7 @@ skills = build_openclaw_skills(adapter)
 - `reshuffle(...)` / `append_recommendations(...)`：对应当前 UI 的换一批和追加分页能力
 - `restore_recommendations(stream_ref="openclaw", batch_ref="", source_platform="")`：导演开启时只恢复已提交整屏，不重新选择候选。
 - `present_recommendations(batch_ref, ack_id, item_keys)`：宿主确认真实可见子集，稳定 `ack_id` 保证重试不重复曝光。工具返回或 Agent 读取内容不构成曝光证据。
-- `submit_feedback(request)`：trim 后非空、最长 400 字符的 `request_id` 必填，并在 `openclaw` producer namespace 内唯一；adapter 不生成默认值。durable event 首写与 recommendation 投影提交后 operation 即成功，后续认知记录、内容反馈 owner drain 和摘要刷新只决定 `processing=completed/queued`，失败不会撤销或误报已经提交的反馈。相同 ID 携带不同 recommendation/type/note 会返回 validation conflict，绝不覆盖第一份 payload。
+- `submit_feedback(request)`：trim 后非空、最长 400 字符的 `request_id` 必填，并在 `openclaw` producer namespace 内唯一；adapter 不生成默认值。durable event 首写与 recommendation 投影提交后 operation 即成功，后续认知记录、内容反馈 owner drain 和摘要刷新只决定 `processing=completed/queued`，失败不会撤销或误报已经提交的反馈。相同 ID 携带不同 recommendation/type/note 会返回 validation conflict，绝不覆盖第一份 payload。同一请求重发时，适配器按原事件 ID 修复未完成的卡片写入。已经记录的后续选择优先，反馈时间取自事件。
 - `get_delight()` / `respond_delight(request)`：支持 `view/like/dislike/dismiss/chat`；like/dislike/dismiss 要求稳定 `request_id`
 - `get_runtime_status()`
 - `get_activity_feed()` / `get_platform_availability()`：复用当前 API 的活动流和平台库存快照

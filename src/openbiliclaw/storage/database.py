@@ -13427,8 +13427,12 @@ class Database:
         *,
         feedback_type: str,
         feedback_note: str = "",
+        event_id: int | None = None,
     ) -> None:
-        """Update the current feedback state of a recommendation."""
+        """Apply durable feedback in event order, or accept a direct legacy write."""
+        if event_id is not None:
+            self._project_feedback_event(recommendation_id, event_id, feedback_type, feedback_note)
+            return
         self._execute_write(
             """
             UPDATE recommendations
@@ -13454,6 +13458,69 @@ class Database:
             """,
             (feedback_type, recommendation_id),
         )
+
+    def _project_feedback_event(
+        self, recommendation_id: int, event_id: int, kind: str, note: str
+    ) -> None:
+        """Repair a committed event without letting a delayed retry win over newer feedback."""
+        with self.write_tx() as conn:
+            event = conn.execute(
+                """
+                SELECT e.created_at, r.bvid
+                FROM events e JOIN recommendations r ON r.id = ?
+                WHERE e.id = ? AND e.event_type = 'feedback' AND json_valid(e.metadata)
+                  AND json_extract(e.metadata, '$.recommendation_id') = r.id
+                  AND json_extract(e.metadata, '$.feedback_type') = ?
+                  AND COALESCE(json_extract(e.metadata, '$.feedback_note'), '') = ?
+                """,
+                (recommendation_id, event_id, kind, note),
+            ).fetchone()
+            if event is None:
+                raise ValueError("Mismatched recommendation feedback event")
+
+            # Resolve both scopes under the same writer lock. The cache is
+            # shared across cards, whereas each recommendation owns its note.
+            # idx_events_type_id bounds the scan to feedback after this event.
+            newer = conn.execute(
+                """
+                WITH later AS (
+                    SELECT CASE WHEN json_valid(metadata) THEN metadata END AS meta
+                    FROM events WHERE event_type = 'feedback' AND id > ?
+                )
+                SELECT count(*) AS for_content, max(r.id = ?) AS for_card
+                FROM later CROSS JOIN recommendations r
+                WHERE r.id = json_extract(meta, '$.recommendation_id') AND r.bvid = ?
+                  AND json_extract(meta, '$.feedback_type')
+                      IN ('like', 'dislike', 'comment', 'dismiss', 'skip', 'explicit_request')
+                  AND (
+                      json_extract(meta, '$.event_namespace') = 'recommendation'
+                      OR (json_extract(meta, '$.event_namespace') IS NULL AND (
+                          json_extract(meta, '$.bvid') = r.bvid
+                          OR json_extract(meta, '$.batch_ref') IS NOT NULL
+                      ))
+                  )
+                """,
+                (event_id, recommendation_id, event["bvid"]),
+            ).fetchone()
+            if newer["for_card"]:
+                return
+            conn.execute(
+                """
+                UPDATE recommendations
+                SET feedback = ?, feedback_type = ?, feedback_note = ?, feedback_at = ?
+                WHERE id = ?
+                """,
+                (kind, kind, note, event["created_at"], recommendation_id),
+            )
+            if not newer["for_content"]:
+                conn.execute(
+                    """
+                    UPDATE content_cache
+                    SET pool_status = 'feedbacked', feedback_type = ?, feedback_at = ?
+                    WHERE bvid = ?
+                    """,
+                    (kind, event["created_at"], event["bvid"]),
+                )
 
     def mark_recommendations_presented(self, recommendation_ids: list[int]) -> None:
         """Mark recommendations as presented and set their presented timestamp."""

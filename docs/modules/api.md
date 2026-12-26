@@ -633,7 +633,7 @@ cursor 是版本化、base64url 编码的 opaque token，调用方不得解析�
 | 入口 | 必填字段 | 重试规则 |
 |---|---|---|
 | `POST /api/events` | 批次中每个 event 的 `event_id` | 同一个具体动作的网络重试必须复用；两个外观相同但实际独立的动作必须使用不同 ID。 |
-| `POST /api/feedback` | `request_id` | 同一 recommendation/type/note 重试复用；同 ID 改 payload 返回 409。 |
+| `POST /api/feedback` | `request_id` | 相同推荐、动作和备注重试复用原回执。改动载荷返回 409。迟到的重试不能撤销较新的选择。 |
 | `POST /api/recommendation-click` | `request_id` | 同一 concrete click 重试复用；稳定身份优先使用 recommendation/content ID，不把会轮换的签名 URL 或重渲染标题纳入 identity。 |
 
 ID 字段是严格 JSON string，不接受数字、布尔或其它类型的自动转换。
@@ -645,6 +645,8 @@ ID 字段是严格 JSON string，不接受数字、布尔或其它类型的自�
 `POST /api/events` 的 `source_platform` 是兼容可选字段；新插件事件会发送规范平台名，内容 ID 继续从统一的 `content_id` / `bvid` / `note_id` / `tweet_id` / `question_id` 等稳定字段注册表承接。服务端统一按“显式来源 → metadata 来源 → 规范 URL → B 站兼容默认”解析，并将结果提升到事件顶层 `source_platform`，同时保留 metadata 镜像；`source_confidence` 分别为 `exact`、`inferred` 或 `legacy_unknown`。因此旧 payload 省略来源但带有 X / YouTube 等规范 URL 时不会误归 B 站；只有没有更强证据时才使用 `legacy_unknown`。来源统计的兼容读取优先使用事件顶层字段，只有旧行顶层为空时才回退 metadata。旧数据库在首次补列时做一次保守回填；没有足够证据的历史行保持未知，不会根据标题或任务名猜测。
 
 `POST /api/feedback` 的成功边界是 **event-first 的两次 commit**，不是跨表原子事务：先由 `EventIngressService` 把带 `request_id` 幂等键的 `feedback` event 提交到 durable ledger，再单独调用 `update_recommendation_feedback()` 提交 recommendation 展示投影。若进程或数据库故障发生在 event commit → recommendation projection 之间，本次请求会失败；客户端用同一 `request_id` 重试时，event ingress 返回 duplicate receipt，API 校验 durable row 中的 recommendation/type/note 与请求一致后重新执行投影，从而修复间隙。相同 `request_id` 携带不同反馈返回 409，不能驱动投影。之后只唤醒 event scheduler 并立即返回；HTTP 不获取 pipeline lock，也不等待 LLM。
+
+重复请求返回原反馈的事件 ID 和 `duplicate=true`。该回执确认原操作已接收。用户之后改变选择时，卡片保留新选择。若最新事件在落库后、写入卡片前中断，可重发该事件的请求 ID 修复，沿用事件原始时间。
 
 当 `scheduler.unified_interest_line=true`（默认）时，`events` 表是 durable ingress queue：app-owned `EventProcessingScheduler` 先由 generic `profile_events` consumer 领取显式归其所有的普通行为/推荐点击，再由 `content_feedback` consumer 领取 `like/dislike/comment/dismiss` 内容反馈；二者都以 event row ID 派生稳定 signal ID，通过 `checkpointed_enqueue_batch()` 把 buffer 与各自 cursor 原子发布到同一份 `pipeline_state.json`，随后 owner 调用 `tick_if_buffered()`。只有独立周期画像维护调用 `tick()`。首次 app startup 只同步发布 owner cutover fence 并 admission 一个由 scheduler 持有的 recovery task，lifespan 不 await event scan、buffer consume 或 LLM，因而 provider 401、慢响应或永不返回都不能阻止 HTTP listener/health 就绪；scheduler 在 shutdown 负责取消并 gather 该任务。配置热重载仍先 pause+drain，再同步 recover 遗留 event，最后恢复新 runtime 后台任务，保持旧 owner 到新 owner 的顺序屏障。两条生命周期都覆盖 HTTP commit→wake、event scan→checkpoint 或 checkpoint→consume 的崩溃窗口。旧名 `FeedbackBatchScheduler` 仅为兼容 alias。
 

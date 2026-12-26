@@ -1197,6 +1197,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.calls.append(f"update:{recommendation_id}:{feedback_type}:{feedback_note}")
 
@@ -1319,6 +1320,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.updated.append((recommendation_id, feedback_type, feedback_note))
 
@@ -1418,6 +1420,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 pass
 
@@ -1593,6 +1596,7 @@ class TestBackendAPI:
             *,
             feedback_type: str,
             feedback_note: str = "",
+            event_id: int | None = None,
         ) -> None:
             nonlocal attempts
             attempts += 1
@@ -1602,6 +1606,7 @@ class TestBackendAPI:
                 current_recommendation_id,
                 feedback_type=feedback_type,
                 feedback_note=feedback_note,
+                event_id=event_id,
             )
 
         monkeypatch.setattr(
@@ -8080,6 +8085,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.updated.append((recommendation_id, feedback_type, feedback_note))
 
@@ -8137,6 +8143,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 self.updated.append((recommendation_id, feedback_type, feedback_note))
 
@@ -8194,6 +8201,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8243,6 +8251,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8297,6 +8306,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8530,6 +8540,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -8594,6 +8605,7 @@ class TestBackendAPI:
                 *,
                 feedback_type: str,
                 feedback_note: str = "",
+                event_id: int | None = None,
             ) -> None:
                 return None
 
@@ -22568,6 +22580,7 @@ class TestUnifiedInterestLineFeedbackIngestion:
             *,
             feedback_type: str,
             feedback_note: str = "",
+            event_id: int | None = None,
         ) -> None:
             return None
 
