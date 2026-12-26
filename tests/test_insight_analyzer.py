@@ -113,6 +113,29 @@ def test_explicit_empty_insight_array_means_no_new_hypotheses(raw: str) -> None:
 @pytest.mark.parametrize(
     "raw",
     [
+        '{"hypotheses":[]}',
+        '{"result":{"items":[]}}',
+        '{"data":{"insights":[],"reason":"本批无更新"}}',
+        '{"hypotheses":[],"evidence":[{"observation":"还在输出"}]}',
+    ],
+)
+def test_empty_insight_decision_requires_complete_wrapper(
+    raw: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    caplog.set_level(logging.CRITICAL)
+    analyzer = InsightAnalyzer(FakeStructuredService(""))
+    for i in range(1, len(raw)):
+        with pytest.raises(InsightGenerationError):
+            analyzer._parse_response(raw[:i])
+    assert analyzer._parse_response(raw) == []
+    assert analyzer._parse_response("```json\n" + raw + "\n```") == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
         "  ",
         "[",
         "[null]",
@@ -499,6 +522,49 @@ async def test_new_insights_require_some_text_evidence_without_losing_valid_sibl
     assert [(row.hypothesis, row.evidence) for row in result] == [
         ("在练习冲洗底片", ["两次收藏暗房流程"])
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_new_insights_keep_behavior_without_recycling_profile_labels(nested: bool) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
+
+    raw = json.dumps(
+        {
+            "hypotheses": [
+                {"hypothesis": "爱尝鲜", "evidence": ["ENTP认知风格善于联想"]},
+                {
+                    "hypothesis": "正在学版画",
+                    "evidence": ["intp 型", "收藏版画入门", " 收藏版画入门 ", "回看 PRINTPRO 教程"],
+                },
+            ]
+        }
+    )
+    service = FakeStructuredService(raw)
+    profile = {"mbti": {"type": "INTP"}}
+    insights = await InsightAnalyzer(service).analyze(
+        awareness_notes=[AwarenessNote(observation="收藏版画入门，回看 PRINTPRO 教程")],
+        preference={},
+        soul_profile={"core": profile} if nested else profile,
+    )
+    assert [(row.hypothesis, row.evidence) for row in insights] == [
+        ("正在学版画", ["收藏版画入门", "回看 PRINTPRO 教程"])
+    ]
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_label_only_insight_must_not_advance_the_batch() -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    service = FakeStructuredService('[{"hypothesis":"爱深度思考","evidence":["INTP类型"]}]')
+    with pytest.raises(InsightGenerationError):
+        await InsightAnalyzer(service).analyze(
+            awareness_notes=[AwarenessNote(observation="看了一个展览")],
+            preference={},
+            soul_profile={},
+        )
+    assert len(service.calls) == 1
 
 
 @pytest.mark.asyncio

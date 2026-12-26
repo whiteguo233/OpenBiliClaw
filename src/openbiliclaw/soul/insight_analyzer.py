@@ -12,7 +12,7 @@ from typing import Protocol
 from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLMResponse
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
-    extract_llm_json_groups,
+    extract_llm_json_groups_with_stats,
     extract_llm_json_list,
     finite_model_number,
     format_parse_failure,
@@ -25,6 +25,7 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
 
 from .profile import AwarenessNote, InsightHypothesis
+from .provenance_repair import is_mbti_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +108,11 @@ class InsightAnalyzer:
         except (LLMProviderError, LLMServiceError) as exc:
             raise InsightGenerationError(str(exc)) from exc
         payload = self._parse_response(response.content)
+        core = soul_profile.get("core")
+        mbti = core.get("mbti") if isinstance(core, dict) else soul_profile.get("mbti")
+        label = model_text(mbti.get("type")) if isinstance(mbti, dict) else ""
         hypotheses = [
-            self._build_hypothesis(item)
+            self._build_hypothesis(item, mbti_type=label)
             for item in payload
             if isinstance(item, dict) and model_text(item.get("hypothesis"))
         ]
@@ -289,13 +293,13 @@ class InsightAnalyzer:
 
         # An explicit [] consumes the note batch. Repairing a truncated root
         # here would silently advance the durable cursor or invent a claim.
-        empty = extract_llm_json_groups(
+        empty = extract_llm_json_groups_with_stats(
             content,
             group_keys=_INSIGHT_ARRAY_KEYS,
             root_list_key="hypotheses",
             item_predicate=lambda obj: [obj[k] for k in _INSIGHT_ARRAY_KEYS if k in obj] == [[]],
         )
-        if empty is not None:
+        if empty.payload is not None and not empty.salvaged:
             return []
         exc = ValueError("no complete hypotheses or explicit empty array")
         logger.error("%s", format_parse_failure(content, exc, label="insight generation"))
@@ -304,11 +308,12 @@ class InsightAnalyzer:
         )
 
     @staticmethod
-    def _build_hypothesis(raw_item: dict[str, object]) -> InsightHypothesis:
+    def _build_hypothesis(raw_item: dict[str, object], *, mbti_type: str = "") -> InsightHypothesis:
         today = datetime.now().date().isoformat()
+        evidence = dict.fromkeys(model_text_items(raw_item.get("evidence")))
         return InsightHypothesis(
             hypothesis=model_text(raw_item.get("hypothesis")),
-            evidence=model_text_items(raw_item.get("evidence")),
+            evidence=[line for line in evidence if not is_mbti_evidence(line, mbti_type)],
             confidence=InsightAnalyzer._clamp_confidence(raw_item.get("confidence")),
             validated=False,
             created_at=today,
