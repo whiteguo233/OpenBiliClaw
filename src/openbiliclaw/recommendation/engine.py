@@ -298,48 +298,72 @@ def _recommendation_profile_summary(
     )
 
 
-def _content_result_keys(content: DiscoveredContent) -> set[str]:
-    """Stable keys that may identify a content item in batched LLM results."""
-    return {
-        key
-        for key in {
-            str(getattr(content, "bvid", "") or "").strip(),
-            str(getattr(content, "content_id", "") or "").strip(),
-        }
-        if key
+def _expression_content_summary(item: DiscoveredContent, *, batched: bool) -> dict[str, object]:
+    """Keep each fact once, including full text and the original evaluation clock."""
+    description = item.description or ""
+    if batched:
+        description = description[:400]
+    # Several sources derive the teaser from the post itself. Only elide
+    # exact prefixes, never normalize or shorten the primary evidence.
+    if item.body_text and item.body_text.startswith(description):
+        description = ""
+    fields: dict[str, object] = {
+        "title": item.title,
+        "up_name": item.up_name or item.author_name,
+        "description": description,
+        "published_at": item.published_at,
+        "published_label": item.published_label,
+        "evaluated_at": item.temporal_evaluated_at,
+        "source_strategy": item.source_strategy,
+        "style_key": normalize_style_key(item.style_key),
+        "topic_group": item.topic_group,
+        "relevance_score": item.relevance_score,
+        "content_type": item.content_type,
+        "body_text": item.body_text,
     }
+    if batched:
+        fields["bvid"] = item.bvid
+        if item.content_id != item.bvid:
+            fields["content_id"] = item.content_id
+    return {key: value for key, value in fields.items() if value != "" and value is not None}
 
 
-def _batch_results_by_content_key(
+def _batch_results_by_index(
     payload: list[dict[str, Any]],
     batch: list[DiscoveredContent],
-) -> dict[str, dict[str, Any]] | None:
-    """Return payload entries keyed by content ID when the LLM supplied IDs.
+) -> dict[int, dict[str, Any]] | None:
+    """Bind results to unique input rows, or return None for an entirely unkeyed reply.
 
-    ``None`` means no usable IDs were present, so callers may fall back to
-    legacy index matching only when the response length is complete.
+    Platform-local IDs can collide. All supplied identifiers must agree on
+    exactly one row. Repeating that row via another alias is also a duplicate.
     """
-    valid_keys: set[str] = set()
-    for content in batch:
-        valid_keys.update(_content_result_keys(content))
+    owners: dict[str, set[int]] = defaultdict(set)
+    for index, content in enumerate(batch):
+        for value in (content.bvid, content.content_id):
+            if key := str(value or "").strip():
+                owners[key].add(index)
 
-    matched: dict[str, dict[str, Any]] = {}
-    duplicated_keys: set[str] = set()
+    matched: dict[int, dict[str, Any]] = {}
+    seen: set[int] = set()
     saw_identifier = False
     for item in payload:
-        raw_key = str(item.get("bvid") or item.get("content_id") or "").strip()
-        if not raw_key:
+        keys = {
+            str(item[field]).strip()
+            for field in ("bvid", "content_id")
+            if item.get(field) is not None and str(item[field]).strip()
+        }
+        if not keys:
             continue
         saw_identifier = True
-        if raw_key not in valid_keys:
+        candidates = set.intersection(*(owners.get(key, set()) for key in keys))
+        if len(candidates) != 1:
             continue
-        if raw_key in duplicated_keys:
+        index = candidates.pop()
+        if index in seen:
+            matched.pop(index, None)
             continue
-        if raw_key in matched:
-            matched.pop(raw_key, None)
-            duplicated_keys.add(raw_key)
-            continue
-        matched[raw_key] = item
+        seen.add(index)
+        matched[index] = item
 
     return matched if saw_identifier else None
 
@@ -606,7 +630,8 @@ class RecommendationEngine:
         """Render cached profile prompt layers for one recommendation task."""
 
         return self._profile_prompt_caches[cache_key].render_json_layers(
-            profile_prompt_layers(profile_summary)
+            profile_prompt_layers(profile_summary),
+            compact=cache_key in {"batch_expression", "expression"},
         )
 
     def _xhs_self_nickname(self) -> str:
@@ -2352,8 +2377,8 @@ class RecommendationEngine:
                 len(batch),
             )
 
-        payload_by_id = _batch_results_by_content_key(payload, batch)
-        if payload_by_id is None and len(payload) != len(batch):
+        keyed_results = _batch_results_by_index(payload, batch)
+        if keyed_results is None and len(payload) != len(batch):
             logger.warning(
                 "Classification batch result count mismatch without IDs; marking %d items failed",
                 len(batch),
@@ -2364,17 +2389,7 @@ class RecommendationEngine:
             return
 
         for i, content in enumerate(batch):
-            if payload_by_id is None:
-                result = payload[i] if i < len(payload) else None
-            else:
-                result = next(
-                    (
-                        payload_by_id[key]
-                        for key in _content_result_keys(content)
-                        if key in payload_by_id
-                    ),
-                    None,
-                )
+            result = payload[i] if keyed_results is None else keyed_results.get(i)
             if not isinstance(result, dict):
                 # Mark as attempted so get_pool_candidates_needing_evaluation
                 # won't retry this item forever.  A score of 0.01 signals
@@ -4207,36 +4222,19 @@ class RecommendationEngine:
             },
             recent_feedback=[],
         )
-        content_items: list[dict[str, object]] = [
-            {
-                "bvid": item.bvid,
-                "content_id": item.content_id or item.bvid,
-                "title": item.title,
-                "up_name": item.up_name,
-                "description": (item.description or "")[:400],
-                # Temporal grounding for copy writing. ``evaluated_at`` is the
-                # exact clock from when this row was evaluated (never the copy
-                # generation time), so a freshly generated reason cannot call
-                # old content "latest" from model-knowledge guesses.
-                "published_at": item.published_at,
-                "published_label": item.published_label,
-                "evaluated_at": item.temporal_evaluated_at,
-                "source_strategy": item.source_strategy,
-                "style_key": normalize_style_key(item.style_key),
-                "topic_group": item.topic_group,
-                "relevance_score": item.relevance_score,
-                "content_type": item.content_type,
-                "body_text": item.body_text,
-            }
-            for item in batch
-        ]
+        platforms = {item.source_platform or "bilibili" for item in batch}
+        platform = next(iter(platforms), "bilibili") if len(platforms) <= 1 else "mixed"
+        content_items = [_expression_content_summary(item, batched=True) for item in batch]
+        if len(platforms) > 1:
+            for fields, item in zip(content_items, batch, strict=True):
+                fields["source_platform"] = item.source_platform or "bilibili"
         profile_summary = _recommendation_profile_summary(profile)
         messages = build_batch_expression_prompt(
             profile_summary=profile_summary,
             profile_blocks=self._profile_blocks(profile_summary, cache_key="batch_expression"),
             content_items=content_items,
             tone_profile=tone_profile,
-            source_platform=batch[0].source_platform if batch else "bilibili",
+            source_platform=platform,
             reply_style=self._reply_style,
             output_language=self._output_language,
         )
@@ -4273,19 +4271,10 @@ class RecommendationEngine:
         if payload is None:
             raise ExpressionBatchMalformed(tuple(batch))
 
-        payload_by_id = _batch_results_by_content_key(payload, batch)
-        if payload_by_id is None and len(batch) > 1:
-            # The prompt requires every entry to echo back its bvid /
-            # content_id (rule 2) and preserve input order (rule 1). When a
-            # *multi-item* response carries no identifiers we cannot verify
-            # alignment: a reordered or repeated array silently attaches each
-            # video the wrong (or an identical) reason. Weak local models
-            # (e.g. qwen:7b under a truncated context window) hit this
-            # constantly, surfacing to users as "every recommendation reason
-            # is the same and doesn't match the video". Regenerate per item
-            # instead — each single call carries exactly one content item and
-            # cannot be misaligned. (A 1-item batch has no ordering ambiguity,
-            # so positional matching below stays safe for it.)
+        keyed_results = _batch_results_by_index(payload, batch)
+        if keyed_results is None and (len(batch) != 1 or len(payload) != 1):
+            # Without IDs only one input and one response are unambiguous.
+            # Preserve the existing bounded split and pending-copy policy.
             raise ExpressionBatchMalformed(tuple(batch))
 
         # Gather candidates first (keyed match, or positional for a lone item
@@ -4296,17 +4285,7 @@ class RecommendationEngine:
         # un-copied items until a healthier regeneration fills them.
         gathered: list[tuple[DiscoveredContent, str, str]] = []
         for i, item in enumerate(batch):
-            if payload_by_id is None:
-                result = payload[i] if i < len(payload) else None
-            else:
-                result = next(
-                    (
-                        payload_by_id[key]
-                        for key in _content_result_keys(item)
-                        if key in payload_by_id
-                    ),
-                    None,
-                )
+            result = payload[i] if keyed_results is None else keyed_results.get(i)
             if not isinstance(result, dict):
                 continue
             validated = _validated_expression_fields(result, content_key=item.bvid)
@@ -4610,24 +4589,7 @@ class RecommendationEngine:
         messages = build_recommendation_expression_prompt(
             profile_summary=profile_summary,
             profile_blocks=self._profile_blocks(profile_summary, cache_key="expression"),
-            content_summary={
-                "title": content.title,
-                "up_name": content.up_name,
-                "description": content.description,
-                # Temporal grounding for copy writing. ``evaluated_at`` is the
-                # exact clock from when this row was evaluated (never the copy
-                # generation time), so a freshly generated reason cannot call
-                # old content "latest" from model-knowledge guesses.
-                "published_at": content.published_at,
-                "published_label": content.published_label,
-                "evaluated_at": content.temporal_evaluated_at,
-                "source_strategy": content.source_strategy,
-                "style_key": normalize_style_key(content.style_key),
-                "topic_group": content.topic_group,
-                "relevance_score": content.relevance_score,
-                "content_type": content.content_type,
-                "body_text": content.body_text,
-            },
+            content_summary=_expression_content_summary(content, batched=False),
             tone_profile=tone_profile,
             source_platform=content.source_platform or "bilibili",
             reply_style=self._reply_style,

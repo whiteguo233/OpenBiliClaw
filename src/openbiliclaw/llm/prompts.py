@@ -104,6 +104,8 @@ def _tone_context_line(source_platform_mix: dict[str, float] | None) -> str:
         return "请保持“老B友”基调：懂 B 站语境，像熟人聊天，不像客服。"
     if len(source_platform_mix) == 1:
         platform = next(iter(source_platform_mix))
+        if platform == "mixed":
+            return "请像朋友聊天，按每条内容的 source_platform 使用对应语境，不跨平台套用黑话。"
         friend = _platform_friend_label(platform)
         display = _platform_display_name(platform)
         return f"请保持“{friend}”基调：懂 {display} 语境，像熟人聊天，不像客服。"
@@ -2310,13 +2312,13 @@ _RECOMMENDATION_EXPRESSION_SYSTEM_PROMPT = """
 <task>
 你要像一个真正懂这个人的朋友一样,给出一段推荐这条候选内容的话。下面 user 消息会给出
 <source_platform>(平台,决定友谊基调)、<tone_profile>(语气参数)、
-<profile_summary>(画像)、<content_summary>(候选)。
+<profile_summary> 或分层的 <profile_*> (画像)、<content_summary>(候选)。
 </task>
 
 <rules>
 1. 输出必须是严格 JSON,不要附带解释。
-2. expression 必须是 50 到 150 字的口语表达,像朋友私聊,不像算法推荐;'
-    '具体语言由 user 消息末尾的 <output_language> 决定。
+2. expression 必须是 50 到 150 字的口语表达,像朋友私聊,不像算法推荐。
+   具体语言由 user 消息末尾的 <output_language> 决定。
    如果 source_platform 是 bilibili,可以用"老 B 友"基调和 B 站语境;
    xiaohongshu 用更生活化的姐妹/朋友语气;其他平台保持中性朋友感。
 3. expression 要解释"为什么这条内容会对上这个人的胃口",必须引用至少一个具体内容细节
@@ -2352,8 +2354,7 @@ _RECOMMENDATION_EXPRESSION_SYSTEM_PROMPT = """
 
 <output_schema>
 {
-  "expression": "标题里提到用液压机压日用品。要是想换个角度看看材料受力，"
-    "可以从这个主题入手。",
+  "expression": "标题里提到用液压机压日用品。要是想换个角度看看材料受力，可以从这个主题入手。",
   "topic_label": "藏在整活视频里的材料力学"
 }
 </output_schema>
@@ -2414,14 +2415,15 @@ _BATCH_EXPRESSION_SYSTEM_PROMPT = (
     "<task>\n"
     "你要像一个真正懂这个人的朋友一样,为多条候选内容各写一段推荐话。"
     "下面 user 消息会给出 <source_platform>(平台)、<tone_profile>(语气)、"
-    "<profile_summary>(画像)、<content_batch>(本批候选)。\n"
+    "<profile_summary> 或分层的 <profile_*> (画像)、<content_batch>(本批候选)。\n"
     "</task>\n\n"
     "<rules>\n"
     "1. 输出必须是严格 JSON 数组,数组长度与输入内容数量一致,顺序一一对应。\n"
-    "2. 每项必须原样带回输入里的 bvid 或 content_id,并包含 "
+    "2. 每项必须原样带回输入里的 bvid (缺失时用 content_id),并包含 "
     "expression(50-150 字的口语表达,语言见 user 消息末尾的 <output_language>)"
     " 和 topic_label(个性化主题标签)。\n"
-    "3. expression 像朋友私聊。bilibili 用'老 B 友'语境,xiaohongshu 用更生活化的姐妹/朋友语气,"
+    "3. expression 像朋友私聊。平台为 mixed 时按每条的 source_platform 选语气。"
+    "bilibili 用'老 B 友'语境,xiaohongshu 用更生活化的姐妹/朋友语气,"
     "其他平台保持中性朋友感。必须引用至少一个具体内容细节(标题关键词、作者特点、独特切入角度),"
     "不要说空话。content_type 为 tweet / thread 的纯文本条目,以 body_text 字段为内容主体来引用。\n"
     "4. 避免:算法套话、信息密度、高质量、深度好文、值得一看、强烈推荐。\n"
@@ -2472,7 +2474,8 @@ def build_batch_expression_prompt(
     Temporal grounding: each item should carry its own ``published_at`` /
     ``published_label`` plus ``evaluated_at`` (the exact clock from that
     item's evaluation), because rows in one expression batch may have been
-    classified at different times.
+    classified at different times. Pass ``source_platform="mixed"`` with
+    per-item platform labels for batches spanning several platforms.
     """
     user_blocks = [
         *_profile_prompt_blocks(profile_summary, profile_blocks),

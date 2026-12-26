@@ -122,6 +122,9 @@ byte-identical across calls**. So:
    never be reserialized ad hoc at the prompt call site. Dialogue learning
    also uses canonical compact JSON for `<active_list>` when it contains
    insight references. Keep each hash, hypothesis, and array order intact.
+   For single and batch recommendation copy, render the existing profile
+   layers with `PromptLayerRenderCache.render_json_layers(..., compact=True)`.
+   The evaluation prompts keep their own serialization contracts.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a

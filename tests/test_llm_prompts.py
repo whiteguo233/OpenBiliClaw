@@ -217,6 +217,14 @@ def test_build_recommendation_expression_prompt_mentions_old_friend_tone() -> No
     assert "不像算法推荐" in messages[0]["content"]
 
 
+def test_recommendation_expression_example_is_valid_json() -> None:
+    system = build_recommendation_expression_prompt(
+        profile_summary={}, content_summary={"title": "镜头"}, tone_profile=None
+    )[0]["content"]
+    example = json.loads(system.split("<output_schema>")[1].split("</output_schema>")[0])
+    assert set(example) == {"expression", "topic_label"}
+
+
 def test_recommendation_expression_prompt_defaults_to_warm_direct_tone() -> None:
     messages = build_recommendation_expression_prompt(
         profile_summary={"personality_portrait": "尚未建立完整画像"},

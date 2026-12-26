@@ -450,6 +450,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
 │  Profile & chat: recent observations · user confirmations · eligible targets  │
+│  Copy · full text and distinct summaries → platform tone → ID matching        │
 │  Chat · posts, captions & speech → citations & gaps; archives unverified      │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │

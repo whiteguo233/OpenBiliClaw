@@ -18,6 +18,7 @@ import pytest
 from openbiliclaw.discovery.engine import DiscoveredContent
 from openbiliclaw.discovery.strategies._utils import build_profile_summary
 from openbiliclaw.llm.base import LLMFallbackError, LLMProviderError, LLMRateLimitError, LLMResponse
+from openbiliclaw.llm.prompt_cache import profile_prompt_layers
 from openbiliclaw.llm.prompts import build_batch_expression_prompt
 from openbiliclaw.llm.service import LLMProviderExecutionError
 from openbiliclaw.recommendation.curator import PoolCurator
@@ -1285,6 +1286,34 @@ async def test_generate_expression_passes_body_text_for_text_items() -> None:
         assert '"body_text"' in user_input
         # body_text must never leak into the cached system prompt.
         assert "MIDDLE_BODY_MARKER" not in str(llm.calls[0]["system_instruction"])
+
+
+@pytest.mark.asyncio
+async def test_generate_expression_keeps_text_evidence_only_once(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    llm = _DummyLLM()
+    engine = RecommendationEngine(llm=llm, database=db)
+    body = "从老镜头里看色散。" * 80 + "保留末尾的样片说明。"
+    item = DiscoveredContent(
+        bvid="twitter:42",
+        content_id="42",
+        source_platform="twitter",
+        content_type="thread",
+        author_name="镜头实验室",
+        title="镜头评测",
+        body_text=body,
+        description=body,
+    )
+    await engine.generate_expression(item, _build_profile())
+    user = str(llm.calls[0]["user_input"])
+    summary = json.loads(user.split("<content_summary>")[1].split("</content_summary>")[0])
+    assert summary["body_text"] == body
+    assert "description" not in summary
+    assert summary["up_name"] == "镜头实验室"
+    assert summary["relevance_score"] == 0
+    assert "published_at" not in summary and "evaluated_at" not in summary
+    assert item.description == item.body_text == body
 
 
 @pytest.mark.asyncio
@@ -3466,6 +3495,75 @@ async def test_precompute_batch_preserves_full_body_text() -> None:
 
 
 @pytest.mark.asyncio
+async def test_expression_mixed_batch_preserves_platform_and_distinct_evidence(
+    tmp_path: Path,
+) -> None:
+    class _RecordingCopyLLM(_CopyReadyExpressionLLM):
+        async def complete_structured_task(
+            self, *, user_input: str, **kwargs: object
+        ) -> LLMResponse:
+            self.user_input = user_input
+            self.system = str(kwargs["system_instruction"])
+            return await super().complete_structured_task(user_input=user_input)
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    body = "图文记录" * 120 + "一处更正"
+    items = [
+        DiscoveredContent(bvid="BV_one", title="拍摄", description="独有的布光说明"),
+        DiscoveredContent(
+            bvid="twitter:42",
+            content_id="42",
+            source_platform="twitter",
+            title="镜头",
+            content_type="thread",
+            body_text=body,
+            description=body[:400],
+            temporal_evaluated_at="2025-06-15T00:00:00Z",
+        ),
+        DiscoveredContent(
+            bvid="reddit:32",
+            content_id="32",
+            source_platform="reddit",
+            title="纠错",
+            body_text="质量 1 000g",
+            description="质量 100g",
+        ),
+    ]
+    _seed_pool(db, items, precomputed=False)
+    llm = _RecordingCopyLLM()
+    engine = RecommendationEngine(llm=llm, database=db)
+    profile = _build_profile()
+    assert await engine._precompute_batch(items, profile) == 3
+    user = llm.user_input
+    assert user.split("<source_platform>")[1].split("</source_platform>")[0].strip() == "mixed"
+    assert "老B友" not in user.split("<tone_profile>")[1].split("</tone_profile>")[0]
+    rows = _content_batch_from_prompt(user)
+    assert [row["source_platform"] for row in rows] == [item.source_platform for item in items]
+    assert [row["bvid"] for row in rows] == [item.bvid for item in items]
+    assert "content_id" not in rows[0] and "body_text" not in rows[0]
+    assert rows[0]["description"] == "独有的布光说明"
+    assert rows[1]["content_id"] == "42" and rows[1]["body_text"] == body
+    assert rows[1]["evaluated_at"] == items[1].temporal_evaluated_at
+    assert "description" not in rows[1]
+    assert rows[2]["description"] == items[2].description
+    for name, payload in profile_prompt_layers(_recommendation_profile_summary(profile)):
+        layer = user.split(f"<{name}>")[1].split(f"</{name}>")[0].strip()
+        assert layer == json.dumps(
+            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+
+    system = llm.system
+    assert await engine._precompute_batch(items[1:2], profile) == 1
+    assert llm.system == system
+    assert (
+        llm.user_input.split("<source_platform>")[1].split("</source_platform>")[0].strip()
+        == "twitter"
+    )
+    assert "source_platform" not in _content_batch_from_prompt(llm.user_input)[0]
+
+
+@pytest.mark.asyncio
 async def test_precompute_batch_grounds_copy_in_evaluation_clock() -> None:
     """Recommendation copy must see the source publication time plus the
     evaluation clock, never the copy-generation wall clock."""
@@ -4731,6 +4829,92 @@ async def test_precompute_batch_split_retry_halves_on_reasoning_budget() -> None
     assert llm.batch_sizes == [2, 1, 1]
     assert rows["BV_REASON_A"]["pool_expression"] == "copy-BV_REASON_A"
     assert rows["BV_REASON_B"]["pool_expression"] == "copy-BV_REASON_B"
+
+
+@pytest.mark.asyncio
+async def test_expression_single_candidate_rejects_two_unkeyed_results(tmp_path: Path) -> None:
+    class _OverfullLLM:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {"expression": "甲", "topic_label": "甲类"},
+                        {"expression": "乙", "topic_label": "乙类"},
+                    ]
+                ),
+                provider="test",
+            )
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    item = DiscoveredContent(bvid="BV_one", title="原创")
+    _seed_pool(db, [item], precomputed=False)
+    engine = RecommendationEngine(llm=_OverfullLLM(), database=db)
+    assert await engine._precompute_batch_with_split_retry([item], _build_profile()) == 0
+    assert not item.pool_expression
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("task", ["copy", "classify"])
+async def test_batch_ids_must_resolve_uniquely_across_platforms_and_aliases(
+    tmp_path: Path, task: str
+) -> None:
+    """A local ID can be shared. Two aliases can also name one and the same row."""
+
+    class _AliasLLM:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            identifiers = [
+                {"content_id": "42"},  # ambiguous on its own
+                {"bvid": "reddit:42", "content_id": "42"},  # disambiguated
+                {"bvid": "BV_three", "content_id": "elsewhere"},  # conflicting
+                {"content_id": "7"},
+                {"bvid": "twitter:7"},  # duplicate result
+                {"content_id": "8"},  # unique alias
+            ]
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        dict(
+                            ids,
+                            expression=f"推荐 {i}",
+                            topic_label="标签",
+                            score=0.8,
+                            topic_group="教程",
+                            reason=f"原因 {i}",
+                            style_key="tutorial",
+                        )
+                        for i, ids in enumerate(identifiers)
+                    ]
+                ),
+                provider="test",
+            )
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [
+        DiscoveredContent(bvid="twitter:42", content_id="42", source_platform="twitter"),
+        DiscoveredContent(bvid="reddit:42", content_id="42", source_platform="reddit"),
+        DiscoveredContent(bvid="BV_three"),
+        DiscoveredContent(bvid="twitter:7", content_id="7", source_platform="twitter"),
+        DiscoveredContent(bvid="twitter:8", content_id="8", source_platform="twitter"),
+    ]
+    _seed_pool(db, items, precomputed=False)
+    engine = RecommendationEngine(llm=_AliasLLM(), database=db)
+    if task == "classify":
+        await engine._classify_batch(items, _build_profile())
+        assert [item.relevance_reason for item in items] == [
+            "classification_failed",
+            "原因 1",
+            "classification_failed",
+            "classification_failed",
+            "原因 5",
+        ]
+    else:
+        with pytest.raises(ExpressionBatchMalformed) as exc:
+            await engine._precompute_batch(items, _build_profile())
+        assert exc.value.completed == 2
+        assert exc.value.missing_items == (items[0], items[2], items[3])
+        assert [item.pool_expression for item in items] == ["", "推荐 1", "", "", "推荐 5"]
 
 
 @pytest.mark.asyncio
