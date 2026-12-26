@@ -121,6 +121,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
 | 免费凭据与独立向量 | 已实现 | IPC授权失败写入无凭据状态供设置/消息中心读取；本地Ollama向量不经过Rust免费凭据，云端仍默认BGE-M3。 |
 | 免费输出证据边界 | 已实现 | 被动画像限定来源支持的信息偏好；日期只纠错一次且继续严格验证；觉察拒绝批次外引用并从源事件确定日期，详见[补测](../testing/2026-11-05-sponsored-followup.md) |
@@ -270,6 +271,8 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`build_soul_profile_prompt()` 的参数不变。普通模式的历史块保留完整样本标题，按来源时间分别发送 `recent_contexts`、`older_contexts` 和 `undated_contexts`，没有可用动作时间时沿用 `contexts`。分组原文未包含相应标题时，保留分组标题供核对。仅用户原话和明确确认可支撑个人身份。见[画像证据窗口](soul.md#公开-api)。
 
 `build_soul_profile_prompt(..., passive_grounding=False, authored_grounding=False)` 可为免费被动历史切换到有来源编号的信息偏好提取，或在存在用户原文/明确确认时只整理这些个人证据；调用方负责校验来源与闭集标签。两种窄任务均关闭隐式思考。`build_temporal_repair_prompt(items)` 只接受本次候选的局部ID和内容，不包含画像、相关性评分或评估时钟；由 `discovery.temporal_repair` 通过同一 LLMService/gate 调用，归入 `evaluation` 路由及补池评估队列，与原评估同优先级；空池时不能把它停在维护队列，否则评估和入池会互相等待。两接口均不改变模型路由或允许付费回退。
 

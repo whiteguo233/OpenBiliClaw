@@ -11,11 +11,13 @@ from openbiliclaw.i18n.output_language import append_output_language
 from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
 from openbiliclaw.soul.event_prompt_views import (
     build_cognition_event_view_v1,
+    build_portrait_history_view,
     normalize_cognition_input_view,
 )
 from openbiliclaw.soul.event_provenance import prepare_cognition_events
 from openbiliclaw.soul.profile_views import (
     build_cognition_profile_view_v1,
+    build_profile_rebuild_preference,
     preference_prompt_payload,
 )
 
@@ -641,13 +643,10 @@ steps(步骤)、comparison(对比)、visual(视觉)、story(叙事)、concise(�
 12c. 任一维度 strength 落在 0.50~0.58 之间 = 证据不足定不了向:该维度 strength
     就给 0.5,confidence 不得超过 0.55。贴线的 0.55 撑不起一个确定的类型字母,
     宁可把类型说得模糊,也不要给出一个精确但没根据的结论。
-13. history_summary 里的 `contexts` / `recent_contexts` / `older_contexts`
-    (v0.3.22+ 跨源统一)是用户行为的中文自然语言摘要,每行形如
-    "在 B 站收藏了《...》,作者:..." 或 "小红书点赞:... 作者:..."。
-    **优先把 contexts 当作行为图景**来感受用户在做什么、跨哪些平台,
-    再结合 titles / authors / favorites_summary / following_summary
-    做更细的标签匹配。跨平台信号要一视同仁,不要因为某条来自小红书
-    就降权——portrait 写的是"内在需求和为人方式",和平台来源无关。
+13. history_summary 中的 contexts 或按时间分组的 *_contexts 记录行为，跨平台一视同仁。
+    recent_contexts 和 older_contexts 仅表示样本内相对新旧；undated_contexts 没有已知时间。
+    titles 与行为摘要指向相同样本，不要重复计数。只用有时间对照的行为判断变化；
+    authors / favorites_summary / following_summary 只能辅助理解内容，不证明现实身份。
 </rules>
 
 <positive_examples>
@@ -733,7 +732,6 @@ def build_soul_profile_prompt(
     authored_grounding: bool = False,
 ) -> list[dict[str, str]]:
     """Build a cache-friendly prompt for initial soul-profile generation."""
-    preference_summary = preference_prompt_payload(preference_summary)
     system_prompt = _SOUL_PROFILE_SYSTEM_PROMPT
     if passive_grounding:
         system_prompt = _PASSIVE_SOUL_PROFILE_SYSTEM_PROMPT
@@ -781,6 +779,7 @@ def build_soul_profile_prompt(
                 ),
             },
         ]
+    preference_summary = build_profile_rebuild_preference(preference_summary)
     normalized_awareness = recent_awareness or []
     normalized_insights = active_insights or []
     user_prompt = "\n\n".join(
@@ -798,7 +797,12 @@ def build_soul_profile_prompt(
             json.dumps(normalized_insights, ensure_ascii=False, indent=2, sort_keys=True),
             "</active_insights>",
             "<history_summary>",
-            json.dumps(history_summary, ensure_ascii=False, indent=2, sort_keys=True),
+            json.dumps(
+                build_portrait_history_view(history_summary),
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            ),
             "</history_summary>",
         ]
     )

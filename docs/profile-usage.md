@@ -37,6 +37,16 @@ and unknown fields, rejects unknown schemas, and never fetches or invents profil
 
 ## Consumer surfaces
 
+Portrait generation (`soul.profile_build`) reads the named
+`build_profile_rebuild_preference`, `build_profile_rebuild_awareness` and
+`build_profile_rebuild_insights` views. The latest 30 nonempty observations
+exclude event-link bookkeeping. The latest 20 non-rejected hypotheses and
+latest 20 confirmed or validated hypotheses form a chronological union.
+All explicit confirmations remain available separately. Creator inventories
+and stale initialization drafts are excluded. `build_portrait_history_view`
+keeps one context per sampled event and the titles for exact quotation.
+The persisted evidence and the 8/6 display windows retain their provenance.
+
 Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 `build_shared_evaluation_profiles()` 将相同负偏好/风格/场景因子化到共享 `profile`；
 多候选时，每条候选都已选中且完全相同的整字段也可共享一次。

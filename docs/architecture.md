@@ -7,6 +7,9 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 ## 系统概览
 
 ```text
+Local evidence → sampled history + bounded observations and hypotheses → portrait
+               └ user statements and explicit confirmations → personal evidence
+
 SDK release: local private build → signed public SDK input commit → Core release checks (ABI, pins, policy, Cargo audit) → same archive in every app release with the same SDK contract
 
 admitted copy-ready content → unread / current dislikes / temporal / history filters
@@ -453,6 +456,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - 六平台 production adapter、runtime broker 与 extension executor 已 6/6 接线；三个图形界面只解释后端 `sync_status/sync_task_id/resolved_target/error_code`：`unsupported_content_type` local-only，`unsupported_adapter_missing` 可滚动升级重试，`pending + 非空 sync_task_id` / `syncing` 禁止重复提交。真实登录态平台写入仍必须逐平台显式授权，fixture 不能替代授权 E2E
 
 ### User Soul Engine (`soul/`)
+- 画像重建只压缩发给模型的副本。近期觉察和洞察与完整历史分开，确认过的自述独立保留。原始事件和追溯关系仍可在本地读取。
 - 行为数据分析和画像构建；免费初始化以来源校验的信息偏好形成待确认的内容侧画像，并把已有觉察/洞察写入画像快照后再提交，避免摘要接口读取到空快照。MBTI/现实身份保留未知语义。
 - 五层灵魂模型（事件→偏好→觉察→洞察→灵魂）
 - Phase 2 cognition prompt 边界由 `CognitionEventViewV1` + `CognitionProfileViewV1` 提供 provider-independent 的确定性投影，并按 stable soul / preference → volatile cognition → current batch 排序。生产配置逐 task 选择视图：只有真实 SenseTime gate 通过的 `soul.awareness_confusions` 默认 compact-v1；Preference、Insight 与 plain `soul.awareness` 均保持 legacy，不能由一个聚合开关整体切换。

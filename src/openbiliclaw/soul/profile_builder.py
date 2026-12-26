@@ -20,8 +20,14 @@ from openbiliclaw.llm.prompts import build_soul_profile_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
 
-from .event_provenance import normalize_ledger_view
+from .event_provenance import (
+    event_metadata,
+    event_source_platform,
+    event_type_of,
+    normalize_ledger_view,
+)
 from .profile import SoulProfile, awareness_note_from_dict, insight_hypothesis_from_dict
+from .profile_views import build_profile_rebuild_awareness, build_profile_rebuild_insights
 from .tone import build_tone_profile
 
 logger = logging.getLogger(__name__)
@@ -391,8 +397,8 @@ class ProfileBuilder:
         messages = build_soul_profile_prompt(
             history_summary=history_summary,
             preference_summary=preference,
-            recent_awareness=awareness_notes,
-            active_insights=active_insights,
+            recent_awareness=build_profile_rebuild_awareness(awareness_notes),
+            active_insights=build_profile_rebuild_insights(active_insights),
             tone_profile=build_tone_profile(
                 profile=None,
                 preference_summary=preference,
@@ -769,20 +775,27 @@ class ProfileBuilder:
             elif item.get("_following_summary"):
                 following_summary = str(item["_following_summary"])
             else:
+                # Ledger reads supply JSON while live events already carry
+                # mappings. Decode once, without changing the source event.
+                if "metadata" in item and not isinstance(item["metadata"], dict):
+                    item = {**item, "metadata": event_metadata(item)}
                 regular_items.append(item)
 
         # Representative sampling replaces "whatever arrived first". Everything
         # below derives from this sample, so titles / contexts / recent / older
         # all describe the same rows rather than three different prefixes.
         sampled_items = _sample_representative(regular_items, _HISTORY_SAMPLE_LIMIT)
+        # A conversation is evidence only through the user's own words. Its
+        # title, reply and generated context must not become a watched item.
+        content_items = [item for item in sampled_items if event_type_of(item) != "dialogue"]
         titles = [
-            str(item.get("title", "")).strip()
-            for item in sampled_items
-            if item.get("title") and item.get("event_type") != "dialogue"
+            title for item in content_items if (title := str(item.get("title") or "").strip())
         ]
         # Extract authors from multiple possible field names
         authors: list[str] = []
         for item in regular_items:  # frequency ranking stays on the full set
+            if event_type_of(item) == "dialogue":
+                continue
             author = (
                 item.get("author_name")
                 or item.get("author")
@@ -812,25 +825,17 @@ class ProfileBuilder:
         )
 
         def _item_context(item: dict[str, Any]) -> str:
-            existing = str(item.get("context", "")).strip()
+            existing = str(item.get("context") or "").strip()
             if existing:
                 return existing
-            raw_metadata = item.get("metadata")
-            metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
-            source_platform = (
-                str(item.get("source_platform", "")).strip()
-                or str(metadata.get("source_platform", "")).strip()
-                or SOURCE_BILIBILI  # legacy raw-B站-history default
-            )
-            event_type = (
-                str(item.get("event_type", "")).strip()
-                or "view"  # raw history items are implicitly views
-            )
-            title = str(item.get("title", "")).strip()
+            metadata = event_metadata(item)
+            source_platform = event_source_platform(item) or SOURCE_BILIBILI
+            event_type = event_type_of(item) or "view"  # raw history items are implicitly views
+            title = str(item.get("title") or "").strip()
             author = (
-                str(item.get("author_name", "")).strip()
-                or str(item.get("author", "")).strip()
-                or str(item.get("up_name", "")).strip()
+                str(item.get("author_name") or "").strip()
+                or str(item.get("author") or "").strip()
+                or str(item.get("up_name") or "").strip()
                 or str(metadata.get("author", "") or metadata.get("up_name", "") or "").strip()
             )
             if not title:
@@ -842,51 +847,38 @@ class ProfileBuilder:
                 author=author,
             )
 
-        # Only source timestamps establish chronology. Sampling is ascending,
-        # so taking its first 30% used to label the oldest records as recent.
-        # Unknown dates remain in the main summary; ties stay in one group.
+        # Only source timestamps establish chronology. Keep undated events
+        # out of both comparison groups. Equal timestamps stay together.
+        contexts = [
+            (_history_timestamp(item), str(item.get("title") or "").strip(), line)
+            for item in content_items
+            if (line := _item_context(item))
+        ]
         recent_titles: list[str] = []
         older_titles: list[str] = []
         recent_contexts: list[str] = []
         older_contexts: list[str] = []
-        source_times = sorted(t for item in sampled_items if (t := _history_timestamp(item)) > 0)
+        source_times = sorted(timestamp for timestamp, _, _ in contexts if timestamp > 0)
         cutoff_time = (
             source_times[-max(1, math.ceil(len(source_times) * 0.3))] if source_times else None
         )
-        for item in sampled_items:
-            timestamp = _history_timestamp(item)
+        for timestamp, title, ctx_line in contexts:
             if timestamp <= 0 or cutoff_time is None:
                 continue
-            title = str(item.get("title", "")).strip()
-            if not title:
-                continue
-            ctx_line = _item_context(item)
             if timestamp >= cutoff_time:
-                recent_titles.append(title)
-                if ctx_line:
-                    recent_contexts.append(ctx_line)
+                recent_contexts.append(ctx_line)
+                if title:
+                    recent_titles.append(title)
             else:
-                older_titles.append(title)
-                if ctx_line:
-                    older_contexts.append(ctx_line)
-
-        # Cap context lists to keep prompt token cost bounded. Each line
-        # is ~30 chars Chinese ≈ 60-90 tokens; 50 + 50 + 100 ≈ 12k tokens
-        # additional payload at the worst case, comparable to the existing
-        # titles[:100] payload.
-        all_contexts: list[str] = []
-        for item in sampled_items:
-            ctx_line = _item_context(item)
-            if ctx_line:
-                all_contexts.append(ctx_line)
+                older_contexts.append(ctx_line)
+                if title:
+                    older_titles.append(title)
 
         summary: dict[str, object] = {
             "count": len(regular_items),
             "titles": titles,
             "authors": top_authors,
         }
-        from .event_provenance import event_metadata, event_type_of
-
         # Titles name someone else's content; only typed, user-authored text
         # can supply self-description. Never promote assistant dialogue text.
         expressions = []
@@ -909,10 +901,10 @@ class ProfileBuilder:
                 f"{len(sampled_items)} 条送入分析："
                 "先按时间分成若干段保证长期兴趣不被最近行为淹没，"
                 "段内优先收藏/点赞/投币等明确互动与高完播内容，"
-                "短暂划走的内容只保留少量。titles / contexts 描述的是同一批被抽中的行为。"
+                "短暂划走的内容只保留少量。标题与行为摘要来自同一批样本。"
             )
-        if all_contexts:
-            summary["contexts"] = all_contexts
+        if contexts:
+            summary["contexts"] = [line for _, _, line in contexts]
             summary["contexts_hint"] = (
                 "contexts 是 v0.3.22+ 跨源统一的事件自然语言摘要,"
                 "每行一个'在 X 平台干了 Y'。优先以 contexts 来理解用户行为,"
@@ -921,14 +913,14 @@ class ProfileBuilder:
             )
         if recent_titles:
             summary["recent_titles"] = recent_titles
+        if recent_contexts:
+            summary["recent_contexts"] = recent_contexts
             summary["recent_hint"] = (
-                f"以下{len(recent_titles)}条属于有来源时间的样本中较新的约30%；"
+                f"recent_contexts 的{len(recent_contexts)}条属于有来源时间的样本中较新的约30%；"
                 "相同时间不拆分，未定时事件不参与新旧比较，不代表最近几天。"
             )
         if older_titles:
             summary["older_titles"] = older_titles
-        if recent_contexts:
-            summary["recent_contexts"] = recent_contexts
         if older_contexts:
             summary["older_contexts"] = older_contexts
         if favorites_summary:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
@@ -77,6 +78,49 @@ _HUMAN_CONTEXT_FIELDS = frozenset(
 # useful diagnostic/semantic prefix while staying below the existing 600-char
 # compact-context retry cap.  Revisit after any provider/model change.
 MALFORMED_METADATA_MAX_CHARS = 512
+
+
+def build_portrait_history_view(summary: Mapping[str, object]) -> dict[str, object]:
+    """Send one context per event, retaining the original titles for exact quotations."""
+    view = dict(summary)
+    contexts = summary.get("contexts")
+    if not isinstance(contexts, list) or not all(isinstance(c, str) for c in contexts):
+        return view
+
+    dated: Counter[str] = Counter()
+    for period in ("recent", "older"):
+        group = summary.get(f"{period}_contexts")
+        if not isinstance(group, list) or not all(isinstance(c, str) for c in group):
+            continue
+        dated.update(group)
+        titles = summary.get(f"{period}_titles")
+        # Native source contexts can omit the title. In that case both lists
+        # carry evidence and the original alignment must be preserved.
+        if (
+            isinstance(titles, list)
+            and len(titles) == len(group)
+            and all(
+                isinstance(title, str) and title in text
+                for title, text in zip(titles, group, strict=True)
+            )
+        ):
+            del view[f"{period}_titles"]
+
+    if dated:
+        # Count occurrences: the same action text can recur across periods,
+        # including once with no source timestamp.
+        undated = []
+        for text in contexts:
+            if dated[text]:
+                dated[text] -= 1
+            else:
+                undated.append(text)
+        if not any(dated.values()):
+            del view["contexts"]
+            view.pop("contexts_hint", None)
+            if undated:
+                view["undated_contexts"] = undated
+    return view
 
 
 def normalize_cognition_input_view(value: str) -> CognitionInputView:

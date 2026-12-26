@@ -735,11 +735,73 @@ def _summarize_mbti(profile: SoulProfile) -> dict[str, object] | None:
     }
 
 
+# Match the existing content-profile window and the 20 + 20 fixed insight
+# control in cognition_cycle (2026-08-06 replay). They fit all init drafts
+# (12 / 8) and exceed the snapshot's 8 / 6 rows. Recheck after model changes.
+_RECENT_AWARENESS_CAP = 30
+_REBUILD_RECENT_INSIGHTS = 20
+_REBUILD_JUDGED_INSIGHTS = 20
+_AWARENESS_TRACE_FIELDS = frozenset({"note_id", "source_event_ids", "source_event_ids_approximate"})
+
+
+def build_profile_rebuild_preference(preference: Mapping[str, object]) -> dict[str, object]:
+    """Exclude creator inventory and stale init drafts from portrait evidence.
+
+    History already identifies the authors of sampled events. The engine merges
+    current init drafts into awareness and insights with user verdicts applied.
+    """
+    return {
+        key: value
+        for key, value in preference_prompt_payload(preference).items()
+        if key not in {"favorite_up_users", "_init_cognition_context"}
+    }
+
+
+def build_profile_rebuild_awareness(
+    notes: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Keep recent observations for portrait writing, leaving raw event links in storage."""
+    recent = []
+    for note in reversed(notes):
+        if not str(note.get("observation") or "").strip():
+            continue
+        recent.append({k: v for k, v in note.items() if k not in _AWARENESS_TRACE_FIELDS})
+        if len(recent) == _RECENT_AWARENESS_CAP:
+            break
+    recent.reverse()
+    return recent
+
+
+def build_profile_rebuild_insights(
+    insights: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Keep recent and validated evidence in source order, excluding rejected claims.
+
+    All user confirmations also travel separately in confirmed_self_descriptions.
+    Validation alone must never promote a model inference to a self-description.
+    """
+    recent = judged = 0
+    selected = []
+    for item in reversed(insights):
+        verdict = item.get("user_verdict")
+        if verdict == "rejected" or not str(item.get("hypothesis") or "").strip():
+            continue
+        is_judged = verdict == "confirmed" or item.get("validated") is True
+        if recent < _REBUILD_RECENT_INSIGHTS or (is_judged and judged < _REBUILD_JUDGED_INSIGHTS):
+            selected.append(dict(item))
+        recent += 1
+        judged += int(is_judged)
+        if recent >= _REBUILD_RECENT_INSIGHTS and judged >= _REBUILD_JUDGED_INSIGHTS:
+            break
+    selected.reverse()
+    return selected
+
+
 def _summarize_recent_awareness(profile: SoulProfile) -> list[dict[str, str]]:
     notes: list[dict[str, str]] = []
     # The window is chronological oldest→newest, so the newest notes live
     # at the tail — [:5] would feed the LLM the *stalest* observations.
-    for note in profile.recent_awareness[-30:]:
+    for note in profile.recent_awareness[-_RECENT_AWARENESS_CAP:]:
         item = {
             "date": note.date,
             "observation": note.observation,

@@ -126,6 +126,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 画像重建的证据窗口 | 已实现 | 一般画像请求只读取最近 30 条有效觉察、最新 20 条有效洞察与最近 20 条确认或验证过的洞察的并集。排除已否定的判断，所有明确确认仍单列。存储与展示窗口不随模型输入裁剪。 |
 | 免费画像与觉察证据约束 | 已实现 | 被动历史仅生成有来源支持的信息偏好；缺少自述不保存身份/经历/心理特质，E/I强度保持中性。觉察的显式批外事件引用触发重试，失败不推进消费水位。 |
 | 可选 Sponsored SDK（组件已发布，主程序待发布） | 已接线 | 画像初始化、分析、合并、觉察、洞察、推测与对话统一走 LLMService；合并保留 contract2 簇数据入口，其余业务使用完整 SDK，默认关闭 |
 | 按需画像公共 API | ✅ | `build_profile_catalog` / `select_profile_context` 分离本地全集与预算视图；确定性词法检索、整条事实选择、完整负偏好底线，供 Jev 评估和导演共享 |
@@ -589,7 +590,7 @@ active 池会做两层多样性保护：词面 / specifics 的 novelty guard 阻
 1. 先读取已有 `preference` 层。
 2. `openbiliclaw init` 已经先把 B 站历史 / 收藏 / 关注，以及显式启用的小红书、抖音、YouTube、知乎、Reddit、Linux.do、Bangumi、GitHub、Instagram bootstrap signals 汇总成事件批次，调用 `analyze_events()` 更新偏好层。
 3. 再加载历史 `awareness_notes` 和 `active_insights`。首次新装通常为空；如果第 2 步的初始化分片输出了临时 `awareness_candidates` / `insight_candidates`，`SoulEngine` 会把它们追加到本次 profile-build prompt 的 awareness / insights 输入中。
-4. `ProfileBuilder.build()` 把 `history_summary + preference_summary + awareness + insights` 一起送给 LLM。临时 chunk cognition 只参与这次 prompt，不持久化到 awareness / insight 层。
+4. `ProfileBuilder.build()` 按下述窗口整理画像证据。初始化草稿优先合入觉察和洞察层，写入未成功时可用本轮内存中的草稿补足。偏好里的旧初始化草稿不会重复进入画像。
 5. LLM 返回结构化 JSON，必须包含：
    - `personality_portrait`
    - `core_traits`
@@ -872,8 +873,8 @@ system prompt 的核心约束是：
 
 - 只能根据给定材料推断
 - 必须输出严格 JSON
-- 人格描述目标 150-260 字，后端校验容忍 120-500 字
-- 先写“怎么处理信息”，再写“长期在找什么”，最后写“最近处于什么阶段”
+- 初步印象通常写 30–160 字，证据不足时保留不确定性
+- 区分用户自述、内容选择和模型猜测，职业、生活经历和阶段需要用户自己的证据
 - 不要把兴趣 topic 堆成画像主体
 
 输入则包括四块：
@@ -987,6 +988,10 @@ system prompt 的核心约束是：
 换句话说，系统当前追求的是：**先把“你最近说了什么、做了什么”记稳，再在足够证据累计后，谨慎地改写“你是谁”**。
 
 ## 公开 API
+
+`build_profile_rebuild_awareness()` 从末尾取最多 30 条非空观察，保留日期、趋势和情绪猜测，事件 ID 等追溯字段留在原始记录和画像快照。`build_profile_rebuild_insights()` 按原顺序返回近期及经验证的洞察，重叠的记录只占一个位置。每次调用仍从全部输入单独提取用户确认，模型的自动验证不算自述。`build_profile_rebuild_preference()` 复用现有归档过滤，并排除创作者库存和旧初始化草稿。上述函数位于 `soul/profile_views.py`。
+
+`build_portrait_history_view()` 位于 `soul/event_prompt_views.py`。较新、较旧和未知时间的行为摘要各发送一次，保留相同文本对应的多次行为。原始标题列表用于精确引用。对话的用户发言只进入自述证据，助手回复、对话标题不进入内容样本。
 
 `apply_event_provenance()` 在构建偏好和觉察提示词时规范化动作时间并省略播放位置；`parse_event_timestamp(..., not_after=...)` 允许为提示词指定解析上限，不改变其他调用方的时间规则。对于旧版 B 站初始化快照，画像抽样和提示词都会忽略误存为观看秒数的播放位置，提示词也会去掉由此产生的完播判断。从 SQLite 读回的 JSON 元数据会在抽样和压缩重试前先解析，避免旧的完播判断在重试时重新出现。已生成的洞察和账本原始记录保持不变。
 
