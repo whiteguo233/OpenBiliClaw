@@ -178,7 +178,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | Agent 聊天按需深度 | ✅ | `build_socratic_dialogue_prompt(..., socratic=False)` 让简单问题简答、复杂任务充分展开，新旧入口共享对话收敛规则，角色与语气不能要求无限追问；不新增分类调用，不覆盖实例 reasoning 或压低输出预算。默认 `True` 仅在用户主动探索时使用苏格拉底风格 |
 | 画像整理裁决 prompt | ✅ | `build_profile_consolidation_prompt()` 保持静态 system + 确定性 user JSON；likes 从“仅严格同义”调整为“是否重复占用同一推荐意图”，允许合并“搞笑 / 娱乐搞笑”这类无新增选择价值的同粒度标签，同时明确保留“篮球 / NBA”“AI技术 / AI视频技术”等会改变召回范围的父子兴趣。每个簇携带 `known_distinct_pairs`，模型不得重判或合并用户回滚 / 当前策略已确认分开的 pair；代码侧仍作相同约束的强校验。dislikes 继续只合并近乎同义项并严禁向上泛化 |
 | 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账和角色证据逐条分行。 |
-| 洞察输入格式 | ✅ | `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
+| 洞察输入与回答格式 | ✅ | 只给字段结构和空结果，移除可以直接照抄的判断和证据。 `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
@@ -315,6 +315,8 @@ Full conversation history remains client-side.
 `build_speculation_generation_prompt()` 区分可继续深入的 `main_axes` 和禁止重复的 `hard_exclude`。`build_avoidance_generation_prompt()` 将 `count` 与可选的 `source_mode_quota` 放在用户消息末尾。已有方向列表与逐条详情的领域完全相同时只传详情，有额外排除项时保留原列表。两者都沿用 `profile_views.speculation()`，签名和输出字段不变。
 
 `build_batch_content_evaluation_prompt(..., local_result_ids=True)` 静态说明输入、相关度、观看方式、时效和字段类型。所有候选、画像、负例与时钟仍在用户消息中。全局标识的回退路径继续使用原提示。见[离线对照](../testing/2026-12-27-token-quality.md)。
+
+`build_insight_prompt()` 要求模型从本批觉察中摘录依据、给出谨慎假设和置信度，历史判断只用于核对。系统段只展示空字段结构和 `{"hypotheses":[]}`，使用对象形式兼容 JSON 对象模式。解析端继续支持历史数组等返回格式。测试中的任务路由使用 `soul.insight` 或 `soul.awareness`、`soul.awareness_confusions`，不依赖提示词是否提到 `awareness_notes`。
 
 `build_insight_prompt()` 的两种视图沿用原签名，用户段按画像、偏好、已有假设、本批笔记的顺序组织。`build_awareness_prompt()` 和 `build_awareness_with_confusions_prompt()` 保留签名、分块顺序和静态系统提示。使用 `legacy` 时在发送前调用 `legacy_cognition_soul_view()`，归档记录不再经旧画像的嵌套偏好重新进入上下文。
 

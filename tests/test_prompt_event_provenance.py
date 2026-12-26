@@ -117,6 +117,17 @@ def test_insight_prompt_forbids_mbti_as_evidence() -> None:
     assert "MBTI 不是证据" in _INSIGHT_SYSTEM_PROMPT
 
 
+def test_insight_prompt_uses_empty_fields_and_an_explicit_no_signal_answer() -> None:
+    # Small JSON-mode models can return a filled example verbatim, including
+    # evidence unrelated to the current user. Show shape but no such content.
+    prompt = _INSIGHT_SYSTEM_PROMPT
+    assert '{"hypotheses":[]}' in prompt
+    assert '"evidence":[""]' in prompt and '"hypothesis":""' in prompt
+    assert "掌控感" not in prompt and "最近连续浏览高信息密度内容" not in prompt
+    assert "validated=true" in prompt and "confirmed/rejected" in prompt
+    assert "逐字" in prompt
+
+
 @pytest.mark.parametrize("view", ("legacy", "compact-v1"))
 @pytest.mark.parametrize("path", ("preference", "awareness", "awareness_with_confusions"))
 def test_real_cognition_prompt_paths_render_one_validated_action_time(view: str, path: str) -> None:

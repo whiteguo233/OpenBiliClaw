@@ -2510,7 +2510,7 @@ _INSIGHT_RESP = json.dumps(
 
 
 class _CognitionFakeService:
-    """Fake LLM that discriminates awareness vs insight prompts."""
+    """Dispatch by the structured task, since insight also reads awareness notes."""
 
     def __init__(self) -> None:
         self.awareness_calls = 0
@@ -2526,19 +2526,14 @@ class _CognitionFakeService:
         max_tokens: int = 4096,
         caller: str = "",
     ) -> LLMResponse:
-        # Match on distinct keywords present only in each prompt type
-        if "awareness" in system_instruction.lower() or "观察" in system_instruction:
+        if caller in {"soul.awareness", "soul.awareness_confusions"}:
             self.awareness_calls += 1
             return LLMResponse(content=_AWARENESS_RESP, provider="fake")
-        if (
-            "insight" in system_instruction.lower()
-            or "洞察" in system_instruction
-            or "假设" in system_instruction
-        ):
+        if caller == "soul.insight":
+            assert "hypothesis" in system_instruction and "<awareness_notes>" in user_input
             self.insight_calls += 1
             return LLMResponse(content=_INSIGHT_RESP, provider="fake")
-        # Fallback
-        return LLMResponse(content=_INSIGHT_RESP, provider="fake")
+        raise AssertionError(f"Unexpected cognition task: {caller}")
 
 
 def _seed_cognition_events(
@@ -2727,10 +2722,12 @@ async def test_cognition_cycle_awareness_failure_does_not_block_insight(
             *,
             system_instruction: str,
             user_input: str,
+            caller: str,
             **_: Any,
         ) -> LLMResponse:
-            if "观察" in system_instruction or "awareness" in system_instruction.lower():
+            if caller in {"soul.awareness", "soul.awareness_confusions"}:
                 raise RuntimeError("awareness LLM broken")
+            assert caller == "soul.insight"
             return LLMResponse(content=_INSIGHT_RESP, provider="fake")
 
     svc = _BrokenAwarenessSvc()
@@ -3009,10 +3006,12 @@ async def test_cognition_cycle_insight_failure_is_recorded(
             *,
             system_instruction: str,
             user_input: str,
+            caller: str,
             **_: Any,
         ) -> LLMResponse:
-            if "观察" in system_instruction or "awareness" in system_instruction.lower():
+            if caller in {"soul.awareness", "soul.awareness_confusions"}:
                 return LLMResponse(content=_AWARENESS_RESP, provider="fake")
+            assert caller == "soul.insight"
             raise RuntimeError("insight LLM broken")
 
     svc = _BrokenInsightSvc()
@@ -3089,10 +3088,12 @@ async def test_cognition_cycle_empty_insight_response_returns_zero(
             *,
             system_instruction: str,
             user_input: str,
+            caller: str,
             **_: Any,
         ) -> LLMResponse:
-            if "观察" in system_instruction or "awareness" in system_instruction.lower():
+            if caller in {"soul.awareness", "soul.awareness_confusions"}:
                 return LLMResponse(content=_AWARENESS_RESP, provider="fake")
+            assert caller == "soul.insight"
             return LLMResponse(content="[]", provider="fake")
 
     svc = _EmptyInsightSvc()

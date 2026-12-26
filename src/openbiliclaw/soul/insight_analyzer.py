@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 # variants without merging distinct directions; can be tuned if users want
 # even tighter integration.
 _INSIGHT_DEDUP_SIMILARITY_THRESHOLD = 0.65
+# A bare status message is not evidence about the user. Match the entire
+# field, never a negative phrase inside an observation or a user quote.
+_NO_UPDATE = re.compile(
+    r"(?:本次|本批次?|本轮)?(?:暂无|没有|无)(?:新(?:增)?的?)?(?:数据|记录|更新(?:记录)?)[。.!！]?"
+)
+_DATE_ONLY = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)[。.]?")
 _INSIGHT_ARRAY_KEYS = (
     "results",
     "items",
@@ -84,6 +90,16 @@ class InsightAnalyzer:
         existing_insights: list[InsightHypothesis] | None = None,
         max_tokens: int = DEFAULT_STRUCTURED_MAX_TOKENS,
     ) -> list[InsightHypothesis]:
+        if awareness_notes:
+            awareness_notes = [
+                note
+                for note in awareness_notes
+                if note.trend.strip()
+                or note.emotion_guess.strip()
+                or not _NO_UPDATE.fullmatch(note.observation.strip())
+            ]
+            if not awareness_notes:
+                return []
         messages = build_insight_prompt(
             awareness_notes=[self._note_to_dict(note) for note in awareness_notes],
             preference_summary=preference,
@@ -313,7 +329,13 @@ class InsightAnalyzer:
         evidence = dict.fromkeys(model_text_items(raw_item.get("evidence")))
         return InsightHypothesis(
             hypothesis=model_text(raw_item.get("hypothesis")),
-            evidence=[line for line in evidence if not is_mbti_evidence(line, mbti_type)],
+            evidence=[
+                line
+                for line in evidence
+                if not _DATE_ONLY.fullmatch(line)
+                and not _NO_UPDATE.fullmatch(line)
+                and not is_mbti_evidence(line, mbti_type)
+            ],
             confidence=InsightAnalyzer._clamp_confidence(raw_item.get("confidence")),
             validated=False,
             created_at=today,

@@ -1247,32 +1247,14 @@ def build_awareness_with_confusions_prompt(
 
 
 _INSIGHT_SYSTEM_PROMPT = """
-<task>
-你要基于近期觉察、偏好摘要和用户画像，生成谨慎的解释性假设。
-</task>
-
-<rules>
-1. 输出必须是严格 JSON 数组，不要附带解释。
-2. hypothesis 是假设，不是结论，措辞必须保守。
-3. 每条必须附 1~3 条 evidence。
-4. confidence 保持在 0~1，且不要过高。
-5. existing_hypotheses（如有）是当前已有的活跃假设，仅作上下文参考。本次新的觉察笔记若印证某条已有假设，可重述同一 hypothesis 文本以累积其证据/置信；若指向新方向，再生成新假设。不要为凑数而重复已有假设；尤其不要生成与已有假设中 `validated=true` 或 `user_verdict=confirmed / rejected` 条目意思近似、仅换措辞的新假设。
-6. 只依据本次觉察笔记里的新信号下结论；existing_hypotheses 本身不是新证据。
-7. **MBTI 不是证据**：soul_profile 里的 mbti.type / 维度字母只能当背景标签，不能写进
-   evidence，也不能作为推理依据（"因为他是 ENTP 所以喜欢跨领域"这类链条作废）。
-   evidence 必须引用具体行为、觉察笔记或用户自己的话。若某条假设只能靠 MBTI 撑住，
-   就不要生成它。
-</rules>
-
-<output_schema>
-[
-  {
-    "hypothesis": "用户可能通过深度内容获得掌控感。",
-    "evidence": ["最近连续浏览高信息密度内容。"],
-    "confidence": 0.62
-  }
-]
-</output_schema>
+从 user 末尾的 <awareness_notes> 提取可核对的新信号，输出严格 JSON，不附解释。
+若没有新的具体行为、反馈或用户原话，或只有已被否定的假设，输出 {"hypotheses":[]}。
+有新证据时输出 {"hypotheses":[{"evidence":[""],"hypothesis":"","confidence":0}]}，每条都填实：
+1. evidence 从本批新笔记逐字摘录 1~3 个非空短句，不要复制整条记录。
+2. hypothesis 用一句话解释可能的动机，措辞保守。confidence 为 0~1 数值，不夸大把握。
+3. <existing_hypotheses> 只供核对。印证未定假设时可沿用原文。已验证、已确认或已否定的条目（validated=true 或 user_verdict 为 confirmed/rejected）不得换个说法重提。
+4. <soul_profile> 和 <preference_summary> 仅作背景。MBTI 不是证据，不能据此推断。
+没有依据就不写，不得编造用户喜好或占位。
 """.strip()
 
 

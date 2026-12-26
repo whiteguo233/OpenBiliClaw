@@ -222,7 +222,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | SoulEngine.apply_user_edit() | ✅ | 折叠一次确定性编辑：存覆盖层 → 同步正向/避雷两套 speculator → 记 `source=manual` cognition → 重渲染有效画像镜像并通知两端 → 新增 dislike 按编辑前后差集把 `purge_pool_for_new_dislikes` 清池**调度为 `asyncio` 后台 detached 任务**（embedding 召回 + LLM 分类耗时数十秒，绝不能阻塞编辑响应，否则前端看着像「加了没保存」；`_schedule_dislike_purge` 派发，`wait_for_pending_edits()` 供测试 / 优雅关闭等待） |
 | AwarenessAnalyzer | ✅ | 近期事件 → `AwarenessNote` 列表，支持同日去重；解析 LLM 响应时复用 `llm.json_utils.extract_llm_json_list()`，兼容 `results/items/notes/data/observations/recent_observations/latest/latest_observations` 等 object-wrapped array、reasoning 模型 bare singular-note dict、wrapper-key 下单 note、fenced JSON、JSONL 和 MiMo malformed `{ [ ... ] }`；prompt 按画像 → 偏好 → 近期事件排序以保留缓存前缀，并把近期 `dislike` / `thumbs_down` / negative 事件视为“最近开始避开 X”的保守观察信号 |
 | 事件时间溯源（event_provenance） | ✅ | `soul/event_provenance.py` 在 cognition prompt 边界统一投影事件：`created_at` 是写入时刻，一律不进入 prompt；只把可验证的动作时刻投影为 `metadata.timestamp`（UTC ISO，兼容 epoch 秒、毫秒及数字字符串）；无效或未来值可回退到其他动作时间字段，没有可用动作时间则标记 `time_quality="ingest"`（时间未知）。内容发布时间不作为动作时间（issue #368）。`metadata.snapshot` / `import_source` 标记的存量关注合并成一行「账号导入存量：关注了 N 位创作者（时间区间）」，创作者名单保留在 `metadata.creators` 供创作者偏好使用；组内只有 1 条时仍按真实行为处理。`build_preference_analysis_prompt` / `build_awareness_prompt` / `build_awareness_with_confusions_prompt` 三条路径共用该投影，输入行不被原地修改 |
-| InsightAnalyzer | ✅ | 觉察 + 偏好 + 画像 → `InsightHypothesis` 列表，支持假设合并；解析 LLM 响应时复用共享 JSON helper，兼容对象封装、示例后的最终数组、JSONL 和 MiMo 的无名数组。新假设的文字依据按顺序去重，排除 MBTI 标签。空结果要求外层完整，区分明确空数组与整批损坏，避免误推进处理进度。 |
+| InsightAnalyzer | ✅ | 觉察 + 偏好 + 画像 → `InsightHypothesis` 列表，支持假设合并；解析 LLM 响应时复用共享 JSON helper，兼容对象封装、示例后的最终数组、JSONL 和 MiMo 的无名数组。新假设的文字依据按顺序去重，排除纯日期、无更新提示及 MBTI 标签。跳过只含缺少数据提示的笔记。空结果要求外层完整，区分明确空数组与整批损坏，避免误推进处理进度。 |
 | MBTI 输出归一（一致性 + 死区） | ✅ | `ProfileBuilder._normalize_mbti_payload` 在 LLM 输出落库前校验：pole 不属于该轴时丢弃而非改写、strength 夹到 [0.5,1.0]、`type` 与维度 pole 不一致时以维度重算、任一维度 strength < 0.60 时 confidence 压到 0.55 并记 WARNING。真实账号那次 ENTP 正建立在 EI=0.55 上，归一不翻转字母，只让「证据不足」在置信度上可见 |
 | 对话 meta-usage 门（`meta_usage.py`） | ✅ | 把「使用本产品」与「用户口味」分开：一轮对话若在讲 OpenBiliClaw 自身（命名产品，或同时出现 ≥2 个运维词），其中的候选兴趣只有在本事也是运维短语（「系统配置与测试」）时才丢弃；同一轮里出现的真实口味（「播客」）保留。候选过滤在 `DialogueInsightAnalyzer.extract` 内、解析之后执行，settles 不受影响；dialogue-insight prompt 同步加规则 9。离线修复用更严格的复合短语判定（≥2 个运维词或词表短语），「软件测试」只报人工复核不自动归档。同一判定也接进 `PreferenceAnalyzer._normalize_preference`：对话轮次本身会以 `dialogue` 事件入库，事件侧偏好分析会重新造出「系统配置与测试」，因此按 `source` 含 dialogue/对话/chat 且名字是复合运维短语时丢弃 |
 | 来源修复（`provenance_repair.py`） | ✅ | 纯函数规划器：剥掉 insight 里引用 MBTI 标签的 evidence（删空则作废假设）、用事件真实交互时间校验觉察笔记的时序断言（只有证实为假才隔离）、归档对话来源的产品运维兴趣与避雷主题，并保留 `archived_*` 与 `quarantined_notes` 供回滚审计。CLI `profile-repair-provenance` 默认 dry-run |
@@ -1552,6 +1552,8 @@ assert loaded.core.core_traits == profile.core.core_traits
 ### AwarenessAnalyzer / InsightAnalyzer
 
 `provenance_repair.is_mbti_evidence(text, mbti_type="")` 供新假设构建和历史清理共用。识别单独出现或与汉字相邻的 16 种大写类型码。仅对已知的当前有效类型忽略大小写。空标签、残缺类型和英文单词内部的子串不能单独触发过滤。生成新假设不会自动对历史数据运行清理。
+
+处理非空批次时，`InsightAnalyzer.analyze()` 忽略整行仅为「本次没有更新」「暂无新数据」等状态提示且没有趋势、情绪信息的笔记。全批仅有状态提示时直接返回空列表，不调用模型。混合批次只移除状态提示，保留用户明确否定、引用和带具体行为的记录。模型返回的纯日期或无更新提示不能作为独立证据，完整的日期加动作仍可用。
 
 `InsightAnalyzer.analyze()` 返回已写完整且至少保留一条非空文本依据的新假设。忽略空白、对象、非列表字段和其他非文字占位。依据首尾去空白后保序去重，并排除含独立人格类型标签的句子。同批有依据的记录仍可使用。此项不重写已存假设，也不要求转述与原笔记逐字相同。完整根数组或完整包装对象中的 `[]` 表示本批没有新假设，认知周期保存进度。空白回复、未闭合的唯一假设、字段冲突或没有可用假设的非空数组抛出 `InsightGenerationError`，本批起点不变。仍有完整假设时跳过受损项，一次使用其余记录。见[洞察进度回放](../testing/2026-12-27-token-quality.md#洞察与处理进度)。
 
