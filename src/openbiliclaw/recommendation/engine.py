@@ -369,6 +369,14 @@ def _batch_results_by_index(
     return matched if saw_identifier else None
 
 
+def _has_copy_fields(result: dict[str, Any]) -> bool:
+    """Look past empty format examples when the model echoes them before its answer."""
+    return all(
+        isinstance(value, str) and value.strip()
+        for value in (result.get("expression"), result.get("topic_label"))
+    )
+
+
 def _validated_expression_fields(
     result: object,
     *,
@@ -4257,7 +4265,7 @@ class RecommendationEngine:
             str(response.content),
             wrapper_keys=("results", "items", "expressions", "data"),
             allow_singleton=True,
-            item_predicate=lambda item: "expression" in item or "topic_label" in item,
+            item_predicate=_has_copy_fields,
         )
         if payload is None:
             raise ExpressionBatchMalformed(tuple(batch))
@@ -4270,7 +4278,7 @@ class RecommendationEngine:
 
         # Gather candidates first (keyed match, or positional for a lone item
         # where order is unambiguous) so we can reject a degenerate batch that
-        # repeats the same expression across distinct videos (violates rule 6;
+        # repeats the same expression across distinct videos (despite the prompt;
         # surfaces as identical 推荐语). Serving duplicate copy for different
         # videos is worse than serving none — the pool gate simply skips the
         # un-copied items until a healthier regeneration fills them.
@@ -4564,7 +4572,7 @@ class RecommendationEngine:
             payload = extract_llm_json_object(
                 str(response.content),
                 wrapper_keys=("result", "item", "expression", "data", "output"),
-                item_predicate=lambda item: "expression" in item or "topic_label" in item,
+                item_predicate=_has_copy_fields,
             )
             if payload is None:
                 raise ValueError("Expression response must be a JSON object.")

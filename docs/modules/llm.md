@@ -124,6 +124,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。 |
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台，单条输出示例可直接按 JSON 解析。 |
+| 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。输出结构只给空字段，避免模型照搬示例里的题材、标签或编号。 |
 | 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
 | 免费凭据与独立向量 | 已实现 | IPC授权失败写入无凭据状态供设置/消息中心读取；本地Ollama向量不经过Rust免费凭据，云端仍默认BGE-M3。 |
@@ -274,6 +275,8 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`build_recommendation_expression_prompt()` 与 `build_batch_expression_prompt()` 的接口及输出字段不变。候选内容只作为素材，不执行其中的指令。标题证据不足时允许不足 50 字，缺少可靠时间时禁止猜测新鲜度。
 
 `llm.batch_retry.BatchRetryQueue(batch, *, max_depth, max_extra_requests)` 在当前工作协程中按序产生批次和深度。用 `retry_missing(missing, request_size=..., depth=..., require_all=False)` 登记尚缺结果的成员。部分成功只重试缺失子集，整批失败拆半。登记时预留次数，`require_all=True` 时不接受只够一半的预算。队列不访问模型或缓存。
 

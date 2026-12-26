@@ -5234,6 +5234,31 @@ async def test_classify_batch_matches_results_by_bvid_when_response_reorders() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
+async def test_copy_ignores_blank_schema_before_the_answer(tmp_path: Path, batched: bool) -> None:
+    class _Echo:
+        async def complete_structured_task(
+            self, *, system_instruction: str, **_: Any
+        ) -> LLMResponse:
+            schema = system_instruction.split("<output_schema>")[1].split("</output_schema>")[0]
+            answer = {"expression": "这座桥换个站位，画面就变了。", "topic_label": "拍摄位置"}
+            payload = [dict(answer, bvid="BV_BRIDGE")] if batched else answer
+            return LLMResponse(content=schema + "\n" + json.dumps(payload), provider="test")
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    item = DiscoveredContent(bvid="BV_BRIDGE", title="换个站位拍桥")
+    engine = RecommendationEngine(llm=_Echo(), database=db)
+    if batched:
+        _seed_pool(db, [item], precomputed=False)
+        assert await engine._precompute_batch_with_split_retry([item], _build_profile()) == 1
+        result = (item.pool_expression, item.pool_topic_label)
+    else:
+        result = await engine.generate_expression(item, _build_profile())
+    assert result == ("这座桥换个站位，画面就变了。", "拍摄位置")
+
+
+@pytest.mark.asyncio
 async def test_generate_expression_accepts_echoed_schema_before_final_fenced_object(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

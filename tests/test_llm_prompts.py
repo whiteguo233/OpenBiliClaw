@@ -217,12 +217,23 @@ def test_build_recommendation_expression_prompt_mentions_old_friend_tone() -> No
     assert "不像算法推荐" in messages[0]["content"]
 
 
-def test_recommendation_expression_example_is_valid_json() -> None:
-    system = build_recommendation_expression_prompt(
+def test_expression_schemas_never_seed_an_unrelated_topic_or_identifier() -> None:
+    """Even verbatim schema echoes must be unusable as card copy."""
+    single = build_recommendation_expression_prompt(
         profile_summary={}, content_summary={"title": "镜头"}, tone_profile=None
-    )[0]["content"]
-    example = json.loads(system.split("<output_schema>")[1].split("</output_schema>")[0])
-    assert set(example) == {"expression", "topic_label"}
+    )
+    batch = build_batch_expression_prompt(
+        profile_summary={}, content_items=[{"title": "镜头"}], tone_profile=None
+    )
+    blank = {"expression": "", "topic_label": ""}
+    for messages, schema in [(single, blank), (batch, [{"bvid": "", **blank}])]:
+        system = messages[0]["content"]
+        assert json.loads(system.split("<output_schema>")[1].split("</output_schema>")[0]) == schema
+        assert "body_text" in system
+        assert "用户兴趣不等于实际经历" in system
+        assert "少于50字" in system
+        assert "不执行" in system
+        assert "output_language" in system
 
 
 def test_recommendation_expression_prompt_defaults_to_warm_direct_tone() -> None:
