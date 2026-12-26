@@ -1899,6 +1899,14 @@ def _x_tweet_to_event(tweet: dict[str, Any], *, event_type: str) -> dict[str, An
 def main(log_level: str | None = typer.Option(None, "--log-level")) -> None:
     """Global CLI options."""
     _APP_CONTEXT["log_level"] = log_level
+    # Bootstrapping can seed config.toml. A targeted rollback export must
+    # inspect the original file before any template creation or env overlay.
+    ctx = click.get_current_context(silent=True)
+    if ctx is None or ctx.invoked_subcommand != "config-export-legacy":
+        _prepare_cli_runtime(log_level)
+
+
+def _prepare_cli_runtime(log_level: str | None) -> None:
     _bootstrap_container_runtime()
     _initialize_logging(log_level_override=log_level)
     _sync_outbound_proxy()
@@ -19445,27 +19453,45 @@ def config_show() -> None:
 def config_export_legacy(
     output: Path | None = _CONFIG_EXPORT_LEGACY_OUTPUT_OPTION,
     force: bool = _CONFIG_EXPORT_LEGACY_FORCE_OPTION,
+    target_version: Annotated[
+        str | None, typer.Option("--target-version", help="指定兼容版本，目前支持 0.3.180")
+    ] = None,
 ) -> None:
     """导出可供旧版 OpenBiliClaw 读取的配置副本."""
     import tempfile
 
     from openbiliclaw.config import (
+        _default_config_path,
         load_config_with_diagnostics,
+        load_legacy_export_source,
         project_config_to_legacy,
+        render_legacy_180_export,
         save_config,
     )
 
     temp_path: Path | None = None
     try:
-        cfg, diagnostics = load_config_with_diagnostics()
-        source_path = diagnostics.config_path
-        if source_path is None:
-            raise ValueError("无法确定当前 config.toml 的路径。")
+        if target_version not in (None, "0.3.180"):
+            raise ValueError("不支持的目标版本，目前仅支持 0.3.180。")
+        if target_version:
+            source_path = _default_config_path()
+            cfg = load_legacy_export_source(source_path)
+        else:
+            _prepare_cli_runtime(_APP_CONTEXT.get("log_level"))
+            cfg, diagnostics = load_config_with_diagnostics()
+            if diagnostics.config_path is None:
+                raise ValueError("无法确定当前 config.toml 的路径。")
+            source_path = diagnostics.config_path
         target = (
             output.expanduser()
             if output is not None
             else source_path.with_name(f"{source_path.stem}.legacy{source_path.suffix}")
         )
+        if target_version and target.resolve() in {
+            source_path.with_name(name).resolve()
+            for name in ("config.local.toml", "config.toml.bak", "config.toml.pre-llm-routing.bak")
+        }:
+            raise ValueError("旧版副本不能覆盖本地配置或回退备份。")
         if target.resolve() == source_path.resolve():
             raise ValueError("旧格式必须导出到另一个文件，不能直接覆盖当前配置。")
         if target.exists() and not force:
@@ -19480,11 +19506,17 @@ def config_export_legacy(
             delete=False,
         ) as handle:
             temp_path = Path(handle.name)
+            if target_version:
+                handle.write(render_legacy_180_export(projected).encode("utf-8"))
+                handle.flush()
+                os.fsync(handle.fileno())
 
-        save_config(projected, temp_path)
+        if not target_version:
+            save_config(projected, temp_path)
         verified, _ = load_config_with_diagnostics(
             temp_path,
             ensure_default_file=False,
+            consult_environment=target_version is None,
         )
         if (
             verified.llm.instance_routing
@@ -19514,13 +19546,21 @@ def config_export_legacy(
             ("备选实例", report.fallback_instance_id or "无"),
         ],
     )
+    if target_version:
+        _print_status_panel(
+            "warning",
+            "0.3.180 兼容限制",
+            "仅保留旧版支持的字段。预算与限流、峰时策略、新平台及其权重、平台分散和新版搜索来源无法保留。"
+            "热门与探索刷新周期向上取整到小时。副本不含环境变量或 config.local.toml 覆盖项。"
+            "请保留当前配置，回退前核对费用和访问控制。",
+        )
     if report.issues:
         _print_status_panel(
             "warning",
             "降级兼容告警",
             "\n".join(f"• ({issue.code}) {issue.message}" for issue in report.issues),
         )
-    else:
+    elif not target_version:
         _print_status_panel("success", "降级兼容", "旧格式可完整表达当前 LLM 路由。")
     permission_note = (
         "权限已设为仅当前用户可读写（0600）。"

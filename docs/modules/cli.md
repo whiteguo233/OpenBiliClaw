@@ -123,7 +123,7 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 |------|------|------|
 | `config-show` | 显示当前配置、LLM 实例、全局调用链和最终默认实例 | ✅ |
 | `language [locale]` | 查看或切换界面 / CLI / 模型输出语言（`zh-Hans` / `zh-Hant` / `en`） | ✅ |
-| `config-export-legacy` | 导出可供旧二进制读取的固定 Provider 配置副本 | ✅ |
+| `config-export-legacy` | 导出固定 Provider 配置副本，可指定 0.3.180 的字段集 | ✅ |
 | `health-check` | 检查 LLM Provider 可用性 | ✅ |
 | `cost [--days N] [--by all\|day\|provider\|caller]` | 查看 `llm_usage` 的 LLM 花费：今日已花 / 上限、按天、按 provider/model、按 caller（含 cache 命中率） | ✅ |
 | `price [--provider P] [--model M] [--at ISO8601] [--sync]` | 查看/同步价格目录：基础价、CNY 换算、当前峰谷档位、下一次切换、置信度 | ✅ |
@@ -298,11 +298,25 @@ Provider 概览
 # 默认输出 config.legacy.toml
 openbiliclaw config-export-legacy
 
+# 回退至 0.3.180 时，另存一份旧版能够加载的配置
+openbiliclaw config-export-legacy --target-version 0.3.180 --output ./rollback/config.toml
+
 # 指定路径；确认覆盖已有的导出副本
 openbiliclaw config-export-legacy \
   --output ./rollback/config.toml \
   --force
 ```
+
+默认导出只转换模型路由，仍包含新版调度配置。回退到 **0.3.180** 时必须使用
+`--target-version 0.3.180` 或恢复升级前的原始配置。该选项目前仅支持此版本。
+定向导出仅读取磁盘上的 `config.toml`，忽略 `config.local.toml` 和运行时环境变量。
+文件缺失、为空或损坏时会拒绝导出，保留已有副本。
+定向导出会筛选旧版认识的字段，保留旧平台权重，将热门和探索刷新间隔向上取整到小时。
+旧版不支持当前聊天或已启用的 Embedding 路由时会拒绝导出。
+使用硅基流动免费模型时会停止导出，避免回退后自动切换到付费模型。
+停用的 Embedding 备选若不受旧版支持，副本会将其清空。灵感搜索只保留旧版支持的来源，开启后没有可保留的来源时拒绝导出。
+即使指定 `--force`，定向导出也不会
+替换当前 `config.local.toml`、`config.toml.bak` 和 `config.toml.pre-llm-routing.bak`。
 
 命令会写临时文件、用当前解析器按旧 schema 回读验证，成功后才替换目标。导出规则及告警如下：
 
