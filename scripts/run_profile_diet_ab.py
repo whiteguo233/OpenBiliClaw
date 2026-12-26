@@ -61,8 +61,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+
+if TYPE_CHECKING:
+    from openbiliclaw.soul.profile import SoulProfile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -3702,14 +3705,14 @@ def _build_engine(
         def _recent_viewed_content_keys(self) -> set[str]:
             return set()
 
-        def _evaluation_profile_summary(self, profile: object) -> dict[str, object]:
+        def _evaluation_profile_summary(self, profile: SoulProfile) -> dict[str, object]:
             if bool(getattr(self, "_replay_legacy_profile", False)):
                 return build_profile_summary(profile)
             # Production owns the compact view. Applying the transform again
             # would let replay drift if it ever stops being idempotent.
-            summary = ContentDiscoveryEngine._evaluation_profile_summary(profile)
+            summary: dict[str, object] = ContentDiscoveryEngine._evaluation_profile_summary(profile)
             if align_control_profile:
-                return omit_empty_content_profile_fields(summary)
+                summary = omit_empty_content_profile_fields(summary)
             return summary
 
         async def _related_interests_for_content(
