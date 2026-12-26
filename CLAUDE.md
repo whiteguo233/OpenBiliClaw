@@ -122,6 +122,8 @@ byte-identical across calls**. So:
    never be reserialized ad hoc at the prompt call site. Dialogue learning
    also uses canonical compact JSON for `<active_list>` when it contains
    insight references. Keep each hash, hypothesis, and array order intact.
+   Sponsored awareness renders `<current_evidence_ids>` as a compact array
+   of unique current IDs in first-seen order, separate from read-only history.
    For single and batch recommendation copy, render the existing profile
    layers with `PromptLayerRenderCache.render_json_layers(..., compact=True)`.
    The unified keyword planner uses the same compact layer renderer. Bilibili

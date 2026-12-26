@@ -454,3 +454,37 @@ async def test_plain_awareness_recovers_siblings_in_mixed_wrapped_array() -> Non
         events=[{"id": 9}], preference={}, soul_profile={}
     )
     assert [note.observation for note in notes] == ["一", "三"]
+
+
+@pytest.mark.parametrize(
+    "claimed",
+    [[11.9], [11, True], [11, None], [11, "1_2"], [11, float("inf")], ["1.1e1", 12]],
+)
+async def test_bad_citation_never_turns_into_a_precise_event_match(claimed: list[object]) -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
+
+    service = FakeStructuredService(
+        json.dumps(
+            {
+                "notes": [
+                    {"observation": "引用有误", "source_event_ids": claimed},
+                    {"observation": "正常的观察", "source_event_ids": [" 12 ", 11.0, 12]},
+                ]
+            }
+        )
+    )
+    notes, _ = await AwarenessAnalyzer(service).analyze_with_confusions(
+        events=[{"id": 11}, {"id": 12}, {"id": 13}], preference={}, soul_profile={}
+    )
+    assert len(service.calls) == 1
+    assert notes[0].source_event_ids == [11, 12, 13]
+    assert notes[0].source_event_ids_approximate
+    assert notes[1].source_event_ids == [12, 11]
+    assert not notes[1].source_event_ids_approximate
+
+
+def test_awareness_input_evidence_has_only_distinct_positive_integer_ids() -> None:
+    from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
+
+    raw = [5, "5", " 6 ", 7.0, 8.4, "9_0", True, -3, 0, None, float("inf"), 1e25]
+    assert AwarenessAnalyzer._event_ids_from([{"id": value} for value in raw]) == [5, 6, 7]

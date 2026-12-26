@@ -7,7 +7,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
 from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLMResponse
@@ -29,6 +29,9 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
 
 from .profile import AwarenessNote
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -127,16 +130,15 @@ class AwarenessAnalyzer:
         ids are derived from ``events``. Free-mode prompts separate this batch
         from read-only historical context and reject out-of-batch citations.
         """
-        evidence_ids = (
-            list(source_event_ids) if source_event_ids is not None else self._event_ids_from(events)
-        )
+        evidence_ids = self._event_ids_from(events, source_event_ids)
+        current, lookback = self._split_prompt_events("soul.awareness", events, evidence_ids)
         messages = build_awareness_prompt(
-            events=self._prompt_events(events, evidence_ids),
+            events=current,
             preference_summary=preference,
             soul_profile=soul_profile,
             input_view=self.plain_prompt_view,
         )
-        self._add_sponsored_citation_boundary(messages, evidence_ids, events)
+        self._add_sponsored_citation_boundary(messages, evidence_ids, lookback)
         try:
             complete_structured = self.registry.complete_structured_task
             response = await complete_structured(
@@ -158,17 +160,16 @@ class AwarenessAnalyzer:
         return self._build_notes(payload, evidence_ids)
 
     @staticmethod
-    def _event_ids_from(events: list[dict[str, object]]) -> list[int]:
-        ids: list[int] = []
-        for event in events:
-            raw = event.get("id")
-            if isinstance(raw, bool) or not isinstance(raw, int | str | float):
-                continue
-            try:
-                ids.append(int(raw))
-            except (TypeError, ValueError):
-                continue
-        return ids
+    def _event_ids_from(
+        events: list[dict[str, object]], source_event_ids: list[int] | None = None
+    ) -> list[int]:
+        """Keep the batch's ordered IDs without inventing a match for bad input."""
+        values: Iterable[object] = (
+            source_event_ids if source_event_ids is not None else (row.get("id") for row in events)
+        )
+        return list(
+            dict.fromkeys(number for value in values if (number := _event_id(value)) is not None)
+        )
 
     async def analyze_with_confusions(
         self,
@@ -189,17 +190,18 @@ class AwarenessAnalyzer:
         ``analyze()`` (same ``_build_note`` + evidence attribution), and
         confusion candidates are whitelist-validated dicts (bad rows dropped).
         """
-        evidence_ids = (
-            list(source_event_ids) if source_event_ids is not None else self._event_ids_from(events)
+        evidence_ids = self._event_ids_from(events, source_event_ids)
+        current, lookback = self._split_prompt_events(
+            "soul.awareness_confusions", events, evidence_ids
         )
         messages = build_awareness_with_confusions_prompt(
-            events=self._prompt_events(events, evidence_ids),
+            events=current,
             preference_summary=preference,
             soul_profile=soul_profile,
             existing_confusions=existing_confusions,
             input_view=self.confusions_prompt_view,
         )
-        self._add_sponsored_citation_boundary(messages, evidence_ids, events, validation_feedback)
+        self._add_sponsored_citation_boundary(messages, evidence_ids, lookback, validation_feedback)
         try:
             complete_structured = self.registry.complete_structured_task
             response = await complete_structured(
@@ -220,53 +222,56 @@ class AwarenessAnalyzer:
         self._ground_sponsored_dates(response, notes_payload, events, evidence_ids)
         return self._build_notes(notes_payload, evidence_ids), confusions_payload
 
-    def _prompt_events(
-        self, events: list[dict[str, object]], evidence_ids: list[int]
-    ) -> list[dict[str, object]]:
+    def _split_prompt_events(
+        self, caller: str, events: list[dict[str, object]], evidence_ids: list[int]
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]] | None]:
+        """Use the actual task route for both event selection and citation rules."""
         from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
 
-        if not uses_sponsored_route(self.registry, "soul.awareness"):
-            return events
+        if not uses_sponsored_route(self.registry, caller):
+            return events, None
         allowed = set(evidence_ids)
-        return [event for event in events if set(_coerce_event_ids([event.get("id")])) & allowed]
+        current: list[dict[str, object]] = []
+        historical: list[dict[str, object]] = []
+        for event in events:
+            if _event_id(event.get("id")) in allowed:
+                current.append(event)
+            else:
+                historical.append(event)
+        return current, historical
 
+    @staticmethod
     def _add_sponsored_citation_boundary(
-        self,
         messages: list[dict[str, str]],
         evidence_ids: list[int],
-        events: list[dict[str, object]],
+        historical: list[dict[str, object]] | None,
         validation_feedback: str = "",
     ) -> None:
-        from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
+        if historical is None:
+            return
+        from openbiliclaw.soul.event_provenance import prepare_cognition_events
+        from openbiliclaw.sources.event_format import render_retraction_marked_events
 
-        if uses_sponsored_route(self.registry, "soul.awareness"):
-            from openbiliclaw.soul.event_provenance import prepare_cognition_events
-            from openbiliclaw.sources.event_format import render_retraction_marked_events
-
-            allowed = set(evidence_ids)
-            historical = [
-                event for event in events if not set(_coerce_event_ids([event.get("id")])) & allowed
-            ]
-            # Keep history's dates/content for trends, but never offer its IDs
-            # in the list from which this batch's provenance is selected.
-            lookback = [
-                {key: value for key, value in event.items() if key != "id"}
-                for event in prepare_cognition_events(render_retraction_marked_events(historical))
-            ]
-            messages[0]["content"] += _SPONSORED_CITATION_INSTRUCTIONS
+        # Keep history's dates/content for trends, but never offer its IDs
+        # in the list from which this batch's provenance is selected.
+        lookback = [
+            {key: value for key, value in event.items() if key != "id"}
+            for event in prepare_cognition_events(render_retraction_marked_events(historical))
+        ]
+        messages[0]["content"] += _SPONSORED_CITATION_INSTRUCTIONS
+        messages[1]["content"] += (
+            "\n<read_only_lookback>\n"
+            + json.dumps(lookback, ensure_ascii=False, indent=2, sort_keys=True)
+            + "\n</read_only_lookback>\n<current_evidence_ids>\n"
+            + json.dumps(evidence_ids, separators=(",", ":"))
+            + "\n</current_evidence_ids>"
+        )
+        if validation_feedback in {"source_event_ids", "consecutive_days"}:
             messages[1]["content"] += (
-                "\n<read_only_lookback>\n"
-                + json.dumps(lookback, ensure_ascii=False, indent=2, sort_keys=True)
-                + "\n</read_only_lookback>\n<current_evidence_ids>\n"
-                + json.dumps(evidence_ids, ensure_ascii=False, indent=2)
-                + "\n</current_evidence_ids>"
+                "\n<validation_feedback>\n"
+                + json.dumps({"invalid_field": validation_feedback}, sort_keys=True)
+                + "\n</validation_feedback>"
             )
-            if validation_feedback in {"source_event_ids", "consecutive_days"}:
-                messages[1]["content"] += (
-                    "\n<validation_feedback>\n"
-                    + json.dumps({"invalid_field": validation_feedback}, sort_keys=True)
-                    + "\n</validation_feedback>"
-                )
 
     @staticmethod
     def _ground_sponsored_dates(
@@ -284,15 +289,19 @@ class AwarenessAnalyzer:
 
         dates: dict[int, str] = {}
         for event in apply_event_provenance(events):
-            event_ids = _coerce_event_ids([event.get("id")])
+            event_id = _event_id(event.get("id"))
             metadata = event_metadata(event)
             timestamp = parse_event_timestamp(metadata)
-            if event_ids and timestamp is not None and metadata.get("time_quality") != "ingest":
-                dates[event_ids[0]] = timestamp.date().isoformat()
+            if (
+                event_id is not None
+                and timestamp is not None
+                and metadata.get("time_quality") != "ingest"
+            ):
+                dates[event_id] = timestamp.date().isoformat()
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            cited = _coerce_event_ids(row.get("source_event_ids")) or evidence_ids
+            cited = _claimed_event_ids(row.get("source_event_ids")) or evidence_ids
             # Unknown time in any referenced event makes the represented time
             # uncertain. An unrelated newer event cannot date an older note.
             row["date"] = (
@@ -321,10 +330,10 @@ class AwarenessAnalyzer:
             return
         allowed = set(evidence_ids)
         for row in rows:
-            if isinstance(row, dict) and any(
-                event_id not in allowed
-                for event_id in _coerce_event_ids(row.get("source_event_ids"))
-            ):
+            if not isinstance(row, dict):
+                continue
+            claimed = _claimed_event_ids(row.get("source_event_ids"))
+            if claimed is None or not allowed.issuperset(claimed):
                 # Raise before producing any notes. Cognition already retries
                 # AwarenessGenerationError and preserves its watermark on failure.
                 raise AwarenessGroundingError("source_event_ids")
@@ -491,9 +500,11 @@ class AwarenessAnalyzer:
         # approximate one, so a single bad id demotes the whole note back to
         # batch attribution rather than silently keeping the survivors.
         allowed = set(source_event_ids)
-        claimed = _coerce_event_ids(raw_item.get("source_event_ids"))
+        claimed = _claimed_event_ids(raw_item.get("source_event_ids"))
         precise: list[int] = []
-        if claimed:
+        if claimed is None:
+            logger.warning("Malformed event citation, using approximate batch attribution")
+        elif claimed:
             unknown = [item for item in claimed if item not in allowed]
             if unknown:
                 logger.warning(
@@ -534,7 +545,10 @@ def _claimed_consecutive_days(text: str) -> list[int]:
     ):
         raw = match.group(1)
         if raw.isdecimal():
-            counts.append(int(raw))
+            try:
+                counts.append(int(raw))
+            except ValueError as exc:
+                raise AwarenessGroundingError("consecutive_days") from exc
         elif "十" in raw:
             tens, _, ones = raw.partition("十")
             counts.append(digits.get(tens, 1) * 10 + digits.get(ones, 0))
@@ -543,28 +557,37 @@ def _claimed_consecutive_days(text: str) -> list[int]:
     return counts
 
 
-def _coerce_event_ids(value: object) -> list[int]:
-    """Read a note's claimed evidence ids, dropping anything unusable.
-
-    Order-preserving and deduplicated so a model repeating an id cannot inflate
-    the chain. ``bool`` is rejected explicitly (it is an ``int`` subclass).
-    """
-    if not isinstance(value, list):
-        return []
-    seen: set[int] = set()
-    ids: list[int] = []
-    for item in value:
-        if isinstance(item, bool) or not isinstance(item, int | str | float):
-            continue
+def _event_id(value: object) -> int | None:
+    """Read a positive event ID without rounding or interpreting separators."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        # Above the binary64 safe integer range even adjacent IDs can coincide.
+        return int(value) if value.is_integer() and 0 < value < 2**53 else None
+    if isinstance(value, str) and value.strip().isdecimal():
         try:
-            number = int(item)
-        except (TypeError, ValueError):
-            continue
-        if number in seen:
-            continue
-        seen.add(number)
-        ids.append(number)
-    return ids
+            number = int(value)
+        except ValueError:  # Python's maximum integer-string length
+            return None
+        return number if number > 0 else None
+    return None
+
+
+def _claimed_event_ids(value: object) -> list[int] | None:
+    """Distinguish missing citations ([]) from malformed ones (None)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return None
+    ids: dict[int, None] = {}
+    for item in value:
+        number = _event_id(item)
+        if number is None:
+            return None
+        ids[number] = None
+    return list(ids)
 
 
 def _clamp_unit(value: object) -> float:
