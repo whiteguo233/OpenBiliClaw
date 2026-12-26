@@ -1,0 +1,288 @@
+"""Replay synthetic requests through the application with an in-process model.
+
+Run with `python -m scripts.benchmark_token_inputs`. The default counter needs
+no tokenizer or network. Optional tiktoken encodings may download vocabulary
+files on first use. Only aggregate counts are emitted. Measure a different
+revision by putting that revision's src directory first on PYTHONPATH.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import tempfile
+from collections.abc import Callable
+from datetime import UTC, datetime
+from importlib import import_module
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
+from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.prompts import (
+    build_explore_domains_prompt,
+    build_search_queries_prompt,
+    content_evaluation_clock,
+)
+from openbiliclaw.memory.manager import MemoryManager
+from openbiliclaw.recommendation.engine import RecommendationEngine
+from openbiliclaw.soul.engine import SoulEngine
+from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
+from openbiliclaw.soul.profile_builder import ProfileBuilder
+from openbiliclaw.soul.profile_views import build_query_generation_profile_summary
+from openbiliclaw.storage.database import Database
+
+_TokenCounter = Callable[[str], int]
+_Report = dict[str, dict[str, Any]]
+_TOPICS = ("立交桥", "月食", "山地骑行", "古典音乐", "街头人像")
+_UNKNOWN_TIME = {
+    "temporal_class": "unknown",
+    "temporal_confidence": 0.0,
+    "temporal_reason": "",
+    "temporal_validity_mode": "none",
+    "temporal_valid_until": "",
+    "temporal_scope": "none",
+    "temporal_evidence": "",
+    "temporal_state": "unknown",
+}
+
+
+def _section(user: str, tag: str) -> Any:
+    return json.loads(user.split(f"<{tag}>", 1)[1].split(f"</{tag}>", 1)[0])
+
+
+class _Recorder:
+    """Collect request sizes and respond with known IDs in reverse order."""
+
+    def __init__(self, count_tokens: _TokenCounter | None) -> None:
+        self.count_tokens = count_tokens
+        self.report: _Report = {}
+        self.scope = ""
+
+    def record(self, case: str, text: str) -> dict[str, Any]:
+        stats = self.report.setdefault(case, {"calls": 0, "input_chars": 0, "input_bytes": 0})
+        stats["calls"] += 1
+        stats["input_chars"] += len(text)
+        stats["input_bytes"] += len(text.encode())
+        if self.count_tokens is not None:
+            stats["input_tokens"] = stats.get("input_tokens", 0) + self.count_tokens(text)
+        return stats
+
+    async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> LLMResponse:
+        stats = self.record(self.scope, "".join(row["content"] for row in messages))
+        active = _section(messages[-1]["content"], "active_list")
+        stats["settlement_targets"] = len(active.get("insights", []))
+        return LLMResponse(content='{"candidates":[],"settles":[]}', provider="test")
+
+    async def complete_structured_task(
+        self, *, system_instruction: str, user_input: str, caller: str = "", **kwargs: Any
+    ) -> LLMResponse:
+        case = {
+            "soul.profile_build": "portrait",
+            "discovery.evaluate_batch": "partial_evaluation",
+            "recommendation.write_expression": "pool_copy",
+            "recommendation.expression": "live_copy",
+        }[caller]
+        stats = self.record(case, system_instruction + user_input)
+        data: object
+        if case == "portrait":
+            notes = _section(user_input, "recent_awareness")
+            confirmed = _section(user_input, "history_summary")["confirmed_self_descriptions"]
+            stats.update(
+                recent_notes=len(notes),
+                latest_preserved=notes[-1]["observation"].endswith("159"),
+                confirmed_preserved=len(set(confirmed) & {f"假设{i}" for i in range(24)}),
+                rejected_in_prompt="已否定的假设" in user_input,
+            )
+            data = {
+                "personality_portrait": "你最近经常比较不同视角下的城市建筑，也会留意拍摄地点与用光之间的关系。",
+                "core_traits": ["细致"],
+                "cognitive_style": ["比较"],
+                "motivational_drivers": [],
+                "deep_needs": [],
+                "values": [],
+                "life_stage": "",
+                "current_phase": "观察记录",
+            }
+        elif case == "partial_evaluation":
+            payload = _section(user_input, "content_batch")
+            rows = payload["items"] if isinstance(payload, dict) else payload
+            stats.setdefault("batch_sizes", []).append(len(rows))
+            key = "id" if "id" in rows[0] else "bvid"
+            data = {
+                "results": [
+                    None
+                    if stats["calls"] == 1 and row["title"] == "样本2"
+                    else {key: row[key], "score": 0.8, "reason": row["title"], **_UNKNOWN_TIME}
+                    for row in reversed(rows)
+                ]
+            }
+        else:
+            data = self._copy(user_input, stats, case)
+        return LLMResponse(content=json.dumps(data, ensure_ascii=False), provider="test")
+
+    @staticmethod
+    def _copy(user: str, stats: dict[str, Any], case: str) -> object:
+        def pair(row: dict[str, str]) -> dict[str, str]:
+            return {"expression": case + row["title"], "topic_label": row["title"]}
+
+        if "<content_batch>" not in user:
+            return pair(_section(user, "content_summary"))
+        rows = _section(user, "content_batch")
+        common = user.split("<source_platform>")[1].split("</source_platform>")[0].strip()
+        stats["body_repeats"] = sum(
+            bool(row.get("description")) and row.get("body_text", "").startswith(row["description"])
+            for row in rows
+        )
+        stats["wrong_platforms"] = sum(
+            row.get("source_platform", common) != _platform(_TOPICS.index(row["title"]))
+            for row in rows
+        )
+        return [{"bvid": row["bvid"], **pair(row)} for row in reversed(rows)]
+
+
+def _platform(index: int) -> str:
+    return "zhihu" if index % 2 else "bilibili"
+
+
+async def _exercise_memory(recorder: _Recorder, root: Path) -> None:
+    notes = [
+        {
+            "observation": f"比较不同视角下的立交桥，记录取景位置{i}",
+            "note_id": f"n{i}",
+            "source_event_ids": list(range(i, i + 50)),
+        }
+        for i in range(160)
+    ]
+    insights = [
+        {"hypothesis": f"假设{i}", "user_verdict": "confirmed" if i < 24 else ""} for i in range(95)
+    ] + [{"hypothesis": "已否定的假设", "user_verdict": "rejected"}]
+    await ProfileBuilder(recorder).build(
+        history=[], preference={}, awareness_notes=notes, active_insights=insights
+    )
+    memory = MemoryManager(root / "memory")
+    memory.initialize()
+    memory.get_layer("insight").data["hypotheses"] = insights
+    memory.get_layer("awareness").data["notes"] = notes
+    # Exercise only the direct completion path. Do not construct a provider
+    # registry or implement alternate routing on this recording test double.
+    soul = SoulEngine(llm=recorder, memory=memory)  # type: ignore[arg-type]
+    for scope in ("chat", "probe"):
+        recorder.scope = scope
+        await soul.learn_from_dialogue(
+            user_message="我会留意具体的操作示例。",
+            assistant_reply="明白。",
+            session="popup",
+            scope=scope,
+        )
+
+
+async def _exercise_copy(recorder: _Recorder, root: Path, profile: SoulProfile) -> None:
+    db = Database(root / "benchmark.db")
+    db.initialize()
+    try:
+        engine = RecommendationEngine(database=db, llm=recorder)
+        cards = []
+        for i, topic in enumerate(_TOPICS):
+            source = _platform(i)
+            key = f"zhihu:{i}" if source == "zhihu" else f"BVdemo{i}"
+            body = f"{topic}的主题片段，列出地点与背景。" * 15
+            fields: dict[str, Any] = {
+                "title": topic,
+                "description": body[:100],
+                "body_text": body,
+                "source_platform": source,
+                "style_key": "hands_on",
+                "topic_group": topic,
+                "relevance_score": 0.95,
+            }
+            cards.append(DiscoveredContent(bvid=key, **fields))
+            db.cache_content(key, source=source + "-task", **fields, **_UNKNOWN_TIME)
+        await engine._precompute_batch(cards, profile)
+        recorder.report["pool_copy"]["correct_cards"] = sum(
+            card.pool_expression == "pool_copy" + card.title and card.pool_topic_label == card.title
+            for card in cards
+        )
+        result = await engine.serve(profile, expression_mode="realtime", limit=len(cards))
+        recorder.report["live_copy"]["correct_cards"] = sum(
+            rec.expression == "live_copy" + rec.content.title
+            and rec.topic_label == rec.content.title
+            for rec in result
+        )
+    finally:
+        db.close()
+
+
+async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Measure model-bound text and structural correctness on fixed synthetic inputs."""
+    recorder = _Recorder(count_tokens)
+    profile = SoulProfile(
+        core_traits=["好奇", "细致"],
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name=f"{topic}专题{i}", category=topic, weight=0.9 - 0.01 * i)
+                for i in range(12)
+                for topic in _TOPICS
+            ],
+            disliked_topics=["理财荐股"],
+        ),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        await _exercise_memory(recorder, Path(tmp))
+        await _exercise_copy(recorder, Path(tmp), profile)
+    summary = build_query_generation_profile_summary(profile)
+    for case, builder in (
+        ("search", build_search_queries_prompt),
+        ("explore", build_explore_domains_prompt),
+    ):
+        prompts = builder(profile_summary=summary)
+        text = "".join(message["content"] for message in prompts)
+        recorder.record(case, text)["dislike_preserved"] = "理财荐股" in text
+
+    candidates = [
+        DiscoveredContent(
+            bvid=f"BVtest{i}",
+            title=f"样本{i}",
+            source_strategy="trending",
+            body_text="成片与拍摄地点对照，标出两种焦段的取景范围。" * 30,
+        )
+        for i in range(16)
+    ]
+    valid: set[int] = set()
+    clock = content_evaluation_clock(now=datetime(2026, 12, 27, tzinfo=UTC))
+    with patch("openbiliclaw.llm.prompts.content_evaluation_clock", return_value=clock):
+        scores = await ContentDiscoveryEngine(llm_service=recorder)._evaluate_batch(
+            candidates, profile, apply_batch_caps=False, valid_score_indices=valid
+        )
+    recorder.report["partial_evaluation"]["correct_scores"] = sum(
+        index in valid and score == 0.8 and row.relevance_reason == row.title
+        for index, (score, row) in enumerate(zip(scores, candidates, strict=True))
+    )
+    return recorder.report
+
+
+def main() -> None:
+    """Print one aggregate JSON report for the selected checkout."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
+    args = parser.parse_args()
+    counter = None
+    if args.encoding:
+        try:
+            tiktoken = import_module("tiktoken")
+        except ImportError:
+            parser.error("--encoding requires optional tiktoken")
+        encoding = tiktoken.get_encoding(args.encoding)
+
+        def count(text: str) -> int:
+            return len(encoding.encode_ordinary(text))
+
+        counter = count
+    report = asyncio.run(run_benchmark(count_tokens=counter))
+    print(json.dumps({"encoding": args.encoding, "cases": report}, indent=2, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
