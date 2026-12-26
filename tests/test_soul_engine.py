@@ -603,6 +603,32 @@ async def test_get_profile_raises_when_soul_not_initialized(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_manual_cognition_without_evidence_skips_calls_and_preserves_memory(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    memory.get_layer("soul").data["core"] = {"mbti": {"type": "ENTP"}}
+    memory.get_layer("insight").data["hypotheses"] = [{"hypothesis": "尚待确认的判断"}]
+    registry = FakeRegistry("[]")
+    engine = SoulEngine(llm=registry, memory=memory)
+
+    assert await engine.generate_awareness_note() == ""
+    assert await engine.generate_insight() == ""
+    unusable = [
+        {"observation": "  "},
+        {},
+        {"observation": None},
+        {"observation": {"text": "旧字段"}},
+    ]
+    memory.get_layer("awareness").data["notes"] = [dict(item) for item in unusable]
+    assert await engine.generate_insight() == ""
+    assert not registry.calls
+    assert memory.get_layer("insight").data["hypotheses"] == [{"hypothesis": "尚待确认的判断"}]
+    assert memory.get_layer("awareness").data["notes"] == unusable
+
+
+@pytest.mark.asyncio
 async def test_generate_awareness_note_saves_awareness_layer(tmp_path: Path) -> None:
     memory = MemoryManager(tmp_path)
     memory.initialize()

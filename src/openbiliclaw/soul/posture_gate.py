@@ -288,6 +288,7 @@ class PostureGate:
                 raise
         parsed = parse_complete_llm_json_object(getattr(response, "content", "") or "")
         if parsed is None:
+            logger.warning("posture gate returned non-dict JSON or an invalid object")
             raise _GateOutputError("unparseable gate response")
         verdict = model_text(parsed.get("verdict")).lower()
         if verdict not in _VALID_VERDICTS:

@@ -228,8 +228,8 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 来源修复（`provenance_repair.py`） | ✅ | 纯函数规划器：剥掉 insight 里引用 MBTI 标签的 evidence（删空则作废假设）、用事件真实交互时间校验觉察笔记的时序断言（只有证实为假才隔离）、归档对话来源的产品运维兴趣与避雷主题，并保留 `archived_*` 与 `quarantined_notes` 供回滚审计。CLI `profile-repair-provenance` 默认 dry-run |
 | CognitionCycle | ✅ | 半日节流生成 awareness + insight 并同步到 `OnionProfile`；仅在 preference 与 soul 都为空的早期初始化状态跳过，已有任一层时仍会运行，避免已初始化画像因 preference 暂空而长期不产出觉察；awareness 失败时单次重试（间隔 2s），仍失败则记 WARNING 且**不推进** `last_awareness_at`，下一 tick 立即重试而不是空等 12h |
 | CognitionCycle 游标增量取数 | ✅ | 觉察/洞察改**内容游标 + 大批量**取数，取代旧固定窗口（觉察曾 `query_events(limit=50)`、洞察曾全量读觉察）。觉察按 `last_awareness_event_id`（写进 `cognition_cycle_state.json`）只读 `id > 水位` 的事件，无新事件即跳过不调 LLM；单批容量 `_AWARENESS_EVENT_BATCH_SIZE=300`（按 256k+ 长上下文模型设计，~100 token/事件，正常 12h 窗口单次调用即可，**不为几十个事件强行分批**），仅积压超 300 才分批、作为防超大积压的安全网；每批成功后**逐批推进水位**（中途失败不丢已处理批），首批附 10 条已处理事件作趋势上下文；积压超 `_AWARENESS_BACKLOG_CAP=900` 时水位跳到最新窗口并记 WARNING（不静默丢）。洞察按 `last_insight_awareness_index`（觉察 append-only 的位置游标）只读新觉察、单批 `_INSIGHT_NOTE_BATCH_SIZE=150`（cap 450），并把当前活跃假设作 `existing_hypotheses` 上下文透传（`build_insight_prompt` 新增形参，system 仍静态、缓存不破）。批量 LLM 调用用更大的 `_COGNITION_MAX_TOKENS=32768`，两个 analyzer 的 `analyze()` 新增 `max_tokens` 形参。issue #169 起，`_AWARENESS_EVENT_BATCH_SIZE` / `_INSIGHT_NOTE_BATCH_SIZE` / `_COGNITION_MAX_TOKENS` 三处常量可通过 `[soul] awareness_event_batch_size` / `insight_note_batch_size` / `cognition_max_tokens` 配置覆盖（默认值仍为 300 / 150 / 32768），适配 80-100K 上下文的本地模型（如 qwen3.8-27B） |
-| SoulEngine.generate_awareness_note() | ✅ | 生成并持久化 `awareness.json` |
-| SoulEngine.generate_insight() | ✅ | 生成并持久化 `insight.json` |
+| SoulEngine.generate_awareness_note() | ✅ | 有事件时生成并持久化 `awareness.json`，空事件窗口跳过模型。 |
+| SoulEngine.generate_insight() | ✅ | 只用含有效文字观察的笔记生成并持久化 `insight.json`，无可用观察时跳过模型。 |
 | SoulEngine.update_from_feedback() | ✅ | compatibility facade 仍按 feedback event → 假设对象 → rebuild marker 的历史顺序工作；三段分别提取为 `apply_feedback_object()`（confirm→validated+置信度≥0.75，reject→未验证+≤0.35）、`mark_feedback_rebuild()` 与只读 `feedback_result()`。对话结算公开 admission façade `submit_hypothesis_settlement()` / `submit_confusion_answer_settlement()` / `submit_confusion_settlement()` 只构造 immutable payload 并等待唯一 queue worker；仅实际 worker Task 可调用 `_apply_*`。内部层先校验受理时冻结的 `AnchorAdmissionSnapshot`，再读取/创建 immutable ref winner。旧 `settle_*` direct executor、执行期 current-anchor 补抓、claim/lease/segment CAS 与恢复 scanner 均已删除；`applied=1` 才发布对象与全端投影。卡片四动作、legacy、锚建立/释放/恢复、普通 chat settles、探针与疑惑归属重放均已接入同一队列。 |
 | SoulEngine.process_feedback_batch_if_needed() | ✅ | **默认是统一兴趣线的 durable owner**：`scheduler.unified_interest_line=true` 时持续读取 pipeline checkpoint 的 feedback cursor 之后的新行，只把显式 `like/dislike/comment/dismiss` 且非 import 的内容反馈转成稳定 `feedback-event-{row_id}` 信号；`checkpointed_enqueue_batch()` 将 buffer+cursor 原子发布到同一 `pipeline_state.json`，再用 `tick_if_buffered()` 消费。hypothesis/import 行跳过但推进 cursor，retraction 保留普通行为折价路径。v0.3.191 升级首次先用 owner-v2 cutover fence 跳过旧 direct-owned 尾部，边界按最大 row id 而非 `created_at`；`feedback_state.json` 只作兼容 provenance。`/api/feedback` 只落账并唤醒 scheduler，不等待 pipeline/LLM；启动时也主动恢复一次。`false` 才回到旧批线。三个调用方接口不变 |
 | SoulEngine.record_immediate_feedback_cognition() | ✅ | 单条 `dislike/comment` 可即时写入结构化 cognition card，供插件画像页展示；评论类更新会带上对应内容标题，并以中性直接反馈记录，不预设正负向 |
@@ -1043,6 +1043,8 @@ system prompt 的核心约束是：
 换句话说，系统当前追求的是：**先把“你最近说了什么、做了什么”记稳，再在足够证据累计后，谨慎地改写“你是谁”**。
 
 ## 公开 API
+
+`SoulEngine.generate_awareness_note()` 在最近事件列表为空时返回空字符串。`generate_insight()` 先校验原始 `observation`，避免把缺失、空白、对象或 null 转成文字证据。如果本次没有可用笔记，同样返回空字符串。这两条手动路径跳过请求时不改写本地记忆，也不改变后台增量处理的游标。画像重建若收到无法完整解码的判断对象，保留原有诊断告警，不记录原始回答。
 
 `AwarenessAnalyzer.analyze_with_confusions()` 分开读取 `notes` 与 `confusions`。两组都可以包含 `observation`，不能仅凭字段同名把疑惑当成观察。两条觉察入口都不为未写完的记录补全括号。首条就截断且无可恢复的分组时，抛出 `AwarenessGenerationError`，沿用原有的重试预算。
 

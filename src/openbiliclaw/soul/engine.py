@@ -3979,6 +3979,8 @@ class SoulEngine:
             Natural language awareness note.
         """
         events = self._memory.query_events(limit=50)
+        if not events:
+            return ""
         notes = await self._awareness_analyzer.analyze(
             events=events,
             preference=self._memory.get_layer("preference").data,
@@ -4001,7 +4003,9 @@ class SoulEngine:
         Returns:
             Natural language insight.
         """
-        awareness_notes = self._load_awareness_notes()
+        awareness_notes = self._load_awareness_notes(require_observation=True)
+        if not awareness_notes:
+            return ""
         insights = await self._insight_analyzer.analyze(
             awareness_notes=awareness_notes,
             preference=self._memory.get_layer("preference").data,
@@ -4013,10 +4017,20 @@ class SoulEngine:
         self._save_insights(merged)
         return insights[0].hypothesis
 
-    def _load_awareness_notes(self) -> list[AwarenessNote]:
+    def _load_awareness_notes(self, *, require_observation: bool = False) -> list[AwarenessNote]:
         layer_data = self._memory.get_layer("awareness").data
         notes = layer_data.get("notes", [])
-        return [awareness_note_from_dict(item) for item in notes if isinstance(item, dict)]
+        # Keep the stored rows for merges. For a manual generation, validate
+        # evidence before the legacy decoder can stringify nulls or objects.
+        return [
+            awareness_note_from_dict(item)
+            for item in notes
+            if isinstance(item, dict)
+            and (
+                not require_observation
+                or (isinstance(item.get("observation"), str) and item["observation"].strip())
+            )
+        ]
 
     def _persist_init_cognition_drafts(self, context: dict[str, Any]) -> None:
         """Write init's awareness/insight drafts into the long-term layers.
