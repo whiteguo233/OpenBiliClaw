@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Protocol, cast
 from openbiliclaw.llm.base import (
     LLMProviderError,
     LLMResponse,
+    classify_llm_failure_kind,
     is_llm_moderation_error,
     is_reasoning_budget_exhausted,
 )
@@ -21,6 +22,11 @@ from openbiliclaw.llm.json_utils import (
 )
 from openbiliclaw.llm.prompts import build_preference_analysis_prompt
 from openbiliclaw.llm.service import LLMServiceError, is_llm_rate_limit_error
+from openbiliclaw.llm.sponsored_errors import (
+    SponsoredBalanceLowError,
+    SponsoredQuotaExceededError,
+    find_sponsored_error,
+)
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
 from openbiliclaw.soul.event_filters import filter_events_by_satisfaction
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
@@ -627,11 +633,9 @@ class PreferenceAnalyzer:
 
     @staticmethod
     def _is_free_transient_error(exc: BaseException) -> bool:
-        from openbiliclaw.llm.base import classify_llm_failure_kind
         from openbiliclaw.llm.sponsored_errors import (
             SponsoredUnavailableError,
             SponsoredUpstreamError,
-            find_sponsored_error,
         )
 
         error = find_sponsored_error(exc)
@@ -660,10 +664,7 @@ class PreferenceAnalyzer:
 
     @staticmethod
     def _is_context_overflow_error(exc: BaseException) -> bool:
-        from openbiliclaw.llm.sponsored_errors import (
-            SponsoredRequestTooLargeError,
-            find_sponsored_error,
-        )
+        from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
 
         if isinstance(find_sponsored_error(exc), SponsoredRequestTooLargeError):
             return True
@@ -824,6 +825,13 @@ class PreferenceAnalyzer:
                     )
                     break
                 except (LLMProviderError, LLMServiceError) as exc:
+                    # Local admission failures inherit LLMRateLimitError but
+                    # cannot be repaired by waiting for a provider cooldown.
+                    if classify_llm_failure_kind(exc) == "budget_exhausted" or isinstance(
+                        find_sponsored_error(exc),
+                        (SponsoredQuotaExceededError, SponsoredBalanceLowError),
+                    ):
+                        raise PreferenceAnalysisError(str(exc)) from exc
                     message = str(exc).lower()
                     if (
                         is_reasoning_budget_exhausted(exc)

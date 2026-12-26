@@ -4,7 +4,13 @@ import json
 
 import pytest
 
-from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.base import (
+    LLMAuthError,
+    LLMBudgetExhaustedError,
+    LLMRateLimitError,
+    LLMResponse,
+)
+from openbiliclaw.llm.service import LLMProviderExecutionError
 
 
 class FakeRegistry:
@@ -147,6 +153,107 @@ async def test_profile_builder_creates_soul_profile_from_json() -> None:
     assert profile.life_stage == "处于探索与积累阶段"
     assert profile.deep_needs == ["被理解", "持续成长"]
     assert service.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMAuthError("credentials rejected"),
+        LLMBudgetExhaustedError("local calls exhausted"),
+        LLMRateLimitError("429 cooldown"),
+        LLMProviderExecutionError("no provider was available"),
+        LLMProviderExecutionError("requested model not found"),
+    ],
+)
+async def test_profile_build_does_not_resend_history_for_provider_failures(
+    error: Exception,
+) -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    class _Unavailable:
+        calls = 0
+
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            self.calls += 1
+            raise error
+
+    service = _Unavailable()
+    with pytest.raises(SoulProfileBuildError) as failure:
+        await ProfileBuilder(service).build(
+            history=[{"title": "胶片扫描"}] * 120,
+            preference={"interests": [{"name": "摄影"}]},
+            awareness_notes=[],
+            active_insights=[],
+        )
+    assert failure.value.__cause__ is error
+    assert service.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", '{"personality_portrait":"string"}\n'])
+async def test_profile_build_recovers_wrapped_valid_answer_without_replay(prefix: str) -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    result = json.loads(_VALID_PROFILE_PAYLOAD)
+    service = SequenceStructuredService([prefix + json.dumps({"result": {"profile": result}})])
+    profile = await ProfileBuilder(service).build(
+        history=[], preference={"disliked_topics": ["广告"]}, awareness_notes=[], active_insights=[]
+    )
+    assert profile.personality_portrait == result["personality_portrait"]
+    assert profile.core_traits == result["core_traits"]
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_profile_build_rejects_nested_portrait_instead_of_saving_python_repr() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    service = FakeStructuredService(json.dumps({"personality_portrait": [{"note": "x" * 60}]}))
+    with pytest.raises(SoulProfileBuildError, match="portrait"):
+        await ProfileBuilder(service).build(
+            history=[], preference={}, awareness_notes=[], active_insights=[]
+        )
+
+
+@pytest.mark.asyncio
+async def test_profile_build_rejects_multiple_portraits_instead_of_guessing() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    first = json.loads(_VALID_PROFILE_PAYLOAD)
+    second = {**first, "personality_portrait": "另一份画像，无法确定属于哪个用户。" * 3}
+    service = FakeStructuredService(json.dumps([first, second]))
+    with pytest.raises(SoulProfileBuildError, match="JSON object"):
+        await ProfileBuilder(service).build(
+            history=[], preference={}, awareness_notes=[], active_insights=[]
+        )
+
+
+@pytest.mark.asyncio
+async def test_profile_build_drops_non_text_preferences_and_nonfinite_confidence() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    result = json.loads(_VALID_PROFILE_PAYLOAD)
+    result.update(
+        core_traits=[None, False, " 好奇 ", {"trait": "猜测"}, ["错误"]],
+        life_stage={"phase": "工作中"},
+        current_phase=["探索"],
+        mbti={
+            "type": "ENTP",
+            "confidence": "Infinity",
+            "inferred_from": ["手动确认", {"k": 1}],
+            "dimensions": {"SN": {"pole": "N", "strength": "Infinity"}},
+        },
+    )
+    profile = await ProfileBuilder(FakeStructuredService(json.dumps(result))).build(
+        history=[], preference={}, awareness_notes=[], active_insights=[]
+    )
+    assert profile.core_traits == ["好奇"]
+    assert profile.life_stage == ""
+    assert "探索" not in profile.current_phase
+    assert profile._raw_mbti["inferred_from"] == ["手动确认"]
+    assert profile._raw_mbti["confidence"] == 0.0
+    assert profile._raw_mbti["dimensions"]["SN"]["strength"] == 0.5
 
 
 @pytest.mark.asyncio

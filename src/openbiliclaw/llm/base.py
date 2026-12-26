@@ -420,6 +420,21 @@ def classify_llm_failure_kind(exc: BaseException) -> str | None:
     return None
 
 
+def blocks_structured_repair(exc: BaseException) -> bool:
+    """Whether a second generation with less context cannot fix a provider rejection.
+
+    Applies to immediate schema and evidence repairs. Provider-level backoff
+    and the next scheduled pass have their own policies.
+    """
+    return classify_llm_failure_kind(exc) in {
+        "auth_failed",
+        "model_not_found",
+        "no_provider",
+        "rate_limited",
+        "budget_exhausted",
+    }
+
+
 def is_llm_moderation_error(exc: BaseException) -> bool:
     """Return True when an exception chain carries a content-moderation refusal.
 

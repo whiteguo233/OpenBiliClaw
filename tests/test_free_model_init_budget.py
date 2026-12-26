@@ -142,14 +142,18 @@ def test_initialization_deadline_scales_with_actual_prompt_batches() -> None:
 
 
 @pytest.mark.parametrize("chunk_size", [0, 2])
-@pytest.mark.parametrize("code", ["AUTH_FAILED", "QUOTA_EXCEEDED", "POLICY_INVALID"])
+@pytest.mark.parametrize("code", ["AUTH_FAILED", "QUOTA_EXCEEDED", "BALANCE_LOW", "POLICY_INVALID"])
 async def test_free_permanent_error_is_not_retried_even_with_timeout_text(
-    chunk_size: int, code: str
+    chunk_size: int, code: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
     from openbiliclaw.llm.sponsored_errors import _ERROR_TYPES
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalysisError
 
+    async def unexpected_wait(seconds: float) -> None:
+        pytest.fail(f"Permanent {code} triggered a {seconds}s cooldown")
+
+    monkeypatch.setattr(asyncio, "sleep", unexpected_wait)
     calls = 0
 
     class RejectedService:

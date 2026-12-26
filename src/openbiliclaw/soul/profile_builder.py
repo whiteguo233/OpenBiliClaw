@@ -10,9 +10,10 @@ from typing import TYPE_CHECKING, Any, Protocol
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-from openbiliclaw.llm.base import LLMProviderError, LLMResponse
+from openbiliclaw.llm.base import LLMProviderError, LLMResponse, blocks_structured_repair
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_object,
     format_parse_failure,
     parse_llm_json_tolerant,
 )
@@ -139,6 +140,25 @@ class SoulProfileBuildError(Exception):
 
 class _MissingInformationPreferencesError(SoulProfileBuildError):
     """Free-model output supplied no usable evidence for the initial profile."""
+
+
+def _has_portrait(payload: Mapping[str, object]) -> bool:
+    """Apply the existing 30–500 character profile contract to candidate JSON objects."""
+    portrait = payload.get("personality_portrait")
+    return isinstance(portrait, str) and 30 <= len(portrait.strip()) <= 500
+
+
+def _mbti_number(raw: object, default: float) -> float:
+    """Avoid treating non-numeric values or infinity as confident evidence."""
+    if isinstance(raw, str | int | float) and not isinstance(raw, bool):
+        try:
+            value = float(raw)
+            if math.isfinite(value):
+                return value
+        except (ValueError, OverflowError):
+            pass
+    logger.warning("Invalid numeric MBTI field, using %s", default)
+    return default
 
 
 # Init history sampling (2026-07-26). The profile builder used to feed the LLM
@@ -345,6 +365,11 @@ class ProfileBuilder:
         except SoulProfileBuildError as exc:
             from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
 
+            # Less history can repair a size or response-format problem,
+            # never an unavailable route, credentials or quota. Only look at
+            # provider causes, not arbitrary words in model output.
+            if exc.__cause__ is not None and blocks_structured_repair(exc.__cause__):
+                raise
             if (
                 not preference
                 and len(history) < 100
@@ -597,6 +622,19 @@ class ProfileBuilder:
         if not content.strip():
             raise SoulProfileBuildError("LLM returned an empty soul profile.")
         parsed = parse_llm_json_tolerant(content)
+        if isinstance(parsed, list):
+            # The service contracts for one person. Do not extract an
+            # arbitrary portrait from an array of answers.
+            raise SoulProfileBuildError("LLM soul profile response must be a JSON object.")
+        if parsed is None or not _has_portrait(parsed):
+            # A prose prefix, echoed schema or provider wrapper can precede a
+            # usable answer. If no such answer exists, retain the original
+            # validation diagnostic instead of reporting generic invalid JSON.
+            recovered = extract_llm_json_object(
+                content, wrapper_keys=("profile", "soul_profile"), item_predicate=_has_portrait
+            )
+            if recovered is not None:
+                parsed = recovered
         if parsed is None:
             exc = ValueError("unrecoverable JSON")
             logger.error(
@@ -606,8 +644,6 @@ class ProfileBuilder:
             raise SoulProfileBuildError(
                 f"LLM returned invalid JSON for soul profile (raw_len={len(content.strip())})"
             )
-        if not isinstance(parsed, dict):
-            raise SoulProfileBuildError("LLM soul profile response must be a JSON object.")
         payload: dict[str, object] = {key: value for key, value in parsed.items()}
         payload = self._normalize_payload(payload)
         self._validate_payload(payload)
@@ -636,10 +672,11 @@ class ProfileBuilder:
                 payload[field] = []
             defaulted.append(field)
 
-        if "life_stage" not in payload:
+        if not isinstance(payload.get("life_stage"), str):
             payload["life_stage"] = ""
             defaulted.append("life_stage")
-        if not str(payload.get("current_phase", "")).strip():
+        phase = payload.get("current_phase")
+        if not isinstance(phase, str) or not phase.strip():
             payload["current_phase"] = "还在根据最近的行为信号整理当前阶段。"
             defaulted.append("current_phase")
         self._normalize_mbti_payload(payload)
@@ -668,6 +705,7 @@ class ProfileBuilder:
         """
         raw = payload.get("mbti")
         if not isinstance(raw, dict):
+            payload.pop("mbti", None)
             return
         raw_dimensions = raw.get("dimensions")
         dimensions: dict[str, dict[str, object]] = {}
@@ -685,17 +723,15 @@ class ProfileBuilder:
                         "soul profile mbti: dropping %s dimension with invalid pole %r", axis, pole
                     )
                     continue
-                try:
-                    strength = float(entry.get("strength", 0.5))
-                except (TypeError, ValueError):
-                    strength = 0.5
+                strength = _mbti_number(entry.get("strength", 0.5), 0.5)
                 # A "pole strength" below 0.5 is self-contradictory (it would
                 # argue for the other pole); 1.0 is the ceiling by schema.
                 clamped = round(min(1.0, max(0.5, strength)), 4)
                 dimensions[axis] = {"pole": pole, "strength": clamped}
                 strengths[axis] = clamped
 
-        declared = str(raw.get("type") or "").strip().upper()
+        raw_type = raw.get("type")
+        declared = raw_type.strip().upper() if isinstance(raw_type, str) else ""
         derived = "".join(str(dimensions[axis]["pole"]) for axis in axes if axis in dimensions)
         if dimensions and derived != declared:
             logger.warning(
@@ -706,10 +742,7 @@ class ProfileBuilder:
             )
             declared = derived
 
-        try:
-            confidence = float(raw.get("confidence", 0.0))
-        except (TypeError, ValueError):
-            confidence = 0.0
+        confidence = _mbti_number(raw.get("confidence", 0.0), 0.0)
         # Calibration (reopen on any provider/model swap): 0.60 is the first
         # strength at which a pole is meaningfully off the midpoint. Anything
         # below it is a coin flip with a decimal point, so the whole type must
@@ -735,7 +768,7 @@ class ProfileBuilder:
         }
         inferred_from = raw.get("inferred_from")
         if isinstance(inferred_from, list):
-            normalized["inferred_from"] = [str(item) for item in inferred_from if str(item)]
+            normalized["inferred_from"] = ProfileBuilder._as_str_list(inferred_from)
         payload["mbti"] = normalized
 
     def _validate_payload(self, payload: Mapping[str, object]) -> None:
@@ -744,12 +777,13 @@ class ProfileBuilder:
                 "LLM soul profile response is missing fields: personality_portrait"
             )
 
-        portrait = str(payload.get("personality_portrait", "")).strip()
-        portrait_len = len(portrait)
-        if portrait_len < 30 or portrait_len > 500:
+        portrait = payload.get("personality_portrait")
+        if not isinstance(portrait, str):
+            raise SoulProfileBuildError("LLM soul profile portrait must be text.")
+        if not _has_portrait(payload):
             raise SoulProfileBuildError(
                 f"LLM soul profile portrait length out of range "
-                f"(got {portrait_len}, expected 30-500 chars)."
+                f"(got {len(portrait.strip())}, expected 30-500 chars)."
             )
 
         list_fields = (
@@ -933,4 +967,7 @@ class ProfileBuilder:
     def _as_str_list(raw_value: object) -> list[str]:
         if not isinstance(raw_value, list):
             return []
-        return [str(item).strip() for item in raw_value if str(item).strip()]
+        items = [item.strip() for item in raw_value if isinstance(item, str) and item.strip()]
+        if len(items) != len(raw_value):
+            logger.warning("Discarded empty or non-text profile entries")
+        return items

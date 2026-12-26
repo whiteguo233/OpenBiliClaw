@@ -1195,6 +1195,33 @@ async def test_chunked_analysis_recursive_recovery_does_not_expand_fanout() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_chunked_analysis_never_waits_out_a_local_budget(monkeypatch, wrapped: bool) -> None:
+    from openbiliclaw.llm.base import LLMDailyBudgetExceededError
+    from openbiliclaw.soul import preference_analyzer as module
+
+    class _BudgetService(FakeStructuredService):
+        concurrency = 1
+
+        async def complete_structured_task(self, **kwargs) -> LLMResponse:
+            self.calls.append(kwargs)
+            denied = LLMDailyBudgetExceededError("daily budget")
+            if wrapped:
+                raise LLMServiceError("budget unavailable") from denied
+            raise denied
+
+    monkeypatch.setattr(module, "PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0)
+    service = _BudgetService()
+    with pytest.raises(PreferenceAnalysisError):
+        await PreferenceAnalyzer(service).analyze_events(
+            events=[{"event_type": "view", "title": "事件"}] * 3,
+            existing_preference={},
+            event_chunk_size=1,
+        )
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_chunked_analysis_retries_transient_rate_limit(monkeypatch) -> None:
     from openbiliclaw.soul import preference_analyzer as module
 

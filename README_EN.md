@@ -450,6 +450,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
 │  Profile & chat · eligible targets · rejected claims excluded from preferences│
+│  Profile generation · validate replies → retry recoverable errors only        │
 │  Copy · full text and distinct summaries → platform tone → ID matching        │
 │  Scoring & copy · match IDs → keep valid rows → retry gaps breadth first      │
 │  Search & explore · query targets → balanced evidence → validated terms       │

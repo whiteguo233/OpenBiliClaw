@@ -30,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from openbiliclaw.llm.base import LLMBudgetExhaustedError
+from openbiliclaw.llm.base import LLMBudgetExhaustedError, blocks_structured_repair
 from openbiliclaw.soul.awareness_analyzer import AwarenessGenerationError, AwarenessGroundingError
 from openbiliclaw.soul.confusion import ConfusionManager
 from openbiliclaw.soul.ledger import ProfileLedger
@@ -358,7 +358,7 @@ class CognitionCycle:
                 # ``except Exception`` branch which silently advanced the
                 # schedule and blanked the awareness window for half a day.
                 logger.warning(
-                    "Awareness analyzer failed twice; will retry next tick: %s",
+                    "Awareness analyzer failed; will retry next tick: %s",
                     exc,
                 )
                 result.errors.append(f"awareness: {exc}")
@@ -498,8 +498,8 @@ class CognitionCycle:
         later-chunk failure. A small lookback of already-processed events rides
         in the first chunk so observations stay trend-aware when little is new.
 
-        Each chunk's analyze call retries once on ``AwarenessGenerationError``
-        (mirrors the legacy single-call behavior). A persistent failure bubbles
+        Each chunk retries a recoverable ``AwarenessGenerationError`` once.
+        Rejected requests skip this immediate retry. A persistent failure bubbles
         up to ``run_if_due`` — the watermark stays at the last good chunk, so
         the next tick resumes from there instead of waiting the full throttle.
 
@@ -589,6 +589,8 @@ class CognitionCycle:
                 source_event_ids=source_event_ids,
             )
         except AwarenessGenerationError as exc:
+            if exc.__cause__ is not None and blocks_structured_repair(exc.__cause__):
+                raise
             await asyncio.sleep(_AWARENESS_RETRY_BACKOFF_SECONDS)
             correction = (
                 {"validation_feedback": exc.code}

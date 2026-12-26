@@ -138,6 +138,50 @@ _SAMPLE_NOTE_PAYLOAD = [
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["auth", "rate_limit", "missing_model"])
+async def test_awareness_defers_unavailable_provider_without_losing_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from openbiliclaw.llm.base import LLMAuthError, LLMRateLimitError
+    from openbiliclaw.llm.service import LLMProviderExecutionError
+    from openbiliclaw.soul import cognition_cycle
+
+    failures = {
+        "auth": LLMAuthError("credential rejected"),
+        "rate_limit": LLMRateLimitError("cooldown required"),
+        "missing_model": LLMProviderExecutionError("model not found"),
+    }
+
+    class _Unavailable(_FlakyAwarenessAnalyzer):
+        disabled = True
+
+        async def analyze_with_confusions(self, **kwargs: Any) -> tuple[list[Any], list[Any]]:
+            if self.disabled:
+                self.call_count += 1
+                raise AwarenessGenerationError("provider error") from failures[failure]
+            return await super().analyze_with_confusions(**kwargs)
+
+    monkeypatch.setattr(cognition_cycle, "_AWARENESS_RETRY_BACKOFF_SECONDS", 0)
+    analyzer = _Unavailable(fail_first_n=0, succeed_payload=_SAMPLE_NOTE_PAYLOAD)
+    cycle = CognitionCycle(
+        memory=_seed_memory(tmp_path),
+        awareness_analyzer=analyzer,
+        insight_analyzer=_NoopInsightAnalyzer(),
+        min_interval_seconds=60,
+    )
+    now = datetime(2026, 5, 16, 12)
+    failed = await cycle.run_if_due(now=now)
+    assert failed.errors and analyzer.call_count == 1
+    assert not cycle._load_state().get("last_awareness_event_id")
+    assert not cycle._load_state().get("last_awareness_at")
+
+    analyzer.disabled = False
+    recovered = await cycle.run_if_due(now=now)
+    assert recovered.awareness_generated == 1 and analyzer.call_count == 2
+    assert cycle._load_state()["last_awareness_event_id"] > 0
+
+
+@pytest.mark.asyncio
 async def test_awareness_retries_once_and_succeeds(tmp_path: Path) -> None:
     """First call raises, second succeeds → note added, schedule advanced."""
     memory = _seed_memory(tmp_path)
