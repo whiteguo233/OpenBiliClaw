@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -20,6 +21,21 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.meta_usage import should_drop_dialogue_candidate
 
 logger = logging.getLogger(__name__)
+
+# Match an entire standalone turn. In particular, short affirmations, refusals
+# and corrections can settle existing hypotheses and must reach the model.
+_SOCIAL_OR_UNCERTAIN = re.compile(
+    r"(?:你好|您好|早安|早上好|午安|下午好|晚上好|晚安|再见|谢谢你?|多谢|"
+    r"hi|hello|thanks|thank you|"
+    r"(?:我)?(?:暂时)?还?不确定(?:[，,]\s*先看看再说)?)"
+    r"[。！!.～~]*",
+    re.IGNORECASE,
+)
+
+
+def _quote_text(text: str) -> str:
+    """Match literal quotations across spacing and sentence boundaries."""
+    return "".join(text.split()).strip("。.!！?？“”‘’「」\"'")
 
 
 class SupportsCoreMemoryTask(Protocol):
@@ -78,6 +94,9 @@ class DialogueInsightAnalyzer:
         (speculations / insights / confusions) is injected so the LLM can
         reference active objects by their natural keys in ``settles``.
         """
+        if not anchor and _SOCIAL_OR_UNCERTAIN.fullmatch(user_message.strip()):
+            return {"candidates": [], "settles": []}
+
         messages = build_dialogue_insight_prompt(
             user_message=user_message,
             assistant_reply=assistant_reply,
@@ -102,6 +121,22 @@ class DialogueInsightAnalyzer:
             response.content,
             anchor_kind=str(anchor.get("kind", "")) if anchor else "",
         )
+        user = _quote_text(user_message)
+        assistant = _quote_text(assistant_reply)
+
+        def assistant_only(row: dict[str, object]) -> bool:
+            # A long literal echo of the reply needs independent user evidence.
+            # Leave short topic names and supported paraphrases alone.
+            claim = _quote_text(str(row["content"]))
+            if len(claim) < 6 or claim in user or claim not in assistant:
+                return False
+            quote = _quote_text(str(row["evidence"]))
+            return len(quote) < 4 or quote not in user
+
+        decision = parsed.get("anchor")
+        if isinstance(decision, dict) and decision.get("derived"):
+            decision["derived"] = [row for row in decision["derived"] if not assistant_only(row)]
+
         # Talking about configuring / testing / deploying this product is not a
         # taste. Candidates raised in such a turn are dropped when they are
         # themselves operational ("系统配置与测试"), while a genuine interest
@@ -112,7 +147,8 @@ class DialogueInsightAnalyzer:
             kept = [
                 candidate
                 for candidate in candidates
-                if not should_drop_dialogue_candidate(
+                if not assistant_only(candidate)
+                and not should_drop_dialogue_candidate(
                     str(candidate.get("content", "")),
                     user_message=user_message,
                 )
@@ -120,8 +156,7 @@ class DialogueInsightAnalyzer:
             dropped = len(candidates) - len(kept)
             if dropped:
                 logger.info(
-                    "dialogue insight: dropped %d meta-usage candidate(s) from a "
-                    "product-operations turn",
+                    "dialogue insight: dropped %d assistant-only or meta-usage candidate(s)",
                     dropped,
                 )
             parsed["candidates"] = kept[:3]

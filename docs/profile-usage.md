@@ -48,6 +48,10 @@ turns cannot settle that inventory and send an empty object. Dialogue learning
 renders the view, inventory, current anchor and turn as sorted compact JSON.
 It preserves whitespace inside the user's words. A repeated claim in the
 same reply counts as one observation, even if it differs in whitespace.
+An unanchored standalone greeting, thanks or explicit uncertainty from a small
+allowlist skips extraction. The dialogue event and pending candidates remain
+intact. Long claims copied verbatim from the assistant need a matching user
+quote when absent from the user's own words.
 
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A

@@ -28,6 +28,98 @@ class _Reply:
         return LLMResponse(content=_wire(self.payload))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "你好",
+        " 午安！ ",
+        "谢谢你～",
+        "晚安。",
+        "HELLO!",
+        "Thank you.",
+        "还不确定",
+        "暂时还不确定，先看看再说。",
+    ],
+)
+async def test_standalone_social_or_uncertain_message_does_not_extract(text: str) -> None:
+    registry = _Reply({"settles": [{"kind": "speculation", "ref": "露营", "verdict": "confirm"}]})
+    actual = await DialogueInsightAnalyzer(registry).extract(
+        user_message=text,
+        assistant_reply="那你应该还是喜欢露营的。",
+        core_memory={},
+        active_list={"speculations": [{"domain": "露营"}]},
+    )
+    assert registry.calls == 0
+    assert actual == {"candidates": [], "settles": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "是的",
+        "好",
+        "不",
+        "算了",
+        "喜欢",
+        "继续",
+        "谢谢，我喜欢纪录片。",
+        "你好，别推荐露营。",
+        "还不确定，但肯定不喜欢带货",
+        "还不确定？",
+        "不是不确定",
+        "我喜欢《晚安》",
+        "我在学 hello world",
+    ],
+)
+async def test_consent_denial_and_substantive_messages_still_extract(text: str) -> None:
+    registry = _Reply({})
+    await DialogueInsightAnalyzer(registry).extract(
+        user_message=text, assistant_reply="明白。", core_memory={}
+    )
+    assert registry.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anchor_requires_a_decision_even_for_an_uncertain_turn() -> None:
+    registry = _Reply({"anchor": {"relation": "ambiguous"}})
+    result = await DialogueInsightAnalyzer(registry).extract(
+        user_message="还不确定。",
+        assistant_reply="等你想好了再说。",
+        core_memory={},
+        anchor={"kind": "hypothesis", "ref": "tag"},
+    )
+    assert registry.calls == 1
+    assert result["anchor"] == {"relation": "ambiguous", "interpretation": "", "derived": []}
+
+
+@pytest.mark.asyncio
+async def test_assistant_only_claims_cannot_be_learned_as_user_statements() -> None:
+    invented = {"content": "你应该还是喜欢露营的。", "confidence": 0.9, "evidence": "用户原话依据"}
+    supported = {"content": "你喜欢城市漫步", "confidence": 0.84, "evidence": "爱在城里走走"}
+    verbatim = {"content": "我想看更多纪录片", "confidence": 0.7, "evidence": ""}
+    rows = [invented, supported, verbatim]
+    registry = _Reply(
+        {
+            "candidates": [{"kind": "value", **row} for row in rows],
+            "anchor": {"relation": "revise", "derived": rows},
+        }
+    )
+    result = await DialogueInsightAnalyzer(registry).extract(
+        user_message="我挺爱在城里走走。我想看更多纪录片。",
+        assistant_reply="那你应该还是喜欢 露营的！你喜欢城市漫步。你说「我想看更多纪录片」。",
+        core_memory={},
+        anchor={"kind": "hypothesis", "ref": "tag"},
+    )
+    assert result["candidates"] == [{"kind": "value", **row} for row in rows[1:]]
+    assert result["anchor"] == {
+        "relation": "revise",
+        "interpretation": "",
+        "derived": rows[1:],
+    }
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("order", ["before", "after", "ordinary"])
 def test_dialogue_only_uses_finished_records_at_each_reply_boundary(

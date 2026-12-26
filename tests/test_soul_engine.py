@@ -1268,6 +1268,28 @@ async def test_process_feedback_batch_new_dislikes_trigger_pool_purge(
 
 
 @pytest.mark.asyncio
+async def test_unresolved_chat_is_logged_without_learning_the_assistant_guess(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    registry = FakeRegistry("{}")
+    engine = SoulEngine(llm=registry, memory=memory)
+    text = "暂时还不确定，先看看再说。"
+    reply = "那你应该还是喜欢露营的。"
+    result = await engine.learn_from_dialogue(
+        user_message=text, assistant_reply=reply, session="cli"
+    )
+    assert registry.calls == []
+    assert result["event_logged"] is True
+    assert result["candidate_count"] == 0
+    assert result["preference_updated"] is False
+    events = memory.query_events(event_types=["dialogue"])
+    assert len(events) == 1 and events[0]["title"] == text
+    assert not memory.load_insight_candidates()
+
+
+@pytest.mark.asyncio
 async def test_repeated_signal_in_one_response_cannot_trigger_second_turn_learning(
     tmp_path: Path,
 ) -> None:

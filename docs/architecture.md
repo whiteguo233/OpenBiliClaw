@@ -173,7 +173,7 @@ interest updates: HTTP/source event → durable commit + wake (no pipeline/LLM w
                   │                                               → owner tick_if_buffered → INTEREST
                   │                                                → feedback threshold met → idle background slot after queued refill
                   │  periodic profile maintenance only → tick
-                  └─ dialogue → typed settlement worker → complete decisions + one count per claim per turn → learning
+                  └─ dialogue → typed settlement worker → log event → skip social-only extraction unless anchored → verify sources and count each claim once
                   legacy feedback batch retired; unified_interest_line=false is rollback only
 
 dislike output boundary:

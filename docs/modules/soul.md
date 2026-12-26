@@ -234,7 +234,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | SoulEngine.process_feedback_batch_if_needed() | ✅ | **默认是统一兴趣线的 durable owner**：`scheduler.unified_interest_line=true` 时持续读取 pipeline checkpoint 的 feedback cursor 之后的新行，只把显式 `like/dislike/comment/dismiss` 且非 import 的内容反馈转成稳定 `feedback-event-{row_id}` 信号；`checkpointed_enqueue_batch()` 将 buffer+cursor 原子发布到同一 `pipeline_state.json`，再用 `tick_if_buffered()` 消费。hypothesis/import 行跳过但推进 cursor，retraction 保留普通行为折价路径。v0.3.191 升级首次先用 owner-v2 cutover fence 跳过旧 direct-owned 尾部，边界按最大 row id 而非 `created_at`；`feedback_state.json` 只作兼容 provenance。`/api/feedback` 只落账并唤醒 scheduler，不等待 pipeline/LLM；启动时也主动恢复一次。`false` 才回到旧批线。三个调用方接口不变 |
 | SoulEngine.record_immediate_feedback_cognition() | ✅ | 单条 `dislike/comment` 可即时写入结构化 cognition card，供插件画像页展示；评论类更新会带上对应内容标题，并以中性直接反馈记录，不预设正负向 |
 | 卡片反馈纠偏边界 | ✅ | 卡片 like/dislike 是可撤销的软信号并由后台批处理学习；需要确定性修正时，用户仍可主动前往原有画像页写入持久 override，或在原有对话页用自由文本说明偏好；推荐区不新增纠偏引导入口。单次 dislike 不会直接永久屏蔽主题 |
-| DialogueInsightAnalyzer | ✅ | 从聊天轮次提取 `goal/value/interest/dislike/state` 候选信号 |
+| DialogueInsightAnalyzer | ✅ | 从聊天轮次提取 `goal/value/interest/dislike/state` 候选信号。无锚的整句寒暄、致谢和明确的暂不表态直接记事件，跳过本轮模型提取。 |
 | SoulEngine.learn_from_dialogue() | ✅ | 聊天落 `dialogue` 事件、累计 insight candidate；单条 `interest/value/goal/dislike` 聊天信号到中高置信度时会先写入轻量 cognition update，高置信度或重复出现达阈值后再驱动偏好/画像更新。`SocraticDialogue` 派发这条用户主动学习链时使用 task-local background-admission bypass：空库存或后台 LLM 暂停不会把 `soul.dialogue_insight` 永久 park，但所有 provider 调用仍经过 total gate。若本轮真正新增 `disliked_topics`，偏好落盘后会立即按新旧差集调度共享 `purge_pool_for_new_dislikes`：精确清池先执行，embedding + LLM 精判与完整画像重建并行；行为与手动画像编辑、反馈批处理和避雷探针一致，且不阻塞对话回复。对话 prompt 会如实区分本地长期画像/推荐过滤与平台自身推荐算法 |
 | 画像更新台账（`soul/ledger.py`，v0.3.174+） | ✅ | `ProfileLedger` 是画像写点的**只追加审计观察者**：动作结束后一次 `INSERT` 到 `profile_update_ledger`，行含 `outcome(success\|failed)`、before/after 摘要、`diff`（top-level changed keys，≤2000 字符）、`source_refs`、`turn_id`，以及为后续 Wave 预留的 `gate_verdict` / `held_id`。普通写点保持空 `effect_key`；结算主台账和 revise-derived 台账分别使用 ref/content hash 稳定 key，retry 通过 `INSERT OR IGNORE` 补缺且不重复。台账始终是 **best-effort**：写失败只记 WARNING，不阻断业务对象或 `applied=1`；applied receipt 的显式 retry 会再次尝试缺失 observer。`action()` 上下文管理器行为不变。枚举写点见下「[画像写点台账挂钩清单](#画像写点台账挂钩清单)」。CLI 查询：`openbiliclaw ledger [--line] [--days] [--write-point]` |
 | 觉察证据链（`AwarenessNote.note_id / source_event_ids`，v0.3.174+；逐条归属 2026-07-26+） | ✅ | `AwarenessNote` 带生成式 `note_id`（uuid hex 前 12）、`source_event_ids` 与 `source_event_ids_approximate`。**优先逐条归属**：awareness prompt 要求每条 note 给出自己依据的事件 id，解析侧校验其必须是本轮实际投喂批次的子集——普通模型只要出现格式错误或越界 id 就整条降级回整批归属并记 WARNING，宁可诚实近似也不要指向从未参与的事件。只有通过校验的逐条引用才是 `approximate=False`；模型给空数组或校验失败时，整批 id 挂到该 note 并标 `approximate=True`。因此消费方可以区分「这几个事件产生了这条观察」与「这条观察出自这批事件中的某处」。 |
@@ -831,7 +831,7 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 完整链路如下：
 
 1. 先把这轮对话写成一条 `dialogue` 事件进事件层。
-2. 调用 `DialogueInsightAnalyzer.extract()`。
+2. 调用 `DialogueInsightAnalyzer.extract()`。如果整句命中无锚的寒暄、致谢或未表态词表，返回空候选和空结算，已记事件和历史候选继续按原流程处理。
 3. LLM 从这轮对话里提取候选信号，限定在：
    - `interest`
    - `dislike`
@@ -1569,15 +1569,18 @@ hypotheses = await insight.analyze(
 
 ### DialogueInsightAnalyzer
 
+`extract()` 返回 `candidates` 和 `settles` 两个列表，带锚时另有 `anchor`。只有无锚且整句命中有限表达的回合跳过模型。肯定、否定、疑问、带偏好的感谢以及所有带锚消息仍处理。普通候选和修正产生的 `derived` 均核对文字来源。忽略空白和句首尾标点后，至少六个字符的表述若只逐字出现在助手回复中，须有至少四个字符的 `evidence` 能直接在用户原话中找到。这个检查识别照抄，无法识别所有改写或推断。
+
 ```python
 from openbiliclaw.soul.dialogue_insight_analyzer import DialogueInsightAnalyzer
 
 analyzer = DialogueInsightAnalyzer(registry=llm_service)
-candidates = await analyzer.extract(
+result = await analyzer.extract(
     user_message="我其实更想知道国际事件背后的因果链。",
     assistant_reply="你像是在找一种更稳定的理解框架。",
     core_memory=memory.get_core_memory(),
 )
+candidates = result["candidates"]
 # [
 #   {
 #     "kind": "goal",
