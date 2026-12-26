@@ -32,7 +32,14 @@ from openbiliclaw.memory.manager import MemoryManager
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
 from openbiliclaw.soul.engine import SoulEngine
-from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
+from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
+from openbiliclaw.soul.profile import (
+    AwarenessNote,
+    InsightHypothesis,
+    InterestTag,
+    PreferenceLayer,
+    SoulProfile,
+)
 from openbiliclaw.soul.profile_builder import ProfileBuilder
 from openbiliclaw.soul.profile_views import build_query_generation_profile_summary
 from openbiliclaw.storage.database import Database
@@ -136,6 +143,8 @@ class _Recorder:
     ) -> LLMResponse:
         if caller == "soul.awareness_confusions":
             return self._awareness(system_instruction, user_input)
+        if caller == "soul.insight":
+            return self._insight(system_instruction, user_input)
         case = {
             "soul.profile_build": "portrait",
             "discovery.evaluate_batch": "partial_evaluation",
@@ -182,6 +191,34 @@ class _Recorder:
         else:
             data = self._copy(user_input, stats, case)
         return LLMResponse(content=json.dumps(data, ensure_ascii=False), provider="test")
+
+    def _insight(self, system: str, user: str) -> LLMResponse:
+        stats = self.record(self.scope, system + user)
+        blocks = {
+            tag: _section(user, tag)
+            for tag in (
+                "soul_profile",
+                "preference_summary",
+                "existing_hypotheses",
+                "awareness_notes",
+            )
+        }
+        canonical = json.dumps(blocks, ensure_ascii=False, sort_keys=True)
+        notes = blocks["awareness_notes"]
+        existing = blocks["existing_hypotheses"]
+        stats.update(
+            data_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+            system_sha256=hashlib.sha256(system.encode()).hexdigest(),
+            notes=len(notes),
+            hypotheses=len(existing),
+            rejected=sum(row.get("user_verdict") == "rejected" for row in existing),
+            confirmed=sum(row.get("user_verdict") == "confirmed" for row in existing),
+        )
+        evidence = [notes[-1]["observation"]]
+        result = [
+            {"hypothesis": "用户可能关注摄影的实际操作", "evidence": evidence, "confidence": 0.6}
+        ]
+        return LLMResponse(content=json.dumps(result), provider="test")
 
     def _awareness(self, system: str, user: str) -> LLMResponse:
         stats = self.record(self.scope, system + user)
@@ -393,17 +430,61 @@ async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Rep
     return report
 
 
-async def run_awareness_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
-    """Compare the same profile and cross-source evidence at three batch sizes."""
+def _cognition_fixture() -> dict[str, Any]:
+    """Use the same synthetic profile across all cognition comparisons."""
     path = Path(__file__).resolve().parents[1] / "tests/fixtures/cognition_prompt_view_v1.json"
-    fixture = json.loads(path.read_text(encoding="utf-8"))
-    rows = fixture["events"]
+    fixture: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     preference = fixture["preference"]
     preference.update(
         interests=[{**preference["interests"][0], "name": f"专题 {i}"} for i in range(108)],
         favorite_up_users=[f"示例作者 {i}" for i in range(503)],
         disliked_topics=[f"回避话题 {i}" for i in range(128)],
     )
+    return fixture
+
+
+async def run_insight_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Check the same notes and known verdicts within each insight profile view."""
+    fixture = _cognition_fixture()
+    recorder = _Recorder(count_tokens)
+    hypotheses = [
+        InsightHypothesis(
+            hypothesis=f"可能偏好镜头实拍 {i}",
+            user_verdict=("rejected", "confirmed", "", "")[i % 4],
+            validated=i % 4 == 1,
+            confidence=0.65,
+        )
+        for i in range(40)
+    ]
+    for view in ("legacy", "compact-v1"):
+        analyzer = InsightAnalyzer(recorder, cognition_prompt_view=view)
+        for size in (1, 40, 150):
+            recorder.scope = f"insight_{view}_{size}"
+            notes = [
+                AwarenessNote(
+                    date=f"2026-10-{i % 28 + 1:02d}",
+                    observation=f"对比两张街景的拍摄角度 {i}，并收藏了「暗房  练习」的演示。",
+                    trend="持续",
+                )
+                for i in range(size)
+            ]
+            result = await analyzer.analyze(
+                awareness_notes=notes,
+                preference=fixture["preference"],
+                soul_profile=fixture["soul_profile"],
+                existing_insights=hypotheses,
+            )
+            recorder.report[recorder.scope]["last_note_preserved"] = len(result) == 1 and result[
+                0
+            ].evidence == [notes[-1].observation]
+    return recorder.report
+
+
+async def run_awareness_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Compare the same profile and cross-source evidence at three batch sizes."""
+    fixture = _cognition_fixture()
+    rows = fixture["events"]
+    preference = fixture["preference"]
     recorder = _Recorder(count_tokens)
     analyzer = AwarenessAnalyzer(recorder, confusions_prompt_view="compact-v1")
     for size in (6, 100, 300):
@@ -439,6 +520,11 @@ def main() -> None:
         action="store_true",
         help="Compare full profiles, cross-platform events and event citations.",
     )
+    suite.add_argument(
+        "--insight",
+        action="store_true",
+        help="Compare the decoded insight inputs, prior verdicts and note order.",
+    )
     args = parser.parse_args()
     counter = None
     if args.encoding:
@@ -455,6 +541,8 @@ def main() -> None:
     run = run_retry_stress if args.retry_stress else run_benchmark
     if args.awareness:
         run = run_awareness_benchmark
+    elif args.insight:
+        run = run_insight_benchmark
     report = asyncio.run(run(count_tokens=counter))
     print(json.dumps({"encoding": args.encoding, "cases": report}, indent=2, sort_keys=True))
 

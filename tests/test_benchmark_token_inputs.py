@@ -5,7 +5,36 @@ from __future__ import annotations
 import json
 
 import pytest
-from scripts.benchmark_token_inputs import run_awareness_benchmark, run_benchmark, run_retry_stress
+from scripts.benchmark_token_inputs import (
+    run_awareness_benchmark,
+    run_benchmark,
+    run_insight_benchmark,
+    run_retry_stress,
+)
+
+
+@pytest.mark.asyncio
+async def test_insight_benchmark_preserves_every_decoded_field_and_verdict() -> None:
+    # Digests from a39abebc5 cover the four decoded user blocks in each
+    # profile view. The static system instruction is measured separately.
+    expected = {
+        "compact-v1_1": "ba0bf6034b3bcdf755e9493cdc32bbaf156dcd3370a30d2cf60afee549a97cd8",
+        "compact-v1_40": "4ae115cb8a750517c29c29b74809894c0f966ed637d50882893eb3578d907ece",
+        "compact-v1_150": "5c562dfe1d218f6c5ac011f71c0062eb938cbd45fc8080338a999c17eee9e5f5",
+        "legacy_1": "2153617952317fb38299ca1d0f6574c3e6b2f435818712c498283afa050a9591",
+        "legacy_40": "2638d66ce28afb4970a524310b545a0baa181d49e7e1e2cf2c5795edc2c71a9c",
+        "legacy_150": "9e1c98c19629af1d146a810677bbf133a3ab7da5b2444f6180aba5f2711b35c2",
+    }
+    report = await run_insight_benchmark(count_tokens=len)
+    assert {
+        key.removeprefix("insight_"): row["data_sha256"] for key, row in report.items()
+    } == expected
+    assert len({row["system_sha256"] for row in report.values()}) == 1
+    for key, row in report.items():
+        assert row["calls"] == 1 and row["input_tokens"] == row["input_chars"]
+        assert row["notes"] == int(key.rsplit("_", 1)[1]) and row["last_note_preserved"]
+        assert (row["hypotheses"], row["confirmed"], row["rejected"]) == (40, 10, 10)
+    assert "暗房" not in json.dumps(report, ensure_ascii=False)
 
 
 @pytest.mark.asyncio

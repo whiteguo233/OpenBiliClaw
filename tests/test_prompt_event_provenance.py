@@ -150,8 +150,12 @@ def test_real_cognition_prompt_paths_render_one_validated_action_time(view: str,
 
     prompt = messages[1]["content"]
     assert prompt.count("2026-07-31T21:12:38+00:00") == 1
-    assert '"time_quality": "source"' in prompt
-    assert '"time_quality": "ingest"' in prompt
+    tag = "event_batch" if path == "preference" else "recent_events"
+    rows = json.loads(prompt.split(f"<{tag}>")[1].split(f"</{tag}>")[0])
+    assert [(row["title"], row["metadata"]) for row in rows] == [
+        ("真实动作", {"timestamp": "2026-07-31T21:12:38+00:00", "time_quality": "source"}),
+        ("时间未知", {"time_quality": "ingest"}),
+    ]
     for inaccurate in (
         "created_at",
         "2002-01-01",

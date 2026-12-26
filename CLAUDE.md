@@ -121,10 +121,10 @@ byte-identical across calls**. So:
    `render_sparse_evaluation_json()` (canonical sorted compact JSON) and must
    never be reserialized ad hoc at the prompt call site. Dialogue learning
    uses `_compact_task_json()` for memory, inventory, anchor and turn.
-   Keep each hash, hypothesis, string and array order intact. Only the
-   compact-v1 awareness-with-confusions builder also uses this rendering
+   Keep each hash, hypothesis, string and array order intact. Both insight
+   views and the compact-v1 awareness-with-confusions builder use this rendering
    for stable profile sections and `_compact_task_rows()` for one complete
-   record per line. Leave the legacy and plain awareness inputs unchanged.
+   record per line. Leave legacy awareness and plain awareness inputs unchanged.
    Sponsored awareness renders `<current_evidence_ids>` as a compact array
    of unique current IDs in first-seen order, separate from read-only history.
    For single and batch recommendation copy, render the existing profile

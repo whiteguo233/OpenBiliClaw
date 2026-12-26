@@ -1322,60 +1322,31 @@ def build_insight_prompt(
             recent_awareness=awareness_notes,
             active_insights=existing_hypotheses,
         )
-        sections = [
-            "<soul_profile>",
-            json.dumps(
-                profile_view.stable_soul,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</soul_profile>",
-            "<preference_summary>",
-            json.dumps(
-                profile_view.stable_preference,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</preference_summary>",
-            "<existing_hypotheses>",
-            json.dumps(
-                profile_view.active_insights,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</existing_hypotheses>",
-            "<awareness_notes>",
-            json.dumps(
-                profile_view.recent_awareness,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</awareness_notes>",
-        ]
-        return [
-            {"role": "system", "content": _INSIGHT_SYSTEM_PROMPT},
-            {"role": "user", "content": "\n\n".join(sections)},
-        ]
+        soul_profile = profile_view.stable_soul
+        preference_summary = profile_view.stable_preference
+        hypotheses: Sequence[object] = profile_view.active_insights
+        notes: Sequence[object] = profile_view.recent_awareness
+    else:
+        soul_profile = legacy_cognition_soul_view(soul_profile, preference_summary)
+        hypotheses = existing_hypotheses or []
+        notes = awareness_notes
 
-    soul_profile = legacy_cognition_soul_view(soul_profile, preference_summary)
+    # Both views keep their own fields. Put the stable snapshot first, then
+    # the prior decisions, and the evidence specific to this batch last.
     user_prompt = "\n\n".join(
         [
-            "<awareness_notes>",
-            json.dumps(awareness_notes, ensure_ascii=False, indent=2),
-            "</awareness_notes>",
-            "<existing_hypotheses>",
-            json.dumps(existing_hypotheses or [], ensure_ascii=False, indent=2),
-            "</existing_hypotheses>",
-            "<preference_summary>",
-            json.dumps(preference_summary, ensure_ascii=False, indent=2),
-            "</preference_summary>",
             "<soul_profile>",
-            json.dumps(soul_profile, ensure_ascii=False, indent=2),
+            _compact_task_json(soul_profile),
             "</soul_profile>",
+            "<preference_summary>",
+            _compact_task_json(preference_summary),
+            "</preference_summary>",
+            "<existing_hypotheses>",
+            _compact_task_rows(hypotheses),
+            "</existing_hypotheses>",
+            "<awareness_notes>",
+            _compact_task_rows(notes),
+            "</awareness_notes>",
         ]
     )
     return [

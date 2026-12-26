@@ -10,6 +10,7 @@
 python -m scripts.benchmark_token_inputs
 python -m scripts.benchmark_token_inputs --retry-stress
 python -m scripts.benchmark_token_inputs --awareness
+python -m scripts.benchmark_token_inputs --insight
 pytest -q tests/test_benchmark_token_inputs.py
 ```
 
@@ -156,6 +157,19 @@ printf '%s\n' "$bench_dir"
 | 3 个平台，含一个明确弃权 | 154 | 6 次把未写完的数组当成弃权 | 0 | 0 → 0 |
 
 当前版本可执行 `pytest -q tests/test_awareness_analyzer.py tests/test_llm_prompts.py -k 'every_awareness_reply_prefix or every_keyword_reply_prefix'` 复核，测试同时比较具体引用与返回顺序。实验逐位置等权，不能据此预测线上故障率或节约金额。
+
+## 洞察输入与公共前缀
+
+单独比较 `a39abebc5` 与只改输入排布的版本。复用觉察的虚构画像，附 40 条已有假设，其中 10 条已确认、10 条已否定。新笔记分别为 1、40 和 150 条，在两种画像视图下分别走一次 `InsightAnalyzer.analyze()`。同一视图的四个 JSON 块解码后按键排序，六个摘要全部与对照相同，原话中的连续空格、数组顺序和最后一条笔记的引用保留。该对照固定系统指令，不包含后续措辞实验。
+
+| 视图 | o200k_base 合计 | 降幅 | cl100k_base 合计 | 降幅 |
+| --- | ---: | ---: | ---: | ---: |
+| 默认 `legacy` | 65,064 → 46,049 | 29.2% | 69,449 → 50,362 | 27.5% |
+| 回放 `compact-v1` | 60,039 → 42,875 | 28.6% | 64,142 → 46,939 | 26.8% |
+
+另在同一虚构画像下更换一条旧假设和一条新笔记。默认视图的公共输入前缀从 412 增至 11,045 个 `o200k_base` token，两次总长分别为 11,086 和 11,085。这里只比较文本前缀，无法推算供应商实际命中率。只读本地画像，既有假设与新笔记均为空时，默认视图从 23,308 降至 17,084。没有将本地画像发送给模型。
+
+`python -m scripts.benchmark_token_inputs --insight --encoding o200k_base` 输出每种视图的数据摘要、系统提示摘要和记录数。按文首做版本对照时，将 `git archive` 的源版本改为 `a39abebc5`，两侧用同一份脚本及 `--insight`，并独立核对 `data_sha256` 和 `system_sha256`。
 
 ## 洞察与处理进度
 

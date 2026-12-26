@@ -633,6 +633,31 @@ def test_compact_prompt_builders_preserve_legacy_and_system_bytes(case_index: in
     assert fixture == before
 
 
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+def test_insight_prompt_reuses_the_stable_prefix_across_batches(view: str) -> None:
+    def render(text: str, *, reverse: bool) -> str:
+        soul = {"role": "试拍", "values_layer": {"reason": "现场录音", "focus": "声音"}}
+        prefs = {"favorite_up_users": ["作者一", "作者二"], "disliked_topics": ["荐股"]}
+        return build_insight_prompt(
+            soul_profile=dict(reversed(soul.items())) if reverse else soul,
+            preference_summary=dict(reversed(prefs.items())) if reverse else prefs,
+            awareness_notes=[{"observation": text}, {"observation": "分段\n引用"}],
+            existing_hypotheses=[{"hypothesis": "猜测 A", "user_verdict": "rejected"}],
+            input_view=view,
+        )[1]["content"]
+
+    first = render("片头  两个空格", reverse=False)
+    second = render("不同的一批", reverse=True)
+    assert first.index("<soul_profile>") < first.index("<preference_summary>")
+    assert first.index("<preference_summary>") < first.index("<existing_hypotheses>")
+    assert first.index("<existing_hypotheses>") < first.index("<awareness_notes>")
+    assert first.partition("<awareness_notes>")[0] == second.partition("<awareness_notes>")[0]
+    assert first == render("片头  两个空格", reverse=True)
+    rows = first.split("<awareness_notes>")[1].split("</awareness_notes>")[0].strip()
+    assert len(rows.splitlines()) == 2
+    assert json.loads(rows) == [{"observation": "片头  两个空格"}, {"observation": "分段\n引用"}]
+
+
 def test_compact_prompt_blocks_are_stable_to_volatile_and_keep_retraction_marker() -> None:
     fixture = _fixture()
     cases = _prompt_cases(fixture)
