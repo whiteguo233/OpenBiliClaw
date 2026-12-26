@@ -480,6 +480,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
   - 平台时间契约（2026-10-27 审计）：读取侧 `event_format.parse_event_timestamp` 认 `timestamp` 以及所有交互时间私有键（`INTERACTION_TIME_KEYS`：`view_at` / `fav_time` / `mtime` / `watched_at` / `interaction_time` / `starred_at` / `liked_at` …），**永不**把 `published_at` / `pubtime` / `created_at`（内容发布时间）当行为时间。有真实交互时间的来源：B 站历史 `view_at`、B 站收藏 `fav_time`、B 站关注 `mtime`、YouTube Takeout `watched_at`、linux.do / 微博 / 知乎 `interaction_time`、GitHub `starred_at`；只有内容发布时间、拿不到「用户何时点的」的来源：小红书、抖音、TikTok、Instagram、Reddit、V2EX、X 点赞/书签——这些行一律按「时间未知」处理，不猜、不用发布时间顶替。
 - 分类词表（`taxonomy.py`）：偏好层一级分类收敛到固定 `CATEGORY_VOCAB`，`PreferenceAnalyzer` 在写入前用精确命中 / embedding 最近邻 /「其他」兜底解析，避免自由文本分类污染长期画像。
 - 分类迁移与画像整理：`CategoryMigrator` 通过 `profile-consolidate --migrate-categories` 把存量自由分类迁到固定词表；`ProfileConsolidator` 的 12h 整理流程按 `(name, category)` 处理同名异义主题，支持 LLM 用 `{name, category}` 精确引用成员。
+- 旧版觉察和洞察将 `preference_prompt_payload` 的结果与画像快照交给 `legacy_cognition_soul_view`。当前偏好保留一份，快照中额外的来源、时间和层级信息继续进入请求。
 - 用户画像覆盖层（`overrides.py`）：用户手动编辑存独立 `profile_overrides.json`，在读收口 `get_profile()` 与镜像收口 `sync_profile_files()` 叠加到 AI 画像之上（有效画像 = AI ⊕ 覆盖），画像重建不覆盖用户编辑；删 / 拉黑经有效 dislikes 影响 discovery / recommendation / delight 硬过滤（Phase 1 后端；编辑 UI 见 Phase 2/3）
 - `event_filters` / `satisfaction_filter_enabled` — 偏好分析前只丢弃 `negative`（quick_exit / explicit_negative）事件，保留 positive / neutral / unknown 作为上下文
 - `negative_exemplars` — 从事件层抽取近期 negative 标题，供 Discovery eval-batch 做负样本锚点

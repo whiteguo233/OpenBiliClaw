@@ -22,6 +22,7 @@ from openbiliclaw.soul.event_provenance import prepare_cognition_events
 from openbiliclaw.soul.profile_views import (
     build_cognition_profile_view_v1,
     build_profile_rebuild_preference,
+    legacy_cognition_soul_view,
     preference_prompt_payload,
     structured_core_memory,
 )
@@ -1088,6 +1089,7 @@ def build_awareness_prompt(
             {"role": "user", "content": "\n\n".join(sections)},
         ]
 
+    soul_profile = legacy_cognition_soul_view(soul_profile, preference_summary)
     user_prompt = "\n\n".join(
         [
             "<soul_profile>",
@@ -1256,6 +1258,7 @@ def build_awareness_with_confusions_prompt(
             {"role": "user", "content": "\n\n".join(sections)},
         ]
 
+    soul_profile = legacy_cognition_soul_view(soul_profile, preference_summary)
     user_sections = [
         "<soul_profile>",
         json.dumps(soul_profile, ensure_ascii=False, indent=2, sort_keys=True),
@@ -1386,6 +1389,7 @@ def build_insight_prompt(
             {"role": "user", "content": "\n\n".join(sections)},
         ]
 
+    soul_profile = legacy_cognition_soul_view(soul_profile, preference_summary)
     user_prompt = "\n\n".join(
         [
             "<awareness_notes>",

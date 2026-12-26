@@ -236,6 +236,68 @@ def preference_prompt_payload(preference: Mapping[str, object]) -> dict[str, obj
     return projected
 
 
+def legacy_cognition_soul_view(
+    soul_profile: Mapping[str, object], preference_summary: Mapping[str, object]
+) -> dict[str, object]:
+    """Keep independent profile evidence beside the projected preference block.
+
+    Legacy cognition reads both a persisted soul snapshot and the current
+    preference layer. Omit only known mirrors. A different order, weight,
+    source, or an additional record field makes the snapshot independent.
+    """
+    view = dict(soul_profile)
+    flat = view.get("preferences")
+    if isinstance(flat, dict):
+        projected = preference_prompt_payload(flat)
+        for key in ("favorite_up_users", "disliked_topics", "interests"):
+            rows = projected.get(key)
+            current = preference_summary.get(key)
+            if (
+                isinstance(rows, list)
+                and rows
+                and rows == current
+                # Equality alone can conflate booleans and numeric weights.
+                and json.dumps(rows, ensure_ascii=False) == json.dumps(current, ensure_ascii=False)
+            ):
+                del projected[key]
+        view["preferences"] = projected
+
+    interest = view.get("interest")
+    if isinstance(interest, dict):
+        tree = dict(interest)
+        authors = preference_summary.get("favorite_up_users")
+        if (
+            isinstance(authors, list)
+            and authors
+            and all(isinstance(name, str) for name in authors)
+            and authors == tree.get("favorite_up_users")
+        ):
+            del tree["favorite_up_users"]
+        topics = preference_summary.get("disliked_topics")
+        # Exact mirror of OnionProfile.populate_from_flat_preference().
+        # 0.9 is the synthetic import weight, never a confidence cutoff.
+        if (
+            isinstance(topics, list)
+            and topics
+            and all(isinstance(name, str) for name in topics)
+            and tree.get("dislikes")
+            == [
+                {
+                    "domain": name,
+                    "weight": 0.9,
+                    "specifics": [],
+                    "first_seen": "",
+                    "last_seen": "",
+                    "source": "",
+                }
+                for name in topics
+            ]
+        ):
+            del tree["dislikes"]
+        view["interest"] = tree
+    return view
+
+
 def _cognition_value_is_empty(value: object) -> bool:
     if value is None:
         return True

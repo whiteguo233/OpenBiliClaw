@@ -25,6 +25,7 @@ from openbiliclaw.soul.event_prompt_views import (
 )
 from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
 from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
+from openbiliclaw.soul.profile import OnionProfile, PreferenceLayer, preference_layer_to_dict
 from openbiliclaw.soul.profile_views import build_cognition_profile_view_v1
 
 _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "cognition_prompt_view_v1.json"
@@ -32,6 +33,99 @@ _FIXTURE_PATH = Path(__file__).parent / "fixtures" / "cognition_prompt_view_v1.j
 
 def _fixture() -> dict[str, Any]:
     return json.loads(_FIXTURE_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    ("builder", "inputs"),
+    [
+        (build_awareness_prompt, {"events": []}),
+        (build_awareness_with_confusions_prompt, {"events": []}),
+        (build_insight_prompt, {"awareness_notes": []}),
+    ],
+)
+def test_cognition_sends_exact_preference_mirrors_once(
+    builder: Callable[..., list[dict[str, str]]], inputs: dict[str, object]
+) -> None:
+    layer = PreferenceLayer(
+        favorite_up_users=["独有作者甲", "独有作者乙"],
+        disliked_topics=["明确拒绝甲", "明确拒绝乙"],
+    )
+    profile = OnionProfile(personality_portrait="保留原有画像")
+    profile.populate_from_flat_preference(preference_layer_to_dict(layer))
+    soul = profile.to_dict()
+    preference = preference_layer_to_dict(layer)
+    before = copy.deepcopy((soul, preference))
+    messages = builder(soul_profile=soul, preference_summary=preference, **inputs)
+    user = messages[1]["content"]
+    assert user.count("独有作者甲") == user.count("独有作者乙") == 1
+    assert user.count("明确拒绝甲") == user.count("明确拒绝乙") == 1
+    assert "保留原有画像" in user
+    assert json.loads(user.split("<preference_summary>")[1].split("</preference_summary>")[0]) == (
+        preference
+    )
+    assert (soul, preference) == before
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"weight": 0.4},
+        {"source": "用户在聊天中补充"},
+        {"first_seen": "2025-10-01"},
+        {"evidence_count": 3},
+        {"specifics": [{"name": "额外理由", "weight": 0.9}]},
+        {"custom": "补充说明"},
+    ],
+)
+def test_legacy_insight_preserves_nonidentical_mirrors_and_unknown_evidence(
+    extra: dict[str, object],
+) -> None:
+    layer = PreferenceLayer(
+        favorite_up_users=["作者1", "作者2"],
+        disliked_topics=["避雷"],
+    )
+    profile = OnionProfile()
+    profile.populate_from_flat_preference(preference_layer_to_dict(layer))
+    soul = profile.to_dict()
+    interest = soul["interest"]
+    assert isinstance(interest, dict)
+    interest["favorite_up_users"].reverse()
+    interest["dislikes"][0].update(extra)
+    preference = preference_layer_to_dict(layer)
+    user = build_insight_prompt(
+        soul_profile=soul, preference_summary=preference, awareness_notes=[]
+    )[1]["content"]
+    sent = json.loads(user.split("<soul_profile>")[1].split("</soul_profile>")[0])
+    assert sent["interest"] == interest
+    assert user.count("避雷") == user.count("作者1") == 2
+
+
+def test_legacy_cognition_omits_only_equal_projected_flat_fields() -> None:
+    preference = {
+        "favorite_up_users": ["作者"],
+        "disliked_topics": ["防止遗漏"],
+        "interests": [{"name": "保留", "weight": 0.82}],
+    }
+    soul = {
+        "preferences": {
+            **preference,
+            "disliked_topics": ["另一项"],
+            "archived_interests": [{"name": "已归档"}],
+            "interests": [*preference["interests"], {"name": "已归档", "state": "archived"}],
+            "extra": {"manual": True},
+        }
+    }
+    original = copy.deepcopy(soul)
+    user = build_insight_prompt(
+        soul_profile=soul, preference_summary=preference, awareness_notes=[]
+    )[1]["content"]
+    assert "已归档" not in user
+    assert user.count("保留") == user.count("作者") == 1
+    assert "防止遗漏" in user and "另一项" in user
+    assert json.loads(user.split("<soul_profile>")[1].split("</soul_profile>")[0]) == {
+        "preferences": {"disliked_topics": ["另一项"], "extra": {"manual": True}}
+    }
+    assert original == soul
 
 
 def _by_id(events: list[dict[str, object]], event_id: int) -> dict[str, object]:

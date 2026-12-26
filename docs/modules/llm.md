@@ -135,6 +135,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 认知偏好复用 | 已实现 | 旧版输入保留完整偏好块，只从画像快照删除可验证的重复列表。两份记录不一致时保留原字段。 |
 | 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。输出结构只说明字段和类型，不预填可被照搬的示例词。 |
 | 灵感检索提示 | 已实现 | 灵感规划的用户区块也采用稳定排序的紧凑 JSON。材料不足时只可使用同兴趣已有方向的具体例子，不能把提示里的专名当成证据。 |
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
@@ -297,6 +298,8 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`build_insight_prompt()`、`build_awareness_prompt()` 和 `build_awareness_with_confusions_prompt()` 保留签名、分块顺序和静态系统提示。使用 `legacy` 时在发送前调用 `legacy_cognition_soul_view()`，归档记录不再经旧画像的嵌套偏好重新进入上下文。
 
 `llm.json_utils.is_serialized_llm_payload(value)` 检查整段文本是否为含模型结果字段的对象或数组，支持常用的包装对象。JSON 使用完整输入，旧版 Python 字面量沿用原 512 字符上限。此处不修补截断片段，避免误删带说明的示例。
 
