@@ -451,7 +451,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
 │  Profile & chat · eligible targets · rejected claims excluded from preferences│
 │  Profile generation · validate text & numbers → retry recoverable errors      │
-│  Copy · full text and distinct summaries → platform tone → ID matching        │
+│  Copy · text and distinct teasers → topic and copy by platform → ID check     │
 │  Live copy · shared profile → per-card checks → expiry check → history        │
 │  Scoring & copy · match IDs → keep valid rows → retry gaps breadth first      │
 │  Search & explore · balanced evidence → platform checks → unique terms        │

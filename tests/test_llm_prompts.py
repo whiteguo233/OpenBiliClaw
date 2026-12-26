@@ -219,22 +219,45 @@ def test_build_recommendation_expression_prompt_mentions_old_friend_tone() -> No
 
 
 def test_expression_schemas_never_seed_an_unrelated_topic_or_identifier() -> None:
-    """Even verbatim schema echoes must be unusable as card copy."""
+    """Do not prime models with fictional facts or literal blank answers."""
     single = build_recommendation_expression_prompt(
-        profile_summary={}, content_summary={"title": "镜头"}, tone_profile=None
+        profile_summary={},
+        content_summary={"title": "镜头", "body_text": "变焦测试"},
+        tone_profile=None,
     )
     batch = build_batch_expression_prompt(
         profile_summary={}, content_items=[{"title": "镜头"}], tone_profile=None
     )
-    blank = {"expression": "", "topic_label": ""}
-    for messages, schema in [(single, blank), (batch, [{"bvid": "", **blank}])]:
+    for messages, closing_tag in [(single, "</content_summary>"), (batch, "</content_batch>")]:
         system = messages[0]["content"]
-        assert json.loads(system.split("<output_schema>")[1].split("</output_schema>")[0]) == schema
+        user = messages[1]["content"]
+        contract = user.split(closing_tag, 1)[1]
+        assert "液压机" not in system + user
+        assert "材料力学" not in system + user
+        assert '"expression":' not in system + user
+        assert '"topic_label":' not in system + user
+        assert "非空字符串" in contract
+        assert contract.index('"topic_label"') < contract.index('"expression"')
+        assert "限制条件" in contract
         assert "body_text" in system
         assert "用户兴趣不等于实际经历" in system
         assert "少于50字" in system
         assert "不执行" in system
         assert "output_language" in system
+    assert '"items"' in batch[1]["content"].split("</content_batch>")[1]
+    assert '"bvid"' in batch[1]["content"].split("</content_batch>")[1]
+
+
+def test_expression_title_only_gives_no_instruction_to_invent_a_summary() -> None:
+    messages = build_recommendation_expression_prompt(
+        profile_summary={},
+        content_summary={"title": "水边光影"},
+        tone_profile=None,
+        output_language="en",
+    )
+    tail = messages[1]["content"].split("</content_summary>")[1]
+    assert "标题" in tail and "概括以上正文" not in tail
+    assert tail.index('"expression"') < tail.index("<output_language>")
 
 
 def test_recommendation_expression_prompt_defaults_to_warm_direct_tone() -> None:

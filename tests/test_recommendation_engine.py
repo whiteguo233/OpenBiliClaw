@@ -5043,7 +5043,10 @@ async def test_batch_ids_must_resolve_uniquely_across_platforms_and_aliases(
 
 
 @pytest.mark.asyncio
-async def test_precompute_batch_matches_expressions_by_bvid_when_response_reorders() -> None:
+@pytest.mark.parametrize("wrapped", [True, False], ids=["items", "legacy-array"])
+async def test_precompute_batch_matches_expressions_by_bvid_when_response_reorders(
+    wrapped: bool,
+) -> None:
     class _ReorderedExpressionLLM:
         async def complete_structured_task(
             self,
@@ -5056,22 +5059,20 @@ async def test_precompute_batch_matches_expressions_by_bvid_when_response_reorde
             caller: str = "",
             reasoning_effort: str | None = None,
         ) -> LLMResponse:
+            rows = [
+                {
+                    "bvid": "BV_EXPR_C",
+                    "expression": "C 视频自己的推荐文案。",
+                    "topic_label": "C 主题",
+                },
+                {
+                    "bvid": "BV_EXPR_B",
+                    "expression": "B 视频自己的推荐文案。",
+                    "topic_label": "B 主题",
+                },
+            ]
             return LLMResponse(
-                content=json.dumps(
-                    [
-                        {
-                            "bvid": "BV_EXPR_C",
-                            "expression": "C 视频自己的推荐文案。",
-                            "topic_label": "C 主题",
-                        },
-                        {
-                            "bvid": "BV_EXPR_B",
-                            "expression": "B 视频自己的推荐文案。",
-                            "topic_label": "B 主题",
-                        },
-                    ],
-                    ensure_ascii=False,
-                ),
+                content=json.dumps({"items": rows} if wrapped else rows, ensure_ascii=False),
                 provider="test",
                 model="dummy",
                 usage={},
@@ -5295,7 +5296,8 @@ async def test_copy_ignores_blank_schema_before_the_answer(tmp_path: Path, batch
         async def complete_structured_task(
             self, *, system_instruction: str, **_: Any
         ) -> LLMResponse:
-            schema = system_instruction.split("<output_schema>")[1].split("</output_schema>")[0]
+            blank = {"expression": "", "topic_label": ""}
+            schema = json.dumps([{"bvid": "", **blank}] if batched else blank)
             answer = {"expression": "这座桥换个站位，画面就变了。", "topic_label": "拍摄位置"}
             payload = [dict(answer, bvid="BV_BRIDGE")] if batched else answer
             return LLMResponse(content=schema + "\n" + json.dumps(payload), provider="test")
