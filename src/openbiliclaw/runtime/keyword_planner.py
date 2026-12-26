@@ -72,6 +72,7 @@ from openbiliclaw.discovery.strategies._utils import (
     build_query_generation_profile_summary,
     cached_embedding_lookup,
 )
+from openbiliclaw.llm.json_utils import extract_llm_json_groups_with_stats
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.prompts import (
     build_merged_keywords_prompt,
@@ -675,53 +676,6 @@ def _cap_inspiration_axis_keyword_inputs(
     return capped_guides, selected, capped_axes, capped_evidence, targets, telemetry
 
 
-def _loads_json_object(content: str) -> dict[str, object] | None:
-    try:
-        parsed = json.loads(content.strip())
-    except json.JSONDecodeError:
-        start = content.find("{")
-        end = content.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            parsed = json.loads(content[start : end + 1])
-        except json.JSONDecodeError:
-            return None
-    if isinstance(parsed, dict):
-        return parsed
-    return None
-
-
-def _extract_object_array_prefix(content: str, key: str) -> tuple[list[dict[str, object]], int]:
-    match = re.search(rf'"{re.escape(key)}"\s*:\s*\[', content)
-    if match is None:
-        return [], 0
-    decoder = json.JSONDecoder()
-    index = match.end()
-    result: list[dict[str, object]] = []
-    dropped = 0
-    while index < len(content):
-        while index < len(content) and content[index].isspace():
-            index += 1
-        if index < len(content) and content[index] == ",":
-            index += 1
-            continue
-        if index >= len(content) or content[index] == "]":
-            break
-        try:
-            item, next_index = decoder.raw_decode(content, index)
-        except json.JSONDecodeError:
-            if content[index:].strip():
-                dropped += 1
-            break
-        if isinstance(item, dict):
-            result.append({str(k): v for k, v in item.items()})
-        else:
-            dropped += 1
-        index = next_index
-    return result, dropped
-
-
 # The planner's output schema plus the older community_vocab alias.
 _AXIS_KINDS = frozenset(
     {
@@ -910,37 +864,29 @@ def _parse_inspiration_axis_keyword_payload(
     selected_interests: Sequence[object] = (),
     platforms: Sequence[str] = (),
 ) -> tuple[list[AxisRow], list[MaterializeCandidate], dict[str, object]]:
+    keys = ("axes", "keywords", "expansions")
+    result = extract_llm_json_groups_with_stats(
+        content,
+        group_keys=keys,
+        item_predicate=lambda row: any(isinstance(row.get(key), list) for key in keys),
+    )
+    payload = result.payload or {}
     telemetry: dict[str, object] = {
-        "parse_salvaged": False,
-        "parse_dropped_count": 0,
+        "parse_salvaged": result.salvaged and any(payload.get(key) for key in keys),
+        "parse_dropped_count": result.dropped_count,
     }
-    if not content.strip():
-        return [], [], telemetry
-
-    payload = _loads_json_object(content)
-    raw_axes: Sequence[object] = []
-    raw_keywords: Sequence[object] = []
-    if payload is not None:
-        axes_value = payload.get("axes")
-        keywords_value = payload.get("keywords")
-        raw_axes = axes_value if isinstance(axes_value, list) else []
-        raw_keywords = keywords_value if isinstance(keywords_value, list) else []
-        expansions_value = payload.get("expansions")
-        if not raw_axes and not raw_keywords and isinstance(expansions_value, list):
-            axes, candidates = _legacy_axis_keyword_payload_from_expansions(
-                expansions_value,
-                selected_interests=selected_interests,
-                platforms=platforms,
-            )
-            return axes, candidates, telemetry
-    else:
-        axes_prefix, axes_dropped = _extract_object_array_prefix(content, "axes")
-        keywords_prefix, keywords_dropped = _extract_object_array_prefix(content, "keywords")
-        raw_axes = axes_prefix
-        raw_keywords = keywords_prefix
-        dropped_count = axes_dropped + keywords_dropped
-        telemetry["parse_salvaged"] = bool(raw_axes or raw_keywords)
-        telemetry["parse_dropped_count"] = dropped_count
+    axes_value = payload.get("axes")
+    keywords_value = payload.get("keywords")
+    raw_axes = axes_value if isinstance(axes_value, list) else []
+    raw_keywords = keywords_value if isinstance(keywords_value, list) else []
+    expansions = payload.get("expansions")
+    if not raw_axes and not raw_keywords and isinstance(expansions, list):
+        axes, candidates = _legacy_axis_keyword_payload_from_expansions(
+            expansions,
+            selected_interests=selected_interests,
+            platforms=platforms,
+        )
+        return axes, candidates, telemetry
 
     return (
         _axis_rows_from_payload(raw_axes),

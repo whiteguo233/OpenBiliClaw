@@ -523,7 +523,7 @@ Web durable turn 只在成功 completion CAS 后交接认知与成功事件；�
 
 ### Content Discovery (`discovery/`)
 - 搜索和探索把实际需求数量与画像分开发送。多平台常规补词保留各平台历史，验证字符串并过滤近期同类词后按缺口写入。解析失败不占用后续缓存，扩展搜索共享 B 站搜索解析器。输出要求只列字段，避免示例选题干扰。可识别外层包装，显式空数组仍表示本轮弃权。
-- 灵感搜索的 24 个证据名额按兴趣轮流分配。只有同一兴趣、同次搜索且来源元数据一致的材料才合并提取词。对可明确识别的 B 站、抖音视频与 X 帖子，将长编号换成本轮证据标识。模型新建的检索方向在写入和向量化前核对所属兴趣，并将该兴趣已知的标识还原为原始链接。
+- 灵感搜索的 24 个证据名额按兴趣轮流分配。只有同一兴趣、同次搜索且来源元数据一致的材料才合并提取词。对可明确识别的 B 站、抖音视频与 X 帖子，将长编号换成本轮证据标识。方向与关键词按组恢复完整记录。模型新建的检索方向在写入和向量化前核对所属兴趣，并将该兴趣已知的标识还原为原始链接。
 - 多策略内容发现覆盖十四平台与 Web：B 站四策略、小红书、抖音、YouTube、TikTok、X、GitHub、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、Instagram 与 Web。`runtime.source_policy` 以默认 `5:1:1:1:1:1:1:1:1:1:1:1:1:1:1` 比例补池，关闭来源不占 quota，Web 没有 enabled recipe 时也不占 quota；GitHub 的 `search/ranked/latest` 只读取公开 repository，分支预算在 canonical 去重和最终保留后扣减。统一 `KeywordPlanner` 只生产并管理关键词生命周期，实际抓取、去重与候选入池仍由来源 producer 负责。
 Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公共 URL；允许复用已有登录会话被动读取页面自然返回的公开 MediaGrid，不构造搜索请求或主动写 Recent Searches，结果单独标记 authenticated-topic 证据。
 - 觉察和多平台补词经 `llm.json_utils.extract_llm_json_groups` 独立提取各组完整记录。只接受写完的引用和明确返回的空数组，损坏条目不跨组补位。
@@ -883,7 +883,7 @@ PyInstaller + Ollama/Tailnet/可选模型资源
 query inspiration → configured provider chain
                   ├ optional Parallel Search MCP ← title / URL / excerpts  ← https://search.parallel.ai/mcp
                   ├ optional Keenable Search API ← title / URL / snippets  ← https://api.keenable.ai/v1/search/public
-                  → keyword grounding (no direct recommendation-pool writes)
+                  → keyword grounding → validate complete axes and terms → check references (no direct recommendation-pool writes)
 ```
 
 

@@ -30,7 +30,10 @@ from openbiliclaw.discovery.inspiration import (
     materialize_platform_keywords,
 )
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
-from openbiliclaw.runtime.keyword_planner import KeywordPlanner
+from openbiliclaw.runtime.keyword_planner import (
+    KeywordPlanner,
+    _parse_inspiration_axis_keyword_payload,
+)
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
 
@@ -779,6 +782,86 @@ async def test_plan_inspiration_axis_keywords_parses_valid_payload_once(db: Data
     assert llm.calls[0]["caller"] == "discovery.keyword_inspiration"
     assert llm.calls[0]["max_tokens"] == "8192"
     assert "xiaohongshu" not in llm.calls[0]["user"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_inspiration_recovery_at_every_prefix_and_broken_slot(wrapped: bool) -> None:
+    def dump(row: object) -> str:
+        return json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+
+    def wrap(content: str) -> str:
+        return '{"result":{"data":' + content + "}}" if wrapped else content
+
+    axes = [
+        {"interest": "摄影", "axis_label": f'取景{i}"[,]', "evidence_refs": [f"link-{i}"]}
+        for i in range(4)
+    ]
+    keywords = [
+        {
+            "interest": "摄影",
+            "axis_id_or_label": f'取景{i}"[,]',
+            "platform": _BILI,
+            "core_concept": f"长曝光 {i}",
+        }
+        for i in range(4)
+    ]
+    full = wrap(dump({"axes": axes, "keywords": keywords}))
+
+    def check(raw: str) -> dict[str, object]:
+        actual_axes, actual_keywords, stats = _parse_inspiration_axis_keyword_payload(raw)
+        assert [(row.axis_label, list(row.evidence_refs)) for row in actual_axes] == [
+            (row["axis_label"], row["evidence_refs"]) for row in axes if dump(row) in raw
+        ]
+        assert [(row.core_concept, row.platform, row.axis_label) for row in actual_keywords] == [
+            (row["core_concept"], row["platform"], row["axis_id_or_label"])
+            for row in keywords
+            if dump(row) in raw
+        ]
+        return stats
+
+    for end in range(len(full) + 1):
+        check(full[:end])
+    for rows, field_name in ((axes, "axis_label"), (keywords, "core_concept")):
+        for row in rows:
+            duplicate = dump(row)[:-1] + ',"' + field_name + '":"错配"}'
+            for fault in ("broken", '{"value":}', duplicate):
+                stats = check(full.replace(dump(row), fault))
+                assert stats == {"parse_salvaged": True, "parse_dropped_count": 1}
+
+
+@pytest.mark.parametrize("key", ["axes", "keywords"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_inspiration_recovery_never_treats_metadata_as_a_plan(key: str, wrapped: bool) -> None:
+    example = {
+        "axes": [{"interest": "音乐", "axis_label": "说明文字"}],
+        "keywords": [
+            {
+                "interest": "音乐",
+                "axis_label": "说明文字",
+                "platform": _BILI,
+                "core_concept": "示例",
+            }
+        ],
+    }
+    raw = '{"metadata":' + json.dumps(example) + ',"' + key + '":[broken]}'
+    if wrapped:
+        raw = '{"result":{"data":' + raw + "}}"
+    axes, candidates, stats = _parse_inspiration_axis_keyword_payload(raw)
+    assert not axes and not candidates
+    assert stats == {"parse_salvaged": False, "parse_dropped_count": 1}
+
+
+def test_inspiration_recovers_closed_legacy_expansions_without_promoting_nested_keywords() -> None:
+    raw = (
+        '{"expansions":[{"aspect_id":"photo","text":"角度","keywords":["长曝光"]},'
+        '{"aspect_id":"photo","text":"未完成","keywords":["错配"'
+    )
+    axes, candidates, stats = _parse_inspiration_axis_keyword_payload(
+        raw, selected_interests=[{"interest_id": "photo", "label": "摄影"}], platforms=[_BILI]
+    )
+    assert [row.axis_label for row in axes] == ["角度"]
+    assert [(row.interest, row.core_concept) for row in candidates] == [("摄影", "长曝光")]
+    assert stats == {"parse_salvaged": True, "parse_dropped_count": 1}
 
 
 async def test_plan_inspiration_axis_keywords_salvages_truncated_payload_once(

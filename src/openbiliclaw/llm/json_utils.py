@@ -23,7 +23,7 @@ import json
 import logging
 import math
 from collections.abc import Callable
-from typing import TypeAlias
+from typing import NamedTuple, TypeAlias
 
 logger = logging.getLogger(__name__)
 
@@ -248,27 +248,37 @@ def _recover_batch_members(
     return None
 
 
-def _recover_group_array(raw: str) -> list[object] | None:
+class JSONGroupResult(NamedTuple):
+    """One selected grouped response and syntax recovery counts, without raw output."""
+
+    payload: JSONObject | None
+    salvaged: bool = False
+    dropped_count: int = 0
+
+
+def _recover_group_array(raw: str) -> tuple[list[object] | None, int]:
     """Recover closed strings or objects. Only a literal [] means no results."""
     parts = _batch_parts(raw)
     if not parts:
-        return [] if _complete_batch_member(raw) == [] else None
+        return ([] if _complete_batch_member(raw) == [] else None), 0
     valid: list[object] = []
     for part in parts:
         member = _complete_batch_member(part)
         if isinstance(member, str | dict):
             valid.append(member)
-    return valid or None
+    return valid or None, len(parts) - len(valid)
 
 
 def _recover_groups(
     raw: str, keys: tuple[str, ...], object_keys: tuple[str, ...], *, depth: int = 0
-) -> dict[str, object] | None:
+) -> tuple[dict[str, object] | None, int]:
     """Keep named lists and closed sibling objects in their original scope."""
     result: dict[str, object] = {}
+    dropped = 0
     for key, value in _batch_object_fields(raw).items():
         if key in keys and value.startswith("["):
-            members = _recover_group_array(value)
+            members, missing = _recover_group_array(value)
+            dropped += missing
             if members is not None:
                 result[key] = members
         elif key in object_keys and value.startswith("{"):
@@ -276,10 +286,11 @@ def _recover_groups(
             if isinstance(member, dict):
                 result[key] = member
         elif depth < 2 and key in _DEFAULT_OBJECT_WRAPPER_KEYS and value.startswith("{"):
-            nested = _recover_groups(value, keys, object_keys, depth=depth + 1)
+            nested, missing = _recover_groups(value, keys, object_keys, depth=depth + 1)
+            dropped += missing
             if nested:
                 result[key] = nested
-    return result or None
+    return result or None, dropped
 
 
 def extract_llm_json_groups(
@@ -297,37 +308,64 @@ def extract_llm_json_groups(
     Never close an unfinished citation, conflate two arrays of similar
     records or turn an opening bracket into an explicit decline.
     """
-    cleaned = strip_json_fences(content)
+    return extract_llm_json_groups_with_stats(
+        content,
+        group_keys=group_keys,
+        item_predicate=item_predicate,
+        root_list_key=root_list_key,
+        object_keys=object_keys,
+    ).payload
 
-    def extract(raw: str) -> JSONObject | None:
+
+def extract_llm_json_groups_with_stats(
+    content: str,
+    *,
+    group_keys: tuple[str, ...],
+    item_predicate: JSONDictPredicate,
+    root_list_key: str | None = None,
+    object_keys: tuple[str, ...] = (),
+) -> JSONGroupResult:
+    """Report discarded array members during recovery, before domain validation."""
+    cleaned = strip_json_fences(content)
+    # A short preamble must not hide an interrupted root. Do not skip a
+    # leading array to look for a more convenient object somewhere inside.
+    if not cleaned.startswith(("{", "[")):
+        start = next((i for i, char in enumerate(cleaned) if char in "{["), len(cleaned))
+        cleaned = cleaned[start:]
+
+    def extract(raw: str) -> JSONGroupResult:
         value = _complete_batch_member(raw)
-        if value is None:
+        dropped = 0
+        damaged = value is None
+        if damaged:
             if raw.startswith("[") and root_list_key is not None:
-                value = _recover_group_array(raw)
+                value, dropped = _recover_group_array(raw)
             elif raw.startswith("{"):
-                value = _recover_groups(raw, group_keys, object_keys)
+                value, dropped = _recover_groups(raw, group_keys, object_keys)
         if isinstance(value, list) and root_list_key is not None:
             value = {root_list_key: value}
-        return _coerce_candidate_object(
+        payload = _coerce_candidate_object(
             value, wrapper_keys=_DEFAULT_OBJECT_WRAPPER_KEYS, item_predicate=item_predicate
         )
+        return JSONGroupResult(payload, damaged and payload is not None, dropped)
 
     if cleaned.startswith(("{", "[")):
         result = extract(cleaned)
-        if result is not None or _batch_parts(cleaned) is not None:
+        if result.payload is not None or _batch_parts(cleaned) is not None:
             return result
     # Prose around an array does not turn its final entry into a standalone
     # answer. In particular a list of platform plans cannot be combined.
     if "[" in cleaned.partition("{")[0]:
         if root_list_key is None:
-            return None
+            return JSONGroupResult(None)
         snippets = _extract_json_array_snippets(cleaned)
     else:
         snippets = _extract_json_object_snippets(cleaned)
     for snippet in reversed(snippets):
-        if (result := extract(snippet)) is not None:
+        result = extract(snippet)
+        if result.payload is not None:
             return result
-    return None
+    return JSONGroupResult(None)
 
 
 def extract_llm_json_keyed_objects(

@@ -6,11 +6,32 @@ import pytest
 
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_groups,
+    extract_llm_json_groups_with_stats,
     extract_llm_json_list,
     extract_llm_json_object,
     is_serialized_llm_payload,
     parse_llm_json_tolerant,
 )
+
+
+def test_recovered_group_stats_count_unusable_members_not_malformed_prose() -> None:
+    result = extract_llm_json_groups_with_stats(
+        '本次结果如下\n{"data":{"axes":[{"id":"a"},broken,{"id":"b"}],"keywords":[{"id":',
+        group_keys=("axes", "keywords"),
+        item_predicate=lambda row: isinstance(row.get("axes"), list),
+    )
+    assert result.payload == {"axes": [{"id": "a"}, {"id": "b"}]}
+    assert result.salvaged and result.dropped_count == 2
+
+
+def test_grouped_replies_choose_one_plan_and_never_splice_arrays() -> None:
+    result = extract_llm_json_groups_with_stats(
+        '参考 {"axes":["示例"]}\n最终结果 {"data":{"keywords":["实词"]}}',
+        group_keys=("axes", "keywords"),
+        item_predicate=lambda row: "axes" in row or "keywords" in row,
+    )
+    assert result.payload == {"keywords": ["实词"]}
+    assert not result.salvaged and result.dropped_count == 0
 
 
 def test_grouped_recovery_rejects_nested_answers_and_duplicate_member_fields() -> None:
