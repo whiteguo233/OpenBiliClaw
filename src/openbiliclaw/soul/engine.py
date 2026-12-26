@@ -2624,7 +2624,6 @@ class SoulEngine:
                 )
             return event
 
-        active_list, insight_hash_map = self._build_dialogue_active_list()
         active_anchor: DialogueAnchor | None = None
         anchor_context: dict[str, object] | None = None
         anchor_texts: list[str] = []
@@ -2671,6 +2670,15 @@ class SoulEngine:
             anchor_context, anchor_texts = self._build_dialogue_anchor_context(active_anchor)
         else:
             await self._memory.propagate_event(_dialogue_event(status="not_applicable"))
+        # The very same permission controls both what the model sees and
+        # which settlements we accept. Anchored and detached turns, probes and
+        # clarifications never need to read or transmit the whole inventory.
+        can_settle_inventory = (
+            scope == "chat" and active_anchor is None and inventory_settles_allowed
+        )
+        active_list, insight_hash_map = (
+            self._build_dialogue_active_list() if can_settle_inventory else ({}, {})
+        )
         anchor_decision: dict[str, object] | None = None
         try:
             if anchor_context is None:
@@ -2774,7 +2782,7 @@ class SoulEngine:
         # Process inventory settles (single ownership, spec §invariant 6): an
         # anchored turn belongs to the dialogue-anchor processor. Probe turns
         # retain their durable side effect, so both paths are excluded here.
-        if scope == "chat" and settles and active_anchor is None and inventory_settles_allowed:
+        if can_settle_inventory and settles:
             await self._process_dialogue_settles(
                 settles=settles,
                 active_list=active_list,
@@ -4706,7 +4714,7 @@ class SoulEngine:
                 user_message=user_message,
                 assistant_reply=str(job.payload.get("reply", "")),
                 core_memory=self._memory.get_core_memory(),
-                active_list=self._build_dialogue_active_list()[0],
+                active_list={},  # This replay can only resolve the bound confusion.
                 anchor=anchor_context,
             )
         except DialogueInsightAnalysisError:

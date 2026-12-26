@@ -37,6 +37,13 @@ and unknown fields, rejects unknown schemas, and never fetches or invents profil
 
 ## Consumer surfaces
 
+Dialogue insight extraction and posture gates apply `structured_core_memory`
+to the effective core-memory summary. The last five valid observations retain
+their semantic fields, while local provenance links stay in memory. Rejected
+hypotheses cannot appear as positive active insights. Ordinary chat keeps all
+settlement references in a separate inventory. Anchored, detached and probe
+turns cannot settle that inventory and send an empty object.
+
 Portrait generation (`soul.profile_build`) reads the named
 `build_profile_rebuild_preference`, `build_profile_rebuild_awareness` and
 `build_profile_rebuild_insights` views. The latest 30 nonempty observations

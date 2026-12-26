@@ -9,6 +9,8 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 ```text
 Local evidence → sampled history + bounded observations and hypotheses → portrait
                └ user statements and explicit confirmations → personal evidence
+Chat learning → recent core memory + permitted targets → validated settlement
+               └ bound topic / detached / probe → no inventory settlement
 
 SDK release: local private build → signed public SDK input commit → Core release checks (ABI, pins, policy, Cargo audit) → same archive in every app release with the same SDK contract
 
@@ -498,6 +500,7 @@ explicit invalid/empty response → rollback provisional history → safe error 
 Web durable turn 只在成功 completion CAS 后交接认知与成功事件；瞬态失败行保持 `pending/reply=""/error=""`，只有显式 terminal 行持久化安全分类文案。热重载在发布新 context 前暂停并排空 app-stable lease；排队请求随后才解析新 dialogue 与 Soul owner，超时则恢复旧 owner。桌面 Web 首屏的推荐读取、runtime 读取与 health/profile/activity/config 等次级 hydration 保持三个独立分支，任一慢请求不阻塞其余分支渲染；后台恢复 / 配置水合先检查本地推荐列表，已有卡片时跳过可能触发 `serve()` 补池的 `/api/recommendations`，只合并 runtime / 库存状态，空列表或明确手动刷新才读取推荐快照。
 
 ### Memory System (`memory/`)
+- 聊天和门控读取最近有效观察。已否定的判断留在本地记录中，不进入当前洞察摘要。
 - 五层网状记忆管理
 - 跨层关联和双向修正
 - 自我编辑和遗忘机制

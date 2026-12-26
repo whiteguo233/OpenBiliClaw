@@ -355,6 +355,27 @@ def test_get_core_memory_returns_trimmed_summary(tmp_path: Path) -> None:
     assert core["active_insights"][0]["hypothesis"] == "可能在寻找掌控感。"
 
 
+def test_core_memory_uses_recent_evidence_and_omits_rejected_claims(tmp_path: Path) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    notes = [{"observation": f"观察 {i}", "source_event_ids": [i]} for i in range(12)]
+    memory.get_layer("awareness").data["notes"] = [*notes, {"observation": " "}]
+    memory.get_layer("insight").data["hypotheses"] = [
+        {"hypothesis": "用户已否定", "user_verdict": "rejected", "confidence": 1.0},
+        {"hypothesis": "曾经的猜测", "confidence": 0.9},
+        {"hypothesis": "明确的偏好", "user_verdict": "confirmed", "confidence": 0.9},
+    ]
+
+    core = memory.get_core_memory()
+    assert core["recent_awareness"] == notes[-5:]
+    assert [row["hypothesis"] for row in core["active_insights"]] == ["明确的偏好", "曾经的猜测"]
+    _, volatile = memory.render_core_memory_blocks()
+    assert "用户已否定" not in volatile
+    assert "观察 11" in volatile
+    assert "观察 0" not in volatile
+    assert memory.get_layer("insight").data["hypotheses"][0]["user_verdict"] == "rejected"
+
+
 def test_render_core_memory_prompt_uses_stable_section_order(tmp_path: Path) -> None:
     memory = MemoryManager(tmp_path)
     memory.initialize()

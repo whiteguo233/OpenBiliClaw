@@ -100,7 +100,7 @@
 | 4.2 偏好层 | ✅ | LLM structured extraction + 合并 + 衰减 |
 | 4.3 灵魂层 | ✅ | 初始画像生成 + `profile` CLI 展示 |
 | 4.4 觉察层 + 洞察层 | ✅ | 觉察笔记、洞察假设、反馈更新 |
-| 4.5 核心记忆加载 | ✅ | 统一摘要裁剪 + 所有 Soul LLM 调用自动注入 |
+| 4.5 核心记忆加载 | ✅ | 统一摘要裁剪。按写入顺序取最近 5 条有效观察，当前洞察排除用户已否定的判断。 |
 | 9.2 画像更新 | ✅ | 反馈达到阈值后自动重分析偏好，并持久化反馈处理状态 |
 | 显式聊天笔记 | ✅ | agent_notes 命名空间支持检索、带旧值校验的写/删；文件锁内原子发布，普通系统重建保留笔记，旧快照不能复活已删项；有界引用用于后续 Agent chat |
 | 对话学习状态 | ✅ | `dialogue` 事件 + `insight_candidates.json`，支撑聊天信号的受控学习 |
@@ -120,6 +120,8 @@ GitHub 的公开 starred 初始化不经过扩展任务或 `source_bootstrap_sta
 ## 公开 API
 
 ### MemoryManager
+
+`get_core_memory()` 返回的 `recent_awareness` 只取最新 5 条非空观察，保持原顺序及来源 ID。`active_insights` 过滤被否定和空白的假设，按置信度降序取 5 条，同分优先用户确认项。两者都只改摘要，原始记忆不变。对话学习和姿态门控的模型输入另行移除追溯字段。
 
 `load_resolved_init_discovery_run()` 读取唯一恢复 run ID；`record_resolved_init_discovery_run(run_id)` 在原子 JSON 文件锁内验证当前失败 init 与实际可用供给，成功返回 `True`。重复已确认 run 不重写，旧 owner 不覆盖较新 run。由 runtime-status 初次确认供给时调用，是明确有界的本地 reconciliation，而非上游请求或新推荐写入。
 

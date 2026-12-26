@@ -38,6 +38,57 @@ _PROFILE_BLOCKS = [
 ]
 
 
+def test_dialogue_insight_inventory_keeps_every_reference_with_less_json_overhead() -> None:
+    targets = {
+        "insights": [
+            {"hypothesis": f"假设 {i}：保留  空格与换行\n原文", "hash": f"{i:08x}"}
+            for i in range(476)
+        ],
+        "confusions": [{"id": "22", "topic": "对照评测", "observation": "多次观看"}],
+        "speculations": [{"domain": "航拍"}],
+    }
+
+    def render(data: dict[str, object]) -> str:
+        messages = prompt_module.build_dialogue_insight_prompt(
+            user_message="我想看具体例子", assistant_reply="好的", core_memory={}, active_list=data
+        )
+        return messages[1]["content"].split("<active_list>")[1].split("</active_list>")[0].strip()
+
+    block = render(targets)
+    assert json.loads(block) == targets
+    assert block == render(dict(reversed(list(targets.items()))))
+    assert "保留  空格" in block
+    assert len(block) < len(json.dumps(targets, ensure_ascii=False, indent=2)) * 0.8
+
+
+def test_structured_core_memory_keeps_observations_without_event_id_arrays() -> None:
+    note = {
+        "date": "2026-11-02",
+        "observation": "经常保存教程",
+        "trend": "关注文字步骤",
+        "source_event_ids": list(range(5000)),
+        "source_event_ids_approximate": True,
+        "note_id": "internal-note",
+    }
+    core = {"soul_summary": {"values": ["实用"]}, "recent_awareness": [note]}
+    dialogue = prompt_module.build_dialogue_insight_prompt(
+        user_message="我想看过程", assistant_reply="好的", core_memory=core
+    )
+    gate = prompt_module.build_posture_gate_prompt(
+        core_memory=core, change={"kind": "goal", "content": "了解原理"}
+    )
+    for messages in (dialogue, gate):
+        prompt = messages[1]["content"]
+        block = json.loads(prompt.split("<core_memory>")[1].split("</core_memory>")[0])
+        assert block == {
+            "soul_summary": {"values": ["实用"]},
+            "recent_awareness": [
+                {"date": "2026-11-02", "observation": "经常保存教程", "trend": "关注文字步骤"}
+            ],
+        }
+    assert note["source_event_ids"] == list(range(5000))
+
+
 def _assert_layered_profile_prefix(user_prompt: str, later_tag: str) -> None:
     assert "<profile_summary>" not in user_prompt
     assert user_prompt.index("<profile_core>") < user_prompt.index("<profile_interests>")

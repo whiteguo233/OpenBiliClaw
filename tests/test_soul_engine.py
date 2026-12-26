@@ -3825,6 +3825,44 @@ async def test_stopwords_do_not_false_positive_anchor_overlap(
     assert [item["content"] for item in memory.load_insight_candidates()] == ["the tool is useful"]
 
 
+@pytest.mark.parametrize("mode", ["anchored", "detached", "probe"])
+async def test_dialogue_only_sends_targets_that_can_be_settled(tmp_path: Path, mode: str) -> None:
+    from openbiliclaw.soul.dialogue_turn_context import DialogueTurnBinding
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    registry = FakeRegistry('{"candidates":[],"settles":[],"anchor":{"relation":"ambiguous"}}')
+    engine = SoulEngine(llm=registry, memory=memory)
+    _seed_insight(memory, "另一条假设", validated=False, confidence=0.5)
+    _seed_active_speculation(engine, tmp_path, "桌游")
+    anchor = (
+        _seed_dialogue_anchor_hypothesis(memory, engine, hypothesis="偏好对比测试")
+        if mode == "anchored"
+        else None
+    )
+
+    await engine.learn_from_dialogue(
+        user_message="我还在想这件事",
+        assistant_reply="好",
+        session="popup",
+        scope="probe" if mode == "probe" else "chat",
+        anchor_ref=anchor.ref if anchor else "",
+        anchor_generation=anchor.generation if anchor else 0,
+        dialogue_binding=DialogueTurnBinding.detached() if mode == "detached" else None,
+    )
+
+    user_input = registry.calls[0][-1]["content"]
+    targets = json.loads(user_input.split("<active_list>")[1].split("</active_list>")[0])
+    assert targets == {}
+    assert "我还在想这件事" in user_input
+    if anchor:
+        context = json.loads(user_input.split("<current_anchor>")[1].split("</current_anchor>")[0])
+        assert context["ref"] == anchor.ref
+        assert context["generation"] == anchor.generation
+    else:
+        assert "<current_anchor>" not in user_input
+
+
 async def test_anchored_turn_skips_retrieval_settles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

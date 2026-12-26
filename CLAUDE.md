@@ -117,9 +117,11 @@ byte-identical across calls**. So:
 3. JSON serialization MUST be deterministic: normally pass
    `ensure_ascii=False, indent=2, sort_keys=True` to `json.dumps`. A
    dict-key reordering is enough to break the cache prefix. The production
-   batch-evaluator candidate block is the deliberate exception: it must use
+   batch-evaluator candidate block must use
    `render_sparse_evaluation_json()` (canonical sorted compact JSON) and must
-   never be reserialized ad hoc at the prompt call site.
+   never be reserialized ad hoc at the prompt call site. Dialogue learning
+   also uses canonical compact JSON for `<active_list>` when it contains
+   insight references. Keep each hash, hypothesis, and array order intact.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a

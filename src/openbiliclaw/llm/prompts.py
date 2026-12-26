@@ -19,6 +19,7 @@ from openbiliclaw.soul.profile_views import (
     build_cognition_profile_view_v1,
     build_profile_rebuild_preference,
     preference_prompt_payload,
+    structured_core_memory,
 )
 
 from .consolidation_prompt import (
@@ -1614,12 +1615,23 @@ def build_dialogue_insight_prompt(
     ``id``). The system prompt is a module-level constant; all per-call data is
     ordered most-stable-first in the user message (prompt-cache convention).
     """
+    # Insight inventories can contain hundreds of entries. Preserve every
+    # reference and the original list order, without repeating indent tokens
+    # on each row. Keep the historical wire for turns without hypotheses.
+    targets = active_list or {}
+    targets_json = (
+        json.dumps(targets, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        if targets.get("insights")
+        else json.dumps(targets, ensure_ascii=False, indent=2, sort_keys=True)
+    )
     user_sections = [
         "<core_memory>",
-        json.dumps(core_memory, ensure_ascii=False, indent=2, sort_keys=True),
+        json.dumps(
+            structured_core_memory(core_memory), ensure_ascii=False, indent=2, sort_keys=True
+        ),
         "</core_memory>",
         "<active_list>",
-        json.dumps(active_list or {}, ensure_ascii=False, indent=2, sort_keys=True),
+        targets_json,
         "</active_list>",
     ]
     if anchor:
@@ -1703,7 +1715,9 @@ def build_posture_gate_prompt(
     user_prompt = "\n\n".join(
         [
             "<core_memory>",
-            json.dumps(core_memory, ensure_ascii=False, indent=2, sort_keys=True),
+            json.dumps(
+                structured_core_memory(core_memory), ensure_ascii=False, indent=2, sort_keys=True
+            ),
             "</core_memory>",
             "<proposed_change>",
             json.dumps(change, ensure_ascii=False, indent=2, sort_keys=True),

@@ -744,6 +744,22 @@ _REBUILD_JUDGED_INSIGHTS = 20
 _AWARENESS_TRACE_FIELDS = frozenset({"note_id", "source_event_ids", "source_event_ids_approximate"})
 
 
+def _observation_without_links(note: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in note.items() if key not in _AWARENESS_TRACE_FIELDS}
+
+
+def structured_core_memory(core: Mapping[str, object]) -> dict[str, object]:
+    """Project core memory for dialogue learning and posture gates without ledger links."""
+    view = dict(core)
+    notes = core.get("recent_awareness")
+    if isinstance(notes, list):
+        view["recent_awareness"] = [
+            _observation_without_links(note) if isinstance(note, Mapping) else note
+            for note in notes
+        ]
+    return view
+
+
 def build_profile_rebuild_preference(preference: Mapping[str, object]) -> dict[str, object]:
     """Exclude creator inventory and stale init drafts from portrait evidence.
 
@@ -765,7 +781,7 @@ def build_profile_rebuild_awareness(
     for note in reversed(notes):
         if not str(note.get("observation") or "").strip():
             continue
-        recent.append({k: v for k, v in note.items() if k not in _AWARENESS_TRACE_FIELDS})
+        recent.append(_observation_without_links(note))
         if len(recent) == _RECENT_AWARENESS_CAP:
             break
     recent.reverse()

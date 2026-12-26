@@ -1246,16 +1246,35 @@ class MemoryManager:
     def _recent_awareness(raw_value: object) -> list[dict[str, object]]:
         if not isinstance(raw_value, list):
             return []
-        notes = [item for item in raw_value if isinstance(item, dict)]
-        return notes[:5]
+        # merge_notes appends in ledger order. Keep the existing five-note
+        # prompt budget but read its newest end, without sorting undated rows.
+        notes = []
+        for item in reversed(raw_value):
+            if isinstance(item, dict) and str(item.get("observation") or "").strip():
+                notes.append(item)
+                if len(notes) == 5:
+                    break
+        notes.reverse()
+        return notes
 
     def _active_insights(self, raw_value: object) -> list[dict[str, object]]:
         if not isinstance(raw_value, list):
             return []
-        insights = [item for item in raw_value if isinstance(item, dict)]
+        # A user rejection overrides even a high legacy confidence. Keep the
+        # original confidence ranking, preferring confirmations on a tie.
+        insights = [
+            item
+            for item in raw_value
+            if isinstance(item, dict)
+            and str(item.get("hypothesis") or "").strip()
+            and str(item.get("user_verdict") or "").strip().lower() != "rejected"
+        ]
         return sorted(
             insights,
-            key=lambda item: self._to_float(item.get("confidence", 0.0)),
+            key=lambda item: (
+                self._to_float(item.get("confidence", 0.0)),
+                item.get("user_verdict") == "confirmed",
+            ),
             reverse=True,
         )[:5]
 
