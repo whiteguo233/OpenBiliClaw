@@ -707,3 +707,48 @@ def test_blue_fish_reply_caller_is_known_maintenance() -> None:
 
     assert gate.classify("fish.comment_reply") is LLMTrafficClass.MAINTENANCE
     assert "fish.comment_reply" not in gate._warned_unknown_callers  # noqa: SLF001
+
+
+async def test_due_feedback_uses_one_idle_slot_after_refill_and_keeps_budget() -> None:
+    from openbiliclaw.llm.base import LLMBudgetExhaustedError
+    from openbiliclaw.llm.concurrency import feedback_preference_admission
+
+    gate = LLMConcurrencyGate(2)
+    gate.update_inventory(available=0, target=20)
+    gate.configure_background_budget(max_calls=3, window_seconds=60)
+    entered, release = asyncio.Event(), asyncio.Event()
+    async with gate.slot(caller="discovery.evaluate_batch"):
+        with feedback_preference_admission():
+            due = asyncio.create_task(_acquire_once(gate, "soul.preference.chunk"))
+        await _wait_until(lambda: gate.status_payload()["llm_maintenance_waiting"] == 1)
+        refill = asyncio.create_task(
+            _enter_and_hold(gate, "discovery.evaluate_batch", entered, release)
+        )
+        await _wait_until(lambda: gate.status_payload()["llm_refill_waiting"] == 1)
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    assert not due.done()
+    release.set()
+    await asyncio.wait_for(asyncio.gather(refill, due), timeout=1)
+    assert gate.background_call_count(60) == 3
+    with feedback_preference_admission(), pytest.raises(LLMBudgetExhaustedError):
+        await asyncio.wait_for(_acquire_once(gate, "soul.preference"), timeout=1)
+    assert gate.status_payload()["llm_background_active"] == 0
+
+
+async def test_due_feedback_does_not_unlock_parallel_or_unrelated_maintenance() -> None:
+    from openbiliclaw.llm.concurrency import feedback_preference_admission
+
+    gate = LLMConcurrencyGate(4)
+    gate.update_inventory(available=0, target=20)
+    with feedback_preference_admission():
+        async with gate.slot(caller="soul.preference"):
+            second = asyncio.create_task(_acquire_once(gate, "soul.preference.chunk"))
+            unrelated = asyncio.create_task(_acquire_once(gate, "soul.insight"))
+            await _wait_until(lambda: gate.status_payload()["llm_maintenance_waiting"] == 2)
+            assert gate.status_payload()["llm_maintenance_active"] == 1
+    await asyncio.wait_for(second, timeout=1)
+    ordinary = asyncio.create_task(_acquire_once(gate, "soul.preference"))
+    await _wait_until(lambda: gate.status_payload()["llm_maintenance_waiting"] == 2)
+    assert not unrelated.done() and not ordinary.done()
+    gate.update_inventory(available=20, target=20)
+    await asyncio.wait_for(asyncio.gather(unrelated, ordinary), timeout=1)

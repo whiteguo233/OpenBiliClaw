@@ -420,6 +420,24 @@ test("failure text appends backend detail so internal_error is diagnosable", () 
   assert.ok(describeInitReason("cancelled").includes("取消"));
 });
 
+test("free model readiness shows the current account diagnostic with legacy fallback", () => {
+  const detail = "请联系项目维护者检查共享账户的余额和可用状态。";
+  for (const reason of ["llm_not_ready", "embedding_not_ready"]) {
+    const status = statusWith({ reason, detail });
+    assert.equal(describeInitStatusReason(status), detail);
+    assert.equal(describeInitFailure(status), detail);
+    assert.equal(describeInitStartError({ details: { error: reason, detail } }), detail);
+    assert.equal(
+      describeInitStatusReason(statusWith({ reason, detail: "Bearer secret" })),
+      describeInitReason(reason),
+    );
+    assert.equal(describeInitStatusReason(statusWith({ reason })), describeInitReason(reason));
+    if (reason === "llm_not_ready") {
+      assert.equal(buildInitChecklist(status).find((row) => row.key === "llm")?.hint, detail);
+    }
+  }
+});
+
 test("timeout and account-sync details explain cause and recovery without machine codes", () => {
   const timeoutDetail =
     "偏好分析等待 AI 服务超过 6 分钟仍未返回结果。请到模型设置测试 AI 服务后重试初始化。";

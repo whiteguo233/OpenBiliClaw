@@ -5,7 +5,9 @@ import io
 import json
 import logging
 import os
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -361,7 +363,6 @@ def test_create_reinit_backup_snapshots_db_and_memory(
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     db_path = data_dir / "openbiliclaw.db"
-    db_path.write_bytes(b"fake-sqlite-bytes")
     mem = data_dir / "memory"
     mem.mkdir()
     (mem / "soul.json").write_text('{"personality_portrait":"旧画像"}', encoding="utf-8")
@@ -371,15 +372,27 @@ def test_create_reinit_backup_snapshots_db_and_memory(
     monkeypatch.setattr(cli_module, "_runtime_database_path", lambda: db_path)
     monkeypatch.setattr(cli_module, "_runtime_backup_dir", lambda: data_dir / "backups")
 
-    backup_dir = cli_module._create_reinit_backup()
+    # Keep committed history in the WAL and a newer edit uncommitted while backing up.
+    with closing(sqlite3.connect(db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE history (feedback TEXT)")
+        writer.execute("INSERT INTO history VALUES ('已提交的反馈')")
+        writer.commit()
+        assert Path(f"{db_path}-wal").stat().st_size > 0
+        writer.execute("UPDATE history SET feedback = '未提交的修改'")
+        backup_dir = cli_module._create_reinit_backup()
+        writer.rollback()
+
     assert backup_dir is not None
     assert backup_dir.name.startswith("reinit-")
-    db_copies = list(backup_dir.glob("*.db"))
-    assert len(db_copies) == 1
-    assert db_copies[0].read_bytes() == b"fake-sqlite-bytes"
+    (snapshot,) = backup_dir.glob("*.db")
+    with closing(sqlite3.connect(snapshot)) as restored:
+        assert restored.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert restored.execute("SELECT feedback FROM history").fetchall() == [("已提交的反馈",)]
     mem_backup = backup_dir / "memory"
-    assert (mem_backup / "soul.json").exists()
-    assert (mem_backup / "awareness.json").exists()
+    for name in ("soul.json", "awareness.json"):
+        assert (mem_backup / name).read_bytes() == (mem / name).read_bytes()
     assert not (mem_backup / "soul_profile.json.lock").exists()
 
 
@@ -2782,21 +2795,19 @@ def test_discover_douyin_debug_runs_direct_strategy(
             return SoulProfile(personality_portrait="稳定用户画像" * 30)
 
     class FakeDiscoveryEngine:
-        def __init__(self) -> None:
-            self.registered: list[object] = []
-
-        def register_strategy(self, strategy: object) -> None:
-            self.registered.append(strategy)
-
         async def discover(
             self,
             profile: SoulProfile,
             strategies: list[str] | None = None,
             limit: int = 30,
+            *,
+            ephemeral_strategies: list[Any],
         ) -> list[DiscoveredContent]:
             assert strategies == ["douyin_direct"]
             assert limit == 5
-            assert self.registered
+            (strategy,) = ephemeral_strategies
+            assert strategy.name == "douyin_direct"
+            assert strategy.client.cookie == "msToken=t; ttwid=tw;"
             return [
                 DiscoveredContent(
                     bvid="dy:1",
@@ -2812,6 +2823,7 @@ def test_discover_douyin_debug_runs_direct_strategy(
 
     fake_engine = FakeDiscoveryEngine()
     monkeypatch.setattr(cli_module, "_require_runtime_config", lambda: None)
+    monkeypatch.setattr(cli_module, "_get_runtime_database", lambda: None)
     monkeypatch.setattr(config_module, "load_config", lambda: config)
     monkeypatch.setattr(cli_module, "_build_soul_engine", lambda: FakeSoulEngine(), raising=False)
     monkeypatch.setattr(
@@ -2851,19 +2863,21 @@ def test_discover_douyin_debug_reads_cookie_from_synced_file(
             return SoulProfile(personality_portrait="稳定用户画像" * 30)
 
     class FakeDiscoveryEngine:
-        def register_strategy(self, strategy: object) -> None:
-            assert cast("Any", strategy).client.cookie == "msToken=file; ttwid=tw;"
-
         async def discover(
             self,
             profile: SoulProfile,
             strategies: list[str] | None = None,
             limit: int = 30,
+            *,
+            ephemeral_strategies: list[Any],
         ) -> list[DiscoveredContent]:
+            (strategy,) = ephemeral_strategies
+            assert strategy.client.cookie == "msToken=file; ttwid=tw;"
             return []
 
     monkeypatch.delenv("TEST_DY_COOKIE", raising=False)
     monkeypatch.setattr(cli_module, "_require_runtime_config", lambda: None)
+    monkeypatch.setattr(cli_module, "_get_runtime_database", lambda: None)
     monkeypatch.setattr(config_module, "load_config", lambda: config)
     monkeypatch.setattr(cli_module, "_build_soul_engine", lambda: FakeSoulEngine(), raising=False)
     monkeypatch.setattr(
@@ -2893,19 +2907,21 @@ def test_discover_douyin_debug_does_not_use_recent_bootstrap_creator_seeds_by_de
             return SoulProfile(personality_portrait="稳定用户画像" * 30)
 
     class FakeDiscoveryEngine:
-        def register_strategy(self, strategy: object) -> None:
-            assert cast("Any", strategy).creator_sec_uids == ()
-            assert cast("Any", strategy).sources == ("search", "hot", "feed")
-
         async def discover(
             self,
             profile: SoulProfile,
             strategies: list[str] | None = None,
             limit: int = 30,
+            *,
+            ephemeral_strategies: list[Any],
         ) -> list[DiscoveredContent]:
+            (strategy,) = ephemeral_strategies
+            assert strategy.creator_sec_uids == ()
+            assert strategy.sources == ("search", "hot", "feed")
             return []
 
     monkeypatch.setattr(cli_module, "_require_runtime_config", lambda: None)
+    monkeypatch.setattr(cli_module, "_get_runtime_database", lambda: None)
     monkeypatch.setattr(config_module, "load_config", lambda: config)
     monkeypatch.setattr(cli_module, "_build_soul_engine", lambda: FakeSoulEngine(), raising=False)
     monkeypatch.setattr(
@@ -3648,6 +3664,7 @@ def test_feedback_command_updates_recommendation_and_records_event(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             self.calls.append((recommendation_id, feedback_type, note))
 
@@ -3723,6 +3740,7 @@ def test_feedback_command_trims_and_reuses_explicit_request_id(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             return None
 
@@ -3827,6 +3845,7 @@ def test_feedback_command_supports_comment_with_note(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             self.calls.append((recommendation_id, feedback_type, note))
 
@@ -3907,6 +3926,7 @@ def test_feedback_command_triggers_profile_refresh_check(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             return None
 
@@ -3995,6 +4015,7 @@ def test_feedback_command_keeps_durable_success_when_owner_is_deferred(
             *,
             feedback_type: str,
             note: str = "",
+            event_id: int | None = None,
         ) -> None:
             projected.append((recommendation_id, feedback_type, note))
 

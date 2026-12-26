@@ -9,6 +9,13 @@
 
 旧客户端在 `PUT /api/config` 中只提交部分 `scheduler.pool_source_shares` 时，保留未提交平台的已有权重。例如仅调整 B 站权重时，微博权重和 `batch_platform_cap` 均保持原值。如需恢复某个平台的默认权重，显式提交该权重。
 
+## 免费模型账户诊断（待发布）
+
+| 已实现功能 | 公开接口与行为 |
+| --- | --- |
+| 设置探测 | `POST /api/config/probe-service` 的实例、链、向量和兼容免费探测沿用 HTTP 200。确认共享余额或安装额度错误时，`ok=false`、`retryable=false`，原有 `error_code` 返回 `BALANCE_LOW` 或 `QUOTA_EXCEEDED`。只依据本次探测，空向量不套用历史警告。 |
+| 初始化与会话 | `GET /api/init-status`、`POST /api/init` 保留原来的未就绪原因和详情字段。向量失败提示与探测同批缓存，切换配置后失效。聊天 SSE 错误与持久化的失败轮次使用相同的安全提示。 |
+
 ## B 站搜索任务回调耐久性（待发布）
 
 `GET /api/sources/bili/next-task` 返回 opaque lease ID；`POST /api/sources/bili/task-result` 原样回传该 ID，partial/final/fail 都进行 fencing，过期 ID 返回 409。canonical receipt 先落盘，再幂等投影候选，终态与关键词共同提交；已入库前的失败可重试。费用状态新增 `llm_daily_budget_state=unavailable`，不等于零花费。
@@ -18,13 +25,13 @@
 | 已实现能力 | 行为与契约 |
 | --- | --- |
 | `/api/image-proxy` 光栅白名单与沙箱头 | 进程内回退与独立 `image-service` 转发双路径均强制 `media_type` 属于 `image/jpeg`/`image/png`/`image/webp`/`image/gif`/`image/avif`（拒绝 `image/svg+xml` 返回 `415`），并附带 `Content-Security-Policy: default-src 'none'; sandbox` 与 `X-Content-Type-Options: nosniff`。 |
-| LLM `base_url` 变更防 Key 外泄 | `_apply_llm_update`（覆盖 `PUT /api/config`、`POST /api/config/probe-service`、`POST /api/config/discover-models`）在实例/旧 provider/embedding 变更 `base_url` 或 `provider_type` 且未显式提供新明文 Key 时清空原有 `api_key`。 |
+| LLM `base_url` 变更防 Key 外泄 | `_apply_llm_update`（覆盖 `PUT /api/config`、`POST /api/config/probe-service`、`POST /api/config/discover-models`）在实例/旧 provider/embedding 变更 `base_url` 或 `provider_type` 且未显式提供新明文 Key 时清空原有 `api_key`。模型发现遵循目标实例的空密钥校验规则。需要密钥时不请求模型列表，允许免密钥时仅使用占位值，不把原地址密钥传给新地址，也不写入草稿。 |
 | 远程配置高危字段限制与 TOCTOU 收敛 | 非可信本机请求通过 `PUT /api/config` 修改 `data_dir`、`bilibili.browser_executable`、`storage.db_path`、`logging.directory`/`filename` 及各平台 `cookie_env`/`token_env` 返回 `403 local_only`；写盘前在 `_CONFIG_SAVE_LOCK` 内重读最新配置并仅合并本请求改动段，防止覆盖并发写入的 `[api.auth]` 或 B 站 Cookie。 |
 | `DELETE /api/bilibili/auth/session` | 在 `_CONFIG_SAVE_LOCK` 内同步清理 `data/bilibili_cookie.json`、staged cookie、`config.toml [bilibili].cookie`、`config_last_good` 与 `LIVE_PROBES`，并重建运行时客户端避免会话复活。 |
 | 中间件顺序与 `lifespan` 迁移 | `CORSMiddleware` 移至最外层，`proxy_recommendation_api` 置于 `_init_active_write_guard` 与 `_degraded_mode_guard` 内层；`api/app.py` 与 `api/custom_sources.py` 全部 7 处已废弃 `on_event` 迁移至 FastAPI `lifespan`，补全停机/热重载/probe 资源与任务清理；scrypt 与同步 Ollama 启停下沉至 `asyncio.to_thread`。 |
 | 日志清理白名单 | `logging_setup.py` 的 `_sweep_unmanaged_logs` 仅操作非符号链接的常规 `*.log*`（或配置日志前缀）文件，绝不截断或删除目录内任意非日志文件。 |
 
-知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展回执如果恰在落库前被新租约接手，数据库拒绝变更并同样返回 409。 如果旧扩展已经暂存首个终态、但在提交状态前中断，新扩展重领后使用新 token 原子完成该终态，保留旧的 canonical 内容。旧扩展、个人行为导入和 native save 保留既有契约。
+知乎与 Reddit 的发现任务可在 `GET /api/sources/{source}/next-task?discovery_lease=true` 选择租约协议。只读发现的终态 POST 应携带响应中的 `claim_token`；过期重领后旧 token 返回 409，同一 token 的重复终态保留首个结果并 ACK。旧扩展仍可按任务 ID 回传首次领取的发现结果。未领取、领取已满 15 分钟，或写入前已由新租约接手的旧回执返回 409。发现任务过期后仅支持带 `discovery_lease=true` 的扩展重领，避免旧回执覆盖新结果。旧扩展已暂存首个终态但未提交状态时，新扩展重领后使用新 token 原子完成该终态并保留已暂存的内容。个人行为导入和原生保存沿用各自协议。
 
 ## B 站主账号扫码登录（待发布）
 
@@ -643,7 +650,7 @@ cursor 是版本化、base64url 编码的 opaque token，调用方不得解析�
 | 入口 | 必填字段 | 重试规则 |
 |---|---|---|
 | `POST /api/events` | 批次中每个 event 的 `event_id` | 同一个具体动作的网络重试必须复用；两个外观相同但实际独立的动作必须使用不同 ID。 |
-| `POST /api/feedback` | `request_id` | 同一 recommendation/type/note 重试复用；同 ID 改 payload 返回 409。 |
+| `POST /api/feedback` | `request_id` | 相同推荐、动作和备注重试复用原回执。改动载荷返回 409。迟到的重试不能撤销较新的选择。 |
 | `POST /api/recommendation-click` | `request_id` | 同一 concrete click 重试复用；稳定身份优先使用 recommendation/content ID，不把会轮换的签名 URL 或重渲染标题纳入 identity。 |
 
 ID 字段是严格 JSON string，不接受数字、布尔或其它类型的自动转换。
@@ -655,6 +662,8 @@ ID 字段是严格 JSON string，不接受数字、布尔或其它类型的自�
 `POST /api/events` 的 `source_platform` 是兼容可选字段；新插件事件会发送规范平台名，内容 ID 继续从统一的 `content_id` / `bvid` / `note_id` / `tweet_id` / `question_id` 等稳定字段注册表承接。服务端统一按“显式来源 → metadata 来源 → 规范 URL → B 站兼容默认”解析，并将结果提升到事件顶层 `source_platform`，同时保留 metadata 镜像；`source_confidence` 分别为 `exact`、`inferred` 或 `legacy_unknown`。因此旧 payload 省略来源但带有 X / YouTube 等规范 URL 时不会误归 B 站；只有没有更强证据时才使用 `legacy_unknown`。来源统计的兼容读取优先使用事件顶层字段，只有旧行顶层为空时才回退 metadata。旧数据库在首次补列时做一次保守回填；没有足够证据的历史行保持未知，不会根据标题或任务名猜测。
 
 `POST /api/feedback` 的成功边界是 **event-first 的两次 commit**，不是跨表原子事务：先由 `EventIngressService` 把带 `request_id` 幂等键的 `feedback` event 提交到 durable ledger，再单独调用 `update_recommendation_feedback()` 提交 recommendation 展示投影。若进程或数据库故障发生在 event commit → recommendation projection 之间，本次请求会失败；客户端用同一 `request_id` 重试时，event ingress 返回 duplicate receipt，API 校验 durable row 中的 recommendation/type/note 与请求一致后重新执行投影，从而修复间隙。相同 `request_id` 携带不同反馈返回 409，不能驱动投影。之后只唤醒 event scheduler 并立即返回；HTTP 不获取 pipeline lock，也不等待 LLM。
+
+重复请求返回原反馈的事件 ID 和 `duplicate=true`。该回执确认原操作已接收。用户之后改变选择时，卡片保留新选择。若最新事件在落库后、写入卡片前中断，可重发该事件的请求 ID 修复，沿用事件原始时间。
 
 当 `scheduler.unified_interest_line=true`（默认）时，`events` 表是 durable ingress queue：app-owned `EventProcessingScheduler` 先由 generic `profile_events` consumer 领取显式归其所有的普通行为/推荐点击，再由 `content_feedback` consumer 领取 `like/dislike/comment/dismiss` 内容反馈；二者都以 event row ID 派生稳定 signal ID，通过 `checkpointed_enqueue_batch()` 把 buffer 与各自 cursor 原子发布到同一份 `pipeline_state.json`，随后 owner 调用 `tick_if_buffered()`。只有独立周期画像维护调用 `tick()`。首次 app startup 只同步发布 owner cutover fence 并 admission 一个由 scheduler 持有的 recovery task，lifespan 不 await event scan、buffer consume 或 LLM，因而 provider 401、慢响应或永不返回都不能阻止 HTTP listener/health 就绪；scheduler 在 shutdown 负责取消并 gather 该任务。配置热重载仍先 pause+drain，再同步 recover 遗留 event，最后恢复新 runtime 后台任务，保持旧 owner 到新 owner 的顺序屏障。两条生命周期都覆盖 HTTP commit→wake、event scan→checkpoint 或 checkpoint→consume 的崩溃窗口。旧名 `FeedbackBatchScheduler` 仅为兼容 alias。
 
@@ -761,6 +770,7 @@ Web／扩展沿用「设置 → 日志 → 异常报警」；原生 App 使用�
 
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
+| `POST /api/sources/{reddit,zhihu}/task-result` | ✅ | 发现任务支持旧扩展已领取的无令牌回执和新扩展的租约回执。旧扩展可在首次领取后 15 分钟内回传 `partial`、`ok`、`empty` 或 `failed`。缺失或未知状态返回 422（`invalid_task_status`），保留已有分批结果和任务状态。若已暂存终态，重试只按已存结果完成任务。任务被新租约接手后，旧回执返回 409。 |
 | `GET /api/sources/zhihu/next-task` | ✅ | native-save job 仍是用户显式动作；自动 bootstrap / discovery 在每次 claim 前动态检查 `sources.zhihu.enabled` 与全局 scheduler / 增量总开关。来源关闭时返回 bodyless 204，scheduler-owned 的增量任务会被标记 `failed`（避免卡住其它来源的调度），手动 pending 任务保留为 `pending`，重新开启后可继续领取；扩展因此不会因已排队任务打开知乎前台页。 |
 
 ## 对话确认端点
@@ -868,6 +878,7 @@ popup、移动 Web 与桌面 Web 只有 durable 对话中的假设卡片保留 c
 | 卡片与库存一起返回 | `POST /api/recommendations/reshuffle`、`POST /api/recommendations/append` 在已有字段旁新增可空 `pool_status`；库存读取失败为 null，旧客户端可忽略该字段。 |
 | 库存读取版本 | `GET /api/recommendations/platform-availability` 新增 `pool_status_version`，和 mutation / `refresh.pool_updated` 共用读取开始时的 Unix 毫秒版本。 |
 | 跨进程广播 | socket 代理把成功响应库存桥接到主 API 的事件总线，补货变动由单个 app-owned 观察任务同步。 |
+| 本地换批与追加 | 有效的 HTTP 库存快照原样发到 `refresh.pool_updated`，总量、来源和版本来自同一次读取。引擎提交和后续补货仍可产生独立通知。通知失败不撤销已提交的卡片，旧存储读取不到库存时保留空值和后台刷新。 |
 
 `pool_status` 示例：`{"pool_available_count":26,"platform_available_counts":{"bilibili":20,"github":6},"pool_status_version":1788750000000}`。两个数量来自同一 canonical 查询；平台没有键即为零。客户端必须保留现有列表和最后一次成功库存，拒绝低版本响应覆盖。失败请求不会返回假推荐 ID 0。手机 Web 读完整 JSON 正文后才清理计时器，换批 / 追加均有 12 秒前端截止时间；失败保留卡片并恢复操作入口。
 

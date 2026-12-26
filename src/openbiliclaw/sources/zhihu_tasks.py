@@ -20,6 +20,7 @@ from openbiliclaw.published_time import normalize_published_time
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from openbiliclaw.sources.task_result_protocol import LegacyDiscoveryClaim
     from openbiliclaw.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -498,6 +499,13 @@ class ZhihuTaskQueue:
         # gets a fresh dispatcher callback that repairs canonical projections.
         where = "(status = 'pending' OR (status = 'in_progress' AND claimed_at <= ?))"
         params: list[Any] = [stale_before]
+        if not discovery_lease:
+            # An old dispatcher echoes only the task ID. Reissuing it could
+            # let the first dispatcher finish a replacement claim.
+            where += (
+                " AND (type = 'bootstrap_events' OR "
+                "(status = 'pending' AND claimed_at IS NULL AND claim_token = ''))"
+            )
         if only_ids is not None:
             ids = [str(i) for i in only_ids]
             if not ids:
@@ -632,7 +640,7 @@ class ZhihuTaskQueue:
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
         complete: bool = False,
-        expected_claim_token: str | None = None,
+        expected_claim_token: str | LegacyDiscoveryClaim | None = None,
     ) -> list[dict[str, Any]]:
         from openbiliclaw.sources.task_result_protocol import mutate_unstaged_result
 
@@ -666,7 +674,7 @@ class ZhihuTaskQueue:
         items: list[dict[str, Any]] | None = None,
         scope_counts: dict[str, Any] | None = None,
         debug: dict[str, Any] | None = None,
-        expected_claim_token: str | None = None,
+        expected_claim_token: str | LegacyDiscoveryClaim | None = None,
     ) -> dict[str, Any]:
         """Stage the immutable canonical result before downstream projection."""
         from openbiliclaw.sources.task_result_protocol import stage_terminal_result
@@ -690,7 +698,7 @@ class ZhihuTaskQueue:
         )
 
     def complete_staged_result(
-        self, task_id: str, *, expected_claim_token: str | None = None
+        self, task_id: str, *, expected_claim_token: str | LegacyDiscoveryClaim | None = None
     ) -> bool:
         """Mark a staged canonical result complete without replacing it."""
         from openbiliclaw.sources.task_result_protocol import complete_staged_result
@@ -708,7 +716,7 @@ class ZhihuTaskQueue:
         *,
         error: str = "",
         debug: dict[str, Any] | None = None,
-        expected_claim_token: str | None = None,
+        expected_claim_token: str | LegacyDiscoveryClaim | None = None,
     ) -> bool:
         result_payload: dict[str, Any] = {"error": error}
         if debug is not None:

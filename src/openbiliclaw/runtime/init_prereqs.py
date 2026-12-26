@@ -273,9 +273,15 @@ class InitPrereqs:
         returned a falsy health_check without raising) so callers can classify
         the cause instead of only knowing that chat is not ready.
         """
+        from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+
         try:
-            ok = bool(await asyncio.wait_for(provider.health_check(), timeout=_CHAT_PROBE_TIMEOUT))
-            return ok, None
+            check = (
+                provider.health_check(raise_on_error=True)
+                if isinstance(provider, SponsoredChatAdapter)
+                else provider.health_check()
+            )
+            return bool(await asyncio.wait_for(check, timeout=_CHAT_PROBE_TIMEOUT)), None
         except TimeoutError as exc:
             # Strict: the prereq must confirm a REAL request succeeded. A
             # timeout means we could NOT confirm the provider answers within

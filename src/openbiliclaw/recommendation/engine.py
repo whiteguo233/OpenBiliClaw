@@ -4690,12 +4690,14 @@ class RecommendationEngine:
         *,
         feedback_type: str,
         note: str = "",
+        event_id: int | None = None,
     ) -> None:
-        """Persist explicit user feedback for a recommendation."""
+        """Persist a direct action or repair the projection of a committed event."""
         self._database.update_recommendation_feedback(
             recommendation_id,
             feedback_type=feedback_type,
             feedback_note=note,
+            event_id=event_id,
         )
 
     def get_recommendation(self, recommendation_id: int) -> dict[str, object] | None:

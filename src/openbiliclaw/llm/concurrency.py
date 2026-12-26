@@ -7,7 +7,8 @@ import heapq
 import itertools
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -16,7 +17,7 @@ from openbiliclaw.llm.budget import BackgroundBudgetLedger, DailySpendLedger
 from openbiliclaw.local_day import local_day_window
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,19 @@ DEFAULT_TOTAL_LLM_CONCURRENCY = 3
 # still gets its reserved slots first, and short enough that a stuck pool does
 # not silently freeze portrait updates for a whole session.
 MAINTENANCE_STARVATION_GRACE_SECONDS = 300.0
+
+
+_FEEDBACK_PREFERENCE_DUE: ContextVar[bool] = ContextVar("feedback_preference_due", default=False)
+
+
+@contextmanager
+def feedback_preference_admission() -> Iterator[None]:
+    """Let a threshold-triggered feedback analysis use idle background capacity."""
+    token = _FEEDBACK_PREFERENCE_DUE.set(True)
+    try:
+        yield
+    finally:
+        _FEEDBACK_PREFERENCE_DUE.reset(token)
 
 
 def coerce_total_concurrency(value: object) -> int:
@@ -195,7 +209,7 @@ class RefillAdmissionSemaphore:
         self._waiting_refill = 0
         self._waiting_maintenance = 0
         self._inventory_state = InventoryPriorityState.HEALTHY
-        self._waiters: list[tuple[int, int, LLMTrafficClass, asyncio.Future[None]]] = []
+        self._waiters: list[tuple[int, int, LLMTrafficClass, asyncio.Future[None], bool]] = []
         self._counter = itertools.count()
         self._starvation_relief = False
         self._starvation_timer: asyncio.TimerHandle | None = None
@@ -232,16 +246,19 @@ class RefillAdmissionSemaphore:
     def inventory_state(self) -> InventoryPriorityState:
         return self._inventory_state
 
-    async def acquire(self, traffic: LLMTrafficClass, priority: int) -> None:
+    async def acquire(
+        self, traffic: LLMTrafficClass, priority: int, *, feedback_due: bool = False
+    ) -> None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[None] = loop.create_future()
         heapq.heappush(
             self._waiters,
-            (priority, next(self._counter), traffic, future),
+            (priority, next(self._counter), traffic, future, feedback_due),
         )
         self._increment_waiting(traffic)
-        self._arm_starvation_timer(traffic)
         self._drain_waiters()
+        if not future.done():
+            self._arm_starvation_timer(traffic)
         try:
             await asyncio.shield(future)
         except asyncio.CancelledError:
@@ -337,20 +354,23 @@ class RefillAdmissionSemaphore:
         self._drain_waiters()
 
     @asynccontextmanager
-    async def slot(self, traffic: LLMTrafficClass, priority: int) -> AsyncIterator[None]:
-        await self.acquire(traffic, priority)
+    async def slot(
+        self, traffic: LLMTrafficClass, priority: int, *, feedback_due: bool = False
+    ) -> AsyncIterator[None]:
+        await self.acquire(traffic, priority, feedback_due=feedback_due)
         try:
             yield
         finally:
             self.release(traffic)
 
-    def _can_admit(self, traffic: LLMTrafficClass) -> bool:
+    def _can_admit(self, traffic: LLMTrafficClass, feedback_due: bool) -> bool:
         if self._active_total >= self.capacity:
             return False
         if traffic is not LLMTrafficClass.MAINTENANCE:
             return True
         if self._inventory_state is InventoryPriorityState.EMPTY and not self._starvation_relief:
-            return False
+            # Keep refill first and allow at most one due preference analysis.
+            return feedback_due and not self._waiting_refill and not self._active_maintenance
         if self._waiting_refill > 0 and self._active_maintenance >= 1:  # noqa: SIM103
             return False
         return True
@@ -359,13 +379,15 @@ class RefillAdmissionSemaphore:
         while self._active_total < self._capacity and self._waiters:
             admissible = [
                 (priority, sequence, index)
-                for index, (priority, sequence, traffic, future) in enumerate(self._waiters)
-                if not future.done() and self._can_admit(traffic)
+                for index, (priority, sequence, traffic, future, feedback_due) in enumerate(
+                    self._waiters
+                )
+                if not future.done() and self._can_admit(traffic, feedback_due)
             ]
             admissible_index = min(admissible)[2] if admissible else None
             if admissible_index is None:
                 return
-            _, _, traffic, future = self._waiters.pop(admissible_index)
+            _, _, traffic, future, _ = self._waiters.pop(admissible_index)
             heapq.heapify(self._waiters)
             self._decrement_waiting(traffic)
             self._active_total += 1
@@ -931,7 +953,15 @@ class LLMConcurrencyGate:
         priority = self._priority(traffic)
         uses_background = traffic is not LLMTrafficClass.INTERACTIVE and not bypass_background
         if uses_background:
-            async with self._background.slot(traffic, priority), self._total.slot(priority):
+            # Capture per waiter: release() may drain this queue from a different task.
+            feedback_due = _FEEDBACK_PREFERENCE_DUE.get() and caller in {
+                "soul.preference",
+                "soul.preference.chunk",
+            }
+            async with (
+                self._background.slot(traffic, priority, feedback_due=feedback_due),
+                self._total.slot(priority),
+            ):
                 # Money cap first: a request refused by the daily budget must
                 # not also burn a slot in the call-count window. Both checks
                 # run after slot acquisition so a queued or cancelled call

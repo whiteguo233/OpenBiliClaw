@@ -1532,9 +1532,7 @@ class BilibiliAPIClient:
         items: list[dict[str, Any]] = []
         page = 1
         while len(items) < item_limit:
-            data = await self.get_favorites_page(
-                media_id, page=page, page_size=effective_page_size
-            )
+            data = await self.get_favorites_page(media_id, page=page, page_size=effective_page_size)
             batch = _json_list(data.get("medias", []))
             if not batch:
                 break

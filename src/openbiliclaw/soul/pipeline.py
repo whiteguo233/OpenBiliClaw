@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from openbiliclaw.soul.profile_builder import ProfileBuilder
     from openbiliclaw.soul.speculator import InterestSpeculator
 
+from openbiliclaw.llm.concurrency import feedback_preference_admission
 from openbiliclaw.soul.dislike_writeback import (
     apply_new_dislikes,
     topics_for_confirmed_avoidance,
@@ -182,12 +183,8 @@ class LayerBuffer:
         effective_min = 1 if has_strong_signal else threshold.min_signals
         if len(self.signals) < effective_min:
             return False
-        if feedback_priority_threshold > 0:
-            feedback_signals = sum(
-                1 for s in self.signals if s.get("signal_type") == SignalType.FEEDBACK.value
-            )
-            if feedback_signals >= feedback_priority_threshold:
-                return True
+        if self.has_priority_feedback(feedback_priority_threshold):
+            return True
         if self.last_updated_at:
             try:
                 last = datetime.fromisoformat(self.last_updated_at)
@@ -197,6 +194,14 @@ class LayerBuffer:
             except ValueError:
                 pass
         return True
+
+    def has_priority_feedback(self, threshold: int) -> bool:
+        """Use the same feedback threshold for time and inventory admission."""
+        return (
+            threshold > 0
+            and sum(1 for s in self.signals if s.get("signal_type") == SignalType.FEEDBACK.value)
+            >= threshold
+        )
 
     def evict(self, max_size: int) -> None:
         """Drop oldest signals if buffer exceeds max size."""
@@ -1378,7 +1383,13 @@ class ProfileUpdatePipeline:
                 s.get("signal_type") in _STRONG_TYPE_VALUES for s in buf.signals
             )
             if buf and threshold and self._buffer_ready(buf, threshold, ready_at, has_strong):
-                update_result = await self._update_layer(layer, buf)
+                if layer is OnionLayer.INTEREST and buf.has_priority_feedback(
+                    self._feedback_priority_threshold
+                ):
+                    with feedback_preference_admission():
+                        update_result = await self._update_layer(layer, buf)
+                else:
+                    update_result = await self._update_layer(layer, buf)
                 if update_result:
                     updates.append(update_result)
 

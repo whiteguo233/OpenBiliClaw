@@ -487,6 +487,7 @@ class _FakeDatabase:
         *,
         feedback_type: str,
         feedback_note: str = "",
+        event_id: int | None = None,
     ) -> None:
         self.updated.append((recommendation_id, feedback_type, feedback_note))
 

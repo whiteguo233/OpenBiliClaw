@@ -2,6 +2,20 @@
 
 偏好分析把有可信原始时间的单条导入观看/收藏与关注库存、聚合记录分开解释，不把整批导入当作近期突发行为。
 
+## 自建 OpenAI 兼容服务（#386）
+
+| 已实现功能 | 公开接口与行为 |
+| --- | --- |
+| 兼容端点注册 | `build_llm_registry()` 为显式设置 `base_url` 的 `openai_compatible` 聊天端点注册客户端。自建服务允许留空密钥，适配器使用 `not-needed` 占位。其他提供商的密钥条件不变。 |
+
+## 免费模型账户诊断（待发布）
+
+| 已实现功能 | 公开接口与行为 |
+| --- | --- |
+| 共享账户与安装额度 | `error_from_payload()` 仍返回 `SponsoredBalanceLowError`。仅用已知的三种 Rust 提示区分上游拒绝、组件暂停和仅限核心任务。旧组件缺少原因时使用通用文案，不回显上游正文，也不从普通请求推断 HTTP 状态。 |
+| 错误分类与冷却 | `sponsored_budget_failure()` 沿异常链识别 `BALANCE_LOW` 和 `QUOTA_EXCEEDED`。保留原有 `LLMRateLimitError`、冷却和禁止自动重试的行为。冷却期间只记错误码，复用时不再显示 HTTP 429。正常上游限流逻辑不变。 |
+| 连接检查 | `LLMProvider.health_check()` 和 `EmbeddingService.probe()` 默认仍返回布尔值。内置免费服务检查可传 `raise_on_error=True` 取得当前失败原因，向量检查仍计入熔断器。 |
+
 ## 并发相同文本向量
 
 两个文本接口按规范化后的实际模型输入合并同键的进行中请求（普通文本前 200 字，长文保留全文）。不同配置或文本不共享。空向量、错误或取消不写缓存，等待者可以单独取消。熔断仅在首次准入时检查，已入队的请求仍可尝试；图像和 readiness probe 不走这个锁。
@@ -101,7 +115,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 公开API与调用约定：觉察prompt builder的公开签名不变。免费觉察的当前批次/回看/纠错输入由Soul调用者组织；推荐导演仅对免费路线请求扁平的有序引用列表。二者继续经过正常用量记录和输出验证。
 
 
-> 运行时并发由单一 `LLMConcurrencyGate` 管理：所有 provider 请求受总 gate（默认 3）约束，后台还受 `max(1, total-1)`（默认 2）约束。后台 admission 依据 canonical durable inventory 把工作分为 `refill.expression > refill.evaluation > refill.supply > maintenance`；有 refill waiter 时保证下一批新准入至少两个 refill 槽并可借满三个，库存为零时 park 新 maintenance（**park 有 5 分钟上限** `MAINTENANCE_STARVATION_GRACE_SECONDS`：库存持续为零且补货始终不来时——所有 source 关闭、凭据失效或网络不通——到点强制放行并打 WARNING 指出补货可能失败。画像流水线归 `soul.*` = maintenance，无上限的 park 会让日常浏览静默停止更新画像，而 maintenance 本身不可能把池子补上；库存恢复非 EMPTY 时该豁免立即撤销并为下次重新武装）。对话、`api.sentiment`、用户主动发起的 `api.config_probe` 与「聊一聊」agent loop 两条车道（`agent.chat` 交互对话、`agent.task` 用户显式发起的后台任务）是交互流量——后台任务不是 daemon maintenance，不会被空库存的 refill 保留位 park；用户准备/重试自定义来源使用精确 `sources.web.workflow.interactive` caller，同为 interactive，避免空池时建源等待补池形成阻塞；后台流程修复仍使用 `sources.web.workflow` maintenance，不借用用户优先级；未知 caller 只告警一次并按 maintenance 处理。旧 `bypass_semaphore=True` 只绕过后台 gate，`PrioritySemaphore` 仍从 `llm.service` 兼容导出。
+> 运行时并发由单一 `LLMConcurrencyGate` 管理：所有 provider 请求受总 gate（默认 3）约束，后台还受 `max(1, total-1)`（默认 2）约束。后台 admission 依据 canonical durable inventory 把工作分为 `refill.expression > refill.evaluation > refill.supply > maintenance`；有 refill waiter 时保证下一批新准入至少两个 refill 槽并可借满三个，库存为零时仅允许达到阈值的反馈偏好分析使用空闲后台名额，其他新 maintenance 仍会等待（**park 有 5 分钟上限** `MAINTENANCE_STARVATION_GRACE_SECONDS`：库存持续为零且补货始终不来时——所有 source 关闭、凭据失效或网络不通——到点强制放行并打 WARNING 指出补货可能失败。画像流水线归 `soul.*` = maintenance，无上限的 park 会让日常浏览静默停止更新画像，而 maintenance 本身不可能把池子补上；库存恢复非 EMPTY 时该豁免立即撤销并为下次重新武装）。对话、`api.sentiment`、用户主动发起的 `api.config_probe` 与「聊一聊」agent loop 两条车道（`agent.chat` 交互对话、`agent.task` 用户显式发起的后台任务）是交互流量——后台任务不是 daemon maintenance，不会被空库存的 refill 保留位 park；用户准备/重试自定义来源使用精确 `sources.web.workflow.interactive` caller，同为 interactive，避免空池时建源等待补池形成阻塞；后台流程修复仍使用 `sources.web.workflow` maintenance，不借用用户优先级；未知 caller 只告警一次并按 maintenance 处理。旧 `bypass_semaphore=True` 只绕过后台 gate，`PrioritySemaphore` 仍从 `llm.service` 兼容导出。
 
 热重载不会替换 gate 对象，而是原地 `reconfigure()`：升容立即按优先级唤醒等待者；降容不撤销已进入 provider 的工作，并在 active 降到新容量以下前停止新准入。配置探测使用 `api.config_probe` 交互分类，只经过 total gate：即使 canonical inventory 为空，用户仍能测试并修复阻塞初始化的模型配置，但探测不会绕过总 provider 并发上限。
 
@@ -121,6 +135,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 空库存时的反馈分析 | 已实现 | 补货等待者优先。统一兴趣线达到反馈阈值后，偏好分析可以使用一个空闲后台名额，仍计入后台请求次数、每日预算和总并发。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
 | 免费凭据与独立向量 | 已实现 | IPC授权失败写入无凭据状态供设置/消息中心读取；本地Ollama向量不经过Rust免费凭据，云端仍默认BGE-M3。 |
 | 免费输出证据边界 | 已实现 | 被动画像限定来源支持的信息偏好；日期只纠错一次且继续严格验证；觉察拒绝批次外引用并从源事件确定日期，详见[补测](../testing/2026-11-05-sponsored-followup.md) |
@@ -140,6 +155,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | API Route Provider 支持 | ✅ | `ApiRouteProvider` 使用 OpenAI 兼容协议，默认模型 `gpt-5.5`，默认端点 `https://global.api-route.com/v1`；沿用统一超时、重试、错误归一化、JSON mode、模型发现与 per-call model 覆盖。多模型网关不发送 `reasoning_effort`；embedding 需另配。仅在显式配置 API Key 和调用链时使用。 |
 | Cheaper Inference Provider 支持 | ✅ | `CheaperInferenceProvider` 使用 OpenAI 兼容协议，默认模型 `gpt-5.4-mini`，默认端点 `https://api.cheaperinference.com/v1`，模型名不带厂商前缀；沿用统一超时、重试、错误归一化、JSON mode、模型发现与 per-call model 覆盖。多模型网关不发送 `reasoning_effort`；`list_models()` 丢弃 `type` 不是 `text` 的图像 / 视频模型；embedding 需另配。仅在显式配置 API Key 和调用链时使用。 |
 | OpenCode Go Provider 支持（issue #366） | ✅ | `OpenCodeGoProvider` 在 OpenAI 兼容客户端上补 Go 强制的两条协议外要求：稳定 `x-opencode-session`（由 endpoint + model 确定性派生，重启不变，作为上游路由 / prompt cache 的会话身份）与自有 `User-Agent`（`OpenBiliClaw/<version>`，不用 SDK 默认值）；缺 session 头时 Go 直接 HTTP 400。默认端点 `https://opencode.ai/inference/go/openai/v1`、默认模型 `kimi-k3`，`base_url` 仍可覆盖。不发送 `reasoning_effort`（同一端点同时路由推理 / 非推理模型）；`supports_embedding=False`（Go 的 decision / embedding 端点不需要该头，向量化走独立 `[llm.embedding]`）；模型发现不接线——`/inference/go/v1/models` 不在 OpenAI base_url 下，`list_models()` 直接给出 console 链接。 |
+| 限流重试 | ✅ | `LLMRegistry` 按实例记录冷却截止时间、连续次数和 `LLMRateLimitError.retry_after_backoff`，不保存请求或异常原文。成功会清除该实例的状态。`is_llm_rate_limit_error(exc, retryable_only=True)` 会检查包装后的原始异常，排除已耗尽的配额、余额和本地预算，以及传输层已等待过的本地限流。默认调用仍识别全部限流，供其他批量任务暂停派发。 |
 | 2.2 Provider Registry | ✅ | 多端点实例注册 + 全局 / 模块有序链 + 实例级 cooldown + health check |
 | v0.3.x 原生 function calling（M1） | ✅ | `OpenAIProvider.complete_with_tools()` 走 OpenAI `tools=[{"type":"function",...}]` 原生 FC，支持单次响应多个 `tool_calls` 并行解析；`api_flavor="responses"` 实例与 Ollama 显式标 `supports_tool_calling=False`，由 service 层 prompt 模拟兜底；DeepSeek 继承原生 FC 并保留 thinking max_tokens 下限；`LLMRegistry.complete_with_tools*()` 复用 fallback 链 cooldown / 限流语义，链内跳过无 FC 能力的实例 |
 | token 级流式（issue #83） | ✅ | `LLMProvider.stream_complete()` / `stream_complete_with_tools()` 产出 `LLMStreamChunk`（`delta` 增量 + 终止块聚合 `LLMResponse`）；基类默认实现 = 调 `complete()` / `complete_with_tools()` 后一次性吐全文，所有现存 provider 零改动兼容。真流式只在 `OpenAIProvider`（chat-completions flavor，`stream=True` + `stream_options.include_usage`，tool_calls 增量静默聚合到终止块）实现，DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / ApiRoute / openai_compatible 子类自动继承；responses flavor 与 `json_mode` 保持一次性回退（结构化调用依赖格式拒绝重试梯），Claude / Gemini / CodexChatGPT 走基类回退。`LLMRegistry.stream_*()` 镜像 six 个非流式入口（fallback 链 / 显式链 / 精确路由 × 普通 / FC），流式专属语义：**只在首个 delta 之前允许 fallback**，已吐字后失败直接上抛避免重复文本。`LLMStreamChunk` 现在携带实际 `provider/model/instance_id`（fallback 链与精确路由都 stamp），提前关闭的流按实际路由结算，不再依赖配置链猜测；`LLMService.stream_complete_with_core_memory()` / `stream_socratic_dialogue()` / `stream_complete_with_native_tools()` 复用同一套路由 / provider slot / 记账；prompt 模拟工具路由保持一次性（回复是否为 tool_call JSON 要等全文才知道） |
@@ -744,6 +760,8 @@ fixed A1/A2/A、weighted B，并用同一 input digest 的完整历史 F 作为 
 #### Runtime 全局补货优先 admission
 
 `LLMConcurrencyGate.update_inventory(available=..., target=...)` 只消费 canonical durable snapshot，产生 `healthy / refill / empty` 三态。后台先取得 cancellation-safe `RefillAdmissionSemaphore`，再取得 total priority permit；退出时逆序释放，因此后台 holder 不会在等待 total 时占住交互保留槽。
+
+`feedback_preference_admission()` 只在统一兴趣线处理达到阈值的兴趣层反馈时生效。`LLMConcurrencyGate.slot()` 仅对该作用域内的 `soul.preference` 和 `soul.preference.chunk` 标记请求，排队后由其他任务唤醒时仍使用入队时的标记。空库存保护期间，只有没有补货请求排队、没有其他维护请求执行且后台有空位时才提前放行。普通维护请求仍使用原来的 300 秒等待保护。
 
 #### 后台 LLM 预算：请求级准入 + 跨进程共享（issue #344）
 

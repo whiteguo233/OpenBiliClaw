@@ -1081,7 +1081,6 @@ class PreferenceAnalyzer:
                     )
                     break
                 except (LLMProviderError, LLMServiceError) as exc:
-                    message = str(exc).lower()
                     if (
                         is_reasoning_budget_exhausted(exc)
                         and not reasoning_budget_retried
@@ -1096,24 +1095,9 @@ class PreferenceAnalyzer:
                             max_tokens,
                         )
                         continue
-                    non_retryable_quota = any(
-                        marker in message
-                        for marker in (
-                            "402",
-                            "payment required",
-                            "insufficient_quota",
-                            "insufficient balance",
-                            "quota exceeded",
-                            "out of credit",
-                            "credit exhausted",
-                            "余额不足",
-                            "账户余额",
-                        )
-                    )
                     if (
-                        is_llm_rate_limit_error(exc)
-                        and not non_retryable_quota
-                        and rate_limit_retries < PREFERENCE_RATE_LIMIT_MAX_RETRIES
+                        rate_limit_retries < PREFERENCE_RATE_LIMIT_MAX_RETRIES
+                        and is_llm_rate_limit_error(exc, retryable_only=True)
                     ):
                         delay = PREFERENCE_RATE_LIMIT_RETRY_SECONDS
                         rate_limit_retries += 1

@@ -88,6 +88,7 @@ MBTI 和现实身份仍需相应自述，不能仅靠观看/收藏补造。免�
 | 请求大小预规划 | `PreferenceAnalyzer.analyze_events(..., event_chunk_size=N)` 把 N 作为事件数上限，再按现有完整 prompt 预算预拆成独立批次，有限并发执行；每个计划批次完成即报告进度，不再等整个 200 条父批次。 |
 | 初始化预算 | 新增 `PreferenceAnalyzer.planned_batch_count(events, *, event_chunk_size, ground_init_awareness=False)`，由 `SoulEngine.preference_analysis_batch_count(...)` 暴露给共享初始化编排，采用相同过滤、近期证据隔离与空偏好种子计算请求批次。 |
 | 免费模型偏好提取 | 实际调用链包含免费实例时，偏好提取的输出预算最多 4096 token；未显式指定思考强度时关闭额外思考。既有字段校验、事实落地和全部输入事件仍保留。 |
+| 分批限流重试 | `PreferenceAnalyzer.analyze_events()` 优先检查 SDK 的原始错误。免费配额耗尽、余额不足、本地预算用尽或 SDK 已等过的本地限流直接返回失败。上游临时限流仍可等待 65 秒后重试，最多两次。 |
 | 有界故障恢复 | 沿异常原因链识别免费 SDK 的 `REQUEST_TOO_LARGE` 并拆批；免费超时以及明确的上游传输断连（TLS peer closed / reset / aborted / unexpected EOF / broken pipe）只允许一层恢复，多事件顺序重试两半，单事件最多再试一次。持续故障仍失败，不无限重放，不将鉴权／配额／策略错误、证书验证失败、返回格式或模型错误当临时断连。自动单请求路径也采用同样规则。 |
 
 完整上下文上限仍由公共 SDK 入口校验；偏好分析使用更小的业务请求预算以限制延迟，不能把上下文容量当作完成时间保证。复现、真实请求与验证范围见[验收记录](../testing/2026-11-08-free-model-init-timeouts.md)。
@@ -170,6 +171,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 已确认兴趣轮换（#387） | 仅离线 | 完整历史按等待时长轮换，缺省保留 30 天窗口。无线上画像、推荐或存储变更。 |
+| 空库存时的内容反馈 | 已实现 | 兴趣层累计的明确反馈达到 `scheduler.feedback_batch_threshold` 后，即使推荐池为空，也可以利用空闲后台名额分析偏好。普通浏览和未达到阈值的反馈仍按原规则调度。 |
 | 免费画像与觉察证据约束 | 已实现 | 被动历史仅生成有来源支持的信息偏好；缺少自述不保存身份/经历/心理特质，E/I强度保持中性。觉察的显式批外事件引用触发重试，失败不推进消费水位。 |
 | 可选 Sponsored SDK（组件已发布，主程序待发布） | 已接线 | 画像初始化、分析、合并、觉察、洞察、推测与对话统一走 LLMService；合并保留 contract2 簇数据入口，其余业务使用完整 SDK，默认关闭 |
 | 按需画像公共 API | ✅ | `build_profile_catalog` / `select_profile_context` 分离本地全集与预算视图；确定性词法检索、整条事实选择、完整负偏好底线，供 Jev 评估和导演共享 |
@@ -1033,6 +1035,8 @@ system prompt 的核心约束是：
 ## 公开 API
 
 `soul.memory_rotation` 的 `evidence_months`、`rotation_order` 和 `promote_one` 仅供[离线实验](#离线接口)，未连接 `SoulEngine`。原有位置参数仍可使用，新增参数均需按名称传递。
+
+`LayerBuffer.has_priority_feedback(threshold)` 统一判断时间间隔和空库存调度使用的反馈阈值。仅 `ProfileUpdatePipeline` 消费达到阈值的兴趣层反馈时启用该调度规则。关闭统一兴趣线时阈值仍为 0，反馈事件、消费游标和历史缓冲区的存储格式保持不变。
 
 `apply_event_provenance()` 在构建偏好和觉察提示词时规范化动作时间并省略播放位置；`parse_event_timestamp(..., not_after=...)` 允许为提示词指定解析上限，不改变其他调用方的时间规则。对于旧版 B 站初始化快照，画像抽样和提示词都会忽略误存为观看秒数的播放位置，提示词也会去掉由此产生的完播判断。从 SQLite 读回的 JSON 元数据会在抽样和压缩重试前先解析，避免旧的完播判断在重试时重新出现。已生成的洞察和账本原始记录保持不变。
 

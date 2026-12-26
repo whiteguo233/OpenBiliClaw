@@ -14,7 +14,12 @@ from .base import (
     LLMResponse,
     LLMStreamChunk,
 )
-from .sponsored_errors import SponsoredError, SponsoredKeychainInteractionError, is_fallback_allowed
+from .sponsored_errors import (
+    SponsoredError,
+    SponsoredKeychainInteractionError,
+    SponsoredRateLimitedError,
+    is_fallback_allowed,
+)
 from .sponsored_profiles import CHAT_MODELS, DEFAULT_CHAT_MODEL
 from .sponsored_router import shared_sponsored_provider
 
@@ -124,7 +129,13 @@ class SponsoredChatAdapter(LLMProvider):
         if isinstance(exc, SponsoredKeychainInteractionError):
             raise LLMProviderError(exc.message) from exc
         if exc.code in {"RATE_LIMITED", "QUOTA_EXCEEDED", "BALANCE_LOW"}:
-            raise LLMRateLimitError(f"硅基流动免费实例暂不可用（{exc.code}），请稍后重试") from exc
+            # The transport has already waited once for a local window. Only
+            # an upstream throttle can benefit from another delayed batch attempt.
+            error = LLMRateLimitError(f"硅基流动免费实例暂不可用（{exc.code}），请稍后重试")
+            error.retry_after_backoff = (
+                isinstance(exc, SponsoredRateLimitedError) and not exc.is_local
+            )
+            raise error from exc
         if exc.code == "AUTH_FAILED":
             raise LLMAuthError(
                 "免费方案凭据不可用，请更新版本或选择其他实例", provider_name="siliconflow_free"

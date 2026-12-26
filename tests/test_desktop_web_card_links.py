@@ -1,10 +1,31 @@
 import re
+import subprocess
 from pathlib import Path
 
 APP_JS = Path("src/openbiliclaw/web/desktop/assets/js/app.js")
 APP_CSS = Path("src/openbiliclaw/web/desktop/assets/css/app.css")
 INDEX_HTML = Path("src/openbiliclaw/web/desktop/index.html")
 SAVED_SYNC_CORE = Path("src/openbiliclaw/web/desktop/assets/js/saved-sync-core.js")
+
+
+def _check_links(app_js: str, *functions: str, checks: str) -> None:
+    """Execute the production link handlers with the same shared URL policy as desktop."""
+    script = [
+        'import assert from "node:assert/strict";',
+        'import "./src/openbiliclaw/web/shared/url-sanitizer.js";',
+    ]
+    for name in functions:
+        match = re.search(rf"^    (?:async )?function {name}\(.*?^    \}}", app_js, re.M | re.S)
+        assert match, f"desktop {name} not found"
+        script.append(match.group())
+    script.append(checks)
+    subprocess.run(
+        ["node", "--input-type=module"],
+        input="\n".join(script),
+        encoding="utf-8",
+        check=True,
+        timeout=10,
+    )
 
 
 def test_main_recommendation_card_cover_is_a_real_link_when_url_exists() -> None:
@@ -22,8 +43,18 @@ def test_public_web_cards_use_direct_urls_and_truthful_metadata() -> None:
     assert '{ key: "web", label: "Web" }' in app_js
     assert 'web: "Web"' in app_js
     assert 'web: "web"' in app_js
-    assert "if (item.content_url) return item.content_url;" in app_js
-    assert 'if (platform === "web") return "";' in app_js
+    _check_links(
+        app_js,
+        "sanitizeExternalUrl",
+        "contentUrl",
+        checks="""
+        const item = {platform: "web", bvid: "BVlegacy"};
+        const url = "https://example.com/news?ref=feed&page=2";
+        assert.equal(contentUrl({...item, content_url: url}), url);
+        assert.equal(contentUrl(item), "");
+        assert.equal(contentUrl({...item, content_url: "file:///private"}), "");
+        """,
+    )
     assert 'if (normalizeSourcePlatform(item) === "web") return "";' in app_js
     assert '"web-feed": "网页订阅（RSS/Atom/JSON Feed）"' in app_js
     assert '"web-sitemap": "网页站点地图（Sitemap）"' in app_js
@@ -98,7 +129,12 @@ def test_saved_message_and_delight_content_opens_use_anchor_semantics() -> None:
         '"${escapeHtml(item.source_platform || item.platform || "bilibili")}"'
     )
     assert saved_anchor in app_js
-    assert 'data-notification-msg="view" href="${escapeHtml(msg.content_url)}"' in app_js
+    assert "const safeNotificationUrl = sanitizeExternalUrl(msg.content_url);" in app_js
+    assert (
+        'data-notification-msg="view" href="${escapeHtml(safeNotificationUrl)}" '
+        'target="_blank" rel="noopener noreferrer"'
+    ) in app_js
+    assert 'data-notification-msg="view" type="button"' in app_js
     assert "function ensureDelightThumbAnchor()" in app_js
     assert 'document.createElement("a")' in app_js
     assert "function delightContentUrl(delight)" in app_js
@@ -114,16 +150,29 @@ def test_delight_view_button_actually_opens_the_content() -> None:
     """
     app_js = APP_JS.read_text(encoding="utf-8")
 
-    # respondDelight takes an openUrl flag and opens in the view branch.
-    assert "async function respondDelight(delight, response, el = null, openUrl = false)" in app_js
-    view_match = re.search(
-        r'if \(response === "view"\) \{(?P<body>.*?)\n        return;\n      \}',
+    _check_links(
         app_js,
-        flags=re.S,
+        "sanitizeExternalUrl",
+        "delightContentUrl",
+        "respondDelight",
+        checks="""
+        const opened = [];
+        const window = {open: (...args) => opened.push(args)};
+        const ENDPOINTS = {delightRespond: "/delight/respond"};
+        async function requestJson() {}
+        function trackRecommendationClick() {}
+        function showToast() {}
+
+        const item = {bvid: "BVlegacy", content_url: "https://example.com/watch"};
+        await respondDelight(item, "view");
+        await respondDelight({...item, content_url: "file:///private"}, "view", null, true);
+        assert.deepEqual(opened, []);
+        const pending = respondDelight(item, "view", null, true);
+        // Must open in the user's gesture, before awaiting any backend work.
+        assert.deepEqual(opened, [[item.content_url, "_blank", "noopener,noreferrer"]]);
+        await pending;
+        """,
     )
-    assert view_match is not None, "delight view branch not found"
-    view_body = view_match.group("body")
-    assert 'if (openUrl && url) window.open(url, "_blank", "noopener,noreferrer");' in view_body
 
     # The 去看看 button ([data-delight] handler) passes openUrl=true for view.
     assert 'await respondDelight(state.delight, response, null, response === "view");' in app_js

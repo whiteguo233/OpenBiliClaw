@@ -2049,7 +2049,10 @@ async def test_inspiration_dry_run_reports_intermediate_keywords_without_inserti
 
     assert report["query_kind"] == "regular"
     assert report["selected_secondary_interests"][0]["label"] == "Switch 独立游戏"
-    assert report["brainstorm_branches"][0]["branch_id"] == "grounding-switch-switch"
+    # The suffix disambiguates interests with the same ASCII words but different CJK text.
+    branch_id = report["brainstorm_branches"][0]["branch_id"]
+    assert branch_id == "grounding-switch-switch-b40939aa"
+    assert report["grounding_records"][0]["branch_id"] == branch_id
     assert report["grounding_records"][0]["probe_query"] == "Switch 独立游戏"
     assert report["grounding_ledger"]["searches"] == 1
     assert report["platform_keywords"] == {

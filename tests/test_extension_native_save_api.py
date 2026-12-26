@@ -291,16 +291,20 @@ def test_unknown_result_reaches_legacy_only_when_queue_owns_id(
     legacy_id = queue.enqueue_with_id("search", {}, daily_budget=0)
     assert legacy_id is not None
 
-    owned = client.post(
-        "/api/sources/reddit/task-result",
-        json={"task_id": legacy_id, "status": "empty", "items": []},
-    )
+    result = {"task_id": legacy_id, "status": "empty", "items": []}
+    unclaimed = client.post("/api/sources/reddit/task-result", json=result)
+    assert unclaimed.status_code == 409
+    assert queue.get(legacy_id)["status"] == "pending"
+    assert client.get("/api/sources/reddit/next-task").json()["id"] == legacy_id
+
+    owned = client.post("/api/sources/reddit/task-result", json=result)
     unknown = client.post(
         "/api/sources/reddit/task-result",
         json={"task_id": str(uuid4()), "status": "empty", "items": []},
     )
 
     assert owned.status_code == 200
+    assert queue.get(legacy_id)["status"] == "completed"
     assert unknown.status_code == 409
 
 
@@ -454,7 +458,7 @@ def test_native_save_source_api_is_documented() -> None:
         "docs/modules/runtime.md": "extension_native_save_broker",
         "docs/modules/saved-sync.md": "global native ownership",
         "docs/modules/init.md": "legacy discovery/bootstrap queues",
-        "docs/modules/api-auth.md": "十一个 state-changing GET `/next-task`",
+        "docs/modules/api-auth.md": "所有 state-changing GET `/next-task` claim routes",
         "docs/architecture.md": "/api/sources/{xhs,dy,yt,x,zhihu,reddit}",
         "docs/spec.md": "native_save multiplex",
         "docs/architecture-overview.md": "八来源 source task multiplex",

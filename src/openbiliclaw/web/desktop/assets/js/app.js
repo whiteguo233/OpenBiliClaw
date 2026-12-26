@@ -2166,7 +2166,27 @@
       return INIT_REASON_TEXT[reason] || `未知初始化状态：${reason}`;
     }
 
+    // Probe guidance is classified by the backend. Keep the legacy hint for
+    // generic responses, raw error bodies and credential-bearing diagnostics.
+    function initProbeDetail(reason, value) {
+      if (typeof value !== "string" || !["llm_not_ready", "embedding_not_ready"].includes(reason)) return "";
+      const detail = value.trim();
+      if (!detail || detail.length > 2000 || INIT_REASON_TEXT[reason].startsWith(detail)) return "";
+      if (/[\r\n<>{}]|:\/\/|\b(?:Bearer\s+|sk-|(?:api[-_ ]?key|token|authorization)\s*[:=])/i.test(detail)) return "";
+      return detail;
+    }
+
+    function initProbeReason(status) {
+      const reason = status?.reason || status?.error;
+      if (reason !== "llm_not_ready" && reason !== "embedding_not_ready") return "";
+      return initProbeDetail(reason, status.detail) ||
+        (reason === "embedding_not_ready" && initProbeDetail(reason, status.prerequisites?.embedding_detail)) ||
+        describeInitReason(reason);
+    }
+
     function initStartErrorText(details, fallback) {
+      const probeReason = initProbeReason(details);
+      if (probeReason) return probeReason;
       // Shared admission codes use the backend's source-specific recovery hint.
       // Both init surfaces render this bounded guidance as plain text.
       const detail = typeof details?.detail === "string" ? details.detail.trim().slice(0, 2000) : "";
@@ -2175,6 +2195,8 @@
     }
 
     function initStatusReasonText(status) {
+      const probeReason = initProbeReason(status);
+      if (probeReason) return probeReason;
       const reason = String(status?.reason || "");
       const detail = String(status?.detail || "").trim();
       const detailFirst = new Set([
@@ -2235,9 +2257,12 @@
       // B 站登录只在勾选了 B 站时才是硬前置。
       const biliSelected = selectedSources ? selectedSources.includes("bilibili") : true;
       const embeddingRequired = Boolean(prereq.embedding_required);
+      const probeHint = initProbeDetail(status?.reason, status?.detail);
       const embeddingHint = [
         embeddingPhaseHint(prereq),
-        String(prereq.embedding_pull_status || prereq.embedding_detail || "").trim()
+        String(prereq.embedding_pull_status || "").trim() ||
+          initProbeDetail("embedding_not_ready", prereq.embedding_detail) ||
+          (status?.reason === "embedding_not_ready" && probeHint)
       ].filter(Boolean).join(" ");
       const embeddingCheck = String(prereq.embedding_check || "");
       const embeddingAutoRepairable = ["model_missing", "model_broken", "model_path_encoding"].includes(embeddingCheck);
@@ -2262,7 +2287,8 @@
           label: "AI 服务可用",
           ok: Boolean(prereq.llm_ready),
           hard: true,
-          hint: "到设置页填好 LLM provider 的 API Key，或确认本地 / 远端模型服务可达。"
+          hint: (status?.reason === "llm_not_ready" && probeHint) ||
+            "到设置页填好 LLM provider 的 API Key，或确认本地 / 远端模型服务可达。"
         },
         {
           key: "embedding",
@@ -2491,6 +2517,8 @@
     // message, v0.3.156+) — append it so internal_error is diagnosable from
     // the UI instead of only the generic "请稍后重试".
     function initFailureText(status, progress) {
+      const probeReason = initProbeReason(status);
+      if (probeReason) return probeReason;
       const base = describeInitReason(status?.reason) || "";
       const detail = String(status?.detail || "").trim();
       const reason = String(status?.reason || "");
@@ -12983,17 +13011,26 @@ ${cardFeedbackBarHtml()}`;
       }
     }
 
-    async function refreshProfile() {
-      const payload = await requestJson(ENDPOINTS.profile);
-      const profile = payload?.profile || payload;
-      if (profile && profile.initialized !== false) {
-        state.profile = profile;
-        hydrateInboxFromSpeculations(profile.speculative_interests);
-        hydrateInboxFromSpeculations(profile.speculative_avoidances, "avoidance.probe");
-        renderRail();
-        renderProfileDetails();
-        renderMessages();
+    function applyProfileSnapshot(snapshot) {
+      const profile = snapshot?.profile || snapshot;
+      if (!profile || profile.initialized === false) return;
+      const firstProfile = !state.profile;
+      state.profile = profile;
+      hydrateInboxFromSpeculations(profile.speculative_interests);
+      hydrateInboxFromSpeculations(profile.speculative_avoidances, "avoidance.probe");
+      // A drawer opened before the first profile arrived may have frozen an
+      // empty snapshot. Never replace messages already being read or acted on.
+      if (firstProfile && isMessagesDrawerOpen() && state.messageListSnapshot?.length === 0
+          && !state.messageListDomLocked && !isMessageListLocked()) {
+        state.messageListSnapshot = getRenderableMessages();
       }
+      renderRail();
+      renderProfileDetails();
+      renderMessages();
+    }
+
+    async function refreshProfile() {
+      applyProfileSnapshot(await requestJson(ENDPOINTS.profile));
     }
 
     // replaceRecommendations 只留给「用户明确要求换一批列表」的调用方：首屏引导和
@@ -13095,17 +13132,6 @@ ${cardFeedbackBarHtml()}`;
         state.activityHasMore = Boolean(snapshot.has_more && state.activityCursor);
         renderRail();
         renderActivityHistory();
-      }
-
-      function applyProfileSnapshot(snapshot) {
-        const profile = snapshot?.profile || snapshot;
-        if (!profile || profile.initialized === false) return;
-        state.profile = profile;
-        hydrateInboxFromSpeculations(profile.speculative_interests);
-        hydrateInboxFromSpeculations(profile.speculative_avoidances, "avoidance.probe");
-        renderRail();
-        renderProfileDetails();
-        renderMessages();
       }
 
       function applyDelightSnapshot(snapshot) {

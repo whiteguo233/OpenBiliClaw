@@ -181,12 +181,16 @@ async def test_bili_prefers_chinese_and_retries_empty_track_for_same_part(monkey
 
 async def test_bili_player_login_is_not_missing_captions():
     client = SimpleNamespace(
+        _get_wbi_keys=AsyncMock(return_value=("a" * 32, "b" * 32)),
+        _sign_wbi_params=BilibiliAPIClient._sign_wbi_params,
         _get_json=AsyncMock(
             return_value={"need_login_subtitle": True, "subtitle": {"subtitles": []}}
-        )
+        ),
     )
     with pytest.raises(SubtitleLoginRequiredError):
         await BilibiliAPIClient.get_subtitle_tracks(client, "BV1234567890", 92)
+    params = client._get_json.await_args.kwargs["params"]
+    assert params["bvid"] == "BV1234567890" and params["cid"] == "92"
 
 
 async def test_explicit_caption_request_gets_labeled_speech_despite_prompt_wrapper(monkeypatch):

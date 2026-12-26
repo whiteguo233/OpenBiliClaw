@@ -271,9 +271,7 @@ _INTERPOLATION = re.compile(r"\$\{([^{}]*)\}")
 # Numeric/date suffixes need reformatting rather than literal substitution
 # (「3 万」 is not "3 ten-thousand" in English); leave those in the source
 # language until a locale-aware formatter exists.
-_PATTERN_SKIP = re.compile(
-    r"^\{\d+\}(?:万|亿|月|日|号|时|分|秒)$|^\{0\}月\{1\}日$|^\{0\}年\{1\}月"
-)
+_PATTERN_SKIP = re.compile(r"^\{\d+\}(?:万|亿|月|日|号|时|分|秒)$|^\{0\}月\{1\}日$|^\{0\}年\{1\}月")
 # Structural joiners with no literal Chinese (the captures carry the copy).
 # Only this narrow shape is allowlisted: other placeholder-only templates are
 # URLs, CSS, ids, or code.
@@ -343,11 +341,16 @@ def collect_inventory() -> dict[str, str]:
     # component. Read the literal without importing/executing backend modules.
     status_source = ROOT / "src/openbiliclaw/sponsored_status.py"
     for node in ast.parse(status_source.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "GUIDANCE" for target in node.targets
-        ):
+        if not isinstance(node, ast.Assign):
+            continue
+        names = {target.id for target in node.targets if isinstance(target, ast.Name)}
+        if "GUIDANCE" in names:
             for title, message in ast.literal_eval(node.value).values():
                 found.update((title, message))
+        elif "BALANCE_MESSAGES" in names:
+            found.update(ast.literal_eval(node.value).values())
+        elif "FREE_EMBEDDING_UNAVAILABLE" in names:
+            found.add(ast.literal_eval(node.value))
     for path in HTML_SOURCES:
         if not path.is_file():
             raise SystemExit(f"missing HTML source: {path}")
