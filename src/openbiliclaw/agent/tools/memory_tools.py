@@ -261,20 +261,24 @@ def _note_page(
     )
 
 
-async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
+def _memory_tool_budget(ctx: AgentToolContext) -> int:
     from openbiliclaw.agent.loop import DEFAULT_TOOL_RESULT_MAX_CHARS
 
-    memory = require_component(ctx.memory_manager, "memory_manager")
-    key = str(args.get("key") or "").strip()
-    keyword = str(args.get("keyword") or "").strip()
-    layer = str(args.get("layer") or ("agent_notes" if key or keyword else "core")).strip().lower()
     configured = getattr(getattr(ctx, "config", None), "agent", None)
-    tool_budget = tool_result_limit.get() or clamp_int(
+    return tool_result_limit.get() or clamp_int(
         getattr(configured, "tool_result_max_chars", None),
         default=DEFAULT_TOOL_RESULT_MAX_CHARS,
         minimum=200,
         maximum=100_000,
     )
+
+
+async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
+    memory = require_component(ctx.memory_manager, "memory_manager")
+    key = str(args.get("key") or "").strip()
+    keyword = str(args.get("keyword") or "").strip()
+    layer = str(args.get("layer") or ("agent_notes" if key or keyword else "core")).strip().lower()
+    tool_budget = _memory_tool_budget(ctx)
     max_chars = min(
         tool_budget, clamp_int(args.get("max_chars"), default=3000, minimum=200, maximum=8000)
     )
@@ -396,6 +400,44 @@ def _parse_iso_datetime(raw: Any, field: str) -> tuple[datetime | None, str]:
         return None, f"{field} 格式无效: {text}（需要 ISO 格式，如 2026-09-01）"
 
 
+def _history_excerpt(value: object, keyword: str, width: int) -> str:
+    """Keep the first literal hit in view, including surrounding context."""
+    text = " ".join(str(value or "").split())
+    if len(text) <= width:
+        return text
+    if keyword and len(keyword) <= len(text):
+        match = re.search(re.escape(keyword), text, flags=re.ASCII | re.IGNORECASE)
+        if match and match.start() and match.end() >= width:
+            # For a late hit, keep about 30 characters per side. Allow a
+            # longer phrase to use the full width before clipping context.
+            width = min(width, max(64, len(keyword) + 32))
+            padding = max(0, (width - 2 - len(keyword)) // 2)
+            start = min(match.start() - padding, len(text) - width + 1)
+            return "…" + short(text[start:], width - 1)
+    return text[: width - 1] + "…"
+
+
+def _history_page(sections: dict[str, list[str]], budget: int) -> str | None:
+    """Drop oldest whole rows, keeping at least one hit from each source."""
+
+    def render() -> str:
+        return "\n\n".join(
+            title + ":\n" + ("\n".join(rows) or "（无匹配）") for title, rows in sections.items()
+        )
+
+    output = render()
+    if len(output) <= budget:
+        return output
+    marker = "\n…（结果已截断）"
+    size = len(output) + len(marker)
+    while size > budget:
+        rows = max(sections.values(), key=len)
+        if len(rows) <= 1:
+            return None
+        size -= len(rows.pop()) + 1
+    return render() + marker
+
+
 async def _search_history(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     db = require_component(ctx.database, "database")
     keyword = str(args.get("keyword") or "").strip()
@@ -409,7 +451,7 @@ async def _search_history(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     if error:
         return error
 
-    sections: list[str] = []
+    turns = events = None
     if source in ("chat", "all"):
         searcher = getattr(db, "search_chat_turns", None)
         if not callable(searcher):
@@ -417,25 +459,32 @@ async def _search_history(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         turns = await maybe_await(
             searcher(keyword=keyword, start_time=start, end_time=end, limit=limit)
         )
-        lines = [
-            f"[{short(turn.get('created_at'), 19)}] 用户: {short(turn.get('message'))}"
-            + (
-                f"\n    助手: {short(turn.get('reply'))}"
-                if str(turn.get("reply") or "").strip()
-                else ""
-            )
-            for turn in turns
-        ]
-        sections.append("历史对话:\n" + ("\n".join(lines) if lines else "（无匹配）"))
     if source in ("event", "all"):
         events = await maybe_await(
             db.query_events(keyword=keyword, start_time=start, end_time=end, limit=limit)
         )
-        lines = [
-            f"[{short(event.get('created_at'), 19)}] "
-            f"({event.get('event_type', '')}/{event.get('source_platform', '')}) "
-            f"{short(event.get('title'))}"
-            for event in events
-        ]
-        sections.append("行为事件:\n" + ("\n".join(lines) if lines else "（无匹配）"))
-    return "\n\n".join(sections)
+    budget = _memory_tool_budget(ctx)
+    needle = " ".join(keyword.split())
+    # Shrink individual excerpts only when even the newest rows do not fit.
+    for width in (80, 40, 20):
+        sections: dict[str, list[str]] = {}
+        if turns is not None:
+            lines = []
+            for turn in turns:
+                message = _history_excerpt(turn.get("message"), needle, width)
+                reply = _history_excerpt(turn.get("reply"), needle, width)
+                line = f"[{short(turn.get('created_at'), 19)}] 用户:{message}"
+                lines.append(line + (f"\n助手:{reply}" if reply else ""))
+            sections["历史对话"] = lines
+        if events is not None:
+            sections["行为事件"] = [
+                f"[{short(event.get('created_at'), 19)}] "
+                f"({short(event.get('event_type'), width)}/"
+                f"{short(event.get('source_platform'), width)}) "
+                f"{_history_excerpt(event.get('title'), needle, width)}"
+                for event in events
+            ]
+        page = _history_page(sections, budget)
+        if page is not None:
+            return page
+    raise ValueError("历史记录超过工具结果上限，请指定单个来源。")

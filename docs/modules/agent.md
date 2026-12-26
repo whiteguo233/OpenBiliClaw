@@ -43,6 +43,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 历史搜索 | ✅ | 长文本优先显示关键词附近的原话，保留用户与助手角色。空间不足时整行省略较旧记录，两类来源都能显示最近的命中。 |
 | M1 JSON Schema 工具注册表 | ✅ | `agent/tools/registry.py`：`Tool`（name / description / JSON Schema parameters / permission_level / handler）+ `ToolRegistry`（注册、按 skill 白名单 `subset()`、按权限 `filter_by_permission()`、`llm_schemas()` 渲染 OpenAI 格式、`legacy_schemas()` 渲染旧扁平格式、参数校验 + 同步/异步 dispatch） |
 | M1 SOURCE_TOOLS 迁移 | ✅ | `agent/tools/source_tools.py` 是 probe_web_source / create_source / list_sources / toggle_source 的唯一事实来源（JSON Schema + 权限级：probe/list=read，create/toggle=hard_write）；`sources/tools.py` 保留 `SOURCE_TOOLS` 旧扁平结构与 `SourceToolDispatcher` 同步接口。读取沿用原处理器，写入仍需审批 |
 | M1 原生 function calling | ✅ | 见 [llm 模块](llm.md)：OpenAI 系 chat-completions flavor 原生 FC，其余 provider 走 prompt 模拟兜底 |
@@ -328,7 +329,7 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 | `read_content(item_key 或 url, scope?, offset?, chars?)` | read | 本地按身份分段读取；指定 scope 和 URL 可在本地按原链接复核。仅传 URL 时可读取公开网页，B 站指定分集及 YouTube 的字幕、GitHub 公开 README、Bangumi 分集资料、V2EX 正文和本轮平台原帖。用 next_offset 续读。 |
 | `search_web` | read | 按公开 query 搜索网页，返回标题、完整 URL、摘要与来源，失败不伪装成无结果 |
 | `read_webpage` | read | 阅读 HTTP(S) 公开 HTML/文本，逐跳校验并绑定公开 IP，返回最终 URL、标题、正文和截断状态 |
-| `search_history` | read | 历史对话（`chat_turns` 新增 `Database.search_chat_turns()`）+ 行为事件（`query_events`）关键词/时间范围检索 |
+| `search_history` | read | 按关键词和时间范围查询对话（`Database.search_chat_turns()`）和行为事件（`query_events`），按本轮字符上限分配空间 |
 | `get_recommendations` | read | 推荐池头部只读预览（`get_pool_candidates` / `get_pool_candidates_for_platform`），返回内容身份与完整链接供保存使用，不消耗池、不标记已展示 |
 | `get_watch_history` | read | 本地内容历史（clicked/shown/removed 投影）与收藏/稍后再看清单，返回内容身份及实际推荐记录 ID（如有），不触发真实抓取 |
 | `query_discovery_pool` | read | discovery 候选池库存：可服务数、待处理数、有货平台、可选抽样 |
@@ -348,6 +349,8 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 `AgentLoop` 派发调用时只在当前异步上下文传递工具结果上限，并行检索沿用本轮值。`search_web` 和 `read_webpage` 不读取本地配置或用户上下文，最多返回 3,500 字符，外层预算更小时按较小值。搜索摘要超限时缩短，整条链接放不下时尝试后面的完整来源。网页可省略末尾商品线索并标记 `truncated`，保留完整来源和引用说明。必需信息或报价条件放不下时明确失败。
 
 `read_content` 续读按返回正文的原始字符数推进 `next_offset`，引号、换行和控制字符的 JSON 转义只计入结果预算。分页、网页正文和笔记预览共用 `fit_text_payload`，完整内容优先，超限时才按实际渲染结果查找可用前缀。工具内的 `truncated` 描述资料是否完整，外层事件的同名标记表示 AgentLoop 是否另行裁切。
+
+`search_history` 默认每类查 10 条，`limit` 上限仍为 50。查询与排序不变。工具按本轮 `tool_result_max_chars` 返回完整的对话行与事件行，优先从较多的一类减去最旧整条，并标记截断。仅剩最新记录仍超限时，单字段的 80 字符上限可缩至 40 或 20。用户消息、助手回复和事件标题分别摘录。关键词在前缀以外时，短词取至多 64 字符的上下文，长词可用满单字段上限，按字面匹配并忽略 ASCII 大小写。只匹配 URL、元数据或数据库通配符时不补出隐藏字段。见[历史搜索回放](../testing/2026-12-27-token-quality.md#历史搜索)。
 
 `read_memory` 的 `max_chars` 默认 3,000，上限 8,000，同时受 `agent.tool_result_max_chars` 限制。整层原始 JSON 放不下时会提示用 `json_pointer` 缩小范围。精确字段超限直接返回错误。按笔记键读取时优先保证原值完整，可超过本次请求的 `max_chars`，仍须符合工具上限。超大笔记列表按 `next_offset` 继续，遇到 `value_truncated` 时先按层和键读原文，再使用 `expected_value`。
 
