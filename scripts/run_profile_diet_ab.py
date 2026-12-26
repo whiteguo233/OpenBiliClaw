@@ -3638,6 +3638,17 @@ def _build_engine(
         _RelatedInterestRecall,
     )
     from openbiliclaw.discovery.strategies._utils import build_profile_summary
+    from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
+
+    # Candidate transport comparisons hold non-candidate context constant.
+    # Send the same profile to the control arm (including to a real provider)
+    # instead of normalizing the audit digests after the fact. Ordinary legacy
+    # replay and the application's production rollback keep their old bytes.
+    align_control_profile = (
+        evaluation_candidate_transport == "production"
+        and isinstance(llm_service, _DeterministicLLMService)
+        and llm_service._candidate_transport_audit_enabled
+    )
 
     class ReplayDiscoveryEngine(ContentDiscoveryEngine):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -3696,7 +3707,10 @@ def _build_engine(
                 return build_profile_summary(profile)
             # Production owns the compact view. Applying the transform again
             # would let replay drift if it ever stops being idempotent.
-            return ContentDiscoveryEngine._evaluation_profile_summary(profile)
+            summary = ContentDiscoveryEngine._evaluation_profile_summary(profile)
+            if align_control_profile:
+                return omit_empty_content_profile_fields(summary)
+            return summary
 
         async def _related_interests_for_content(
             self,

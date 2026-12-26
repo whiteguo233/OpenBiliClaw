@@ -95,7 +95,7 @@ from openbiliclaw.saved_sync.identity import (
 from openbiliclaw.soul.profile_views import (
     PROFILE_CONTEXT_VERSION,
     build_profile_catalog,
-    omit_empty_interest_dates,
+    omit_empty_content_profile_fields,
 )
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
@@ -181,7 +181,7 @@ _RAW_CANDIDATE_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "openbiliclaw_discovery_raw_candidate_mode",
     default=False,
 )
-_EVAL_BATCH_CACHE_VERSION = "content-eval-v8"
+_EVAL_BATCH_CACHE_VERSION = "content-eval-v9"
 _EMBEDDING_PREFILTER_DEFAULT_MODE = "shadow"
 _EMBEDDING_PREFILTER_MODES = {"off", "shadow", "enforce"}
 _EVAL_SCORER_DEFAULT = "llm"
@@ -3844,7 +3844,7 @@ class ContentDiscoveryEngine:
         negative_digest = self._negative_examples_digest(negative_examples_for_prompt)
         compact_json = bool(getattr(self, "compact_evaluation_json", False))
         if canonical_batch is not None:
-            profile_data = omit_empty_interest_dates(profile_data)
+            profile_data = omit_empty_content_profile_fields(profile_data)
         profile_blocks = self._evaluation_profile_prompt_cache_obj().render_json_layers(
             evaluation_profile_prompt_layers(profile_data),
             compact=compact_json,

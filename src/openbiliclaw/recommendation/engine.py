@@ -49,7 +49,7 @@ from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
-from openbiliclaw.soul.profile_views import omit_empty_interest_dates
+from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
 from openbiliclaw.sources.platforms import (
     CANONICAL_SOURCE_FAMILIES,
@@ -610,7 +610,7 @@ class RecommendationEngine:
 
         for_copy = cache_key in {"batch_expression", "expression"}
         if for_copy:
-            profile_summary = omit_empty_interest_dates(profile_summary)
+            profile_summary = omit_empty_content_profile_fields(profile_summary)
         return self._profile_prompt_caches[cache_key].render_json_layers(
             profile_prompt_layers(profile_summary),
             compact=for_copy,

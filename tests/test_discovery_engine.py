@@ -4981,9 +4981,9 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
     assert _DEFAULT_EVALUATION_CANDIDATE_TRANSPORT == "sparse-json"
     assert default_engine.evaluation_candidate_transport == "sparse-json"
     assert default_key == sparse_key
-    assert default_key.startswith("content-eval-v8:batch:")
+    assert default_key.startswith("content-eval-v9:batch:")
     assert default_key.endswith(":transport:sparse-json")
-    assert explicit_production_key.startswith("content-eval-v8:batch:")
+    assert explicit_production_key.startswith("content-eval-v9:batch:")
     assert ":transport:" not in explicit_production_key
     assert explicit_production_key != default_key
     assert row_key.endswith(":transport:row-wire-v1")
@@ -4999,8 +4999,8 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
         content(),
         profile_digest="profile",
     )
-    assert single_key.startswith("content-eval-v8:single:")
-    old_batch_key = default_key.replace("content-eval-v8:", "content-eval-v7:", 1)
+    assert single_key.startswith("content-eval-v9:single:")
+    old_batch_key = default_key.replace("content-eval-v9:", "content-eval-v8:", 1)
     default_engine._set_eval_cache_entry(
         old_batch_key,
         (0.9, "old", "old", "deep_focus", ""),

@@ -37,7 +37,7 @@ from openbiliclaw.soul.profile import (
     PreferenceLayer,
     SoulProfile,
 )
-from openbiliclaw.soul.profile_views import omit_empty_interest_dates
+from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
 from openbiliclaw.storage.database import Database
 
 
@@ -3651,7 +3651,7 @@ async def test_expression_mixed_batch_preserves_platform_and_distinct_evidence(
     assert rows[1]["evaluated_at"] == items[1].temporal_evaluated_at
     assert "description" not in rows[1]
     assert rows[2]["description"] == items[2].description
-    summary = omit_empty_interest_dates(_recommendation_profile_summary(profile))
+    summary = omit_empty_content_profile_fields(_recommendation_profile_summary(profile))
     for name, payload in profile_prompt_layers(summary):
         layer = user.split(f"<{name}>")[1].split(f"</{name}>")[0].strip()
         assert layer == json.dumps(

@@ -13,7 +13,7 @@ The core public structured views:
   excluded); every source-platform content prompt feeds on this.
 * :func:`compact_content_prompt_profile_summary` — caps a
   ``build_profile_summary`` dict for high-volume content prompts.
-* :func:`omit_empty_interest_dates` — drops only blank interest timestamps
+* :func:`omit_empty_content_profile_fields` — drops optional placeholders
   on the model wire, without changing the canonical summary.
 * :func:`build_query_generation_profile_summary` — query-trimmed taste shape for
   discovery keyword/domain generation (MMR-diversified, embedding-optional).
@@ -1149,13 +1149,36 @@ def compact_content_prompt_profile_summary(
     return compacted
 
 
-def omit_empty_interest_dates(summary: dict[str, object]) -> dict[str, object]:
-    """Drop blank interest dates from prompt rows, keeping all dated evidence.
+def omit_empty_content_profile_fields(summary: dict[str, object]) -> dict[str, object]:
+    """Omit unused fields from sparse scoring and recommendation copy.
 
-    The shared summary intentionally contains empty timestamp placeholders.
-    Only remove those two placeholders on paths that opt into this view.
+    Keep interest and avoidance collections explicit, including empty ones.
+    Style scores of zero and false flags carry information. Only remove empty
+    text in the style and context blocks, never inside a user's evidence.
     """
     view = dict(summary)
+    for key in ("style", "context"):
+        block = summary.get(key)
+        if isinstance(block, dict):
+            view[key] = {name: value for name, value in block.items() if value != ""}
+    for key in (
+        "core_traits",
+        "cognitive_style",
+        "values",
+        "motivational_drivers",
+        "deep_needs",
+        "current_phase",
+        "life_stage",
+        "style",
+        "context",
+        "source_platform_mix",
+        "recent_awareness",
+        "active_insights",
+        "speculative_interests",
+    ):
+        value = view.get(key)
+        if isinstance(value, str | list | dict) and not value:
+            del view[key]
     for field_name in ("interests", "interest_domains"):
         entries = summary.get(field_name)
         if not isinstance(entries, list):

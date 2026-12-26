@@ -26,7 +26,7 @@ from openbiliclaw.storage.database import Database
 
 _V6_PRODUCTION_SYSTEM_SHA256 = "fb8c8660ad15bf5459c84d3e5bb09034851fc536f141aa2f3fcd5097d3040e88"
 _V6_PRODUCTION_USER_SHA256 = "48944e86483632062b18f1d6b26655d2ef64ac4855c8f34d92da99d76a3d619f"
-_V8_SPARSE_USER_SHA256 = "3bf1692f67469e76b05ca18565a71aacef41a7a31e93eb77d1f8ea050929b986"
+_V9_SPARSE_USER_SHA256 = "e39757787819da397ac3e2b29d50d62f13dddfd11714df4a40bd5a15fd4b8cb1"
 
 
 def _profile(*, private: bool = False) -> SoulProfile:
@@ -187,7 +187,7 @@ async def test_default_engine_uses_sparse_local_ids_on_cold_and_warm_prompt_path
         "2026-08-04T08:00:00Z",
     ]
     user_input = str(llm.calls[0]["user_input"])
-    assert hashlib.sha256(user_input.encode()).hexdigest() == _V8_SPARSE_USER_SHA256
+    assert hashlib.sha256(user_input.encode()).hexdigest() == _V9_SPARSE_USER_SHA256
     evaluation_context = user_input.split("<evaluation_context>\n\n", 1)[1].split(
         "\n\n</evaluation_context>", 1
     )[0]
@@ -206,7 +206,7 @@ async def test_default_engine_uses_sparse_local_ids_on_cold_and_warm_prompt_path
 
     cache_keys = list(engine._eval_cache_store())  # noqa: SLF001
     assert cache_keys
-    assert all(key.startswith("content-eval-v8:batch:") for key in cache_keys)
+    assert all(key.startswith("content-eval-v9:batch:") for key in cache_keys)
     assert all(key.endswith(":transport:sparse-json") for key in cache_keys)
 
 

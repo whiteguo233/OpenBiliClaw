@@ -355,8 +355,43 @@ def _render_speculation() -> dict[str, str]:
     return out
 
 
+def test_content_prompt_skips_optional_placeholders_without_losing_zero_or_empty_bans() -> None:
+    from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
+
+    summary = {
+        "interests": [],
+        "interest_domains": [],
+        "disliked_topics": [],
+        "core_traits": [],
+        "motivational_drivers": ["分享"],
+        "current_phase": "",
+        "context": {"session_type": "", "weekday_patterns": "通勤"},
+        "style": {"preferred_pace": "", "humor_preference": 0, "extra": False},
+        "exploration_openness": 0.0,
+        "active_insights": [],
+        "recent_awareness": [],
+        "source_platform_mix": {},
+        "custom": [],
+    }
+    before = copy.deepcopy(summary)
+    view = omit_empty_content_profile_fields(summary)
+    assert view == {
+        "interests": [],
+        "interest_domains": [],
+        "disliked_topics": [],
+        "motivational_drivers": ["分享"],
+        "context": {"weekday_patterns": "通勤"},
+        "style": {"humor_preference": 0, "extra": False},
+        "exploration_openness": 0.0,
+        "custom": [],
+    }
+    assert summary == before
+    assert omit_empty_content_profile_fields(view) == view
+    assert omit_empty_content_profile_fields({"context": {"session_type": ""}}) == {}
+
+
 def test_content_prompt_omits_only_empty_interest_dates_without_mutating_views() -> None:
-    from openbiliclaw.soul.profile_views import omit_empty_interest_dates
+    from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
 
     summary = {
         "interests": [
@@ -377,7 +412,7 @@ def test_content_prompt_omits_only_empty_interest_dates_without_mutating_views()
         "recent_awareness": [{"observation": "近期记录", "first_seen": ""}],
     }
     original = copy.deepcopy(summary)
-    view = omit_empty_interest_dates(summary)
+    view = omit_empty_content_profile_fields(summary)
     assert summary == original
     assert view == {
         "interests": [
@@ -389,8 +424,8 @@ def test_content_prompt_omits_only_empty_interest_dates_without_mutating_views()
         "disliked_topics": summary["disliked_topics"],
         "recent_awareness": summary["recent_awareness"],
     }
-    assert omit_empty_interest_dates(view) == view
-    assert omit_empty_interest_dates({}) == {}
+    assert omit_empty_content_profile_fields(view) == view
+    assert omit_empty_content_profile_fields({}) == {}
 
 
 def test_positive_context_omits_rejected_hypotheses_before_taking_recent_window() -> None:

@@ -101,10 +101,11 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 已实现能力 | 契约 |
 | --- | --- |
+| 批量评分提示 | 稀疏输入使用独立的静态规则，保留 13 类观看方式、批内系列归一、低分空理由、封面与负反馈判断、8 项时效校验。 |
 | sparse 评估元信息 | 保留原生回复/转发/书签数、缺少绝对日期时的原始时间标签、GitHub 有界语义元信息。静态提示说明同义计数不能相加、缺失不等于零、仓库推送不等于发布时间。 |
 | 免费评估上下文保护 | `SponsoredRequestTooLargeError` 保留类型和 cause；Discovery 对多条候选有界拆分，未修改模型窗口、签名合同或正文。单条超限仍报错。 |
 
-公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。缓存 v8 更新了用户消息的固定样本，系统提示沿用 `tests/golden/evaluation/sparse-system-v7.txt`。
+公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。v9 的用户消息有独立摘要校验，系统提示固定样本为 `tests/golden/evaluation/sparse-system-v9.txt`。
 
 ## 免费结构化输出约束（2026-11-06）
 
@@ -299,6 +300,8 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`build_batch_content_evaluation_prompt(..., local_result_ids=True)` 静态说明输入、相关度、观看方式、时效和字段类型。所有候选、画像、负例与时钟仍在用户消息中。全局标识的回退路径继续使用原提示。见[离线对照](../testing/2026-12-27-token-quality.md)。
 
 `build_insight_prompt()`、`build_awareness_prompt()` 和 `build_awareness_with_confusions_prompt()` 保留签名、分块顺序和静态系统提示。使用 `legacy` 时在发送前调用 `legacy_cognition_soul_view()`，归档记录不再经旧画像的嵌套偏好重新进入上下文。
 

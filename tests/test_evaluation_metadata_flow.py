@@ -133,8 +133,42 @@ def test_source_metadata_projection_rejects_unknown_or_invalid_values() -> None:
 def test_sparse_system_prompt_matches_reviewed_golden() -> None:
     from openbiliclaw.llm.prompts import _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
 
-    golden = Path(__file__).parent / "golden/evaluation/sparse-system-v7.txt"
+    golden = Path(__file__).parent / "golden/evaluation/sparse-system-v9.txt"
     assert golden.read_text() == _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
+
+
+def test_sparse_rubric_keeps_taxonomies_without_example_predictions() -> None:
+    from openbiliclaw.discovery.style_keys import VALID_STYLE_KEYS
+    from openbiliclaw.discovery.temporal import TEMPORAL_CLASSES, TEMPORAL_VALIDITY_MODES
+    from openbiliclaw.llm.prompts import _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
+
+    system = _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
+    previous = Path(__file__).parent / "golden/evaluation/sparse-system-v7.txt"
+    assert len(system.encode()) * 2 < previous.stat().st_size
+    for key in VALID_STYLE_KEYS | TEMPORAL_CLASSES | TEMPORAL_VALIDITY_MODES:
+        assert key in system
+    for hint in ("disliked_topics", "negative_examples", "mode=explore", "mode=normal"):
+        assert hint in system
+    schema = system.split("<output_schema>")[1].split("</output_schema>")[0]
+    # Demonstration scores, evidence or IDs can leak into the actual batch.
+    assert '"score":' not in system and '"id":' not in system
+    assert '"temporal_evidence":' not in system
+    assert set(schema.strip().splitlines()[-1].split(", ")) == {
+        "id",
+        "score",
+        "reason",
+        "topic_group",
+        "style_key",
+        "franchise_key",
+        "temporal_class",
+        "temporal_confidence",
+        "temporal_reason",
+        "temporal_validity_mode",
+        "temporal_valid_until",
+        "temporal_scope",
+        "temporal_evidence",
+        "temporal_state",
+    }
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
