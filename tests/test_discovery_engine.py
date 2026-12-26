@@ -1231,6 +1231,29 @@ def test_candidate_view_keys_normalize_zhihu_alias() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sparse_evaluation_keeps_distinct_word_boundaries_in_description() -> None:
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, eval_prefilter_mode="off")
+    content = DiscoveredContent(
+        bvid="BVboundaries", title="分词", description="now here", body_text="nowhere near"
+    )
+    await engine.evaluate_content_batch([content], _build_profile())
+    sent = _batch_prompt_items(llm.user_inputs[0])[0]
+    assert sent["description"] == content.description
+    assert sent["body_text"] == content.body_text
+
+    # An actual prefix is redundant, but must still invalidate the distinct
+    # description above. Identical rendered inputs reuse the second score.
+    content.description = "nowhere"
+    await engine.evaluate_content_batch([content], _build_profile())
+    assert len(llm.user_inputs) == 2
+    assert "description" not in _batch_prompt_items(llm.user_inputs[-1])[0]
+    content.description = content.title
+    await engine.evaluate_content_batch([content], _build_profile())
+    assert len(llm.user_inputs) == 2
+
+
+@pytest.mark.asyncio
 async def test_evaluate_content_batch_omits_duplicate_text_description() -> None:
     llm_service = _DynamicBatchLLMService()
     engine = ContentDiscoveryEngine(llm_service=llm_service)
@@ -4957,9 +4980,9 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
     assert _DEFAULT_EVALUATION_CANDIDATE_TRANSPORT == "sparse-json"
     assert default_engine.evaluation_candidate_transport == "sparse-json"
     assert default_key == sparse_key
-    assert default_key.startswith("content-eval-v7:batch:")
+    assert default_key.startswith("content-eval-v8:batch:")
     assert default_key.endswith(":transport:sparse-json")
-    assert explicit_production_key.startswith("content-eval-v7:batch:")
+    assert explicit_production_key.startswith("content-eval-v8:batch:")
     assert ":transport:" not in explicit_production_key
     assert explicit_production_key != default_key
     assert row_key.endswith(":transport:row-wire-v1")
@@ -4975,8 +4998,8 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
         content(),
         profile_digest="profile",
     )
-    assert single_key.startswith("content-eval-v7:single:")
-    old_batch_key = default_key.replace("content-eval-v7:", "content-eval-v6:", 1)
+    assert single_key.startswith("content-eval-v8:single:")
+    old_batch_key = default_key.replace("content-eval-v8:", "content-eval-v7:", 1)
     default_engine._set_eval_cache_entry(
         old_batch_key,
         (0.9, "old", "old", "deep_focus", ""),
@@ -5183,6 +5206,38 @@ async def test_evaluate_batch_uses_layered_profile_prompt_with_compacted_interes
     assert isinstance(interests, list)
     assert len(interests) == 48
     assert interests[-1]["name"] == "兴趣47"
+    assert all("first_seen" not in row and "last_seen" not in row for row in interests)
+
+
+@pytest.mark.asyncio
+async def test_sparse_evaluation_profiles_elide_blank_dates_only_on_new_wire() -> None:
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name="艺术", category="绘画", weight=0.9, source="manual")
+    ]
+    for transport in ("production", "sparse-json"):
+        llm = _RecordingBatchLLMService()
+        engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+        await engine._evaluate_batch(
+            [DiscoveredContent(bvid="BVtitle", title="标题", description="标题")],
+            profile,
+        )
+        user = llm.user_inputs[0]
+        interests = _json_prompt_block(user, "profile_interests")
+        for key in ("interests", "interest_domains"):
+            row = interests[key][0]
+            assert row["source"] == "manual"
+            assert row["weight"] == 0.9
+            if transport == "production":
+                assert row["first_seen"] == row["last_seen"] == ""
+            else:
+                assert "first_seen" not in row and "last_seen" not in row
+        rendered = _batch_prompt_items(user)[0]
+        assert rendered["title"] == "标题"
+        if transport == "production":
+            assert rendered["description"] == "标题"
+        else:
+            assert "description" not in rendered
 
 
 @pytest.mark.asyncio

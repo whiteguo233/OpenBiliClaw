@@ -78,6 +78,54 @@ async def test_temporal_correction_is_bounded_grounded_and_preserves_scores(
     assert item.temporal_evidence_complete is not bad_repair
 
 
+@pytest.mark.parametrize("has_timestamp", [False, True])
+async def test_sparse_temporal_repair_uses_only_visible_fields(has_timestamp: bool) -> None:
+    deadline = "报名截止 2026-11-01T18:00:00+08:00"
+
+    class Service:
+        calls: list[dict[str, Any]] = []
+
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                row = {"id": "0", "score": 0.81, "reason": "报名相关", **_temporal()}
+            else:
+                row = {
+                    "id": "0",
+                    **_temporal(
+                        temporal_class="current",
+                        temporal_validity_mode="explicit_deadline",
+                        temporal_valid_until="2026-11-01T18:00:00+08:00",
+                        temporal_scope="core",
+                        temporal_evidence=deadline,
+                    ),
+                }
+            return LLMResponse(content=json.dumps({"results": [row]}), provider="sponsored")
+
+    service = Service()
+    engine = ContentDiscoveryEngine(llm_service=service)
+    item = DiscoveredContent(
+        bvid="BVdeadline",
+        title="报\x00名入口",
+        description="报名入口",
+        published_at="2026-10-01T10:00:00Z" if has_timestamp else "",
+        published_label=deadline,
+    )
+    assert await engine._evaluate_batch_once([item], SoulProfile()) == [0.81]
+    if has_timestamp:
+        # Published labels are absent from the canonical batch in this case.
+        assert len(service.calls) == 1
+        assert item.temporal_class == "evergreen"
+        assert not item.temporal_valid_until
+    else:
+        assert len(service.calls) == 2
+        assert json.loads(service.calls[1]["user_input"])["items"] == [
+            {"id": "0", "title": "报名入口", "published_label": deadline}
+        ]
+        assert item.temporal_valid_until == "2026-11-01T10:00:00Z"
+    assert item.published_label == deadline
+
+
 @pytest.mark.parametrize("initial_mode", ["none", "freshness_only"])
 async def test_missed_source_deadline_is_repaired_without_expiring_other_items(
     initial_mode: str,

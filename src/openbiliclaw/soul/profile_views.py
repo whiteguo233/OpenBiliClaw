@@ -13,6 +13,8 @@ The core public structured views:
   excluded); every source-platform content prompt feeds on this.
 * :func:`compact_content_prompt_profile_summary` — caps a
   ``build_profile_summary`` dict for high-volume content prompts.
+* :func:`omit_empty_interest_dates` — drops only blank interest timestamps
+  on the model wire, without changing the canonical summary.
 * :func:`build_query_generation_profile_summary` — query-trimmed taste shape for
   discovery keyword/domain generation (MMR-diversified, embedding-optional).
 * :func:`build_cognition_profile_view_v1` — uncapped, deterministic cognition
@@ -1083,6 +1085,30 @@ def compact_content_prompt_profile_summary(
         _CONTENT_PROMPT_SPECULATION_CAP,
     )
     return compacted
+
+
+def omit_empty_interest_dates(summary: dict[str, object]) -> dict[str, object]:
+    """Drop blank interest dates from prompt rows, keeping all dated evidence.
+
+    The shared summary intentionally contains empty timestamp placeholders.
+    Only remove those two placeholders on paths that opt into this view.
+    """
+    view = dict(summary)
+    for field_name in ("interests", "interest_domains"):
+        entries = summary.get(field_name)
+        if not isinstance(entries, list):
+            continue
+        view[field_name] = [
+            {
+                key: value
+                for key, value in entry.items()
+                if key not in ("first_seen", "last_seen") or value != ""
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in entries
+        ]
+    return view
 
 
 def build_director_profile_view(profile: SoulProfile, *, fast: bool = False) -> dict[str, object]:

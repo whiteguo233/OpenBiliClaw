@@ -37,6 +37,7 @@ from openbiliclaw.soul.profile import (
     PreferenceLayer,
     SoulProfile,
 )
+from openbiliclaw.soul.profile_views import omit_empty_interest_dates
 from openbiliclaw.storage.database import Database
 
 
@@ -227,6 +228,26 @@ def test_recommendation_profile_summary_compacts_after_interests_substitution() 
     assert summary["interests"][0]["name"] == "selected-interest-00"
     assert summary["interests"][-1]["name"] == "selected-interest-47"
     assert "interest-000-" not in json.dumps(summary["interests"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("cache_key", ["expression", "batch_expression"])
+def test_copy_keeps_known_dates_and_omits_empty_interest_dates(
+    tmp_path: Path, cache_key: str
+) -> None:
+    engine = RecommendationEngine(llm=_DummyLLM(), database=Database(tmp_path / "test.db"))
+    summary = {
+        "interests": [{"name": "绘画", "first_seen": "", "last_seen": "2026-01-01"}],
+        "interest_domains": [{"domain": "绘画", "first_seen": "", "last_seen": ""}],
+        "disliked_topics": ["刷榜"],
+    }
+    user = "\n".join(engine._profile_blocks(summary, cache_key=cache_key))
+    assert "first_seen" not in user
+    assert user.count("last_seen") == 1
+    assert "2026-01-01" in user
+    assert "刷榜" in user
+    summary["interests"][0]["first_seen"] = "2025-12-31"
+    refreshed = "\n".join(engine._profile_blocks(summary, cache_key=cache_key))
+    assert "2025-12-31" in refreshed
 
 
 def test_batch_expression_prompt_shrinks_with_compacted_recommendation_profile() -> None:
@@ -3630,7 +3651,8 @@ async def test_expression_mixed_batch_preserves_platform_and_distinct_evidence(
     assert rows[1]["evaluated_at"] == items[1].temporal_evaluated_at
     assert "description" not in rows[1]
     assert rows[2]["description"] == items[2].description
-    for name, payload in profile_prompt_layers(_recommendation_profile_summary(profile)):
+    summary = omit_empty_interest_dates(_recommendation_profile_summary(profile))
+    for name, payload in profile_prompt_layers(summary):
         layer = user.split(f"<{name}>")[1].split(f"</{name}>")[0].strip()
         assert layer == json.dumps(
             payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")

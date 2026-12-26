@@ -212,6 +212,13 @@ def build_canonical_evaluation_batch(
             value = source.get(field)
             if isinstance(value, str) and (sanitized := _sanitize_wire_text(value)):
                 item[field] = sanitized
+        # Compare only the sanitized text the model will actually see.
+        description = item.get("description")
+        body = item.get("body_text")
+        if isinstance(description, str) and (
+            description == item["title"] or (isinstance(body, str) and body.startswith(description))
+        ):
+            del item["description"]
         if "published_at" not in item:
             label = source.get("published_label")
             if isinstance(label, str) and (sanitized := _sanitize_wire_text(label)):

@@ -355,6 +355,44 @@ def _render_speculation() -> dict[str, str]:
     return out
 
 
+def test_content_prompt_omits_only_empty_interest_dates_without_mutating_views() -> None:
+    from openbiliclaw.soul.profile_views import omit_empty_interest_dates
+
+    summary = {
+        "interests": [
+            {"name": "入门", "weight": 0, "source": "user", "first_seen": "", "last_seen": "2025"},
+            {
+                "name": "街拍",
+                "weight": 1,
+                "source": "inferred",
+                "first_seen": "2026",
+                "last_seen": "",
+            },
+            "旧条目",
+        ],
+        "interest_domains": [
+            {"domain": "旅行", "specifics": ["骑行"], "first_seen": "", "last_seen": ""},
+        ],
+        "disliked_topics": ["荐股", "喊单"],
+        "recent_awareness": [{"observation": "近期记录", "first_seen": ""}],
+    }
+    original = copy.deepcopy(summary)
+    view = omit_empty_interest_dates(summary)
+    assert summary == original
+    assert view == {
+        "interests": [
+            {"name": "入门", "weight": 0, "source": "user", "last_seen": "2025"},
+            {"name": "街拍", "weight": 1, "source": "inferred", "first_seen": "2026"},
+            "旧条目",
+        ],
+        "interest_domains": [{"domain": "旅行", "specifics": ["骑行"]}],
+        "disliked_topics": summary["disliked_topics"],
+        "recent_awareness": summary["recent_awareness"],
+    }
+    assert omit_empty_interest_dates(view) == view
+    assert omit_empty_interest_dates({}) == {}
+
+
 def test_positive_context_omits_rejected_hypotheses_before_taking_recent_window() -> None:
     from openbiliclaw.soul import profile_views
 

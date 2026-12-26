@@ -81,6 +81,29 @@ def test_canonical_sparse_batch_omits_empty_duplicate_and_global_fields() -> Non
     assert '"bookmark_count":77' in wire
 
 
+def test_sparse_description_only_omitted_when_duplicate_of_rendered_title() -> None:
+    rows = [
+        {"title": "原样", "description": "原样", "body_text": "不省略正文"},
+        {"title": "相机", "description": "相机\x00"},
+        {"title": "同一位置", "description": "同一位置不能改变透视"},
+        {"title": "试 拍", "description": "试拍"},
+        {"title": "保留", "body_text": "保留", "description": "保留"},
+    ]
+    for row in rows:
+        row.update(source_platform="bilibili", content_type="video")
+    batch = build_canonical_evaluation_batch(rows)
+    assert [row.get("description") for row in batch.items] == [
+        None,
+        None,
+        "同一位置不能改变透视",
+        "试拍",
+        None,
+    ]
+    assert batch.items[0]["body_text"] == "不省略正文"
+    assert batch.items[-1]["body_text"] == "保留"
+    assert rows[0]["description"] == "原样"
+
+
 def test_canonical_sparse_batch_uses_mixed_fields_and_explore_only_mode() -> None:
     batch = build_canonical_evaluation_batch(
         [

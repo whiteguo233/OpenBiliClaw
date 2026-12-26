@@ -92,7 +92,11 @@ from openbiliclaw.saved_sync.identity import (
     content_storage_key,
     make_item_key,
 )
-from openbiliclaw.soul.profile_views import PROFILE_CONTEXT_VERSION, build_profile_catalog
+from openbiliclaw.soul.profile_views import (
+    PROFILE_CONTEXT_VERSION,
+    build_profile_catalog,
+    omit_empty_interest_dates,
+)
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
 if TYPE_CHECKING:
@@ -177,7 +181,7 @@ _RAW_CANDIDATE_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "openbiliclaw_discovery_raw_candidate_mode",
     default=False,
 )
-_EVAL_BATCH_CACHE_VERSION = "content-eval-v7"
+_EVAL_BATCH_CACHE_VERSION = "content-eval-v8"
 _EMBEDDING_PREFILTER_DEFAULT_MODE = "shadow"
 _EMBEDDING_PREFILTER_MODES = {"off", "shadow", "enforce"}
 _EVAL_SCORER_DEFAULT = "llm"
@@ -729,10 +733,18 @@ def _batch_evaluation_content_item(
     *,
     source_context: str,
     description_limit: int | None = 400,
+    sparse: bool = False,
 ) -> dict[str, object]:
     """Build batch input; Jev owns source excerpting and must receive full text."""
 
     platform = _batch_evaluation_platform(content)
+    if sparse:
+        # Preserve word boundaries. The canonical renderer compares exact
+        # sanitized fields, including prefixes after the usual excerpt cap.
+        description = "" if content.description == content.title else content.description
+        description = (description or "")[:description_limit]
+    else:
+        description = _prompt_description_for_content(content, limit=description_limit)
     return {
         "bvid": content.bvid,
         "content_id": content.content_id or content.bvid,
@@ -745,7 +757,7 @@ def _batch_evaluation_content_item(
         "title": content.title,
         "up_name": content.up_name,
         "author_name": content.author_name or content.up_name,
-        "description": _prompt_description_for_content(content, limit=description_limit),
+        "description": description,
         "published_at": content.published_at,
         "published_label": content.published_label,
         "cover_url": content.cover_url,
@@ -3637,14 +3649,17 @@ class ContentDiscoveryEngine:
             .strip()
             .lower()
         )
+        is_jev = getattr(self, "_eval_scorer", "llm") == "jev"
+        sparse = candidate_transport != "production" and not is_jev
         production_content_item = _batch_evaluation_content_item(
             content,
             source_context=source_context,
-            description_limit=None if getattr(self, "_eval_scorer", "llm") == "jev" else 400,
+            description_limit=None if is_jev else 400,
+            sparse=sparse,
         )
         prompt_visible_content: object = production_content_item
         cache_content_identity = self._content_identity(content)
-        if candidate_transport != "production" and getattr(self, "_eval_scorer", "llm") != "jev":
+        if sparse:
             prompt_visible_content = build_canonical_evaluation_batch(
                 [production_content_item]
             ).as_payload()
@@ -3718,9 +3733,10 @@ class ContentDiscoveryEngine:
             batch,
             source_context=source_context,
         )
+        is_jev = getattr(self, "_eval_scorer", "llm") == "jev"
         recall = (
             _BatchRelatedInterestRecall({}, frozenset(range(len(batch))))
-            if getattr(self, "_eval_scorer", "llm") == "jev"
+            if is_jev
             else await self._related_interests_for_batch_result(batch, profile)
         )
         content_items: list[dict[str, object]] = []
@@ -3728,13 +3744,14 @@ class ContentDiscoveryEngine:
             item = _batch_evaluation_content_item(
                 c,
                 source_context=source_context,
-                description_limit=None if getattr(self, "_eval_scorer", "llm") == "jev" else 400,
+                description_limit=None if is_jev else 400,
+                sparse=candidate_transport != "production" and not is_jev,
             )
             related_interests = recall.related_by_index.get(index)
             if related_interests:
                 item["related_interests"] = related_interests
             content_items.append(item)
-        if getattr(self, "_eval_scorer", "llm") == "jev":
+        if is_jev:
             return await self._evaluate_jev_batch_once(
                 batch,
                 profile,
@@ -3826,6 +3843,8 @@ class ContentDiscoveryEngine:
         profile_digest = self._evaluation_profile_digest(profile)
         negative_digest = self._negative_examples_digest(negative_examples_for_prompt)
         compact_json = bool(getattr(self, "compact_evaluation_json", False))
+        if canonical_batch is not None:
+            profile_data = omit_empty_interest_dates(profile_data)
         profile_blocks = self._evaluation_profile_prompt_cache_obj().render_json_layers(
             evaluation_profile_prompt_layers(profile_data),
             compact=compact_json,
@@ -3931,13 +3950,14 @@ class ContentDiscoveryEngine:
                 continue
             if getattr(response, "provider", "") == "sponsored":
                 raw_item = canonicalize_deadline_state(raw_item)
+            visible_item = (
+                canonical_batch.items[i] if canonical_batch is not None else content_items[i]
+            )
             score = self._apply_evaluator_result(
                 content,
                 raw_item,
                 evaluated_at=evaluated_at,
-                evidence_text=_temporal_evidence_text_from_prompt_item(
-                    canonical_batch.items[i] if canonical_batch is not None else content_items[i]
-                ),
+                evidence_text=_temporal_evidence_text_from_prompt_item(visible_item),
             )
             if score is None:
                 results.append(None)
@@ -3945,8 +3965,8 @@ class ContentDiscoveryEngine:
 
             if getattr(
                 response, "provider", ""
-            ) == "sponsored" and _needs_sponsored_temporal_repair(content, content_items[i]):
-                temporal_repairs.append((i, content, content_items[i]))
+            ) == "sponsored" and _needs_sponsored_temporal_repair(content, visible_item):
+                temporal_repairs.append((i, content, visible_item))
 
             cache_key = self._batch_eval_cache_key(
                 content,
@@ -3986,8 +4006,9 @@ class ContentDiscoveryEngine:
                         "title",
                         "description",
                         "body_text",
+                        "published_label",
                     )
-                    if key in source
+                    if source.get(key)
                 },
             }
             for index, _content, source in pending
