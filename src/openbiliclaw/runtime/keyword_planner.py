@@ -450,11 +450,11 @@ def _as_str_list(value: object) -> list[str]:
         return [text] if text else []
     if not isinstance(value, (list, tuple)):
         return []
-    return [str(item).strip() for item in value if str(item).strip()]
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
 def _as_text(value: object) -> str:
-    return str(value or "").strip()
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _as_bool(value: object) -> bool:
@@ -558,6 +558,62 @@ def _platform_guides_count(platform_guides: object) -> int:
     return 0
 
 
+def _interest_match_key(label: object) -> str:
+    """Use the planner's whitespace and case equivalence for evidence joins."""
+    return " ".join(_as_text(label).casefold().split())
+
+
+def _group_probe_terms(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Render one article once when a single probe produced multiple terms."""
+    grouped: list[dict[str, object]] = []
+    terms_by_source: dict[str, list[str]] = {}
+    for row in rows:
+        terms = row.get("source_terms")
+        if not (
+            (row.get("title") or row.get("url"))
+            and isinstance(terms, list | tuple)
+            and terms
+            and all(isinstance(term, str) for term in terms)
+        ):
+            grouped.append(row)
+            continue
+        # Include all metadata, even unknown fields. Never pool across
+        # interests, search queries, sources, or different evidence URLs.
+        source = {k: v for k, v in row.items() if k != "source_terms"}
+        key = json.dumps(source, ensure_ascii=False, sort_keys=True)
+        if key not in terms_by_source:
+            terms_by_source[key] = []
+            grouped.append({**source, "source_terms": terms_by_source[key]})
+        combined = terms_by_source[key]
+        combined.extend(term for term in terms if term not in combined)
+    return grouped
+
+
+def _balanced_evidence_rows(
+    fresh_evidence: Sequence[object], selected_keys: set[str]
+) -> list[dict[str, object]]:
+    """Fill the existing evidence budget in rounds, preserving original order."""
+    per_interest: dict[str, list[dict[str, object]]] = {}
+    ranked: list[tuple[int, int, dict[str, object]]] = []
+    for index, row in enumerate(fresh_evidence):
+        key = _interest_match_key(_evidence_interest_label(row))
+        if key not in selected_keys:
+            continue
+        entries = per_interest.setdefault(key, [])
+        if len(entries) >= _INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_PER_INTEREST:
+            continue
+        entry = _evidence_prompt_row(row)
+        if entry in entries:
+            continue
+        ranked.append((len(entries), index, entry))
+        entries.append(entry)
+    # Four selected interests can offer 8 each for 24 total places. Give
+    # each its first result before granting any interest its second, etc.
+    ranked.sort(key=lambda row: row[0])
+    kept = ranked[:_INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_TOTAL]
+    return [entry for _, _, entry in sorted(kept, key=lambda row: row[1])]
+
+
 def _cap_inspiration_axis_keyword_inputs(
     *,
     platform_guides: object,
@@ -570,6 +626,7 @@ def _cap_inspiration_axis_keyword_inputs(
     list[dict[str, object]],
     list[dict[str, object]],
     list[dict[str, object]],
+    dict[str, object],
     dict[str, int],
 ]:
     selected = [
@@ -583,38 +640,38 @@ def _cap_inspiration_axis_keyword_inputs(
         "platform_guides_dropped": 0,
     }
 
+    selected_keys = {_interest_match_key(row["label"]) for row in selected} - {""}
+    targets = {
+        label: target
+        for label, target in allocation_targets.items()
+        if _interest_match_key(label) in selected_keys
+    }
     axes_by_interest: dict[str, int] = {}
     capped_axes: list[dict[str, object]] = []
     for axis in existing_axes:
-        interest = _axis_interest_label(axis)
+        interest = _interest_match_key(_axis_interest_label(axis))
         count = axes_by_interest.get(interest, 0)
-        if count >= _INSPIRATION_AXIS_KEYWORD_MAX_AXES_PER_INTEREST:
+        if (
+            interest not in selected_keys
+            or count >= _INSPIRATION_AXIS_KEYWORD_MAX_AXES_PER_INTEREST
+        ):
             telemetry["existing_axes_truncated"] += 1
             continue
         axes_by_interest[interest] = count + 1
         capped_axes.append(_axis_prompt_row(axis))
 
-    evidence_by_interest: dict[str, int] = {}
-    capped_evidence: list[dict[str, object]] = []
-    for row in fresh_evidence:
-        interest = _evidence_interest_label(row)
-        count = evidence_by_interest.get(interest, 0)
-        if (
-            count >= _INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_PER_INTEREST
-            or len(capped_evidence) >= _INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_TOTAL
-        ):
-            telemetry["fresh_evidence_truncated"] += 1
-            continue
-        evidence_by_interest[interest] = count + 1
-        capped_evidence.append(_evidence_prompt_row(row))
+    retained = _balanced_evidence_rows(fresh_evidence, selected_keys)
+    capped_evidence = _group_probe_terms(retained)
+    telemetry["fresh_evidence_truncated"] = len(fresh_evidence) - len(retained)
+    telemetry["fresh_evidence_grouped"] = len(retained) - len(capped_evidence)
 
-    target_platforms = _allocation_target_platforms(allocation_targets)
+    target_platforms = _allocation_target_platforms(targets)
     capped_guides = _filter_platform_guides(platform_guides, target_platforms)
     telemetry["platform_guides_dropped"] = max(
         0,
         _platform_guides_count(platform_guides) - _platform_guides_count(capped_guides),
     )
-    return capped_guides, selected, capped_axes, capped_evidence, telemetry
+    return capped_guides, selected, capped_axes, capped_evidence, targets, telemetry
 
 
 def _loads_json_object(content: str) -> dict[str, object] | None:
@@ -664,24 +721,72 @@ def _extract_object_array_prefix(content: str, key: str) -> tuple[list[dict[str,
     return result, dropped
 
 
+# The planner's output schema plus the older community_vocab alias.
+_AXIS_KINDS = frozenset(
+    {
+        "subgenre",
+        "creator_lens",
+        "method",
+        "artifact",
+        "community_language",
+        "community_vocab",
+        "debate",
+        "other",
+    }
+)
+_RECENCY_VALUES = frozenset({"low", "medium", "high"})
+_AXIS_PLACEHOLDERS = frozenset(
+    {
+        "string",
+        "short searchable concept",
+        "optional style marker",
+        "existing axis_id or exact axis_label",
+        "url or evidence id",
+    }
+)
+
+
+def _axis_reply_text(value: object) -> str:
+    """Ignore literal format hints and avoid stringifying nested model output."""
+    text = _as_text(value)
+    return "" if text in _AXIS_PLACEHOLDERS else text
+
+
+def _axis_reply_choice(
+    row: Mapping[str, object], field: str, choices: frozenset[str], default: str
+) -> str:
+    value = _as_text(row.get(field)).casefold()
+    if value in choices:
+        return value
+    if field in row:
+        logger.warning("Invalid inspiration %s, using %s", field, default)
+    return default
+
+
 def _axis_rows_from_payload(raw_axes: Sequence[object]) -> list[AxisRow]:
     axes: list[AxisRow] = []
     for raw_axis in raw_axes:
         if not isinstance(raw_axis, Mapping):
             continue
-        interest = _as_text(raw_axis.get("interest")) or _as_text(raw_axis.get("interest_label"))
-        axis_label = _as_text(raw_axis.get("axis_label"))
+        interest = _axis_reply_text(raw_axis.get("interest")) or _axis_reply_text(
+            raw_axis.get("interest_label")
+        )
+        axis_label = _axis_reply_text(raw_axis.get("axis_label"))
         if not interest or not axis_label:
             continue
         axes.append(
             AxisRow(
                 interest_label=interest,
                 axis_label=axis_label,
-                axis_kind=_as_text(raw_axis.get("axis_kind")) or "other",
+                axis_kind=_axis_reply_choice(raw_axis, "axis_kind", _AXIS_KINDS, "other"),
                 source="llm_axis_keyword",
-                axis_id=_as_text(raw_axis.get("axis_id")),
-                example_terms=tuple(_as_str_list(raw_axis.get("example_terms"))),
-                evidence_refs=tuple(_as_str_list(raw_axis.get("evidence_refs"))),
+                axis_id=_axis_reply_text(raw_axis.get("axis_id")),
+                example_terms=tuple(
+                    v for v in _as_str_list(raw_axis.get("example_terms")) if _axis_reply_text(v)
+                ),
+                evidence_refs=tuple(
+                    v for v in _as_str_list(raw_axis.get("evidence_refs")) if _axis_reply_text(v)
+                ),
                 time_sensitive=_as_bool(raw_axis.get("time_sensitive")),
             )
         )
@@ -695,12 +800,12 @@ def _materialize_candidates_from_payload(
     for raw_keyword in raw_keywords:
         if not isinstance(raw_keyword, Mapping):
             continue
-        interest = _as_text(raw_keyword.get("interest"))
-        axis_label = _as_text(raw_keyword.get("axis_id_or_label")) or _as_text(
+        interest = _axis_reply_text(raw_keyword.get("interest"))
+        axis_label = _axis_reply_text(raw_keyword.get("axis_id_or_label")) or _axis_reply_text(
             raw_keyword.get("axis_label")
         )
         platform = _as_text(raw_keyword.get("platform"))
-        core_concept = _as_text(raw_keyword.get("core_concept"))
+        core_concept = _axis_reply_text(raw_keyword.get("core_concept"))
         if not interest or not axis_label or not platform or not core_concept:
             continue
         candidates.append(
@@ -709,8 +814,10 @@ def _materialize_candidates_from_payload(
                 axis_label=axis_label,
                 platform=platform,
                 core_concept=core_concept,
-                decoration=_as_text(raw_keyword.get("decoration")),
-                recency_sensitivity=_as_text(raw_keyword.get("recency_sensitivity")) or "low",
+                decoration=_axis_reply_text(raw_keyword.get("decoration")),
+                recency_sensitivity=_axis_reply_choice(
+                    raw_keyword, "recency_sensitivity", _RECENCY_VALUES, "low"
+                ),
                 origin="llm_axis_keyword",
             )
         )

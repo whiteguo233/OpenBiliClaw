@@ -144,6 +144,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | 功能 | 状态 | 说明 |
 |---|---|---|
 | 按缺口补词 | 已实现 | 统一规划保留各平台的历史搜索词和完整画像字段，按近期词族过滤后再应用平台缺口。扩展搜索与直接搜索共用同一结构化解析。 |
+| 灵感素材分配 | 已实现 | 4 个兴趣轮流使用 24 个名额，每个仍最多 8 条。完全重复的记录不占名额，同来源同次搜索的多个词共用一份元数据。无匹配平台不请求模型。 |
 | 免费模型组件安装/升级 | 已实现，SDK组件已发布 | Core固定信任根、验签后自检、版本目录原子激活，Git/Docker/桌面共用；失败保留原组件。 |
 | 抖音 partial 失败与共享冷却 | ✅ | 有有效视频也保留 failed / timeout，不能清掉退避。`produce_if_due()` 在关键词领取前读取同一 `dy_tasks` 冷却，进程重启和 `min_interval_minutes=0` 都不会消耗新关键词后才发现暂停。 |
 | 抖音正式入口热词轮换 | ✅ | `build_douyin_discovery_producer()` 每轮仍安全重建 direct/plugin client，但新 client 会读取既有 hot 任务选择记录，6 小时轮换不再仅依赖单个 transport 对象。 |
@@ -279,6 +280,8 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 ## 公开 API
 
 ### 搜索词回填
+
+`InspirationKeywordPipeline.plan_inspiration_axis_keywords()` 沿用现有参数和三元组结果。截取兴趣后同步过滤已有方向、证据、平台与分配目标，超出当前兴趣的模型新方向不参与向量合并和写库。遥测 `fresh_evidence_truncated` 计入未选记录，`fresh_evidence_grouped` 另记合并展示的记录数，`unselected_axes_dropped` 记录无关方向。检索词只接受文本，跳过结构占位符，枚举非法时回到 `other` 或 `low`。
 
 `KeywordPlanner.run_once()` 保留原有返回结构。非空数组只有包含有效字符串才算答复，明确的 `[]` 仍代表本轮弃权。全空、遗漏平台或格式无效的批次不会复用到下一轮。本轮能使用的结果照常处理，缺失平台仍有本地兴趣名称兜底。对常规词按近期词族去重后，单平台最多插入本轮展示给模型的 `need` 个新词，原有库存复用策略不变。
 

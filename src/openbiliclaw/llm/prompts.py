@@ -3039,10 +3039,9 @@ Rules:
    fresh_evidence (a proper noun, title, named controversy, or concrete mechanic). Do NOT restate
    the interest or the axis_label as the core_concept. Example: when interest is "游戏资讯与推荐",
    a core_concept like "新游推荐" or "游戏资讯" that just echoes the topic name is UNACCEPTABLE;
-   anchor on something concrete instead, e.g. "士官长 登陆PS5" or "腾讯网易 新游发布". Only when a
-   slot's fresh_evidence truly has no specific anchor may you fall back to a topic-level
-   core_concept — treat that as the exception, and never invent proper nouns that are not in the
-   evidence.
+   anchor on something concrete instead, e.g. "士官长 登陆PS5". If fresh_evidence is thin, fall back
+   to a concrete example from an existing axis of that interest. Otherwise omit the keyword.
+   Examples in these rules are not evidence. Do not copy their names without matching evidence.
 7. When the user message includes an explore_request block, this is a cross-domain exploration
    round: every core_concept MUST anchor on a specific entity/event/work/person/mechanism from a
    DIFFERENT domain than the user's usual interests — something currently uncovered but plausibly
@@ -3082,7 +3081,7 @@ def build_inspiration_axis_keyword_prompt(
     ``_INSPIRATION_AXIS_KEYWORD_SYSTEM_PROMPT`` constant (100% static). All
     per-call data lives in ``user_prompt`` blocks ordered most-stable
     (profile_digest) → most-variable (allocation_targets), serialized with
-    ``ensure_ascii=False, indent=2, sort_keys=True``.
+    the same compact, deterministic JSON as the merged keyword planner.
 
     ``explore_request`` is an optional per-call block (Phase 2.3, E2): when
     provided it flags a cross-domain exploration round and carries
@@ -3093,29 +3092,29 @@ def build_inspiration_axis_keyword_prompt(
 
     user_blocks = [
         "<profile_digest>",
-        json.dumps(profile_digest, ensure_ascii=False, indent=2, sort_keys=True),
+        _query_json(profile_digest),
         "</profile_digest>",
         "<platform_guides>",
-        json.dumps(platform_guides, ensure_ascii=False, indent=2, sort_keys=True),
+        _query_json(platform_guides),
         "</platform_guides>",
         "<selected_interests>",
-        json.dumps(selected_interests, ensure_ascii=False, indent=2, sort_keys=True),
+        _query_json(selected_interests),
         "</selected_interests>",
         "<existing_axes>",
-        json.dumps(existing_axes, ensure_ascii=False, indent=2, sort_keys=True),
+        _query_json(existing_axes),
         "</existing_axes>",
         "<fresh_evidence>",
-        json.dumps(fresh_evidence, ensure_ascii=False, indent=2, sort_keys=True),
+        _query_json(fresh_evidence),
         "</fresh_evidence>",
         "<allocation_targets>",
-        json.dumps(allocation_targets, ensure_ascii=False, indent=2, sort_keys=True),
+        _query_json(allocation_targets),
         "</allocation_targets>",
     ]
     if explore_request is not None:
         user_blocks.extend(
             [
                 "<explore_request>",
-                json.dumps(explore_request, ensure_ascii=False, indent=2, sort_keys=True),
+                _query_json(explore_request),
                 "</explore_request>",
             ]
         )

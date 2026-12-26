@@ -426,6 +426,150 @@ def _pending(
     return [str(r["keyword"]) for r in rows]
 
 
+async def test_inspiration_distributes_evidence_and_scope_across_four_interests(
+    db: Database,
+) -> None:
+    labels = ["镜头", "构图", "布光", "色彩"]
+    llm = _RawLLM(
+        json.dumps(
+            {
+                "axes": [
+                    {"interest": "色彩", "axis_label": "白平衡"},
+                    {"interest": "过期领域", "axis_label": "不能写回"},
+                ],
+                "keywords": [],
+            }
+        )
+    )
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    evidence = [
+        {"interest": label, "url": f"https://example.test/{i}", "title": f"{label} {i}"}
+        for label in [*labels, "过期领域"]
+        for i in range(8)
+    ]
+    axes, _, stats = await planner.plan_inspiration_axis_keywords(
+        profile_digest="digest",
+        platform_guides={_BILI: {}, _XHS: {"avoid": ["过期领域"]}},
+        selected_interests=[{"label": label} for label in [*labels, "过期领域"]],
+        existing_axes=[{"interest": "过期领域", "axis_label": "旧轴"}],
+        fresh_evidence=evidence,
+        allocation_targets={
+            **{label: {"platforms": [_BILI]} for label in labels},
+            "过期领域": {"platforms": [_XHS]},
+        },
+    )
+    user = llm.calls[0]["user"]
+    assert "过期领域" not in user and _XHS not in user
+    rows = json.loads(user.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0])
+    assert len(rows) == 24
+    for label in labels:
+        assert [r["title"] for r in rows if r["interest"] == label] == [
+            f"{label} {i}" for i in range(6)
+        ]
+    assert stats["fresh_evidence_truncated"] == 16
+    assert [axis.axis_label for axis in axes] == ["白平衡"]
+
+
+async def test_inspiration_merges_only_same_probe_terms_and_keeps_input_immutable(
+    db: Database,
+) -> None:
+    llm = _RawLLM('{"axes": [], "keywords": []}')
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    article = {
+        "interest": "镜头",
+        "title": "同一座桥",
+        "url": "https://example.test/photo",
+        "source": "local_cache",
+        "probe_query": "城市摄影",
+        "lens_family": "method",
+    }
+    evidence = [
+        dict(article, source_terms=["长焦", "特写"]),
+        dict(article, source_terms=["特写", "移轴"]),
+        dict(article, source_terms=["长焦", "特写"]),
+        dict(article, source_terms=["移轴"], probe_query="建筑摄影"),
+        dict(article, source_terms=["移轴"], interest="布光"),
+    ]
+    original = json.dumps(evidence)
+    await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}, {"label": "布光"}],
+        existing_axes=[],
+        fresh_evidence=evidence,
+        allocation_targets={label: {"platforms": [_BILI]} for label in ("镜头", "布光")},
+    )
+    user = llm.calls[0]["user"]
+    rows = json.loads(user.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0])
+    assert rows == [dict(article, source_terms=["长焦", "特写", "移轴"]), *evidence[3:]]
+    assert json.dumps(evidence) == original
+
+
+async def test_inspiration_skips_llm_without_an_eligible_platform(db: Database) -> None:
+    llm = _RawLLM("{}")
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    axes, candidates, telemetry = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=[],
+        allocation_targets={"过期领域": {"platforms": [_BILI]}},
+    )
+    assert (axes, candidates, llm.calls) == ([], [], [])
+    assert telemetry["llm_call_failed"] is False
+
+
+async def test_inspiration_uses_only_text_terms_and_valid_enums(db: Database) -> None:
+    keyword = {"interest": "镜头", "platform": _BILI, "axis_id_or_label": "构图"}
+    payload = {
+        "axes": [
+            {"interest": "镜头", "axis_label": ["错误"]},
+            {
+                "interest": "镜头",
+                "axis_label": "构图",
+                "axis_kind": "unsupported",
+                "example_terms": [None, "长焦", {"term": "错误"}],
+                "evidence_refs": [True, "https://example.test/photo", ["错误"]],
+            },
+        ],
+        "keywords": [
+            dict(keyword, core_concept=["错误"]),
+            dict(keyword, core_concept="string"),
+            dict(
+                keyword,
+                core_concept="建筑移轴",
+                decoration={"invalid": True},
+                recency_sensitivity="unknown",
+            ),
+        ],
+    }
+    llm = _RawLLM(json.dumps(payload))
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    axes, candidates, _ = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=[],
+        allocation_targets={"镜头": {"platforms": [_BILI]}},
+    )
+    assert len(axes) == 1 and axes[0].axis_kind == "other"
+    assert axes[0].example_terms == ("长焦",)
+    assert axes[0].evidence_refs == ("https://example.test/photo",)
+    assert [item.core_concept for item in candidates] == ["建筑移轴"]
+    assert candidates[0].recency_sensitivity == "low"
+    assert candidates[0].decoration == ""
+
+
 async def test_plan_inspiration_axis_keywords_parses_valid_payload_once(db: Database) -> None:
     payload = {
         "axes": [

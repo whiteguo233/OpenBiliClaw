@@ -332,6 +332,7 @@ V2EX / GitHub / Bangumi / Weibo → per-branch pending_eval before slower siblin
 manual `discover --source douyin` → same Douyin producer as daemon
                                  → unified keyword lifecycle → plugin search/hot/feed
                                     profile + platform history → query targets → validated terms
+                                    selected interests → balanced evidence → scoped axes
                                  → discovery_candidates(pending_eval)
 source-scoped cache backfill → strategy source_platform set → SQL filter before balance/LIMIT
                              → only that platform can supplement an underfilled run
@@ -512,6 +513,7 @@ Web durable turn 只在成功 completion CAS 后交接认知与成功事件；�
 
 ### Content Discovery (`discovery/`)
 - 搜索和探索把实际需求数量与画像分开发送。多平台常规补词保留各平台历史，验证字符串并过滤近期同类词后按缺口写入。解析失败不占用后续缓存，扩展搜索共享 B 站搜索解析器。
+- 灵感搜索的 24 个证据名额按兴趣轮流分配。只有同一兴趣、同次搜索且来源元数据一致的材料才合并提取词。模型新建的检索方向在写入和向量化前再次核对所属兴趣。
 - 多策略内容发现覆盖十四平台与 Web：B 站四策略、小红书、抖音、YouTube、TikTok、X、GitHub、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、Instagram 与 Web。`runtime.source_policy` 以默认 `5:1:1:1:1:1:1:1:1:1:1:1:1:1:1` 比例补池，关闭来源不占 quota，Web 没有 enabled recipe 时也不占 quota；GitHub 的 `search/ranked/latest` 只读取公开 repository，分支预算在 canonical 去重和最终保留后扣减。统一 `KeywordPlanner` 只生产并管理关键词生命周期，实际抓取、去重与候选入池仍由来源 producer 负责。
 Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公共 URL；允许复用已有登录会话被动读取页面自然返回的公开 MediaGrid，不构造搜索请求或主动写 Recent Searches，结果单独标记 authenticated-topic 证据。
 - 统一关键词水位在 due 计算前经过 digest-grace 整理：`KeywordPlanner → Database.reconcile_pending_keyword_digests()` 在短事务中保留当前 digest 和宽限内安全的旧 `regular/pending`（原 digest/生成溯源不变），过龄、避雷、重复或超 cap 才过期；随后 `count_pending_keywords_all_digests()` 决定是否仍需 LLM 生成，retained pending 同时进入 history。整理失败或 DAO 不可用会退回 `expire_pending_by_digest()` + exact-digest count；grace=0 是显式旧行为。`claimed/executing/terminal` 与 explore 通道不经过这条迁移。

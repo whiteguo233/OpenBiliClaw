@@ -169,6 +169,7 @@ class InspirationKeywordPipeline:
             capped_interests,
             capped_axes,
             capped_evidence,
+            capped_targets,
             cap_telemetry,
         ) = _cap_inspiration_axis_keyword_inputs(
             platform_guides=platform_guides,
@@ -183,19 +184,21 @@ class InspirationKeywordPipeline:
             "parse_salvaged": False,
             "parse_dropped_count": 0,
         }
+        target_platforms = _allocation_target_platforms(capped_targets)
+        if not target_platforms:
+            return [], [], telemetry
         messages = build_inspiration_axis_keyword_prompt(
             profile_digest=profile_digest,
             platform_guides=capped_guides,
             selected_interests=capped_interests,
             existing_axes=capped_axes,
             fresh_evidence=capped_evidence,
-            allocation_targets=allocation_targets,
+            allocation_targets=capped_targets,
             explore_request=explore_request,
         )
         # F2: scale max_tokens with the slot count so high-platform runs (longer
         # core_concepts) don't clip the output. slots use the pre-cap counts the
         # formula names; the value is recorded on telemetry.
-        target_platforms = _allocation_target_platforms(allocation_targets)
         slots = len(list(selected_interests)) * len(target_platforms)
         requested_max_tokens = self._axis_keyword_max_tokens(slots)
         telemetry["max_tokens_requested"] = requested_max_tokens
@@ -233,9 +236,17 @@ class InspirationKeywordPipeline:
         axes, candidates, parse_telemetry = _parse_inspiration_axis_keyword_payload(
             str(getattr(response, "content", "") or ""),
             selected_interests=capped_interests,
-            platforms=list(_allocation_target_platforms(allocation_targets)),
+            platforms=sorted(target_platforms),
         )
         telemetry.update(parse_telemetry)
+        # The candidate drift gate runs later. Apply the same scope to
+        # axes here, before materialization, embedding or persistent upsert.
+        selected_keys = {self._match_text(row["label"]) for row in capped_interests}
+        scoped_axes = [
+            axis for axis in axes if self._match_text(axis.interest_label) in selected_keys
+        ]
+        telemetry["unselected_axes_dropped"] = len(axes) - len(scoped_axes)
+        axes = scoped_axes
         if not axes and not candidates:
             telemetry["llm_call_failed"] = True
         return axes, candidates, telemetry
