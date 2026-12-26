@@ -8,6 +8,8 @@
 
 - **待发布：OpenAI-compatible 实例可不填 API Key**：`provider_type = "openai_compatible"` 指向不鉴权的自建服务（vLLM / LM Studio / llama.cpp server 等）时，配置校验不再以「缺少 API Key」阻止保存，注册表也不再静默丢弃该实例，而是像 embedding 路径一样发送占位 Key；`base_url` 仍为必填。扩展弹窗、桌面 Web 与首次设置页同步放开该校验。
 
+- 外部客户端可以通过 `GET /api/recommendations/preview` 按平台预览少量候选，轮询不会触发首屏补货。
+
 - **待发布：日常账号同步历史关注分流**：`PreferenceAnalyzer.analyze_events()`（含 `SoulEngine.analyze_events()` 回退路径）按原始行为时间与导入来源将历史关注及库存快照分流为零权重归档背景（90 天窗口 + 10 分钟时钟偏移容忍），不衰减已有兴趣、不改写实时风格与平台占比；近期关注（含首同步近期关注提示词语义）、实时无日期关注与 X 增量点赞/书签等活跃信号仍正常激活兴趣，重复同步不重复追加。见 [#381](https://github.com/whiteguo233/OpenBiliClaw/issues/381)。
 
 - **长期兴趣轮换实验（#387）**。有完整历史时优先轮换等待最久的主题，保留旧窗口模式。支持撤销后重新确认、冷却和固定前缀。旧版画像按原格式只读，历史确认不会自动转成当前授权。见[兼容性验证](modules/soul.md#旧版画像兼容性)。

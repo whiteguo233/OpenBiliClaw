@@ -10667,6 +10667,8 @@ def create_app(
 
     async def _load_recommendations(
         disliked_topics: list[str] | None = None,
+        *,
+        allow_top_up: bool = True,
     ) -> tuple[RecommendationListResponse, float]:
         nonlocal first_page_topup_attempted_at
 
@@ -10723,7 +10725,8 @@ def create_app(
         # cover it — skip it during an active init so a read can't serve from /
         # mark a half-built pool. The post-init refresh tick serves normally.
         if (
-            len(rows) < _FIRST_PAGE_TOPUP_FLOOR
+            allow_top_up
+            and len(rows) < _FIRST_PAGE_TOPUP_FLOOR
             and not _init_active_now()
             and ctx.recommendation_engine is not None
             and ctx.soul_engine is not None
@@ -10800,6 +10803,32 @@ def create_app(
                 for row in rows
             ]
         ), snapshot_expires_at
+
+    @app.get("/api/recommendations/preview", response_model=RecommendationListResponse)
+    async def preview_recommendations(
+        limit: int = Query(10, ge=1, le=20),
+        source_platform: str = Query("", max_length=64),
+        stream_ref: str = Query("default", min_length=1, max_length=128),
+    ) -> RecommendationListResponse:
+        """Read existing recommendations without generating or marking a new batch."""
+        if ctx.director_runtime is not None and ctx.director_runtime.enabled:
+            from openbiliclaw.api.director import restore_screen
+
+            snapshot = await restore_screen(ctx, stream_ref)
+        else:
+            # Populating the ordinary cache here would suppress the next interactive top-up.
+            topics, digest = _effective_recommendation_dislikes()
+            snapshot, _ = await _load_recommendations(topics, allow_top_up=False)
+            latest, current = _effective_recommendation_dislikes()
+            if current != digest:
+                snapshot, _ = await _load_recommendations(latest, allow_top_up=False)
+        platform = source_platform.strip().lower()
+        items = [
+            item
+            for item in snapshot.items
+            if not platform or item.source_platform == platform
+        ]
+        return snapshot.model_copy(update={"items": items[:limit]})
 
     @app.get("/api/recommendations", response_model=RecommendationListResponse)
     async def recommendations(
