@@ -4821,6 +4821,14 @@ class TestDatabase:
             assert db.count_pool_candidates() == 0
             assert db.get_pool_candidates(limit=10) == []
 
+            # Reject a model result serialized into either user-facing field.
+            nested = '{"items":[{"expression":"' + "长文案" * 220 + '"}]}'
+            db.update_pool_copy("BVPENDING", expression=nested, topic_label="主题")
+            assert db.count_pool_candidates() == 0
+            db.update_pool_copy(
+                "BVPENDING", expression="生成好了", topic_label="{'topic_label': '错'}"
+            )
+            assert db.count_pool_candidates() == 0
             db.update_pool_copy("BVPENDING", expression="生成好了", topic_label="主题")
 
             assert db.count_pool_candidates() == 1

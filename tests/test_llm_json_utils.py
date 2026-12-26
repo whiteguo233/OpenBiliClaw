@@ -3,8 +3,19 @@
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
     extract_llm_json_object,
+    is_serialized_llm_payload,
     parse_llm_json_tolerant,
 )
+
+
+def test_serialized_copy_check_requires_a_complete_model_answer() -> None:
+    assert is_serialized_llm_payload("  [{'expression':'一整批'}] ")
+    assert is_serialized_llm_payload('```json\n{"items":[{"topic_label":"标签"}]}\n```')
+    assert is_serialized_llm_payload('{"data":{"results":[{"reason":"评分理由"}]}}')
+    assert is_serialized_llm_payload('{"result":{"expression":"文案","topic_label":"照片"}}')
+    assert not is_serialized_llm_payload('[{"focus":"手动"}]')
+    assert not is_serialized_llm_payload('{"expression":"x"} 是一个 JSON 例子')
+    assert not is_serialized_llm_payload("[入门] 如何使用相机的对焦功能")
 
 
 def test_parse_llm_json_tolerant_salvages_truncated_object() -> None:

@@ -18,6 +18,7 @@ consistent across analyzers and a single fix improves them all at once.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import math
@@ -57,6 +58,9 @@ _DEFAULT_LIST_WRAPPER_KEYS = (
     "array",
 )
 _DEFAULT_OBJECT_WRAPPER_KEYS = ("result", "item", "data", "output")
+_LLM_PAYLOAD_MARKERS = ("expression", "topic_label", "reason", "topic_group")
+# Preserve the legacy database guard's limit on Python literal parsing.
+_LITERAL_PROBE_MAX_CHARS = 512
 
 
 def strip_json_fences(text: str) -> str:
@@ -71,6 +75,38 @@ def strip_json_fences(text: str) -> str:
         if s[:4].lower() == "json":
             s = s[4:].lstrip()
     return s
+
+
+def is_serialized_llm_payload(value: str) -> bool:
+    """Recognize whole model answers accidentally stored as a single display field.
+
+    Check the entire JSON value. Truncating it before parsing can turn a
+    valid batch into an unrecognizable prefix. Do not salvage fragments here:
+    a code example followed by an explanation is legitimate card copy.
+    """
+    probe = strip_json_fences(value)
+    if not probe.startswith(("{", "[")):
+        return False
+    try:
+        parsed = json.loads(probe)
+    except (ValueError, RecursionError):
+        if len(probe) > _LITERAL_PROBE_MAX_CHARS:
+            return False
+        try:
+            parsed = ast.literal_eval(probe)
+        except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
+            return False
+
+    candidates = _iter_list_candidates(
+        parsed,
+        wrapper_keys=(*_DEFAULT_LIST_WRAPPER_KEYS, "expressions", "result", "item"),
+        allow_singleton=True,
+    )
+    return any(
+        isinstance(item, dict) and any(marker in item for marker in _LLM_PAYLOAD_MARKERS)
+        for rows in candidates
+        for item in (rows if isinstance(rows, list) else (rows,))
+    )
 
 
 def parse_llm_json_tolerant(text: str) -> JSONContainer | None:

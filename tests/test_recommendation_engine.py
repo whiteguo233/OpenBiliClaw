@@ -6844,6 +6844,27 @@ async def test_realtime_batch_falls_back_to_matching_complete_pool_pair(failure:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["precomputed", "realtime"])
+async def test_serve_does_not_display_serialized_answers_from_pool_or_model(mode: str) -> None:
+    row = _pool_row("BV1", "bilibili")
+    row["pool_expression"] = repr([{"expression": "错误文案", "topic_label": "错误主题"}])
+    row["title"] = "手动冲洗胶片"
+
+    class BrokenModel:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            bogus_label = json.dumps({"items": [{"expression": "错误文案"}]})
+            return LLMResponse(
+                content=json.dumps({"expression": "一句话", "topic_label": bogus_label})
+            )
+
+    engine = RecommendationEngine(llm=BrokenModel(), database=_LegacyCompatDB([row]))  # type: ignore[arg-type]
+    (card,) = await engine.serve(_build_profile(), limit=1, expression_mode=mode)
+    assert "手动冲洗胶片" in card.expression
+    assert "错误" not in card.expression + card.topic_label
+    assert "expression" not in card.expression + card.topic_label
+
+
+@pytest.mark.asyncio
 async def test_realtime_single_failure_uses_copy_or_neutral_title_without_invented_claims() -> None:
     class BadModel:
         async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
@@ -7404,6 +7425,70 @@ async def test_generate_expression_rejects_nested_batch_payload() -> None:
             assert "topic_label" not in value
             assert "expression" not in value
             assert not value.lstrip().startswith(("[", "{"))
+
+
+@pytest.mark.asyncio
+async def test_distinct_content_ids_cannot_share_one_sentence_when_bvid_is_missing(
+    tmp_path: Path,
+) -> None:
+    class Model:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            rows = [
+                {"content_id": key, "expression": "同一句话", "topic_label": key}
+                for key in ("100", "200")
+            ]
+            return LLMResponse(content=json.dumps({"items": rows}))
+
+    items = [
+        DiscoveredContent(bvid="", source_platform="twitter", content_id=key)
+        for key in ("100", "200")
+    ]
+    engine = RecommendationEngine(llm=Model(), database=Database(tmp_path / "test.db"))
+    assert await engine._generate_batch_expressions(items, _build_profile(), realtime=True) == {}
+
+
+@pytest.mark.asyncio
+async def test_batch_counts_only_writable_copy_and_keeps_code_examples(tmp_path: Path) -> None:
+    code = '{"aperture":"f/4"}'
+
+    class Model:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "items": [
+                            {"bvid": "A", "expression": code, "topic_label": "光圈"},
+                            {
+                                "bvid": "B",
+                                "expression": repr([{"expression": "错误"}]),
+                                "topic_label": "B",
+                            },
+                            {
+                                "bvid": "C",
+                                "expression": "胶片",
+                                "topic_label": '{"topic_label":"C"}',
+                            },
+                        ]
+                    }
+                )
+            )
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [DiscoveredContent(bvid=key, title=key) for key in "ABC"]
+    _seed_pool(db, items, precomputed=False)
+    engine = RecommendationEngine(llm=Model(), database=db)
+    with pytest.raises(ExpressionBatchMalformed) as exc:
+        await engine._precompute_batch(items, _build_profile())
+    assert exc.value.completed == 1
+    assert exc.value.missing_items == tuple(items[1:])
+    assert [item.pool_expression for item in items] == [code, "", ""]
+    assert {r["bvid"]: r["pool_expression"] for r in db.get_cached_content(limit=3)} == {
+        "A": code,
+        "B": "",
+        "C": "",
+    }
+    db.close()
 
 
 def test_evo_delight_reason_uses_only_formal_user_facing_copy() -> None:

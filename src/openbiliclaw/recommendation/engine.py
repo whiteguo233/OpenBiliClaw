@@ -41,6 +41,8 @@ from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
     extract_llm_json_object,
+    is_serialized_llm_payload,
+    model_text,
     validated_text_field,
 )
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
@@ -338,12 +340,15 @@ def _expression_content_summary(
     return {key: value for key, value in fields.items() if value != "" and value is not None}
 
 
+def _copy_text(value: object) -> str:
+    """Keep displayable text while excluding nested or stringified model answers."""
+    text = model_text(value)
+    return "" if is_serialized_llm_payload(text) else text
+
+
 def _has_copy_fields(result: dict[str, Any]) -> bool:
-    """Look past empty format examples when the model echoes them before its answer."""
-    return all(
-        isinstance(value, str) and value.strip()
-        for value in (result.get("expression"), result.get("topic_label"))
-    )
+    """Look past invalid templates or nested results before the actual answer."""
+    return bool(_copy_text(result.get("expression")) and _copy_text(result.get("topic_label")))
 
 
 def _validated_expression_fields(
@@ -362,23 +367,12 @@ def _validated_expression_fields(
     """
     if not isinstance(result, dict):
         return None
-    expression = result.get("expression")
-    topic_label = result.get("topic_label")
-    if not isinstance(expression, str) or not isinstance(topic_label, str):
-        logger.warning(
-            "Discarding expression payload with non-string fields for %s "
-            "(expression=%s, topic_label=%s)",
-            content_key,
-            type(expression).__name__,
-            type(topic_label).__name__,
-        )
-        return None
-    expression = expression.strip()
-    topic_label = topic_label.strip()
+    expression = _copy_text(result.get("expression"))
+    topic_label = _copy_text(result.get("topic_label"))
     if not expression or not topic_label:
         logger.warning(
-            "Discarding blank expression payload for %s "
-            "(expression_empty=%s, topic_label_empty=%s)",
+            "Discarding invalid expression payload for %s "
+            "(expression_invalid=%s, topic_label_invalid=%s)",
             content_key,
             not expression,
             not topic_label,
@@ -1170,8 +1164,8 @@ class RecommendationEngine:
                 presented=False,
             )
             if expression_mode == "precomputed":
-                rec.expression = item.pool_expression.strip()
-                rec.topic_label = item.pool_topic_label.strip()
+                rec.expression = _copy_text(item.pool_expression)
+                rec.topic_label = _copy_text(item.pool_topic_label)
                 # v0.3.57+: pool gate (get_pool_candidates SQL) now requires
                 # pool_expression / pool_topic_label non-empty before a row
                 # is considered in-pool, so this fallback path should never
@@ -1179,7 +1173,7 @@ class RecommendationEngine:
                 # and log loudly when it does — the warning is the canary.
                 if not rec.expression:
                     logger.warning(
-                        "Pool gate leak: bvid=%s pool_expression empty at "
+                        "Pool gate leak: bvid=%s pool_expression unusable at "
                         "serve time (expected to be filtered out by "
                         "get_pool_candidates SQL). Falling back to template.",
                         item.bvid,
@@ -4172,11 +4166,11 @@ class RecommendationEngine:
 
     @staticmethod
     def _evo_delight_reason(item: DiscoveredContent) -> str:
-        return (item.pool_expression or "").strip()
+        return _copy_text(item.pool_expression)
 
     @staticmethod
     def _evo_delight_hook(item: DiscoveredContent) -> str:
-        return (item.pool_topic_label or "").strip()
+        return _copy_text(item.pool_topic_label)
 
     async def _precompute_batch(
         self,
@@ -4312,12 +4306,10 @@ class RecommendationEngine:
                 continue
             gathered[i] = validated
 
-        bvids_by_expression: dict[str, set[str]] = defaultdict(set)
-        for i, (expression, _) in gathered.items():
-            bvids_by_expression[expression].add(batch[i].bvid)
-        duplicated = {
-            expression for expression, bvids in bvids_by_expression.items() if len(bvids) > 1
-        }
+        # Rows already have unique input positions. Two non-Bilibili cards
+        # can share an empty bvid while carrying distinct content IDs.
+        counts = Counter(expression for expression, _ in gathered.values())
+        duplicated = {expression for expression, count in counts.items() if count > 1}
         if duplicated:
             logger.warning(
                 "Batch expression produced %d expression(s) shared across "
@@ -4682,8 +4674,8 @@ class RecommendationEngine:
     @classmethod
     def _existing_or_neutral_copy(cls, content: DiscoveredContent) -> tuple[str, str]:
         """Use an intact pair or stick to source metadata, never evaluator diagnostics."""
-        expression = content.pool_expression.strip()
-        label = content.pool_topic_label.strip()
+        expression = _copy_text(content.pool_expression)
+        label = _copy_text(content.pool_topic_label)
         if expression and label:
             return expression, label
         return cls._fallback_expression(content), cls._fallback_topic_label(content)

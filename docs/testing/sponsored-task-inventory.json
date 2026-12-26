@@ -463,7 +463,7 @@
   },
   {
     "file": "src/openbiliclaw/recommendation/engine.py",
-    "function": "_precompute_batch",
+    "function": "_generate_batch_expressions",
     "call": "complete_structured",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"

@@ -5,13 +5,12 @@ content cache, and recommendation history.
 """
 
 # [INPUT]: SQLite 数据库、规范化事件与推荐/来源持久化请求
-# [OUTPUT]: Database facade、事件写入与查询/迁移；惊喜与普通库存共享精确 Top-K 占位
+# [OUTPUT]: 事件读写与迁移、推荐文案与标签写入校验、惊喜与普通库存共享精确 Top-K 占位
 # [POS]: 所有 durable 事件字段的最终存储边界，负责兼容迁移而不推断未知来源
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import hashlib
 import json
@@ -71,6 +70,7 @@ from openbiliclaw.discovery.temporal import (
     parse_temporal_evaluation,
     schedule_temporal_evaluation,
 )
+from openbiliclaw.llm.json_utils import is_serialized_llm_payload
 from openbiliclaw.local_day import local_day_window
 from openbiliclaw.published_time import normalize_published_time
 from openbiliclaw.saved_sync.identity import (
@@ -191,11 +191,6 @@ class EventInsertResult:
         return not self.inserted
 
 
-# Cap the probe so a long legitimate blurb never costs a full parse. Real
-# copy is a sentence or two; a serialized batch payload is far longer than
-# this, but the prefix alone is enough to identify one.
-_LLM_PAYLOAD_PROBE_MAX_CHARS = 512
-_LLM_PAYLOAD_MARKERS = ("expression", "topic_label", "reason", "topic_group")
 _CARD_SETTLEMENT_REF_MAX_CHARS = 1024
 _CARD_SETTLEMENT_EFFECT_NAMES = frozenset({"event"})
 _CARD_SETTLEMENT_EFFECT_KEY_RE = re.compile(r"\Adialogue:[0-9a-f]{64}:[a-z_]+\Z")
@@ -246,29 +241,6 @@ def _validated_profile_ledger_effect_key(effect_key: object) -> str:
     if normalized and not _PROFILE_LEDGER_EFFECT_KEY_RE.fullmatch(normalized):
         raise ValueError("Profile ledger effect key is invalid")
     return normalized
-
-
-def _looks_like_serialized_llm_payload(value: str) -> bool:
-    """True when ``value`` is a serialized dict/list of LLM result fields.
-
-    Prefix matching alone both over- and under-fires: legitimate copy may open
-    with a code snippet, while a poisoned value may carry leading whitespace or
-    use JSON rather than Python repr. Parse instead, and only reject when the
-    result is a container carrying the fields the pipeline emits.
-    """
-    probe = value.strip()[:_LLM_PAYLOAD_PROBE_MAX_CHARS]
-    if not probe.startswith(("{", "[")):
-        return False
-    for parse in (json.loads, ast.literal_eval):
-        try:
-            parsed = parse(probe)
-        except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
-            continue
-        items = parsed if isinstance(parsed, list) else [parsed]
-        for item in items:
-            if isinstance(item, dict) and any(marker in item for marker in _LLM_PAYLOAD_MARKERS):
-                return True
-    return False
 
 
 @dataclass(frozen=True)
@@ -12628,7 +12600,7 @@ class Database:
         topic_label: str,
     ) -> None:
         """Persist precomputed popup copy for one pooled candidate."""
-        if _looks_like_serialized_llm_payload(expression):
+        if is_serialized_llm_payload(expression) or is_serialized_llm_payload(topic_label):
             # Sink defense only — the upstream validators are what actually
             # keep repr'd payloads out. This exists so a future parsing
             # regression cannot silently reach users as card copy again.

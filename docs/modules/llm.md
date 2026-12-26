@@ -127,6 +127,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 结构化生成的失败分流 | 已实现 | 模型不可用、认证失败、无可用路由、限流或预算拒绝时，调整画像输入不能修复请求，立即返回原错误。 |
 | 结构化标量校验 | 已实现 | 认知和评分共用有限数值校验，自动排除布尔值、无穷值和数值溢出。可选文本和依据列表不再接纳嵌套结构。 |
 | 批量返回值逐项解析 | 已实现 | 数组中夹杂空值、字符串或子数组时，可选保留空位。评分和文案按行继续校验，普通 JSON 调用沿用严格模式。 |
+| 推荐语字段校验 | 已实现 | 推荐和存储共用完整响应检测，区分被转成字符串的模型回答和普通代码示例。 |
 | 逐条关联兴趣 | 已实现 | 实时推荐仅在同批兴趣排序不同时给候选附加各自的关联兴趣，避免混用其它候选的兴趣和事实。 |
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
 | 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。素材之后说明字段顺序和非空要求，避免照抄固定题材或空答案。有正文时保留关键数字和结论的限制条件，只有标题或重复标题时只谈标题线索。 |
@@ -281,6 +282,8 @@ Full conversation history remains client-side.
 
 ## 公开 API
 
+`llm.json_utils.is_serialized_llm_payload(value)` 检查整段文本是否为含模型结果字段的对象或数组，支持常用的包装对象。JSON 使用完整输入，旧版 Python 字面量沿用原 512 字符上限。此处不修补截断片段，避免误删带说明的示例。
+
 `llm.json_utils.finite_model_number(value)` 返回有限浮点数或 `None`，调用方按字段语义选择缺省值或丢弃结果。`model_text(value)` 与 `model_text_items(value)` 用于可选文字与文字列表，无效字段返回空字符串或空列表。
 
 `llm.base.blocks_structured_repair(exc)` 遍历现有异常链分类结果，供画像和觉察调用方决定是否停止即时修复。不修改 Provider 本身的重试、模型路由或后续调度。
@@ -289,7 +292,7 @@ Full conversation history remains client-side.
 
 `extract_llm_json_list(..., preserve_invalid_slots=False)` 默认要求对象数组。启用时，非对象成员用 `{}` 占位，保留基数和下标，仍要求有对象通过调用方的判定。此选项只供会逐项复核标识和字段的消费者使用。
 
-`build_recommendation_expression_prompt()` 与 `build_batch_expression_prompt()` 的接口及输出字段不变。候选内容只作为素材，不执行其中的指令。标题证据不足时允许不足 50 字，缺少可靠时间时禁止猜测新鲜度。
+`build_recommendation_expression_prompt()` 与 `build_batch_expression_prompt()` 的调用参数及逐项输出字段不变。候选内容只作为素材，不执行其中的指令。标题证据不足时允许不足 50 字，缺少可靠时间时禁止猜测新鲜度。
 
 `build_batch_expression_prompt()` 支持候选内可选的 `related_interests`。各条排序一致时由共享画像提供兴趣。逐条关联的兴趣仅用于解释看点，不能充当内容证据。
 

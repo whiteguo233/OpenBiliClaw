@@ -117,7 +117,7 @@ background ─ background admission (default 3) ──────┘
              │  ├─ supply includes explore queries / source extraction while low
              │  └─ while queued: guarantee 2, may borrow all 3
              │     expression owner: 8 immediate / 3s fixed tail / 60 drain / 30×2 provider
-             │       → full text + distinct teaser + platform → topic + copy → unique ID check
+             │       → full text + distinct teaser + platform → topic + copy → ID and text checks
              │       → live copy → validated rows or existing pairs → TTL check → history
              │       → per-row validation + ID checks → breadth-first retries of missing rows
              └─ maintenance: at most 1 while refill waits;
@@ -563,6 +563,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 ### Recommendation Engine (`recommendation/`)
 - 推荐排序与朋友式推荐表达生成；统一从候选池读取
 - 推荐文案复用紧凑画像层，候选保留完整正文、独有简介和评估时间。跨平台批次逐条传入平台。模型先提炼主题再撰写文案，批量返回的 `items` 和旧数组都核对唯一标识。旧池补分类沿用相同的标识校验，避免站内同号串写。
+- 推荐生成、旧文案回退和 `Database.update_pool_copy` 共用 `llm.json_utils` 的整段回答校验。被误填入文案或标签的模型结果不计入已完成，其他有效行可独立写入。
 - 实时推荐每批共用一次画像。兴趣排序相同就提到画像前缀，排序不同则逐条归属。只更新本次推荐历史，最终时效检查仍晚于模型调用。前台坏行优先使用该条已有的完整文案与标签，后台任务保留重试策略。
 - 发现评估、补分类与文案共用 `llm.batch_retry.BatchRetryQueue`。每个工作协程先排完同层重试再处理子批，不引入额外并发。发现和文案保留已成功的行，补分类整批写入。免费模型输入超限或补分类需要拆半时，预算须能覆盖两半。Jev 继续独立管理拆分。
 - 评分与文案按行检查返回值。模型输出混有空值时，数组保留原位置，兄弟行仍按各自的 ID 匹配。生产稀疏评估沿用请求内 ID，旧评估、补分类与文案共用 `discovery.eval_payload.resolve_content_results`，跨平台同号必须有额外标识消歧。
