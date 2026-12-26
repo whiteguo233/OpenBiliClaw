@@ -308,7 +308,9 @@ def _expression_content_summary(
     item: DiscoveredContent, *, batched: bool, realtime: bool = False
 ) -> dict[str, object]:
     """Keep each fact once, including full text and the original evaluation clock."""
-    description = item.description or ""
+    # Some sources populate an absent description with the entire title.
+    # Compare before the background length cap so a long title also matches.
+    description = "" if item.description == item.title else (item.description or "")
     if batched and not realtime:
         description = description[:400]
     # Several sources derive the teaser from the post itself. Only elide

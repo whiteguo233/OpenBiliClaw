@@ -129,7 +129,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 批量返回值逐项解析 | 已实现 | 数组中夹杂空值、字符串或子数组时，可选保留空位。评分和文案按行继续校验，普通 JSON 调用沿用严格模式。 |
 | 逐条关联兴趣 | 已实现 | 实时推荐仅在同批兴趣排序不同时给候选附加各自的关联兴趣，避免混用其它候选的兴趣和事实。 |
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
-| 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。素材之后说明字段顺序和非空要求，避免照抄固定题材或空答案。有正文时保留关键数字和结论的限制条件，只有标题时只谈标题线索。 |
+| 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。素材之后说明字段顺序和非空要求，避免照抄固定题材或空答案。有正文时保留关键数字和结论的限制条件，只有标题或重复标题时只谈标题线索。 |
 | 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
 | 免费凭据与独立向量 | 已实现 | IPC授权失败写入无凭据状态供设置/消息中心读取；本地Ollama向量不经过Rust免费凭据，云端仍默认BGE-M3。 |
@@ -297,7 +297,7 @@ Full conversation history remains client-side.
 
 `build_search_queries_prompt(..., query_count=8)` 包含本轮搜索词目标。`build_explore_domains_prompt(..., max_domains=5, queries_per_domain=3)` 含方向目标、每方向上限和最多 12 个已有主题。`search_pool_prompt_hints()` 为搜索提示与缓存提供相同的非空字段。`parse_search_queries(content, limit=...)` 只提取非空字符串，去重时忽略大小写和连续空白的差异，保留首次出现的原词。多平台解析复用同一词条校验，可读常见包装对象。明确给出的空数组表示弃权，格式错误的非空数组按缺失处理。自定义来源使用请求给出的平台 ID。
 
-`build_batch_expression_prompt()` 接受 `source_platform="mixed"`，此时调用方为每条候选提供 `source_platform`。同源批次只在外层传平台。`build_recommendation_expression_prompt()` 与批量版本都支持预渲染画像层。系统消息固定，候选事实、平台和评估时间只在用户消息中出现。单条按素材有无正文或简介选择末尾的输出要求，先提炼 `topic_label` 再写 `expression`。批量要求在对象的 `items` 数组里逐条带回原 ID。
+`build_batch_expression_prompt()` 接受 `source_platform="mixed"`，此时调用方为每条候选提供 `source_platform`。同源批次只在外层传平台。`build_recommendation_expression_prompt()` 与批量版本都支持预渲染画像层。系统消息固定，候选事实、平台和评估时间只在用户消息中出现。单条按可用的正文或简介选择末尾的输出要求，空白文本或重复标题不算额外证据。先提炼 `topic_label` 再写 `expression`。批量要求在对象的 `items` 数组里逐条带回原 ID。
 
 `build_soul_profile_prompt()` 的参数不变。普通模式的历史块保留完整样本标题，按来源时间分别发送 `recent_contexts`、`older_contexts` 和 `undated_contexts`，没有可用动作时间时沿用 `contexts`。分组原文未包含相应标题时，保留分组标题供核对。仅用户原话和明确确认可支撑个人身份。见[画像证据窗口](soul.md#公开-api)。
 

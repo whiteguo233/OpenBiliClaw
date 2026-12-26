@@ -1316,6 +1316,36 @@ async def test_generate_expression_keeps_text_evidence_only_once(tmp_path: Path)
     assert item.description == item.body_text == body
 
 
+@pytest.mark.parametrize(
+    ("description", "body", "title_only"),
+    [
+        ("逆光拍摄", "", True),
+        ("逆光拍摄", "逆光拍摄", True),
+        ("逆光拍摄", "只拍了室内，不能推断户外效果。", False),
+        ("逆光拍摄并未改善", "", False),
+        ("逆光", "", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_expression_distinguishes_repeated_titles_from_evidence(
+    tmp_path: Path, description: str, body: str, title_only: bool
+) -> None:
+    llm = _DummyLLM()
+    engine = RecommendationEngine(llm=llm, database=Database(tmp_path / "test.db"))
+    item = DiscoveredContent(
+        bvid="BVrepeat", title="逆光拍摄", description=description, body_text=body
+    )
+    await engine.generate_expression(item, _build_profile())
+    user = str(llm.calls[0]["user_input"])
+    summary, tail = user.split("<content_summary>")[1].split("</content_summary>")
+    fields = json.loads(summary)
+    assert fields["title"] == item.title
+    assert fields.get("body_text", "") == body
+    assert fields.get("description") == (None if description == item.title else description)
+    assert ("只有标题线索" in tail) == title_only
+    assert item.description == description
+
+
 @pytest.mark.asyncio
 async def test_generate_expression_grounds_copy_in_evaluation_clock() -> None:
     """Realtime copy must see publication time plus the evaluation clock,
@@ -3483,9 +3513,11 @@ async def test_precompute_batch_preserves_full_body_text() -> None:
         db = Database(Path(tmpdir) / "test.db")
         db.initialize()
         body_text = "H" * 300 + "T" * 200
+        title = "长线程怎么拆" * 100
         item = DiscoveredContent(
             bvid="BV_EXPR_BODY",
-            title="长线程怎么拆",
+            title=title,
+            description=title,
             up_name="效率实验室",
             source_platform="twitter",
             content_type="thread",
@@ -3501,6 +3533,8 @@ async def test_precompute_batch_preserves_full_body_text() -> None:
         assert completed == 1
         batch = _content_batch_from_prompt(llm.user_inputs[0])
         assert batch[0]["body_text"] == body_text
+        assert batch[0]["title"] == title
+        assert "description" not in batch[0]
 
 
 @pytest.mark.asyncio

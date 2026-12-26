@@ -2335,6 +2335,10 @@ def build_recommendation_expression_prompt(
     model from inferring freshness from title years, model knowledge, or any
     other field when those values are missing.
     """
+    has_text = any(
+        isinstance(value, str) and value.strip() and value != content_summary.get("title")
+        for value in (content_summary.get("body_text"), content_summary.get("description"))
+    )
     user_blocks = [
         *_profile_prompt_blocks(profile_summary, profile_blocks),
         "<source_platform>",
@@ -2351,9 +2355,7 @@ def build_recommendation_expression_prompt(
             sort_keys=True,
         ),
         "</content_summary>",
-        _EXPRESSION_TEXT_REQUEST
-        if content_summary.get("body_text") or content_summary.get("description")
-        else _EXPRESSION_TITLE_REQUEST,
+        _EXPRESSION_TEXT_REQUEST if has_text else _EXPRESSION_TITLE_REQUEST,
     ]
     user_prompt = append_output_language("\n\n".join(user_blocks), output_language)
     return [
