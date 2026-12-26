@@ -876,7 +876,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 5.2 排行榜策略 | ✅ | 全站榜 + 非 0 分区 rid 本地洗牌轮转覆盖 + LLM 评分筛选 |
 | 5.3 相关推荐链策略 | ✅ | 事件种子 + 偏好/策略兜底种子 + 2 层相关推荐链 + LLM 评分过滤 |
 | 5.4 跨领域探索策略 | ✅ | compact 画像生成短 JSON 探索 domain + 按 covered topic 缓存 + query 搜索 + exploration bonus + prompt 级外推多样性约束 |
-| 5.5 内容评估 | ✅ | `evaluate_content()` 已被四类发现策略复用（含 SearchStrategy） |
+| 5.5 内容评估 | ✅ | 单条接口 `evaluate_content()` 只缓存完整、无重复字段的评分对象，批量调用按原来的逐行校验和补发策略处理。 |
 | 纯 Jev 完整评估 | ✅ 实验性，默认不启用 | `eval_scorer="jev"` 替换完整评估；原生 typed questions 组合 13 项 metadata，受控主题 / IP、明确未知、纯文本、无隐式 LLM。双字节预算拆批；超限和矛盾证据分别停放、不缓存。已有有界真实链路验收，中文质量仍未认证。 |
 | 独立 Jev 语义过滤 | ✅ 默认 off | 注入 `JevSemanticFilter`，使用独立 provider 与导演共享预算；窄范围稳定避雷判断、探索保留、完整校准 cohort、隐私安全审计、失败放行。校准 enforce 只在本 wave 延期，下一 claim 强制完整评估，不永久拉黑，不替代 LLM 元数据。 |
 | evaluator prefilter shadow 证据门 | ✅ | 默认仍为 `shadow`：每个未命中评分缓存的候选先生成不含标题、URL、正文或原始画像的审计决策，LLM 返回后用随机 decision id 回填原始模型分数和统一 admission 阈值结果；provider / parse 失败在产品评分路径可保守结算为 0，但审计行保持 unjoined，绝不把合成 0 伪装成 eventual LLM score。required-interest 集合与实际 embedding 输入使用同一份按权重排序的 top-256；无 embedding service 也使用固定域分隔 digest namespace 落下可连接证据，`profile_interests_missing` 与缺失/异常向量一并作为 degraded fail-open 进入 gate。审计写失败同样 fail-open。即使显式配置 `enforce`，当前批无法完整生成并持久化每条决策证据时也整批保留 LLM 路径；`scripts/evaluate_prefilter_shadow_gate.py` 只读冻结 retained cohort 并计算 §6.4 gate，从不自动切换 `enforce`。 |
@@ -1133,6 +1133,7 @@ assert 0.0 <= score <= 1.0
 
 行为说明：
 
+- `evaluate_content()` 在直接模型评估路径上只接受一个完整对象。截断的分数、同一字段重复或多条拼接的答案按失败返回 0，不发布理由或时效判断，也不写入缓存。下次仍可请求一次有效评分。
 - `discover()` 现在会并发执行多个已注册 strategy
 - `produce_candidates()` 使用同一套策略并发 / 去重逻辑，但会临时关闭支持该开关的策略内 LLM evaluation，用于 runtime 先拉原始候选再入 `discovery_candidates`
 - `cache_evaluated_results()` 暴露 `_cache_results()` 的受控入口，供 `DiscoveryCandidatePipeline` 把已经统一评估过的候选写入正式推荐池

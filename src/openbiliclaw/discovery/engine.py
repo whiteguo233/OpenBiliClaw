@@ -81,7 +81,7 @@ from openbiliclaw.llm.evaluation_wire import (
 )
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
-    parse_llm_json_tolerant,
+    parse_complete_llm_json_object,
     validated_text_field,
 )
 from openbiliclaw.llm.prompt_cache import (
@@ -2440,9 +2440,11 @@ class ContentDiscoveryEngine:
                 response = await self._concurrency.run_llm(llm_call)
             else:
                 response = await llm_call
-            payload = parse_llm_json_tolerant(str(getattr(response, "content", "")).strip())
-            if not isinstance(payload, dict):
-                raise ValueError("Expected JSON object from content evaluation")
+            # A cached score includes the decision's reason and time bounds.
+            # A prefix ending at the score cannot stand in for the whole row.
+            payload = parse_complete_llm_json_object(str(getattr(response, "content", "")))
+            if payload is None:
+                raise ValueError("Expected one complete JSON object from content evaluation")
             validated_score = self._validated_model_score(payload.get("score"))
             if validated_score is None:
                 raise ValueError("Expected finite content evaluation score in [0, 1]")

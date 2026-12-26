@@ -920,6 +920,40 @@ async def test_evaluate_content_single_passes_text_metrics_and_tags_to_prompt() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"score":0',
+        '{"score":0.97,"reason":"尚未',
+        '{"score":0.97,"topic_group":"夜景","temporal_state":"expired"',
+        '{"score":0.12,"score":0.97}',
+        '{"score":0.97}{"score":0.12}',
+    ],
+)
+async def test_single_score_does_not_cache_partial_or_ambiguous_decisions(reply: str) -> None:
+    service = FakeLLMService(reply)
+    engine = ContentDiscoveryEngine(llm_service=service)
+    profile = _build_profile()
+
+    def item() -> DiscoveredContent:
+        return DiscoveredContent(bvid="BV1UNCERTAIN", title="夜景摄影课", source_strategy="search")
+
+    original = item()
+    assert await engine.evaluate_content(original, profile) == 0.0
+    assert not engine._eval_cache
+    assert not original.topic_group and not original.relevance_reason
+
+    # A corrected reply must be requested once, then reused on the next hit.
+    service.content = '```json\n{"score":0.76,"reason":"现场示范","topic_group":"摄影"}\n```'
+    assert await engine.evaluate_content(item(), profile) == 0.76
+    cached = item()
+    assert await engine.evaluate_content(cached, profile) == 0.76
+    assert cached.relevance_reason == "现场示范"
+    assert cached.topic_group == "摄影"
+    assert len(service.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_evaluate_content_cache_invalidates_when_published_at_changes() -> None:
     llm_service = FakeLLMService(
         '{"score": 0.82, "reason": "匹配", "topic_group": "系统", "style_key": "deep_dive"}'
