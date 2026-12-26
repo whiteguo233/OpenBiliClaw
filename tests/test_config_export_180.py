@@ -240,3 +240,53 @@ def test_targeted_copy_never_activates_unselected_search_services(source: Path) 
     assert result.exit_code == 0, result.output
     exported = tomllib.loads(target.read_text(encoding="utf-8"))
     assert exported["discovery"]["inspiration_search_backends"] == ["you", "local_cache"]
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        'default_provider = "openai_compatible"\n[llm.openai_compatible]',
+        'default_provider = "ollama"\nfallback_provider = "openai_compatible"\n'
+        "[llm.openai_compatible]",
+        'default_provider = "ollama"\n'
+        '[llm.soul]\nprovider = "openai_compatible"\n[llm.openai_compatible]',
+        'routing_version = 2\ndefault_chain = ["local"]\n'
+        '[llm.instances.local]\nprovider_type = "openai_compatible"',
+    ],
+)
+def test_legacy_180_keeps_selected_keyless_chat_routes_usable(source: Path, route: str) -> None:
+    original = (
+        f'[llm]\n{route}\nmodel = "local"\nbase_url = "http://127.0.0.1:8000/v1"\napi_key = ""\n'
+    )
+    source.write_text(original, encoding="utf-8")
+    result = CliRunner().invoke(cli.app, _EXPORT)
+    assert result.exit_code == 0, result.output
+    data = tomllib.loads(source.with_name("config.legacy.toml").read_text(encoding="utf-8"))
+    assert data["llm"]["openai_compatible"]["api_key"] == "not-needed"
+    assert data["llm"]["openai_compatible"]["base_url"] == "http://127.0.0.1:8000/v1"
+    assert source.read_text(encoding="utf-8") == original
+
+
+def test_legacy_180_preserves_explicit_keys_and_unused_keyless_endpoint(source: Path) -> None:
+    cfg = config.load_legacy_export_source(source)
+    provider = cfg.llm.openai_compatible
+    provider.base_url = "http://127.0.0.1:8000/v1"
+    provider.model = "local"
+    unused = tomllib.loads(config.render_legacy_180_export(cfg))
+    assert not unused["llm"]["openai_compatible"].get("api_key")
+    cfg.llm.default_provider = "openai_compatible"
+    provider.api_key = "fixture-key"
+    keyed = tomllib.loads(config.render_legacy_180_export(cfg))
+    assert keyed["llm"]["openai_compatible"]["api_key"] == "fixture-key"
+    provider.api_key = ""
+    config.render_legacy_180_export(cfg)
+    assert provider.api_key == ""
+
+
+def test_legacy_180_missing_compatible_url_keeps_existing_export(source: Path) -> None:
+    source.write_text('[llm]\ndefault_provider = "openai_compatible"\n', encoding="utf-8")
+    target = source.with_name("config.legacy.toml")
+    target.write_bytes(b"keep")
+    result = CliRunner().invoke(cli.app, [*_EXPORT, "--force"])
+    assert result.exit_code == 1 and "base_url" in result.output
+    assert target.read_bytes() == b"keep"

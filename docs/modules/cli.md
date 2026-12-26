@@ -314,6 +314,7 @@ openbiliclaw config-export-legacy \
 定向导出会筛选旧版认识的字段，保留旧平台权重，将热门和探索刷新间隔向上取整到小时。
 旧版不支持当前聊天或已启用的 Embedding 路由时会拒绝导出。
 使用硅基流动免费模型时会停止导出，避免回退后自动切换到付费模型。
+若选中的聊天路由使用免密钥的 `openai_compatible` 服务，0.3.180 副本会写入公开占位值 `not-needed`，以便旧版注册该端点。缺少 `base_url` 时停止导出，保留已有副本。
 停用的 Embedding 备选若不受旧版支持，副本会将其清空。灵感搜索只保留旧版支持的来源，开启后没有可保留的来源时拒绝导出。
 即使指定 `--force`，定向导出也不会
 替换当前 `config.local.toml`、`config.toml.bak` 和 `config.toml.pre-llm-routing.bak`。

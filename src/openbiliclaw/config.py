@@ -7469,6 +7469,14 @@ def render_legacy_180_export(config: Config) -> str:
         raise ConfigError("0.3.180 不支持当前 Embedding 路由，请先选择旧版本支持的模型。")
 
     raw = tomllib.loads(_render_config_toml(config, consult_environment=False))
+    if "openai_compatible" in (llm.default_provider, *routes):
+        # 0.3.180 silently drops keyless chat providers during registration.
+        # Match the current SDK placeholder only in this versioned copy.
+        compatible = raw["llm"]["openai_compatible"]
+        if not compatible.get("base_url", "").strip():
+            raise ConfigError("0.3.180 的 openai_compatible 聊天路由必须配置 base_url。")
+        if not compatible.get("api_key", "").strip():
+            compatible["api_key"] = "not-needed"
     # The old validator checks this field even when fallback is disabled.
     if embedding.fallback_provider not in supported:
         raw["llm"]["embedding"]["fallback_provider"] = ""

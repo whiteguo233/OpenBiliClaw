@@ -10855,9 +10855,7 @@ def create_app(
                 snapshot, _ = await _load_recommendations(latest, allow_top_up=False)
         platform = source_platform.strip().lower()
         items = [
-            item
-            for item in snapshot.items
-            if not platform or item.source_platform == platform
+            item for item in snapshot.items if not platform or item.source_platform == platform
         ]
         return snapshot.model_copy(update={"items": items[:limit]})
 

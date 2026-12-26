@@ -931,6 +931,7 @@ daemon，保留当前 v2 文件和自动备份，再由操作者显式把导出�
 
 **回退到 0.3.180** 时，该版本会拒绝 `[scheduler]` 中的未知字段。
 使用 `openbiliclaw config-export-legacy --target-version 0.3.180` 生成独立副本。
+旧版会跳过空密钥的 OpenAI 兼容聊天端点。`render_legacy_180_export()` 只在主、备或模块路由选中了该端点且密钥为空时，向副本写入公开占位值 `not-needed`。已有密钥、未选用的端点和源文件保持原样。选中端点必须显式配置 `base_url`。
 `load_legacy_export_source(path)` 仅读取已有的主配置，避免把环境变量或
 `config.local.toml` 中的临时凭据和目录写入副本。源配置缺失、为空或损坏时拒绝导出。
 若主配置开启旧免费开关，或在全局链、独立模块链、Embedding 中使用硅基流动免费模型，
