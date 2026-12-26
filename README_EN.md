@@ -454,7 +454,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Copy · full text and distinct summaries → platform tone → ID matching        │
 │  Live copy · shared profile → per-card checks → expiry check → history        │
 │  Scoring & copy · match IDs → keep valid rows → retry gaps breadth first      │
-│  Search & explore · query targets → balanced evidence → validated terms       │
+│  Search & explore · balanced evidence → platform checks → unique terms        │
 │  Chat · posts, captions & speech → citations & gaps; archives unverified      │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │

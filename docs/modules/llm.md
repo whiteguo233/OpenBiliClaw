@@ -121,7 +121,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
-| 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。 |
+| 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。输出结构只说明字段和类型，不预填可被照搬的示例词。 |
 | 灵感检索提示 | 已实现 | 灵感规划的用户区块也采用稳定排序的紧凑 JSON。材料不足时只可使用同兴趣已有方向的具体例子，不能把提示里的专名当成证据。 |
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
 | 结构化生成的失败分流 | 已实现 | 模型不可用、认证失败、无可用路由、限流或预算拒绝时，调整画像输入不能修复请求，立即返回原错误。 |
@@ -292,7 +292,7 @@ Full conversation history remains client-side.
 
 `llm.batch_retry.BatchRetryQueue(batch, *, max_depth, max_extra_requests)` 在当前工作协程中按序产生批次和深度。用 `retry_missing(missing, request_size=..., depth=..., require_all=False)` 登记尚缺结果的成员。部分成功只重试缺失子集，整批失败拆半。登记时预留次数，`require_all=True` 时不接受只够一半的预算。队列不访问模型或缓存。
 
-`build_search_queries_prompt(..., query_count=8)` 包含本轮搜索词目标。`build_explore_domains_prompt(..., max_domains=5, queries_per_domain=3)` 含方向目标、每方向上限和最多 12 个已有主题。`search_pool_prompt_hints()` 为搜索提示与缓存提供相同的非空字段。`parse_search_queries(content, limit=...)` 只提取非空字符串，按首次出现顺序去重。多平台解析复用同一词条校验，对格式错误的非空数组按缺失处理。自定义来源使用请求给出的平台 ID。
+`build_search_queries_prompt(..., query_count=8)` 包含本轮搜索词目标。`build_explore_domains_prompt(..., max_domains=5, queries_per_domain=3)` 含方向目标、每方向上限和最多 12 个已有主题。`search_pool_prompt_hints()` 为搜索提示与缓存提供相同的非空字段。`parse_search_queries(content, limit=...)` 只提取非空字符串，去重时忽略大小写和连续空白的差异，保留首次出现的原词。多平台解析复用同一词条校验，可读常见包装对象。明确给出的空数组表示弃权，格式错误的非空数组按缺失处理。自定义来源使用请求给出的平台 ID。
 
 `build_batch_expression_prompt()` 接受 `source_platform="mixed"`，此时调用方为每条候选提供 `source_platform`。同源批次只在外层传平台。`build_recommendation_expression_prompt()` 与批量版本都支持预渲染画像层。文案样例及规则固定在系统消息里，候选事实、平台和评估时间只在用户消息中出现。
 

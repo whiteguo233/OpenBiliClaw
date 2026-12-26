@@ -482,7 +482,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 1. 输出必须是严格 JSON，不要附带解释。
 2. query 必须是适合 B 站搜索的短词或短组合，不要写成长句。
 3. 优先组合“兴趣主题 + 内容风格/需求”，避免过泛的词。
-4. queries 数量控制在 5 到 10 个。
+4. 数量不超过 user 消息给出的 query_count。
 </rules>
 ```
 
@@ -653,7 +653,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 ### 4. 跨领域探索 prompt
 
-`ExploreStrategy` 的优先 query 来源是统一 `KeywordPlanner` 写入的 `discovery_keywords(keyword_kind="explore")`。当 `[discovery].unified_keyword_planner_enabled=true` 时，它会从这个 explore 候选池 claim query 并直接搜索；池里没有可 claim query 时，本轮 explore 返回空，避免重新触发旧的 `discovery.explore.queries` LLM。只有 planner 关闭或没有注入 `KeywordFetchCoordinator` 的兼容路径，才会回到旧的 `build_explore_domains_prompt()`：现场让模型提出“什么陌生方向值得搜”。这条旧路径同样使用 compact 画像，不额外注入 core memory；真实环境下 DeepSeek / OpenAI-compatible 的 thinking 会把短 JSON 任务放大成几千 completion tokens，所以 `discovery.explore.queries` 显式关闭 thinking，并把 `max_tokens` 收口到 `2048`。
+`ExploreStrategy` 的优先 query 来源是统一 `KeywordPlanner` 写入的 `discovery_keywords(keyword_kind="explore")`。当 `[discovery].unified_keyword_planner_enabled=true` 时，它会从这个 explore 候选池 claim query 并直接搜索；池里没有可 claim query 时，本轮 explore 返回空，避免重新触发旧的 `discovery.explore.queries` LLM。只有 planner 关闭或没有注入 `KeywordFetchCoordinator` 的兼容路径，才会回到旧的 `build_explore_domains_prompt()`：现场让模型提出“什么陌生方向值得搜”。兼容路径同样使用紧凑画像，不额外注入核心记忆。请求沿用实例的推理设置，传入 `max_tokens=2048`。兼容路径给探索加分时仍把有效新颖度限制在 0.4 到 0.8 之间。布尔值、非有限值等非法输入使用下限，多平台规划则使用其原有下限 0.65。
 
 示例：
 
@@ -868,7 +868,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 显式初始化小批量评估 | ✅ | `drain_pending(flush=True)` 仅跳过聚合等待，保持批次上限、锁、claim、评分与准入；默认后台路径不变。 |
 
 | Jev 按需画像 | ✅ | 完整目录本地保留，逐候选投影与精确模型双上下文预算；源快照、策略及预算隔离缓存，mandatory 不足明确 missing |
-| 5.1 搜索策略 | ✅ | compact 画像生成搜索词（关闭 thinking / core-memory 注入）+ 6 小时 query 缓存 + B 站搜索 + `bvid` 去重 + `DiscoveredContent` 映射 |
+| 5.1 搜索策略 | ✅ | 紧凑画像和数量目标生成搜索词，跳过空模板并在限额内去重。保留 6 小时缓存、B 站搜索和内容编号去重。 |
 | B 站近期供给 lane | ✅ | 生产 composition 在既有 SearchStrategy 请求预算内预留 1 个 `pubdate` 请求、最多 5 条；普通/近期结果交错进入评估窗口，并以 `search:recent` + raw provenance 留痕。它不改变 relevance、admission、来源策略或配额。 |
 | 5.2 排行榜策略 | ✅ | 全站榜 + 非 0 分区 rid 本地洗牌轮转覆盖 + LLM 评分筛选 |
 | 5.3 相关推荐链策略 | ✅ | 事件种子 + 偏好/策略兜底种子 + 2 层相关推荐链 + LLM 评分过滤 |
@@ -1453,8 +1453,8 @@ queries = strategy.last_intermediates.get("queries", [])
 
 行为说明：
 
-- 优先通过 `LLMService.complete_structured_task()` 生成 5 到 10 个 B 站搜索词
-- 成功解析的搜索词会按 `profile_kw_digest + pool hints digest` 缓存约 6 小时；同画像同池子提示的重复调用不会再次消耗 `discovery.search.queries`
+- `SearchStrategy` 依照本轮配置请求最多 10 个 B 站搜索词，目标为零时不调用模型。解析器跳过空模板，忽略大小写和重复空白后去重。
+- 成功解析的搜索词会按 `profile_kw_digest + query_count + pool hints digest` 缓存约 6 小时；同画像同池子提示的重复调用不会再次消耗 `discovery.search.queries`
 - 如果传入 `pool_snapshot`，会把 `to_prompt_hints()` 写入 query prompt，引导模型软避让已拥挤的 topic/style/franchise，并携带独立的 `source_deficits` 平台缺口信号；运行时快照暂不把平台名转成内容 `prefer_axes`。当 `cold_start=true` 时，prompt 会明确 `avoid_topics` 是高权重兴趣的首批预算保护，不是厌恶项：这些主题整组最多直接占 2 个 query，至少一半 query 应覆盖 `prefer_axes`、较低权重兴趣或一级兴趣域的其它切面，同时保留少量强兴趣入口
 - `pool_snapshot` 只是可选上下文：hint 构建失败、返回非 dict 或 hint 无法序列化时会丢弃这段上下文，继续走正常 LLM query 生成，不会直接退回本地 fallback query
 - LLM 返回坏 JSON 或空结果时，回退到本地兴趣标签 query

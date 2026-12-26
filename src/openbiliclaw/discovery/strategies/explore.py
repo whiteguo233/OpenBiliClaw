@@ -13,7 +13,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from openbiliclaw.discovery.engine import (
-    ContentDiscoveryEngine,
     DiscoveredContent,
     DiscoveryConcurrencyController,
     DiscoveryStrategy,
@@ -21,6 +20,7 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
+from openbiliclaw.discovery.eval_payload import parse_evaluation_score
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
 from openbiliclaw.discovery.strategies._utils import (
     SupportsSearchClient,
@@ -452,7 +452,7 @@ class ExploreStrategy(DiscoveryStrategy):
             )
             parsed = extract_llm_json_object(
                 str(getattr(response, "content", "")),
-                item_predicate=lambda item: isinstance(item.get("domains"), list),
+                item_predicate=self._has_domain_queries,
             )
         except Exception:
             logger.exception("Explore domain generation failed.")
@@ -484,10 +484,11 @@ class ExploreStrategy(DiscoveryStrategy):
             if await self._looks_too_similar_async(normalized, current_interests):
                 continue
             seen_domains.add(normalized)
+            reason = item.get("why_it_might_resonate")
             domains.append(
                 {
                     "domain": domain,
-                    "why_it_might_resonate": str(item.get("why_it_might_resonate", "")).strip(),
+                    "why_it_might_resonate": reason.strip() if isinstance(reason, str) else "",
                     "novelty_level": self._clamp_novelty(item.get("novelty_level", 0.5)),
                     "queries": queries,
                 }
@@ -639,6 +640,17 @@ class ExploreStrategy(DiscoveryStrategy):
                 return True
         return False
 
+    def _has_domain_queries(self, payload: dict[str, Any]) -> bool:
+        """Ignore empty examples preceding a usable exploration answer."""
+        domains = payload.get("domains")
+        return isinstance(domains, list) and any(
+            isinstance(item, dict)
+            and isinstance(item.get("domain"), str)
+            and item["domain"].strip()
+            and self._clean_queries(item.get("queries"))
+            for item in domains
+        )
+
     def _clean_queries(self, raw_value: object) -> list[str]:
         if not isinstance(raw_value, list):
             return []
@@ -648,7 +660,7 @@ class ExploreStrategy(DiscoveryStrategy):
             if not isinstance(item, str):
                 continue
             query = item.strip()
-            lowered = query.lower()
+            lowered = " ".join(query.split()).casefold()
             if not query or lowered in seen:
                 continue
             if any(bad in lowered for bad in ("热门", "推荐", "必看")):
@@ -661,8 +673,8 @@ class ExploreStrategy(DiscoveryStrategy):
 
     @staticmethod
     def _clamp_novelty(raw_value: object) -> float:
-        value = ContentDiscoveryEngine._clamp_score(raw_value)
-        return min(0.8, max(0.4, value))
+        value = parse_evaluation_score(raw_value)
+        return min(0.8, max(0.4, round(value, 4))) if value is not None else 0.4
 
     @staticmethod
     def _exploration_bonus(*, novelty_level: float, openness: float) -> float:

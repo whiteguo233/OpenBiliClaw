@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1448,8 +1449,8 @@ _SEARCH_QUERIES_SYSTEM_PROMPT = """
 1. 只输出严格 JSON。每条用搜索框能直接输入的短组合，写清主题和内容形式，不写解释。
 2. 主题词两两不同。同一概念换修饰词仍算重复。不要直接照搬已有细分标签。
 3. 数量允许时，以下四类尽量各占约四分之一，数量少时优先覆盖不同兴趣与形式。
-   - interest_domains 中的一级兴趣域，搭配新的角度，例如“科技 新品 盘点”。
-   - interests 中细分兴趣的具体应用或新切面，例如“冷战 外交 故事”。
+   - interest_domains 中的一级兴趣域，搭配新的角度。
+   - interests 中细分兴趣的具体应用或新切面。
    - 基于 speculative_interests 中尚待验证的 domain，缺失时将份额分给跨域探索。
    - 从认知风格或深层需求找到相邻领域，核心词不能出现在已有兴趣和兴趣域里。
 4. 混合使用测评、日常、挑战、vlog、盘点、体验等形式。带深度、原理、解析、机制等
@@ -1461,11 +1462,11 @@ _SEARCH_QUERIES_SYSTEM_PROMPT = """
    风格，source_deficits 表示平台缺口，不能直接当成选题。保持与画像有关。
 6. 冷启动时 cold_start=true，avoid_topics 是容易过度集中的高权重兴趣。保留少量入口，
    整组最多 2 个 query 直接使用，至少一半来自 prefer_axes、低权重兴趣、兴趣域的其它
-   切面或跨域探索。不能把拥挤主题当作用户厌恶。
+   切面或跨域探索。不能把拥挤主题当作用户厌恶。避开 disliked_topics 明确描述的内容。
 </rules>
 
 <output_schema>
-{"queries":["摄影 镜头 实测","历史 冷知识 盘点","城市规划 纪录片"]}
+只输出一个 JSON 对象，唯一字段 "queries" 是搜索词字符串数组。
 </output_schema>
 """.strip()
 
@@ -1475,7 +1476,7 @@ def parse_search_queries(content: str, *, limit: int) -> list[str]:
     if limit <= 0:
         return []
     parsed = extract_llm_json_object(
-        content, item_predicate=lambda item: isinstance(item.get("queries"), list)
+        content, item_predicate=lambda item: bool(_query_strings(item.get("queries"), 1))
     )
     return _query_strings(parsed.get("queries") if parsed else None, limit)
 
@@ -1484,13 +1485,13 @@ def _query_strings(value: object, limit: int) -> list[str]:
     """A response can contain nested objects, booleans or nulls alongside valid terms."""
     if not isinstance(value, list) or limit <= 0:
         return []
-    terms: dict[str, None] = {}
+    terms: dict[str, str] = {}
     for item in value:
         if isinstance(item, str) and (term := item.strip()):
-            terms[term] = None
+            terms.setdefault(" ".join(term.split()).casefold(), term)
             if len(terms) >= limit:
                 break
-    return list(terms)
+    return list(terms.values())
 
 
 # 100% static system prompt for dialogue-insight extraction (v0.3.174+
@@ -2520,11 +2521,11 @@ _EXPLORE_DOMAINS_SYSTEM_PROMPT = """
    不同方向选不同形式词，如纪录片、体验、vlog、测评、科普、挑战、混剪。
    深度解析、原理等学术形式整组最多 1 次。不要使用“热门”“推荐”“必看”。
 6. 盲区优先。可选的 <covered_topic_groups> 列出推荐池已饱和的方向，应尽量绕开。
-   实在重合时选边缘切面，例如认知科学已饱和时试试声音设计，不要因此返回空列表。
+   实在重合时选边缘切面，不要因此返回空列表。避开 disliked_topics 明确描述的内容。
 </rules>
 
 <output_schema>
-{"domains":[{"domain":"城市声音采样","novelty_level":0.82,"queries":["街头 拟音 纪录片"]}]}
+返回一个 JSON 对象。"domains" 是对象数组，每项有字符串 "domain"、数字 "novelty_level" 和字符串数组 "queries"。
 </output_schema>
 """.strip()
 
@@ -2974,28 +2975,12 @@ _MERGED_KEYWORDS_SYSTEM_PROMPT = (
     "novelty_level、queries;queries 是适合 B 站直接搜索的具体短词,每条都要含内容形式词"
     "(纪录片 / 盘点 / vlog / 科普 / 测评 / 解说 / 体验等),并尽量避开"
     "covered_topic_groups。探索 query 宁可少而新,不要补成常规关键词。\n"
+    "12. 避开 disliked_topics 明确描述的内容。平台供给优势只用于选形式，不能当作用户兴趣。\n"
     "</rules>\n\n"
     "<output_schema>\n"
-    "{\n"
-    '  "bilibili": ["历史 冷知识 盘点", "摄影 入门 推荐"],\n'
-    '  "xiaohongshu": ["手冲咖啡 入门 教程", "通勤 穿搭 真实体验"],\n'
-    '  "douyin": ["AI 绘画 整活", "城市 夜骑 热门"],\n'
-    '  "youtube": ["machine learning explained", "城市规划 纪录片"],\n'
-    '  "tiktok": ["satisfying", "historyfacts"],\n'
-    '  "twitter": ["rust async runtime", "llm agents discussion"],\n'
-    '  "zhihu": ["AI 工具 经验", "城市规划 问答"],\n'
-    '  "reddit": ["local LLM agents", "open source AI tooling"],\n'
-    '  "bangumi": ["赛博朋克 动画", "时间循环 独立游戏"],\n'
-    '  "linuxdo": ["本地大模型 部署 踩坑", "开源自托管 工具 分享"],\n'
-    '  "v2ex": ["本地运行 Agent 讨论", "家庭网络折腾 经验"],\n'
-    '  "weibo": ["AI Agent 热议", "动画制作 业内回应"],\n'
-    '  "instagram": ["urban photography", "indie game art"],\n'
-    '  "github": ["local llm agent framework", "self hosted knowledge base"],\n'
-    '  "explore_domains": [\n'
-    '    {"domain": "城市声音采样", "novelty_level": 0.84, '
-    '"queries": ["城市 声音 采样 纪录片", "街头 声音 设计 vlog"]}\n'
-    "  ]\n"
-    "}\n"
+    "只输出一个 JSON 对象。每个请求的 platform 原名对应一个搜索词字符串数组，弃权时用 []。"
+    "如有 explore_domains，按 need_domains 和 queries_per_domain 限制方向数和每组词数，"
+    "每项含字符串 domain、0.65 到 0.95 的数值 novelty_level 和字符串数组 queries。\n"
     "</output_schema>"
 )
 
@@ -3202,8 +3187,8 @@ def build_merged_keywords_prompt(
     Cache-friendly per CLAUDE.md: ``system_prompt`` is the module-level constant
     ``_MERGED_KEYWORDS_SYSTEM_PROMPT`` (100% static). All per-call data lives in
     ``user_prompt``, ordered most-stable (profile) → most-variable (this batch's
-    due platforms), each serialized with ``ensure_ascii=False, indent=2,
-    sort_keys=True``.
+    due platforms). JSON uses stable key ordering, literal Unicode and
+    compact separators.
     """
     user_blocks = [
         *_query_profile_blocks(profile_summary, profile_blocks),
@@ -3274,8 +3259,29 @@ def parse_merged_keywords_with_presence(
     Only an explicit empty array or an array containing a usable term
     counts as present. A malformed nonempty array is not a decline.
     """
-    payload = parse_llm_json_tolerant(content) if per_platform_cap > 0 else None
+    payload = _merged_keyword_payload(content, platforms) if per_platform_cap > 0 else None
     return _parse_platform_keywords(payload, platforms, per_platform_cap)
+
+
+def _merged_keyword_payload(
+    content: str, platforms: list[str], *, explore: bool = False
+) -> dict[str, Any] | None:
+    """Unwrap one planner response without choosing a row from an array of answers."""
+
+    def has_answer(item: dict[str, Any]) -> bool:
+        if explore and isinstance(item.get("explore_domains"), list):
+            return True
+        return any(
+            item.get(platform) == [] or _query_strings(item.get(platform), 1)
+            for platform in platforms
+        )
+
+    parsed = parse_llm_json_tolerant(content)
+    if isinstance(parsed, list):
+        return None
+    if isinstance(parsed, dict) and has_answer(parsed):
+        return parsed
+    return extract_llm_json_object(content, item_predicate=has_answer)
 
 
 def _parse_platform_keywords(
@@ -3311,7 +3317,7 @@ def parse_merged_keywords_with_presence_and_explore_domains(
     the unified planner a way to consume the optional exploratory Bilibili query
     block requested by ``build_merged_keywords_prompt(..., explore_domains_block=...)``.
     """
-    payload = parse_llm_json_tolerant(content)
+    payload = _merged_keyword_payload(content, platforms, explore=True)
     keywords, present = _parse_platform_keywords(payload, platforms, per_platform_cap)
     if not isinstance(payload, dict) or max_explore_domains <= 0 or queries_per_domain <= 0:
         return keywords, present, []
@@ -3348,11 +3354,13 @@ def parse_merged_keywords_with_presence_and_explore_domains(
 
 
 def _clamp_explore_novelty(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, str | int | float):
+        return 0.65
     try:
-        novelty = float(cast("Any", value))
-    except (TypeError, ValueError):
-        novelty = 0.65
-    return max(0.65, min(0.95, novelty))
+        novelty = float(value)
+    except (ValueError, OverflowError):
+        return 0.65
+    return max(0.65, min(0.95, novelty)) if math.isfinite(novelty) else 0.65
 
 
 # ── Blue Fish Lab ─────────────────────────────────────────────────────────

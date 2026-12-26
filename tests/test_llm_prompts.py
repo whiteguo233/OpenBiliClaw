@@ -29,6 +29,7 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords,
     parse_merged_keywords_with_presence,
     parse_merged_keywords_with_presence_and_explore_domains,
+    parse_search_queries,
 )
 from openbiliclaw.memory.manager import MemoryManager
 
@@ -387,6 +388,26 @@ def test_keyword_prompt_compacts_profile_without_changing_its_values(kind: str) 
     assert json.loads(block) == profile
     assert len(block) < len(json.dumps(profile, ensure_ascii=False, indent=2)) * 0.75
     assert "手艺 63" not in messages[0]["content"]
+
+
+def test_keyword_prompts_describe_shape_without_preselecting_searches() -> None:
+    search = build_search_queries_prompt(profile_summary={})[0]["content"]
+    explore = build_explore_domains_prompt(profile_summary={})[0]["content"]
+    merged = build_merged_keywords_prompt(
+        profile_summary={}, platform_blocks=[{"platform": "bilibili", "need": 2}]
+    )[0]["content"]
+    assert '"queries"' in search and "摄影 镜头 实测" not in search
+    assert '"domains"' in explore and "街头 拟音 纪录片" not in explore
+    assert "platform" in merged and "explore_domains" in merged
+    assert "open source AI tooling" not in merged
+    assert "手冲咖啡 入门 教程" not in merged
+    assert "城市声音采样" not in merged
+    assert all("disliked_topics" in system for system in (search, explore, merged))
+
+
+def test_search_recovers_strict_terms_after_empty_echo_before_capping() -> None:
+    content = '{"queries":[""]}\n```json\n{"queries":["Fuji X", "fuji  X","街拍"]}\n```'
+    assert parse_search_queries(content, limit=2) == ["Fuji X", "街拍"]
 
 
 def test_search_prompt_includes_pool_distribution_hints() -> None:
@@ -2470,6 +2491,50 @@ def test_merged_keywords_system_prompt_is_fully_static_supply_table() -> None:
 # ----------------------------------------------------------------------
 # Discover backpressure P2.2: parser distinguishes decline (present-empty)
 # from omission (absent / non-list).
+
+
+def test_merged_keywords_recovers_wrapped_answers_and_keeps_explicit_decline() -> None:
+    wrapped = json.dumps(
+        {
+            "result": {
+                "data": {
+                    "youtube": ["Moon landing", "moon  landing", "Apollo 11"],
+                    "twitter": [],
+                    "explore_domains": [{"domain": "天文观察", "queries": ["折射镜 开箱"]}],
+                }
+            }
+        }
+    )
+    platforms = ["youtube", "twitter", "bilibili"]
+    expected = (
+        {"youtube": ["Moon landing", "Apollo 11"], "twitter": [], "bilibili": []},
+        {"youtube", "twitter"},
+    )
+    assert parse_merged_keywords_with_presence(wrapped, platforms, per_platform_cap=2) == expected
+    terms, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        wrapped, platforms, per_platform_cap=2
+    )
+    assert (terms, present) == expected
+    assert domains == [{"domain": "天文观察", "queries": ["折射镜 开箱"], "novelty_level": 0.65}]
+    assert parse_merged_keywords(
+        '[{"youtube":["误读"]},{"youtube":["第二份"]}]', platforms, per_platform_cap=2
+    ) == dict.fromkeys(platforms, [])
+
+
+def test_explore_malformed_novelty_never_gives_maximum_bonus() -> None:
+    for value in (True, "NaN", "Infinity", 10**400):
+        _, _, domains = parse_merged_keywords_with_presence_and_explore_domains(
+            json.dumps(
+                {
+                    "explore_domains": [
+                        {"domain": "声音", "queries": ["录音"], "novelty_level": value}
+                    ]
+                }
+            ),
+            ["bilibili"],
+            per_platform_cap=2,
+        )
+        assert domains[0]["novelty_level"] == 0.65
 
 
 def test_parse_merged_keywords_with_presence_marks_explicit_empty_as_present() -> None:

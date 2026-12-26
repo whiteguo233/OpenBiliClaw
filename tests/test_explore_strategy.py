@@ -250,6 +250,33 @@ async def test_explore_strategy_generates_and_filters_domains() -> None:
 
 
 @pytest.mark.asyncio
+async def test_explore_uses_valid_domain_after_echo_and_rejects_invalid_novelty() -> None:
+    from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
+
+    actual = {
+        "domains": [
+            {
+                "domain": "地形测绘",
+                "queries": ["地图 测绘 体验"],
+                "novelty_level": "NaN",
+                "why_it_might_resonate": {"invalid": True},
+            }
+        ]
+    }
+    llm = FakeLLMService(['{"domains":[{"domain":"","queries":[""]}]}\n' + json.dumps(actual)])
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=FakeBilibiliClient({}), llm_evaluation=False
+    )
+    domains = await strategy._generate_domains(_build_profile())
+    assert len(domains) == 1
+    assert domains[0]["domain"] == "地形测绘"
+    assert domains[0]["why_it_might_resonate"] == ""
+    assert domains[0]["novelty_level"] == 0.4
+    assert strategy._clamp_novelty(True) == 0.4
+    assert strategy._clamp_novelty(0.73) == 0.73
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_uses_short_domain_json_budget() -> None:
     from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
 
