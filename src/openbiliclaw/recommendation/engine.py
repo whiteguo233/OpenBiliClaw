@@ -1542,14 +1542,16 @@ class RecommendationEngine:
             {"name": item.name, "category": item.category, "weight": item.weight}
             for item in _interests_by_weight(profile)[:256]
         ]
-        if not all_interests:
+        if top_k <= 0 or not all_interests:
             return []
-        if self._embedding_service is None:
+        if self._embedding_service is None or len(all_interests) == 1:
             return all_interests[:top_k]
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
-        content_text = f"{content.title} {content.description or ''}"
+        content_text = content.embedding_text()
+        if not content_text:
+            return all_interests[:top_k]
         content_vec = await self._embedding_service.embed(content_text)
         if not content_vec:
             return all_interests[:top_k]
@@ -4708,14 +4710,8 @@ class RecommendationEngine:
 
     @staticmethod
     def _mmr_embedding_text(content: DiscoveredContent) -> str:
-        """Canonical text shape for the MMR embedding cache key.
-
-        Kept as a single source of truth so warm-time and serve-time
-        agree on the cache key — otherwise the warm side fills L2 with
-        one shape while serve() looks up a different one and never hits.
-        """
-        body = (content.description or "").strip() or (content.body_text or "").strip()
-        return (f"{content.title or ''} {body[:160]}").strip()[:200]
+        """Use the same text as discovery and live interest selection."""
+        return content.embedding_text()
 
     async def _fetch_candidate_embeddings(
         self,

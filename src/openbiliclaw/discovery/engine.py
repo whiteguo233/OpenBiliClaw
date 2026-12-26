@@ -915,6 +915,19 @@ class DiscoveredContent:
         """
         return self.item_key or self.bvid
 
+    def embedding_text(self) -> str:
+        """Share discovery's existing vector input across consumers.
+
+        Leave the 200-character limit to EmbeddingService, which strips and
+        lowercases before slicing. Pre-slicing can change the last character
+        of an existing cache key, e.g. when it is a space between fields.
+        """
+        title = (self.title or "").strip()
+        description = (self.description or "").strip()
+        body = (self.body_text or "").strip()
+        parts = (title, description, body if body != description else "")
+        return " ".join(part for part in parts if part)
+
     def to_cache_kwargs(self) -> dict[str, object]:
         """Build the kwargs dict for ``Database.cache_content()``.
 
@@ -1364,15 +1377,7 @@ class ContentDiscoveryEngine:
 
     @staticmethod
     def _embedding_prefilter_content_text(content: DiscoveredContent) -> str:
-        title = (content.title or "").strip()
-        description = (content.description or "").strip()
-        body_text = (content.body_text or "").strip()
-        parts = [title]
-        if description:
-            parts.append(description)
-        if body_text and body_text != description:
-            parts.append(body_text)
-        return " ".join(part for part in parts if part).strip()
+        return content.embedding_text()
 
     def _embedding_prefilter_interest_labels(self, profile: SoulProfile) -> list[str]:
         labels: list[str] = []
@@ -5547,8 +5552,7 @@ class ContentDiscoveryEngine:
         embedding_service = self._embedding_service
 
         async def _warm(item: DiscoveredContent) -> None:
-            body = (item.description or "").strip() or (item.body_text or "").strip()
-            text = (f"{item.title or ''} {body[:160]}").strip()[:200]
+            text = item.embedding_text()
             if not text:
                 return
             try:

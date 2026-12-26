@@ -454,6 +454,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Profile & chat · eligible targets · rejected claims excluded from preferences│
 │  Profile & cognition · share exact lists → validate → retry recoverable errors│
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
+│  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → per-card checks → expiry check → history        │
 │  Scoring & copy · match IDs → keep valid rows → retry gaps breadth first      │
 │  Search & explore · balanced evidence → platform checks → unique terms        │
