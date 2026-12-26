@@ -2369,6 +2369,7 @@ _BATCH_EXPRESSION_SYSTEM_PROMPT = (
 <task>为 <content_batch> 每条候选各写一条推荐语。只输出等长、同序的严格 JSON 数组，填满每项字段。</task>
 <rules>
 - 原样带回每条 bvid（缺失时用 content_id），不要串用其它条目的细节。平台为 mixed 时按每条的 source_platform 选语气。
+  有 related_interests 时只用本条关联的兴趣理解看点，不能把兴趣当成内容事实。
   每条 expression 开头措辞必须不同。
 """
     + _EXPRESSION_WRITING_RULES

@@ -452,6 +452,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Profile & chat · eligible targets · rejected claims excluded from preferences│
 │  Profile generation · validate replies → retry recoverable errors only        │
 │  Copy · full text and distinct summaries → platform tone → ID matching        │
+│  Live copy · shared profile → per-card checks → expiry check → history        │
 │  Scoring & copy · match IDs → keep valid rows → retry gaps breadth first      │
 │  Search & explore · query targets → balanced evidence → validated terms       │
 │  Chat · posts, captions & speech → citations & gaps; archives unverified      │

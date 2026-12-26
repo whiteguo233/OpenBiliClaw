@@ -32,7 +32,11 @@ from openbiliclaw.discovery.temporal import (
     parse_temporal_evaluation,
     schedule_temporal_evaluation,
 )
-from openbiliclaw.llm.base import classify_llm_failure_kind, is_reasoning_budget_exhausted
+from openbiliclaw.llm.base import (
+    blocks_structured_repair,
+    classify_llm_failure_kind,
+    is_reasoning_budget_exhausted,
+)
 from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
@@ -300,10 +304,12 @@ def _recommendation_profile_summary(
     )
 
 
-def _expression_content_summary(item: DiscoveredContent, *, batched: bool) -> dict[str, object]:
+def _expression_content_summary(
+    item: DiscoveredContent, *, batched: bool, realtime: bool = False
+) -> dict[str, object]:
     """Keep each fact once, including full text and the original evaluation clock."""
     description = item.description or ""
-    if batched:
+    if batched and not realtime:
         description = description[:400]
     # Several sources derive the teaser from the post itself. Only elide
     # exact prefixes, never normalize or shorten the primary evidence.
@@ -1178,18 +1184,14 @@ class RecommendationEngine:
                     )
                     rec.expression = self._fallback_expression(item)
                 if not rec.topic_label:
-                    rec.topic_label = self._fallback_topic_label(profile)
+                    rec.topic_label = self._fallback_topic_label(item)
             recommendations.append(rec)
 
         # Realtime copy is provider I/O and may take seconds. Generate it
         # before the final SQLite eligibility transaction so that transaction
         # remains the last authoritative TTL check before response assembly.
         if expression_mode == "realtime":
-            for rec, item in zip(recommendations, ranked, strict=True):
-                rec.expression, rec.topic_label = await self.generate_expression(
-                    item,
-                    profile,
-                )
+            await self._write_realtime_copy(recommendations, profile)
 
         isolated_persist = getattr(self._database, "persist_pool_serve_async", None)
         if not callable(isolated_persist):
@@ -1518,6 +1520,7 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         top_k: int = 5,
+        interest_vectors: dict[str, list[float]] | None = None,
     ) -> list[dict[str, object]]:
         """Select interests most relevant to this content via embedding similarity.
 
@@ -1548,7 +1551,12 @@ class RecommendationEngine:
         for interest in all_interests:
             raw_weight = interest.get("weight", 0.0)
             weight = float(raw_weight) if isinstance(raw_weight, int | float | str) else 0.0
-            interest_vec = await self._embedding_service.embed(str(interest["name"]))
+            name = str(interest["name"])
+            interest_vec = interest_vectors.get(name) if interest_vectors is not None else None
+            if not interest_vec:
+                interest_vec = await self._embedding_service.embed(name)
+                if interest_vec and interest_vectors is not None:
+                    interest_vectors[name] = interest_vec
             if not interest_vec:
                 scored.append((interest, weight))
                 continue
@@ -4175,23 +4183,67 @@ class RecommendationEngine:
         *,
         fallback_to_single: bool = True,
     ) -> int:
-        """Generate expressions for a batch via one LLM call."""
+        """Write validated rows to the pool and leave missing rows pending."""
+        generated = await self._generate_batch_expressions(batch, profile)
+        for index, (expression, topic_label) in generated.items():
+            item = batch[index]
+            self._database.update_pool_copy(
+                item.bvid,
+                expression=expression,
+                topic_label=topic_label,
+            )
+            item.pool_expression = expression
+            item.pool_topic_label = topic_label
+        missing = tuple(item for i, item in enumerate(batch) if i not in generated)
+        if missing:
+            raise ExpressionBatchMalformed(missing, len(generated))
+        return len(generated)
+
+    async def _generate_batch_expressions(
+        self,
+        batch: list[DiscoveredContent],
+        profile: SoulProfile,
+        *,
+        realtime: bool = False,
+    ) -> dict[int, tuple[str, str]]:
+        """Return only unambiguous copy indexed by input position, without writing the pool."""
         from openbiliclaw.llm.prompts import build_batch_expression_prompt
 
-        tone_profile = build_tone_profile(
-            profile=profile,
-            preference_summary={
-                "exploration_openness": profile.preferences.exploration_openness,
-            },
-            recent_feedback=[],
-        )
+        if not batch:
+            return {}
         platforms = {item.source_platform or "bilibili" for item in batch}
         platform = next(iter(platforms), "bilibili") if len(platforms) <= 1 else "mixed"
-        content_items = [_expression_content_summary(item, batched=True) for item in batch]
+        content_items = [
+            _expression_content_summary(item, batched=True, realtime=realtime) for item in batch
+        ]
         if len(platforms) > 1:
             for fields, item in zip(content_items, batch, strict=True):
                 fields["source_platform"] = item.source_platform or "bilibili"
-        profile_summary = _recommendation_profile_summary(profile)
+        interests = None
+        if realtime:
+            tone_profile = self._expression_tone_profile(profile, batch[0])
+            # Preserve the single-card interest ranking. Only identical lists
+            # belong in the shared prefix. Reuse successful vectors within
+            # this request, never across profiles or embedding models.
+            vectors: dict[str, list[float]] = {}
+            selections = [
+                await self._select_relevant_interests(item, profile, interest_vectors=vectors)
+                for item in batch
+            ]
+            interests = selections[0]
+            if any(selection != interests for selection in selections[1:]):
+                interests = []
+                for fields, selection in zip(content_items, selections, strict=True):
+                    fields["related_interests"] = selection
+        else:
+            tone_profile = build_tone_profile(
+                profile=profile,
+                preference_summary={
+                    "exploration_openness": profile.preferences.exploration_openness,
+                },
+                recent_feedback=[],
+            )
+        profile_summary = _recommendation_profile_summary(profile, interests=interests)
         messages = build_batch_expression_prompt(
             profile_summary=profile_summary,
             profile_blocks=self._profile_blocks(profile_summary, cache_key="batch_expression"),
@@ -4208,12 +4260,11 @@ class RecommendationEngine:
                 system_instruction=messages[0]["content"],
                 user_input=messages[1]["content"],
                 max_tokens=8192,
-                # v0.3.51+: expression generation is short copy
-                # writing per item — reasoning chain just bloats
-                # output (write_expression cost ~3x with high reasoning
-                # vs low, no quality difference).
+                # Follow each configured instance's reasoning policy.
                 reasoning_effort=None,
-                caller="recommendation.write_expression",
+                caller="recommendation.expression"
+                if realtime
+                else "recommendation.write_expression",
                 **without_core_memory_kwargs(complete_structured),
             )
         except Exception as exc:
@@ -4233,13 +4284,13 @@ class RecommendationEngine:
             preserve_invalid_slots=True,
         )
         if payload is None:
-            raise ExpressionBatchMalformed(tuple(batch))
+            return {}
 
         keyed_results = resolve_content_results(payload, batch)
         if keyed_results is None and (len(batch) != 1 or len(payload) != 1):
             # Without IDs only one input and one response are unambiguous.
             # Preserve the existing bounded split and pending-copy policy.
-            raise ExpressionBatchMalformed(tuple(batch))
+            return {}
 
         # Gather candidates first (keyed match, or positional for a lone item
         # where order is unambiguous) so we can reject a degenerate batch that
@@ -4247,7 +4298,7 @@ class RecommendationEngine:
         # surfaces as identical 推荐语). Serving duplicate copy for different
         # videos is worse than serving none — the pool gate simply skips the
         # un-copied items until a healthier regeneration fills them.
-        gathered: list[tuple[DiscoveredContent, str, str]] = []
+        gathered: dict[int, tuple[str, str]] = {}
         for i, item in enumerate(batch):
             result = payload[i] if keyed_results is None else keyed_results.get(i)
             if not isinstance(result, dict):
@@ -4257,12 +4308,11 @@ class RecommendationEngine:
                 # Leave this item missing so the caller retries it rather than
                 # persisting a repr'd payload as card copy.
                 continue
-            expression, topic_label = validated
-            gathered.append((item, expression, topic_label))
+            gathered[i] = validated
 
         bvids_by_expression: dict[str, set[str]] = defaultdict(set)
-        for item, expression, _ in gathered:
-            bvids_by_expression[expression].add(item.bvid)
+        for i, (expression, _) in gathered.items():
+            bvids_by_expression[expression].add(batch[i].bvid)
         duplicated = {
             expression for expression, bvids in bvids_by_expression.items() if len(bvids) > 1
         }
@@ -4273,25 +4323,7 @@ class RecommendationEngine:
                 len(duplicated),
             )
 
-        completed = 0
-        for item, expression, topic_label in gathered:
-            if expression in duplicated:
-                continue
-            self._database.update_pool_copy(
-                item.bvid,
-                expression=expression,
-                topic_label=topic_label,
-            )
-            item.pool_expression = expression
-            item.pool_topic_label = topic_label
-            completed += 1
-        completed_keys = {
-            item.bvid for item, expression, _ in gathered if expression not in duplicated
-        }
-        missing_items = tuple(item for item in batch if item.bvid not in completed_keys)
-        if missing_items:
-            raise ExpressionBatchMalformed(missing_items, completed)
-        return completed
+        return {i: pair for i, pair in gathered.items() if pair[0] not in duplicated}
 
     async def _precompute_batch_with_split_retry(
         self,
@@ -4478,6 +4510,37 @@ class RecommendationEngine:
         # TODO: Use LLM to create a personal topic narrative
         return PersonalTopic()
 
+    async def _write_realtime_copy(
+        self, recommendations: list[Recommendation], profile: SoulProfile
+    ) -> None:
+        """Share one profile per normal copy batch, retaining the final serve-time TTL check."""
+        blocked = False
+        for start in range(0, len(recommendations), _DEFAULT_EXPRESSION_BATCH_SIZE):
+            group = recommendations[start : start + _DEFAULT_EXPRESSION_BATCH_SIZE]
+            if len(group) == 1 and not blocked:
+                rec = group[0]
+                rec.expression, rec.topic_label = await self.generate_expression(
+                    rec.content, profile
+                )
+                continue
+            generated: dict[int, tuple[str, str]] = {}
+            if not blocked:
+                try:
+                    generated = await self._generate_batch_expressions(
+                        [rec.content for rec in group], profile, realtime=True
+                    )
+                except Exception as exc:
+                    blocked = isinstance(
+                        exc, ExpressionCopyTransientError
+                    ) or blocks_structured_repair(exc)
+                    logger.exception("Realtime batch copy failed, using existing card copy")
+            # The normal pool gate requires complete, user-facing copy. One
+            # malformed item must not amplify into N more foreground requests.
+            for i, rec in enumerate(group):
+                rec.expression, rec.topic_label = generated.get(
+                    i
+                ) or self._existing_or_neutral_copy(rec.content)
+
     async def generate_expression(
         self,
         content: DiscoveredContent,
@@ -4499,7 +4562,7 @@ class RecommendationEngine:
         generated = await self._try_generate_expression(content, profile)
         if generated is not None:
             return generated
-        return self._fallback_expression(content), self._fallback_topic_label(profile)
+        return self._existing_or_neutral_copy(content)
 
     async def _try_generate_expression(
         self,
@@ -4614,43 +4677,27 @@ class RecommendationEngine:
         except ValueError:
             return 0.0
 
-    @staticmethod
-    def _fallback_expression(content: DiscoveredContent) -> str:
-        title = content.title or "这条内容"
-        style_key = normalize_style_key(content.style_key)
-        if style_key == "deep_focus":
-            return f"《{title}》偏需要认真看进去，但会把结构和原理讲清楚。"
-        if style_key == "quick_scan":
-            return f"《{title}》适合快速抓重点，先把发生了什么和关键变化过一遍。"
-        if style_key == "hands_on":
-            return f"《{title}》偏能照着用的实操内容，不只是概念。"
-        if style_key == "decision_support":
-            return f"《{title}》适合用来做判断，能帮你快速比较重点和取舍。"
-        if style_key == "story_immersion":
-            return f"《{title}》更像进入一个故事，信息会跟着人物和事件一起展开。"
-        if style_key == "opinion_sparring":
-            return f"《{title}》偏观点碰撞，适合拿来校准一下自己的判断。"
-        if style_key == "social_chat":
-            return f"《{title}》胜在像有人把话讲开，适合随手点开听一会儿。"
-        if style_key == "daily_wander":
-            return f"《{title}》是低目标的生活流，看起来不费劲，氛围也顺。"
-        if style_key == "mood_release":
-            return f"《{title}》偏轻松释放，拿来换个脑子刚好。"
-        if style_key == "aesthetic_browse":
-            return f"《{title}》更偏审美浏览，适合先让画面和气质带你进去。"
-        if style_key == "ambient_companion":
-            return f"《{title}》适合当背景陪伴，不一定要一直盯着看。"
-        if style_key == "live_pulse":
-            return f"《{title}》偏现场和即时感，节奏会更直接。"
-        if style_key == "curiosity_spark":
-            return f"《{title}》胜在切口新鲜，适合点开看看这个陌生角度。"
-        return f"《{title}》这条切口挺顺的，先丢给你看看，说不定正好能对上你当下的兴趣。"
+    @classmethod
+    def _existing_or_neutral_copy(cls, content: DiscoveredContent) -> tuple[str, str]:
+        """Use an intact pair or stick to source metadata, never evaluator diagnostics."""
+        expression = content.pool_expression.strip()
+        label = content.pool_topic_label.strip()
+        if expression and label:
+            return expression, label
+        return cls._fallback_expression(content), cls._fallback_topic_label(content)
 
     @staticmethod
-    def _fallback_topic_label(profile: SoulProfile) -> str:
-        if profile.core_traits:
-            return f"你最近那股偏{profile.core_traits[0]}的状态"
-        return "想先丢给你的一条"
+    def _fallback_expression(content: DiscoveredContent) -> str:
+        title = content.title.strip()
+        author = (content.up_name or content.author_name).strip()
+        if not title:
+            return f"想和你聊聊{author}的这条内容。" if author else "这条内容，你怎么看？"
+        attribution = f"{author}的" if author else ""
+        return f"{attribution}《{title}》，你怎么看？"
+
+    @staticmethod
+    def _fallback_topic_label(content: DiscoveredContent) -> str:
+        return content.topic_group.strip() or content.title.strip() or "聊聊这条"
 
     @staticmethod
     def _mmr_embedding_text(content: DiscoveredContent) -> str:

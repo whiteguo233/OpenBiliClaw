@@ -6644,8 +6644,198 @@ async def test_serve_compatibility_path_keeps_legacy_shape_without_scope() -> No
 
 
 @pytest.mark.asyncio
+async def test_realtime_cards_share_profile_keep_full_evidence_and_match_reversed_ids() -> None:
+    rows = [_pool_row("BVphoto", "bilibili"), _pool_row("ZHfilm", "zhihu")]
+    rows[0].update(
+        description="取景" * 240 + "焦段对比",
+        temporal_evaluated_at="2026-08-01T09:36:00Z",
+        published_at="2025-07-30",
+    )
+    rows[1].update(body_text="长文原文", content_type="article", up_name="作者乙")
+    stub = _LegacyCompatDB(rows)
+    calls: list[tuple[str, str, bool]] = []
+
+    class BatchModel:
+        async def complete_structured_task(
+            self, *, caller: str, user_input: str, inject_core_memory: bool = True, **kwargs: object
+        ) -> LLMResponse:
+            calls.append((caller, user_input, inject_core_memory))
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {
+                            "bvid": row["bvid"],
+                            "expression": f"新文案 {row['bvid']}",
+                            "topic_label": row["title"],
+                        }
+                        for row in reversed(_content_batch_from_prompt(user_input))
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+
+    engine = RecommendationEngine(llm=BatchModel(), database=stub)  # type: ignore[arg-type]
+    result = await engine.serve(_build_profile(), limit=2, expression_mode="realtime")
+
+    assert len(result) == 2
+    assert len(calls) == 1
+    caller, message, inject = calls[0]
+    assert caller == "recommendation.expression"
+    assert not inject
+    assert message.count("<profile_core>") == 1
+    assert message.count('"name":"纪录片"') == 1
+    payload = {item["bvid"]: item for item in _content_batch_from_prompt(message)}
+    assert payload["BVphoto"]["source_platform"] == "bilibili"
+    assert payload["BVphoto"]["description"] == rows[0]["description"]
+    assert payload["BVphoto"]["evaluated_at"] == rows[0]["temporal_evaluated_at"]
+    assert payload["BVphoto"]["published_at"] == rows[0]["published_at"]
+    assert payload["ZHfilm"]["source_platform"] == "zhihu"
+    assert payload["ZHfilm"]["body_text"] == "长文原文"
+    for rec, saved in zip(result, stub.inserted, strict=True):
+        assert saved["expression"] == rec.expression == f"新文案 {rec.content.bvid}"
+        assert saved["topic"] == rec.topic_label == rec.content.title
+        assert rec.content.pool_expression == f"{rec.content.bvid} 的文案。"
+
+
+@pytest.mark.asyncio
+async def test_realtime_batch_keeps_semantic_interest_order_per_card() -> None:
+    embedded: list[str] = []
+
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            embedded.append(text)
+            return [1.0, 0.0] if "摄影" in text else [0.0, 1.0]
+
+    profile = _build_profile()
+    profile.preferences.interests.append(InterestTag(name="摄影", category="拍摄", weight=0.8))
+    stub = _LegacyCompatDB([_pool_row("摄影", "bilibili"), _pool_row("纪录片", "zhihu")])
+    llm = _DummyLLM()
+    engine = RecommendationEngine(llm=llm, database=stub, embedding_service=Embedding())  # type: ignore[arg-type]
+    await engine.serve(profile, limit=2, expression_mode="realtime")
+
+    assert len(llm.calls) == 1
+    items = _content_batch_from_prompt(str(llm.calls[0]["user_input"]))
+    assert len(items) == 2
+    for item in items:
+        assert item["related_interests"][0]["name"] == item["bvid"]
+    assert embedded.count("摄影") == embedded.count("纪录片") == 1
+
+
+@pytest.mark.asyncio
+async def test_realtime_batch_persists_history_without_overwriting_pool(tmp_path: Path) -> None:
+    db = Database(tmp_path / "realtime.db")
+    db.initialize()
+    items = [
+        DiscoveredContent(
+            bvid=f"BV{i}",
+            title=name,
+            topic_group=name,
+            relevance_score=0.95,
+            pool_expression=f"池文案 {i}",
+            pool_topic_label=f"标签 {i}",
+        )
+        for i, name in enumerate(("摄影构图", "纪录片选材", "手工制琴"))
+    ]
+    _seed_pool(db, items)
+    model = _CopyReadyExpressionLLM()
+    engine = RecommendationEngine(llm=model, database=db)
+    cards = await engine.generate_recommendations(
+        discovered=None, profile=_build_profile(), limit=3
+    )
+    assert model.batch_sizes == [3]
+    assert len(cards) == 3
+    assert all(rec.recommendation_id > 0 for rec in cards)
+    history = {row["bvid"]: row["expression"] for row in db.get_recommendations()}
+    cached = {row["bvid"]: row for row in db.get_cached_content()}
+    for item in items:
+        assert history[item.bvid] == f"{item.bvid} 的按需推荐文案。"
+        assert cached[item.bvid]["pool_expression"] == item.pool_expression
+        assert cached[item.bvid]["pool_topic_label"] == item.pool_topic_label
+
+
+@pytest.mark.asyncio
+async def test_realtime_large_request_caps_groups_and_stops_during_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.recommendation.engine._DEFAULT_EXPRESSION_BATCH_SIZE", 2)
+    rows = [_pool_row(f"BV{i}", "bilibili") for i in range(4)]
+    for failure in (False, True):
+        model = _CopyReadyExpressionLLM(fail_first=failure)
+        engine = RecommendationEngine(llm=model, database=_LegacyCompatDB(rows))  # type: ignore[arg-type]
+        result = await engine.serve(_build_profile(), limit=4, expression_mode="realtime")
+        assert len(result) == 4
+        assert model.batch_sizes == ([2] if failure else [2, 2])
+        for rec in result:
+            expected = (
+                rec.content.pool_expression if failure else f"{rec.content.bvid} 的按需推荐文案。"
+            )
+            assert rec.expression == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["partial", "empty", "duplicated", "unknown", "quota"])
+async def test_realtime_batch_falls_back_to_matching_complete_pool_pair(failure: str) -> None:
+    rows = [_pool_row("BV1", "bilibili"), _pool_row("BV2", "zhihu")]
+    stub = _LegacyCompatDB(rows)
+    calls = 0
+
+    class PartialModel:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            nonlocal calls
+            calls += 1
+            if failure == "quota":
+                raise LLMRateLimitError("insufficient_quota")
+            answer = {"bvid": "BV1", "expression": "实时文案", "topic_label": "实时标签"}
+            output = {
+                "partial": [None, answer],
+                "empty": [],
+                "duplicated": [answer, {**answer, "bvid": "BV2"}],
+                "unknown": [{**answer, "bvid": "other"}],
+            }[failure]
+            return LLMResponse(content=json.dumps(output))
+
+    engine = RecommendationEngine(llm=PartialModel(), database=stub)  # type: ignore[arg-type]
+    result = await engine.serve(_build_profile(), limit=2, expression_mode="realtime")
+    assert len(result) == 2
+    assert calls == 1
+    for rec in result:
+        expected = (
+            ("实时文案", "实时标签")
+            if rec.content.bvid == "BV1" and failure == "partial"
+            else (rec.content.pool_expression, rec.content.pool_topic_label)
+        )
+        assert (rec.expression, rec.topic_label) == expected
+
+
+@pytest.mark.asyncio
+async def test_realtime_single_failure_uses_copy_or_neutral_title_without_invented_claims() -> None:
+    class BadModel:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            return LLMResponse(content="{}")
+
+    engine = RecommendationEngine(llm=BadModel(), database=_LegacyCompatDB([]))  # type: ignore[arg-type]
+    item = DiscoveredContent(
+        bvid="BV1",
+        title="镜头焦段",
+        topic_group="相机",
+        style_key="hands_on",
+        relevance_reason="内部评估",
+        pool_expression="  之前的文案  ",
+        pool_topic_label=" 原标签 ",
+    )
+    assert await engine.generate_expression(item, _build_profile()) == ("之前的文案", "原标签")
+    item.pool_topic_label = ""
+    expression, label = await engine.generate_expression(item, _build_profile())
+    assert "镜头焦段" in expression
+    assert label == "相机"
+    assert all(text not in expression for text in ("内部评估", "照着用", "之前的文案", "理性"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_sibling", [False, True])
 async def test_realtime_legacy_serve_rechecks_temporal_gate_after_provider_io(
     monkeypatch: pytest.MonkeyPatch,
+    with_sibling: bool,
 ) -> None:
     first_check = datetime(2026, 8, 12, 12, 0, tzinfo=UTC)
     row = _pool_row("BVEXPIRING", "bilibili")
@@ -6670,17 +6860,24 @@ async def test_realtime_legacy_serve_rechecks_temporal_gate_after_provider_io(
 
     monkeypatch.setattr("openbiliclaw.recommendation.engine.datetime", _SteppedDateTime)
     llm = _DummyLLM()
-    stub = _LegacyCompatDB([row])
+    rows = [row, _pool_row("STABLE", "zhihu")] if with_sibling else [row]
+    stub = _LegacyCompatDB(rows)
     engine = RecommendationEngine(llm=llm, database=stub)  # type: ignore[arg-type]
 
     result = await engine.serve_with_result(
         _build_profile(),
-        limit=1,
+        limit=len(rows),
         expression_mode="realtime",
     )
     await asyncio.sleep(0)
 
     assert len(llm.calls) == 1  # The row crossed its TTL during provider I/O.
+    if with_sibling:
+        assert "<content_batch>" in str(llm.calls[0]["user_input"])
+        assert [item.content.bvid for item in result.items] == ["STABLE"]
+        assert [item["bvid"] for item in stub.inserted] == ["STABLE"]
+        assert engine._last_served_bvids == frozenset({"STABLE"})
+        return
     assert result.items == []
     assert stub.insert_calls == 0
     assert stub.inserted == []
