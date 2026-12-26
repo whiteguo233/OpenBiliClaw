@@ -2374,9 +2374,11 @@ _BATCH_EXPRESSION_SYSTEM_PROMPT = (
 )
 
 _BATCH_EXPRESSION_REQUEST = (
-    '逐条概括，保留原文里关键的数字、名称和结论的限制条件。只输出一个 JSON 对象，字段 "items" 是与输入等长同序的数组。'
-    '每项写三个非空字符串。原样带回 "bvid"（缺失时用 content_id），'
-    '先写 "topic_label"（主题），再写 "expression"（推荐语，直接发给朋友）。'
+    '只输出一个 JSON 对象，"items" 数组与输入等长同序。'
+    '每项只写三个非空字符串。原样带回 "bvid"（缺失时用 content_id），'
+    '先写 "topic_label"（主题），再写 "expression"'
+    "（给朋友的推荐语，转述本条具体事实，保留关键数字、名称和结论的限制条件，"
+    "不给泛泛的建议）。"
 )
 
 

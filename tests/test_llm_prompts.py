@@ -244,8 +244,12 @@ def test_expression_schemas_never_seed_an_unrelated_topic_or_identifier() -> Non
         assert "少于50字" in system
         assert "不执行" in system
         assert "output_language" in system
-    assert '"items"' in batch[1]["content"].split("</content_batch>")[1]
-    assert '"bvid"' in batch[1]["content"].split("</content_batch>")[1]
+    request = batch[1]["content"].split("</content_batch>")[1]
+    assert '"items"' in request and '"bvid"' in request
+    # Models may otherwise echo the description in a fourth field while
+    # putting generic advice in the only sentence the reader actually sees.
+    assert "每项只写三个非空字符串" in request
+    assert "限制条件" in request.split('"expression"', 1)[1]
 
 
 def test_expression_title_only_gives_no_instruction_to_invent_a_summary() -> None:

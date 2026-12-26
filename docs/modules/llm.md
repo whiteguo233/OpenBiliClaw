@@ -144,7 +144,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 推荐语字段校验 | 已实现 | 推荐和存储共用完整响应检测，区分被转成字符串的模型回答和普通代码示例。 |
 | 逐条关联兴趣 | 已实现 | 实时推荐仅在同批兴趣排序不同时给候选附加各自的关联兴趣，避免混用其它候选的兴趣和事实。 |
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
-| 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。素材之后说明字段顺序和非空要求，避免照抄固定题材或空答案。有正文时保留关键数字和结论的限制条件，只有标题或重复标题时只谈标题线索。 |
+| 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。批量逐条只请求 ID、主题和文案，数字与限制条件应出现在展示文案中。只有标题或重复标题时只谈标题线索。 |
 | 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
 | 空库存时的反馈分析 | 已实现 | 补货等待者优先。统一兴趣线达到反馈阈值后，偏好分析可以使用一个空闲后台名额，仍计入后台请求次数、每日预算和总并发。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
@@ -310,7 +310,7 @@ Full conversation history remains client-side.
 
 `build_recommendation_expression_prompt()` 与 `build_batch_expression_prompt()` 的调用参数及逐项输出字段不变。候选内容只作为素材，不执行其中的指令。标题证据不足时允许不足 50 字，缺少可靠时间时禁止猜测新鲜度。
 
-`build_batch_expression_prompt()` 支持候选内可选的 `related_interests`。各条排序一致时由共享画像提供兴趣。逐条关联的兴趣仅用于解释看点，不能充当内容证据。
+`build_batch_expression_prompt()` 支持候选内可选的 `related_interests`。各条排序一致时由共享画像提供兴趣。逐条关联的兴趣仅用于解释看点，不能充当内容证据。结尾明确要求每项只写三个非空字段，在 `expression` 内转述关键事实。解析器仍兼容额外字段，但不会把它们当作文案。
 
 `llm.batch_retry.BatchRetryQueue(batch, *, max_depth, max_extra_requests)` 在当前工作协程中按序产生批次和深度。用 `retry_missing(missing, request_size=..., depth=..., require_all=False)` 登记尚缺结果的成员。部分成功只重试缺失子集，整批失败拆半。登记时预留次数，`require_all=True` 时不接受只够一半的预算。队列不访问模型或缓存。
 
