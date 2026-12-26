@@ -4902,6 +4902,61 @@ async def test_precompute_batch_split_retry_halves_on_reasoning_budget() -> None
 
 
 @pytest.mark.asyncio
+async def test_copy_keeps_valid_neighbors_of_a_scalar_without_resending(tmp_path: Path) -> None:
+    class _Partial:
+        calls = 0
+
+        async def complete_structured_task(self, **_: Any) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(
+                provider="test",
+                content=json.dumps(
+                    [
+                        {"bvid": "C", "expression": "推荐丙", "topic_label": "丙"},
+                        "skipped",
+                        {"bvid": "A", "expression": "推荐甲", "topic_label": "甲"},
+                    ]
+                ),
+            )
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [DiscoveredContent(bvid=key, title=key) for key in "ABC"]
+    _seed_pool(db, items, precomputed=False)
+    llm = _Partial()
+    engine = RecommendationEngine(llm=llm, database=db)
+    assert await engine._precompute_batch_with_split_retry(items, _build_profile()) == 2
+    assert [i.pool_expression for i in items] == ["推荐甲", "", "推荐丙"]
+    assert llm.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_classification_rejects_invalid_scores_without_losing_neighbors(
+    tmp_path: Path,
+) -> None:
+    scores = [True, "NaN", "Infinity", -1, 1.01, None, "invalid", "0.75"]
+
+    class _Scores:
+        async def complete_structured_task(self, **_: Any) -> LLMResponse:
+            return LLMResponse(
+                provider="test",
+                content=json.dumps(
+                    [
+                        {"bvid": f"BV_{i}", "score": score, "reason": "details"}
+                        for i, score in enumerate(scores)
+                    ]
+                ),
+            )
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [DiscoveredContent(bvid=f"BV_{i}") for i in range(len(scores))]
+    await RecommendationEngine(llm=_Scores(), database=db)._classify_batch(items, _build_profile())
+    assert [i.relevance_score for i in items] == [0.01] * 7 + [0.75]
+    assert [i.relevance_reason for i in items] == ["classification_failed"] * 7 + ["details"]
+
+
+@pytest.mark.asyncio
 async def test_expression_single_candidate_rejects_two_unkeyed_results(tmp_path: Path) -> None:
     class _OverfullLLM:
         async def complete_structured_task(self, **_: object) -> LLMResponse:

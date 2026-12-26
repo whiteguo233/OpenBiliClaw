@@ -4144,6 +4144,76 @@ async def test_evaluate_batch_retries_only_missing_keyed_members() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sparse-json", "production"])
+async def test_bad_scalar_member_only_retries_its_own_candidate(transport: str) -> None:
+    class _Partial:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def complete_structured_task(self, *, user_input: str, **_: Any) -> object:
+            items = _batch_prompt_items(user_input)
+            self.calls.append([str(item["title"]) for item in items])
+            rows: list[object] = []
+            for item in reversed(items):
+                title = str(item["title"])
+                if len(self.calls) == 1 and title == "B":
+                    rows.append(None)
+                    continue
+                key = "id" if "id" in item else "bvid"
+                rows.append({key: item[key], "score": 0.8, "reason": f"for {title}"})
+            return _SlowResponse(json.dumps({"results": rows}))
+
+    llm = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+    items = [DiscoveredContent(bvid=key, title=key) for key in "ABC"]
+    assert (
+        await engine._evaluate_batch(items, _build_profile(), apply_batch_caps=False) == [0.8] * 3
+    )
+    assert llm.calls == [["A", "B", "C"], ["B"]]
+    assert [item.relevance_reason for item in items] == ["for A", "for B", "for C"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_scores_never_bind_ambiguous_or_conflicting_platform_aliases() -> None:
+    class _AliasProvider:
+        async def complete_structured_task(self, **_: object) -> object:
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"content_id": "42", "score": 0.99, "reason": "ambiguous"},
+                        {"bvid": "reddit:42", "content_id": "42", "score": 0.8, "reason": "ok"},
+                        {"bvid": "BV_A", "content_id": "99", "score": 0.9, "reason": "wrong"},
+                        {"bvid": "BV_B", "score": 0.8, "reason": "first"},
+                        {"content_id": "7", "score": 0.7, "reason": "duplicate"},
+                        {"bvid": True, "score": 0.9, "reason": "boolean"},
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_AliasProvider(), evaluation_candidate_transport="production"
+    )
+    items = [
+        DiscoveredContent(bvid="twitter:42", content_id="42", source_platform="twitter"),
+        DiscoveredContent(bvid="reddit:42", content_id="42", source_platform="reddit"),
+        DiscoveredContent(bvid="BV_A", content_id="6"),
+        DiscoveredContent(bvid="BV_B", content_id="7"),
+        DiscoveredContent(bvid="True", content_id="8"),
+    ]
+    valid: set[int] = set()
+    scores = await engine._evaluate_batch(
+        items,
+        _build_profile(),
+        max_extra_requests=0,
+        apply_batch_caps=False,
+        valid_score_indices=valid,
+    )
+    assert scores == [0.0, 0.8, 0.0, 0.0, 0.0]
+    assert valid == {1}
+    assert items[1].relevance_reason == "ok"
+
+
+@pytest.mark.asyncio
 async def test_evaluate_batch_retries_duplicate_key_without_overwriting_valid_sibling() -> None:
     class _DuplicateKeyLLM:
         def __init__(self) -> None:

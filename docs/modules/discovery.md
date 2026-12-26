@@ -857,6 +857,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 |------|------|------|
 | 搜索与探索按需生成 | 已实现 | B 站搜索和跨域探索把实际需要的数量交给模型。搜索按归一化池提示和数量复用，探索先验证词条再占用方向名额。空结果不进缓存。 |
 | 评估缺项重试 | 已实现 | 先处理同层子批，避免一个异常子批耗完预算。单条失败不再重复请求，失败行清除旧分数，不进入有效结果缓存。 |
+| 评估响应逐条核对 | 已实现 | 模型遗漏一行或返回标量时保留其余有效行，旧线格式下重复、歧义或冲突的内容 ID 不写分。 |
 | 公开 Web 网络策略声明 | ✅ | `SourceFamilyRule.routed_by_network_mode=True` 与实际 HTTP 传输保持一致；来源地域不固定，`requires_overseas_network=False`。Ego 仍由宿主控制出口。 |
 | 动态流程采集预算 | ✅ | 正式执行复用试采的受限计划；后台修复携带持久化 `scope_limits`，模型重编制不能提高用户明确上限。 |
 | 动态来源身份贯通 | ✅ | `DiscoveredContent` 与候选写入携带 `source_id/source_name`；共享 pipeline 按实例做配额，按 canonical URL 去重，保留跨来源 provenance。 |
@@ -954,6 +955,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 推荐预热只在安全成功条件下写完成状态，便于下一轮重试失败的 source / sprite / embedding。
 
 ## 公开 API
+
+`eval_payload.resolve_content_results(payload, batch)` 把 `bvid` 与 `content_id` 的共同唯一匹配映射到原候选下标。只有整批都未提供标识时才返回 `None`，由各调用方决定能否按顺序绑定。稀疏评估仍独立使用 `resolve_local_evaluation_results()`。`parse_evaluation_score()` 只接受 0 到 1 的有限数值或对应字符串，拒绝布尔值。
 
 `evaluate_content_batch()` 按输入顺序返回分数，缺失沿用 0 分及明确原因。分批最多三层、六次额外请求，允许从部分成功的批次中单独补一条，已单独请求过的失败项不再原样重试。免费模型输入超限而无法完整拆分时保留原错误，Jev 不增加外层重试。
 

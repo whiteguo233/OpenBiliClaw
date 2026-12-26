@@ -28,7 +28,9 @@ from openbiliclaw.discovery.eval_payload import (
     InputBudgetFailure,
     InvalidEvaluationEvidence,
     build_canonical_evaluation_batch,
+    parse_evaluation_score,
     render_sparse_evaluation_json,
+    resolve_content_results,
     resolve_local_evaluation_results,
 )
 from openbiliclaw.discovery.eval_reason import normalize_evaluation_reason
@@ -446,6 +448,7 @@ def _parse_batch_evaluation_payload(raw: str) -> list[dict[str, Any]] | None:
         wrapper_keys=("results", "items", "evaluations", "scores", "data"),
         allow_singleton=True,
         item_predicate=lambda item: "score" in item,
+        preserve_invalid_slots=True,
     )
     if payload is None:
         parsed = parse_llm_json_tolerant(raw)
@@ -617,18 +620,6 @@ def _temporal_evidence_text_from_prompt_item(item: Mapping[str, object]) -> str:
     )
 
 
-def _content_result_keys(content: DiscoveredContent) -> set[str]:
-    """Stable keys that may identify a content item in batched LLM results."""
-    return {
-        key
-        for key in {
-            str(getattr(content, "bvid", "") or "").strip(),
-            str(getattr(content, "content_id", "") or "").strip(),
-        }
-        if key
-    }
-
-
 _PROMPT_VISIBLE_METRIC_FIELDS: tuple[str, ...] = (
     "view_count",
     "like_count",
@@ -761,36 +752,6 @@ def _batch_evaluation_content_item(
         "duration": content.duration,
         **_prompt_visible_content_fields(content),
     }
-
-
-def _batch_results_by_content_key(
-    payload: list[dict[str, Any]],
-    batch: list[DiscoveredContent],
-) -> dict[str, dict[str, Any]] | None:
-    """Return payload entries keyed by content ID when the LLM supplied IDs."""
-    valid_keys: set[str] = set()
-    for content in batch:
-        valid_keys.update(_content_result_keys(content))
-
-    matched: dict[str, dict[str, Any]] = {}
-    duplicated_keys: set[str] = set()
-    saw_identifier = False
-    for item in payload:
-        raw_key = str(item.get("bvid") or item.get("content_id") or "").strip()
-        if not raw_key:
-            continue
-        saw_identifier = True
-        if raw_key not in valid_keys:
-            continue
-        if raw_key in duplicated_keys:
-            continue
-        if raw_key in matched:
-            matched.pop(raw_key, None)
-            duplicated_keys.add(raw_key)
-            continue
-        matched[raw_key] = item
-
-    return matched if saw_identifier else None
 
 
 @dataclass
@@ -3931,15 +3892,15 @@ class ContentDiscoveryEngine:
             return [None] * len(batch)
 
         local_payload: list[dict[str, Any] | None] | None = None
-        payload_by_id: dict[str, dict[str, Any]] | None = None
+        payload_by_index: dict[int, dict[str, Any]] | None = None
         if canonical_batch is not None:
             local_payload = resolve_local_evaluation_results(
                 payload,
                 canonical_batch.local_ids,
             )
         else:
-            payload_by_id = _batch_results_by_content_key(payload, batch)
-            if payload_by_id is None and len(payload) != len(batch):
+            payload_by_index = resolve_content_results(payload, batch)
+            if payload_by_index is None and len(payload) != len(batch):
                 logger.warning(
                     "Batch evaluation result count mismatch without IDs (%d results for %d items), "
                     "falling back to single eval",
@@ -3958,17 +3919,10 @@ class ContentDiscoveryEngine:
                     raise RuntimeError("request-local evaluation identity map is inconsistent")
                 assert local_payload is not None
                 raw_item = local_payload[i]
-            elif payload_by_id is None:
+            elif payload_by_index is None:
                 raw_item = payload[i] if i < len(payload) else None
             else:
-                raw_item = next(
-                    (
-                        payload_by_id[key]
-                        for key in _content_result_keys(content)
-                        if key in payload_by_id
-                    ),
-                    None,
-                )
+                raw_item = payload_by_index.get(i)
             if raw_item is None:
                 results.append(None)
                 continue
@@ -4063,6 +4017,7 @@ class ContentDiscoveryEngine:
                 wrapper_keys=("results",),
                 allow_singleton=True,
                 item_predicate=lambda item: "id" in item,
+                preserve_invalid_slots=True,
             )
         except Exception:
             logger.warning(
@@ -4419,20 +4374,8 @@ class ContentDiscoveryEngine:
     def _validated_model_score(cls, raw_value: object) -> float | None:
         """Return a production-valid evaluator score without inventing zero."""
 
-        if isinstance(raw_value, bool):
-            return None
-        if isinstance(raw_value, int | float):
-            value = float(raw_value)
-        elif isinstance(raw_value, str):
-            try:
-                value = float(raw_value)
-            except ValueError:
-                return None
-        else:
-            return None
-        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-            return None
-        return cls._clamp_score(value)
+        value = parse_evaluation_score(raw_value)
+        return cls._clamp_score(value) if value is not None else None
 
     @staticmethod
     def _merge_duplicates(results: list[DiscoveredContent]) -> list[DiscoveredContent]:

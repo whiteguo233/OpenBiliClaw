@@ -107,26 +107,32 @@ def extract_llm_json_list(
     wrapper_keys: tuple[str, ...] = (),
     allow_singleton: bool = False,
     item_predicate: JSONDictPredicate | None = None,
+    preserve_invalid_slots: bool = False,
 ) -> list[dict[str, JSONValue]] | None:
-    """Extract a schema-valid JSON object list from messy LLM output."""
+    """Extract a schema-valid JSON object list from messy LLM output.
+
+    Batch callers validating individual results may keep non-object members
+    as empty dicts. This preserves the original positions and cardinality
+    without treating an invalid row as a score or as an entire lost batch.
+    """
     keys = _merge_wrapper_keys(_DEFAULT_LIST_WRAPPER_KEYS, wrapper_keys)
+
+    def coerce(value: object, *, singleton: bool = False) -> list[JSONObject] | None:
+        return _coerce_candidate_list(
+            value,
+            wrapper_keys=keys,
+            allow_singleton=singleton,
+            item_predicate=item_predicate,
+            preserve_invalid_slots=preserve_invalid_slots,
+        )
+
     parsed = parse_llm_json_tolerant(content)
-    direct = _coerce_candidate_list(
-        parsed,
-        wrapper_keys=keys,
-        allow_singleton=False,
-        item_predicate=item_predicate,
-    )
+    direct = coerce(parsed)
     if direct is not None:
         return direct
 
     for snippet in reversed(_extract_json_array_snippets(content)):
-        candidate = _coerce_candidate_list(
-            parse_llm_json_tolerant(snippet),
-            wrapper_keys=keys,
-            allow_singleton=False,
-            item_predicate=item_predicate,
-        )
+        candidate = coerce(parse_llm_json_tolerant(snippet))
         if candidate is not None:
             return candidate
 
@@ -135,21 +141,11 @@ def extract_llm_json_list(
         return jsonl_candidate
 
     if allow_singleton:
-        singleton = _coerce_candidate_list(
-            parsed,
-            wrapper_keys=keys,
-            allow_singleton=True,
-            item_predicate=item_predicate,
-        )
+        singleton = coerce(parsed, singleton=True)
         if singleton is not None:
             return singleton
         for snippet in reversed(_extract_json_object_snippets(content)):
-            candidate = _coerce_candidate_list(
-                parse_llm_json_tolerant(snippet),
-                wrapper_keys=keys,
-                allow_singleton=True,
-                item_predicate=item_predicate,
-            )
+            candidate = coerce(parse_llm_json_tolerant(snippet), singleton=True)
             if candidate is not None:
                 return candidate
     return None
@@ -325,13 +321,14 @@ def _coerce_candidate_list(
     wrapper_keys: tuple[str, ...],
     allow_singleton: bool,
     item_predicate: JSONDictPredicate | None,
+    preserve_invalid_slots: bool,
 ) -> list[dict[str, JSONValue]] | None:
     for candidate in _iter_list_candidates(
         value,
         wrapper_keys=wrapper_keys,
         allow_singleton=allow_singleton,
     ):
-        coerced = _coerce_json_object_list(candidate)
+        coerced = _coerce_json_object_list(candidate, preserve_invalid_slots=preserve_invalid_slots)
         if coerced is None:
             continue
         if item_predicate is not None and not any(item_predicate(item) for item in coerced):
@@ -368,16 +365,23 @@ def _iter_list_candidates(
     return candidates
 
 
-def _coerce_json_object_list(value: object) -> list[dict[str, JSONValue]] | None:
+def _coerce_json_object_list(
+    value: object, *, preserve_invalid_slots: bool
+) -> list[dict[str, JSONValue]] | None:
     if not isinstance(value, list) or not value:
         return None
     results: list[dict[str, JSONValue]] = []
+    has_object = False
     for item in value:
         coerced_item = _coerce_json_value(item)
         if not isinstance(coerced_item, dict):
+            if preserve_invalid_slots:
+                results.append({})
+                continue
             return None
+        has_object = True
         results.append(coerced_item)
-    return results
+    return results if has_object else None
 
 
 def _coerce_candidate_object(

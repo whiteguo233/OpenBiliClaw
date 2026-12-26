@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from openbiliclaw.discovery.eval_payload import parse_evaluation_score, resolve_content_results
 from openbiliclaw.discovery.strategies._utils import (
     build_profile_summary,
     compact_content_prompt_profile_summary,
@@ -327,46 +328,6 @@ def _expression_content_summary(item: DiscoveredContent, *, batched: bool) -> di
         if item.content_id != item.bvid:
             fields["content_id"] = item.content_id
     return {key: value for key, value in fields.items() if value != "" and value is not None}
-
-
-def _batch_results_by_index(
-    payload: list[dict[str, Any]],
-    batch: list[DiscoveredContent],
-) -> dict[int, dict[str, Any]] | None:
-    """Bind results to unique input rows, or return None for an entirely unkeyed reply.
-
-    Platform-local IDs can collide. All supplied identifiers must agree on
-    exactly one row. Repeating that row via another alias is also a duplicate.
-    """
-    owners: dict[str, set[int]] = defaultdict(set)
-    for index, content in enumerate(batch):
-        for value in (content.bvid, content.content_id):
-            if key := str(value or "").strip():
-                owners[key].add(index)
-
-    matched: dict[int, dict[str, Any]] = {}
-    seen: set[int] = set()
-    saw_identifier = False
-    for item in payload:
-        keys = {
-            str(item[field]).strip()
-            for field in ("bvid", "content_id")
-            if item.get(field) is not None and str(item[field]).strip()
-        }
-        if not keys:
-            continue
-        saw_identifier = True
-        candidates = set.intersection(*(owners.get(key, set()) for key in keys))
-        if len(candidates) != 1:
-            continue
-        index = candidates.pop()
-        if index in seen:
-            matched.pop(index, None)
-            continue
-        seen.add(index)
-        matched[index] = item
-
-    return matched if saw_identifier else None
 
 
 def _has_copy_fields(result: dict[str, Any]) -> bool:
@@ -2365,6 +2326,7 @@ class RecommendationEngine:
             wrapper_keys=("results", "items", "evaluations", "scores", "data"),
             allow_singleton=True,
             item_predicate=lambda item: "score" in item,
+            preserve_invalid_slots=True,
         )
         if payload is None:
             raise ValueError("Expected classification JSON array or compatible wrapper.")
@@ -2376,7 +2338,7 @@ class RecommendationEngine:
                 len(batch),
             )
 
-        keyed_results = _batch_results_by_index(payload, batch)
+        keyed_results = resolve_content_results(payload, batch)
         if keyed_results is None and len(payload) != len(batch):
             logger.warning(
                 "Classification batch result count mismatch without IDs; marking %d items failed",
@@ -2396,10 +2358,12 @@ class RecommendationEngine:
                 content.relevance_score = 0.01
                 content.relevance_reason = "classification_failed"
                 continue
-            score_value = result.get("score", 0.0)
-            if not isinstance(score_value, (int, float, str)):
-                score_value = 0.0
-            score = max(0.0, min(1.0, float(score_value)))
+            score = parse_evaluation_score(result.get("score"))
+            if score is None:
+                logger.warning("Discarding invalid classification score for %s", content.bvid)
+                content.relevance_score = 0.01
+                content.relevance_reason = "classification_failed"
+                continue
             reason = validated_text_field(
                 result.get("reason", ""), field="reason", content_key=content.bvid
             )
@@ -4266,11 +4230,12 @@ class RecommendationEngine:
             wrapper_keys=("results", "items", "expressions", "data"),
             allow_singleton=True,
             item_predicate=_has_copy_fields,
+            preserve_invalid_slots=True,
         )
         if payload is None:
             raise ExpressionBatchMalformed(tuple(batch))
 
-        keyed_results = _batch_results_by_index(payload, batch)
+        keyed_results = resolve_content_results(payload, batch)
         if keyed_results is None and (len(batch) != 1 or len(payload) != 1):
             # Without IDs only one input and one response are unambiguous.
             # Preserve the existing bounded split and pending-copy policy.

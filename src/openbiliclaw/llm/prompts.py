@@ -2296,18 +2296,22 @@ _EXPRESSION_WRITING_RULES = """
   “值得一看”“强烈推荐”“不容错过”。
 """.strip()
 
-_RECOMMENDATION_EXPRESSION_SYSTEM_PROMPT = f"""
+_RECOMMENDATION_EXPRESSION_SYSTEM_PROMPT = (
+    """
 <task>为 <content_summary> 写一条推荐语。只输出严格 JSON 对象，填满下面的字段。</task>
 <rules>
-{_EXPRESSION_WRITING_RULES}
+"""
+    + _EXPRESSION_WRITING_RULES
+    + """
 - 只对照本条 published_at / published_label 与 content_summary.evaluated_at（评估这条内容时的权威当前时间）
   判断新旧。published_at 或 evaluated_at 缺失、无效时，不猜年龄，不说最新、刚发布、近期或今天。
   不根据标题年份、正文或模型知识推断发布时间。
 </rules>
 <output_schema>
-{{"expression":"","topic_label":""}}
+{"expression":"","topic_label":""}
 </output_schema>
-""".strip()
+"""
+).strip()
 
 
 def build_recommendation_expression_prompt(
@@ -2360,20 +2364,24 @@ def build_recommendation_expression_prompt(
 
 
 # 100% static system prompt for batch recommendation expression.
-_BATCH_EXPRESSION_SYSTEM_PROMPT = f"""
+_BATCH_EXPRESSION_SYSTEM_PROMPT = (
+    """
 <task>为 <content_batch> 每条候选各写一条推荐语。只输出等长、同序的严格 JSON 数组，填满每项字段。</task>
 <rules>
 - 原样带回每条 bvid（缺失时用 content_id），不要串用其它条目的细节。平台为 mixed 时按每条的 source_platform 选语气。
   每条 expression 开头措辞必须不同。
-{_EXPRESSION_WRITING_RULES}
+"""
+    + _EXPRESSION_WRITING_RULES
+    + """
 - 逐条对照自己的 published_at / published_label 与 evaluated_at（评估该条内容时的权威当前时间）
   判断新旧。published_at 或 evaluated_at 缺失、无效时，不猜年龄，不说最新、刚发布、近期或今天。
   不根据标题年份、正文、其它候选或模型知识推断发布时间。
 </rules>
 <output_schema>
-[{{"bvid":"","expression":"","topic_label":""}}]
+[{"bvid":"","expression":"","topic_label":""}]
 </output_schema>
-""".strip()
+"""
+).strip()
 
 
 def build_batch_expression_prompt(

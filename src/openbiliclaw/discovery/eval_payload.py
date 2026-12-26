@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import math
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.llm.evaluation_wire import (
     EvaluationWireError,
     project_evaluation_source_metadata,
     validate_canonical_evaluation_envelope,
 )
+
+if TYPE_CHECKING:
+    from openbiliclaw.discovery.engine import DiscoveredContent
 
 _OPTIONAL_STRING_FIELDS = (
     "body_text",
@@ -302,6 +306,61 @@ def _validate_canonical_batch(batch: CanonicalEvaluationBatch) -> None:
         raise CanonicalEvaluationPayloadError(str(exc)) from exc
     if validated != batch.as_payload():
         raise CanonicalEvaluationPayloadError("canonical envelope changed during validation")
+
+
+def parse_evaluation_score(raw_value: object) -> float | None:
+    """Accept only real, finite model scores in the evaluator's unit interval."""
+    if isinstance(raw_value, bool) or not isinstance(raw_value, int | float | str):
+        return None
+    try:
+        value = float(raw_value)
+    except (ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and 0.0 <= value <= 1.0 else None
+
+
+def resolve_content_results(
+    payload: list[dict[str, Any]],
+    batch: Sequence[DiscoveredContent],
+) -> dict[int, dict[str, Any]] | None:
+    """Bind results to unique input rows, or return None for an entirely unkeyed reply.
+
+    Platform-local IDs can collide. All supplied identifiers must agree on
+    exactly one row. Repeating that row via another alias is also a duplicate.
+    """
+    owners: dict[str, set[int]] = defaultdict(set)
+    for index, content in enumerate(batch):
+        for value in (content.bvid, content.content_id):
+            if key := str(value or "").strip():
+                owners[key].add(index)
+
+    matched: dict[int, dict[str, Any]] = {}
+    seen: set[int] = set()
+    saw_identifier = False
+    for item in payload:
+        identifiers = (item.get("bvid"), item.get("content_id"))
+        if any(
+            value is not None and (isinstance(value, bool) or not isinstance(value, str | int))
+            for value in identifiers
+        ):
+            # A malformed explicit ID must not enable positional binding.
+            saw_identifier = True
+            continue
+        keys = {str(value).strip() for value in identifiers if value is not None} - {""}
+        if not keys:
+            continue
+        saw_identifier = True
+        candidates = set.intersection(*(owners.get(key, set()) for key in keys))
+        if len(candidates) != 1:
+            continue
+        index = candidates.pop()
+        if index in seen:
+            matched.pop(index, None)
+            continue
+        seen.add(index)
+        matched[index] = item
+
+    return matched if saw_identifier else None
 
 
 def resolve_local_evaluation_results(

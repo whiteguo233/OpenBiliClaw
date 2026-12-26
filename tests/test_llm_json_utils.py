@@ -37,6 +37,25 @@ def test_extract_llm_json_list_accepts_common_wrappers() -> None:
         ) == [{"score": 0.8}]
 
 
+def test_extract_llm_json_list_preserves_positions_only_for_opted_in_batch_callers() -> None:
+    raw = '{"results":[null,{"score":0.8},"skipped",{"score":0.2},[{"score":0.9}]]}'
+    assert extract_llm_json_list(raw, item_predicate=_has_score) is None
+    assert extract_llm_json_list("[false, null, 3]", preserve_invalid_slots=True) is None
+    assert extract_llm_json_list(raw, item_predicate=_has_score, preserve_invalid_slots=True) == [
+        {},
+        {"score": 0.8},
+        {},
+        {"score": 0.2},
+        {},
+    ]
+    assert (
+        extract_llm_json_list(
+            '[null,"bad"]', item_predicate=_has_score, preserve_invalid_slots=True
+        )
+        is None
+    )
+
+
 def test_extract_llm_json_list_accepts_caller_wrapper_aliases() -> None:
     assert extract_llm_json_list(
         '{"hypotheses":[{"hypothesis":"h","confidence":0.6}]}',
