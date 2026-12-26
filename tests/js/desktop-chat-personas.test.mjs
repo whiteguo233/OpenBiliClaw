@@ -215,6 +215,35 @@ test("desktop slow persona catalog cannot delay current-session history or expos
   assert.equal(context.state.chat.length, 0);
 });
 
+test("desktop first send binds the reply target before probing and need not wait for the sidebar", async () => {
+  const probe = deferred();
+  const sidebar = deferred();
+  const calls = [];
+  const context = vm.createContext({
+    chatAgentCore: {}, state: { agentChat: { mode: "unknown" }, chat: [] },
+    ENDPOINTS: { chatSkills: "/skills" }, lastDialogueChatSignature: null,
+    dialogueContextSelection: { reply_to_turn_id: "selected" },
+    requestJsonStrict: () => probe.promise,
+    loadAgentChatPrefs() { context.state.agentChat.sessionId = "saved"; },
+    applyAgentChatChrome() {}, renderChat() {}, refreshChatPersonas() {},
+    refreshChatSessions: () => sidebar.promise, refreshChatApprovals() {}, refreshChatTasks() {},
+    refreshDialogueTurns: async () => {},
+    sendAgentChat: async (message, target) => { calls.push([message, target, context.state.agentChat.sessionId]); },
+  });
+  for (const name of ["initDesktopAgentChat", "agentChatEnabled", "sendChat"]) {
+    vm.runInContext(fn(name), context);
+  }
+  const startup = context.initDesktopAgentChat();
+  const first = context.sendChat("沿用上次的筛选条件");
+  context.dialogueContextSelection = null;
+  assert.deepEqual(calls, []);
+  probe.resolve({ skills: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [["沿用上次的筛选条件", "selected", "saved"]]);
+  sidebar.resolve();
+  await Promise.all([first, startup]);
+});
+
 test("desktop late shared bootstrap snapshot cannot replace an agent conversation", () => {
   const applied = [];
   const context = vm.createContext({

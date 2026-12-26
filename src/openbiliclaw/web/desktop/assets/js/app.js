@@ -172,6 +172,7 @@
       // 或 "legacy"（旧后端 / 探测失败，保持原有行为）。
       agentChat: {
         mode: "unknown",
+        modeProbe: null,
         sessionId: "default",
         sessions: [],
         includeArchived: false,
@@ -8143,25 +8144,29 @@ ${cardFeedbackBarHtml()}`;
     async function initDesktopAgentChat() {
       // agent 模式下不重探；legacy 模式每次进聊天页重试一次（后端可能先以
       // degraded 形态启动、之后才具备 agent 链路）。
-      if (!chatAgentCore || state.agentChat.mode === "agent") return;
-      try {
-        const payload = await requestJsonStrict(ENDPOINTS.chatSkills, { cache: "no-store", timeoutMs: 8000 });
-        if (!payload || !Array.isArray(payload.skills)) throw new Error("bad skills payload");
-        state.agentChat.mode = "agent";
-        state.agentChat.skills = payload.skills;
-      } catch {
-        // 旧后端没有 agent loop 端点：保持既有 legacy 聊天行为。
-        state.agentChat.mode = "legacy";
-        applyAgentChatChrome();
-        return;
-      }
-      loadAgentChatPrefs();
-      // The startup snapshot belongs to the legacy shared channel, not to
-      // the restored agent conversation. Clear it before exposing its chrome.
-      state.chat = [];
-      lastDialogueChatSignature = null;
-      renderChat();
-      applyAgentChatChrome();
+      const agent = state.agentChat;
+      if (!chatAgentCore || agent.mode === "agent" || agent.modeProbe) return;
+      // An immediate submission shares this probe. Restore its session and
+      // role before allowing a turn to be created on either stream.
+      agent.modeProbe = requestJsonStrict(ENDPOINTS.chatSkills, { cache: "no-store", timeoutMs: 8000 })
+        .catch(() => null)
+        .then((payload) => {
+          if (Array.isArray(payload?.skills)) {
+            agent.mode = "agent";
+            agent.skills = payload.skills;
+            loadAgentChatPrefs();
+            // The bootstrap history belongs to the shared legacy channel.
+            state.chat = [];
+            lastDialogueChatSignature = null;
+            renderChat();
+          } else {
+            agent.mode = "legacy";
+          }
+          applyAgentChatChrome();
+        })
+        .finally(() => { agent.modeProbe = null; });
+      await agent.modeProbe;
+      if (agent.mode !== "agent") return;
       void refreshChatPersonas();
       await Promise.allSettled([refreshChatSessions(), refreshChatApprovals(), refreshChatTasks()]);
       await refreshDialogueTurns().catch(() => {});
@@ -8643,8 +8648,7 @@ ${cardFeedbackBarHtml()}`;
       }
     }
 
-    async function sendAgentChat(message) {
-      const replyToTurnId = dialogueContextSelection?.["reply_to_turn_id"] || "";
+    async function sendAgentChat(message, replyToTurnId = dialogueContextSelection?.["reply_to_turn_id"] || "") {
       state.chat.push({ role: "user", text: message });
       renderChat({ forceBottom: true });
       const agentState = state.agentChat;
@@ -9252,16 +9256,14 @@ ${cardFeedbackBarHtml()}`;
     async function sendChat(message, options = {}) {
       // M8：主对话（scope=chat）在 agent 模式下走 /api/chat/agent/stream 多跳
       // 流；delight/probe 等其它 scope 与 legacy 模式保持原路径不变。
-      if (
-        agentChatEnabled() &&
-        String(options.scope || "chat") === "chat" &&
-        !options.contextPrefix
-      ) {
-        await sendAgentChat(message);
+      const replyToTurnId = dialogueContextSelection?.["reply_to_turn_id"] || "";
+      const mainChat = String(options.scope || "chat") === "chat" && !options.contextPrefix;
+      if (mainChat && state.agentChat.modeProbe) await state.agentChat.modeProbe;
+      if (mainChat && agentChatEnabled()) {
+        await sendAgentChat(message, replyToTurnId);
         return;
       }
       const payloadMessage = options.contextPrefix ? `${options.contextPrefix}\n\n${message}` : message;
-      const replyToTurnId = dialogueContextSelection?.["reply_to_turn_id"] || "";
       state.chat.push({ role: "user", text: message });
       state.chat.push({
         role: "agent",

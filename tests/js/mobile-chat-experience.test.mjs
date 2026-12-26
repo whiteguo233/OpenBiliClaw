@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { normalizeChatTurn } from "../../src/openbiliclaw/web/js/view-models.js";
 
 const mobile = readFileSync(new URL("../../src/openbiliclaw/web/js/views/chat.js", import.meta.url), "utf8");
 const shared = readFileSync(new URL("../../src/openbiliclaw/web/shared/dialogue-confirmation.js", import.meta.url), "utf8");
@@ -14,12 +15,15 @@ function fn(name) {
 test("mobile immediately renders the sent message after existing history", async () => {
   let release;
   let visible;
+  const streams = [];
   const context = vm.createContext({
     sending: false, activeSessionId: "a", currentSkillName: () => "", dialogueContextSelection: null,
     retainedDraft: "", turns: [{ turn_id: "old", scope: "chat", created_at: "2020-01-01", message: "旧消息" }],
     document: { getElementById: () => ({ value: "你好" }) }, userScrolledUp: true,
     setDialogueStatus() {}, chatSession: () => ({ session: "popup" }), agentLoopAvailable: true,
-    startChatTurn: () => new Promise(resolve => { release = resolve; }), driveAgentStream: async () => {},
+    normalizeChatTurn,
+    startChatTurn: () => new Promise(resolve => { release = resolve; }),
+    driveAgentStream: async (id, message) => { streams.push([id, message]); },
     render() { visible = context.OpenBiliClawDialogueConfirmation.selectDialogueTurns(context.turns); },
   });
   vm.runInContext(shared, context);
@@ -28,8 +32,11 @@ test("mobile immediately renders the sent message after existing history", async
   assert.equal(visible.at(-1).message, "你好");
   assert.equal(visible.at(-1).status, "pending");
   assert.equal(context.sending, true);
-  release({});
+  const pending = visible.at(-1);
+  release({ ...pending, status: "pending", message: " 你好 " });
   await request;
+  assert.equal(visible.at(-1).message, "你好");
+  assert.deepEqual(streams, [[pending.turn_id, "你好"]]);
 });
 
 test("mobile renders the final reply before history refresh and respects the reader", async () => {

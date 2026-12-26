@@ -241,6 +241,7 @@ LLM 实例设置页同样可选择 `opencode_go`（OpenCode Go 订阅网关）�
 | 首屏静态脚本合并 | ✅ | 固定顺序的包内脚本经 `DesktopAssets` 变为一次 defer 请求；最多保留两个内容版本和预压缩 gzip，独立资源入口继续可用 |
 | 配置应用状态恢复 | ✅ | 保存进入队列后每 2 秒查询应用状态，实时通知漏收或单次查询失败后继续恢复；终态停止查询，配置状态显示后台等待步骤/错误，保留新草稿 |
 | 聊天工作区自适应 | ✅ | legacy 与带会话侧栏模式均占满主区域可用宽度，不继承内容页 1120px 上限；消息气泡仍限宽，窄屏沿用侧栏浮层和输入框定位 |
+| 聊天首轮路由 | ✅ | 打开页面后立即提交主聊天时，先等本次能力探测确定模式。连续点击共用一次探测，恢复会话和角色后再创建消息。 |
 | M8 流式过程展示 | ✅ | `POST /api/chat/agent/stream` 真流式：thinking 过程文本 + 每步一行折叠工具摘要（可展开参数/结果）+ 审批卡内嵌；完成后整体折叠为「过程（N 步）」；`final` 落成答复气泡；历史回放从 `payload.agent_events` 重建同一视图 |
 | M8 会话列表 | ✅ | 侧栏（新建/切换/内联改名/归档/显示已归档），默认会话徽标，`active_turns>0` 活跃圆点，标题与预览轮询刷新（复用 2.5s 共享聊天轮询），当前会话持久化到 localStorage |
 | M8 skill 切换 | ✅ | 会话条 skill chip（图标+名称）弹出角色选择浮层（`GET /api/chat/skills`），按会话记忆选择、下一回合生效；`suggest_skill` 工具调用渲染为切换卡（一键切换/忽略） |
@@ -305,8 +306,11 @@ web/desktop/
 
 - **模式探测**：首次进入聊天 tab 时 `initDesktopAgentChat()` 拉
   `GET /api/chat/skills`；成功进入 agent 模式（`chatPage.has-agent-side`
-  两栏布局），失败保持 legacy 单栏布局。
-- **发送**：`sendChat()` 在 agent 模式且 `scope=chat` 时转
+  两栏布局），失败保持 legacy 单栏布局。同一个进行中的请求由连续进入和首次发送共享，
+  已确定为 agent 的页面不重复探测。失败后再次进入仍可重新探测。
+- `sendChat()` 提交主聊天时先记住用户选中的回复目标。若能力探测尚未完成，
+  等待该请求和会话、角色恢复，沿用 8 秒请求上限。侧栏与历史加载不阻塞发送。
+  探针和带有独立上下文的聊天继续走原路径。agent 模式下的主聊天转
   `sendAgentChat()`：先 `POST /api/chat/turns`（`streaming=true`，带
   `session_id` 与 `skill`）创建 pending turn，再消费
   `POST /api/chat/agent/stream` 的 SSE；每个事件经
