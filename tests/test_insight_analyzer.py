@@ -472,6 +472,50 @@ class TestUserVerdictSurvivesLaterAnalysis:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("evidence", [None, [], ["   "], [None, 1, {}], {"text": "自述"}, "单句"])
+async def test_new_insights_require_some_text_evidence_without_losing_valid_siblings(
+    evidence: object,
+) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
+
+    raw = {
+        "hypotheses": [
+            {"hypothesis": "无依据猜测", "confidence": 1.0, "evidence": evidence},
+            {"hypothesis": "遗漏依据", "confidence": 0.91},
+            {
+                "hypothesis": "在练习冲洗底片",
+                "confidence": 0.65,
+                "evidence": [None, "两次收藏暗房流程"],
+            },
+        ]
+    }
+    service = FakeStructuredService(json.dumps(raw))
+    result = await InsightAnalyzer(service).analyze(
+        awareness_notes=[AwarenessNote(observation="收藏了两篇关于暗房流程的教程。")],
+        preference={},
+        soul_profile={},
+    )
+    assert len(service.calls) == 1
+    assert [(row.hypothesis, row.evidence) for row in result] == [
+        ("在练习冲洗底片", ["两次收藏暗房流程"])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unsubstantiated_new_insights_cannot_consume_the_note_batch() -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    service = FakeStructuredService('{"hypotheses":[{"hypothesis":"喜欢音乐","evidence":[]}]}')
+    with pytest.raises(InsightGenerationError):
+        await InsightAnalyzer(service).analyze(
+            awareness_notes=[AwarenessNote(observation="今天没有新的观看或互动记录。")],
+            preference={},
+            soul_profile={},
+        )
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confidence", [True, "NaN", "Infinity", 10**400])
 async def test_insight_recovers_valid_siblings_and_rejects_false_confidence(
     confidence: object,
@@ -489,7 +533,7 @@ async def test_insight_recovers_valid_siblings_and_rejects_false_confidence(
                     },
                     None,
                     {"hypothesis": {"错位": True}, "confidence": 1.0},
-                    {"hypothesis": "偏好排练片段", "confidence": "0.76"},
+                    {"hypothesis": "偏好排练片段", "confidence": "0.76", "evidence": ["排练实拍"]},
                 ]
             }
         )

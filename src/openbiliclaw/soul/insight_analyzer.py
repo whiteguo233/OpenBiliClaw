@@ -107,11 +107,18 @@ class InsightAnalyzer:
         except (LLMProviderError, LLMServiceError) as exc:
             raise InsightGenerationError(str(exc)) from exc
         payload = self._parse_response(response.content)
-        return [
+        hypotheses = [
             self._build_hypothesis(item)
             for item in payload
             if isinstance(item, dict) and model_text(item.get("hypothesis"))
         ]
+        # Normalization can discard every evidence element, e.g. when a model
+        # copies note objects or emits only placeholders. Do not promote a
+        # guess or consume the batch if it produced no supported hypotheses.
+        supported = [item for item in hypotheses if item.evidence]
+        if payload and not supported:
+            raise InsightGenerationError("LLM returned no hypothesis with text evidence.")
+        return supported
 
     @staticmethod
     def _merge_confidence(
