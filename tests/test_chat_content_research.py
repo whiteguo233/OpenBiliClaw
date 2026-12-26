@@ -53,6 +53,32 @@ async def call(registry, name, **args):
     return json.loads(result.content)
 
 
+@pytest.mark.parametrize("pattern", ["原文  甲", '"\\\n\t', "A\x03B\x07\x12\r\n"])
+def test_passage_fills_each_page_and_round_trips_exact_raw_character_offsets(pattern):
+    from openbiliclaw.agent.tools.research_tools import _passage
+
+    text = (pattern * 1000)[:3000]
+    ref = {"url": "https://public.example/guide", "title": "指南", "material": "web_text"}
+    budget = 620
+    offset = 0
+    while offset < len(text):
+        wire = _passage(dict(ref), text[offset:], offset, False, budget)
+        page = json.loads(wire)
+        assert len(wire) <= budget and page["url"] == ref["url"]
+        assert page.get("offset", 0) == offset
+        assert page["content"] and text[offset:].startswith(page["content"])
+        offset += len(page["content"])
+        if offset == len(text):
+            assert not page["truncated"] and page["next_offset"] is None
+            break
+        assert page["truncated"] and page["next_offset"] == offset
+        # One further decoded character would exceed the JSON budget.
+        page["content"] += text[offset]
+        page["truncated"] = offset + 1 < len(text)
+        page["next_offset"] = offset + 1 if page["truncated"] else None
+        assert len(json.dumps(page, ensure_ascii=False, separators=(",", ":"))) > budget
+
+
 async def test_saved_and_collected_search_are_distinct_and_page_by_stable_key(library):
     registry = build_agent_tool_registry(AgentToolContext(database=library))
     first = await call(registry, "search_local_content", scope="favorite", query="NovaCut", limit=2)

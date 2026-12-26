@@ -547,6 +547,7 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
   chat agent loop (「聊一聊」) → POST /api/chat/agent/stream → API-owned durable producer
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
+                   → dispatch limit per turn → whole source links and decoded character offsets for paged text
                    → SourceScope (before link ingestion and tool execution)
                      → ResearchTurn → local collections / live platform connections / public web
                        → ResearchChannels → batches of ≤3 independent searches, one extension job per batch

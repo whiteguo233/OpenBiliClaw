@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import inspect
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class ToolComponentUnavailableError(RuntimeError):
@@ -54,6 +57,27 @@ def truncate_text(text: str, max_chars: int, *, hint: str = "") -> str:
     if max_chars < len(marker):
         return marker[: max(0, max_chars)]
     return text[: max_chars - len(marker)] + marker
+
+
+def fit_text_payload(text: str, budget: int, render: Callable[[str], str]) -> str | None:
+    """Fit the longest nonempty prefix, counting JSON escaping and metadata.
+
+    Check the uncut payload separately since its final-page metadata may
+    differ. For shorter prefixes, rendered length must be nondecreasing.
+    """
+    full = render(text)
+    if len(full) <= budget:
+        return full
+    low, high = 1, min(len(text) - 1, budget)
+    best = None
+    while low <= high:
+        mid = (low + high) // 2
+        candidate = render(text[:mid])
+        if len(candidate) <= budget:
+            low, best = mid + 1, candidate
+        else:
+            high = mid - 1
+    return best
 
 
 def short(value: Any, limit: int = 80) -> str:

@@ -19,8 +19,15 @@ from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.memory.manager import AGENT_NOTE_LAYERS
 
-from .common import clamp_int, maybe_await, require_component, short, truncate_text
-from .registry import Tool
+from .common import (
+    clamp_int,
+    fit_text_payload,
+    maybe_await,
+    require_component,
+    short,
+    truncate_text,
+)
+from .registry import Tool, tool_result_limit
 
 if TYPE_CHECKING:
     from .context import AgentToolContext
@@ -246,17 +253,12 @@ def _note_page(
     page = render([preview])
     if len(page) > max_chars:
         raise ValueError("笔记定位信息超过返回长度上限，请提高max_chars。")
-    # Escaped quotes and line breaks can cost more than one character.
-    low, high = 0, min(120, len(first["value"]))
-    while low < high:
-        mid = (low + high + 1) // 2
-        preview["value"] = first["value"][:mid]
-        candidate = render([preview])
-        if len(candidate) <= max_chars:
-            low, page = mid, candidate
-        else:
-            high = mid - 1
-    return page
+    return (
+        fit_text_payload(
+            first["value"][:120], max_chars, lambda text: render([{**preview, "value": text}])
+        )
+        or page
+    )
 
 
 async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
@@ -267,7 +269,7 @@ async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     keyword = str(args.get("keyword") or "").strip()
     layer = str(args.get("layer") or ("agent_notes" if key or keyword else "core")).strip().lower()
     configured = getattr(getattr(ctx, "config", None), "agent", None)
-    tool_budget = clamp_int(
+    tool_budget = tool_result_limit.get() or clamp_int(
         getattr(configured, "tool_result_max_chars", None),
         default=DEFAULT_TOOL_RESULT_MAX_CHARS,
         minimum=200,

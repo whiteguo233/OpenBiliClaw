@@ -459,7 +459,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Live copy · shared profile → per-card checks → expiry check → history        │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │
 │  Search · balance sources → check terms & links → deduplicate per platform    │
-│  Chat · desktop checks mode & session → posts & captions → citations & gaps   │
+│  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │
 │  Bilibili library: review and confirm two-way sync of selected lists          │

@@ -22,9 +22,9 @@ import httpx
 
 from openbiliclaw.sources.captions import CaptionTrack, Cue
 
-from .common import clamp_int
+from .common import clamp_int, fit_text_payload
 from .product_offers import offer_terms, product_offers, transaction_page, visible_offer
-from .registry import Tool
+from .registry import Tool, tool_result_limit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -534,23 +534,35 @@ async def _read_webpage(args: dict[str, Any]) -> str:
     result = await fetch_public_webpage(
         str(args.get("url", "")), args.get("max_chars", _DEFAULT_CONTENT_CHARS)
     )
-    rendered = json.dumps(result, ensure_ascii=False)
-    if len(rendered) <= _MAX_TOOL_OUTPUT_CHARS:
-        return rendered
-    # Keep source URLs and JSON framing intact under the agent's default
-    # 4000-character tool budget, including JSON escaping of body characters.
+    budget = min(_MAX_TOOL_OUTPUT_CHARS, tool_result_limit.get() or _MAX_TOOL_OUTPUT_CHARS)
+    return _render_webpage(result, budget)
+
+
+def _render_webpage(page: dict[str, Any], budget: int) -> str:
+    """Preserve complete citations and offer terms, including at custom loop limits."""
+    result = dict(page)
+
     content = str(result["content"])
-    result["truncated"] = True
-    low, high = 0, len(content)
-    while low < high:
-        middle = (low + high + 1) // 2
-        result["content"] = content[:middle]
-        if len(json.dumps(result, ensure_ascii=False)) <= _MAX_TOOL_OUTPUT_CHARS:
-            low = middle
-        else:
-            high = middle - 1
-    result["content"] = content[:low]
-    return json.dumps(result, ensure_ascii=False)
+
+    def render(prefix: str) -> str:
+        result["content"] = prefix
+        result["truncated"] = (
+            page["truncated"]
+            or len(prefix) < len(content)
+            or result.get("product_links") != page.get("product_links")
+        )
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+
+    # Product links are optional leads. Drop only whole links, without
+    # altering the original snapshot or omitting a condition on a price.
+    while result.get("product_links") and len(render(content[:1])) > budget:
+        result["product_links"] = result["product_links"][:-1]
+        if not result["product_links"]:
+            del result["product_links"]
+    rendered = fit_text_payload(content, budget, render)
+    if rendered is None:
+        raise WebReadingError("result_too_large", "网页来源信息超过工具上限，无法完整返回。")
+    return rendered
 
 
 def build_web_reading_tools(_ctx: AgentToolContext) -> list[Tool]:

@@ -416,6 +416,41 @@ async def test_tool_keeps_json_urls_and_trust_notice_within_default_loop_budget(
     assert result["source_trust"] == "untrusted_external_content"
 
 
+def test_webpage_budget_drops_only_complete_leads_and_keeps_the_snapshot() -> None:
+    page = {
+        "url": "https://public.example/catalog",
+        "source_notice": "引用资料",
+        "product_links": ["https://public.example/item/" + str(i) * 180 for i in range(4)],
+        "content": '原文  "保留"\n' * 111,
+        "truncated": False,
+    }
+    original = json.dumps(page, ensure_ascii=False, sort_keys=True)
+    text = web._render_webpage(page, 540)
+    result = json.loads(text)
+    assert len(text) <= 540 and result["truncated"]
+    assert result["product_links"] == page["product_links"][:2]
+    assert result["content"] and page["content"].startswith(result["content"])
+    assert json.dumps(page, ensure_ascii=False, sort_keys=True) == original
+    short = json.loads(web._render_webpage({**page, "content": "正文"}, 540))
+    assert short["content"] == "正文" and short["truncated"]
+
+
+def test_webpage_budget_never_returns_an_incomplete_offer_or_url() -> None:
+    page = {
+        "url": "https://public.example/item",
+        "source_notice": "引用资料",
+        "offers": [{"product": "甲", "price": "19", "terms": "适用条件" * 90}],
+        "content": "正文" * 700,
+        "truncated": False,
+    }
+    with pytest.raises(web.WebReadingError) as error:
+        web._render_webpage(page, 320)
+    assert error.value.code == "result_too_large" and not error.value.retryable
+    result = json.loads(web._render_webpage(page, 680))
+    assert result["offers"] == page["offers"] and result["url"] == page["url"]
+    assert result["truncated"] and result["content"]
+
+
 async def test_tool_cannot_accept_cookie_or_permission_overrides(network: dict[str, Any]) -> None:
     registry = ToolRegistry(web.build_web_reading_tools(AgentToolContext()))
     result = await registry.dispatch(

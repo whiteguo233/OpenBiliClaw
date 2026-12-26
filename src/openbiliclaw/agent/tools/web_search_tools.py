@@ -19,7 +19,7 @@ from openbiliclaw.discovery.inspiration_provider import parse_exa_search_payload
 from openbiliclaw.network import outbound_httpx_kwargs
 
 from .common import clamp_int, short
-from .registry import Tool
+from .registry import Tool, tool_result_limit
 
 if TYPE_CHECKING:
     from .context import AgentToolContext
@@ -227,6 +227,7 @@ def _parse_results(result: dict[str, Any]) -> tuple[list[dict[str, str]], bool]:
 
 
 def _render_results(rows: list[dict[str, str]], *, limit: int, partial: bool) -> str:
+    budget = min(MAX_RESULT_CHARS, tool_result_limit.get() or MAX_RESULT_CHARS)
     output: dict[str, Any] = {
         "provider": "Exa public MCP",
         "partial": partial,
@@ -243,22 +244,22 @@ def _render_results(rows: list[dict[str, str]], *, limit: int, partial: bool) ->
         if entry != row:
             output["truncated"] = True
         output["results"].append(entry)
-        if len(_json(output)) > MAX_RESULT_CHARS:
+        if len(_json(output)) > budget:
             output["truncated"] = True
             snippet = entry["snippet"]
             low, high = 0, len(snippet)
             while low < high:
                 middle = (low + high + 1) // 2
                 entry["snippet"] = short(snippet, middle)
-                if len(_json(output)) <= MAX_RESULT_CHARS:
+                if len(_json(output)) <= budget:
                     low = middle
                 else:
                     high = middle - 1
             entry["snippet"] = short(snippet, low) if low else ""
-        if len(_json(output)) > MAX_RESULT_CHARS:
+        if len(_json(output)) > budget:
             output["results"].pop()
             output["truncated"] = True
-            break
+            # A later, shorter source may still fit without clipping its URL.
     if rows and not output["results"]:
         raise WebSearchError("Exa 结果超出可完整返回的大小限制，请缩小查询范围。")
     return _json(output)

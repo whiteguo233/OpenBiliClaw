@@ -277,6 +277,25 @@ async def test_large_results_remain_valid_bounded_json_with_complete_urls(
     assert output["results"][0]["snippet"]
 
 
+async def test_shorter_later_web_result_can_fit_without_chopping_the_first_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openbiliclaw.agent.tools.registry import tool_result_limit
+
+    url = "https://example.com/" + "x" * 600
+    raw = f"Title: Long\nURL: {url}\nHighlights:\nFirst" + "\n\n---\n\n" + _row(2)
+    registry = _registry(monkeypatch, lambda _: httpx.Response(200, json=_envelope(raw)))
+    token = tool_result_limit.set(400)
+    try:
+        response = await registry.dispatch("search_web", {"query": "public"})
+    finally:
+        tool_result_limit.reset(token)
+    assert response.ok and len(response.content) <= 400
+    payload = json.loads(response.content)
+    assert payload["truncated"] and len(payload["results"]) == 1
+    assert payload["results"][0]["url"] == "https://docs.python.org/2/asyncio.html"
+
+
 async def test_unrenderable_record_is_not_reported_as_no_search_results(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
