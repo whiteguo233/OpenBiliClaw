@@ -8,6 +8,7 @@
 
 ```bash
 python -m scripts.benchmark_token_inputs
+python -m scripts.benchmark_token_inputs --retry-stress
 pytest -q tests/test_benchmark_token_inputs.py
 ```
 
@@ -16,10 +17,14 @@ pytest -q tests/test_benchmark_token_inputs.py
 ```bash
 bench_dir="$(mktemp -d)"
 git archive 94f40174 src/openbiliclaw | tar -x -C "$bench_dir"
-python -m pip install --target "$bench_dir/tools" tiktoken==0.14.0
+uv pip install --target "$bench_dir/tools" tiktoken==0.14.0
 for encoding in o200k_base cl100k_base; do
-    PYTHONPATH="$bench_dir/src:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" > "$bench_dir/base-$encoding.json"
-    PYTHONPATH="$PWD/src:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" > "$bench_dir/head-$encoding.json"
+    for revision in base head; do
+        source_dir="$PWD/src"
+        if [ "$revision" = base ]; then source_dir="$bench_dir/src"; fi
+        PYTHONPATH="$source_dir:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" > "$bench_dir/$revision-$encoding.json"
+        PYTHONPATH="$source_dir:$bench_dir/tools" python scripts/benchmark_token_inputs.py --encoding "$encoding" --retry-stress > "$bench_dir/stress-$revision-$encoding.json"
+    done
 done
 printf '%s\n' "$bench_dir"
 ```
@@ -38,3 +43,36 @@ printf '%s\n' "$bench_dir"
 | partial_evaluation | 16 条长正文，首次倒序回复中混入一个空值 | 仅重试缺失的 1 条，16 条评分及对应理由正确 |
 
 脚本验证模型看到了哪些证据、需要多少次请求以及回答如何写回。文案是否自然、推荐排序是否更合口味还需真实模型与用户反馈判断。
+
+## 同一脚本对照结果
+
+以 `94f40174` 为起点，固定同一套素材和时间。下表各场景各运行一次，计入补发。合计按原始输入量相加，长历史和故障场景占比较大。
+
+| 场景 | 调用次数 | o200k_base 输入 | 降幅 | cl100k_base 输入 | 降幅 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 画像重建 | 1 → 1 | 43,968 → 4,455 | 89.9% | 45,483 → 5,452 | 88.0% |
+| 普通聊天学习 | 1 → 1 | 4,483 → 2,425 | 45.9% | 4,833 → 2,775 | 42.6% |
+| 探针学习 | 1 → 1 | 4,483 → 974 | 78.3% | 4,833 → 1,132 | 76.6% |
+| 搜索 | 1 → 1 | 4,125 → 2,481 | 39.9% | 5,068 → 3,072 | 39.4% |
+| 探索 | 1 → 1 | 4,046 → 2,480 | 38.7% | 4,953 → 3,055 | 38.3% |
+| 后台文案 | 1 → 1 | 6,447 → 4,081 | 36.7% | 7,750 → 5,070 | 34.6% |
+| 实时五卡 | 5 → 1 | 13,176 → 2,783 | 78.9% | 16,539 → 3,579 | 78.4% |
+| 评分中缺一条 | 3 → 2 | 42,707 → 25,802 | 39.6% | 55,238 → 33,116 | 40.0% |
+| **合计** | **14 → 9** | **123,435 → 45,481** | **63.2%** | **144,697 → 57,251** | **60.4%** |
+
+两种分词方式得到相同的校验结果。画像仍含最新觉察与 24 条已确认内容，已否定假设不再出现。普通聊天仍可引用 96 个对象。后台文案由原来的 5 份重复简介、2 个错误平台降到各 0 个。两种文案路径都按原卡返回 5 组正确的推荐语和标签。16 条评分的补发规模由两批各 8 条变为单独补 1 条，评分和理由全部正确。
+
+## 重试压力测试
+
+`--retry-stress` 单独运行六组长正文，使用默认 `sparse-json` 评估输入和空画像。固定回复器只要收到任一指定的异常行，或超过指定的单批容量，就返回无法解析的文字。它不会提示模型调用方究竟是哪条出错。下表使用 `o200k_base`。这六组不计入上表。
+
+| 条件 | 调用次数 | 正确评分数 | 输入 token |
+| --- | ---: | ---: | ---: |
+| 16 条都可评分 | 1 → 1 | 16 → 16 | 33,475 → 33,475 |
+| 1 条持续失败 | 4 → 1 | 0 → 0 | 24,940 → 6,235 |
+| 2 条持续失败 | 7 → 3 | 0 → 0 | 45,461 → 20,521 |
+| 前 8 条持续失败 | 7 → 7 | 0 → 8 | 99,941 → 110,837 |
+| 16 条持续失败 | 7 → 7 | 0 → 0 | 99,941 → 118,101 |
+| 只接受不超过 4 条的批次 | 7 → 7 | 16 → 16 | 118,101 → 118,101 |
+
+每组均未接受异常行。按层安排重试让两半候选都得到处理机会。前半持续失败时能取回后半的 8 条评分。若两半全部失败，发送的候选总数会从 38 增至 48，尽管请求仍为 7 次，输入增加 18.2%。此处保留恢复可用结果的机会，尤其是小批次能正常工作的情况。实际开销取决于正文长度、模型失败类型和分布。

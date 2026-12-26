@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from scripts.benchmark_token_inputs import run_benchmark
+from scripts.benchmark_token_inputs import run_benchmark, run_retry_stress
 
 
 @pytest.mark.asyncio
@@ -41,3 +41,20 @@ async def test_benchmark_supports_a_counter_without_a_tokenizer_dependency() -> 
     report = await run_benchmark(count_tokens=len)
     for stats in report.values():
         assert stats["input_tokens"] == stats["input_chars"]
+
+
+@pytest.mark.asyncio
+async def test_retry_stress_counts_failed_input_and_recovers_valid_siblings() -> None:
+    report = await run_retry_stress(count_tokens=len)
+    assert report["healthy"]["correct_scores"] == 16
+    assert report["healthy"]["batch_sizes"] == [16]
+    assert report["singleton"]["batch_sizes"] == [1]
+    assert report["pair"]["batch_sizes"] == [2, 1, 1]
+    assert report["first_half_invalid"]["correct_scores"] == 8
+    assert report["capacity_four"]["correct_scores"] == 16
+    assert report["all_invalid"]["correct_scores"] == 0
+    assert report["all_invalid"]["input_tokens"] > report["healthy"]["input_tokens"]
+    for stats in report.values():
+        assert stats["calls"] == len(stats["batch_sizes"]) <= 7
+        assert stats["input_tokens"] == stats["input_chars"]
+        assert stats["invalid_accepted"] == 0

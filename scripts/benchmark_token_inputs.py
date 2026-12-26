@@ -13,6 +13,7 @@ import asyncio
 import json
 import tempfile
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
@@ -53,11 +54,25 @@ def _section(user: str, tag: str) -> Any:
     return json.loads(user.split(f"<{tag}>", 1)[1].split(f"</{tag}>", 1)[0])
 
 
+@dataclass(frozen=True)
+class _RetryCase:
+    """Reject requests containing specific rows or exceeding a simulated capacity."""
+
+    size: int = 16
+    bad_prefix: int = 0
+    capacity: int = 16
+
+    def rejects(self, rows: list[dict[str, Any]]) -> bool:
+        bad_titles = {f"样本{i}" for i in range(self.bad_prefix)}
+        return len(rows) > self.capacity or any(row["title"] in bad_titles for row in rows)
+
+
 class _Recorder:
     """Collect request sizes and respond with known IDs in reverse order."""
 
-    def __init__(self, count_tokens: _TokenCounter | None) -> None:
+    def __init__(self, count_tokens: _TokenCounter | None, retry: _RetryCase | None = None) -> None:
         self.count_tokens = count_tokens
+        self.retry = retry
         self.report: _Report = {}
         self.scope = ""
 
@@ -110,11 +125,13 @@ class _Recorder:
             payload = _section(user_input, "content_batch")
             rows = payload["items"] if isinstance(payload, dict) else payload
             stats.setdefault("batch_sizes", []).append(len(rows))
+            if self.retry and self.retry.rejects(rows):
+                return LLMResponse(content="unparseable", provider="test")
             key = "id" if "id" in rows[0] else "bvid"
             data = {
                 "results": [
                     None
-                    if stats["calls"] == 1 and row["title"] == "样本2"
+                    if self.retry is None and stats["calls"] == 1 and row["title"] == "样本2"
                     else {key: row[key], "score": 0.8, "reason": row["title"], **_UNKNOWN_TIME}
                     for row in reversed(rows)
                 ]
@@ -241,14 +258,20 @@ async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report
         text = "".join(message["content"] for message in prompts)
         recorder.record(case, text)["dislike_preserved"] = "理财荐股" in text
 
+    await _exercise_evaluation(recorder, profile)
+    return recorder.report
+
+
+async def _exercise_evaluation(recorder: _Recorder, profile: SoulProfile) -> None:
+    retry = recorder.retry
     candidates = [
         DiscoveredContent(
             bvid=f"BVtest{i}",
             title=f"样本{i}",
             source_strategy="trending",
-            body_text="成片与拍摄地点对照，标出两种焦段的取景范围。" * 30,
+            body_text="成片与拍摄地点对照，标出两种焦段的取景范围。" * (90 if retry else 30),
         )
-        for i in range(16)
+        for i in range(retry.size if retry else 16)
     ]
     valid: set[int] = set()
     clock = content_evaluation_clock(now=datetime(2026, 12, 27, tzinfo=UTC))
@@ -256,17 +279,42 @@ async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report
         scores = await ContentDiscoveryEngine(llm_service=recorder)._evaluate_batch(
             candidates, profile, apply_batch_caps=False, valid_score_indices=valid
         )
-    recorder.report["partial_evaluation"]["correct_scores"] = sum(
+    stats = recorder.report["partial_evaluation"]
+    stats["correct_scores"] = sum(
         index in valid and score == 0.8 and row.relevance_reason == row.title
         for index, (score, row) in enumerate(zip(scores, candidates, strict=True))
     )
-    return recorder.report
+    if retry:
+        stats["invalid_accepted"] = len(valid.intersection(range(retry.bad_prefix)))
+
+
+async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Measure the cost and recovery trade-off separately from the standard sample."""
+    cases = {
+        "healthy": _RetryCase(),
+        "singleton": _RetryCase(size=1, bad_prefix=1),
+        "pair": _RetryCase(size=2, bad_prefix=2),
+        "first_half_invalid": _RetryCase(bad_prefix=8),
+        "all_invalid": _RetryCase(bad_prefix=16),
+        "capacity_four": _RetryCase(capacity=4),
+    }
+    report: _Report = {}
+    for name, case in cases.items():
+        recorder = _Recorder(count_tokens, retry=case)
+        await _exercise_evaluation(recorder, SoulProfile())
+        report[name] = recorder.report["partial_evaluation"]
+    return report
 
 
 def main() -> None:
     """Print one aggregate JSON report for the selected checkout."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
+    parser.add_argument(
+        "--retry-stress",
+        action="store_true",
+        help="Run six long-input failure and recovery scenarios separately.",
+    )
     args = parser.parse_args()
     counter = None
     if args.encoding:
@@ -280,7 +328,8 @@ def main() -> None:
             return len(encoding.encode_ordinary(text))
 
         counter = count
-    report = asyncio.run(run_benchmark(count_tokens=counter))
+    run = run_retry_stress if args.retry_stress else run_benchmark
+    report = asyncio.run(run(count_tokens=counter))
     print(json.dumps({"encoding": args.encoding, "cases": report}, indent=2, sort_keys=True))
 
 
