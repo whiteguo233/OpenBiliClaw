@@ -81,6 +81,9 @@ class LLMProviderError(Exception):
 class LLMRateLimitError(LLMProviderError):
     """Raised when a provider rate-limits a request."""
 
+    # Automatic backoff retries are distinct from skipping a provider on cooldown.
+    retry_after_backoff: bool = True
+
 
 class LLMBudgetExhaustedError(LLMRateLimitError):
     """Raised when the self-imposed background LLM budget refuses a request.
@@ -92,6 +95,8 @@ class LLMBudgetExhaustedError(LLMRateLimitError):
     Callers that own a multi-call unit of work (e.g. the cognition cycle) catch
     it to stop between chunks instead of consuming the retry.
     """
+
+    retry_after_backoff = False
 
 
 class LLMDailyBudgetExceededError(LLMBudgetExhaustedError):
@@ -862,6 +867,20 @@ class LLMProvider(ABC):
             return False
 
 
+@dataclass(frozen=True)
+class _ProviderCooldown:
+    """Backoff state only. Never retain the request, provider exception or traceback."""
+
+    until: float
+    attempts: int
+    retry_after_backoff: bool
+
+    def error(self, provider_name: str) -> LLMRateLimitError:
+        error = LLMRateLimitError(f"Provider {provider_name} is cooling down after rate limit.")
+        error.retry_after_backoff = self.retry_after_backoff
+        return error
+
+
 class LLMRegistry:
     """Registry for LLM providers.
 
@@ -877,8 +896,7 @@ class LLMRegistry:
         self._providers: dict[str, LLMProvider] = {}
         self._provider_types: dict[str, str] = {}
         self._default: str = ""
-        self._rate_limited_until: dict[str, float] = {}
-        self._rate_limit_attempts: dict[str, int] = {}
+        self._cooldowns: dict[str, _ProviderCooldown] = {}
         # A non-empty fallback_provider IS the enable switch — there is no
         # separate boolean (the legacy [llm].fallback_enabled flag was never
         # consulted and has been removed; empty provider = fallback off).
@@ -1069,10 +1087,8 @@ class LLMRegistry:
         for position, provider_name in enumerate(order):
             has_next = position + 1 < len(order)
             attempted.append(provider_name)
-            if self._provider_on_cooldown(provider_name):
-                last_error = LLMRateLimitError(
-                    f"Provider {provider_name} is cooling down after rate limit."
-                )
+            if cooldown := self._provider_on_cooldown(provider_name):
+                last_error = cooldown.error(provider_name)
                 logger.warning("Provider %s is cooling down after rate limit.", provider_name)
                 continue
             provider = self.get(provider_name)
@@ -1084,13 +1100,12 @@ class LLMRegistry:
                     json_mode=json_mode,
                     reasoning_effort=reasoning_effort,
                 )
-                self._rate_limited_until.pop(provider_name, None)
-                self._rate_limit_attempts.pop(provider_name, None)
+                self._cooldowns.pop(provider_name, None)
                 response.instance_id = provider_name
                 return response
             except LLMRateLimitError as exc:
                 last_error = exc
-                self._mark_rate_limited(provider_name)
+                self._mark_rate_limited(provider_name, exc)
                 self._log_provider_failure(provider_name, has_next=has_next)
                 record_diagnostics_alert(
                     category="llm",
@@ -1158,9 +1173,9 @@ class LLMRegistry:
                 f"LLM provider '{target or provider_name}' is not registered "
                 f"or not chat-capable. Chat-capable providers: {available}"
             )
-        if self._provider_on_cooldown(target):
+        if cooldown := self._provider_on_cooldown(target):
             logger.warning("Provider %s is cooling down after rate limit.", target)
-            raise LLMRateLimitError(f"Provider {target} is cooling down after rate limit.")
+            raise cooldown.error(target)
 
         provider = self.get(target)
         try:
@@ -1172,12 +1187,11 @@ class LLMRegistry:
                 reasoning_effort=reasoning_effort,
                 model=model,
             )
-            self._rate_limited_until.pop(target, None)
-            self._rate_limit_attempts.pop(target, None)
+            self._cooldowns.pop(target, None)
             response.instance_id = target
             return response
-        except LLMRateLimitError:
-            self._mark_rate_limited(target)
+        except LLMRateLimitError as exc:
+            self._mark_rate_limited(target, exc)
             logger.warning("Provider %s rate-limited exact routed call.", target)
             record_diagnostics_alert(
                 category="llm",
@@ -1254,10 +1268,8 @@ class LLMRegistry:
                 continue
             supports_any = True
             attempted.append(provider_name)
-            if self._provider_on_cooldown(provider_name):
-                last_error = LLMRateLimitError(
-                    f"Provider {provider_name} is cooling down after rate limit."
-                )
+            if cooldown := self._provider_on_cooldown(provider_name):
+                last_error = cooldown.error(provider_name)
                 logger.warning("Provider %s is cooling down after rate limit.", provider_name)
                 continue
             try:
@@ -1268,13 +1280,12 @@ class LLMRegistry:
                     max_tokens=max_tokens,
                     reasoning_effort=reasoning_effort,
                 )
-                self._rate_limited_until.pop(provider_name, None)
-                self._rate_limit_attempts.pop(provider_name, None)
+                self._cooldowns.pop(provider_name, None)
                 response.instance_id = provider_name
                 return response
             except LLMRateLimitError as exc:
                 last_error = exc
-                self._mark_rate_limited(provider_name)
+                self._mark_rate_limited(provider_name, exc)
                 self._log_provider_failure(provider_name, has_next=has_next)
                 record_diagnostics_alert(
                     category="llm",
@@ -1337,9 +1348,9 @@ class LLMRegistry:
             raise LLMToolCallUnsupportedError(
                 f"LLM provider '{target}' does not support native tool calling."
             )
-        if self._provider_on_cooldown(target):
+        if cooldown := self._provider_on_cooldown(target):
             logger.warning("Provider %s is cooling down after rate limit.", target)
-            raise LLMRateLimitError(f"Provider {target} is cooling down after rate limit.")
+            raise cooldown.error(target)
 
         provider = self.get(target)
         try:
@@ -1351,12 +1362,11 @@ class LLMRegistry:
                 reasoning_effort=reasoning_effort,
                 model=model,
             )
-            self._rate_limited_until.pop(target, None)
-            self._rate_limit_attempts.pop(target, None)
+            self._cooldowns.pop(target, None)
             response.instance_id = target
             return response
-        except LLMRateLimitError:
-            self._mark_rate_limited(target)
+        except LLMRateLimitError as exc:
+            self._mark_rate_limited(target, exc)
             logger.warning("Provider %s rate-limited exact routed call.", target)
             record_diagnostics_alert(
                 category="llm",
@@ -1444,9 +1454,9 @@ class LLMRegistry:
                 f"LLM provider '{target or provider_name}' is not registered "
                 f"or not chat-capable. Chat-capable providers: {available}"
             )
-        if self._provider_on_cooldown(target):
+        if cooldown := self._provider_on_cooldown(target):
             logger.warning("Provider %s is cooling down after rate limit.", target)
-            raise LLMRateLimitError(f"Provider {target} is cooling down after rate limit.")
+            raise cooldown.error(target)
 
         provider = self.get(target)
         try:
@@ -1484,8 +1494,8 @@ class LLMRegistry:
                     if not chunk.instance_id:
                         chunk.instance_id = target
                     yield chunk
-        except LLMRateLimitError:
-            self._mark_rate_limited(target)
+        except LLMRateLimitError as exc:
+            self._mark_rate_limited(target, exc)
             logger.warning("Provider %s rate-limited exact routed call.", target)
             record_diagnostics_alert(
                 category="llm",
@@ -1494,8 +1504,7 @@ class LLMRegistry:
                 source=target,
             )
             raise
-        self._rate_limited_until.pop(target, None)
-        self._rate_limit_attempts.pop(target, None)
+        self._cooldowns.pop(target, None)
 
     async def stream_complete_with_tools(
         self,
@@ -1585,9 +1594,9 @@ class LLMRegistry:
             raise LLMToolCallUnsupportedError(
                 f"LLM provider '{target}' does not support native tool calling."
             )
-        if self._provider_on_cooldown(target):
+        if cooldown := self._provider_on_cooldown(target):
             logger.warning("Provider %s is cooling down after rate limit.", target)
-            raise LLMRateLimitError(f"Provider {target} is cooling down after rate limit.")
+            raise cooldown.error(target)
 
         provider = self.get(target)
         try:
@@ -1625,8 +1634,8 @@ class LLMRegistry:
                     if not chunk.instance_id:
                         chunk.instance_id = target
                     yield chunk
-        except LLMRateLimitError:
-            self._mark_rate_limited(target)
+        except LLMRateLimitError as exc:
+            self._mark_rate_limited(target, exc)
             logger.warning("Provider %s rate-limited exact routed call.", target)
             record_diagnostics_alert(
                 category="llm",
@@ -1635,8 +1644,7 @@ class LLMRegistry:
                 source=target,
             )
             raise
-        self._rate_limited_until.pop(target, None)
-        self._rate_limit_attempts.pop(target, None)
+        self._cooldowns.pop(target, None)
 
     async def _stream_chain(
         self,
@@ -1670,10 +1678,8 @@ class LLMRegistry:
                 continue
             supports_any = True
             attempted.append(provider_name)
-            if self._provider_on_cooldown(provider_name):
-                last_error = LLMRateLimitError(
-                    f"Provider {provider_name} is cooling down after rate limit."
-                )
+            if cooldown := self._provider_on_cooldown(provider_name):
+                last_error = cooldown.error(provider_name)
                 logger.warning("Provider %s is cooling down after rate limit.", provider_name)
                 continue
             emitted_delta = False
@@ -1705,7 +1711,7 @@ class LLMRegistry:
                     # on another provider would duplicate text.
                     raise
                 last_error = exc
-                self._mark_rate_limited(provider_name)
+                self._mark_rate_limited(provider_name, exc)
                 self._log_provider_failure(provider_name, has_next=has_next)
                 record_diagnostics_alert(
                     category="llm",
@@ -1727,8 +1733,7 @@ class LLMRegistry:
                     source=provider_name,
                 )
             else:
-                self._rate_limited_until.pop(provider_name, None)
-                self._rate_limit_attempts.pop(provider_name, None)
+                self._cooldowns.pop(provider_name, None)
                 return
 
         if require_tool_support and not supports_any:
@@ -1815,23 +1820,20 @@ class LLMRegistry:
             return ordered[:1]
         return [ordered[0], fallback_provider]
 
-    def _provider_on_cooldown(self, provider_name: str) -> bool:
-        until = self._rate_limited_until.get(provider_name)
-        if until is None:
-            return False
-        if until > time.monotonic():
-            return True
-        self._rate_limited_until.pop(provider_name, None)
-        return False
+    def _provider_on_cooldown(self, provider_name: str) -> _ProviderCooldown | None:
+        state = self._cooldowns.get(provider_name)
+        return state if state is not None and state.until > time.monotonic() else None
 
-    def _mark_rate_limited(self, provider_name: str) -> None:
-        attempts = self._rate_limit_attempts.get(provider_name, 0) + 1
-        self._rate_limit_attempts[provider_name] = attempts
+    def _mark_rate_limited(self, provider_name: str, error: LLMRateLimitError) -> None:
+        previous = self._cooldowns.get(provider_name)
+        attempts = previous.attempts + 1 if previous else 1
         cooldown = min(
             self._RATE_LIMIT_MAX_COOLDOWN_SECONDS,
             self._RATE_LIMIT_COOLDOWN_SECONDS * (2 ** min(attempts - 1, 20)),
         )
-        self._rate_limited_until[provider_name] = time.monotonic() + cooldown
+        self._cooldowns[provider_name] = _ProviderCooldown(
+            time.monotonic() + cooldown, attempts, error.retry_after_backoff
+        )
         logger.warning(
             "Provider %s marked rate-limited; cooldown=%.0fs (attempt=%d)",
             provider_name,

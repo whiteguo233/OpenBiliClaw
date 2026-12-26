@@ -1,27 +1,21 @@
 from __future__ import annotations
 
-import time
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-from openbiliclaw.llm.base import LLMRegistry
+from openbiliclaw.llm.base import LLMRateLimitError, LLMRegistry
+
+if TYPE_CHECKING:
+    import pytest
 
 
-def test_rate_limit_backoff_grows_exponentially_and_caps() -> None:
+def test_rate_limit_backoff_grows_exponentially_and_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = 1000.0
+    monkeypatch.setattr("openbiliclaw.llm.base.time", SimpleNamespace(monotonic=lambda: clock))
     registry = LLMRegistry()
-
-    registry._mark_rate_limited("provider-a")
-    first = registry._rate_limited_until["provider-a"] - time.monotonic()
-    assert 55 <= first <= 65
-
-    registry._mark_rate_limited("provider-a")
-    second = registry._rate_limited_until["provider-a"] - time.monotonic()
-    assert 115 <= second <= 125
-
-    registry._mark_rate_limited("provider-a")
-    third = registry._rate_limited_until["provider-a"] - time.monotonic()
-    assert 235 <= third <= 245
-
-    # Repeated failures should eventually hit the cap, not grow forever.
-    for _ in range(10):
-        registry._mark_rate_limited("provider-a")
-    capped = registry._rate_limited_until["provider-a"] - time.monotonic()
-    assert capped <= registry._RATE_LIMIT_MAX_COOLDOWN_SECONDS + 1
+    for delay in (60, 120, 240, 480, 600, 600, 600):
+        registry._mark_rate_limited("provider-a", LLMRateLimitError("429"))
+        clock += delay - 1
+        assert registry._provider_on_cooldown("provider-a")
+        clock += 1
+        assert not registry._provider_on_cooldown("provider-a")

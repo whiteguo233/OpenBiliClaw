@@ -9,6 +9,7 @@ import pytest
 from openbiliclaw.cli import _await_with_progress_deadline, _InitProgressMarker
 from openbiliclaw.llm.base import LLMResponse
 from openbiliclaw.llm.prompts import build_preference_analysis_prompt
+from openbiliclaw.llm.service import is_llm_rate_limit_error
 from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
 
 
@@ -142,14 +143,19 @@ def test_initialization_deadline_scales_with_actual_prompt_batches() -> None:
 
 
 @pytest.mark.parametrize("chunk_size", [0, 2])
-@pytest.mark.parametrize("code", ["AUTH_FAILED", "QUOTA_EXCEEDED", "POLICY_INVALID"])
+@pytest.mark.parametrize(
+    "code", ["AUTH_FAILED", "QUOTA_EXCEEDED", "BALANCE_LOW", "POLICY_INVALID", "LEDGER_TAMPERED"]
+)
 async def test_free_permanent_error_is_not_retried_even_with_timeout_text(
-    chunk_size: int, code: str
+    chunk_size: int, code: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
     from openbiliclaw.llm.sponsored_errors import _ERROR_TYPES
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalysisError
 
+    monkeypatch.setattr(
+        "openbiliclaw.soul.preference_analyzer.PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0
+    )
     calls = 0
 
     class RejectedService:
@@ -166,6 +172,96 @@ async def test_free_permanent_error_is_not_retried_even_with_timeout_text(
             event_chunk_size=chunk_size,
         )
     assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_calls"),
+    [("local rate limit reached", 1), ("upstream rate limit reached", 2)],
+)
+async def test_chunked_free_rate_limit_respects_transport_retry(
+    message: str, expected_calls: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openbiliclaw.llm.base import LLMRateLimitError
+    from openbiliclaw.llm.service import LLMProviderExecutionError
+    from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+    from openbiliclaw.llm.sponsored_errors import SponsoredRateLimitedError
+    from openbiliclaw.soul.preference_analyzer import PreferenceAnalysisError
+
+    monkeypatch.setattr(
+        "openbiliclaw.soul.preference_analyzer.PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0
+    )
+    calls = 0
+
+    class LimitedService:
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                try:
+                    SponsoredChatAdapter._raise(SponsoredRateLimitedError(message))
+                except LLMRateLimitError as exc:
+                    raise LLMProviderExecutionError("rate limited") from exc
+            return LLMResponse(content='{"interests": []}', provider="siliconflow_free")
+
+    work = PreferenceAnalyzer(LimitedService()).analyze_events(
+        events=[{"title": "EVENT_A"}],
+        existing_preference={},
+        event_chunk_size=1,
+    )
+    if expected_calls == 1:
+        with pytest.raises(PreferenceAnalysisError, match="rate limited"):
+            await work
+    else:
+        await work
+    assert calls == expected_calls
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "retryable"),
+    [
+        ("QUOTA_EXCEEDED", "not enough quota", False),
+        ("BALANCE_LOW", "low balance", False),
+        ("RATE_LIMITED", "local rate limit reached", False),
+        ("RATE_LIMITED", "upstream rate limit reached", True),
+    ],
+)
+async def test_retry_policy_survives_registry_cooldown(
+    code: str, message: str, retryable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openbiliclaw.llm.base import LLMProviderError, LLMRegistry
+    from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+    from openbiliclaw.llm.sponsored_errors import _ERROR_TYPES
+
+    calls = 0
+
+    async def reject(*args: Any, **kwargs: Any) -> LLMResponse:
+        nonlocal calls
+        calls += 1
+        SponsoredChatAdapter._raise(_ERROR_TYPES[code](message))
+
+    adapter = SponsoredChatAdapter()
+    monkeypatch.setattr(adapter, "complete", reject)
+    registry = LLMRegistry()
+    registry.register(adapter, name="test-free")
+    for route in ("chain", "exact", "chain"):
+        with pytest.raises(LLMProviderError) as failure:
+            if route == "exact":
+                await registry.complete_provider("test-free", [])
+            else:
+                await registry.complete_chain(["test-free"], [])
+        assert is_llm_rate_limit_error(failure.value)
+        assert is_llm_rate_limit_error(failure.value, retryable_only=True) is retryable
+    assert calls == 1
+
+
+def test_local_budget_refusal_is_not_a_retryable_provider_limit() -> None:
+    from openbiliclaw.llm.base import LLMDailyBudgetExceededError
+    from openbiliclaw.llm.service import LLMProviderExecutionError
+
+    failure = LLMProviderExecutionError("rate limited")
+    failure.__cause__ = LLMDailyBudgetExceededError("daily budget exceeded")
+    assert is_llm_rate_limit_error(failure)
+    assert not is_llm_rate_limit_error(failure, retryable_only=True)
 
 
 @pytest.mark.parametrize("model", ["Qwen/Qwen3-8B", "Qwen/Qwen3.5-4B"])
