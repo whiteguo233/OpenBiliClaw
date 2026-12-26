@@ -4168,7 +4168,8 @@ async def test_evaluate_batch_retries_only_missing_keyed_members() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["sparse-json", "production"])
-async def test_bad_scalar_member_only_retries_its_own_candidate(transport: str) -> None:
+@pytest.mark.parametrize("bad_member", ["null", '{"score":}', '{"score":0.91,"reason":broken}'])
+async def test_bad_member_only_retries_its_own_candidate(transport: str, bad_member: str) -> None:
     class _Partial:
         def __init__(self) -> None:
             self.calls: list[list[str]] = []
@@ -4184,7 +4185,7 @@ async def test_bad_scalar_member_only_retries_its_own_candidate(transport: str) 
                     continue
                 key = "id" if "id" in item else "bvid"
                 rows.append({key: item[key], "score": 0.8, "reason": f"for {title}"})
-            return _SlowResponse(json.dumps({"results": rows}))
+            return _SlowResponse(json.dumps({"results": rows}).replace("null", bad_member))
 
     llm = _Partial()
     engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)

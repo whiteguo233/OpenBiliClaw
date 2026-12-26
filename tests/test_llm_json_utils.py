@@ -1,5 +1,9 @@
 """Tests for tolerant JSON parsing helpers."""
 
+import json
+
+import pytest
+
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
     extract_llm_json_object,
@@ -73,6 +77,84 @@ def test_extract_llm_json_list_accepts_caller_wrapper_aliases() -> None:
         wrapper_keys=("hypotheses",),
         item_predicate=_has_hypothesis,
     ) == [{"hypothesis": "h", "confidence": 0.6}]
+
+
+@pytest.mark.parametrize("key", ["", "results", "my_results"])
+def test_batch_isolates_balanced_syntax_errors_and_keeps_nested_delimiters(key: str) -> None:
+    first = {"id": "0", "score": 0.6, "evidence": ['", {}]', 'a\\"b,c', ["x,y"]]}
+    last = {"id": "3", "score": 0.75, "reason": "字面值 ,} 和 ,]"}
+    raw = ",".join(
+        (
+            json.dumps(first),
+            '{"id":"1","score":0.75,"reason":bad}',
+            '{"id":"2","score":,"nested":[{},{}]}',
+            json.dumps(last, ensure_ascii=False),
+        )
+    )
+    wrapped = f'{{"{key}":[{raw}]}}' if key else f"[{raw}]"
+    content = f" \n```json\n{wrapped}\n```\n"
+    assert extract_llm_json_list(
+        content,
+        wrapper_keys=("my_results",),
+        item_predicate=_has_score,
+        preserve_invalid_slots=True,
+    ) == [first, {}, {}, last]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        '{"id":"1","score":0.92,"reason":"写到一半',
+        '{"id":"1","score":0.9',
+        '{"id":"1","score":0.9,"items":[{"score":0.99}]',
+        '{"id":"1","score":0.9,"reason":"string, ] } , [{\\"score\\":0.95}',
+    ],
+)
+def test_batch_never_completes_a_truncated_member_from_its_prefix(tail: str) -> None:
+    first = '{"id":"0","score":0.6}'
+    raw = '{"results":[' + first + "," + tail
+    assert extract_llm_json_list(raw, preserve_invalid_slots=True, item_predicate=_has_score) == [
+        json.loads(first),
+        {},
+    ]
+    assert (
+        extract_llm_json_list(
+            "[" + tail, allow_singleton=True, preserve_invalid_slots=True, item_predicate=_has_score
+        )
+        is None
+    )
+
+
+def test_batch_accepts_complete_objects_with_unambiguous_trailing_commas() -> None:
+    raw = '{"items":[{"score":0.6,"reason":"引号内,}", },{"score":0.9}, ]}'
+    assert extract_llm_json_list(raw, preserve_invalid_slots=True, item_predicate=_has_score) == [
+        {"score": 0.6, "reason": "引号内,}"},
+        {"score": 0.9},
+    ]
+    assert extract_llm_json_list(
+        '[{"score":0.6},{"score":0.8}', preserve_invalid_slots=True, item_predicate=_has_score
+    ) == [{"score": 0.6}, {"score": 0.8}]
+
+
+@pytest.mark.parametrize(("head", "tail"), [("[", "]"), ('{"results":[', "]}")])
+def test_batch_keeps_exactly_finished_records_at_each_cut(head: str, tail: str) -> None:
+    rows = [
+        {"id": "0", "score": 0.98, "reason": '字面值",]'},
+        {"id": "1", "score": 0.11, "extra": [{"nested": ["\\", "}"]}]},
+        {"id": "2", "score": 0.63, "reason": "结尾"},
+    ]
+    text = head
+    ends = []
+    for row in rows:
+        text += json.dumps(row)
+        ends.append(len(text))
+        text += ","
+    text = text[:-1] + tail
+    for cut in range(len(head), len(text) + 1):
+        recovered = extract_llm_json_list(
+            text[:cut], item_predicate=_has_score, preserve_invalid_slots=True, allow_singleton=True
+        )
+        assert [row for row in recovered or [] if row] == rows[: sum(end <= cut for end in ends)]
 
 
 def test_extract_llm_json_list_accepts_singleton_when_enabled() -> None:

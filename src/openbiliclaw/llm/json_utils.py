@@ -22,6 +22,7 @@ import ast
 import json
 import logging
 import math
+import re
 from collections.abc import Callable
 from typing import TypeAlias
 
@@ -126,8 +127,10 @@ def parse_llm_json_tolerant(text: str) -> JSONContainer | None:
     try:
         return _coerce_json_container(json.loads(cleaned))
     except json.JSONDecodeError:
-        pass
+        return _salvage_json_root(cleaned)
 
+
+def _salvage_json_root(cleaned: str) -> JSONContainer | None:
     stripped = cleaned.lstrip()
     if stripped.startswith("{"):
         return _salvage_container(cleaned, open_ch="{")
@@ -136,6 +139,67 @@ def parse_llm_json_tolerant(text: str) -> JSONContainer | None:
 
     # Unknown root — try both
     return _salvage_container(cleaned, open_ch="{") or _salvage_container(cleaned, open_ch="[")
+
+
+def _complete_batch_member(raw: str) -> object:
+    """Decode a whole member. Never turn a prefix into a finished record."""
+    raw = raw.strip()
+    if raw.endswith("}"):
+        # Some providers put one trailing comma before the object's final
+        # brace. A literal comma inside a quoted value cannot match here.
+        prefix = raw[:-1].rstrip()
+        if prefix.endswith(","):
+            raw = prefix[:-1] + "}"
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _recover_batch_members(text: str, wrapper_keys: tuple[str, ...]) -> list[object] | None:
+    """Isolate well-delimited siblings after strict decoding fails.
+
+    Only a root array or a known array wrapper grants positional meaning.
+    A broken member occupies one slot. If the framing itself is damaged,
+    keep completed siblings and never guess where the next one starts.
+    """
+    head = re.match(r'(?:\{\s*"([^"\\]+)"\s*:\s*)?\[', text)
+    if not head or (head[1] and head[1] not in wrapper_keys):
+        return None
+    rows: list[object] = []
+    start = head.end()
+    closers: list[str] = []
+    quoted = escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "[{":
+            closers.append("]" if char == "[" else "}")
+        elif char == "," and not closers:
+            rows.append(_complete_batch_member(text[start:index]))
+            start = index + 1
+        elif char == "]" and not closers:
+            remainder = text[index + 1 :].strip()
+            if remainder and not (head[1] and remainder == "}"):
+                # Multiple answers or sibling fields: let the standard
+                # extractor look for a complete, schema-matching answer.
+                return None
+            if text[start:index].strip():
+                rows.append(_complete_batch_member(text[start:index]))
+            return rows
+        elif char in "}]" and (not closers or closers.pop() != char):
+            return [*rows, None]
+    if text[start:].strip():
+        rows.append(_complete_batch_member(text[start:]))
+    return rows
 
 
 def extract_llm_json_list(
@@ -163,7 +227,15 @@ def extract_llm_json_list(
             preserve_invalid_slots=preserve_invalid_slots,
         )
 
-    parsed = parse_llm_json_tolerant(content)
+    cleaned = strip_json_fences(content)
+    try:
+        parsed = _coerce_json_container(json.loads(cleaned))
+    except json.JSONDecodeError:
+        if preserve_invalid_slots:
+            rows = _recover_batch_members(cleaned, keys)
+            if rows is not None:
+                return coerce(rows)
+        parsed = _salvage_json_root(cleaned)
     direct = coerce(parsed)
     if direct is not None:
         return direct

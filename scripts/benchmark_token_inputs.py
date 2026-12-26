@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
@@ -56,15 +56,28 @@ def _section(user: str, tag: str) -> Any:
 
 @dataclass(frozen=True)
 class _RetryCase:
-    """Reject requests containing specific rows or exceeding a simulated capacity."""
+    """Simulate a capacity limit, persistent failure or a damaged first reply."""
 
     size: int = 16
     bad_prefix: int = 0
     capacity: int = 16
+    fault: Literal["", "syntax", "truncated", "comma"] = ""
 
     def rejects(self, rows: list[dict[str, Any]]) -> bool:
         bad_titles = {f"样本{i}" for i in range(self.bad_prefix)}
         return len(rows) > self.capacity or any(row["title"] in bad_titles for row in rows)
+
+    def damaged_reply(self, results: list[dict[str, object] | None]) -> str:
+        """Inject an invalid reason, an unfinished record, or a trailing comma."""
+        encoded = [json.dumps(row, ensure_ascii=False) for row in results]
+        if self.fault == "truncated":
+            encoded[-1] = encoded[-1].split('"reason":', 1)[0] + '"reason":"未完成'
+            return '{"results":[' + ",".join(encoded)
+        if self.fault == "syntax":
+            encoded[2] = encoded[2].split('"reason":', 1)[0] + '"reason":}'
+        elif self.fault == "comma":
+            encoded[2] = encoded[2][:-1] + ",}"
+        return '{"results":[' + ",".join(encoded) + "]}"
 
 
 class _Recorder:
@@ -128,14 +141,15 @@ class _Recorder:
             if self.retry and self.retry.rejects(rows):
                 return LLMResponse(content="unparseable", provider="test")
             key = "id" if "id" in rows[0] else "bvid"
-            data = {
-                "results": [
-                    None
-                    if self.retry is None and stats["calls"] == 1 and row["title"] == "样本2"
-                    else {key: row[key], "score": 0.8, "reason": row["title"], **_UNKNOWN_TIME}
-                    for row in reversed(rows)
-                ]
-            }
+            results: list[dict[str, object] | None] = [
+                None
+                if self.retry is None and stats["calls"] == 1 and row["title"] == "样本2"
+                else {key: row[key], "score": 0.8, "reason": row["title"], **_UNKNOWN_TIME}
+                for row in reversed(rows)
+            ]
+            if self.retry and self.retry.fault and stats["calls"] == 1:
+                return LLMResponse(content=self.retry.damaged_reply(results), provider="test")
+            data = {"results": results}
         else:
             data = self._copy(user_input, stats, case)
         return LLMResponse(content=json.dumps(data, ensure_ascii=False), provider="test")
@@ -285,7 +299,12 @@ async def _exercise_evaluation(recorder: _Recorder, profile: SoulProfile) -> Non
         for index, (score, row) in enumerate(zip(scores, candidates, strict=True))
     )
     if retry:
-        stats["invalid_accepted"] = len(valid.intersection(range(retry.bad_prefix)))
+        stats["invalid_accepted"] = sum(
+            index < retry.bad_prefix
+            or scores[index] != 0.8
+            or candidates[index].relevance_reason != candidates[index].title
+            for index in valid
+        )
 
 
 async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Report:
@@ -297,6 +316,9 @@ async def run_retry_stress(*, count_tokens: _TokenCounter | None = None) -> _Rep
         "first_half_invalid": _RetryCase(bad_prefix=8),
         "all_invalid": _RetryCase(bad_prefix=16),
         "capacity_four": _RetryCase(capacity=4),
+        "syntax_error": _RetryCase(fault="syntax"),
+        "truncated_member": _RetryCase(fault="truncated"),
+        "trailing_comma": _RetryCase(fault="comma"),
     }
     report: _Report = {}
     for name, case in cases.items():
@@ -313,7 +335,7 @@ def main() -> None:
     parser.add_argument(
         "--retry-stress",
         action="store_true",
-        help="Run six long-input failure and recovery scenarios separately.",
+        help="Run long-input failure and recovery scenarios separately.",
     )
     args = parser.parse_args()
     counter = None

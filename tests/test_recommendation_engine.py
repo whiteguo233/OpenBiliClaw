@@ -4998,7 +4998,11 @@ async def test_precompute_batch_split_retry_halves_on_reasoning_budget() -> None
 
 
 @pytest.mark.asyncio
-async def test_copy_keeps_valid_neighbors_of_a_scalar_without_resending(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bad_member", ['"skipped"', '{"bvid":"B","expression":broken}'])
+async def test_copy_keeps_valid_neighbors_of_bad_members_without_resending(
+    tmp_path: Path,
+    bad_member: str,
+) -> None:
     class _Partial:
         calls = 0
 
@@ -5012,7 +5016,7 @@ async def test_copy_keeps_valid_neighbors_of_a_scalar_without_resending(tmp_path
                         "skipped",
                         {"bvid": "A", "expression": "推荐甲", "topic_label": "甲"},
                     ]
-                ),
+                ).replace('"skipped"', bad_member),
             )
 
     db = Database(tmp_path / "test.db")
