@@ -22692,6 +22692,7 @@ def create_app(
                 extension_disconnect_grace_seconds=cfg.scheduler.extension_disconnect_grace_seconds,
                 discovery_cron=cfg.scheduler.discovery_cron,
                 pool_target_count=cfg.scheduler.pool_target_count,
+                batch_platform_cap=getattr(cfg.scheduler, "batch_platform_cap", 0),
                 copy_ready_target_count=cfg.scheduler.copy_ready_target_count,
                 pool_source_shares=_normalized_config_pool_source_shares(
                     cfg.scheduler.pool_source_shares
@@ -24703,6 +24704,7 @@ def create_app(
             _normalize_scheduler_int,
             _normalize_source_incremental_hours,
             _validate_auto_update_check_interval,
+            _validate_batch_platform_cap,
             build_jev_evaluation_config,
             decision_routes_enabled,
             load_config,
@@ -26264,6 +26266,7 @@ def create_app(
                 "extension_disconnect_grace_seconds",
                 "discovery_cron",
                 "pool_target_count",
+                "batch_platform_cap",
                 "copy_ready_target_count",
                 "account_sync_interval_hours",
                 "source_incremental_enabled",
@@ -26325,6 +26328,13 @@ def create_app(
                             key,
                             _normalize_extension_disconnect_grace(sdata[key]),
                         )
+                    elif key == "batch_platform_cap":
+                        try:
+                            cfg.scheduler.batch_platform_cap = _validate_batch_platform_cap(
+                                sdata[key]
+                            )
+                        except ConfigError as exc:
+                            raise HTTPException(status_code=400, detail=str(exc)) from exc
                     elif key == "auto_update_check_interval_hours":
                         try:
                             interval = _validate_auto_update_check_interval(sdata[key])
@@ -26464,9 +26474,11 @@ def create_app(
                         setattr(cfg.scheduler, key, int(sdata[key]))
                     else:
                         setattr(cfg.scheduler, key, str(sdata[key]))
-            if "pool_source_shares" in sdata:
+            # Earlier clients submit only the platforms their forms know about.
+            share_updates = sdata.get("pool_source_shares")
+            if isinstance(share_updates, dict):
                 cfg.scheduler.pool_source_shares = _normalize_pool_source_shares(
-                    sdata["pool_source_shares"]
+                    {**cfg.scheduler.pool_source_shares, **share_updates}
                 )
 
         # Apply discovery planner / evaluator updates

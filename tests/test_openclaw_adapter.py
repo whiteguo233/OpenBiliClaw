@@ -1211,6 +1211,7 @@ def test_build_openclaw_adapter_services_reuses_shared_database(
             pause_on_extension_disconnect=False,
             pool_target_count=30,
             copy_ready_target_count=configured_copy_target,
+            batch_platform_cap=3,
             pool_source_shares={
                 "bilibili": 8,
                 "xiaohongshu": 3,
@@ -1329,6 +1330,7 @@ def test_build_openclaw_adapter_services_reuses_shared_database(
         expected_copy_target
     )
     assert services.recommendation_engine.kwargs["pool_available_target_count"] == 30
+    assert services.recommendation_engine.kwargs["batch_platform_cap"] == 3
     assert (
         services.llm_service.concurrency_gate is services.soul_engine.kwargs["llm_concurrency_gate"]
     )

@@ -269,6 +269,7 @@ def build_openclaw_adapter_services() -> OpenClawAdapterServices:
         database=database,
         curator=curator,
         embedding_service=embedding_service,
+        batch_platform_cap=getattr(config.scheduler, "batch_platform_cap", 0),
         copy_ready_target_count=effective_copy_target,
         pool_available_target_count=max(
             0,

@@ -783,6 +783,8 @@ discovery_cron = "0 */8 * * *"
 # Keep at least this many fresh candidates ready in the discovery pool
 # Allowed range: 1..600; each single refresh will backfill at most 60
 pool_target_count = 300
+# Optional soft cap per ten cards. Set 3 to spread platforms, 0 to disable.
+batch_platform_cap = 0
 # Number of candidates kept immediately serveable with validated recommendation
 # copy. 0 restores legacy behaviour and drains copy for the entire candidate pool.
 # Runtime clamps this high watermark to pool_target_count.

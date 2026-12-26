@@ -444,6 +444,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │ 5-Layer Profiling │ Layered Networked │  15-Source Pool   │ Mix · Diversity   │
 │  & Probe Dialogue │   Memory Store    │  & Jev/LLM Eval   │ & Warm Reasons    │
 ├───────────────────┴───────────────────┴───────────────────┴───────────────────┤
+│  Classic feed · Optional near-tie platform swaps → temporal check → save      │
 │  Blue Fish (opt-in): isolated previews · durable intents · no blind retries   │
 │  Zhihu / Reddit: browser slot → read-only lease / ACK → pending evaluation   │
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │

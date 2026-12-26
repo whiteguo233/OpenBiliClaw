@@ -2430,6 +2430,7 @@ def test_runtime_builders_share_database_instance(
     assert created_memories[0].database is created_databases[0]
     assert recommendation_engine.database is created_databases[0]
     assert recommendation_engine.kwargs["copy_ready_target_count"] == expected_copy_target
+    assert recommendation_engine.kwargs["batch_platform_cap"] == 0
     assert recommendation_engine.kwargs["pool_available_target_count"] == 30
     assert discovery_engine.database is created_databases[0]
     recorder = recommendation_engine.llm.usage_recorder
@@ -6339,6 +6340,7 @@ def test_build_recommendation_engine_wires_module_overrides(
     config = Config(llm=LLMConfig(default_provider="openai"))
     config.llm.recommendation.provider = "deepseek"
     config.llm.recommendation.model = "deepseek-chat"
+    config.scheduler.batch_platform_cap = 3
     save_config(config, config_path)
     monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -6353,6 +6355,7 @@ def test_build_recommendation_engine_wires_module_overrides(
 
     engine = cli_module._build_recommendation_engine()
 
+    assert engine.batch_platform_cap == 3
     assert engine._llm.module_overrides["recommendation"].provider == "deepseek"
     assert engine._llm.module_overrides["recommendation"].model == "deepseek-chat"
 

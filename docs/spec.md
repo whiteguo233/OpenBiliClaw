@@ -572,7 +572,8 @@ degraded registry → provider-free ping(degraded) → static /web | /setup | /m
                   └─ skip hydration; recommendation / discovery / profile APIs stay 503
 
 reshuffle HTTP → temporal review-hold / expiry retirement → PoolServeSnapshot → isolated serve DB worker/read transaction
-               → unchanged MMR → final temporal recheck + short atomic recommendation+shown write
+               → greedy / MMR → optional near-tie platform swaps and spacing
+               → final temporal recheck + short atomic recommendation+shown write
                → current-card exclusions + durable seen_items are mandatory guards
                → non-empty success records one neutral reshuffle event, never N dismisses
   PC Web platform tab → optional source_platform (additive, canonical)
@@ -763,7 +764,8 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ temporal policy: 1/14/60d review clock; versioned 120d TTL; deadline/terminal evidence expires; gaps fail-neutral │ │
 │  │ OpenClaw refresh: first source/eval <=4 -> copy <=4/no split retry -> canonical subset; both hosts recover first │ │
 │  │ delight: copy/topic ready + seen_items guard -> score/snapshot -> UI × writes seen ledger │ │
-│  │ reshuffle: current IDs + seen_items -> retire/snapshot/MMR -> final recheck+atomic persist │ │
+│  │ reshuffle: current IDs + seen_items -> retire/snapshot -> greedy or MMR selection        │ │
+│  │ classic feed -> optional platform swaps and spacing -> final recheck and atomic persist   │ │
 │  │ maintenance worker: isolated connection -> <=50 mutations/batch -> commit/yield │ │
 │  │     内容元数据：时长/互动/发布时间 -> candidates -> content_cache -> API -> 四端 │ │
 │  │     Query inspiration cache: search preview -> inspiration/expansion -> keyword provenance │ │
