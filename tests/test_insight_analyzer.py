@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -91,6 +92,67 @@ async def test_insight_analyzer_raises_on_invalid_json() -> None:
             preference={},
             soul_profile={},
         )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[]",
+        '{"results":[]}',
+        '{"hypotheses":[]}',
+        '{"result":{"items":[]}}',
+        '{"data":{"insights":[]}}',
+    ],
+)
+def test_explicit_empty_insight_array_means_no_new_hypotheses(raw: str) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer
+
+    assert InsightAnalyzer(FakeStructuredService(""))._parse_response(raw) == []
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "  ",
+        "[",
+        "[null]",
+        "[{}]",
+        '{"hypotheses":[',
+        '[{"hypothesis":"证据尚未输出",',
+        '[{"hypothesis":"重复置信度","confidence":0.1,"confidence":0.99}]',
+        '[{"hypothesis":"甲","hypothesis":"乙"}]',
+        '[{"reason":{"hypothesis":"说明中含有字段"}}]',
+    ],
+)
+def test_unusable_insight_rows_do_not_count_as_an_empty_success(raw: str) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    with pytest.raises(InsightGenerationError):
+        InsightAnalyzer(FakeStructuredService(""))._parse_response(raw)
+
+
+@pytest.mark.parametrize("wrapper", ["", "hypotheses", "insights"])
+def test_every_insight_cut_only_counts_fully_decoded_hypotheses(
+    wrapper: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    caplog.set_level(logging.CRITICAL)
+    analyzer = InsightAnalyzer(FakeStructuredService(""))
+    rows = [
+        {"hypothesis": '关注"光影,明暗"', "evidence": ["实拍[,]"], "confidence": 0.61},
+        {"hypothesis": "喜欢现场收声", "evidence": ["收藏两次"], "confidence": 0.77},
+    ]
+    data = {"data": {wrapper: rows}} if wrapper else rows
+    raw = json.dumps(data, ensure_ascii=False)
+    for i in range(1, len(raw) + 1):
+        text = raw[:i]
+        expected = [row for row in rows if json.dumps(row, ensure_ascii=False) in text]
+        if expected:
+            assert [row for row in analyzer._parse_response(text) if row] == expected
+        else:
+            with pytest.raises(InsightGenerationError):
+                analyzer._parse_response(text)
 
 
 def test_merge_insights_combines_matching_hypotheses() -> None:

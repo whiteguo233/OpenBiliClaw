@@ -12,12 +12,12 @@ from typing import Protocol
 from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLMResponse
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_groups,
     extract_llm_json_list,
     finite_model_number,
     format_parse_failure,
     model_text,
     model_text_items,
-    parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import build_insight_prompt
 from openbiliclaw.llm.service import LLMServiceError
@@ -32,6 +32,16 @@ logger = logging.getLogger(__name__)
 # variants without merging distinct directions; can be tuned if users want
 # even tighter integration.
 _INSIGHT_DEDUP_SIMILARITY_THRESHOLD = 0.65
+_INSIGHT_ARRAY_KEYS = (
+    "results",
+    "items",
+    "insights",
+    "hypotheses",
+    "data",
+    "output",
+    "list",
+    "array",
+)
 
 
 class SupportsCoreMemoryTask(Protocol):
@@ -260,20 +270,9 @@ class InsightAnalyzer:
         return merged
 
     def _parse_response(self, content: str) -> list[object]:
-        if not content.strip():
-            return []
         payload = extract_llm_json_list(
             content,
-            wrapper_keys=(
-                "results",
-                "items",
-                "insights",
-                "hypotheses",
-                "data",
-                "output",
-                "list",
-                "array",
-            ),
+            wrapper_keys=_INSIGHT_ARRAY_KEYS,
             allow_singleton=True,
             item_predicate=lambda item: bool(model_text(item.get("hypothesis"))),
             preserve_invalid_slots=True,
@@ -281,19 +280,21 @@ class InsightAnalyzer:
         if payload is not None:
             return list(payload)
 
-        parsed = parse_llm_json_tolerant(content)
-        if parsed is None:
-            exc = ValueError("unrecoverable JSON")
-            logger.error(
-                "%s",
-                format_parse_failure(content, exc, label="insight generation"),
-            )
-            raise InsightGenerationError(
-                f"LLM returned invalid JSON for insight generation (raw_len={len(content.strip())})"
-            )
-        if not isinstance(parsed, list):
-            raise InsightGenerationError("LLM insight response must be a JSON array.")
-        return list(parsed)
+        # An explicit [] consumes the note batch. Repairing a truncated root
+        # here would silently advance the durable cursor or invent a claim.
+        empty = extract_llm_json_groups(
+            content,
+            group_keys=_INSIGHT_ARRAY_KEYS,
+            root_list_key="hypotheses",
+            item_predicate=lambda obj: [obj[k] for k in _INSIGHT_ARRAY_KEYS if k in obj] == [[]],
+        )
+        if empty is not None:
+            return []
+        exc = ValueError("no complete hypotheses or explicit empty array")
+        logger.error("%s", format_parse_failure(content, exc, label="insight generation"))
+        raise InsightGenerationError(
+            f"LLM returned invalid JSON for insight generation (raw_len={len(content.strip())})"
+        )
 
     @staticmethod
     def _build_hypothesis(raw_item: dict[str, object]) -> InsightHypothesis:

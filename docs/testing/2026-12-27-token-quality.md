@@ -157,6 +157,12 @@ printf '%s\n' "$bench_dir"
 
 当前版本可执行 `pytest -q tests/test_awareness_analyzer.py tests/test_llm_prompts.py -k 'every_awareness_reply_prefix or every_keyword_reply_prefix'` 复核，测试同时比较具体引用与返回顺序。实验逐位置等权，不能据此预测线上故障率或节约金额。
 
+## 洞察与处理进度
+
+以 `a39abebc5` 为对照，将同一对带引号、逗号、证据和小数置信度的假设分别作为裸数组和四种包装输出（`hypotheses`、`data.insights`、`output`、`result.items`）。遍历每个非空前缀，共 794 个。提前采纳从 49 次降至 0 次，漏掉完整记录始终为 0。另有两处未写完就被当成“没有新发现”的情况，修复后均会报解析失败。
+
+八种有效的空结果原来只识别裸数组，修复后识别 8/8。八种无可用条目的坏回复中，原有七种会误报成功，修复后为 0/8。用 `tests/test_insight_analyzer.py` 检查解析边界。`tests/test_cognition_cycle.py::test_insight_retry_keeps_cursor_until_a_complete_answer` 在临时记忆中依次模拟半截假设、明确空结果、下一次周期，三次共调用两次。第一次不丢笔记，第二次推进进度，第三次没有新笔记，无需重发。
+
 ## 对话学习的重复与截断
 
 以 `a7b1f9bbe` 的实际请求为对照，单轮给出两条内容仅差一个空格的「复古相机」兴趣，置信度均为 0.65。旧版按两次出现处理，立刻发起偏好分析。当前版本在同一轮只计一次，独立的下一轮再提到它时，累计两次，仍会启动学习。两次实验均使用临时记忆及固定回复，不能用这个特例估计所有对话的平均收益。

@@ -668,6 +668,40 @@ def _set_awareness_notes(memory: MemoryManager, count: int) -> None:
 
 
 @pytest.mark.asyncio
+async def test_insight_retry_keeps_cursor_until_a_complete_answer(tmp_path: Path) -> None:
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    class Service:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(content='[{"hypothesis":"只写了一半","confidence":0.')
+            return LLMResponse(content='{"hypotheses":[]}')
+
+    memory = _seed_memory(tmp_path, event_count=0)
+    _set_awareness_notes(memory, 2)
+    service = Service()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=_FlakyAwarenessAnalyzer(fail_first_n=0, succeed_payload=[]),  # type: ignore[arg-type]
+        insight_analyzer=InsightAnalyzer(service),
+    )
+    state: dict[str, Any] = {"last_insight_awareness_index": 1}
+    with pytest.raises(InsightGenerationError):
+        await cycle._run_insight(state)
+    assert state["last_insight_awareness_index"] == 1
+    assert not memory.get_layer("insight").data.get("hypotheses")
+    assert await cycle._run_insight(state) == 0
+    assert state["last_insight_awareness_index"] == 2
+    assert await cycle._run_insight(state) == 0
+    assert service.calls == 2
+
+
+@pytest.mark.asyncio
 async def test_insight_cursor_processes_only_new_notes_with_existing_context(
     tmp_path: Path,
 ) -> None:
