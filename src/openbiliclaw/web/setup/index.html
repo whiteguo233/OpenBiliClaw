@@ -1008,7 +1008,7 @@
       const model = $("#model").value.trim();
       const authMode = provider === "openai" ? $("#authMode").value : "";
       const codexMode = provider === "openai" && authMode === "codex_oauth";
-      if (!apiKey && !savedKeyProviders.has(provider) && !codexMode && provider !== "siliconflow_free") { showMsg("#msg0", "请先填入 API Key。", "err"); return; }
+      if (!apiKey && !savedKeyProviders.has(provider) && !codexMode && provider !== "siliconflow_free" && provider !== "openai_compatible") { showMsg("#msg0", "请先填入 API Key。", "err"); return; }
       if (provider === "openai_compatible" && !baseUrl) { showMsg("#msg0", "OpenAI 兼容接口需要填 Base URL。", "err"); return; }
       if (!model) { showMsg("#msg0", "请填写模型名。", "err"); return; }
 

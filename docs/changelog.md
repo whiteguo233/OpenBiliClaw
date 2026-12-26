@@ -6,6 +6,8 @@
 
 - **待发布 · 经典推荐批次平台分散（#385）**。新增 `scheduler.batch_platform_cap`，默认关闭。开启后按实际入选卡片尝试同层近分替换和交错，保留首卡和原批次数量。遇到无法识别的旧来源时保留原排序，旧客户端更新平台权重时保留未提交项。见[旧库回放](modules/recommendation.md#历史数据兼容)。
 
+- **待发布：OpenAI-compatible 实例可不填 API Key**：`provider_type = "openai_compatible"` 指向不鉴权的自建服务（vLLM / LM Studio / llama.cpp server 等）时，配置校验不再以「缺少 API Key」阻止保存，注册表也不再静默丢弃该实例，而是像 embedding 路径一样发送占位 Key；`base_url` 仍为必填。扩展弹窗、桌面 Web 与首次设置页同步放开该校验。
+
 - **待发布：日常账号同步历史关注分流**：`PreferenceAnalyzer.analyze_events()`（含 `SoulEngine.analyze_events()` 回退路径）按原始行为时间与导入来源将历史关注及库存快照分流为零权重归档背景（90 天窗口 + 10 分钟时钟偏移容忍），不衰减已有兴趣、不改写实时风格与平台占比；近期关注（含首同步近期关注提示词语义）、实时无日期关注与 X 增量点赞/书签等活跃信号仍正常激活兴趣，重复同步不重复追加。见 [#381](https://github.com/whiteguo233/OpenBiliClaw/issues/381)。
 
 - **手动避雷不再被画像摘要截掉**：已有 64 / 128 条避雷项时，手动新增的领域和二级项排在摘要最前面，检索摘要的向量多样性选择也先给它们留名额。见 [#380](https://github.com/whiteguo233/OpenBiliClaw/issues/380)。

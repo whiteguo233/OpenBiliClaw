@@ -10894,7 +10894,7 @@ function bindSettings() {
     const effectiveKey = checked("cfgLlmInstanceClearApiKey")
       ? ""
       : typedKey || current.api_key || "";
-    const keyOptional = ["ollama", "gemini", "siliconflow_free"].includes(providerType)
+    const keyOptional = ["ollama", "gemini", "siliconflow_free", "openai_compatible"].includes(providerType)
       || (providerType === "openai" && authMode === "codex_oauth");
     if (enabled && !keyOptional && !effectiveKey) {
       fail("启用的远端实例需要 API Key。", "cfgLlmInstanceApiKey");
