@@ -7,6 +7,8 @@
 | `GET /api/config` | 返回 `scheduler.batch_platform_cap`。旧配置缺省为 0，关闭平台分散。 |
 | `PUT /api/config` | 只接受 0–10 的 JSON 整数。省略该字段时保留原值，传入布尔值、浮点数、字符串、`null` 或越界值时返回 HTTP 400，原配置不变。 |
 
+旧客户端在 `PUT /api/config` 中只提交部分 `scheduler.pool_source_shares` 时，保留未提交平台的已有权重。例如仅调整 B 站权重时，微博权重和 `batch_platform_cap` 均保持原值。如需恢复某个平台的默认权重，显式提交该权重。
+
 ## B 站搜索任务回调耐久性（待发布）
 
 `GET /api/sources/bili/next-task` 返回 opaque lease ID；`POST /api/sources/bili/task-result` 原样回传该 ID，partial/final/fail 都进行 fencing，过期 ID 返回 409。canonical receipt 先落盘，再幂等投影候选，终态与关键词共同提交；已入库前的失败可重试。费用状态新增 `llm_daily_budget_state=unavailable`，不等于零花费。

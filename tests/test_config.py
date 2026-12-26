@@ -252,16 +252,48 @@ class TestConfigDefaults:
     ) -> None:
         assert config_module._normalize_llm_timeout(raw) == expected
 
-    def test_batch_platform_cap_round_trip(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        ("old_fields", "copy_target", "refresh_minutes"),
+        [
+            pytest.param(
+                "copy_ready_target_count = 47\ntrending_refresh_minutes = 37",
+                47,
+                37,
+                id="backend-v0.3.241",
+            ),
+            pytest.param("trending_refresh_hours = 2", 90, 120, id="backend-v0.3.180"),
+        ],
+    )
+    def test_batch_platform_cap_round_trip(
+        self, tmp_path: Path, old_fields: str, copy_target: int, refresh_minutes: int
+    ) -> None:
+        """Exercise reduced scheduler sections from synthetic configs saved by released builds."""
         path = tmp_path / "config.toml"
-        path.write_text("[scheduler]\ncopy_ready_target_count = 47\n", encoding="utf-8")
+        path.write_text(
+            '[general]\ndata_dir = "synthetic-cache"\n'
+            "[scheduler]\nenabled = false\npool_target_count = 181\n"
+            f"{old_fields}\n"
+            "[scheduler.pool_source_shares]\nbilibili = 7\nyoutube = 4\n"
+            '[storage]\ndb_path = "synthetic-cache/history.db"\n',
+            encoding="utf-8",
+        )
+        original = path.read_bytes()
         config = load_config(path, consult_environment=False)
+        assert path.read_bytes() == original
         assert config.scheduler.batch_platform_cap == 0
-        config.scheduler.batch_platform_cap = 3
-        save_config(config, path)
-        reloaded = load_config(path, consult_environment=False)
-        assert reloaded.scheduler.batch_platform_cap == 3
-        assert reloaded.scheduler.copy_ready_target_count == 47
+        for cap in (0, 3, 0):
+            config.scheduler.batch_platform_cap = cap
+            save_config(config, path)
+            config = load_config(path, consult_environment=False)
+            assert config.scheduler.batch_platform_cap == cap
+            assert config.scheduler.enabled is False
+            assert config.scheduler.pool_target_count == 181
+            assert config.scheduler.copy_ready_target_count == copy_target
+            assert config.scheduler.trending_refresh_minutes == refresh_minutes
+            assert config.scheduler.pool_source_shares["bilibili"] == 7
+            assert config.scheduler.pool_source_shares["youtube"] == 4
+            assert config.data_dir == "synthetic-cache"
+            assert config.storage.db_path == "synthetic-cache/history.db"
 
     @pytest.mark.parametrize("invalid", ["true", "3.9", '"3"', "-1", "11"])
     def test_malformed_platform_cap_stays_disabled(self, tmp_path: Path, invalid: str) -> None:

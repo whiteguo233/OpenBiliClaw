@@ -16393,6 +16393,28 @@ class TestEmbeddingAndCompatProviderE2E:
             assert response.json()["config"]["scheduler"]["batch_platform_cap"] == expected
             assert cfg.scheduler.batch_platform_cap == expected
 
+    def test_old_scheduler_form_keeps_omitted_platform_weights_and_spread(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig, load_config
+
+        cfg = Config(llm=LLMConfig(openai=LLMProviderConfig(api_key="sk-openai")))
+        cfg.scheduler.batch_platform_cap = 3
+        cfg.scheduler.pool_source_shares["weibo"] = 8
+        client = self._make_client(monkeypatch, tmp_path, cfg)
+        # Older extensions only send the shares of platforms they know.
+        response = client.put(
+            "/api/config", json={"scheduler": {"pool_source_shares": {"bilibili": 7}}}
+        )
+        assert response.status_code == 202
+        for scheduler in (
+            cfg.scheduler,
+            load_config(tmp_path / "config.toml", consult_environment=False).scheduler,
+        ):
+            assert scheduler.batch_platform_cap == 3
+            assert scheduler.pool_source_shares["bilibili"] == 7
+            assert scheduler.pool_source_shares["weibo"] == 8
+
     def test_copy_ready_target_round_trips_through_config_api(self, monkeypatch, tmp_path) -> None:
         from openbiliclaw.config import Config, LLMConfig, LLMProviderConfig
 

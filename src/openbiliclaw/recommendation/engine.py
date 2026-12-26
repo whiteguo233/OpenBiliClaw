@@ -42,7 +42,11 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
-from openbiliclaw.sources.platforms import normalize_source_platform, source_family
+from openbiliclaw.sources.platforms import (
+    CANONICAL_SOURCE_FAMILIES,
+    normalize_source_platform,
+    source_family,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Mapping
@@ -4953,7 +4957,10 @@ class RecommendationEngine:
         def spread(batch: list[DiscoveredContent]) -> list[DiscoveredContent]:
             if not batch_platform_cap or len(batch) < 2:
                 return batch
-            if len({cls._platform_token(item) for item in ranked}) < 2:
+            # Older rows can resolve to "unknown" or a raw discovery strategy.
+            # Do not reward missing provenance with a separate platform quota.
+            platforms = {normalize_source_platform(item.source_platform) for item in ranked}
+            if len(platforms) < 2 or not platforms.issubset(CANONICAL_SOURCE_FAMILIES):
                 return batch
 
             from openbiliclaw.recommendation.platform_spread import (
@@ -4982,7 +4989,7 @@ class RecommendationEngine:
                 score += effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
                 return SpreadCandidate(
                     item=item,
-                    platform=cls._platform_token(item),
+                    platform=normalize_source_platform(item.source_platform),
                     topic=topic,
                     score=score,
                     accessible=cls._accessible_style_priority(item) > 0,

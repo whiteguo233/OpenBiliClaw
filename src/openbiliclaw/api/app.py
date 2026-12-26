@@ -26474,9 +26474,11 @@ def create_app(
                         setattr(cfg.scheduler, key, int(sdata[key]))
                     else:
                         setattr(cfg.scheduler, key, str(sdata[key]))
-            if "pool_source_shares" in sdata:
+            # Earlier clients submit only the platforms their forms know about.
+            share_updates = sdata.get("pool_source_shares")
+            if isinstance(share_updates, dict):
                 cfg.scheduler.pool_source_shares = _normalize_pool_source_shares(
-                    sdata["pool_source_shares"]
+                    {**cfg.scheduler.pool_source_shares, **share_updates}
                 )
 
         # Apply discovery planner / evaluator updates

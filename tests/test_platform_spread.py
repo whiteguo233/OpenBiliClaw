@@ -135,7 +135,7 @@ def test_good_alternation_is_not_lost_for_a_quota(mmr: bool) -> None:
     cards = _cards([8])
     scores = [0.99, 0.98, 0.96, 0.91, 0.87, 0.79, 0.69, 0.68]
     for c, source, value in zip(cards, "ABACABAB", scores, strict=True):
-        c.source_platform = source
+        c.source_platform = {"A": "bilibili", "B": "zhihu", "C": "youtube"}[source]
         c.relevance_score = value
     selected = RecommendationEngine._select_diversified_batch(
         cards, limit=7, embeddings=_vectors(cards) if mmr else None, batch_platform_cap=4
@@ -182,3 +182,14 @@ def test_interleaving_does_not_put_semantic_duplicates_next_to_each_other() -> N
     )
     for left, right in zip(selected, selected[1:], strict=False):
         assert vectors[left.scoring_key] != vectors[right.scoring_key]
+
+
+@pytest.mark.parametrize("platform", ["unknown", "legacy-search", "bili"])
+@pytest.mark.parametrize("mmr", [False, True])
+def test_legacy_sources_do_not_create_extra_platforms(platform: str, mmr: bool) -> None:
+    cards = _cards([3])
+    cards[-1].source_platform = platform
+    selected = RecommendationEngine._select_diversified_batch(
+        cards, limit=2, batch_platform_cap=5, embeddings=_vectors(cards) if mmr else None
+    )
+    assert selected == cards[:2]
