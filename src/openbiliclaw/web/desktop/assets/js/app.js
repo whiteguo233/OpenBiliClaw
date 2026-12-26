@@ -7463,6 +7463,11 @@ ${cardFeedbackBarHtml()}`;
       thumb.removeAttribute("href");
       thumb.removeAttribute("target");
       thumb.removeAttribute("rel");
+      if (!delight) {
+        thumb.removeAttribute("role");
+        thumb.removeAttribute("tabindex");
+        return thumb;
+      }
       thumb.setAttribute("role", "button");
       thumb.setAttribute("tabindex", "0");
       return thumb;
