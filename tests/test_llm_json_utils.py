@@ -14,6 +14,27 @@ from openbiliclaw.llm.json_utils import (
 )
 
 
+def test_atomic_object_requires_complete_unique_fields_and_one_answer() -> None:
+    from openbiliclaw.llm.json_utils import parse_complete_llm_json_object
+
+    value = {"verdict": "accept", "reason": '确认, "引号" 与 }', "extra": {"k": [1, 2]}}
+    text = json.dumps(value, ensure_ascii=False)
+    for cut in range(len(text)):
+        assert parse_complete_llm_json_object(text[:cut]) is None
+    assert parse_complete_llm_json_object(text) == value
+    assert parse_complete_llm_json_object(f"```json\n{text}\n```") == value
+    assert parse_complete_llm_json_object(text[:-1] + ",}") == value
+    for invalid in [
+        "[]",
+        text + text,
+        '[{"verdict":"accept"}]',
+        "explanation " + text,
+        '{"verdict":"reject","verdict":"accept"}',
+        '{"verdict":"accept","extra":{"k":1,"k":2}}',
+    ]:
+        assert parse_complete_llm_json_object(invalid) is None
+
+
 def test_recovered_group_stats_count_unusable_members_not_malformed_prose() -> None:
     result = extract_llm_json_groups_with_stats(
         '本次结果如下\n{"data":{"axes":[{"id":"a"},broken,{"id":"b"}],"keywords":[{"id":',

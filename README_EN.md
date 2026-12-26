@@ -451,7 +451,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
 │  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
-│  Profile & chat · log turn → skip greetings → check user quotes and refs      │
+│  Profile & chat · skip greetings → verify quotes, refs and write decisions    │
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Cognition · shared profile + event rows → check citations → retry as needed  │
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │

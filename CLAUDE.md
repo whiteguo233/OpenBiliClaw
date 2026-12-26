@@ -124,7 +124,9 @@ byte-identical across calls**. So:
    Keep each hash, hypothesis, string and array order intact. Both insight
    views and the compact-v1 awareness-with-confusions builder use this rendering
    for stable profile sections and `_compact_task_rows()` for one complete
-   record per line. Leave legacy awareness and plain awareness inputs unchanged.
+   record per line. Use the same helpers for posture and role decisions,
+   keeping the ledger and the first 20 role signals in order. Leave legacy
+   awareness and plain awareness inputs unchanged.
    Sponsored awareness renders `<current_evidence_ids>` as a compact array
    of unique current IDs in first-seen order, separate from read-only history.
    For single and batch recommendation copy, render the existing profile

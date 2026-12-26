@@ -163,6 +163,16 @@ def _complete_batch_member(raw: str) -> object:
         return None
 
 
+def parse_complete_llm_json_object(content: str) -> JSONObject | None:
+    """Read one whole decision without guessing missing fields or choosing a duplicate.
+
+    Accept a Markdown fence or a comma before the final brace, as for a
+    complete batch row. Never pick one of multiple answers or repair a prefix.
+    """
+    parsed = _complete_batch_member(strip_json_fences(content))
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _batch_parts(text: str) -> list[str] | None:
     """Split one array or object at unquoted top-level commas.
 

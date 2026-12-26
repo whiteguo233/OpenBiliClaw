@@ -10,6 +10,7 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 Local evidence → sampled history + bounded observations and hypotheses → portrait
                └ user statements and explicit confirmations → personal evidence
 Profile / awareness / insight → validate text, evidence & finite scores → store usable rows
+Role / posture decisions → one complete object with unique keys → check typed fields
                              → repair format only when the route is available
 Chat learning → recent core memory + permitted targets → validated settlement
                └ bound topic / detached / probe → no inventory settlement

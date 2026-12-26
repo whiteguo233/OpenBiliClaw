@@ -40,7 +40,8 @@ and unknown fields, rejects unknown schemas, and never fetches or invents profil
 ## Consumer surfaces
 
 Dialogue insight extraction and posture gates apply `structured_core_memory`
-to the effective core-memory summary. The last five valid observations retain
+to the effective core-memory summary. The gate keeps all digest rows in order, one
+per line, and requires one complete decision. The last five valid observations retain
 their semantic fields, while local provenance links stay in memory. Rejected
 hypotheses cannot appear as positive active insights. Ordinary chat keeps all
 settlement references in a separate inventory. Anchored, detached and probe

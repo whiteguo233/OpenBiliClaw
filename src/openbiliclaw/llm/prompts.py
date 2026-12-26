@@ -835,6 +835,15 @@ def build_soul_profile_prompt(
     ]
 
 
+_ROLE_DELTA_SYSTEM_PROMPT = """
+对照 user 中的 <current_state> 与 <recent_evidence>，保守判断用户的生活阶段或当前状态是否变化。
+只输出严格 JSON 对象。无明确变化时只返回 {"changed":false}。
+若确有变化，changed 为布尔值 true，reason 简述具体行为证据，并仅填写一个有变化的字段：
+优先用 current_phase 描述近期具体活动模式。只有明确的生活阶段变化才用 life_stage。
+不要推测、复述未变字段或写空泛标签。
+""".strip()
+
+
 def build_role_delta_prompt(
     *,
     current_life_stage: str,
@@ -842,48 +851,18 @@ def build_role_delta_prompt(
     evidence: list[str],
 ) -> list[dict[str, str]]:
     """Build a delta prompt for updating the role layer."""
-    system_prompt = """
-<task>
-你要判断用户最近的行为证据是否表明其生活阶段或当前状态发生了变化。
-这是一个保守更新：只有当证据明确表明变化时才修改，否则保持原样。
-</task>
-
-<rules>
-1. 输出必须是严格 JSON。
-2. 如果证据不足以判断变化，返回 changed=false 并保持原值不变。
-3. life_stage 和 current_phase 必须基于具体行为证据描述，不要写抽象空话。
-4. current_phase 应引用具体的活动模式（如"最近密集观看XX类内容"、"开始关注XX领域"）。
-5. 每次最多修改一个字段（life_stage 或 current_phase），优先修改 current_phase。
-</rules>
-
-<output_schema>
-{
-  "changed": true,
-  "life_stage": "当前生活阶段描述",
-  "current_phase": "当前状态描述，引用具体行为证据",
-  "reason": "简要说明为什么需要更新"
-}
-</output_schema>
-""".strip()
     user_prompt = "\n\n".join(
         [
             "<current_state>",
-            json.dumps(
-                {
-                    "life_stage": current_life_stage,
-                    "current_phase": current_phase,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
+            _compact_task_json({"life_stage": current_life_stage, "current_phase": current_phase}),
             "</current_state>",
             "<recent_evidence>",
-            json.dumps(evidence[:20], ensure_ascii=False, indent=2),
+            _compact_task_rows(evidence[:20]),
             "</recent_evidence>",
         ]
     )
     return [
-        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": _ROLE_DELTA_SYSTEM_PROMPT},
         {"role": "user", "content": user_prompt},
     ]
 
@@ -1573,15 +1552,13 @@ def build_posture_gate_prompt(
     user_prompt = "\n\n".join(
         [
             "<core_memory>",
-            json.dumps(
-                structured_core_memory(core_memory), ensure_ascii=False, indent=2, sort_keys=True
-            ),
+            _compact_task_json(structured_core_memory(core_memory)),
             "</core_memory>",
             "<proposed_change>",
-            json.dumps(change, ensure_ascii=False, indent=2, sort_keys=True),
+            _compact_task_json(change),
             "</proposed_change>",
             "<ledger_digest>",
-            json.dumps(ledger_digest or [], ensure_ascii=False, indent=2, sort_keys=True),
+            _compact_task_rows(ledger_digest or []),
             "</ledger_digest>",
         ]
     )

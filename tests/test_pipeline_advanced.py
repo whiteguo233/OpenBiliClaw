@@ -1355,6 +1355,72 @@ async def test_update_role_with_empty_evidence_returns_unchanged(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_role_delta_does_not_use_empty_or_malformed_evidence(tmp_path: Path) -> None:
+    from openbiliclaw.soul.layer_updaters import _update_role
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    service = _RichFakeService()
+    profile = OnionProfile()
+    outcome = await _update_role(
+        signals=[
+            {"payload": {"title": None, "content": []}},
+            {"payload": {"title": "  ", "content": {"text": "bad"}}},
+        ],
+        profile=profile,
+        memory=memory,
+        profile_builder=ProfileBuilder(registry=service),
+    )
+    assert not outcome.changed and not service.calls
+
+
+@pytest.mark.asyncio
+async def test_role_delta_needs_a_complete_proposal_and_a_boolean_flag(tmp_path: Path) -> None:
+    from openbiliclaw.soul.layer_updaters import _update_role
+
+    class Reply:
+        text = ""
+
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            self.user_input = kwargs["user_input"]
+            return LLMResponse(content=self.text, provider="fake")
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    profile = OnionProfile()
+    profile.role.life_stage = "学生"
+    profile.role.current_phase = "学期中"
+    reply = Reply()
+
+    async def submit(text: str) -> bool:
+        reply.text = text
+        result = await _update_role(
+            signals=[{"payload": {"title": None, "content": "正在  准备毕业展"}}],
+            profile=profile,
+            memory=memory,
+            profile_builder=ProfileBuilder(registry=reply),
+        )
+        return result.changed
+
+    for text in [
+        '{"changed":true,"current_phase":"半条回复","reason":"',
+        '{"changed":false,"changed":true,"current_phase":"重复标记"}',
+    ]:
+        with pytest.raises(ValueError):
+            await submit(text)
+    for flag in ("false", "true", 1, ["yes"], False, None):
+        assert not await submit(json.dumps({"changed": flag, "life_stage": "无效"}))
+    for value in (None, False, 0, ["错误"], {"text": "错误"}):
+        assert not await submit(json.dumps({"changed": True, "current_phase": value}))
+    assert (profile.role.life_stage, profile.role.current_phase) == ("学生", "学期中")
+    assert await submit('{"changed":true,"life_stage":"毕业生","current_phase":"毕业展筹备"}')
+    assert (profile.role.life_stage, profile.role.current_phase) == ("学生", "毕业展筹备")
+    assert "正在  准备毕业展" in reply.user_input and "None" not in reply.user_input
+    assert await submit('{"changed":true,"life_stage":"毕业生"}')
+    assert (profile.role.life_stage, profile.role.current_phase) == ("毕业生", "毕业展筹备")
+
+
+@pytest.mark.asyncio
 async def test_update_role_handles_llm_exception(tmp_path: Path) -> None:
     """_update_role should propagate LLM exceptions so pipeline restores signals."""
     from openbiliclaw.soul.layer_updaters import _update_role

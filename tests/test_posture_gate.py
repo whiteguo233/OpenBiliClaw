@@ -108,6 +108,51 @@ async def test_enforce_parse_failure_downgrades() -> None:
     assert decision.is_error is True
 
 
+async def test_only_complete_unambiguous_posture_decisions_can_permit_a_write() -> None:
+    for raw in [
+        '{"verdict":"accept"',
+        '{"verdict":"accept","reason":"用户已',
+        '{"verdict":"reject","verdict":"accept"}',
+        '{"verdict":"accept","reason":{"unexpected":"object"}}',
+        '{"verdict":"accept"}{"verdict":"reject"}',
+    ]:
+        registry = _FakeRegistry(raw)
+        gate = PostureGate(mode="enforce", registry=registry)
+        decision = await gate.evaluate(write_point="wp", change={"k": 1})
+        assert decision.verdict == DOWNGRADE and decision.is_error, raw
+        assert len(registry.calls) == 1
+
+    ledger = _FakeLedger()
+    gate = PostureGate(mode="shadow", registry=_FakeRegistry('{"verdict":"accept"'), ledger=ledger)
+    response = await gate.evaluate(write_point="wp", change={"k": 1})
+    assert not response.enforced
+    await gate.drain_shadow()
+    assert ledger.rows[0]["gate_verdict"] == "shadow_error"
+
+
+def test_posture_gate_inputs_preserve_every_proposed_change_and_ledger_entry() -> None:
+    rows = [{"write_point": f"候选 {i}", "after": {"值": "同一  句\n“原话”"}} for i in range(18)]
+    change = {"new": {"name": "春游  攻略"}, "old": None}
+    memory = {"recent_awareness": [{"observation": "临时  证据"}]}
+    system, user = build_posture_gate_prompt(change=change, core_memory=memory, ledger_digest=rows)
+    assert "春游" not in system["content"]
+    text = user["content"]
+    for tag, expected in [
+        ("core_memory", memory),
+        ("proposed_change", change),
+        ("ledger_digest", rows),
+    ]:
+        block = text.split(f"<{tag}>")[1].split(f"</{tag}>")[0].strip()
+        assert json.loads(block) == expected
+        assert len(block.splitlines()) == (len(rows) if tag == "ledger_digest" else 1)
+    assert (
+        user
+        == build_posture_gate_prompt(
+            change=dict(reversed(change.items())), core_memory=memory, ledger_digest=rows
+        )[1]
+    )
+
+
 async def test_enforce_bad_verdict_downgrades() -> None:
     gate = PostureGate(mode="enforce", registry=_FakeRegistry('{"verdict": "explode"}'))
     decision = await gate.evaluate(write_point="wp", change={"k": 1})
