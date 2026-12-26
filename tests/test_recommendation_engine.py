@@ -2540,7 +2540,16 @@ async def test_classify_batch_split_retry_halves_on_reasoning_budget(
 
         await engine._classify_batch_with_split_retry(items, _build_profile())
 
-    assert calls == [4, 2, 1, 1, 2, 1, 1]
+        assert calls == [4, 2, 2, 1, 1, 1, 1]
+
+        # The caller persists the entire batch on success. Never count an
+        # unvisited sibling as successfully classified.
+        calls.clear()
+        with pytest.raises(LLMProviderExecutionError, match="reasoning"):
+            await engine._classify_batch_with_split_retry(
+                items[:2], _build_profile(), max_extra_requests=1
+            )
+        assert calls == [2]
 
 
 @pytest.mark.asyncio
@@ -4377,6 +4386,67 @@ async def test_drain_expression_copy_splits_failed_batch_before_single_fallback(
         assert llm.single_calls == 0
         assert rows["BV_EXPR_SPLIT_0"]["pool_expression"].startswith("BV_EXPR_SPLIT_0")
         assert rows["BV_EXPR_SPLIT_3"]["pool_expression"].startswith("BV_EXPR_SPLIT_3")
+
+
+@pytest.mark.asyncio
+async def test_expression_retry_preserves_progress_in_recoverable_half(tmp_path: Path) -> None:
+    class _UnavailablePrefix(_CopyReadyExpressionLLM):
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            rows = _content_batch_from_prompt(user_input)
+            if any(str(row["title"]).startswith("坏") for row in rows):
+                self.batch_sizes.append(len(rows))
+                return LLMResponse(content="not json", provider="test")
+            return await super().complete_structured_task(user_input=user_input)
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [
+        DiscoveredContent(bvid=f"BV_{i}", title=f"{'坏' if i < 8 else '好'}候选{i}")
+        for i in range(16)
+    ]
+    _seed_pool(db, items, precomputed=False)
+    llm = _UnavailablePrefix()
+    engine = RecommendationEngine(llm=llm, database=db)
+    assert await engine._precompute_batch_with_split_retry(items, _build_profile()) == 8
+    assert llm.batch_sizes[:3] == [16, 8, 8]
+    assert len(llm.batch_sizes) <= 7
+    assert all(not item.pool_expression for item in items[:8])
+    assert all(item.bvid in item.pool_expression for item in items[8:])
+    rows = db.get_cached_content(limit=16)
+    assert {row["bvid"] for row in rows if row["pool_expression"]} == {
+        item.bvid for item in items[8:]
+    }
+
+
+@pytest.mark.asyncio
+async def test_copy_reasoning_failure_allows_reserved_sibling_and_reports_progress(
+    tmp_path: Path,
+) -> None:
+    class _ReasoningPrefix(_CopyReadyExpressionLLM):
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            rows = _content_batch_from_prompt(user_input)
+            if any(row["bvid"] == "BV_BAD" for row in rows):
+                self.batch_sizes.append(len(rows))
+                raise LLMProviderExecutionError(
+                    "provider returned reasoning but no final content (finish_reason=length)"
+                )
+            return await super().complete_structured_task(user_input=user_input)
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [
+        DiscoveredContent(bvid="BV_BAD", title="失败"),
+        DiscoveredContent(bvid="BV_GOOD", title="照常完成"),
+    ]
+    _seed_pool(db, items, precomputed=False)
+    llm = _ReasoningPrefix()
+    engine = RecommendationEngine(llm=llm, database=db)
+    with pytest.raises(LLMProviderExecutionError, match="reasoning") as exc:
+        await engine._precompute_batch_with_split_retry(items, _build_profile())
+    assert llm.batch_sizes == [2, 1, 1]
+    assert getattr(exc.value, "completed", 0) == 1
+    assert not items[0].pool_expression
+    assert "BV_GOOD" in items[1].pool_expression
 
 
 @pytest.mark.asyncio

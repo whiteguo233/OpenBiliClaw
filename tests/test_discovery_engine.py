@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -3726,6 +3727,58 @@ async def test_evaluate_content_batch_splits_once_after_first_parse_failure() ->
     assert llm_service.single_calls == 0
     assert scores == [0.73] * 45
     assert all(content.relevance_score == 0.73 for content in contents)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sparse-json", "production"])
+async def test_evaluation_retry_budget_reaches_the_other_half_before_descending(
+    transport: str,
+) -> None:
+    class _UnavailablePrefix(_DynamicBatchLLMService):
+        async def complete_structured_task(self, *, user_input: str, **kwargs: Any) -> object:
+            items = _batch_prompt_items(user_input)
+            if any(str(item["title"]).startswith("坏") for item in items):
+                self.user_inputs.append(user_input)
+                return _SlowResponse("not json")
+            return await super().complete_structured_task(
+                user_input=user_input, system_instruction=kwargs["system_instruction"]
+            )
+
+    llm = _UnavailablePrefix()
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+    batch = _split_retry_contents(16, prefix="BREADTH")
+    for item in batch[:8]:
+        item.title = "坏" + item.title
+    valid: set[int] = set()
+    scores = await engine._evaluate_batch(
+        batch, _build_profile(), apply_batch_caps=False, valid_score_indices=valid
+    )
+    assert scores == [0.0] * 8 + [0.8] * 8
+    assert valid == set(range(8, 16))
+    assert [len(_batch_prompt_items(user)) for user in llm.user_inputs[:3]] == [16, 8, 8]
+    assert len(llm.user_inputs) <= 7
+    assert all(item.relevance_reason == "ok" for item in batch[8:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("size", [1, 2])
+async def test_evaluation_never_repeats_an_exhausted_singleton(size: int, reasoning: bool) -> None:
+    llm = _SplitRetryBatchLLMService(
+        invalid_all_batches=not reasoning, reasoning_budget_all_batches=reasoning
+    )
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport="production")
+    items = _split_retry_contents(size, prefix="STOP")
+    for item in items:
+        item.relevance_score = 0.9
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.0] * size
+    assert llm.batch_call_sizes == ([1] if size == 1 else [2, 1, 1])
+    assert all(item.relevance_score == 0 for item in items)
+    assert all(item.relevance_reason == "evaluation_response_missing" for item in items)
+    # A later independent request is allowed to recover. Failed rows are not cached.
+    llm.invalid_all_batches = llm.reasoning_budget_all_batches = False
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.73] * size
+    assert llm.batch_call_sizes[-1] == size
 
 
 @pytest.mark.asyncio

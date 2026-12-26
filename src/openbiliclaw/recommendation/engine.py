@@ -32,6 +32,7 @@ from openbiliclaw.discovery.temporal import (
     schedule_temporal_evaluation,
 )
 from openbiliclaw.llm.base import classify_llm_failure_kind, is_reasoning_budget_exhausted
+from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
     extract_llm_json_object,
@@ -2254,32 +2255,22 @@ class RecommendationEngine:
         depth and an extra-request budget, before letting it fail. Rate
         limits / auth / transport failures propagate unchanged.
         """
-        budget = {"remaining": max(0, int(max_extra_requests))}
-
-        async def run(items: list[DiscoveredContent], depth: int) -> None:
+        attempts = BatchRetryQueue(
+            batch, max_depth=max_split_depth, max_extra_requests=max_extra_requests
+        )
+        for items, depth in attempts:
             try:
                 await self._classify_batch(items, profile)
-                return
             except Exception as exc:
-                if (
-                    not is_reasoning_budget_exhausted(exc)
-                    or len(items) <= 1
-                    or depth >= max_split_depth
-                    or budget["remaining"] <= 0
+                # The caller only persists complete classification batches.
+                if not is_reasoning_budget_exhausted(exc) or not attempts.retry_missing(
+                    items, request_size=len(items), depth=depth, require_all=True
                 ):
                     raise
                 logger.warning(
                     "classify_pool_backlog: batch of %d exhausted the reasoning budget; splitting",
                     len(items),
                 )
-            midpoint = max(1, len(items) // 2)
-            for subset in (items[:midpoint], items[midpoint:]):
-                if not subset or budget["remaining"] <= 0:
-                    break
-                budget["remaining"] -= 1
-                await run(subset, depth + 1)
-
-        await run(batch, 0)
 
     async def _classify_batch(
         self,
@@ -4336,80 +4327,47 @@ class RecommendationEngine:
         max_split_depth: int = 3,
         max_extra_requests: int = 6,
     ) -> int:
-        """Try a batch, split failed large batches, then fall back to singles.
-
-        Split retries run inside the current expression worker. They do not
-        create nested tasks, so ``expression_batch_concurrency`` remains the
-        single concurrency control point.
-        """
-        budget = {"remaining": max(0, int(max_extra_requests))}
-
-        async def run_subsets(
-            subsets: tuple[list[DiscoveredContent], ...],
-            depth: int,
-            completed: int,
-        ) -> int:
-            total = completed
-            for subset in subsets:
-                if not subset or budget["remaining"] <= 0:
-                    break
-                budget["remaining"] -= 1
-                try:
-                    total += await run(subset, depth + 1)
-                except ExpressionCopyTransientError as downstream:
-                    raise ExpressionCopyTransientError(
-                        kind=downstream.kind,
-                        completed=total + downstream.completed,
-                        retry_after=downstream.retry_after,
-                    ) from downstream
-                except asyncio.CancelledError:
-                    raise
-                except Exception as downstream:
-                    if classify_llm_failure_kind(downstream) in {
-                        "auth_failed",
-                        "no_provider",
-                    }:
-                        prior = max(0, int(getattr(downstream, "completed", 0) or 0))
-                        downstream.completed = total + prior  # type: ignore[attr-defined]
-                    raise
-            return total
-
-        async def run(items: list[DiscoveredContent], depth: int) -> int:
+        """Retry missing subsets within the same worker and request budget."""
+        attempts = BatchRetryQueue(
+            batch, max_depth=max_split_depth, max_extra_requests=max_extra_requests
+        )
+        completed = 0
+        exhausted: Exception | None = None
+        for items, depth in attempts:
             try:
-                return await self._precompute_batch(items, profile, fallback_to_single=False)
+                completed += await self._precompute_batch(items, profile, fallback_to_single=False)
             except ExpressionBatchMalformed as exc:
-                completed = exc.completed
-                missing = list(exc.missing_items)
-                if len(missing) <= 1 or depth >= max_split_depth or budget["remaining"] <= 0:
-                    return completed
-                subsets: tuple[list[DiscoveredContent], ...]
-                if completed > 0:
-                    subsets = (missing,)
-                else:
-                    midpoint = max(1, len(missing) // 2)
-                    subsets = (missing[:midpoint], missing[midpoint:])
-                return await run_subsets(subsets, depth, completed)
+                completed += exc.completed
+                # A lone malformed copy stays pending for the next normal
+                # drain. Do not issue a full-profile call for just that row.
+                if len(exc.missing_items) > 1:
+                    attempts.retry_missing(
+                        list(exc.missing_items), request_size=len(items), depth=depth
+                    )
+            except ExpressionCopyTransientError as exc:
+                raise ExpressionCopyTransientError(
+                    kind=exc.kind, completed=completed + exc.completed, retry_after=exc.retry_after
+                ) from exc
             except Exception as exc:
-                # A JSON copy batch can also die because a reasoning-first
-                # model burned the whole output budget on invisible thinking
-                # (no final content, finish_reason=length). That failure is
-                # size-dependent, so halve the batch and retry instead of
-                # failing the whole run; rate limits / auth keep propagating.
-                if (
-                    not is_reasoning_budget_exhausted(exc)
-                    or len(items) <= 1
-                    or depth >= max_split_depth
-                    or budget["remaining"] <= 0
-                ):
+                if classify_llm_failure_kind(exc) in {"auth_failed", "no_provider"}:
+                    prior = max(0, int(getattr(exc, "completed", 0) or 0))
+                    exc.completed = completed + prior  # type: ignore[attr-defined]
                     raise
+                if not is_reasoning_budget_exhausted(exc):
+                    raise
+                if not attempts.retry_missing(items, request_size=len(items), depth=depth):
+                    # This subset cannot shrink any further. Previously
+                    # reserved siblings can still write independent rows.
+                    exhausted = exc
+                    continue
                 logger.warning(
                     "expression batch of %d exhausted the reasoning budget; splitting",
                     len(items),
                 )
-                midpoint = max(1, len(items) // 2)
-                return await run_subsets((items[:midpoint], items[midpoint:]), depth, 0)
-
-        return await run(batch, 0)
+        if exhausted is not None:
+            exhausted.completed = completed  # type: ignore[attr-defined]
+            raise exhausted
+        return completed
 
     async def _precompute_single_fallback(
         self,

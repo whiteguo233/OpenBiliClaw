@@ -69,6 +69,7 @@ from openbiliclaw.discovery.temporal import (
     schedule_temporal_evaluation,
 )
 from openbiliclaw.llm.base import is_reasoning_budget_exhausted
+from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.evaluation_wire import (
     encode_evaluation_row_wire,
     project_evaluation_source_metadata,
@@ -4328,11 +4329,10 @@ class ContentDiscoveryEngine:
         results: list[float | None] = [None] * len(batch)
         if valid_score_indices is not None:
             valid_score_indices.clear()
-        budget = {"remaining": max(0, int(max_extra_requests))}
         if getattr(self, "_eval_scorer", "llm") == "jev":
             # Jev owns its splitting and total deadline. Outer malformed-output
             # retries would reset that budget and repeat permanently oversized inputs.
-            budget["remaining"] = 0
+            max_extra_requests = 0
             profile = copy.deepcopy(profile)
         for content in batch:
             content.evaluation_failure = None
@@ -4341,9 +4341,13 @@ class ContentDiscoveryEngine:
             source_context=source_context,
         )
 
-        async def run(indices: list[int], depth: int) -> None:
+        attempts = BatchRetryQueue(
+            list(range(len(batch))),
+            max_depth=max_split_depth,
+            max_extra_requests=max_extra_requests,
+        )
+        for indices, depth in attempts:
             subset = [batch[index] for index in indices]
-            input_limit_error: Exception | None = None
             try:
                 subset_results = await self._evaluate_batch_once(
                     subset,
@@ -4356,51 +4360,30 @@ class ContentDiscoveryEngine:
                 )
             except Exception as exc:
                 oversized = _is_sponsored_input_too_large(exc)
-                if oversized and (
-                    len(subset) <= 1 or depth >= max_split_depth or budget["remaining"] <= 0
-                ):
-                    # A single item / exhausted split budget cannot be repaired
-                    # by repeating identical input. Preserve the actionable error.
-                    raise
                 if not oversized and not is_reasoning_budget_exhausted(exc):
                     raise
-                if oversized:
-                    input_limit_error = exc
-                # A reasoning-first model burned the whole output budget on
-                # invisible thinking, or full source text exceeded the model's
-                # input guard. Split the same members without clipping their
-                # bodies; retain the existing depth / extra-request limits.
-                # Rate limits / auth / transport failures keep propagating.
+                # Retain the full body. An unrepairable sponsored input bound
+                # must reach the caller instead of becoming a missing score.
+                queued = attempts.retry_missing(
+                    indices, request_size=len(indices), depth=depth, require_all=oversized
+                )
+                if not queued and oversized:
+                    raise
                 logger.warning(
-                    "Batch evaluation exceeded its %s budget on %d item(s); splitting the batch",
+                    "Batch evaluation exceeded its %s budget on %d item(s); split queued=%s",
                     "input" if oversized else "output",
                     len(subset),
+                    queued,
                 )
-                subset_results = [None] * len(subset)
+                continue
+
             missing: list[int] = []
             for index, score in zip(indices, subset_results, strict=True):
                 results[index] = score
                 if score is None:
                     missing.append(index)
-            if not missing or depth >= max_split_depth or budget["remaining"] <= 0:
-                return
-            children: tuple[list[int], ...]
-            if len(missing) < len(indices):
-                children = (missing,)
-            else:
-                midpoint = max(1, len(missing) // 2)
-                children = (missing[:midpoint], missing[midpoint:])
-            for child in children:
-                if not child:
-                    continue
-                if budget["remaining"] <= 0:
-                    if input_limit_error is not None:
-                        raise input_limit_error
-                    break
-                budget["remaining"] -= 1
-                await run(child, depth + 1)
+            attempts.retry_missing(missing, request_size=len(indices), depth=depth)
 
-        await run(list(range(len(batch))), 0)
         final: list[float] = []
         for index, (content, score) in enumerate(zip(batch, results, strict=True)):
             if score is None:
@@ -4409,8 +4392,7 @@ class ContentDiscoveryEngine:
                     if content.evaluation_failure
                     else "evaluation_response_missing"
                 )
-                if getattr(self, "_eval_scorer", "llm") == "jev":
-                    content.relevance_score = 0.0
+                content.relevance_score = 0.0
                 final.append(0.0)
             else:
                 if valid_score_indices is not None:

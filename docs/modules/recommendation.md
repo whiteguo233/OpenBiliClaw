@@ -54,6 +54,7 @@ HTTPS URL。
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 文案输入与身份核对 | 已实现 | 单条和批量文案保留完整正文，只省略空字段、与正文前缀逐字相同的简介和重复 ID。混合批次逐条指定平台。模型返回的多个 ID 必须共同指向唯一候选。 |
+| 批次失败隔离 | 已实现 | 文案与补分类按层拆批，先给同层候选机会。文案记录已成功条数，补分类无法完整拆分时保留错误，避免把未处理的条目算作完成。 |
 | 自定义网站来源显示与独立库存 | ✅ | 普通推荐、惊喜单条/批量及手动/后台推送均保留 `source_id/source_name` 与 canonical `web` 身份；内部实例份额独立，公开 Web 平台库存与定向续页合并各实例，重复 URL 只计一次库存，收藏/稍后再看继续共用原内容键。 |
 
 | 推荐导演三策略 | ✅ 默认关闭 | `DirectorRuntime` 接通逐对 Jev、Agent+Jev 局部修补和纯 Agent 多屏计划；屏原子提交、真实曝光反馈及配置换代 fencing，详见[模块合同](director.md) |
@@ -159,6 +160,8 @@ cover bonus 仍由前者单独控制。
 ## 公开 API
 
 ### 推荐文案与补分类
+
+`drain_pending_expression_copy(..., max_extra_requests=6)` 的预算在每个原始批次内独立生效，设为 0 时只做首次尝试。已成功的文案不再重发，单条推理耗尽不会取消已排定的其它子批。鉴权失败、限流和取消仍直接传播。
 
 `generate_expression()` 和 `drain_pending_expression_copy()` 的参数与返回值不变。文案请求保留原发布时间和评估时间，缺失时不补当前时间。批量简介仍最多 400 字符，正文不截断，零分照常传递。单条和批量共用画像层缓存的紧凑渲染模式。
 
@@ -337,7 +340,7 @@ count = await engine.precompute_pool_copy(
 - 批量池文案与单条表达 prompt 保留完整 `body_text`；200+100 head/tail 方案在真实 Reddit 质量门中造成明显排序与准入回归，不能用 token 节省覆盖内容语义
 - 批量表达对每条候选单独带上 `published_at` / `published_label` 与该条自己的评估时刻 `evaluated_at`（同批候选可能在不同轮次完成评估，不能共用一个生成时挂钟）；文案只能据此判断时效，字段缺失时禁止写“最新 / 刚发布 / 近期”，也不得猜年龄
 - 批量调用若命中 provider 限流 / cooldown / quota，不会再逐条调用 LLM；这些候选继续保持文案空值，等待下一轮后台预生成
-- 批量响应解析失败、缺少可验证 ID 或产生跨视频重复文案时，后台 drain 会在当前 worker 内递归拆半重试；只有拆到单条仍失败时才走单条表达兜底，因此默认 30 条 batch 不会因为一次弱模型输出异常直接放大成 30 个并发请求
+- 批量响应解析失败、缺少可验证 ID 或跨视频文案重复时，当前工作协程只给缺失项安排更小的子批，同层优先。仅余一条异常文案时保持待处理，等下次正常领取，避免再发整份画像。
 - 批量文案和推荐池分类调用复用 prompt 内 compact profile，并在兼容的 LLMService 路径上跳过额外 core memory 注入；这些调用还会复用共享画像分层缓存，画像核心 / 兴趣不变时保持前置 prompt block 完全相同。这只改变 token / prompt-cache 形态，不改变排序、入池 gate、评分 rubric 或文案策略。Delight score 预计算已改为零 LLM 的 Evo 结果复用路径
 - 批量文案并发由 `_expression_lock + expression_batch_concurrency(default=2)` 控制：多入口不会抢同一批候选，同一次 drain 内也只会有两个文案 batch 同时打 LLM；拆半重试在 worker 内串行执行，不额外创建嵌套并发任务
 - `copy_ready_target_count > 0` 时，每次 drain 都在 expression lock 内按 `max(copy_ready 水位缺口, min(公开 available 缺口, admitted_pending_available))` 重新钳制领取量，并先领取补齐后能进入 topic 展示窗口的行；只有 copy-ready 水位本身不足时才继续领取深层 backlog。API、CLI 和 OpenClaw 在构造引擎时同时注入钳制后的 copy 水位与 `pool_target_count`。`copy_ready_target_count = 0` 保留旧版排空全部 pending backlog 的显式回滚语义

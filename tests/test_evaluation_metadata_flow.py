@@ -221,19 +221,28 @@ async def test_unsplittable_input_keeps_actionable_error(count, limits) -> None:
 
 
 @pytest.mark.asyncio
-async def test_input_split_budget_cannot_silently_drop_an_unattempted_member() -> None:
+@pytest.mark.parametrize("extra_requests", [1, 2])
+async def test_input_split_budget_cannot_silently_drop_an_unattempted_member(
+    extra_requests,
+) -> None:
     from unittest.mock import AsyncMock
 
     from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
 
     engine = ContentDiscoveryEngine(llm_service=SimpleNamespace())
     engine._evaluate_batch_once = AsyncMock(
-        side_effect=[SponsoredRequestTooLargeError("too large"), [0.73]],
+        side_effect=[SponsoredRequestTooLargeError("too large"), [0.73], [0.47]],
     )
-    with pytest.raises(SponsoredRequestTooLargeError):
-        await engine._evaluate_batch(
-            [DiscoveredContent(bvid=f"note-{i}", title="long source") for i in range(2)],
-            _build_profile(),
-            max_extra_requests=1,
-        )
-    assert engine._evaluate_batch_once.await_count == 2
+    items = [DiscoveredContent(bvid=f"note-{i}", title="long source") for i in range(2)]
+    evaluation = engine._evaluate_batch(
+        items, _build_profile(), max_extra_requests=extra_requests, apply_batch_caps=False
+    )
+    if extra_requests == 1:
+        # If both halves cannot run, even a successful first request would
+        # be thrown away. Preserve the error without spending that request.
+        with pytest.raises(SponsoredRequestTooLargeError, match="too large"):
+            await evaluation
+        assert engine._evaluate_batch_once.await_count == 1
+    else:
+        assert await evaluation == [0.73, 0.47]
+        assert engine._evaluate_batch_once.await_count == 3
