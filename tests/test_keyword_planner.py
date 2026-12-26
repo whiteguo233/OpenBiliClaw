@@ -526,6 +526,119 @@ async def test_inspiration_skips_llm_without_an_eligible_platform(db: Database) 
     assert telemetry["llm_call_failed"] is False
 
 
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_inspiration_round_trips_links_within_each_interest(
+    db: Database, truncated: bool
+) -> None:
+    bridge = "https://www.bilibili.com/video/BV1abcDEfg23"
+    reel = "https://www.douyin.com/video/1234567890123456789"
+    post = "https://x.com/film_lab/status/1234567890123456789"
+    other = "https://github.com/example/long-meaningful-repository-name"
+    fresh = [
+        {
+            "interest": "镜头",
+            "title": "立交桥夜景",
+            "url": bridge,
+            "source_terms": ["移轴"],
+            "probe_query": "夜景 移轴",
+        },
+        {"interest": "暗房", "title": "胶卷冲洗", "url": reel},
+        {"interest": "暗房", "title": "彩色负片", "url": post},
+        {"interest": "镜头", "title": "开源渲染", "url": other},
+    ]
+    existing = [
+        {
+            "interest": "镜头",
+            "axis_label": "构图",
+            "evidence_refs": ["bilibili#1", bridge],
+        }
+    ]
+    calls: list[str] = []
+
+    class _Referencing:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> Any:
+            from openbiliclaw.llm.base import LLMResponse
+
+            calls.append(user_input)
+            rows = json.loads(user_input.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0])
+            old = json.loads(user_input.split("<existing_axes>")[1].split("</existing_axes>")[0])
+            ref = rows[0]["evidence_id"]
+            assert old[0]["evidence_refs"] == ["bilibili#1", ref]
+            assert ref != "bilibili#1"
+            assert rows[0]["source_terms"] == ["移轴"]
+            assert rows[0]["probe_query"] == "夜景 移轴"
+            assert "film_lab" in rows[2]["evidence_id"]
+            assert rows[3]["url"] == other
+            payload = {
+                "axes": [
+                    {
+                        "interest": "镜头",
+                        "axis_label": "建筑",
+                        "evidence_refs": [
+                            ref,
+                            rows[1]["evidence_id"],
+                            "bilibili#999",
+                            other,
+                            "bilibili#1",
+                            reel,
+                            ref,
+                        ],
+                    },
+                    {
+                        "interest": "暗房",
+                        "axis_label": "冲洗",
+                        "evidence_refs": [rows[1]["evidence_id"], rows[2]["evidence_id"], ref],
+                    },
+                ],
+                "keywords": [],
+            }
+            result = json.dumps(payload)
+            return LLMResponse(content=result[:-2] if truncated else result)
+
+    planner = _make_planner(
+        db, llm=_Referencing(), profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    axes, _, telemetry = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}, {"label": "暗房"}],
+        existing_axes=existing,
+        fresh_evidence=fresh,
+        allocation_targets={name: {"platforms": [_BILI]} for name in ("镜头", "暗房")},
+    )
+    assert len(calls) == 1
+    assert all(link not in calls[0] for link in (bridge, reel, post))
+    assert [axis.evidence_refs for axis in axes] == [(bridge, other, "bilibili#1"), (reel, post)]
+    assert telemetry["parse_salvaged"] is truncated
+    assert existing[0]["evidence_refs"] == ["bilibili#1", bridge]
+    assert fresh[0]["url"] == bridge and "evidence_id" not in fresh[0]
+
+
+async def test_inspiration_keeps_links_with_unique_evidence_intact(db: Database) -> None:
+    link = "https://www.bilibili.com/video/BV1abcDEfg23"
+    fresh = [
+        {"interest": "镜头", "title": " ", "url": link},
+        {"interest": "镜头", "title": "选集", "url": link + "?p=3"},
+        {"interest": "镜头", "title": "署名", "url": link, "evidence_id": "local-id"},
+        {"interest": "镜头", "title": "文章", "url": link + "/about"},
+        {"interest": "镜头", "title": "混合", "url": link.replace(".com", ".com.example")},
+    ]
+    llm = _RawLLM('{"axes":[],"keywords":[]}')
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=fresh,
+        allocation_targets={"镜头": {"platforms": [_BILI]}},
+    )
+    user = llm.calls[0]["user"]
+    assert json.loads(user.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0]) == fresh
+
+
 async def test_inspiration_uses_only_text_terms_and_valid_enums(db: Database) -> None:
     keyword = {"interest": "镜头", "platform": _BILI, "axis_id_or_label": "构图"}
     payload = {

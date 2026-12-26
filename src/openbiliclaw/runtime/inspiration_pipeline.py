@@ -21,6 +21,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.discovery.inspiration import (
@@ -56,7 +57,10 @@ from openbiliclaw.runtime.keyword_planner import (
     _PLATFORM_QUERY_STYLES,
     _allocation_target_platforms,
     _as_str_list,
+    _as_text,
     _cap_inspiration_axis_keyword_inputs,
+    _evidence_interest_label,
+    _interest_match_key,
     _ledger_int,
     _parse_inspiration_axis_keyword_payload,
 )
@@ -98,6 +102,73 @@ _MAX_TOKENS_ERROR_MARKERS: tuple[str, ...] = (
 def _is_max_tokens_error(exc: BaseException) -> bool:
     text = str(exc).lower()
     return any(marker in text for marker in _MAX_TOKENS_ERROR_MARKERS)
+
+
+def _evidence_source(url: str) -> str:
+    """Shorten only opaque post IDs. Keep author names, slugs and subpage links."""
+    if re.fullmatch(r"https://(?:www\.)?bilibili\.com/video/BV[A-Za-z0-9]{10}/?", url):
+        return "bilibili"
+    if re.fullmatch(r"https://(?:www\.)?douyin\.com/video/[0-9]{12,20}/?", url):
+        return "douyin"
+    post = re.fullmatch(r"https://x\.com/([A-Za-z0-9_]{1,15})/status/[0-9]{12,20}/?", url)
+    return f"x/{post[1]}" if post else ""
+
+
+def _compact_evidence_links(
+    axes: list[dict[str, object]], evidence: list[dict[str, object]]
+) -> dict[str, dict[str, str]]:
+    """Edit only capped prompt copies and return this request's per-interest lookup.
+
+    The prompt accepts either URLs or evidence IDs. Reserve existing IDs before
+    assigning new ones, even if their rows appear later in the request. Keep
+    explicit caller-supplied IDs and title-less sources in their original form.
+    """
+    references: dict[str, dict[str, str]] = {}
+    for row in (*axes, *evidence):
+        key = _interest_match_key(_evidence_interest_label(row))
+        known = references.setdefault(key, {})
+        for field in ("url", "evidence_id", "id", "evidence_refs"):
+            for ref in _as_str_list(row.get(field)):
+                known[ref] = ref
+    reserved = {ref for known in references.values() for ref in known}
+    assigned: dict[tuple[str, str], str] = {}
+    numbers = count(1)
+
+    def shorten(row: dict[str, object], url: str) -> str:
+        source = _evidence_source(url)
+        if not source:
+            return url
+        key = _interest_match_key(_evidence_interest_label(row))
+        if (key, url) in assigned:
+            return assigned[key, url]
+        ref = f"{source}#{next(numbers)}"
+        while ref in reserved:
+            ref = f"{source}#{next(numbers)}"
+        assigned[key, url] = ref
+        references[key][ref] = url
+        return ref
+
+    for axis in axes:
+        axis["evidence_refs"] = [
+            shorten(axis, url) for url in _as_str_list(axis.get("evidence_refs"))
+        ]
+    for row in evidence:
+        if not _as_text(row.get("title")) or "evidence_id" in row or "id" in row:
+            continue
+        url = _as_text(row.get("url"))
+        ref = shorten(row, url)
+        if ref != url:
+            del row["url"]
+            row["evidence_id"] = ref
+    return references if assigned else {}
+
+
+def _restore_evidence_links(axis: AxisRow, references: dict[str, dict[str, str]]) -> AxisRow:
+    """Resolve exact IDs before merge and storage, never across interests."""
+    if not references or not axis.evidence_refs:
+        return axis
+    known = references.get(_interest_match_key(axis.interest_label), {})
+    return replace(axis, evidence_refs=tuple(known[r] for r in axis.evidence_refs if r in known))
 
 
 class InspirationKeywordPipeline:
@@ -187,6 +258,7 @@ class InspirationKeywordPipeline:
         target_platforms = _allocation_target_platforms(capped_targets)
         if not target_platforms:
             return [], [], telemetry
+        references = _compact_evidence_links(capped_axes, capped_evidence)
         messages = build_inspiration_axis_keyword_prompt(
             profile_digest=profile_digest,
             platform_guides=capped_guides,
@@ -243,7 +315,9 @@ class InspirationKeywordPipeline:
         # axes here, before materialization, embedding or persistent upsert.
         selected_keys = {self._match_text(row["label"]) for row in capped_interests}
         scoped_axes = [
-            axis for axis in axes if self._match_text(axis.interest_label) in selected_keys
+            _restore_evidence_links(axis, references)
+            for axis in axes
+            if self._match_text(axis.interest_label) in selected_keys
         ]
         telemetry["unselected_axes_dropped"] = len(axes) - len(scoped_axes)
         axes = scoped_axes
