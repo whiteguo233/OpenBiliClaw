@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from openbiliclaw.diagnostics_alerts import record_diagnostics_alert
+from openbiliclaw.llm.sponsored_errors import error_from_payload, sponsored_budget_failure
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
@@ -492,6 +493,11 @@ def describe_llm_failure(exc: BaseException) -> str | None:
     # Lazily imported to avoid a circular import (service imports this module).
     from openbiliclaw.llm.service import LLMProviderExecutionError, LLMResponseContentError
 
+    # The adapter keeps LLMRateLimitError for existing backoff handlers.
+    # A shared account or installation budget stop does not imply HTTP 429.
+    if budget_failure := sponsored_budget_failure(exc):
+        return budget_failure[0]
+
     seen: set[int] = set()
     current: BaseException | None = exc
     moderation = auth_failed = rate_limited = budget_exhausted = False
@@ -840,8 +846,8 @@ class LLMProvider(ABC):
             yield LLMStreamChunk(delta=response.content)
         yield LLMStreamChunk(response=response)
 
-    async def health_check(self) -> bool:
-        """Check if the provider is accessible.
+    async def health_check(self, *, raise_on_error: bool = False) -> bool:
+        """Check availability, optionally preserving the cause for interactive probes.
 
         Returns:
             True if the provider is available.
@@ -863,6 +869,8 @@ class LLMProvider(ABC):
             )
             return bool(resp.content)
         except Exception:
+            if raise_on_error:
+                raise
             logger.exception("Health check failed for %s", self.name)
             return False
 
@@ -874,10 +882,14 @@ class _ProviderCooldown:
     until: float
     attempts: int
     retry_after_backoff: bool
+    sponsored_code: str
 
     def error(self, provider_name: str) -> LLMRateLimitError:
         error = LLMRateLimitError(f"Provider {provider_name} is cooling down after rate limit.")
         error.retry_after_backoff = self.retry_after_backoff
+        if self.sponsored_code:
+            # No new upstream request occurred. Retain only the category.
+            error.__cause__ = error_from_payload({"code": self.sponsored_code})
         return error
 
 
@@ -1107,12 +1119,6 @@ class LLMRegistry:
                 last_error = exc
                 self._mark_rate_limited(provider_name, exc)
                 self._log_provider_failure(provider_name, has_next=has_next)
-                record_diagnostics_alert(
-                    category="llm",
-                    code="rate_limited",
-                    message=str(exc) or "LLM provider returned HTTP 429 (rate limited).",
-                    source=provider_name,
-                )
             # LLMResponseError (empty/malformed content — flaky gateways
             # commonly die by returning 200 with no content) falls through to
             # the next provider like any other failure: the provider already
@@ -1191,14 +1197,7 @@ class LLMRegistry:
             response.instance_id = target
             return response
         except LLMRateLimitError as exc:
-            self._mark_rate_limited(target, exc)
-            logger.warning("Provider %s rate-limited exact routed call.", target)
-            record_diagnostics_alert(
-                category="llm",
-                code="rate_limited",
-                message=f"LLM 实例 {target} 被限流（HTTP 429），精确路由调用失败。",
-                source=target,
-            )
+            self._mark_rate_limited(target, exc, exact=True)
             raise
 
     def provider_supports_tool_calling(self, name: str | None = None) -> bool:
@@ -1287,12 +1286,6 @@ class LLMRegistry:
                 last_error = exc
                 self._mark_rate_limited(provider_name, exc)
                 self._log_provider_failure(provider_name, has_next=has_next)
-                record_diagnostics_alert(
-                    category="llm",
-                    code="rate_limited",
-                    message=str(exc) or "LLM provider returned HTTP 429 (rate limited).",
-                    source=provider_name,
-                )
             except (LLMProviderError, LLMTimeoutError) as exc:
                 last_error = exc
                 self._log_provider_failure(provider_name, has_next=has_next)
@@ -1366,14 +1359,7 @@ class LLMRegistry:
             response.instance_id = target
             return response
         except LLMRateLimitError as exc:
-            self._mark_rate_limited(target, exc)
-            logger.warning("Provider %s rate-limited exact routed call.", target)
-            record_diagnostics_alert(
-                category="llm",
-                code="rate_limited",
-                message=f"LLM 实例 {target} 被限流（HTTP 429），精确路由调用失败。",
-                source=target,
-            )
+            self._mark_rate_limited(target, exc, exact=True)
             raise
 
     async def stream_complete(
@@ -1495,14 +1481,7 @@ class LLMRegistry:
                         chunk.instance_id = target
                     yield chunk
         except LLMRateLimitError as exc:
-            self._mark_rate_limited(target, exc)
-            logger.warning("Provider %s rate-limited exact routed call.", target)
-            record_diagnostics_alert(
-                category="llm",
-                code="rate_limited",
-                message=f"LLM 实例 {target} 被限流（HTTP 429），精确路由调用失败。",
-                source=target,
-            )
+            self._mark_rate_limited(target, exc, exact=True)
             raise
         self._cooldowns.pop(target, None)
 
@@ -1635,14 +1614,7 @@ class LLMRegistry:
                         chunk.instance_id = target
                     yield chunk
         except LLMRateLimitError as exc:
-            self._mark_rate_limited(target, exc)
-            logger.warning("Provider %s rate-limited exact routed call.", target)
-            record_diagnostics_alert(
-                category="llm",
-                code="rate_limited",
-                message=f"LLM 实例 {target} 被限流（HTTP 429），精确路由调用失败。",
-                source=target,
-            )
+            self._mark_rate_limited(target, exc, exact=True)
             raise
         self._cooldowns.pop(target, None)
 
@@ -1713,12 +1685,6 @@ class LLMRegistry:
                 last_error = exc
                 self._mark_rate_limited(provider_name, exc)
                 self._log_provider_failure(provider_name, has_next=has_next)
-                record_diagnostics_alert(
-                    category="llm",
-                    code="rate_limited",
-                    message=str(exc) or "LLM provider returned HTTP 429 (rate limited).",
-                    source=provider_name,
-                )
             # LLMResponseError falls through like any other failure — see
             # ``complete_chain`` for the rationale.
             except (LLMProviderError, LLMTimeoutError) as exc:
@@ -1824,18 +1790,33 @@ class LLMRegistry:
         state = self._cooldowns.get(provider_name)
         return state if state is not None and state.until > time.monotonic() else None
 
-    def _mark_rate_limited(self, provider_name: str, error: LLMRateLimitError) -> None:
+    def _mark_rate_limited(
+        self, provider_name: str, error: LLMRateLimitError, *, exact: bool = False
+    ) -> None:
         previous = self._cooldowns.get(provider_name)
         attempts = previous.attempts + 1 if previous else 1
         cooldown = min(
             self._RATE_LIMIT_MAX_COOLDOWN_SECONDS,
             self._RATE_LIMIT_COOLDOWN_SECONDS * (2 ** min(attempts - 1, 20)),
         )
+        message, code = sponsored_budget_failure(error) or ("", "")
         self._cooldowns[provider_name] = _ProviderCooldown(
-            time.monotonic() + cooldown, attempts, error.retry_after_backoff
+            time.monotonic() + cooldown, attempts, error.retry_after_backoff, code
+        )
+        if not code:
+            message = (
+                f"LLM 实例 {provider_name} 被限流（HTTP 429），精确路由调用失败。"
+                if exact
+                else str(error) or "LLM provider returned HTTP 429 (rate limited)."
+            )
+        record_diagnostics_alert(
+            category="llm",
+            code=f"sponsored_{code.lower()}" if code else "rate_limited",
+            message=message,
+            source=provider_name,
         )
         logger.warning(
-            "Provider %s marked rate-limited; cooldown=%.0fs (attempt=%d)",
+            "Provider %s entered cooldown for %.0fs (attempt=%d)",
             provider_name,
             cooldown,
             attempts,

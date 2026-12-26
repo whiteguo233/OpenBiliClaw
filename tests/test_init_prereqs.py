@@ -476,3 +476,26 @@ async def test_bilibili_check_still_fails_when_neither_source_has_cookie(tmp_pat
 
     assert await pr.bilibili_check() == "failed"
     assert "还没有收到" in pr.peek_bilibili_detail()
+
+
+async def test_free_chat_readiness_keeps_shared_account_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.llm.sponsored_adapter import SponsoredChatAdapter
+    from openbiliclaw.llm.sponsored_errors import error_from_payload
+
+    provider = SponsoredChatAdapter()
+    execute = AsyncMock(
+        side_effect=error_from_payload(
+            {"code": "BALANCE_LOW", "message": "upstream account balance is insufficient"}
+        )
+    )
+    monkeypatch.setattr(provider, "_provider", lambda _: SimpleNamespace(complete=execute))
+    pr = InitPrereqs(_ctx(provider=provider))
+    assert not await pr.chat_ready()
+    assert "共享" in pr.peek_chat_detail() and "429" not in pr.peek_chat_detail()
+    assert not await pr.chat_ready()
+    execute.assert_awaited_once()
+    assert await provider.health_check() is False

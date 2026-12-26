@@ -61,11 +61,31 @@ export function describeInitReason(reason) {
   return REASON_TEXT[reason] || "";
 }
 
+// Probe guidance is classified by the backend. Keep the legacy hint for
+// generic responses, raw error bodies and credential-bearing diagnostics.
+function initProbeDetail(reason, value) {
+  if (typeof value !== "string" || !["llm_not_ready", "embedding_not_ready"].includes(reason)) return "";
+  const detail = value.trim();
+  if (!detail || detail.length > 2000 || REASON_TEXT[reason].startsWith(detail)) return "";
+  if (/[\r\n<>{}]|:\/\/|\b(?:Bearer\s+|sk-|(?:api[-_ ]?key|token|authorization)\s*[:=])/i.test(detail)) return "";
+  return detail;
+}
+
+function initProbeReason(status) {
+  const reason = status?.reason || status?.error;
+  if (reason !== "llm_not_ready" && reason !== "embedding_not_ready") return "";
+  return initProbeDetail(reason, status.detail) ||
+    (reason === "embedding_not_ready" && initProbeDetail(reason, status.prerequisites?.embedding_detail)) ||
+    describeInitReason(reason);
+}
+
 // Authoritative status explanation for pre-init and partial-success states.
 // Typed backend details carry the concrete cause + recovery action and should
 // win over a short reason-code label. account-sync keeps llm_not_ready while
 // its live probe is red, so recognise its prefixed analysis detail as well.
 export function describeInitStatusReason(status) {
+  const probeReason = initProbeReason(status);
+  if (probeReason) return probeReason;
   const reason = String((status && status.reason) || "");
   const detail = String((status && status.detail) || "").trim();
   const detailFirst = [
@@ -86,6 +106,8 @@ export function describeInitStatusReason(status) {
 // message, v0.3.156+) — append it so an internal_error is diagnosable from
 // the UI instead of only the generic "请稍后重试" (field report 2026-07-05).
 export function describeInitFailure(status, progress = null) {
+  const probeReason = initProbeReason(status);
+  if (probeReason) return probeReason;
   const base = describeInitReason(status && status.reason) || "";
   const detail = String((status && status.detail) || "").trim();
   const reason = String((status && status.reason) || "");
@@ -223,7 +245,8 @@ export function buildInitChecklist(status, selected = null) {
       hard: true,
       hint: prereq.llm_ready
         ? ""
-        : "AI 服务没通过实时请求测试 —— 到设置页填好 LLM provider 的 API Key,或确认服务可达。",
+        : (status?.reason === "llm_not_ready" && initProbeDetail(status.reason, status.detail)) ||
+          "AI 服务没通过实时请求测试 —— 到设置页填好 LLM provider 的 API Key,或确认服务可达。",
     },
     {
       key: "embedding",
@@ -648,6 +671,8 @@ export function shouldAttachEmbeddingPullProgress(status) {
 // onto human text. 409 carries a machine reason in details.error.
 export function describeInitStartError(error) {
   const details = error && error.details;
+  const probeReason = initProbeReason(details);
+  if (probeReason) return probeReason;
   const code = details && (details.error || details.reason);
   // The same admission code serves several platforms; the backend owns the
   // source-specific recovery hint. Callers render this as plain text.

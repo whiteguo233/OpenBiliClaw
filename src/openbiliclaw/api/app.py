@@ -228,6 +228,7 @@ from openbiliclaw.discovery.temporal import (
     is_complete_temporal_evidence_marker,
 )
 from openbiliclaw.llm.base import safe_llm_failure_message
+from openbiliclaw.llm.sponsored_errors import sponsored_budget_failure
 from openbiliclaw.recommendation_runtime import (
     RECOMMENDATION_PORT_ENV,
     RECOMMENDATION_PROXY_HEADER,
@@ -3805,6 +3806,7 @@ def create_app(
                 if progress is not None:
                     progress("正在等待对话学习任务结束并重建运行时配置。")
                 await ctx.rebuild_from_config(_pin_active_runtime_config(new_config))
+                _expire_embedding_ready_cache()
                 stale_bridge_adapter = getattr(app.state, "agent_bridge_adapter", None)
                 if stale_bridge_adapter is not None:
                     app.state.agent_bridge_adapter = None
@@ -5874,6 +5876,7 @@ def create_app(
     # Embedding readiness is probed live (see _health_embedding_ready) and the
     # result cached here so frequent /api/health polls share one provider call.
     _embedding_probe_outcome: _EmbeddingProbeOutcome = "failed"
+    _embedding_probe_detail = ""
     _embedding_ready_checked_at = float("-inf")
     _embedding_ready_lock = asyncio.Lock()
     # Classified not-ready cause (v0.3.155+), cached on the same cadence so
@@ -5884,7 +5887,8 @@ def create_app(
 
     def _expire_embedding_ready_cache() -> None:
         """Force the next readiness/diagnosis check to re-probe immediately."""
-        nonlocal _embedding_ready_checked_at, _embedding_diag_checked_at
+        nonlocal _embedding_ready_checked_at, _embedding_diag_checked_at, _embedding_probe_detail
+        _embedding_probe_detail = ""
         _embedding_ready_checked_at = float("-inf")
         _embedding_diag_checked_at = float("-inf")
 
@@ -5979,6 +5983,10 @@ def create_app(
                 f"embedding 配置无效（provider={provider!r}），"
                 "请到设置页重新选择 provider 并保存。",
             )
+        if provider.lower() == "siliconflow_free":
+            from openbiliclaw.sponsored_status import FREE_EMBEDDING_UNAVAILABLE
+
+            return ("provider_error", _embedding_probe_detail or FREE_EMBEDDING_UNAVAILABLE)
         if provider.lower() != "ollama":
             return (
                 "provider_error",
@@ -6025,9 +6033,22 @@ def create_app(
         provider = str(getattr(emb, "provider", "") or "").strip()
         if not provider:
             return ("disabled", "")
+        if provider.lower() == "siliconflow_free" and _embedding_probe_detail:
+            return ("provider_error", _embedding_probe_detail)
         if _embedding_diag_checked_at != float("-inf"):
             return _embedding_diag_value
         return ("checking", "初始化正在使用 AI 服务，完成后会自动重新检测向量服务。")
+
+    async def _probe_embedding_service(service: Any, provider: str, timeout_s: float) -> bool:
+        """Request typed errors only from the built-in free service. Keep legacy probes intact."""
+        from openbiliclaw.llm.embedding import EmbeddingService
+
+        check = (
+            service.probe(raise_on_error=True)
+            if provider == "siliconflow_free" and isinstance(service, EmbeddingService)
+            else service.probe()
+        )
+        return bool(await asyncio.wait_for(check, timeout=timeout_s))
 
     async def _health_embedding_ready(*, strict: bool = False) -> bool:
         """Interpret the cached live embedding probe for health or strict init.
@@ -6047,7 +6068,7 @@ def create_app(
             polls share one provider round-trip. A loopback-Ollama timeout is
             optimistic only when ``strict`` is false; init always passes true.
         """
-        nonlocal _embedding_probe_outcome, _embedding_ready_checked_at
+        nonlocal _embedding_probe_outcome, _embedding_ready_checked_at, _embedding_probe_detail
 
         soul_engine = getattr(ctx, "soul_engine", None)
         service = getattr(soul_engine, "_embedding_service", None)
@@ -6067,9 +6088,12 @@ def create_app(
             _embedding_ttl = _embedding_probe_ttl(_embedding_probe_outcome)
             if time.monotonic() - _embedding_ready_checked_at < _embedding_ttl:
                 return _embedding_probe_result(_embedding_probe_outcome, strict=strict)
+            detail = ""
+            emb = getattr(getattr(getattr(ctx, "config", None), "llm", None), "embedding", None)
+            provider = str(getattr(emb, "provider", "") or "").strip().lower()
             try:
-                ready = bool(
-                    await asyncio.wait_for(probe(), timeout=_EMBEDDING_PROBE_TIMEOUT_SECONDS)
+                ready = await _probe_embedding_service(
+                    service, provider, _EMBEDDING_PROBE_TIMEOUT_SECONDS
                 )
                 outcome: _EmbeddingProbeOutcome = "ready" if ready else "failed"
             except TimeoutError:
@@ -6078,9 +6102,16 @@ def create_app(
                     "treats this as cold-loading while init remains strict"
                 )
                 outcome = "timed_out"
-            except Exception:
+            except Exception as exc:
                 logger.debug("Embedding readiness probe errored", exc_info=True)
+                detail, _ = sponsored_budget_failure(exc) or ("", "")
                 outcome = "failed"
+            if service is not getattr(
+                getattr(ctx, "soul_engine", None), "_embedding_service", None
+            ):
+                # A configuration reload replaced the service during the request.
+                return False
+            _embedding_probe_detail = detail
             _embedding_probe_outcome = outcome
             _embedding_ready_checked_at = time.monotonic()
             return _embedding_probe_result(outcome, strict=strict)
@@ -6441,7 +6472,7 @@ def create_app(
                 account_profile_error or prereqs.peek_chat_detail() or "AI 服务还没配好或当前不可用"
             )
         elif embedding_required and not embedding:
-            reason, detail = "embedding_not_ready", "向量模型还没就绪"
+            reason, detail = "embedding_not_ready", _embedding_probe_detail or "向量模型还没就绪"
         elif bili != "ok":
             # Informational (does not flip can_start): blocks only if the
             # client keeps bilibili selected, which the UI enforces.
@@ -7586,7 +7617,7 @@ def create_app(
         if _embedding_required_for_init() and not await _health_embedding_ready(strict=True):
             pulling = await _maybe_autostart_embedding_pull()
             await _abort_reserved_start("embedding_not_ready")
-            detail = (
+            detail = _embedding_probe_detail or (
                 _repair_progress_detail()
                 if pulling
                 else "向量模型还没就绪。请在初始化页点「修复向量模型」，或等待自动下载完成后重试。"
@@ -24283,13 +24314,15 @@ def create_app(
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
         except Exception as exc:
+            message, code = sponsored_budget_failure(exc) or (str(exc), "")
             return ConfigServiceProbeResponse(
                 ok=False,
                 kind=kind,
                 instance_id=target_instance,
                 provider=provider,
                 model=model,
-                error=str(exc),
+                error=message,
+                error_code=code,
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
         finally:
@@ -24339,7 +24372,7 @@ def create_app(
                 # building it successfully is the best signal we have.
                 ok = True
             else:
-                ok = bool(await asyncio.wait_for(probe(), timeout=timeout_s))
+                ok = await _probe_embedding_service(service, provider, timeout_s)
             return ConfigServiceProbeResponse(
                 ok=ok,
                 kind="embedding",
@@ -24366,12 +24399,19 @@ def create_app(
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
         except Exception as exc:
+            message, code = sponsored_budget_failure(exc) or (
+                "Embedding provider returned no vector."
+                if provider == "siliconflow_free"
+                else str(exc),
+                "",
+            )
             return ConfigServiceProbeResponse(
                 ok=False,
                 kind="embedding",
                 provider=provider,
                 model=model,
-                error=str(exc),
+                error=message,
+                error_code=code,
                 latency_ms=int((time.perf_counter() - started) * 1000),
             )
         finally:
@@ -24587,12 +24627,14 @@ def create_app(
                     error = GUIDANCE.get(exc.code, ("", f"免费模型测试失败：{exc.code}"))[1]
                 else:
                     error = "免费模型测试失败，请检查组件或稍后重试"
+                error, code = sponsored_budget_failure(exc) or (error, "")
                 return ConfigServiceProbeResponse(
                     ok=False,
                     kind="sponsored",
                     provider="sponsored",
                     model=settings.model,
                     error=error,
+                    error_code=code,
                     service_status=sponsored_status(cfg),
                     latency_ms=int((time.monotonic() - started) * 1000),
                 )

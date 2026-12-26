@@ -1,5 +1,12 @@
 # 后端 API
 
+## 免费模型账户诊断（待发布）
+
+| 已实现功能 | 公开接口与行为 |
+| --- | --- |
+| 设置探测 | `POST /api/config/probe-service` 的实例、链、向量和兼容免费探测沿用 HTTP 200。确认共享余额或安装额度错误时，`ok=false`、`retryable=false`，原有 `error_code` 返回 `BALANCE_LOW` 或 `QUOTA_EXCEEDED`。只依据本次探测，空向量不套用历史警告。 |
+| 初始化与会话 | `GET /api/init-status`、`POST /api/init` 保留原来的未就绪原因和详情字段。向量失败提示与探测同批缓存，切换配置后失效。聊天 SSE 错误与持久化的失败轮次使用相同的安全提示。 |
+
 ## B 站搜索任务回调耐久性（待发布）
 
 `GET /api/sources/bili/next-task` 返回 opaque lease ID；`POST /api/sources/bili/task-result` 原样回传该 ID，partial/final/fail 都进行 fencing，过期 ID 返回 409。canonical receipt 先落盘，再幂等投影候选，终态与关键词共同提交；已入库前的失败可重试。费用状态新增 `llm_daily_budget_state=unavailable`，不等于零花费。

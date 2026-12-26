@@ -20171,6 +20171,49 @@ class TestGuidedInitEndpoints:
         assert body["prerequisites"]["embedding_ready"] is False
         assert body["prerequisites"]["embedding_required"] is True
 
+    def test_init_status_keeps_the_current_free_embedding_error_without_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        from fastapi.testclient import TestClient
+
+        import openbiliclaw.api.app as appmod
+        from openbiliclaw.llm.embedding import EmbeddingService
+        from openbiliclaw.llm.sponsored_embedding import SponsoredEmbeddingAdapter
+        from openbiliclaw.llm.sponsored_errors import error_from_payload
+
+        prereqs = _FakeInitPrereqs(bili="ok", chat=True, platforms=["github"])
+        app, _ = self._make_app(tmp_path, prereqs=prereqs, embedding_provider="siliconflow_free")
+        provider = SponsoredEmbeddingAdapter()
+        embed = AsyncMock(
+            side_effect=[
+                error_from_payload(
+                    {"code": "BALANCE_LOW", "message": "upstream account balance is insufficient"}
+                ),
+                [],
+                [1.0],
+            ]
+        )
+        monkeypatch.setattr(provider, "embed", embed)
+        service = EmbeddingService(provider, model="BAAI/bge-m3")
+        app.state.runtime_context.soul_engine._embedding_service = service
+
+        with TestClient(app) as client:
+            assert not client.get("/api/health").json()["embedding_ready"]
+            failed = client.get("/api/init-status").json()
+            embed.assert_awaited_once()
+            assert failed["reason"] == "embedding_not_ready"
+            assert "共享" in failed["prerequisites"]["embedding_detail"]
+            assert failed["detail"] == failed["prerequisites"]["embedding_detail"]
+            assert "API Key" not in failed["prerequisites"]["embedding_detail"]
+            monkeypatch.setattr(appmod, "_EMBEDDING_FAIL_TTL_SECONDS", 0)
+            empty = client.get("/api/init-status").json()["prerequisites"]
+            assert not empty["embedding_ready"] and "共享" not in empty["embedding_detail"]
+            healthy = client.get("/api/init-status").json()["prerequisites"]
+            assert healthy["embedding_ready"] and healthy["embedding_detail"] == ""
+            assert embed.await_count == 3
+
     def test_init_status_keeps_cached_loopback_ollama_timeout_strict(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

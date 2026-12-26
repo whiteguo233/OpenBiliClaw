@@ -92,9 +92,14 @@ class SponsoredAuthError(SponsoredError):
 
 
 class SponsoredBalanceLowError(SponsoredError):
-    """Account balance is below the policy floor."""
+    """A shared account refusal or local balance protection, never a raw body."""
 
     code = "BALANCE_LOW"
+
+    def __init__(self, message: str = "", *, task_id: str = "") -> None:
+        from openbiliclaw.sponsored_status import BALANCE_MESSAGES, GUIDANCE
+
+        super().__init__(BALANCE_MESSAGES.get(message, GUIDANCE[self.code][1]), task_id=task_id)
 
 
 class SponsoredLedgerTamperedError(SponsoredError):
@@ -147,6 +152,8 @@ def error_from_payload(payload: Mapping[str, Any], *, task_id: str = "") -> Spon
     message = str(payload.get("message") or "").strip()
     from openbiliclaw.sponsored_status import GUIDANCE
 
+    if code == SponsoredBalanceLowError.code:
+        return SponsoredBalanceLowError(message, task_id=task_id)
     if code in GUIDANCE:
         message = GUIDANCE[code][1]
     error_type = _ERROR_TYPES.get(code)
@@ -166,6 +173,18 @@ def find_sponsored_error(error: BaseException) -> SponsoredError | None:
         if isinstance(current, SponsoredError):
             return current
         current = current.__cause__ or current.__context__
+    return None
+
+
+def sponsored_budget_failure(exc: BaseException) -> tuple[str, str] | None:
+    """Return a safe message and stable code only for a confirmed shared budget failure."""
+    from openbiliclaw.sponsored_status import GUIDANCE
+
+    error = find_sponsored_error(exc)
+    if isinstance(error, SponsoredBalanceLowError):
+        return str(error), error.code
+    if isinstance(error, SponsoredQuotaExceededError):
+        return GUIDANCE[error.code][1], error.code
     return None
 
 

@@ -6,7 +6,11 @@ wizard mirror the popup's reference implementation
 These string-level assertions keep the mirrored formulas / copy from drifting.
 """
 
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 APP_JS = Path("src/openbiliclaw/web/desktop/assets/js/app.js")
 APP_CSS = Path("src/openbiliclaw/web/desktop/assets/css/app.css")
@@ -92,6 +96,59 @@ SETUP_HTML = Path("src/openbiliclaw/web/setup/index.html")
 
 def _setup_html() -> str:
     return SETUP_HTML.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
+def test_web_probe_guidance_matches_the_failed_check_and_preserves_legacy_hints() -> None:
+    """Run the actual status, rejection and checklist formatters from both pages."""
+
+    def block(source: str, start: str, last: str = "") -> str:
+        end = source.index("\n    }", source.index(last or start))
+        return source[source.index(start) : end + len("\n    }")]
+
+    for source in (_app_js(), _setup_html()):
+        script = "\n".join(
+            [
+                block(source, "const INIT_REASON_TEXT ="),
+                block(source, "function describeInitReason(", "function buildInitChecklist("),
+                block(source, "function initFailureText("),
+                r"""
+                const assert = require("node:assert/strict");
+                const detail = "硅基流动上游拒绝了免费模型请求。请检查共享账户状态。";
+                const hint = (status, key) =>
+                  buildInitChecklist(status).find(r => r.key === key).hint;
+                for (const key of ["llm", "embedding"]) {
+                  const reason = key + "_not_ready";
+                  const prerequisites = { embedding_required: true };
+                  const status = { reason, detail, prerequisites };
+                  assert.equal(initStatusReasonText(status), detail);
+                  assert.equal(initStartErrorText({ error: reason, detail }), detail);
+                  assert.equal(initFailureText(status), detail);
+                  assert.equal(hint(status, key), detail);
+                  assert.notEqual(hint(status, key === "llm" ? "embedding" : "llm"), detail);
+                  const legacy = hint({ prerequisites }, key);
+                  assert.ok(legacy.includes(key === "llm" ? "API Key" : "Ollama"));
+                  const generic = key === "llm"
+                    ? "AI 服务还没配好或当前不可用" : "向量模型还没就绪";
+                  for (const raw of [undefined, generic, {}, "<img>", "Bearer secret",
+                                     "https://private.example", "error\nraw", "X".repeat(2001)]) {
+                    const old = { ...status, detail: raw };
+                    assert.equal(initStatusReasonText(old), INIT_REASON_TEXT[reason]);
+                    const rejection = initStartErrorText({ error: reason, detail: raw });
+                    assert.equal(rejection, INIT_REASON_TEXT[reason]);
+                    assert.equal(hint(old, key), legacy);
+                  }
+                }
+                const both = { reason: "llm_not_ready", detail, prerequisites: {
+                  embedding_detail: "向量提供方暂不可用。"
+                }};
+                assert.equal(hint(both, "embedding"), both.prerequisites.embedding_detail);
+                """,
+            ]
+        )
+        subprocess.run(
+            ["node", "--input-type=commonjs"], input=script, text=True, check=True, timeout=10
+        )
 
 
 def test_setup_wizard_mirrors_progress_fraction_and_clamp() -> None:

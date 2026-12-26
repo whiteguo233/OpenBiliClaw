@@ -243,6 +243,10 @@ async def test_retry_policy_survives_registry_cooldown(
     monkeypatch.setattr(adapter, "complete", reject)
     registry = LLMRegistry()
     registry.register(adapter, name="test-free")
+    alerts: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "openbiliclaw.llm.base.record_diagnostics_alert", lambda **kw: alerts.append(kw)
+    )
     for route in ("chain", "exact", "chain"):
         with pytest.raises(LLMProviderError) as failure:
             if route == "exact":
@@ -251,6 +255,14 @@ async def test_retry_policy_survives_registry_cooldown(
                 await registry.complete_chain(["test-free"], [])
         assert is_llm_rate_limit_error(failure.value)
         assert is_llm_rate_limit_error(failure.value, retryable_only=True) is retryable
+        if code in {"QUOTA_EXCEEDED", "BALANCE_LOW"}:
+            from openbiliclaw.llm.base import safe_llm_failure_message
+
+            detail = safe_llm_failure_message(failure.value)
+            assert ("共享" if code == "BALANCE_LOW" else "额度") in detail
+            assert "429" not in detail
+            assert alerts[0]["code"] == f"sponsored_{code.lower()}"
+            assert all("429" not in a["message"] for a in alerts)
     assert calls == 1
 
 
