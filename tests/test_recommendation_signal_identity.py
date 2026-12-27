@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,69 @@ def shared_id_pool(tmp_path: Path) -> Iterator[Database]:
         yield db
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("exploring", ["bilibili", "douyin"])
+def test_startup_applies_the_floor_to_the_recommended_item_key(
+    tmp_path: Path, exploring: str
+) -> None:
+    path = tmp_path / "restart.db"
+    with closing(Database(path)) as db:
+        db.initialize()
+        for platform in ("bilibili", "douyin"):
+            item = DiscoveredContent(
+                bvid="123" if platform == "bilibili" else "",
+                content_id="123",
+                source_platform=platform,
+                source_strategy="explore" if platform == exploring else "search",
+                title=platform,
+                relevance_score=0.9,
+            )
+            storage_key = "123" if platform == "bilibili" else item.item_key
+            db.cache_content(storage_key, **item.to_cache_kwargs())
+            db.insert_recommendation("123", item_key=item.item_key, confidence=0.59)
+        expected = [f"{exploring}:123"]
+        assert [r["item_key"] for r in db.get_recommendations(exclude_processed=True)] == expected
+
+    with closing(Database(path)) as reopened:
+        reopened.initialize()
+        page = reopened.get_recommendations(exclude_processed=True)
+        assert [row["item_key"] for row in page] == expected
+        blocked = reopened.conn.execute(
+            "SELECT item_key FROM recommendations WHERE feedback_type = 'suppressed_low_score'"
+        ).fetchall()
+        assert [row[0] for row in blocked] == [
+            f"{platform}:123" for platform in ("bilibili", "douyin") if platform != exploring
+        ]
+
+
+def test_startup_floor_requires_a_unique_legacy_match_and_respects_recorded_votes(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    item = DiscoveredContent(
+        content_id="456", source_platform="twitter", title="星图", source_strategy="explore"
+    )
+    db.cache_content(item.item_key, **item.to_cache_kwargs())
+    with db.conn:
+        db.conn.execute("UPDATE content_cache SET source='explore'")
+        db.conn.executemany(
+            "INSERT INTO recommendations (bvid, item_key, confidence, feedback_type)"
+            " VALUES (?, ?, 0.59, ?)",
+            [
+                ("456", "", None),
+                ("123", "", None),
+                ("456", "douyin:456", None),
+                ("123", "", "like"),
+                ("456", "", "dislike"),
+            ],
+        )
+    assert db.suppress_low_confidence_recommendations() == 2
+    assert db.suppress_low_confidence_recommendations() == 0
+    assert [
+        r[0] for r in db.conn.execute("SELECT feedback_type FROM recommendations ORDER BY id")
+    ] == [None, "suppressed_low_score", "suppressed_low_score", "like", "dislike"]
+    assert db.suppress_low_confidence_recommendations(0.60) == 1
 
 
 def test_history_and_feedback_use_the_recommended_platform(shared_id_pool: Database) -> None:

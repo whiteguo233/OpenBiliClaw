@@ -184,6 +184,7 @@
 | 经典推荐批内顺序 | 已实现 | `persist_pool_serve_async()` 在同一事务内复核并按排名写入。首页按批次从新到旧、同批按引擎顺序展示，历史记录继续按时间倒序。[读回验证](../testing/2026-12-28-recommendation-quality.md#首页和换批的顺序) |
 | 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
 | 发现策略透传 | 已实现 | 仅为待展示行附带 `source_strategy`，供首页和只读预览复核同一准入规则。 |
+| 重启时的分数复核 | 已实现 | 清理未处理推荐时按完整内容键查来源，跨平台同号记录各自适用所属策略的门槛。 |
 | 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答时跳过该次写入，保留原配对。 |
 | 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
@@ -985,7 +986,7 @@ db.suppress_low_confidence_recommendations()
 
 - `set_admission_min_score()` 由 runtime 在配置加载 / 热重载时调用；storage 不直接读取 runtime state 或 `config.toml`。
 - `suppress_low_score_pool_items()` 会把 `content_cache.relevance_score` 低于阈值且仍可能展示的 `fresh / shown / suppressed` 行标为 `suppressed`。
-- `suppress_low_confidence_recommendations()` 会把低于阈值且尚无用户反馈的历史推荐标为 `feedback_type='suppressed_low_score'`。
+- `suppress_low_confidence_recommendations()` 按首页相同的 `item_key` 关联查找发现策略。缺键旧记录先查存储键，再查唯一的原生编号。缺少来源时适用普通门槛。低于相应阈值且尚无用户反馈的历史记录标为 `feedback_type='suppressed_low_score'`。显式传入 `min_score` 时统一按该值执行，不再区分策略。
 - `Database.initialize()` 会用默认阈值执行一次上述清理，处理旧版本已经入池 / 入历史的低分数据。
 
 ## 配置项

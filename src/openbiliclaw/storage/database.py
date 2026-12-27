@@ -8971,24 +8971,25 @@ class Database:
         return int(cursor.rowcount or 0)
 
     def suppress_low_confidence_recommendations(self, min_score: float | None = None) -> int:
-        """Mark old low-confidence recommendation rows as suppressed."""
+        """Apply the feed's per-item floor unless a uniform override was supplied."""
+        score_expr = "COALESCE(r.confidence, 0.0)"
         if min_score is None:
             admission_sql, admission_params = self._pool_admission_sql(
-                score_expr="COALESCE(recommendations.confidence, 0.0)",
+                score_expr=score_expr,
                 source_expr=(
-                    "(SELECT source FROM content_cache "
-                    "WHERE content_cache.bvid = recommendations.bvid LIMIT 1)"
+                    "(SELECT c.source FROM content_cache AS c "
+                    f"WHERE c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL})"
                 ),
             )
         else:
-            admission_sql = "COALESCE(recommendations.confidence, 0.0) >= ?"
+            admission_sql = f"{score_expr} >= ?"
             admission_params = (_normalize_admission_min_score(min_score),)
         cursor = self._execute_write(
             f"""
-            UPDATE recommendations
+            UPDATE recommendations AS r
             SET feedback_type = 'suppressed_low_score'
             WHERE NOT ({admission_sql})
-              AND COALESCE(feedback_type, '') = ''
+              AND COALESCE(r.feedback_type, '') = ''
             """,
             admission_params,
         )
