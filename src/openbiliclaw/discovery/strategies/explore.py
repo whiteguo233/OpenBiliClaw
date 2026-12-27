@@ -620,11 +620,11 @@ class ExploreStrategy(DiscoveryStrategy):
         if not anchored:
             return domains[: self.max_domains]
 
-        # Prioritize loose (novel) domains to fight echo chamber:
-        # At least 3 loose domains when available, interleave with anchored
+        # Keep the existing novel-first prefix and make room for direct
+        # interest connections. Use any unfilled slots for the remaining
+        # novel domains before spending a second query on one direction.
         loose_cap = max(3, (self.max_domains + 1) // 2)
-        anchored_cap = max(1, self.max_domains - min(loose_cap, len(loose)))
-        prioritized = [*loose[:loose_cap], *anchored[:anchored_cap]]
+        prioritized = [*loose[:loose_cap], *anchored, *loose[loose_cap:]]
         return prioritized[: self.max_domains]
 
     def _is_interest_anchored(

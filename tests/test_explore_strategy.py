@@ -795,3 +795,28 @@ async def test_explore_strategy_interleaves_domains_for_eval_fairness() -> None:
     # The crucial property: at least one C-domain item appears before BVS2,
     # proving each domain got a turn before the first one finished.
     assert bvids.index("BVC1") < bvids.index("BVS2")
+
+
+@pytest.mark.asyncio
+async def test_explore_fills_unused_domain_slots_without_losing_the_interest_anchor() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    terms = ["城市声景", "航海技术", "草木染色", "鸟类环志"]
+    domains = [{"domain": name, "queries": [f"{name} 体验"]} for name in terms]
+    domains.insert(1, {"domain": "电影拟音幕后", "queries": ["纪录片 拟音"]})
+    llm = FakeLLMService([json.dumps({"domains": domains}, ensure_ascii=False)])
+    client = FakeBilibiliClient({})
+    budget = DiscoveryConcurrencyController(search_budget_total=12)
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=budget,
+        llm_evaluation=False,
+    )
+    expected = ["城市声景 体验", "航海技术 体验", "草木染色 体验", "纪录片 拟音", "鸟类环志 体验"]
+    await strategy.discover(_build_profile())
+    assert client.calls == expected[:4]
+    budget.search_budget_total = 15
+    await strategy.discover(_build_profile())
+    assert client.calls[4:] == expected
+    assert len(llm.calls) == 1
