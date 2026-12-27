@@ -182,8 +182,8 @@ HTTPS URL。
 | 推荐池与首页分数准入 | 已实现 | 推荐池、经典首页与预览共用策略门槛。精确的 `explore` 按 `0.58` 复核，普通来源按 `[discovery].admission_min_score` 复核。保留历史 `suppressed_low_score` 屏蔽标记。 |
 | v0.3.74 recommendation JSON 容错统一 | ✅ | `RecommendationEngine` 的内容分类、单条表达和批量表达解析都改用 `llm.json_utils`。MiMo / OpenAI-compatible provider 返回 object wrapper、fenced JSON、JSONL、schema echo、pretty-printed singleton object 或 malformed `{ [ ... ] }` 时会优先提取满足字段 predicate 的真实结果；单候选推荐词请求不再因模型返回合法多行 root object 而误判 `ExpressionBatchMalformed`。Delight 预计算当前复用 Evo 结果，不再走独立 batch scorer |
 | v0.3.81 批量结果按内容 ID 绑定 | ✅ | 批量推荐文案和源无关内容分类的 prompt 都带 `bvid/content_id`，解析时优先按返回 ID 写回。模型乱序、漏项或只返回部分条目时不再按数组下标把原因写到错误视频；无 ID 且数量不完整的文案批次会降级单条生成，分类批次会标记失败避免错写 |
-| v0.3.x 批量文案限流保护 | ✅ | `_precompute_batch()` 遇到 LLM provider rate limit / cooldown / quota 时不再进入逐条 `_try_generate_expression()` fallback；本轮预生成计为 0，保留空 `pool_expression/topic_label` 等后续调度重试 |
-| v0.3.x 批量文案错位 / 重复防护 | ✅ | 强化 v0.3.81：**多条**候选缺 `bvid/content_id` 时（不止数量不完整）一律降级逐条生成——位置匹配只对无歧义的单条批次保留，杜绝弱模型乱序导致的文案张冠李戴；新增去重闸，同一句文案被分配给多个不同 bvid 时整组丢弃（宁可不发也不发重复），根治本地小模型上下文截断时「每条理由都一样且对不上视频」 |
+| 批量文案遇到限流 | 已实现 | 先按并发数保留首批。任一任务遇到限流、预算耗尽、超时、连接或服务故障、鉴权失败或无可用服务时，当轮不再领取下一批或重发缺项。已开始的请求可以完成，成功条目仍写入并计入总进度。 |
+| 批量文案错位与重复防护 | 已实现 | 多条结果要有可匹配的编号。位置匹配仅用于单条请求与单条回答。重复文案对应的条目均留待修复，其他合格条目照常写入。 |
 | v0.3.x 负反馈表达避让 | ✅ | `_recommendation_profile_summary()` 会把 `preferences.disliked_topics` 带入推荐画像摘要；单条和批量推荐表达 prompt 都要求避开这些主题 / 话术模式，候选明显命中时只能保守说明差异化理由，不得热情背书或把避雷项包装成用户偏好 |
 | v0.3.x 推荐出口避雷兜底 | ✅ | `serve()` 从 discovery pool 读出候选后，会按当前 `profile.preferences.disliked_topics` 再做一次过滤：`topic_key/topic_group/pool_topic_label` 精确命中始终硬丢弃，标题、标签、简介、作者名和短正文包含 dislike term 时用于覆盖异步清池尚未完成或清池失败的窗口。若自然语言子串过滤把整个 serve 窗口杀空，则只对该窗口降级为精确 topic 硬禁用并记录 WARNING，避免“视频/内容”等泛化画像项让推荐永久为空；只要模糊过滤仍留下任一候选，原硬过滤行为完全不变。**2026-11-04 起加粒度闸**：子串匹配只对「短语级」避雷词生效（≥4 字符或带「的/类/内容/教程/标题…」等限定词），2–3 字的裸类别词（科普 / 崩坏 / 综艺）只按结构化 topic 字段精确匹配——此前一条标题就叫《科普》的视频被点踩一次，就删掉了 198 条缓存行，其中包括同一画像仍标为兴趣的天文科普。 |
 | v0.3.x dislike 即时输出一致性 | ✅ | 单卡 dislike 继续同步标记 processed；已确认主题写入后，历史推荐、1 秒 API snapshot、reshuffle/append、OpenClaw fallback/新生成结果和主动通知都会在最终边界读取最新 effective dislikes。snapshot 命中同时要求 dislike digest 一致；多卡模糊全灭沿用 exact-safe 恢复，单条 push 禁止恢复。普通 dislike 不阻断 discovery 搜索，异步语义清池只优化库存。 |
@@ -223,6 +223,8 @@ cover bonus 仍由前者单独控制。
 
 `serve(expression_mode="realtime")` 回退到该卡的完整既有文案和标签，两者不齐时按已有中性规则处理。`drain_pending_expression_copy()` 在重试时保留原批候选做本地检查，只有缺项进入新提示。有效文案立即写入，单个剩余缺项等待正常下一轮。
 
+`drain_pending_expression_copy()` 与 `precompute_pool_copy()` 的批次共享本轮的停止标记。调度器调用时首轮至多并行两批，每批 30 条。临时故障按原类别和最长等待时间返回 `ExpressionCopyTransientError`，鉴权失败与无服务保留原异常类型。两条路径的 `completed` 都累计所有批次的实际进度。下一轮从持久待办重新取数。单纯回复缺项仍按原请求预算修复。
+
 经典模式下，CLI 的 `recommend` 和 API 都在候选选择时使用 `PoolCurator`。独立 CLI 先把来源发布日期偏好写入当前数据库实例，再向排序器传入 B 站偏好。实时文案只为选出的候选生成。参见[命令行验证](../testing/2026-12-28-recommendation-quality.md#命令行推荐)。
 
 `PoolCurator.build_context()`、`build_context_from_rows()` 和两种候选评分方式共享按平台区分的作者反馈。数字 ID 相同且平台一致时减 0.20。双方都缺数字 ID 时，读取 `author_name`，空值再取 `up_name`，忽略大小写和多余空白。匹配仅减 0.015，相当于默认相关性相差 0.05。未知来源、跨站网页、条目目录和匿名占位名不做昵称匹配。保留原有的主题与系列反馈，作者规则不直接过滤内容。参见[回放验证](../testing/2026-12-28-recommendation-quality.md#作者反馈)。
@@ -233,7 +235,7 @@ cover bonus 仍由前者单独控制。
 
 `ScoringContext.with_profile(profile)` 返回新的评分上下文，保留符合归档设置的活跃兴趣名及其中权重在 0.70 至 1.0 的子集。无需模型、向量或数据库请求。没有画像时仍按原有历史与反馈评分。
 
-本次评分通过 `ScoringContext.with_profile()` 提取有效且活跃的兴趣名与高权重子集。只要原前三条的细主题或大类中有任何一项命中活跃兴趣，就保留原排序分数，避免把唯一的探索机会换成另一项熟悉的内容。
+原前三条的细主题或大类中只要有一项命中活跃兴趣，就保留原排序分数，避免把唯一的探索机会换成另一项熟悉的内容。
 
 只有前两条有互不重叠且近期未出现的明确大类和细主题，第三条也不是探索、已有兴趣或有正向加分的内容时，才考虑一个候选。候选大类须与高权重兴趣同名，在历史中只出现过一次，两次均有独立细主题。候选细主题与近期和前两条不能重复。负反馈、混合大类中的点踩、已重复或超出放大预算均不能靠本规则抬高分数。候选距全池最高相关性至多 0.05，相对前两条中较低者的优势不超过 0.05，且比第三条至少高 0.10。只减免超过 0.10 相关性差值的大类扣分，所得分数仍低于第二条。此处是多样性选批前的评分，MMR、日期与平台约束仍生效。
 

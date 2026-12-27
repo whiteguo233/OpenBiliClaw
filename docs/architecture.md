@@ -127,6 +127,7 @@ background ─ background admission (default 3) ──────┘
              │  ├─ supply includes explore queries / source extraction while low
              │  └─ while queued: guarantee 2, may borrow all 3
              │     expression owner: 8 immediate / 3s fixed tail / 60 drain / 30×2 provider
+             │       → on provider backoff, finish reserved work and report saved rows
              │       → full text + distinct teaser + platform → topic + copy → ID and text checks
              │       → live copy → validated rows or existing pairs → TTL check → history
              │       → per-row validation + ID checks → breadth-first retries of missing rows
@@ -614,6 +615,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - 推荐生成、旧文案回退和 `Database.update_pool_copy` 共用 `recommendation.copy_validation`，复用 `llm.json_utils` 的整段回答检测和 `soul.tone` 的语气取值。回显两项不同语气设置时跳过该字段，保留同批其他可验证文案。
 - 实时推荐每批共用一次画像。兴趣排序相同就提到画像前缀，排序不同则逐条归属。只更新本次推荐历史，最终时效检查仍晚于模型调用。前台坏行优先使用该条已有的完整文案与标签，后台任务保留重试策略。
 - 发现评估、补分类与文案共用 `llm.batch_retry.BatchRetryQueue`。每个工作协程先排完同层重试再处理子批，不引入额外并发。发现和文案保留已成功的行，补分类整批写入。免费模型输入超限或补分类需要拆半时，预算须能覆盖两半。Jev 继续独立管理拆分。
+- 文案预生成以本轮为界共享服务故障状态。保留已分派的首批，遇到需要等待或暂停的服务故障后，未领取的批次与补缺任务都留待后续调度。成功内容直接写入，`completed` 合并各批次已写入的数量。
 - 评分与文案按行检查返回值。模型输出混有空值时，数组和逐行 JSON 保留原位置。发现评估和推荐补分类通过 `discovery.eval_payload.parse_batch_evaluation_payload` 读取完整评分行，按编号返回的对象可独立恢复未损坏的条目。生产稀疏评估沿用请求内 ID，旧评估、补分类与文案共用 `discovery.eval_payload.resolve_content_results`，跨平台同号必须有额外标识消歧。
 - `recommendation/director/` 默认关闭；启用后提供 Jev 二卡递推、Agent 多屏草稿 + Jev 局部修补、纯 Agent 预排。`policy.py` 将画像、最近三屏真实经历与 ≤40 张个性化候选转为共用的屏目标／证据／软角色上下文：Jev 一次选择 pair + role，Agent 先判断有用供给，再规划最多三屏 brief 和具体配对。`planner_refs.py` 仅在 Agent seam 使用 `c0..` 短引用，还原所选／遗漏而不改 evidence refs；`horizon_coverage.py` 统一目标覆盖与合法提前结束，保留初始 completion。首次非法 JSON／结构／引用／覆盖可在原总 deadline 内纠正一次（总调用 ≤2，已知用量累计），网络／超时不因此重试；修补保留原职责及语义短尾，不机械补满。校验并原子提交 ≤20 张的不可变屏，真实可见 ACK 和精确反馈影响后续草稿。服务失败明确回退，配置／策略换代使旧计划失效；没有固定探索配额，局部硬可行性与标题重复诊断不代表语义质量或全局最优认证。隔离验收脚本通过只读生产数据快照与真实 loopback HTTP／Luna 调用检查该链路，不启动发现／长期学习／恢复／Jev，不向源数据写入。详见[运行时合同](modules/director.md)。
 - 文案生成与 admitted backlog 解耦：canonical `copy_ready` 使用全部 serve gate 但不套 topic 展示窗口。正数水位生成量为 `max(copy_ready_target-copy_ready, min(pool_target-available, admitted_pending_available))`，再受全部 pending 与单批上限钳制；锁内先领取能净增 topic 展示窗口的行，公开目标达到后只维持 copy-ready 水位。serve/feedback/delight/maintenance 只发非阻塞 refill 通知，provider 工作由 coordinator 承担并在 expression lock 内复核缺口。`0` 是 legacy drain-all 回滚，任何模式都不放松非空文案硬门。

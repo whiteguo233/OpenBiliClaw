@@ -465,7 +465,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Explore → check names and cached vector collisions before search             │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
-│  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │
+│  Check IDs → retry missing groups → finish assigned copy on backoff           │
 │  Search · rotate terms → reuse pages in batch → settle terms → credit axes    │
 │  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │
 │  Buying advice · compare specs, independent reviews and current prices        │

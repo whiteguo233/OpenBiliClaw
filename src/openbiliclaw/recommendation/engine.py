@@ -101,6 +101,10 @@ _LIVE_COPY_INTEREST_CAP = 5
 # measures when changing models. Direct mentions still get all five slots.
 _LIVE_COPY_FILL_TO = 3
 _DEFAULT_EXPRESSION_BATCH_CONCURRENCY = 2
+_EXPRESSION_TRANSIENT_FAILURES = frozenset(
+    {"rate_limited", "budget_exhausted", "timeout", "connection", "server_error"}
+)
+_EXPRESSION_UNAVAILABLE = frozenset({"auth_failed", "no_provider"})
 
 # Keep the semantic penalty in the same units as relevance. In the 64-window
 # replay (docs/testing/2026-12-28-recommendation-quality.md), a quarter of
@@ -1919,48 +1923,51 @@ class RecommendationEngine:
             batches = [
                 candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)
             ]
-            results: list[int | Exception | None] = [None] * len(batches)
+            progress = [0] * len(batches)
+            failures: dict[int, tuple[Exception, str | None]] = {}
             next_batch_index = 0
             worker_count = min(self._expression_batch_concurrency, len(batches))
+            # Reserve the initial wave together. Keep any progress from those
+            # requests but stop claiming batches and retries on backpressure.
+            stop_requests = asyncio.Event()
 
             async def _worker() -> None:
                 nonlocal next_batch_index
                 while next_batch_index < len(batches):
+                    if stop_requests.is_set() and next_batch_index >= worker_count:
+                        return
                     batch_index = next_batch_index
                     next_batch_index += 1
                     try:
-                        results[batch_index] = await self._precompute_batch_with_split_retry(
+                        progress[batch_index] = await self._precompute_batch_with_split_retry(
                             batches[batch_index],
                             profile,
                             max_extra_requests=max_extra_requests,
+                            stop_requests=stop_requests,
                         )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        results[batch_index] = exc
+                        kind = getattr(exc, "kind", None) or classify_llm_failure_kind(exc)
+                        failures[batch_index] = exc, kind
+                        progress[batch_index] = int(getattr(exc, "completed", 0) or 0)
+                        if (
+                            kind in _EXPRESSION_TRANSIENT_FAILURES
+                            or kind in _EXPRESSION_UNAVAILABLE
+                        ):
+                            stop_requests.set()
+                            return
 
             await asyncio.gather(*(_worker() for _ in range(worker_count)))
-            completed = 0
-            for r in results:
-                if isinstance(r, Exception):
-                    continue
-                completed += int(r or 0)
+            completed = sum(progress)
             critical: Exception | None = None
             unavailable: Exception | None = None
             transient_kind: str | None = None
             retry_after = 0.0
-            for result in results:
-                if not isinstance(result, Exception):
-                    continue
-                completed += int(getattr(result, "completed", 0) or 0)
-                kind = getattr(result, "kind", None) or classify_llm_failure_kind(result)
-                if kind in {
-                    "rate_limited",
-                    "budget_exhausted",
-                    "timeout",
-                    "connection",
-                    "server_error",
-                }:
+            # Preserve error precedence by batch order, not completion order.
+            for index in sorted(failures):
+                result, kind = failures[index]
+                if kind in _EXPRESSION_TRANSIENT_FAILURES:
                     transient_kind = str(kind)
                     retry_after = max(
                         retry_after,
@@ -1968,11 +1975,12 @@ class RecommendationEngine:
                         float(getattr(result, "retry_after", 0.0) or 0.0),
                     )
                     critical = result
-                elif kind in {"auth_failed", "no_provider"} and unavailable is None:
+                elif kind in _EXPRESSION_UNAVAILABLE and unavailable is None:
                     unavailable = result
                 else:
                     logger.warning("Expression batch failed: %s", result)
             if unavailable is not None:
+                unavailable.completed = completed  # type: ignore[attr-defined]
                 raise unavailable
             if transient_kind is not None:
                 raise ExpressionCopyTransientError(
@@ -1980,8 +1988,6 @@ class RecommendationEngine:
                     completed=completed,
                     retry_after=retry_after,
                 ) from critical
-            if critical is not None:
-                raise critical
         return completed
 
     @staticmethod
@@ -4325,7 +4331,7 @@ class RecommendationEngine:
             )
         except Exception as exc:
             kind = classify_llm_failure_kind(exc)
-            if kind in {"rate_limited", "timeout", "connection", "server_error"}:
+            if kind is not None and kind in _EXPRESSION_TRANSIENT_FAILURES:
                 raise ExpressionCopyTransientError(
                     kind=kind,
                     retry_after=self._retry_after_seconds(exc),
@@ -4396,6 +4402,8 @@ class RecommendationEngine:
         profile: SoulProfile,
         max_split_depth: int = 3,
         max_extra_requests: int = 6,
+        *,
+        stop_requests: asyncio.Event | None = None,
     ) -> int:
         """Retry missing subsets within the same worker and request budget."""
         attempts = BatchRetryQueue(
@@ -4404,6 +4412,8 @@ class RecommendationEngine:
         completed = 0
         exhausted: Exception | None = None
         for items, depth in attempts:
+            if depth and stop_requests is not None and stop_requests.is_set():
+                break
             omitted = tuple(item for item in batch if item not in items) if depth else ()
             try:
                 completed += await self._precompute_batch(
@@ -4422,7 +4432,7 @@ class RecommendationEngine:
                     kind=exc.kind, completed=completed + exc.completed, retry_after=exc.retry_after
                 ) from exc
             except Exception as exc:
-                if classify_llm_failure_kind(exc) in {"auth_failed", "no_provider"}:
+                if classify_llm_failure_kind(exc) in _EXPRESSION_UNAVAILABLE:
                     prior = max(0, int(getattr(exc, "completed", 0) or 0))
                     exc.completed = completed + prior  # type: ignore[attr-defined]
                     raise

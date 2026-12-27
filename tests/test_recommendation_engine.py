@@ -17,7 +17,13 @@ import pytest
 
 from openbiliclaw.discovery.engine import DiscoveredContent
 from openbiliclaw.discovery.strategies._utils import build_profile_summary
-from openbiliclaw.llm.base import LLMFallbackError, LLMProviderError, LLMRateLimitError, LLMResponse
+from openbiliclaw.llm.base import (
+    LLMBudgetExhaustedError,
+    LLMFallbackError,
+    LLMProviderError,
+    LLMRateLimitError,
+    LLMResponse,
+)
 from openbiliclaw.llm.prompt_cache import profile_prompt_layers
 from openbiliclaw.llm.prompts import build_batch_expression_prompt
 from openbiliclaw.llm.service import LLMProviderExecutionError
@@ -5123,6 +5129,7 @@ async def test_public_expression_drain_propagates_transient_after_sibling_progre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("size", [2, 31])
 @pytest.mark.parametrize(
     "error",
     [
@@ -5131,41 +5138,106 @@ async def test_public_expression_drain_propagates_transient_after_sibling_progre
     ],
 )
 async def test_public_expression_drain_propagates_auth_and_no_provider(
-    error: BaseException,
+    tmp_path: Path, error: BaseException, size: int
 ) -> None:
-    class _UnavailableLLM:
-        def __init__(self) -> None:
-            self.calls = 0
+    class _UnavailableLLM(_CopyReadyExpressionLLM):
+        async def complete_structured_task(
+            self, *, user_input: str, **kwargs: object
+        ) -> LLMResponse:
+            if self.calls == 0:
+                self.calls += 1
+                raise type(error)(str(error))
+            return await super().complete_structured_task(user_input=user_input, **kwargs)
 
-        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
-            self.calls += 1
-            raise error
+    llm = _UnavailableLLM()
+    engine = RecommendationEngine(llm=llm, database=_pending_copy_pool(tmp_path, size))
+    with pytest.raises(type(error)) as failure:
+        await engine.drain_pending_expression_copy(profile=_build_profile(), limit=size)
+    completed = max(0, size - 30)
+    assert llm.calls == 1 + completed
+    assert engine.count_pending_expression_copy_demand() == size - completed
+    assert getattr(failure.value, "completed", 0) == completed
 
+
+def _pending_copy_pool(tmp_path: Path, size: int) -> Database:
+    db = Database(tmp_path / "copy.db")
+    db.initialize()
     items = [
         DiscoveredContent(
-            bvid=f"BV_PUBLIC_AUTH_{i}",
-            title=str(i),
+            bvid=f"BVBacklog{i:03}",
+            title=f"主题{i:03}",
             style_key="deep_dive",
             topic_group="test",
             relevance_score=0.8,
         )
-        for i in range(2)
+        for i in range(size)
     ]
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db = Database(Path(tmpdir) / "test.db")
-        db.initialize()
-        _seed_pool(db, items, precomputed=False)
-        llm = _UnavailableLLM()
-        engine = RecommendationEngine(llm=llm, database=db)
-        with pytest.raises(type(error)):
-            await engine.drain_pending_expression_copy(profile=_build_profile(), limit=2)
-    assert llm.calls == 1
+    _seed_pool(db, items, precomputed=False)
+    return db
 
 
 @pytest.mark.asyncio
-async def test_public_expression_drain_carries_partial_progress_into_missing_retry_transient() -> (
-    None
-):
+async def test_rate_limit_keeps_inflight_copy_but_skips_its_missing_subset(tmp_path: Path) -> None:
+    class _LimitedLLM:
+        def __init__(self) -> None:
+            self.sizes: list[int] = []
+            self.limited = asyncio.Event()
+
+        async def complete_structured_task(
+            self, *, user_input: str, **kwargs: object
+        ) -> LLMResponse:
+            batch = _content_batch_from_prompt(user_input)
+            self.sizes.append(len(batch))
+            if len(self.sizes) == 1:
+                await self.limited.wait()
+            else:
+                self.limited.set()
+                raise LLMRateLimitError("429 too many requests")
+            copy = {"bvid": batch[0]["bvid"], "expression": "一条有效文案", "topic_label": "专题"}
+            return LLMResponse(content=json.dumps([copy]), provider="test")
+
+    db = _pending_copy_pool(tmp_path, 34)
+    llm = _LimitedLLM()
+    engine = RecommendationEngine(llm=llm, database=db)
+    with pytest.raises(ExpressionCopyTransientError) as failure:
+        await asyncio.wait_for(
+            engine.drain_pending_expression_copy(profile=_build_profile()), timeout=15
+        )
+    assert failure.value.kind == "rate_limited"
+    assert failure.value.completed == 1
+    assert engine.count_pending_expression_copy_demand() == 33
+    assert llm.sizes == [30, 4]
+
+
+@pytest.mark.asyncio
+async def test_expression_timeout_leaves_unclaimed_batches_for_the_next_drain(
+    tmp_path: Path,
+) -> None:
+    db = _pending_copy_pool(tmp_path, 31)
+    llm = _CopyReadyExpressionLLM(fail_first=True)
+    engine = RecommendationEngine(llm=llm, database=db, expression_batch_concurrency=1)
+    with pytest.raises(ExpressionCopyTransientError) as failure:
+        await engine.drain_pending_expression_copy(profile=_build_profile())
+    assert llm.batch_sizes == [30]
+    assert failure.value.kind == "timeout"
+    assert failure.value.completed == 0
+    assert engine.count_pending_expression_copy_demand() == 31
+    assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 31
+    assert llm.batch_sizes == [30, 30, 1]
+    assert engine.count_pending_expression_copy_demand() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cause", "kind"),
+    [
+        (TimeoutError("missing subset timed out"), "timeout"),
+        (LLMBudgetExhaustedError("local spending cap"), "budget_exhausted"),
+    ],
+)
+async def test_public_expression_drain_carries_partial_progress_into_missing_retry_transient(
+    cause: Exception, kind: str
+) -> None:
     class _PartialThenTransientLLM:
         def __init__(self) -> None:
             self.request_ids: list[tuple[str, ...]] = []
@@ -5188,9 +5260,8 @@ async def test_public_expression_drain_carries_partial_progress_into_missing_ret
                     model="dummy",
                     usage={},
                 )
-            error = TimeoutError("missing subset timed out")
-            error.retry_after = 45  # type: ignore[attr-defined]
-            raise error
+            cause.retry_after = 45  # type: ignore[attr-defined]
+            raise cause
 
     items = [
         DiscoveredContent(
@@ -5213,6 +5284,7 @@ async def test_public_expression_drain_carries_partial_progress_into_missing_ret
             await engine.drain_pending_expression_copy(profile=_build_profile(), limit=4)
         rows = {row["bvid"]: dict(row) for row in db.get_cached_content(limit=10)}
     assert llm.request_ids == [("A", "B", "C", "D"), ("C", "D")]
+    assert exc_info.value.kind == kind
     assert exc_info.value.completed == 2
     assert exc_info.value.retry_after == 45.0
     assert rows["A"]["pool_expression"] == "copy-A"
