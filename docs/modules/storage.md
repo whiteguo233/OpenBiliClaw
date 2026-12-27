@@ -182,6 +182,7 @@
 |------|------|------|
 | 作者反馈 | 已实现 | 近期偏好查询同时返回平台、数字 ID 与通用作者名，换批快照与直接查询使用同一结果。 |
 | 经典推荐批内顺序 | 已实现 | `persist_pool_serve_async()` 在同一事务内复核并按排名写入。首页按批次从新到旧、同批按引擎顺序展示，历史记录继续按时间倒序。[读回验证](../testing/2026-12-28-recommendation-quality.md#首页和换批的顺序) |
+| 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
 | 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答时跳过该次写入，保留原配对。 |
 | 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
@@ -958,6 +959,8 @@ retired = db.retire_temporally_stale_pool_items()
 `batch_insert_eligible_recommendations_and_mark_shown()` 接收按展示顺序排列的候选。事务内按输入顺序复核、去重和写入，整批使用同一个 SQLite 时间戳。第一条通过复核的记录以自己的 ID 为批次起点，其余行把该 ID 记入 `recommendations.serve_batch_start_id`。部分提交仍按位置配对 `PoolServePersistResult.recommendation_ids` 和 `committed_bvids`。
 
 `get_recommendations(exclude_processed=True)` 先按时间与批次起点倒序，再按批内 ID 正序，最后按时效与数量限制返回待展示结果。首条被处理后，同行仍保留批次起点。默认的历史读取继续按时间与 ID 倒序。初始化按现有列检查幂等补充可空整数列，旧行无标记且视为独立记录。无需重放旧数据或重建推荐池。
+
+待展示列表把反馈为空字符串或 `NULL` 的记录视为未处理。数量上限非正时直接返回空列表。一次读取共用同一个时效判定时刻，逐条跳过失效项，收满 `limit` 条或读完就关闭游标。历史查询继续使用 SQL 数量限制并保留过期记录。
 
 这些操作由 database-owned serve executor 串行执行，并为每次操作创建/关闭独立连接。snapshot 先调用幂等的兼容方法 `retire_temporally_stale_pool_items()`；尽管保留旧方法名，它现在执行完整三态迁移。常见的“全部 eligible”路径只做只读 preflight，不取得写锁；发现 due item 后才在短 `BEGIN IMMEDIATE` 中重读、复判，把 `review_due` 的 `fresh` 行改为 `temporal_review_hold`，把 `expired` 行改为 `stale`。随后显式只读事务提供一致的 readiness、候选窗口、平台补位、`seen_items` 与 curator/feedback rows。写锁暂不可用时 snapshot 仍以同一纯策略在内存中排除两类行，不会因持久化迁移延迟而展示。
 

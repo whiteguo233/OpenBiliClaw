@@ -1,8 +1,10 @@
 """Keep the serving order across a database round trip to the home feed."""
 
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
@@ -144,3 +146,29 @@ def test_batch_anchor_is_private_and_single_inserts_stay_newest_first(tmp_path: 
         assert by_id and by_id == by_item
         assert "serve_batch_start_id" not in by_id
         assert all("serve_batch_start_id" not in row for row in feed)
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 1, 2])
+def test_home_reads_only_through_the_last_needed_eligible_row(tmp_path: Path, limit: int) -> None:
+    with closing(Database(tmp_path / "page.db")) as db:
+        db.initialize()
+        _stock(db, "BVpage")
+        for i in range(6):
+            db.insert_recommendation(f"BVpage{i}", confidence=0.9)
+        db.conn.execute(
+            "UPDATE content_cache SET temporal_class='breaking', temporal_confidence=0.95,"
+            " published_at='2000-01-01T00:00:00Z' WHERE bvid IN ('BVpage5','BVpage3')"
+        )
+        db.conn.commit()
+        materialized: list[str] = []
+
+        def observe(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> sqlite3.Row:
+            row = sqlite3.Row(cursor, values)
+            if {"bvid", "confidence"}.issubset(row.keys()):
+                materialized.append(row["bvid"])
+            return row
+
+        db.conn.row_factory = observe
+        page = db.get_recommendations(limit=limit, exclude_processed=True)
+        assert [row["bvid"] for row in page] == ["BVpage4", "BVpage2"][: max(0, limit)]
+        assert materialized == ["BVpage5", "BVpage4", "BVpage3", "BVpage2"][: 2 * max(0, limit)]

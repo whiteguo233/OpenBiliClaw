@@ -13150,13 +13150,18 @@ class Database:
         otherwise five 原神 / 提瓦特 items can land in one popup view.
         """
         self._ensure_fresh_read()
+        if exclude_processed:
+            limit = int(limit)
+            if limit <= 0:
+                return []
         admission_sql, admission_params = self._pool_admission_sql(
             score_expr="COALESCE(r.confidence, 0.0)",
             source_expr="c.source",
         )
-        processed_clause = (
-            "AND (r.feedback_type IS NULL OR r.feedback_type = '')" if exclude_processed else ""
-        )
+        # Coalesce legacy NULL and blank actions in one predicate. Splitting
+        # them with OR can make SQLite sort both feedback-index scans before
+        # returning a single row, even though a newest-first index exists.
+        processed_clause = "AND COALESCE(r.feedback_type, '') = ''" if exclude_processed else ""
         # The batch anchor remains valid when its first row is filtered out.
         # Do not infer batches from timestamps: unrelated writes can tie.
         order_by = (
@@ -13164,10 +13169,8 @@ class Database:
             if exclude_processed
             else "r.created_at DESC, r.id DESC"
         )
-        # Actionable rows can age out after their recommendation history row
-        # was created. Fetch the complete actionable set so temporal filtering
-        # happens before the caller's limit; immutable history reads keep the
-        # existing bounded SQL path and retain expired entries for audit.
+        # Apply the actionable limit after checking expiry. An SQL LIMIT
+        # could leave holes when a new row expires ahead of an eligible one.
         limit_clause = "" if exclude_processed else "LIMIT ?"
         query_params: tuple[Any, ...] = (
             (*admission_params,) if exclude_processed else (*admission_params, limit)
@@ -13243,14 +13246,18 @@ class Database:
             """,
             query_params,
         )
-        rows = [dict(row) for row in cursor.fetchall()]
-        if not exclude_processed:
-            return rows
-        temporal_now = datetime.now(UTC)
-        eligible = [
-            row for row in rows if self._temporal_eligibility_for_row(row, now=temporal_now)
-        ]
-        return eligible[: max(0, int(limit))]
+        with closing(cursor):
+            if not exclude_processed:
+                return [dict(row) for row in cursor]
+            temporal_now = datetime.now(UTC)
+            eligible = []
+            for stored in cursor:
+                row = dict(stored)
+                if self._temporal_eligibility_for_row(row, now=temporal_now):
+                    eligible.append(row)
+                    if len(eligible) == limit:
+                        break
+            return eligible
 
     def count_recommendations(self) -> int:
         """Return the total number of stored recommendations."""
