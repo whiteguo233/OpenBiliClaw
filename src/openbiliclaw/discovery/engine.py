@@ -198,6 +198,7 @@ _EMBEDDING_PREFILTER_REASON = "embedding 预过滤: 与所有兴趣相似度极�
 _NEGATIVE_EXAMPLES_UNSET = object()
 _EVAL_RECALL_POOL_CAP = 256
 _EVAL_RECALL_MIN_SIMILARITY = 0.45
+_BATCH_DESCRIPTION_LIMIT = 400
 compact_evaluation_profile_summary = compact_content_prompt_profile_summary
 
 
@@ -239,6 +240,19 @@ def _coerce_recall_weight(value: object) -> float:
         except ValueError:
             return 0.0
     return 0.0
+
+
+def _mentions_interest(name: str, fields: tuple[str, ...]) -> bool:
+    """Match a complete Latin term or a phrase in unsegmented Chinese text."""
+    term = name.strip().casefold()
+    if not term:
+        return False
+    if len(term) < 2 or not any(ch.isalpha() for ch in term):
+        return any(term == field.strip().casefold() for field in fields)
+    left = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
+    right = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
+    pattern = re.compile(left + re.escape(term) + right)
+    return any(pattern.search(field.casefold()) for field in fields)
 
 
 def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]]:
@@ -698,7 +712,7 @@ def _batch_evaluation_content_item(
     content: DiscoveredContent,
     *,
     source_context: str,
-    description_limit: int | None = 400,
+    description_limit: int | None = _BATCH_DESCRIPTION_LIMIT,
     sparse: bool = False,
 ) -> dict[str, object]:
     """Build batch input; Jev owns source excerpting and must receive full text."""
@@ -3263,42 +3277,12 @@ class ContentDiscoveryEngine:
     ) -> _RelatedInterestRecall:
         """Return recalled labels plus whether recall completed without degradation."""
 
-        embedding_service = getattr(self, "_embedding_service", None)
-        if embedding_service is None:
-            return _RelatedInterestRecall([], True)
-        interests = _evaluation_recall_interests(profile)
-        if not interests:
-            return _RelatedInterestRecall([], True)
-        try:
-            interest_vectors = await self._embed_related_interest_vectors(
-                embedding_service,
-                interests,
-            )
-            interest_dimension = self._complete_embedding_vector_dimension(
-                interest_vectors,
-                expected_count=len(interests),
-            )
-            if interest_dimension == 0:
-                return _RelatedInterestRecall([], False)
-            content_vec = await embedding_service.embed(
-                self._embedding_prefilter_content_text(content)
-            )
-        except Exception:
-            logger.debug("related_interests: embedding failed", exc_info=True)
-            return _RelatedInterestRecall([], False)
-        if self._embedding_vector_dimension(content_vec) != interest_dimension:
-            return _RelatedInterestRecall([], False)
-        try:
-            related = self._score_related_interests(
-                content_vec,
-                interests,
-                interest_vectors,
-                top_k=top_k,
-            )
-        except Exception:
-            logger.debug("related_interests: scoring failed", exc_info=True)
-            return _RelatedInterestRecall([], False)
-        return _RelatedInterestRecall(related, True)
+        result = await self._related_interests_for_batch_result(
+            [content], profile, top_k=top_k, description_limit=None
+        )
+        return _RelatedInterestRecall(
+            result.related_by_index.get(0, []), 0 in result.complete_indices
+        )
 
     async def _related_interests_for_batch(
         self,
@@ -3320,6 +3304,7 @@ class ContentDiscoveryEngine:
         profile: SoulProfile,
         *,
         top_k: int = 3,
+        description_limit: int | None = _BATCH_DESCRIPTION_LIMIT,
     ) -> _BatchRelatedInterestRecall:
         """Return per-item recalls and indexes safe to store in the normal cache."""
 
@@ -3345,6 +3330,15 @@ class ContentDiscoveryEngine:
         if interest_dimension == 0:
             return _BatchRelatedInterestRecall({}, frozenset())
 
+        # Some models map distinct short labels to the very same vector.
+        # No cosine score can tell those interests apart for a given card.
+        labels_by_vector: dict[tuple[float, ...], set[str]] = {}
+        for interest, vector in zip(interests, interest_vectors, strict=True):
+            labels_by_vector.setdefault(tuple(vector), set()).add(str(interest["name"]))
+        ambiguous = {
+            name for group in labels_by_vector.values() if len(group) > 1 for name in group
+        }
+
         related_by_index: dict[int, list[str]] = {}
         complete_indices: set[int] = set()
         for index, content in enumerate(contents):
@@ -3367,6 +3361,12 @@ class ContentDiscoveryEngine:
                     interests,
                     interest_vectors,
                     top_k=top_k,
+                    ambiguous=ambiguous,
+                    evidence=(
+                        content.title,
+                        (content.description or "")[:description_limit],
+                        content.body_text,
+                    ),
                 )
             except Exception:
                 logger.debug(
@@ -3427,12 +3427,17 @@ class ContentDiscoveryEngine:
         interest_vectors: list[list[float]],
         *,
         top_k: int,
+        ambiguous: set[str],
+        evidence: tuple[str, ...],
     ) -> list[str]:
         from openbiliclaw.llm.embedding import cosine_similarity
 
         scored: list[tuple[dict[str, object], float]] = []
         for interest, interest_vec in zip(interests, interest_vectors, strict=False):
             if not interest_vec:
+                continue
+            name = str(interest["name"])
+            if name in ambiguous and not _mentions_interest(name, evidence):
                 continue
             weight = _coerce_recall_weight(interest.get("weight", 0.0))
             sim = cosine_similarity(content_vec, interest_vec)
@@ -3484,6 +3489,7 @@ class ContentDiscoveryEngine:
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
             "recall_pool_cap": _EVAL_RECALL_POOL_CAP,
             "recall_min_similarity": _EVAL_RECALL_MIN_SIMILARITY,
+            "recall_policy": "disambiguate-v1",
         }
         for attribute in (
             "embedding_fingerprint",
@@ -3612,7 +3618,7 @@ class ContentDiscoveryEngine:
         production_content_item = _batch_evaluation_content_item(
             content,
             source_context=source_context,
-            description_limit=None if is_jev else 400,
+            description_limit=None if is_jev else _BATCH_DESCRIPTION_LIMIT,
             sparse=sparse,
         )
         prompt_visible_content: object = production_content_item
@@ -3702,7 +3708,7 @@ class ContentDiscoveryEngine:
             item = _batch_evaluation_content_item(
                 c,
                 source_context=source_context,
-                description_limit=None if is_jev else 400,
+                description_limit=None if is_jev else _BATCH_DESCRIPTION_LIMIT,
                 sparse=candidate_transport != "production" and not is_jev,
             )
             related_interests = recall.related_by_index.get(index)

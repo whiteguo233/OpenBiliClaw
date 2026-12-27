@@ -1050,6 +1050,62 @@ async def test_related_interests_returns_empty_when_embedding_fails() -> None:
 
 
 @pytest.mark.asyncio
+async def test_colliding_interests_need_evidence_from_this_card() -> None:
+    profile = _profile_with_ranked_interests()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="陶艺", category="共同领域", weight=0.8),
+            InterestTag(name="围棋", category="共同领域", weight=0.4),
+        ]
+    )
+    cards = [
+        DiscoveredContent(bvid="BVboard", title="围棋初学"),
+        DiscoveredContent(
+            bvid="BVtrip", title="山间露营", up_name="陶艺", description="景" * 400 + "围棋"
+        ),
+        DiscoveredContent(bvid="BVpot", title="手工作坊", body_text="聊聊陶艺烧制"),
+    ]
+    embeddings = _CountingEmbeddingService(
+        {text: _MATCH_VEC for text in ("陶艺", "围棋", *(c.embedding_text() for c in cards))}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    assert await engine.evaluate_content_batch(cards, profile) == [0.8] * 3
+    board, trip, pottery = _batch_prompt_items(llm.user_inputs[0])
+    assert board.get("related_interests") == ["围棋"]
+    assert "related_interests" not in trip
+    assert pottery.get("related_interests") == ["陶艺"]
+    assert len(embeddings.calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_colliding_interests_respect_word_boundaries_in_single_evaluation() -> None:
+    profile = _profile_with_ranked_interests()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="AI", category="编程", weight=0.8),
+            InterestTag(name="Rust", category="编程", weight=0.6),
+        ]
+    )
+    content = DiscoveredContent(bvid="BVAI", title="TRAIN 和 Trust", description="利用rUST编程复现")
+    embeddings = _CountingEmbeddingService(
+        {text: _MATCH_VEC for text in ("AI", "Rust", content.embedding_text())}
+    )
+    llm = FakeLLMService('{"score":0.82,"reason":"匹配","topic_group":"编程"}')
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content(content, profile)
+
+    summary = _single_prompt_content_summary(str(llm.calls[0]["user_input"]))
+    assert summary.get("related_interests") == ["Rust"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefilter", ["off", "shadow", "enforce"])
 async def test_archived_domain_and_children_stay_out_of_evaluation_recall(
     prefilter: str,
