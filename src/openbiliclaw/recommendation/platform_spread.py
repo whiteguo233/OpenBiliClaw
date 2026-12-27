@@ -8,9 +8,12 @@ from itertools import pairwise
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from openbiliclaw.discovery.engine import DiscoveredContent
+    from openbiliclaw.llm.embedding import PreparedEmbedding
+
+    _Embeddings = Mapping[str, list[float] | PreparedEmbedding]
 
 # Preserve #385's proposed five-point indifference band as an upper bound on
 # each exchange, not a penalty in arbitrary Curator units. Experimental only:
@@ -86,7 +89,7 @@ def spread_platforms(
     cap: int,
     relevance_weight: float,
     describe: Callable[[DiscoveredContent], SpreadCandidate],
-    embeddings: dict[str, list[float]] | None,
+    embeddings: _Embeddings | None,
     similarities: dict[tuple[str, str], float],
 ) -> list[DiscoveredContent]:
     """Reduce sum(max(0, platform_count - cap)) without relaxing quality gates.
@@ -109,9 +112,14 @@ def spread_platforms(
         if pair not in similarities:
             if (second, first) in similarities:
                 return max(0.0, similarities[second, first])
-            from openbiliclaw.llm.embedding import cosine_similarity
+            from openbiliclaw.llm.embedding import PreparedEmbedding
 
-            similarities[pair] = cosine_similarity(embeddings[first], embeddings[second])
+            a, b = embeddings[first], embeddings[second]
+            if not isinstance(a, PreparedEmbedding):
+                a = PreparedEmbedding(a)
+            if not isinstance(b, PreparedEmbedding):
+                b = PreparedEmbedding(b)
+            similarities[pair] = a.similarity(b)
         return max(0.0, similarities[pair])
 
     def redundancy(card: SpreadCandidate, skip: int) -> float:
@@ -141,7 +149,7 @@ def _exchange(
     cap: int,
     budget: float,
     describe: Callable[[DiscoveredContent], SpreadCandidate],
-    embeddings: dict[str, list[float]] | None,
+    embeddings: _Embeddings | None,
     redundancy: Callable[[SpreadCandidate, int], float],
 ) -> None:
     occupied = {c.item.scoring_key for c in batch}

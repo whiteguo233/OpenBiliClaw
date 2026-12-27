@@ -332,7 +332,8 @@ config hot-reload → accepting drain old settlement worker → atomic pause →
 
 reshuffle HTTP → temporal review-hold / expiry retirement → PoolServeSnapshot → serve DB worker / isolated read connection
                → latest effective-dislike final check → HTTP serialization
-               → greedy / MMR selector → optional cross-platform swaps and spacing
+               → greedy / incremental MMR → optional cross-platform swaps and spacing
+                 (prepared vectors and pair cache shared for this batch only)
                → final temporal recheck + short recommendation+shown transaction
   optional source_platform (PC Web tabs only, additive):
     canonical platform → platform-scoped candidate rows, no cross-platform floor

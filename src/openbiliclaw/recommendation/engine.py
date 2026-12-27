@@ -84,6 +84,7 @@ if TYPE_CHECKING:
 
     from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
     from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.llm.embedding import PreparedEmbedding
     from openbiliclaw.recommendation.curator import PoolCurator
     from openbiliclaw.runtime.serve_outbox import ServeOutbox
     from openbiliclaw.runtime.serve_snapshot import ServeSnapshotStore
@@ -4959,11 +4960,16 @@ class RecommendationEngine:
         if limit <= 1 or len(ranked) <= 1:
             return ranked[:limit]
 
+        prepared: dict[str, PreparedEmbedding] = {}
         if embeddings:
+            from openbiliclaw.llm.embedding import PreparedEmbedding
+
             # A zero or non-finite vector cannot establish orthogonality.
             # Check once before both MMR and optional platform exchanges.
-            embeddings = {
-                key: vec for key, vec in embeddings.items() if 0.0 < math.hypot(*vec) < math.inf
+            prepared = {
+                key: PreparedEmbedding(vec)
+                for key, vec in embeddings.items()
+                if 0.0 < math.hypot(*vec) < math.inf
             }
 
         pair_cache: dict[tuple[str, str], float] = {}
@@ -5005,7 +5011,7 @@ class RecommendationEngine:
                 cap=(limit * batch_platform_cap + 9) // 10,
                 relevance_weight=effective_bonus_scale if score_override else 1.0,
                 describe=describe,
-                embeddings=embeddings,
+                embeddings=prepared,
                 similarities=pair_cache,
             )
 
@@ -5027,12 +5033,12 @@ class RecommendationEngine:
         # that the topic_group / style_key string caps miss (e.g. three
         # rows tagged "人工智能" / "AI 趋势" / "AI 应用" that are
         # semantically the same content tier).
-        if embeddings:
+        if prepared:
             batch = cls._select_with_mmr(
                 ranked,
                 limit=limit,
                 score_override=score_override,
-                embeddings=embeddings,
+                embeddings=prepared,
                 guard=guard,
                 alpha=mmr_alpha,
                 beta=mmr_beta,
@@ -5198,7 +5204,7 @@ class RecommendationEngine:
         *,
         limit: int,
         score_override: dict[str, float] | None,
-        embeddings: dict[str, list[float]],
+        embeddings: dict[str, PreparedEmbedding],
         guard: frozenset[str],
         alpha: float,
         beta: float,
@@ -5219,8 +5225,6 @@ class RecommendationEngine:
         pick — items violating them go to ``deferred`` and are only
         reconsidered if MMR ran out of compliant candidates.
         """
-        from openbiliclaw.llm.embedding import cosine_similarity
-
         per_topic_cap = cls._topic_cap(limit)
         soft_topic_cap = cls._soft_topic_cap(limit)
         per_style_cap = cls._style_cap(limit)
@@ -5281,59 +5285,53 @@ class RecommendationEngine:
             pair_similarity = {}
         redundancy_weight = beta * _MMR_REDUNDANCY_WEIGHT * effective_bonus_scale
 
-        def _max_cos_to_picked(
-            cand: DiscoveredContent,
-            picked: list[DiscoveredContent],
-        ) -> float | None:
-            cand_vec = embeddings.get(cand.scoring_key)
-            if not cand_vec or not picked:
-                return None
-            best: float | None = None
-            for p in picked:
-                p_vec = embeddings.get(p.scoring_key)
-                if not p_vec or len(p_vec) != len(cand_vec):
-                    continue
-                pair = (cand.scoring_key, p.scoring_key)
-                sim = pair_similarity.get(pair)
-                if sim is None:
-                    sim = cosine_similarity(cand_vec, p_vec)
-                    pair_similarity[pair] = sim
-                best = max(best or 0.0, sim)
-            return best
-
         selected: list[DiscoveredContent] = []
         deferred: list[DiscoveredContent] = []
-        remaining = list(ranked)
+        remaining = list(range(len(ranked)))
+        relevance = [_relevance(item) for item in ranked]
+        keys = [item.scoring_key for item in ranked]
+        penalties: list[float | None] = [None] * len(ranked)
 
-        # First pick: highest-relevance compliant item (MMR's "anchor"
-        # — no penalty since picked is empty).
-        # Subsequent picks balance relevance with measured redundancy.
+        # Keep stable indices into ranked. Deferring a card changes the
+        # imputation population but never makes that card an MMR anchor.
         while len(selected) < limit and remaining:
-            best_idx = -1
+            best_position = -1
             best_score = -1e9
-            penalties = [_max_cos_to_picked(cand, selected) for cand in remaining]
-            # Missing evidence is neither a duplicate nor a novel item.
-            # Impute the typical penalty at this pick, keeping measured
-            # zero similarities distinct from cache misses.
-            known = [value for value in penalties if value is not None]
+            known = [p for idx in remaining if (p := penalties[idx]) is not None]
             neutral = median(known) if known and len(known) != len(remaining) else 0.0
-            for idx, cand in enumerate(remaining):
-                rel = _relevance(cand)
+            for position, idx in enumerate(remaining):
                 penalty = penalties[idx]
                 if penalty is None:
                     penalty = neutral
-                mmr = alpha * rel - redundancy_weight * penalty
+                mmr = alpha * relevance[idx] - redundancy_weight * penalty
                 if mmr > best_score:
                     best_score = mmr
-                    best_idx = idx
-            if best_idx < 0:
+                    best_position = position
+            if best_position < 0:
                 break
-            cand = remaining.pop(best_idx)
+            winner = remaining.pop(best_position)
+            cand = ranked[winner]
             if _violates_caps(cand, topic_cap=per_topic_cap):
                 deferred.append(cand)
                 continue
             selected.append(cand)
             _track(cand)
+
+            # Only the newly selected card can increase a remaining maximum.
+            # None means missing evidence. A measured zero stays in the median.
+            anchor = embeddings.get(keys[winner])
+            if anchor is None or len(selected) == limit:
+                continue
+            for idx in remaining:
+                other = embeddings.get(keys[idx])
+                if other is None or len(other.coordinates) != len(anchor.coordinates):
+                    continue
+                pair = (keys[idx], keys[winner])
+                sim = pair_similarity.get(pair)
+                if sim is None:
+                    sim = other.similarity(anchor)
+                    pair_similarity[pair] = sim
+                penalties[idx] = max(penalties[idx] or 0.0, sim)
 
         # Re-fill from deferred if we ran out of compliant items —
         # progressively relax the topic cap, then drop style cap last,

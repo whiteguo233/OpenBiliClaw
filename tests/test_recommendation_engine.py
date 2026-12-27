@@ -11,7 +11,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -45,6 +45,9 @@ from openbiliclaw.soul.profile import (
 )
 from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
 from openbiliclaw.storage.database import Database
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 
 class _DummyLLM:
@@ -8602,6 +8605,80 @@ async def test_worker_mode_serve_commits_before_return_and_ignores_stale_snapsho
 
 
 @pytest.mark.parametrize("partial", [False, True])
+def test_mmr_scores_each_candidate_once_even_when_multiple_cards_are_deferred(
+    partial: bool,
+) -> None:
+    from collections import Counter
+
+    reads: Counter[str] = Counter()
+
+    class Scores(dict[str, float]):
+        def get(self, key: str, default: float = 0.0) -> float:
+            reads[key] += 1
+            return super().get(key, default)
+
+    items = [
+        DiscoveredContent(
+            bvid=f"BVpenalty{i}",
+            title=f"作品 {i}",
+            topic_group="同类" if i < 7 else f"方向 {i}",
+            source_strategy="search",
+            style_key=("quick_scan", "hands_on", "deep_focus")[i % 3],
+            relevance_score=0.95 - i * 0.01,
+        )
+        for i in range(14)
+    ]
+    scores = Scores({item.scoring_key: item.relevance_score for item in items})
+    embeddings = {
+        item.scoring_key: [float(j == i % 4) for j in range(4)]
+        for i, item in enumerate(items)
+        if not partial or i % 3
+    }
+    picked = RecommendationEngine._select_diversified_batch(
+        items, limit=5, embeddings=embeddings, score_override=scores
+    )
+    assert len(picked) == 5
+    assert picked[0] is items[0]
+    assert len({item.topic_group for item in picked}) == 5
+    # One read for the initial sort and one for the MMR pass.
+    assert max(reads.values()) <= 2
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_batch_selection_reads_each_source_vector_at_most_twice(partial: bool) -> None:
+    class WatchedVector(list[float]):
+        reads = 0
+
+        def __iter__(self) -> Iterator[float]:
+            self.reads += 1
+            return super().__iter__()
+
+    items = [
+        DiscoveredContent(
+            content_id=f"item{i}",
+            source_platform="youtube" if i % 4 else "bilibili",
+            title=f"Item {i}",
+            source_strategy="search",
+            relevance_score=0.92 - i * 0.001,
+            topic_group=f"topic {i}",
+        )
+        for i in range(30)
+    ]
+    vectors = {
+        item.scoring_key: WatchedVector([float(i % 5), 1.0, float(i % 3)])
+        for i, item in enumerate(items)
+        if not partial or i % 4
+    }
+    result = RecommendationEngine._select_diversified_batch(
+        items, limit=10, embeddings=vectors, batch_platform_cap=5
+    )
+    assert len(result) == 10
+    assert result[0] is items[0]
+    # One pass for the existing validity check and one snapshot for all picks.
+    assert max(v.reads for v in vectors.values()) <= 2
+
+
+@pytest.mark.parametrize("partial", [False, True])
 def test_mmr_reuses_each_cosine_pair_only_within_one_batch(monkeypatch, partial) -> None:
     from collections import Counter
 
@@ -8624,13 +8701,13 @@ def test_mmr_reuses_each_cosine_pair_only_within_one_batch(monkeypatch, partial)
         if not partial or i % 3 != 0
     }
     calls: Counter[tuple[int, int]] = Counter()
-    original = embedding_module.cosine_similarity
+    original = embedding_module.PreparedEmbedding.similarity
 
     def counted(a, b):
         calls[(id(a), id(b))] += 1
         return original(a, b)
 
-    monkeypatch.setattr(embedding_module, "cosine_similarity", counted)
+    monkeypatch.setattr(embedding_module.PreparedEmbedding, "similarity", counted)
     first = RecommendationEngine._select_diversified_batch(
         candidates,
         limit=10,
