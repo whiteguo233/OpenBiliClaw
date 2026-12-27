@@ -8,7 +8,9 @@ from typing import Any
 
 import pytest
 
+from openbiliclaw.discovery.strategies.douyin_direct import DouyinDirectStrategy
 from openbiliclaw.discovery.strategies.tiktok import TiktokSearchStrategy, TiktokTagStrategy
+from openbiliclaw.discovery.strategies.x import XSearchStrategy
 from openbiliclaw.discovery.strategies.youtube import YoutubeSearchStrategy
 from openbiliclaw.llm.base import LLMResponse
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
@@ -16,6 +18,7 @@ from openbiliclaw.soul.profile_views import (
     set_topic_lifecycle_serialization,
     topic_lifecycle_serialization_enabled,
 )
+from openbiliclaw.sources.xhs_keyword_gen import generate_xhs_keywords
 
 
 @dataclass
@@ -38,13 +41,58 @@ class _SearchRecorder:
         self.searches.append(tag)
         return []
 
+    async def search(self, query: str, *, product: str, limit: int) -> list[Any]:
+        self.searches.append(query)
+        return []
+
+    async def search_aweme(self, keyword: str, *, limit: int) -> list[Any]:
+        self.searches.append(keyword)
+        return []
+
 
 def _strategy(kind: str, recorder: _SearchRecorder, count: int = 2) -> Any:
+    if kind == "x":
+        return XSearchStrategy(recorder, recorder, keywords_per_run=count)
+    if kind == "douyin":
+        return DouyinDirectStrategy(recorder, recorder, sources=("search",), keywords_per_run=count)
     if kind == "youtube":
         return YoutubeSearchStrategy(recorder, recorder, queries_per_run=count)
     if kind == "tag":
         return TiktokTagStrategy(recorder, recorder, tags_per_run=count)
     return TiktokSearchStrategy(recorder, recorder, keywords_per_run=count)
+
+
+_SOURCES = ("xhs", "x", "douyin", "youtube", "search", "tag")
+
+
+async def _search_terms(kind: str, array: str) -> list[str]:
+    key = {"youtube": "queries", "tag": "tags"}.get(kind, "keywords")
+    recorder = _SearchRecorder(payload='{"' + key + '":' + array)
+    profile = SoulProfile(
+        preferences=PreferenceLayer(interests=[InterestTag(name="摄影", category="艺术")])
+    )
+    if kind == "xhs":
+        terms = await generate_xhs_keywords(recorder, profile, count=2)
+    else:
+        await _strategy(kind, recorder).discover(profile)
+        terms = recorder.searches
+    assert len(recorder.inputs) == 1
+    return terms
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_invalid_terms_never_consume_a_search_slot(kind: str) -> None:
+    array = '[null,true,13,{"text":"错"},["错"],"  "," 版画","版画 ","景泰蓝"]}'
+    assert await _search_terms(kind, array) == ["版画", "景泰蓝"]
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_incomplete_search_answer_keeps_only_finished_terms(kind: str) -> None:
+    assert await _search_terms(kind, '["版画", "景泰蓝", "没有结束') == ["版画", "景泰蓝"]
+    assert await _search_terms(kind, '"不能拆成单字"}') == ["摄影"]
+    assert await _search_terms(kind, "[null, false, 2]}") == ["摄影"]
+    expected = ["摄影"] if kind in {"xhs", "x", "douyin"} else []
+    assert await _search_terms(kind, "[]}") == expected
 
 
 @pytest.mark.parametrize("kind", ["youtube", "search", "tag"])

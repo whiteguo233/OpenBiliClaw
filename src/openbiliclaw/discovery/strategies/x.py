@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.discovery.x_normalize import normalize_tweet
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
+from openbiliclaw.llm.prompts import parse_platform_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import ranked_query_interest_names
 
@@ -96,33 +96,6 @@ _KEYWORDS_SYSTEM_PROMPT = """\
 输出格式：
 {"keywords": ["rust async runtime", "machine learning papers", ...]}
 """
-
-
-def _parse_keywords(content: str, *, count: int) -> list[str]:
-    payload = parse_llm_json_tolerant(content)
-    if payload is None:
-        try:
-            payload = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("x keyword LLM returned non-JSON: %r", content[:200])
-            return []
-    if not isinstance(payload, dict):
-        return []
-    raw_keywords = payload.get("keywords", [])
-    if not isinstance(raw_keywords, list):
-        return []
-
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for item in raw_keywords:
-        text = str(item).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        keywords.append(text)
-        if len(keywords) >= count:
-            break
-    return keywords
 
 
 def _dedupe_keywords(keywords: list[str]) -> list[str]:
@@ -268,9 +241,8 @@ class XSearchStrategy:
             logger.warning("x keyword LLM call failed: %s", exc)
             return []
 
-        content = getattr(response, "content", response)
-        text = str(content).strip()
-        return _parse_keywords(text, count=self.keywords_per_run)
+        terms = parse_platform_search_terms(response, key="keywords")
+        return (terms or [])[: self.keywords_per_run]
 
 
 def _build_keyword_user_prompt(profile: SoulProfile, count: int) -> str:

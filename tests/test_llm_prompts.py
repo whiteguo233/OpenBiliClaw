@@ -29,6 +29,7 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords,
     parse_merged_keywords_with_presence,
     parse_merged_keywords_with_presence_and_explore_domains,
+    parse_platform_search_terms,
     parse_search_queries,
 )
 from openbiliclaw.memory.manager import MemoryManager
@@ -458,6 +459,16 @@ def test_keyword_prompts_describe_shape_without_preselecting_searches() -> None:
 def test_search_recovers_strict_terms_after_empty_echo_before_capping() -> None:
     content = '{"queries":[""]}\n```json\n{"queries":["Fuji X", "fuji  X","街拍"]}\n```'
     assert parse_search_queries(content, limit=2) == ["Fuji X", "街拍"]
+
+
+def test_platform_terms_allow_only_the_requested_group_and_complete_strings() -> None:
+    wrapped = '{"data":{"keywords":[null, "A  B", "a b", "街拍", "半'
+    assert parse_platform_search_terms(wrapped, key="keywords") == ["A  B", "街拍"]
+    assert parse_platform_search_terms(wrapped, key="tags") is None
+    assert parse_platform_search_terms('[{"keywords":["别的计划"]}]', key="keywords") is None
+    assert parse_platform_search_terms({"tags": [None, 9, False]}, key="tags") is None
+    assert parse_platform_search_terms({"tags": [" #鸟 "]}, key="tags") == ["#鸟"]
+    assert parse_platform_search_terms({"tags": []}, key="tags") == []
 
 
 def test_search_prompt_includes_pool_distribution_hints() -> None:

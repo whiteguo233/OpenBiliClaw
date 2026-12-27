@@ -17,7 +17,7 @@ from openbiliclaw.discovery.engine import (
     trim_candidates_for_llm,
 )
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
+from openbiliclaw.llm.prompts import parse_platform_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import eligible_content_interests
 from openbiliclaw.sources.douyin_direct import normalize_aweme_item
@@ -82,32 +82,6 @@ def _build_douyin_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
         + "请基于上面画像里的兴趣（interests / interest_domains），避开 disliked_topics，"
         + f"输出 {count} 个适合抖音搜索的关键词。"
     )
-
-
-def _parse_douyin_keywords(content: str, *, count: int) -> list[str]:
-    payload = parse_llm_json_tolerant(content)
-    if payload is None:
-        try:
-            payload = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("douyin keyword LLM returned non-JSON: %r", content[:200])
-            return []
-    if not isinstance(payload, dict):
-        return []
-    raw_keywords = payload.get("keywords", [])
-    if not isinstance(raw_keywords, list):
-        return []
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for item in raw_keywords:
-        text = str(item).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        keywords.append(text)
-        if len(keywords) >= count:
-            break
-    return keywords
 
 
 @dataclass
@@ -377,8 +351,8 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         except Exception as exc:  # noqa: BLE001 - degrade to deterministic fallback
             logger.warning("douyin keyword LLM call failed: %s", exc)
             return []
-        content = getattr(response, "content", response)
-        return _parse_douyin_keywords(str(content).strip(), count=self.keywords_per_run)
+        terms = parse_platform_search_terms(response, key="keywords")
+        return (terms or [])[: self.keywords_per_run]
 
     @staticmethod
     def _normalize_and_dedupe(

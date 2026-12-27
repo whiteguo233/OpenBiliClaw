@@ -11,7 +11,6 @@ import json
 import logging
 from typing import TYPE_CHECKING, cast
 
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import ranked_query_interest_names
 
@@ -97,28 +96,6 @@ async def _llm_xhs_keywords(
         logger.warning("xhs keyword LLM call failed: %s", exc)
         return []
 
-    content = response.content.strip()
-    payload = parse_llm_json_tolerant(content)
-    if payload is None:
-        try:
-            payload = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("xhs keyword LLM returned non-JSON: %r", content[:200])
-            return []
-    if not isinstance(payload, dict):
-        return []
-    raw_keywords = payload.get("keywords", [])
-    if not isinstance(raw_keywords, list):
-        return []
+    from openbiliclaw.llm.prompts import parse_platform_search_terms
 
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for item in raw_keywords:
-        text = str(item).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        keywords.append(text)
-        if len(keywords) >= count:
-            break
-    return keywords
+    return (parse_platform_search_terms(response, key="keywords") or [])[:count]

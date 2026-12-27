@@ -50,6 +50,7 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
+from openbiliclaw.llm.prompts import parse_platform_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import (
     build_query_generation_profile_summary,
@@ -115,16 +116,6 @@ _SEARCH_SYSTEM_PROMPT = """\
 输出格式：
 {"keywords": ["machine learning", "cooking tips", ...]}
 """
-
-
-def _extract_llm_json_payload(raw: object) -> object:
-    """Return a JSON-like payload from either raw provider JSON or LLMResponse."""
-    content = getattr(raw, "content", None)
-    if isinstance(content, str):
-        raw = content
-    if isinstance(raw, str):
-        return json.loads(raw)
-    return raw
 
 
 def _record_batch_failures(
@@ -288,12 +279,10 @@ class TiktokTagStrategy(DiscoveryStrategy):
                 caller="tiktok_tag.generate_tags",
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = _extract_llm_json_payload(raw)
-            if isinstance(parsed, dict):
-                tags = parsed.get("tags") or []
-                return [normalized for item in tags if (normalized := normalize_tiktok_tag(item))][
-                    : self.tags_per_run
-                ]
+            terms = parse_platform_search_terms(raw, key="tags")
+            if terms is not None:
+                normalized = [normalize_tiktok_tag(tag) for tag in terms]
+                return self._dedupe_tags(normalized)[: self.tags_per_run]
         except Exception as exc:
             logger.warning("tiktok_tag: tag generation failed, falling back to interests: %s", exc)
 
@@ -614,12 +603,9 @@ class TiktokSearchStrategy(DiscoveryStrategy):
                 caller="tiktok_search.generate_keywords",
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = _extract_llm_json_payload(raw)
-            if isinstance(parsed, dict):
-                keywords = parsed.get("keywords") or []
-                return self._dedupe_keywords([str(item) for item in keywords])[
-                    : self.keywords_per_run
-                ]
+            terms = parse_platform_search_terms(raw, key="keywords")
+            if terms is not None:
+                return terms[: self.keywords_per_run]
         except Exception as exc:
             logger.warning(
                 "tiktok_search: keyword generation failed, falling back to interests: %s", exc

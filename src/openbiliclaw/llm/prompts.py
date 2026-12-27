@@ -2905,6 +2905,19 @@ def _merged_keyword_payload(
     return extract_llm_json_groups(content, group_keys=keys, item_predicate=has_answer)
 
 
+def parse_platform_search_terms(response: object, *, key: str) -> list[str] | None:
+    """Extract finished terms from one named field, preserving an explicit empty list."""
+    content = getattr(response, "content", response)
+    payload = _merged_keyword_payload(content, [key]) if isinstance(content, str) else content
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get(key)
+    if not isinstance(raw, list):
+        return None
+    terms = _query_strings(raw, len(raw))
+    return terms if terms or not raw else None
+
+
 def _parse_platform_keywords(
     payload: object, platforms: list[str], per_platform_cap: int | None
 ) -> tuple[dict[str, list[str]], set[str]]:

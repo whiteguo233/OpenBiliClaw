@@ -31,6 +31,7 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
+from openbiliclaw.llm.prompts import parse_platform_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import (
     build_query_generation_profile_summary,
@@ -59,16 +60,6 @@ _QUERIES_SYSTEM_PROMPT = """\
 输出格式：
 {"queries": ["机器学习 入门", "history documentary", "摄影 vlog", ...]}
 """
-
-
-def _extract_llm_json_payload(raw: object) -> object:
-    """Return a JSON-like payload from either raw provider JSON or LLMResponse."""
-    content = getattr(raw, "content", None)
-    if isinstance(content, str):
-        raw = content
-    if isinstance(raw, str):
-        return json.loads(raw)
-    return raw
 
 
 async def _enrich_missing_published_at(
@@ -232,10 +223,9 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
                 caller="yt_search.generate_queries",
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = _extract_llm_json_payload(raw)
-            if isinstance(parsed, dict):
-                queries = parsed.get("queries") or []
-                return [str(q).strip() for q in queries if str(q).strip()][: self.queries_per_run]
+            terms = parse_platform_search_terms(raw, key="queries")
+            if terms is not None:
+                return terms[: self.queries_per_run]
         except Exception as exc:
             logger.warning("yt_search: query generation failed, falling back to interests: %s", exc)
 
