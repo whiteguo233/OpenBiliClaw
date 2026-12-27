@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 import pytest
 
-from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
-from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.discovery.engine import (
+    ContentDiscoveryEngine,
+    DiscoveredContent,
+    DiscoveryConcurrencyController,
+)
+from openbiliclaw.llm.base import LLMRateLimitError, LLMResponse
 from openbiliclaw.soul.profile import SoulProfile
 
 
@@ -24,6 +29,72 @@ def _temporal(**changes: Any) -> dict[str, Any]:
         "temporal_state": "unknown",
         **changes,
     }
+
+
+async def test_peer_rate_limit_defers_temporal_repair_without_caching_incomplete_evidence() -> None:
+    release = asyncio.Event()
+    callers: list[str] = []
+
+    class Service:
+        async def complete_structured_task(self, *, caller: str, **kwargs: Any) -> LLMResponse:
+            callers.append(caller)
+            time_fields = _temporal()
+            if len(callers) == 1:
+                await release.wait()
+                time_fields = _temporal(temporal_state="active")
+            elif len(callers) == 2:
+                release.set()
+                raise LLMRateLimitError("429 rate limit")
+            row = {"id": "0", "score": 0.82, "reason": "符合兴趣", **time_fields}
+            return LLMResponse(content=json.dumps([row]), provider="sponsored")
+
+    engine = ContentDiscoveryEngine(llm_service=Service())
+    items = [
+        DiscoveredContent(bvid=f"BVtime{i}", title=title, source_strategy="search")
+        for i, title in enumerate(["借用原理", "泛型设计"])
+    ]
+    async with asyncio.timeout(15):
+        with pytest.raises(LLMRateLimitError):
+            await engine.evaluate_content_batch(items, SoulProfile(), batch_size=1)
+        assert callers == ["discovery.evaluate_batch"] * 2
+        scores = await engine.evaluate_content_batch(items, SoulProfile(), batch_size=1)
+    assert callers == ["discovery.evaluate_batch"] * 4
+    assert scores == [0.82, 0.82]
+    assert all(item.temporal_evidence_complete for item in items)
+
+
+async def test_queued_repair_keeps_verified_items_from_the_same_response() -> None:
+    callers: list[str] = []
+
+    class Service:
+        async def complete_structured_task(self, *, caller: str, **kwargs: Any) -> LLMResponse:
+            callers.append(caller)
+            if len(callers) == 2:
+                raise LLMRateLimitError("429 rate limit")
+            rows = [
+                {"id": str(i), "score": 0.8, "reason": "符合兴趣", **_temporal()} for i in range(2)
+            ]
+            if len(callers) == 1:
+                await asyncio.sleep(0)  # Another evaluation queues ahead of the repair.
+                rows[0]["temporal_state"] = "active"
+            return LLMResponse(content=json.dumps(rows), provider="sponsored")
+
+    engine = ContentDiscoveryEngine(
+        llm_service=Service(),
+        concurrency=DiscoveryConcurrencyController(llm_evaluation_concurrency=1),
+    )
+    items = [
+        DiscoveredContent(bvid=f"BVwait{i}", title=title, source_strategy="search")
+        for i, title in enumerate(["借用原理", "泛型设计", "对象生命周期"])
+    ]
+    async with asyncio.timeout(15):
+        with pytest.raises(LLMRateLimitError):
+            await engine.evaluate_content_batch(items, SoulProfile(), batch_size=2)
+        assert callers == ["discovery.evaluate_batch"] * 2
+        scores = await engine.evaluate_content_batch(items, SoulProfile(), batch_size=2)
+    assert callers == ["discovery.evaluate_batch"] * 3
+    assert scores == [0.8] * 3
+    assert all(item.temporal_evidence_complete for item in items)
 
 
 @pytest.mark.parametrize("bad_repair", [False, True])

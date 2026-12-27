@@ -4209,19 +4209,177 @@ async def test_evaluate_content_batch_persistent_parse_failure_bounded_retry_zer
 
 
 @pytest.mark.asyncio
-async def test_evaluate_content_batch_rate_limit_propagates_without_split_retry() -> None:
+@pytest.mark.parametrize("size", [16, 65])
+async def test_evaluate_content_batch_rate_limit_propagates_without_split_retry(size: int) -> None:
     llm_service = _SplitRetryBatchLLMService(rate_limit_batch_calls={1})
     engine = ContentDiscoveryEngine(
         llm_service=llm_service,
         evaluation_candidate_transport="production",
     )
-    contents = _split_retry_contents(16, prefix="LIMIT")
+    contents = _split_retry_contents(size, prefix="LIMIT")
 
     with pytest.raises(LLMProviderExecutionError):
         await engine.evaluate_content_batch(contents, _build_profile(), batch_size=16)
 
     assert llm_service.batch_call_sizes == [16]
     assert llm_service.single_calls == 0
+
+
+async def test_cancelled_evaluation_finishes_inflight_cleanup_before_returning() -> None:
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+    calls = 0
+
+    class _Provider:
+        async def complete_structured_task(self, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                try:
+                    await release.wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned.set()
+            raise asyncio.CancelledError
+
+    engine = ContentDiscoveryEngine(llm_service=_Provider())
+    contents = _split_retry_contents(10, prefix="SIBLING")
+    try:
+        async with asyncio.timeout(15):
+            with pytest.raises(asyncio.CancelledError):
+                await engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+        assert cleaned.is_set()
+        assert calls == 2
+    finally:
+        release.set()
+
+
+async def test_evaluation_reuses_inflight_scores_after_a_sibling_fails() -> None:
+    release = asyncio.Event()
+    failed = asyncio.Event()
+    failure = LLMProviderExecutionError("429 rate limit")
+    calls = 0
+
+    class _Provider(_DynamicBatchLLMService):
+        async def complete_structured_task(
+            self, *, system_instruction: str, user_input: str, **kwargs: object
+        ) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()
+            elif calls == 2:
+                failed.set()
+                raise failure
+            return await super().complete_structured_task(
+                system_instruction=system_instruction, user_input=user_input
+            )
+
+    engine = ContentDiscoveryEngine(llm_service=_Provider())
+    contents = _split_retry_contents(8, prefix="CACHED")
+    async with asyncio.timeout(15):
+        task = asyncio.create_task(
+            engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+        )
+        await failed.wait()
+        release.set()
+        with pytest.raises(LLMProviderExecutionError) as error:
+            await task
+        assert error.value is failure
+        assert calls == 2
+        scores = await engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+    assert scores == [0.8] * 8
+    assert calls == 5  # One failed request, four successful pairs.
+
+
+async def test_evaluation_does_not_split_a_sibling_after_a_concurrent_rejection() -> None:
+    release = asyncio.Event()
+    calls = 0
+    failure = LLMProviderExecutionError("429 rate limit")
+
+    class _Provider:
+        async def complete_structured_task(self, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()
+            elif calls == 2:
+                release.set()
+                raise failure
+            return _SlowResponse("[]")
+
+    engine = ContentDiscoveryEngine(llm_service=_Provider())
+    contents = _split_retry_contents(8, prefix="SPLIT")
+    async with asyncio.timeout(15):
+        with pytest.raises(LLMProviderExecutionError) as error:
+            await engine.evaluate_content_batch(contents, _build_profile(), batch_size=4)
+    assert error.value is failure
+    assert calls == 2
+
+
+async def test_queued_evaluation_checks_the_failure_after_getting_a_provider_slot() -> None:
+    failure = LLMProviderExecutionError("429 rate limit")
+    calls = 0
+
+    class _Provider:
+        async def complete_structured_task(self, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0)  # The second worker is queued at the semaphore.
+            raise failure
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_Provider(),
+        concurrency=DiscoveryConcurrencyController(
+            bilibili_request_concurrency=1, llm_evaluation_concurrency=1
+        ),
+    )
+    with pytest.raises(LLMProviderExecutionError) as error:
+        await engine.evaluate_content_batch(
+            _split_retry_contents(6, prefix="WAIT"), _build_profile(), batch_size=2
+        )
+    assert error.value is failure
+    assert calls == 1
+
+
+async def test_caller_cancellation_releases_both_evaluators_before_retry() -> None:
+    started = asyncio.Event()
+    ready = asyncio.Event()
+    active = 0
+
+    class _Provider(_DynamicBatchLLMService):
+        async def complete_structured_task(
+            self, *, system_instruction: str, user_input: str, **kwargs: object
+        ) -> object:
+            nonlocal active
+            active += 1
+            try:
+                if active == 2:
+                    started.set()
+                await ready.wait()
+                return await super().complete_structured_task(
+                    system_instruction=system_instruction, user_input=user_input
+                )
+            finally:
+                await asyncio.sleep(0)
+                active -= 1
+
+    llm = _Provider()
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    contents = _split_retry_contents(6, prefix="RENEW")
+    async with asyncio.timeout(15):
+        task = asyncio.create_task(
+            engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert active == 0
+        ready.set()
+        scores = await engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+    assert scores == [0.8] * len(contents)
+    assert len(llm.user_inputs) == 3
 
 
 @pytest.mark.asyncio

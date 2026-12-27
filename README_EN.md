@@ -456,7 +456,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Cognition · shared profile + event rows → check citations → retry as needed  │
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Negative examples · check later likes per platform and item → evaluation     │
-│  Evaluation cancelled → requeue owned items and keep retry counters           │
+│  Evaluation cancelled → requeue. Provider error → reuse valid results         │
 │  Discovery + queue keep topics → match feedback with verified old queries     │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │

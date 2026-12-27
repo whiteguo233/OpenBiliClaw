@@ -314,24 +314,38 @@ class DiscoveryConcurrencyController:
     protection on deepseek.
     """
 
-    async def run_llm(self, awaitable: Awaitable[_T]) -> _T:
+    async def run_llm(
+        self, awaitable: Awaitable[_T], *, stop_requests: asyncio.Event | None = None
+    ) -> _T:
         """Run one LLM-facing awaitable within the evaluation limit.
 
         When ``chat_active`` is True (a user dialogue is in progress),
         discovery LLM calls yield until the dialogue finishes.  This
         prevents discovery from saturating the LLM API's RPM quota and
         starving interactive chat requests.
+
+        A batch failure can stop queued requests without interrupting a
+        model response that has already started.
         """
-        while self.chat_active:
-            await asyncio.sleep(0.5)
-        self._ensure_loop_bound()
-        assert self._llm_semaphore is not None
-        async with self._llm_semaphore:
-            result = await awaitable
-            # Throttle: space out discovery LLM calls to avoid RPM exhaustion
-            if self.llm_throttle_seconds > 0:
-                await asyncio.sleep(self.llm_throttle_seconds)
-            return result
+        started = False
+        try:
+            while self.chat_active:
+                if stop_requests is not None and stop_requests.is_set():
+                    raise asyncio.CancelledError
+                await asyncio.sleep(0.5)
+            self._ensure_loop_bound()
+            assert self._llm_semaphore is not None
+            async with self._llm_semaphore:
+                if stop_requests is not None and stop_requests.is_set():
+                    raise asyncio.CancelledError
+                started = True
+                result = await awaitable
+                if self.llm_throttle_seconds > 0:
+                    await asyncio.sleep(self.llm_throttle_seconds)
+                return result
+        finally:
+            if not started and inspect.iscoroutine(awaitable):
+                awaitable.close()
 
 
 class SupportsStructuredTask(Protocol):
@@ -2516,9 +2530,9 @@ class ContentDiscoveryEngine:
     ) -> list[float]:
         """Evaluate multiple content items with batched LLM calls.
 
-        Groups items into batches of ``batch_size`` and sends one LLM
-        call per batch instead of one per item.  Falls back to single
-        evaluation for items that fail in a batch.
+        Group items into batches, with bounded retries for missing scores.
+        A provider error stops new work while already dispatched scores
+        can still populate the normal cache. Cancellation stops all workers.
 
         The default text batch size is 45, with a hard cap of 90 and two
         worker slots by default. This keeps multimodal evaluation on its
@@ -2922,6 +2936,7 @@ class ContentDiscoveryEngine:
         # worker cap prevents one large eval job from creating unbounded
         # child tasks or occupying every global LLM slot.
         raw_model_scores: dict[int, float] = {}
+        stop_requests = asyncio.Event()
 
         async def _run_batch(
             batch_idx: int,
@@ -2940,6 +2955,7 @@ class ContentDiscoveryEngine:
                 normal_cache_enabled=normal_cache_enabled,
                 apply_batch_caps=False,
                 valid_score_indices=valid_batch_score_indices,
+                stop_requests=stop_requests,
             )
             for batch_local_index, (eval_content_index, raw_score) in enumerate(
                 zip(batch_indices, batch_scores, strict=True)
@@ -3012,16 +3028,34 @@ class ContentDiscoveryEngine:
         results: list[tuple[list[int], list[float]] | None] = [None] * len(batch_jobs)
         next_job_index = 0
         worker_count = min(eval_batch_concurrency, len(batch_jobs))
+        workers: list[asyncio.Task[None]] = []
+        failure: Exception | asyncio.CancelledError | None = None
 
         async def _worker() -> None:
-            nonlocal next_job_index
-            while next_job_index < len(batch_jobs):
+            nonlocal next_job_index, failure
+            while failure is None and next_job_index < len(batch_jobs):
                 job_index = next_job_index
                 next_job_index += 1
                 batch_idx, batch_indices = batch_jobs[job_index]
-                results[job_index] = await _run_batch(batch_idx, batch_indices)
+                try:
+                    results[job_index] = await _run_batch(batch_idx, batch_indices)
+                except (Exception, asyncio.CancelledError) as exc:
+                    # Retain scores already sent for evaluation, but never
+                    # start a sibling retry after a provider error.
+                    if failure is None:
+                        failure = exc
+                        stop_requests.set()
+                        if isinstance(exc, asyncio.CancelledError):
+                            for peer in workers:
+                                if peer is not asyncio.current_task() and not peer.cancelling():
+                                    peer.cancel()
+                    return
 
-        await asyncio.gather(*(_worker() for _ in range(worker_count)))
+        async with asyncio.TaskGroup() as group:
+            workers.extend(group.create_task(_worker()) for _ in range(worker_count))
+        if failure is not None:
+            # Callers distinguish provider errors from caller cancellation.
+            raise failure
 
         for result in results:
             if result is None:
@@ -3646,6 +3680,7 @@ class ContentDiscoveryEngine:
         evaluated_at: str = "",
         evaluation_bucket: str = "",
         normal_cache_enabled: bool = True,
+        stop_requests: asyncio.Event | None = None,
     ) -> list[float | None]:
         """Send one LLM call for a batch of items."""
         from openbiliclaw.llm.prompts import (
@@ -3818,6 +3853,8 @@ class ContentDiscoveryEngine:
         )
 
         assert self._llm_service is not None
+        if stop_requests is not None and stop_requests.is_set():
+            raise asyncio.CancelledError
         try:
             multimodal_call = getattr(
                 self._llm_service,
@@ -3854,7 +3891,7 @@ class ContentDiscoveryEngine:
                 kwargs.update(without_core_memory_kwargs(complete_structured))
                 llm_call = complete_structured(**kwargs)
             if self._concurrency is not None:
-                response = await self._concurrency.run_llm(llm_call)
+                response = await self._concurrency.run_llm(llm_call, stop_requests=stop_requests)
             else:
                 response = await llm_call
         except Exception:
@@ -3885,7 +3922,6 @@ class ContentDiscoveryEngine:
 
         results: list[float | None] = []
         temporal_repairs: list[tuple[int, DiscoveredContent, dict[str, object]]] = []
-        pending_cache: list[tuple[str, DiscoveredContent]] = []
         for i, content in enumerate(batch):
             if canonical_batch is not None:
                 local_id = canonical_batch.local_ids[i]
@@ -3923,16 +3959,23 @@ class ContentDiscoveryEngine:
             ) == "sponsored" and _needs_sponsored_temporal_repair(content, visible_item):
                 temporal_repairs.append((i, content, visible_item))
 
-            if i in cache_keys:
-                pending_cache.append((cache_keys[i], content))
             results.append(score)
 
-        if temporal_repairs:
+        # A queued correction can be cancelled while waiting for an LLM
+        # slot. Save verified siblings first and defer only the affected IDs.
+        pending_indices = {index for index, _, _ in temporal_repairs}
+        for index, cache_key in cache_keys.items():
+            if results[index] is not None and index not in pending_indices:
+                self._set_eval_cache_entry(cache_key, _eval_cache_entry_for_content(batch[index]))
+        if temporal_repairs and (stop_requests is None or not stop_requests.is_set()):
             await self._repair_sponsored_temporal_results(
-                temporal_repairs, evaluated_at=evaluated_at
+                temporal_repairs, evaluated_at=evaluated_at, stop_requests=stop_requests
             )
-        for cache_key, content in pending_cache:
-            self._set_eval_cache_entry(cache_key, _eval_cache_entry_for_content(content))
+            for index, content, _ in temporal_repairs:
+                if index in cache_keys:
+                    self._set_eval_cache_entry(
+                        cache_keys[index], _eval_cache_entry_for_content(content)
+                    )
         return results
 
     async def _repair_sponsored_temporal_results(
@@ -3940,6 +3983,7 @@ class ContentDiscoveryEngine:
         pending: list[tuple[int, DiscoveredContent, dict[str, object]]],
         *,
         evaluated_at: str,
+        stop_requests: asyncio.Event | None = None,
     ) -> None:
         """Try one narrow correction; never modify relevance or relax grounding."""
         from openbiliclaw.llm.prompts import build_temporal_repair_prompt
@@ -3977,7 +4021,7 @@ class ContentDiscoveryEngine:
         try:
             call = complete(**kwargs)
             response = (
-                await self._concurrency.run_llm(call)
+                await self._concurrency.run_llm(call, stop_requests=stop_requests)
                 if self._concurrency is not None
                 else await call
             )
@@ -4239,6 +4283,7 @@ class ContentDiscoveryEngine:
         max_split_depth: int = 3,
         max_extra_requests: int = 6,
         valid_score_indices: set[int] | None = None,
+        stop_requests: asyncio.Event | None = None,
     ) -> list[float]:
         """Bound retries for missing output and size-dependent free-model failures."""
         from openbiliclaw.llm.prompts import content_evaluation_clock
@@ -4268,6 +4313,8 @@ class ContentDiscoveryEngine:
             max_extra_requests=max_extra_requests,
         )
         for indices, depth in attempts:
+            if stop_requests is not None and stop_requests.is_set():
+                break
             subset = [batch[index] for index in indices]
             try:
                 subset_results = await self._evaluate_batch_once(
@@ -4278,6 +4325,7 @@ class ContentDiscoveryEngine:
                     evaluated_at=evaluated_at,
                     evaluation_bucket=evaluation_bucket,
                     normal_cache_enabled=normal_cache_enabled,
+                    stop_requests=stop_requests,
                 )
             except Exception as exc:
                 oversized = _is_sponsored_input_too_large(exc)

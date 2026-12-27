@@ -169,24 +169,24 @@
   },
   {
     "file": "src/openbiliclaw/discovery/strategies/explore.py",
+    "function": "_domain_match",
+    "call": "self.embedding_service.embed",
+    "family": "embedding_text",
+    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
+  },
+  {
+    "file": "src/openbiliclaw/discovery/strategies/explore.py",
+    "function": "_domain_match",
+    "call": "self.embedding_service.embed",
+    "family": "embedding_text",
+    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
+  },
+  {
+    "file": "src/openbiliclaw/discovery/strategies/explore.py",
     "function": "_generate_domains",
     "call": "complete_structured",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"
-  },
-  {
-    "file": "src/openbiliclaw/discovery/strategies/explore.py",
-    "function": "_looks_too_similar_async",
-    "call": "self.embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/discovery/strategies/explore.py",
-    "function": "_looks_too_similar_async",
-    "call": "self.embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {
     "file": "src/openbiliclaw/discovery/strategies/search.py",
@@ -197,14 +197,14 @@
   },
   {
     "file": "src/openbiliclaw/discovery/strategies/tiktok.py",
-    "function": "_generate_keywords",
+    "function": "_automatic_tags",
     "call": "complete_structured",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"
   },
   {
     "file": "src/openbiliclaw/discovery/strategies/tiktok.py",
-    "function": "_generate_tags",
+    "function": "_generate_keywords",
     "call": "complete_structured",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"
