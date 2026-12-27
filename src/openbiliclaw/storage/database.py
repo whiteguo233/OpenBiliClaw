@@ -13144,6 +13144,8 @@ class Database:
         acted upon (liked / disliked / dismissed / commented) are
         omitted. Show newest batches first while preserving the order
         within each ranked serve. Unmarked history stays newest-first.
+        Only actionable rows include the internal ``source_strategy``
+        so the API can recheck the current admission policy.
 
         ``franchise_key`` (v0.3.18) is exposed so /api/recommendations
         can apply a final per-IP cap before returning to the client —
@@ -13162,6 +13164,7 @@ class Database:
         # them with OR can make SQLite sort both feedback-index scans before
         # returning a single row, even though a newest-first index exists.
         processed_clause = "AND COALESCE(r.feedback_type, '') = ''" if exclude_processed else ""
+        strategy_column = "COALESCE(c.source, '') AS source_strategy," if exclude_processed else ""
         # The batch anchor remains valid when its first row is filtered out.
         # Do not infer batches from timestamps: unrelated writes can tie.
         order_by = (
@@ -13181,6 +13184,7 @@ class Database:
                 r.id,
                 r.bvid,
                 COALESCE(NULLIF(r.item_key, ''), c.item_key, '') AS item_key,
+                {strategy_column}
                 r.expression,
                 r.topic,
                 r.confidence,

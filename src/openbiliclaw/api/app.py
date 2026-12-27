@@ -223,6 +223,7 @@ from openbiliclaw.api.models import (
     validate_saved_item_key,
 )
 from openbiliclaw.diagnostics_alerts import get_diagnostics_alert_buffer
+from openbiliclaw.discovery.admission import effective_admission_threshold
 from openbiliclaw.discovery.temporal import (
     evaluate_temporal_eligibility,
     is_complete_temporal_evidence_marker,
@@ -10703,17 +10704,10 @@ def create_app(
     ) -> tuple[RecommendationListResponse, float]:
         nonlocal first_page_topup_attempted_at
 
-        def _admission_min_score() -> float:
+        def _filter_low_confidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             runtime_config = getattr(ctx, "config", None) or config
             discovery_config = getattr(runtime_config, "discovery", None)
-            try:
-                threshold = float(getattr(discovery_config, "admission_min_score", 0.60) or 0.60)
-            except (TypeError, ValueError):
-                return 0.60
-            return threshold if 0.0 < threshold <= 1.0 else 0.60
-
-        def _filter_low_confidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            threshold = _admission_min_score()
+            floor = getattr(discovery_config, "admission_min_score", None)
             filtered: list[dict[str, Any]] = []
             for row in rows:
                 if "confidence" not in row:
@@ -10723,7 +10717,7 @@ def create_app(
                     confidence = float(row.get("confidence") or 0.0)
                 except (TypeError, ValueError):
                     confidence = 0.0
-                if confidence >= threshold:
+                if confidence >= effective_admission_threshold(row.get("source_strategy"), floor):
                     filtered.append(row)
             return filtered
 

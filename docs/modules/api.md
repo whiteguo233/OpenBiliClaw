@@ -621,9 +621,11 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 
 ### 推荐输出与 dislike 的即时一致性
 
+经典首页和预览按最新配置复核分数。存储层提供的 `source_strategy` 只有规范化后恰为 `explore` 才使用探索门槛，缺失或近似名称使用普通门槛。接口不返回该内部字段。见[边界验证](../testing/2026-12-28-recommendation-quality.md#探索准入)。
+
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
-| `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
+| `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。与首页使用同一策略门槛，先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
 | `GET /api/recommendations` | ✅ | 读取未处理历史，库存允许时为不足十张的首页补充新批次。经典模式新批在前，同批保留引擎排序，预览共用该顺序。1 秒快照仅在 TTL 与避雷摘要均有效时复用。加载期间避雷项变化会重读，在系列上限之前过滤。 |
 | `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
 | `GET /api/notifications/pending` | ✅ | 单条候选在返回前按最新 dislike 复核；模糊命中时不使用多卡窗口的“全灭恢复”保护。 |

@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
+from openbiliclaw.config import Config
 from openbiliclaw.recommendation.curator import PoolCurator
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import SoulProfile
@@ -36,6 +37,50 @@ def _stock(db: Database, prefix: str) -> None:
             relevance_score=0.96 - 0.04 * i,
             source="search",
         )
+
+
+@pytest.mark.parametrize(("stored_floor", "floor"), [(0.60, 0.60), (0.72, 0.72), (0.60, 0.72)])
+def test_home_and_preview_follow_the_exact_exploration_floor(
+    tmp_path: Path, stored_floor: float, floor: float
+) -> None:
+    with closing(Database(tmp_path / "admission.db")) as db:
+        db.initialize()
+        db.set_admission_min_score(stored_floor)
+        cases = [
+            ("allow", "explore", 0.58),
+            ("lower", "explore", 0.5799),
+            ("normalized", "  EXPLORE  ", 0.59),
+            ("prefix", "explore-backfill", floor - 0.001),
+            ("regular", "search", floor),
+            ("under", "search", floor - 0.001),
+        ]
+        for name, source, score in cases:
+            db.cache_content(
+                name, title=name, relevance_score=0.95, source=source, pool_status="shown"
+            )
+            db.insert_recommendation(name, confidence=score)
+        expected = ["regular", "normalized", "allow"]
+        stored = db.get_recommendations(exclude_processed=True)
+        # A config refresh can make the API's check stricter than this read.
+        db_expected = (
+            expected
+            if floor == stored_floor
+            else ["under", "regular", "prefix", "normalized", "allow"]
+        )
+        assert [row["bvid"] for row in stored] == db_expected
+        assert all("source_strategy" not in row for row in db.get_recommendations())
+
+        app = create_app(database=db, soul_engine=_Soul())
+        cfg = Config()
+        cfg.discovery.admission_min_score = floor
+        app.state.runtime_context.config = cfg
+        with closing(TestClient(app)) as client:
+            for endpoint in ("/api/recommendations/preview", "/api/recommendations"):
+                response = client.get(endpoint)
+                assert response.status_code == 200
+                cards = response.json()["items"]
+                assert [card["bvid"] for card in cards] == expected
+                assert all("source_strategy" not in card for card in cards)
 
 
 def test_home_bootstrap_preserves_curator_and_diversity_order(tmp_path: Path) -> None:
