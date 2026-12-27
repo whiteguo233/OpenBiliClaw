@@ -461,6 +461,23 @@ def test_search_recovers_strict_terms_after_empty_echo_before_capping() -> None:
     assert parse_search_queries(content, limit=2) == ["Fuji X", "街拍"]
 
 
+def test_search_format_placeholders_do_not_hide_a_later_answer_or_signal_decline() -> None:
+    content = '{"queries":["...","……"]}\n{"queries":["．．．",".NET","C++","有声书…续"]}'
+    assert parse_search_queries(content, limit=3) == [".NET", "C++", "有声书…续"]
+    assert parse_platform_search_terms({"tags": ["..."]}, key="tags") is None
+    words, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        '{"x":["…"],"youtube":[],"bilibili":["...","手工书"],'
+        '"explore_domains":[{"domain":"装帧","queries":["……","线装书"]}]}',
+        ["x", "youtube", "bilibili"],
+        per_platform_cap=1,
+        max_explore_domains=1,
+        queries_per_domain=1,
+    )
+    assert words == {"x": [], "youtube": [], "bilibili": ["手工书"]}
+    assert present == {"youtube", "bilibili"}
+    assert [d["queries"] for d in domains] == [["线装书"]]
+
+
 def test_platform_terms_allow_only_the_requested_group_and_complete_strings() -> None:
     wrapped = '{"data":{"keywords":[null, "A  B", "a b", "街拍", "半'
     assert parse_platform_search_terms(wrapped, key="keywords") == ["A  B", "街拍"]

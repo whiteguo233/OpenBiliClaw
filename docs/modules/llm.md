@@ -185,6 +185,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账和角色证据逐条分行。 |
 | 洞察输入与回答格式 | ✅ | 只给字段结构和空结果，移除可以直接照抄的判断和证据。 `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
 | 多平台取词输入回放 | 已实现 | `--platform-queries` 以同一组 60 个虚构兴趣，测试独立生成 1 个和 4 个词的输入长度、画像摘要和最终搜索词。 |
+| 检索词格式占位 | 已实现 | 搜索、独立取词和合并取词共用同一检查，分配名额前跳过仅含省略号的词条。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
@@ -317,6 +318,8 @@ Full conversation history remains client-side.
 B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 读取各自的 `queries` 和 `domains`。只在对象的指定字段内恢复完整项，忽略前置的空白示例，拒绝顶层的计划数组。
 
 `prompts.distinct_search_terms(value, limit, *, exclude=(), forbidden=())` 只接收含文本词条的数组，剔除已占用的词和指定的禁用片段后再计数。合并规划中的 `explore_domains` 在同一回复的探索方向间去重，保留原始拼写和方向归属。常规搜索词仍按平台独立处理。
+
+单独的 `…`、重复省略号，以及至少三个连续的半角或全角句点视为格式占位符。保留 `.NET`、`C++`、`有声书…续` 等含标点的搜索词。仅有占位符的回答不视为显式 `[]`，合并取词仍能识别模型主动放弃的平台。
 
 `embedding.PreparedEmbedding(values)` 在内存中保留分量副本，一次计算二范数。
 `PreparedEmbedding.coordinates` 返回构造时的不可变分量元组。完全相等只描述模型输出，不表示两个词必然同义。

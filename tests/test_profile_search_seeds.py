@@ -87,6 +87,12 @@ async def test_invalid_terms_never_consume_a_search_slot(kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", _SOURCES)
+async def test_model_format_ellipses_do_not_replace_real_searches(kind: str) -> None:
+    array = '[" ... ","…","……","版画","景泰蓝"]}'
+    assert await _search_terms(kind, array) == ["版画", "景泰蓝"]
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
 async def test_incomplete_search_answer_keeps_only_finished_terms(kind: str) -> None:
     assert await _search_terms(kind, '["版画", "景泰蓝", "没有结束') == ["版画", "景泰蓝"]
     assert await _search_terms(kind, '"不能拆成单字"}') == ["摄影"]

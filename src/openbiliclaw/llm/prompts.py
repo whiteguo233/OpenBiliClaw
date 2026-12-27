@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1407,6 +1408,10 @@ def distinct_search_terms(
     terms: list[str] = []
     for item in value:
         if not isinstance(item, str) or not (term := item.strip()):
+            continue
+        # A model may echo the array's ellipsis placeholder. Only ignore
+        # standalone ellipses, keeping punctuation within real search terms.
+        if re.fullmatch(r"\.{3,}|…+|．{3,}", term):
             continue
         key = " ".join(term.split()).casefold()
         if key in seen or any(marker in key for marker in forbidden):
