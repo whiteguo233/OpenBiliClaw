@@ -110,6 +110,104 @@ async def test_free_self_description_excludes_assistant_and_unconfirmed_claims(
     assert profile.life_stage == "老师"
 
 
+@pytest.mark.parametrize("authored", [False, True])
+async def test_title_only_preference_sources_cannot_turn_rejections_into_interests(
+    monkeypatch: pytest.MonkeyPatch, authored: bool
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    requests = []
+
+    class Service:
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            requests.append(json.loads(kwargs["user_input"]))
+            return LLMResponse(
+                provider="sponsored",
+                content=json.dumps(
+                    {
+                        "personality_portrait": (
+                            "从这些内容选择看，你似乎想了解分步骤的摄影方法，"
+                            "也会留意适用场景和具体操作的示例。"
+                        ),
+                        "information_preferences": [
+                            {"kind": "steps", "source_index": 0},
+                            {"kind": "story", "evidence": "不喜欢的内容"},
+                            {"kind": "concise", "source_index": 2},
+                        ],
+                    }
+                ),
+            )
+
+    history = [
+        {"type": "dislike", "title": "不喜欢的内容"},
+        {
+            "event_type": "feedback",
+            "title": "明确点踩",
+            "metadata": json.dumps({"feedback_type": "dislike"}),
+        },
+        {"event_type": "feedback", "title": "踩", "metadata": {"reaction": "thumbs_down"}},
+        {"event_type": "feedback", "title": "收起", "metadata": {"feedback_type": "dismiss"}},
+        {"event_type": "feedback", "title": "撤回", "metadata": {"feedback_type": "retraction"}},
+        {"event_type": "like", "title": "已撤赞", "metadata": {"retracted": True}},
+        {"event_type": "view", "title": "代看", "metadata": {"discounted_by_confusion": True}},
+        {"event_type": "click", "title": "划走", "inferred_satisfaction": "negative"},
+        {"event_type": "feedback", "title": "对比教程", "metadata": {"feedback_type": "like"}},
+        {"title": "普通历史"},
+    ]
+    profile = await ProfileBuilder(Service()).build(
+        history=history,
+        preference={},
+        awareness_notes=[],
+        active_insights=[{"hypothesis": "我喜欢示意图", "user_verdict": "confirmed"}]
+        if authored
+        else [],
+    )
+    assert len(requests) == 1
+    assert requests[0]["sources"] == [
+        {"index": 0, "title": "对比教程"},
+        {"index": 1, "title": "普通历史"},
+    ]
+    assert requests[0].get("user_confirmed", []) == (["我喜欢示意图"] if authored else [])
+    assert profile.cognitive_style == ["按步骤展开的内容"]
+
+
+async def test_grounding_retry_uses_only_the_visible_filtered_title_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    calls = []
+
+    class Service:
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            calls.append(json.loads(kwargs["user_input"])["sources"])
+            return LLMResponse(
+                provider="sponsored",
+                content=json.dumps(
+                    {
+                        "personality_portrait": (
+                            "从这些内容选择看，你似乎更喜欢把复杂技巧拆开，"
+                            "并且在实例中一步一步地了解操作过程。"
+                        ),
+                        "information_preferences": [
+                            {"kind": "steps", "source_index": 11 if len(calls) == 2 else 98},
+                            {"kind": "story", "evidence": "已点踩"},
+                            {"kind": "concise", "source_index": 12 if len(calls) == 2 else 97},
+                        ],
+                    }
+                ),
+            )
+
+    profile = await ProfileBuilder(Service()).build(
+        history=[{"event_type": "dislike", "title": "已点踩"}] * 110
+        + [{"event_type": "favorite", "title": f"教程{i}"} for i in range(15)],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    visible = [{"index": i, "title": f"教程{i}"} for i in range(15)]
+    assert calls == [visible, visible[:12]]
+    assert profile.cognitive_style == ["按步骤展开的内容"]
+
+
 def test_recent_history_uses_newest_source_dates_not_first_rows() -> None:
     rows = [
         {"title": "旧课程", "view_at": 1_700_000_000},

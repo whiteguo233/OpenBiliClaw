@@ -22,6 +22,7 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
+from openbiliclaw.sources.event_format import classify_event_satisfaction
 
 from .event_filters import eligible_for_profile_history
 from .event_provenance import (
@@ -235,6 +236,27 @@ def _history_timestamp(item: dict[str, Any]) -> float:
     return 0.0
 
 
+def _eligible_for_title_grounding(item: dict[str, Any]) -> bool:
+    """Exclude actions whose meaning would be lost in a bare list of titles."""
+    kind = event_type_of(item)
+    if kind in {"dislike", "dismiss", "retraction"}:
+        return False
+    metadata = event_metadata(item)
+    if metadata.get("retracted") or metadata.get("discounted_by_confusion"):
+        return False
+    if item.get("inferred_satisfaction") == "negative":
+        return False
+    if kind in {"feedback", "click"}:
+        category, _ = classify_event_satisfaction(
+            {**item, "event_type": kind, "metadata": metadata}
+        )
+        if kind == "feedback":
+            # A dismissal, comment or withdrawal is not an endorsement.
+            return category == "positive"
+        return category != "negative"
+    return True
+
+
 def _history_weight(item: dict[str, Any]) -> float:
     """How representative this row is of the user, not how recent it is."""
     item = normalize_ledger_view(item)
@@ -353,17 +375,24 @@ class ProfileBuilder:
         awareness_notes: list[dict[str, Any]],
         active_insights: list[dict[str, Any]],
     ) -> SoulProfile:
+        from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
+
+        source_grounding = uses_sponsored_route(self.registry, "soul.profile_build")
+        if source_grounding:
+            # Only this route reduces content actions to index + title.
+            # Filter before sampling and use the same list for validation
+            # and compact retry, so source_index always means the same thing.
+            history = [row for row in history if _eligible_for_title_grounding(row)]
         history_summary = self._summarize_history(history)
         try:
             return await self._build_from_summary(
                 history_summary=history_summary,
+                source_grounding=source_grounding,
                 preference=preference,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
             )
         except SoulProfileBuildError as exc:
-            from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
-
             # Less history can repair a size or response-format problem,
             # never an unavailable route, credentials or quota. Only look at
             # provider causes, not arbitrary words in model output.
@@ -387,10 +416,10 @@ class ProfileBuilder:
                     history_summary,
                     original_count=len(history),
                     preserve_sources=(
-                        isinstance(exc, _MissingInformationPreferencesError)
-                        or uses_sponsored_route(self.registry, "soul.profile_build")
+                        isinstance(exc, _MissingInformationPreferencesError) or source_grounding
                     ),
                 ),
+                source_grounding=source_grounding,
                 preference=preference,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
@@ -400,12 +429,11 @@ class ProfileBuilder:
         self,
         *,
         history_summary: dict[str, object],
+        source_grounding: bool,
         preference: dict[str, Any],
         awareness_notes: list[dict[str, Any]],
         active_insights: list[dict[str, Any]],
     ) -> SoulProfile:
-        from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
-
         # User confirmation is evidence; model confidence or auto-validation
         # alone is not. Preserve this distinction on history-free rebuilds.
         confirmed = [
@@ -417,7 +445,6 @@ class ProfileBuilder:
         ]
         history_summary = {**history_summary, "confirmed_self_descriptions": confirmed}
         personal_evidence = bool(history_summary.get("authored_expressions") or confirmed)
-        source_grounding = uses_sponsored_route(self.registry, "soul.profile_build")
         passive_grounding = source_grounding and not personal_evidence
         raw_mix = preference.get("source_platform_mix") if isinstance(preference, dict) else None
         source_mix = raw_mix if isinstance(raw_mix, dict) and raw_mix else None
