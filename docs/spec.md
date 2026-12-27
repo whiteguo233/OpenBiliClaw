@@ -810,6 +810,7 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ API CandidateEvalCoordinator: available + eligible copy-pending + evaluated -> 3×30 -> serial admit │ │
 │  │ 服务失败 → 停发同轮请求 → 回收在途有效评分并报错       │  │
 │  │ 主动取消 → 核对租约 → 按原顺序归队，保留复审退避       │  │
+│  │ 直接发现 → 同轮复用有效标签向量 → 初筛与候选补货       │  │
 │  │ 发现与入队保留已分类来源词 → 结合核实的旧词匹配反馈   │  │
 │  │ evaluator: time-neutral relevance + atomic grounded temporal evidence -> tri-state eligibility │ │
 │  │ temporal policy: 1/14/60d review clock; versioned 120d TTL; deadline/terminal evidence expires; gaps fail-neutral │ │

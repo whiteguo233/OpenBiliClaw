@@ -116,7 +116,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Mapping, Sequence
 
     from openbiliclaw.discovery.jev_evaluator import JevContentEvaluator
-    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
     from openbiliclaw.soul.profile import SoulProfile
     from openbiliclaw.soul.profile_views import ContentInterest
     from openbiliclaw.storage.database import Database
@@ -1995,8 +1995,9 @@ class ContentDiscoveryEngine:
         )
         # Normalize topic_group using embeddings before dedup
         merged_primary = self._merge_and_rank(primary_results)
-        await self._normalize_topic_groups(merged_primary)
-        await self._normalize_topic_keys(merged_primary)
+        topic_vectors: dict[str, PreparedEmbedding] = {}
+        await self._normalize_topic_groups(merged_primary, topic_vectors)
+        await self._normalize_topic_keys(merged_primary, topic_vectors)
         merged_primary = self._apply_pool_snapshot_rerank(merged_primary, pool_snapshot)
         final_results = self._compress_topic_repeats(
             merged_primary,
@@ -2013,8 +2014,8 @@ class ContentDiscoveryEngine:
                 pool_snapshot=pool_snapshot,
             )
             all_results = self._merge_and_rank([*final_results, *backfill_results])
-            await self._normalize_topic_groups(all_results)
-            await self._normalize_topic_keys(all_results)
+            await self._normalize_topic_groups(all_results, topic_vectors)
+            await self._normalize_topic_keys(all_results, topic_vectors)
             all_results = self._apply_pool_snapshot_rerank(all_results, pool_snapshot)
             final_results = self._compress_topic_repeats(
                 all_results,
@@ -2084,9 +2085,28 @@ class ContentDiscoveryEngine:
             if item_threshold is not None:
                 item.score_threshold = item_threshold
 
+    async def _topic_vector(
+        self, label: str, vectors: dict[str, PreparedEmbedding]
+    ) -> PreparedEmbedding | None:
+        """Share usable vectors only within this discovery and its backfill."""
+        from openbiliclaw.llm.embedding import PreparedEmbedding
+
+        if label in vectors:
+            return vectors[label]
+        if self._embedding_service is None:
+            return None
+        values = await self._embedding_service.embed(label)
+        if values:
+            vector = PreparedEmbedding(values)
+            if vector.usable:
+                vectors[label] = vector
+                return vector
+        return None
+
     async def _normalize_topic_groups(
         self,
         results: list[DiscoveredContent],
+        vectors: dict[str, PreparedEmbedding] | None = None,
     ) -> None:
         """Prefer exact labels, then use embeddings only for unresolved groups.
 
@@ -2112,15 +2132,16 @@ class ContentDiscoveryEngine:
         ):
             return
 
-        from openbiliclaw.llm.embedding import cosine_similarity
+        if vectors is None:
+            vectors = {}
 
         # Build cluster centroids from items that already have a topic_group
-        clusters: dict[str, list[float]] = {}
+        clusters: dict[str, PreparedEmbedding] = {}
         for item in results:
             group = (item.topic_group or "").strip().lower()
             if not group or group in clusters:
                 continue
-            vec = await self._embedding_service.embed(group)
+            vec = await self._topic_vector(group, vectors)
             if vec:
                 clusters[group] = vec
 
@@ -2136,14 +2157,14 @@ class ContentDiscoveryEngine:
             topic = (item.topic_key or "").strip().lower()
             if not topic:
                 continue
-            vec = await self._embedding_service.embed(topic)
+            vec = await self._topic_vector(topic, vectors)
             if not vec:
                 continue
 
             best_label: str | None = None
             best_sim = 0.0
             for label, centroid in clusters.items():
-                sim = cosine_similarity(vec, centroid)
+                sim = vec.similarity(centroid)
                 if sim > best_sim:
                     best_sim = sim
                     best_label = label
@@ -2160,6 +2181,7 @@ class ContentDiscoveryEngine:
     async def _normalize_topic_keys(
         self,
         results: list[DiscoveredContent],
+        vectors: dict[str, PreparedEmbedding],
     ) -> None:
         """Cluster fallback keys only where no topic group drives selection.
 
@@ -2173,8 +2195,6 @@ class ContentDiscoveryEngine:
         """
         if self._embedding_service is None or not results:
             return
-
-        from openbiliclaw.llm.embedding import cosine_similarity
 
         ungrouped = [item for item in results if not (item.topic_group or "").strip()]
         if len(ungrouped) < 2:
@@ -2193,9 +2213,9 @@ class ContentDiscoveryEngine:
             return
 
         # Embed all unique keys
-        key_vectors: dict[str, list[float]] = {}
+        key_vectors: dict[str, PreparedEmbedding] = {}
         for key in unique_keys:
-            vec = await self._embedding_service.embed(key)
+            vec = await self._topic_vector(key, vectors)
             if vec:
                 key_vectors[key] = vec
 
@@ -2213,7 +2233,7 @@ class ContentDiscoveryEngine:
                 centroid = key_vectors.get(canonical)
                 if centroid is None:
                     continue
-                sim = cosine_similarity(vec, centroid)
+                sim = vec.similarity(centroid)
                 if sim > best_sim:
                     best_sim = sim
                     best_cluster_idx = idx

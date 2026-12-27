@@ -3356,6 +3356,64 @@ async def test_direct_discovery_keeps_classified_source_topics_without_embedding
 
 
 @pytest.mark.asyncio
+async def test_direct_discovery_reuses_topic_vectors_until_backfill_finishes() -> None:
+    embeddings = _CountingEmbeddingService(
+        {"木工": [1, 0, 0], "天文": [0, 1, 0], "陶艺": [0, 0, 1]}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(
+            bvid=f"BVbucket{i}",
+            title=f"作品 {i}",
+            topic_key=key,
+            topic_group=group,
+            source_strategy="search",
+            relevance_score=0.96 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate(
+            [("榫卯", "木工"), ("天文", ""), (" 天文 ", ""), ("陶艺", "")]
+        )
+    ]
+    engine.register_strategy(_BackfillAwareStrategy("search", items[:3], backfill_result=items[3:]))
+
+    for _ in range(2):
+        embeddings.calls.clear()
+        results = await engine.discover(_build_profile(), limit=4, fully_parallel=True)
+        assert {r.bvid for r in results} == {r.bvid for r in items}
+        assert sorted(embeddings.calls) == ["天文", "木工", "陶艺"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unusable", [[], [0.0, 0.0], [float("nan"), 1.0]])
+async def test_topic_vector_miss_can_recover_in_backfill(unusable: list[float]) -> None:
+    class RecoveringVectors(_CountingEmbeddingService):
+        async def embed(self, text: str) -> list[float]:
+            if text == "天文入门" and text not in self.calls:
+                self.calls.append(text)
+                return unusable
+            return await super().embed(text)
+
+    embeddings = RecoveringVectors({"天文": [1, 0], "天文入门": [1, 0.05]})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(
+            bvid=f"BVretry{i}",
+            title=key,
+            topic_key=key,
+            topic_group=group,
+            source_strategy="search",
+            relevance_score=0.96 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate([("星图", "天文"), ("天文入门", ""), ("星轨", "天文")])
+    ]
+    engine.register_strategy(_BackfillAwareStrategy("search", items[:2], backfill_result=items[2:]))
+    results = await engine.discover(_build_profile(), limit=3, fully_parallel=True)
+    assert embeddings.calls == ["天文", "天文入门", "天文入门"]
+    assert len(results) == 3
+    assert all(item.topic_group == "天文" for item in results)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_embeddings", [True, False])
 async def test_direct_discovery_matches_exact_group_before_a_tied_vector(
     with_embeddings: bool,

@@ -92,27 +92,6 @@
   },
   {
     "file": "src/openbiliclaw/discovery/engine.py",
-    "function": "_normalize_topic_groups",
-    "call": "self._embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/discovery/engine.py",
-    "function": "_normalize_topic_groups",
-    "call": "self._embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/discovery/engine.py",
-    "function": "_normalize_topic_keys",
-    "call": "self._embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/discovery/engine.py",
     "function": "_recall_candidate_interests",
     "call": "embedding_service.embed",
     "family": "embedding_text",
@@ -124,6 +103,13 @@
     "call": "complete",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"
+  },
+  {
+    "file": "src/openbiliclaw/discovery/engine.py",
+    "function": "_topic_vector",
+    "call": "self._embedding_service.embed",
+    "family": "embedding_text",
+    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {
     "file": "src/openbiliclaw/discovery/engine.py",
