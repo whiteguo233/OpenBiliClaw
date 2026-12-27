@@ -7,7 +7,6 @@ dispatcher can search xhs in a way that matches how real users browse.
 
 from __future__ import annotations
 
-import json
 import logging
 from typing import TYPE_CHECKING, cast
 
@@ -21,18 +20,11 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_SYSTEM_PROMPT = """你是小红书内容策略师。给你一个用户的兴趣画像（B 站等平台归纳的），\
-请把它改写成 N 个"小红书风格"的搜索关键词。
-
-小红书风格的关键词特征：
-- 生活化、具象、带场景（而不是宽泛的学科/品类词）
-- 偏长尾、偏体验分享（"教程/攻略/vlog/踩坑/真实体验"等尾词常见）
-- 口语化，2~8 个字为主，必要时可稍长
-- 避免只给单字类目词（"科技"、"游戏"），要加限定
-- 避免和 bilibili 完全相同的写法
-
-只返回 JSON，不要任何解释文字。格式：
-{"keywords": ["...", "..."]}"""
+_SYSTEM_PROMPT = """\
+请根据 user 消息的 <profile_summary> 生成指定数量的小红书搜索词。
+优先从不同兴趣中各选一个具体对象，结合生活场景、操作方法或真实体验来写。口语化，以 2–8 个字为主，\
+避开 disliked_topics、宽泛分类和照搬的 B 站标题。
+只返回 JSON 对象，唯一字段 "keywords" 为不重复的字符串数组。"""
 
 
 def _build_user_prompt(profile: SoulProfile | OnionProfile, count: int) -> str:
@@ -43,13 +35,14 @@ def _build_user_prompt(profile: SoulProfile | OnionProfile, count: int) -> str:
     from openbiliclaw.discovery.strategies._utils import (
         build_query_generation_profile_summary,
     )
+    from openbiliclaw.llm.prompts import render_platform_query_json
 
     # The helper is annotated for SoulProfile but supports OnionProfile too
     # (back-compat properties); the producer hands us either.
     summary = build_query_generation_profile_summary(cast("SoulProfile", profile))
     return (
         "<profile_summary>\n"
-        + json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+        + render_platform_query_json(summary)
         + "\n</profile_summary>\n\n"
         + "请基于上面画像里的兴趣（interests / interest_domains），避开 disliked_topics，"
         + f"输出 {count} 个小红书风格关键词。"

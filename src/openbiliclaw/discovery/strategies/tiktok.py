@@ -37,7 +37,6 @@ normalizes both.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -50,7 +49,11 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
-from openbiliclaw.llm.prompts import distinct_search_terms, parse_platform_search_terms
+from openbiliclaw.llm.prompts import (
+    distinct_search_terms,
+    parse_platform_search_terms,
+    render_platform_query_json,
+)
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.interest_matching import interest_mentions
 from openbiliclaw.soul.profile_views import (
@@ -91,32 +94,15 @@ class SupportsTiktokDiscovery(Protocol):
 
 
 _TAGS_SYSTEM_PROMPT = """\
-你要为 TikTok 内容发现生成一组适合 TikTok 话题标签（hashtag）的词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. tag 是不带 # 的话题标签词，优先英文单词或短组合（不带空格），
-   例如 "satisfying"、"booktok"、"historyfacts"；中文话题可用中文标签词。
-3. 覆盖不同兴趣，最多 max_tags 个，见 user 消息。
-4. 避免与已有很多内容的领域过度集中。
-
-输出格式：
-{"tags": ["booktok", "historyfacts", ...]}
-"""
+根据 user 消息里 profile.interests 各项的 name 生成 TikTok 话题标签。\
+每个标签取一个不同的具体兴趣，避开 disliked_topics，不采用 category。最多 max_tags 个，英文优先，\
+中文话题可用中文。不要 # 和空格。
+只返回 JSON 格式 {"tags":["..."]}。数组中按需填写不同的标签。"""
 
 _SEARCH_SYSTEM_PROMPT = """\
-你要为 TikTok 内容发现生成一组搜索关键词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. keyword 是直接用于 TikTok 搜索框的词或短语，可以带空格，
-   例如 "machine learning"、"cooking tips"；中文关键词可用中文。
-3. 数量 4 到 8 个，覆盖用户画像中不同兴趣领域。
-4. 避免与已有很多内容的领域过度集中。
-
-输出格式：
-{"keywords": ["machine learning", "cooking tips", ...]}
-"""
+从 user 消息的 profile.interests 里挑出不同的 name，各写成可在 TikTok 搜索的具体短语，\
+优先选不同兴趣。保留 name 中的具体对象，避开 disliked_topics。用英文或中文，可带空格。
+只返回 JSON 格式 {"keywords":["..."]}。数组中最多填写 max_keywords 个搜索词。"""
 
 
 def _specific_interest_terms(
@@ -313,12 +299,7 @@ class TiktokTagStrategy(DiscoveryStrategy):
         profile_summary = build_query_generation_profile_summary(profile)
         if not has_query_generation_context(profile_summary):
             return baseline
-        user_input = json.dumps(
-            {"profile": profile_summary, "max_tags": remaining},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
+        user_input = render_platform_query_json({"profile": profile_summary, "max_tags": remaining})
         tags = baseline
         try:
             complete_structured = self.llm_service.complete_structured_task
@@ -645,11 +626,8 @@ class TiktokSearchStrategy(DiscoveryStrategy):
         profile_summary = build_query_generation_profile_summary(profile)
         if not has_query_generation_context(profile_summary):
             return []
-        user_input = json.dumps(
-            {"profile": profile_summary, "max_keywords": self.keywords_per_run},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
+        user_input = render_platform_query_json(
+            {"profile": profile_summary, "max_keywords": self.keywords_per_run}
         )
         try:
             complete_structured = self.llm_service.complete_structured_task

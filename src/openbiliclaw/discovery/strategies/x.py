@@ -29,7 +29,6 @@ client is injected by the runtime on the enabled path.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 from dataclasses import dataclass, field
@@ -37,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.discovery.x_normalize import normalize_tweet
-from openbiliclaw.llm.prompts import parse_platform_search_terms
+from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import ranked_query_interest_names
 
@@ -84,18 +83,10 @@ class SupportsStructuredTask(Protocol):
 # system prompt (prompt-cache convention) with all per-call data in the user
 # message.
 _KEYWORDS_SYSTEM_PROMPT = """\
-你要为 X(Twitter)内容发现生成一组适合 X 搜索的关键词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. query 是 1-4 个词的短语，适合直接在 X 搜索框输入。
-3. 优先英文(X 上英文内容更多),技术/小众话题尤其如此;华语圈话题可用中文。
-4. 数量 3 到 6 个,覆盖用户画像中不同兴趣领域。
-5. 避免过于宽泛的单词,带上限定词。
-
-输出格式：
-{"keywords": ["rust async runtime", "machine learning papers", ...]}
-"""
+从 user 消息 <profile_summary> 的 interests 里选出几个不同的 name，\
+各写成 1–4 个词的 X (Twitter) 搜索短语，数量见 user 消息。优先用英文表达，华语话题可用中文。\
+保留每项兴趣的具体对象和限定词，避开 disliked_topics。
+只返回 JSON 格式 {"keywords":["..."]}。数组中按需填写不同的搜索词。"""
 
 
 def _dedupe_keywords(keywords: list[str]) -> list[str]:
@@ -253,10 +244,9 @@ def _build_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
     summary = build_query_generation_profile_summary(profile)
     return (
         "<profile_summary>\n"
-        + json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+        + render_platform_query_json(summary)
         + "\n</profile_summary>\n\n"
-        + "请基于上面画像里的兴趣（interests / interest_domains），结合 disliked_topics 避雷，"
-        + f"输出 {count} 个适合 X 搜索的关键词。"
+        + f"输出 {count} 个 X 搜索词。"
     )
 
 

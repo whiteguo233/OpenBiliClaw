@@ -32,7 +32,17 @@ _ORIGINAL_INPUT_BYTES = {
 @pytest.mark.asyncio
 async def test_platform_query_replay_measures_the_searches_issued_from_each_profile() -> None:
     report = await run_platform_query_benchmark(count_tokens=len)
-    cases = ("xhs", "x", "douyin", "youtube", "tiktok", "tiktok_tag")
+    # UTF-8 byte counts for the same fixed inputs on 39fdb8482. This gate
+    # works without the optional tokenizer used in the benchmark report.
+    original_bytes = {
+        "xhs": 9184,
+        "x": 9100,
+        "douyin": 9222,
+        "youtube": 9740,
+        "tiktok": 9709,
+        "tiktok_tag": 9746,
+    }
+    cases = original_bytes.keys()
     assert set(report) == {f"{source}_{count}" for source in cases for count in (1, 4)}
     # Hash the decoded profile from 39fdb8482, independent of whitespace,
     # platform instructions and the requested count.
@@ -45,10 +55,7 @@ async def test_platform_query_replay_measures_the_searches_issued_from_each_prof
             row = report[f"{source}_{count}"]
             assert row["calls"] == 1 and row["input_tokens"] == row["input_chars"] > 0
             assert row["input_bytes"] > row["input_chars"]
-            if source == "tiktok_tag":
-                # No configured tags. Updating the count contract must not
-                # increase input size on this default path (39fdb8482).
-                assert row["input_bytes"] <= 9746
+            assert row["input_bytes"] < original_bytes[source]
             assert row["interests"] == 60 and row["dislike_preserved"]
             assert row["requested"] == row["dispatched"] == count
             assert row["terms_preserved"]

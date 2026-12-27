@@ -512,6 +512,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - B 站普通搜索领取 → `BilibiliSearchBatch` 随词号进入发现引擎 → 按词合并普通页和最新页结果 → 刷新结束时分别标记已用、失败或归还。其他策略的产出不参与判定。
 - 同批候选补货扩大窗口 → 优先取本批相同请求已取得的完整页 → 补齐其余请求 → 按原计划合并后截取候选。搜索页只在领取和结算之间保留。
 - `ClaimedKeyword.id` → 探索候选 `source_keyword_id` → 候选队列和内容缓存 → 入池时去重记录关键词产出 → 按现有方向关联重算探索方向得分。重复视频保留首个来源，低分淘汰不计入产出。
+- 画像 → `build_query_generation_profile_summary` → `render_platform_query_json` → 固定的平台指令与本批数量。小红书、X、抖音保留画像标签。YouTube、TikTok 搜索与标签保留各自的数量字段。
 - 分站生成 → `llm.prompts.parse_platform_search_terms` 校验命名数组中已完成的字符串 → 去重与平台限制 → 执行搜索。手工词和规划器注入词不走模型回复解析。
 - TikTok 独立生成时，搜索词和话题标签若整组仅有分类名，按请求中的兴趣名和 `soul.interest_matching.interest_mentions` 核对具体词与短语。保留多样的原回复与规划器注入词。
 - 三个公开事件 ID 字段使用严格 JSON string：数字、布尔或其它非字符串不会被 Pydantic 自动转换，

@@ -23,6 +23,7 @@ from openbiliclaw.soul.profile import (
     SoulProfile,
 )
 from openbiliclaw.soul.profile_views import (
+    build_query_generation_profile_summary,
     set_topic_lifecycle_serialization,
     topic_lifecycle_serialization_enabled,
 )
@@ -73,6 +74,45 @@ def _strategy(kind: str, recorder: _SearchRecorder, count: int = 2) -> Any:
 
 
 _SOURCES = ("xhs", "x", "douyin", "youtube", "search", "tag")
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_search_request_preserves_the_view_and_uses_only_the_actual_count(kind: str) -> None:
+    recorder = _SearchRecorder()
+    for count, interest in [(1, "鸟类 迁徙"), (4, '版画 "套色"')]:
+        profile = SoulProfile(
+            preferences=PreferenceLayer(
+                interests=[InterestTag(name=interest, category="专题")],
+                disliked_topics=["促销 抽奖"],
+            ),
+            deep_needs=["看懂实践方法"],
+        )
+        if kind == "xhs":
+            await generate_xhs_keywords(recorder, profile, count=count)
+        else:
+            await _strategy(kind, recorder, count).discover(profile)
+        system = recorder.systems[-1]
+        user = recorder.inputs[-1]
+        view = build_query_generation_profile_summary(profile)
+        assert "disliked_topics" in system
+        assert "user" in system
+        assert not any(fixed in system for fixed in ("3 到 6", "4 到 8", "5 到 8"))
+        section = {"youtube": "max_queries", "search": "max_keywords", "tag": "max_tags"}.get(kind)
+        if section:
+            assert section in system
+            assert json.loads(user) == {"profile": view, section: count}
+            data = user
+        else:
+            head, body = user.split("\n", 1)
+            data, tail = body.rsplit("\n</profile_summary>", 1)
+            assert head == "<profile_summary>"
+            assert json.loads(data) == view
+            assert f"输出 {count} 个" in tail
+        assert data == json.dumps(
+            json.loads(data), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    assert len(recorder.inputs) == 2
+    assert recorder.systems[0] == recorder.systems[1]
 
 
 async def _search_terms(kind: str, array: str) -> list[str]:

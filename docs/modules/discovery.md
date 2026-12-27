@@ -862,6 +862,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 抖音、YouTube 与 TikTok 独立生成 | 备用词按原顺序过滤归档项，去重后再取额度。YouTube 和 TikTok 可用画像里的深层需求等信息探索新方向。配置标签填满 TikTok 名额时跳过标签生成。 |
 | TikTok 常驻标签补位 | 标签先在本地规范化去重。只请求剩余数量，完整回复与常驻项重叠时按有效兴趣补位，不追加模型请求。 |
 | TikTok 只返回分类名时 | 自动生成的多词回复全部照抄分类时，按本次摘要中的兴趣顺序细化。已能在兴趣名中直接找到的短语保留原样，混合回复或歧义回答不改写。 |
+| 分站取词输入 | 小红书、X、抖音、YouTube、TikTok 搜索和 TikTok 标签保持各自的提示格式，完整传入紧凑查询视图。用用户消息指定数量，系统指令避免引入真实话题示例。 |
 | 分站取词容错 | 六个独立取词入口共用 `parse_platform_search_terms`。仅已完成的有效文本占用名额，异常字段可退回有效兴趣，标签仍按平台规则检查。 |
 | 省略号占位处理 | 单独省略号不消耗常规、探索或独立分站生成的取词预算。同一条回答中的后续有效词仍可入选。 |
 | 发现与实时文案共用兴趣匹配 | 由 `soul.interest_matching` 计算明示短语和相似度。评分仅考虑摘要之外的兴趣，仍要求完整、有效的向量才能缓存含语义匹配的结果。 |
@@ -1007,6 +1008,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 `TiktokSearchStrategy` 和 `TiktokTagStrategy` 仅处理自动生成的两项以上完整分类列表。逐类取摘要中第一项名称不同的兴趣。分类在其他领域也有独立同名兴趣，或任何分类缺少对应兴趣时，整组保持。`interest_mentions` 能在对应兴趣名中直接找到的词保留原写法。若替换值含占位符、标签无效、命中避雷项、常驻冲突或重名，也保留整组原词。只使用本次生成前的摘要，无额外模型或向量请求。
 
 `sources.xhs_keyword_gen.generate_xhs_keywords()` 与 `XSearchStrategy.discover()` 的独立生成路径共用 `ranked_query_interest_names()`。显式搜索和已注入的查询保持原优先级。
+
+分站取词按原路径调用 `build_query_generation_profile_summary()`。小红书、X 和抖音将紧凑画像放在 `<profile_summary>` 内，数量在结束标签后。YouTube 和 TikTok 同时传 `profile` 及 `max_queries`、`max_keywords` 或 `max_tags` 之一。每个入口的系统指令跨用户、跨数量复用。评估和统一关键词规划保持原有格式。
 
 `keyword_digest.profile_kw_digest(profile)` 在筛选有效兴趣之后沿用原有权重分档。
 开启归档过滤时，头部兴趣归档或恢复会改变缓存标识。待用词的续用仍服从既有宽限期与库存策略。

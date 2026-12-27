@@ -133,8 +133,11 @@ byte-identical across calls**. So:
    layers with `PromptLayerRenderCache.render_json_layers(..., compact=True)`.
    The unified keyword planner uses the same compact layer renderer. Bilibili
    search, explore, merged and inspiration keyword data use `_query_json()` to keep sorted
-   keys and intact string arrays without indentation. The evaluation prompts
-   keep their own serialization contracts.
+   keys and intact string arrays without indentation. Standalone Xiaohongshu,
+   X, Douyin, YouTube and TikTok search and hashtag generation use
+   `render_platform_query_json()` for the same named query view or its count
+   envelope, preserving every field and array position. The evaluation
+   prompts keep their own serialization contracts.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a

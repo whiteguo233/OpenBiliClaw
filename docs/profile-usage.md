@@ -59,6 +59,12 @@ YouTube and TikTok also accept broader signals
 from `has_query_generation_context(summary)`, including deep needs. Style
 defaults and exclusions alone provide no positive direction.
 
+Standalone Xiaohongshu, X, Douyin, YouTube and TikTok requests use
+`llm.prompts.render_platform_query_json` with the complete named query view.
+Object keys are sorted and strings and arrays keep their content and order.
+Only the user message carries the requested count. Both TikTok strategies
+use the same view, including exclusions and other available profile signals.
+
 TikTok automatic keyword and tag generation also reads the exact summary
 used for the request. A reply containing multiple category names alone may
 use their specific interests. Literal phrases and independent interest names
@@ -136,10 +142,11 @@ Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 | Explore domain generation | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/explore.py` | query-trimmed | No | Yes |
 | Keyword planner | Per planning batch | `build_query_generation_profile_summary` — `runtime/keyword_planner.py` | query-trimmed | No | Yes |
 | Bilibili extension search fallback | Per producer run | `build_query_generation_profile_summary` — `runtime/bilibili_producer.py` | query-trimmed | No | Yes |
-| Douyin direct keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/douyin_direct.py:71` | query-trimmed | No | Yes |
-| YouTube keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/youtube.py:155` | query-trimmed | No | Yes |
-| X keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/x.py:247` | query-trimmed | No | Yes |
-| Xiaohongshu keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `sources/xhs_keyword_gen.py:49` | query-trimmed | No | Yes |
+| Douyin direct keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/douyin_direct.py` | query-trimmed | No | Yes |
+| YouTube keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/youtube.py` | query-trimmed | No | Yes |
+| TikTok keyword and tag generation | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/tiktok.py` | query-trimmed | No | Yes |
+| X keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `discovery/strategies/x.py` | query-trimmed | No | Yes |
+| Xiaohongshu keyword gen | Per discovery cycle | `build_query_generation_profile_summary` — `sources/xhs_keyword_gen.py` | query-trimmed | No | Yes |
 | Pool snapshot / diagnostics | On snapshot | `build_profile_summary` — `discovery/pool_snapshot.py:114` | full dict | No | No |
 | Speculative interest generation | 12h speculation | `profile_views.speculation(profile)` — `soul/speculator.py` (slot count and exclusions follow the profile) | string, portrait excluded | No | Yes |
 | Avoidance speculation | 12h speculation | `profile_views.speculation(profile)` — `soul/avoidance_speculator.py` (keeps the `{}` fallback for non-object profiles and sends source quotas once) | string, portrait excluded | No | Yes |

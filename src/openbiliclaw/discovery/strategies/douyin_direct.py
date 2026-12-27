@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -17,7 +16,7 @@ from openbiliclaw.discovery.engine import (
     trim_candidates_for_llm,
 )
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
-from openbiliclaw.llm.prompts import parse_platform_search_terms
+from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import eligible_content_interests
 from openbiliclaw.sources.douyin_direct import normalize_aweme_item
@@ -52,21 +51,10 @@ class SupportsDouyinDirectClient(Protocol):
 # byte-static system prompt (prompt-cache convention) with all per-call data
 # (the build_profile_summary dict) in the user message.
 _DOUYIN_KEYWORDS_SYSTEM_PROMPT = """\
-你要为抖音内容发现生成一组适合抖音搜索的关键词。
-
-抖音风格的关键词特征：
-- 口语化、具体、贴近大众日常，不要宽泛的学科 / 品类词
-- 偏话题 / 场景 / 热点表达（"教程 / 合集 / 名场面 / 挑战 / vlog / 测评"等尾词常见）
-- 2~10 个字为主，中文为主
-- 避免只给单字类目词（"科技""游戏"），要加限定词
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. 数量 3 到 6 个，覆盖用户画像中不同兴趣领域，避开 disliked_topics。
-
-输出格式：
-{"keywords": ["露营装备测评", "和田玉鉴别教程", ...]}
-"""
+根据 user 消息中 <profile_summary> 的 interests 生成指定数量的抖音搜索词。
+从不同兴趣中各取一个具体主题，配上贴近日常的场景、教程、挑战或测评。\
+以 2–10 个字的中文口语短语为主。避开 disliked_topics 和宽泛分类。
+只返回 JSON，格式 {"keywords":["..."]}。数组中按需填写不同的搜索词。"""
 
 
 def _build_douyin_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
@@ -77,7 +65,7 @@ def _build_douyin_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
     summary = build_query_generation_profile_summary(profile)
     return (
         "<profile_summary>\n"
-        + json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+        + render_platform_query_json(summary)
         + "\n</profile_summary>\n\n"
         + "请基于上面画像里的兴趣（interests / interest_domains），避开 disliked_topics，"
         + f"输出 {count} 个适合抖音搜索的关键词。"

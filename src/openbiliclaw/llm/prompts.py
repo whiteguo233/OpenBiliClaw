@@ -1321,6 +1321,11 @@ def _query_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ": "))
 
 
+def render_platform_query_json(value: dict[str, object]) -> str:
+    """Serialize a platform search view or its count envelope without changing any fields."""
+    return _compact_task_json(value)
+
+
 def _query_profile_blocks(summary: dict[str, object], layers: list[str] | None = None) -> list[str]:
     if layers:
         return list(layers)
