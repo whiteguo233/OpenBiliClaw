@@ -242,17 +242,29 @@ def _coerce_recall_weight(value: object) -> float:
     return 0.0
 
 
-def _mentions_interest(name: str, fields: tuple[str, ...]) -> bool:
-    """Match a complete Latin term or a phrase in unsegmented Chinese text."""
-    term = name.strip().casefold()
-    if not term:
-        return False
-    if len(term) < 2 or not any(ch.isalpha() for ch in term):
-        return any(term == field.strip().casefold() for field in fields)
-    left = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
-    right = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
-    pattern = re.compile(left + re.escape(term) + right)
-    return any(pattern.search(field.casefold()) for field in fields)
+def _interest_mentions(names: Sequence[str], fields: tuple[str, ...]) -> set[str]:
+    """Find non-overlapping interest phrases, preferring the most specific match."""
+    texts = tuple((field or "").casefold().strip() for field in fields)
+    found: set[str] = set()
+    alternatives: list[str] = []
+    for name in sorted(names, key=len, reverse=True):
+        term = name.casefold()
+        if not term or not any(term in field for field in texts):
+            continue
+        if len(term) < 2 or not any(ch.isalpha() for ch in term):
+            if term in texts:
+                found.add(term)
+            continue
+        left = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
+        right = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
+        alternatives.append(left + re.escape(term) + right)
+    if alternatives:
+        # A single occurrence of 国际象棋 cannot also support 象棋. A
+        # second occurrence of the shorter term elsewhere still counts.
+        pattern = re.compile("|".join(alternatives))
+        for text in texts:
+            found.update(pattern.findall(text))
+    return found
 
 
 def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]]:
@@ -263,11 +275,13 @@ def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]
     young profile (<= 48 interests) this list is empty and recall costs zero.
     """
     interests: list[dict[str, object]] = []
-    tail = ranked_content_interests(profile)[_CONTENT_PROMPT_INTEREST_CAP:_EVAL_RECALL_POOL_CAP]
-    for interest in tail:
+    ranked = ranked_content_interests(profile)[:_EVAL_RECALL_POOL_CAP]
+    seen = {(tag.name or "").strip().casefold() for tag in ranked[:_CONTENT_PROMPT_INTEREST_CAP]}
+    for interest in ranked[_CONTENT_PROMPT_INTEREST_CAP:]:
         name = str(getattr(interest, "name", "") or "").strip()
-        if not name:
+        if not name or name.casefold() in seen:
             continue
+        seen.add(name.casefold())
         category = str(getattr(interest, "category", "") or "").strip()
         interests.append(
             {
@@ -3277,7 +3291,7 @@ class ContentDiscoveryEngine:
     ) -> _RelatedInterestRecall:
         """Return recalled labels plus whether recall completed without degradation."""
 
-        result = await self._related_interests_for_batch_result(
+        result = await self._recall_candidate_interests(
             [content], profile, top_k=top_k, description_limit=None
         )
         return _RelatedInterestRecall(
@@ -3304,10 +3318,22 @@ class ContentDiscoveryEngine:
         profile: SoulProfile,
         *,
         top_k: int = 3,
-        description_limit: int | None = _BATCH_DESCRIPTION_LIMIT,
     ) -> _BatchRelatedInterestRecall:
         """Return per-item recalls and indexes safe to store in the normal cache."""
 
+        return await self._recall_candidate_interests(
+            contents, profile, top_k=top_k, description_limit=_BATCH_DESCRIPTION_LIMIT
+        )
+
+    async def _recall_candidate_interests(
+        self,
+        contents: Sequence[DiscoveredContent],
+        profile: SoulProfile,
+        *,
+        top_k: int,
+        description_limit: int | None,
+    ) -> _BatchRelatedInterestRecall:
+        """Share matching without routing a single evaluation through batch audit hooks."""
         all_indices = frozenset(range(len(contents)))
         embedding_service = getattr(self, "_embedding_service", None)
         if embedding_service is None or not contents:
@@ -3432,27 +3458,29 @@ class ContentDiscoveryEngine:
     ) -> list[str]:
         from openbiliclaw.llm.embedding import cosine_similarity
 
-        scored: list[tuple[dict[str, object], float]] = []
+        mentions = _interest_mentions([str(item["name"]) for item in interests], evidence)
+        scored: list[tuple[str, bool, float]] = []
         for interest, interest_vec in zip(interests, interest_vectors, strict=False):
             if not interest_vec:
                 continue
             name = str(interest["name"])
-            if name in ambiguous and not _mentions_interest(name, evidence):
+            direct = name.casefold() in mentions
+            if name in ambiguous and not direct:
                 continue
             weight = _coerce_recall_weight(interest.get("weight", 0.0))
             sim = cosine_similarity(content_vec, interest_vec)
-            if sim < _EVAL_RECALL_MIN_SIMILARITY:
+            if not direct and sim < _EVAL_RECALL_MIN_SIMILARITY:
                 # Recall is a targeted hint, not a mandatory tag: an item
                 # unrelated to every tail interest gets no entries at all.
                 continue
-            scored.append((interest, sim * 0.7 + weight * 0.3))
+            scored.append((name, direct, sim * 0.7 + weight * 0.3))
 
-        scored.sort(key=lambda item: -item[1])
+        # A visible mention may fall outside the embedding's 200-character
+        # window. Reserve room for it before filling with semantic matches.
+        scored.sort(key=lambda item: (not item[1], -item[2]))
         limit = max(0, int(top_k))
-        # Plain name strings: ~30 chars per entry in the indent=2 prompt JSON
-        # versus ~300 for {name, category} objects — the field must stay far
-        # cheaper than the profile tokens it recalls.
-        return [str(interest["name"]) for interest, _score in scored[:limit]]
+        # Reuse the spelling from the profile. These hints only carry names.
+        return [name for name, _, _ in scored[:limit]]
 
     def _evaluation_profile_prompt_cache_obj(self) -> PromptLayerRenderCache:
         """Return eval profile prompt cache, creating it for lightweight tests."""
@@ -3489,7 +3517,7 @@ class ContentDiscoveryEngine:
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
             "recall_pool_cap": _EVAL_RECALL_POOL_CAP,
             "recall_min_similarity": _EVAL_RECALL_MIN_SIMILARITY,
-            "recall_policy": "disambiguate-v1",
+            "recall_policy": "visible-mentions-v2",
         }
         for attribute in (
             "embedding_fingerprint",

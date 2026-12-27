@@ -2961,6 +2961,36 @@ def test_compact_arm_b_uses_exact_production_profile_view() -> None:
 
 
 @pytest.mark.asyncio
+async def test_single_replay_records_only_one_recall_and_reads_the_full_description() -> None:
+    class SingleService:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            return LLMResponse(
+                content='{"score":0.75,"reason":"match","topic_group":"测试"}',
+                provider="local",
+            )
+
+    audit = ReplayRecallAudit()
+    engine = _build_engine(
+        SingleService(),
+        _ReplayConfig(),
+        compact_profile=True,
+        negative_examples=None,
+        legacy_profile=False,
+        embedding_service=_ReplayEmbedding(),
+        recall_audit=audit,
+    )
+    content = _rows_to_contents(
+        [{"content_id": "item-1", "source_platform": "twitter", "title": "周末随记"}]
+    )[0]
+    content.description = "周末" * 205 + "兴趣88"
+
+    await engine.evaluate_content(content, _many_interest_profile())
+
+    assert [event["scope"] for event in audit.events] == ["single"]
+    assert audit.events[0]["injected_label_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_replay_engine_audits_current_batch_recall_result_path() -> None:
     embedding = _ReplayEmbedding()
     recall = ReplayRecallAudit()

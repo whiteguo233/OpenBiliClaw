@@ -1050,6 +1050,65 @@ async def test_related_interests_returns_empty_when_embedding_fails() -> None:
 
 
 @pytest.mark.asyncio
+async def test_visible_tail_interest_survives_the_embedding_window_and_weight_bias() -> None:
+    profile = _profile_with_ranked_interests()
+    other = {"赛艇": [1.0, 0.1], "摄影": [1.0, 0.2], "射箭": [1.0, 0.3]}
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="爱好", weight=0.8) for name in other
+    )
+    profile.preferences.interests.append(InterestTag(name="冷萃咖啡", category="饮食", weight=0.1))
+    content = DiscoveredContent(
+        bvid="BVcoffee", title="周末记录", description="天气晴。" * 60 + "试试冷萃咖啡配方"
+    )
+    embeddings = _CountingEmbeddingService(
+        {**other, "冷萃咖啡": _LOW_SIM_VEC, content.embedding_text(): _MATCH_VEC}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch([content], profile)
+
+    hints = _batch_prompt_items(llm.user_inputs[0])[0].get("related_interests")
+    assert isinstance(hints, list) and hints[0] == "冷萃咖啡"
+    assert len(hints) <= 3
+    assert len(embeddings.calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_interest_mentions_distinguish_nested_terms_and_repeated_profile_names() -> None:
+    profile = _profile_with_ranked_interests()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="象棋", category="棋类", weight=0.8),
+            InterestTag(name="国际象棋", category="棋类", weight=0.6),
+            InterestTag(name="国际象棋", category="赛事", weight=0.5),
+            InterestTag(name="头部兴趣00", category="赛事", weight=0.2),
+        ]
+    )
+    cards = [
+        DiscoveredContent(bvid="BVopen", title="国际象棋开局"),
+        DiscoveredContent(bvid="BVcompare", title="象棋与国际象棋规则比较"),
+    ]
+    embeddings = _CountingEmbeddingService(
+        {text: _MATCH_VEC for text in ("象棋", "国际象棋", *(c.title for c in cards))}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch(cards, profile)
+
+    opening, comparison = _batch_prompt_items(llm.user_inputs[0])
+    assert opening.get("related_interests") == ["国际象棋"]
+    assert comparison.get("related_interests") == ["象棋", "国际象棋"]
+    assert embeddings.calls.count("国际象棋") == 1
+    assert "头部兴趣00" not in embeddings.calls
+
+
+@pytest.mark.asyncio
 async def test_colliding_interests_need_evidence_from_this_card() -> None:
     profile = _profile_with_ranked_interests()
     profile.preferences.interests.extend(
