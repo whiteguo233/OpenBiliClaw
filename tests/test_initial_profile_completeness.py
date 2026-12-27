@@ -133,6 +133,59 @@ async def test_normal_free_instance_adapter_keeps_all_profile_layers(
     assert provider.calls
 
 
+async def test_free_profile_with_no_usable_source_keeps_evidence_without_a_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    service = GroundedFreeService("Qwen/Qwen3-8B")
+    profile = await ProfileBuilder(service).build(
+        history=[
+            {"event_type": "dislike", "title": "被点踩的内容"},
+            {"event_type": "view", "title": "   "},
+            {"event_type": "dialogue", "title": "助手推测的兴趣"},
+        ],
+        preference={"interests": ["旧偏好"]},
+        awareness_notes=[
+            {"observation": f"观察 {i}", "source_event_ids": [i]} for i in range(1, 11)
+        ],
+        active_insights=[
+            *[{"hypothesis": f"猜测 {i}", "validated": True} for i in range(1, 9)],
+            {"hypothesis": "用户已否认", "user_verdict": "rejected"},
+        ],
+    )
+    assert service.calls == []
+    assert profile.life_stage == profile.current_phase == "暂无明确自述"
+    assert "线索还不足" in profile.personality_portrait
+    assert not profile.core_traits
+    assert not profile.cognitive_style
+    assert profile._raw_mbti == {"type": "", "confidence": 0.0, "dimensions": {}}
+    assert [n.source_event_ids for n in profile.recent_awareness] == [[i] for i in range(3, 11)]
+    assert [h.hypothesis for h in profile.active_insights] == [f"猜测 {i}" for i in range(3, 9)]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_free_profile_without_titles_still_reads_personal_evidence(
+    monkeypatch: pytest.MonkeyPatch, confirmed: bool
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    service = GroundedFreeService("Qwen/Qwen3-8B", kinds=[])
+    text = "我喜欢分步骤的图解"
+    await ProfileBuilder(service).build(
+        history=[]
+        if confirmed
+        else [{"event_type": "dialogue", "metadata": {"user_message": text}}],
+        preference={},
+        awareness_notes=[],
+        active_insights=[{"hypothesis": text, "user_verdict": "confirmed"}] if confirmed else [],
+    )
+    assert len(service.calls) == 1
+    assert json.loads(service.calls[0]["user_input"]) == {
+        "sources": [],
+        "user_confirmed": [text] if confirmed else [],
+        "user_statements": [] if confirmed else [text],
+    }
+
+
 async def test_settlements_never_supply_content_titles_or_override_a_current_verdict(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

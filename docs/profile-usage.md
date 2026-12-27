@@ -136,6 +136,11 @@ view can yield to an equal-weight record within that period. Evidence is
 tracked by input position, including separate occurrences of one object.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
+The free portrait route skips the request when all three sources are empty
+after filtering. It keeps the same tentative snapshot and evidence links.
+A user statement or confirmation alone still goes to the model. A request
+with titles still requires valid information preferences tied to those titles.
+
 A bare search-button click on the Douyin home or featured page carries
 the page title. Preference and portrait inputs skip this UI record, keeping
 actual searches, content targets, measured clicks and explicit feedback.

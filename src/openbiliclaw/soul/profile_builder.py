@@ -587,6 +587,15 @@ class ProfileBuilder:
         history_summary = {**history_summary, "confirmed_self_descriptions": confirmed}
         personal_evidence = bool(history_summary.get("authored_expressions") or confirmed)
         passive_grounding = source_grounding and not personal_evidence
+        if passive_grounding and not history_summary.get("titles"):
+            # This route accepts only choices citing a visible title. With
+            # zero choices the existing neutral projection is deterministic.
+            neutral: dict[str, object] = {}
+            self._apply_information_profile(
+                neutral, history_summary, personal_evidence=False, require_evidence=True
+            )
+            return self._assemble_profile(neutral, awareness_notes, active_insights)
+
         raw_mix = preference.get("source_platform_mix") if isinstance(preference, dict) else None
         source_mix = raw_mix if isinstance(raw_mix, dict) and raw_mix else None
         messages = build_soul_profile_prompt(
@@ -638,6 +647,15 @@ class ProfileBuilder:
                 personal_evidence=personal_evidence,
                 require_evidence=source_grounding,
             )
+        return self._assemble_profile(payload, awareness_notes, active_insights)
+
+    def _assemble_profile(
+        self,
+        payload: dict[str, object],
+        awareness_notes: list[dict[str, Any]],
+        active_insights: list[dict[str, Any]],
+    ) -> SoulProfile:
+        """Carry the same cognition and source references into every snapshot."""
         profile = SoulProfile(
             personality_portrait=str(payload.get("personality_portrait", "")),
             core_traits=self._as_str_list(payload.get("core_traits")),
