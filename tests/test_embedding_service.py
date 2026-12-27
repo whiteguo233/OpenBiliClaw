@@ -1,5 +1,6 @@
 """Tests for embedding cache and service helpers."""
 
+import random
 import sqlite3
 from pathlib import Path
 
@@ -18,6 +19,22 @@ from openbiliclaw.llm.embedding import (
     split_l2_model_namespace,
 )
 from openbiliclaw.llm.gemini_provider import GeminiProvider
+
+
+def test_prepared_embeddings_keep_pairwise_scores_exact_after_source_mutation() -> None:
+    from openbiliclaw.llm.embedding import PreparedEmbedding
+
+    rng = random.Random(441)
+    vectors = [[rng.uniform(-1, 1) for _ in range(37)] for _ in range(19)]
+    vectors.extend([[1.0], [-1.0], [2.0, 3.0], [], [0.0], [1e308], [1e-250], [float("nan")]])
+    prepared = [PreparedEmbedding(vector) for vector in vectors]
+    expected = [[cosine_similarity(a, b) for b in vectors] for a in vectors]
+    for vector in vectors:
+        vector.clear()
+
+    assert all(entry.usable for entry in prepared[:-5])
+    assert not any(entry.usable for entry in prepared[-5:])
+    assert [[a.similarity(b) for b in prepared] for a in prepared] == expected
 
 
 class _FakeEmbedProvider:

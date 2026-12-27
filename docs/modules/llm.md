@@ -136,6 +136,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 查询画像向量相似度 | 已实现 | `PreparedEmbedding` 固定分量快照和范数，供同一批次的多次比较使用，累加顺序与 `cosine_similarity` 一致。 |
 | 认知偏好复用 | 已实现 | 旧版输入保留完整偏好块，只从画像快照删除可验证的重复列表。两份记录不一致时保留原字段。 |
 | 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。输出结构只说明字段和类型，不预填可被照搬的示例词。 |
 | 灵感检索提示 | 已实现 | 灵感规划的用户区块也采用稳定排序的紧凑 JSON。材料不足时只可使用同兴趣已有方向的具体例子，不能把提示里的专名当成证据。 |
@@ -306,6 +307,10 @@ Responses tool-calling limitation still applies (the service uses prompt simulat
 Full conversation history remains client-side.
 
 ## 公开 API
+
+`embedding.PreparedEmbedding(values)` 在内存中保留分量副本，一次计算二范数。
+`usable` 表示范数为有限正数。`similarity(other)` 返回余弦相似度，维度不一致、
+任一方不可用或结果非有限时返回 0。只做一次比较时仍可调用 `cosine_similarity(a, b)`。
 
 `json_utils.extract_llm_json_groups_with_stats(...)` 接受同一组参数，返回 `JSONGroupResult(payload, salvaged, dropped_count)`。后两项只描述语法恢复，计数不含业务校验或过滤。截断回复前的说明可以略过，不会从外层数组中选一条作为整个答复，也不会跨对象拼接多份答案。
 

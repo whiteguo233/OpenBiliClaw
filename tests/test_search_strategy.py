@@ -360,18 +360,17 @@ def test_query_generation_profile_summary_embedding_selector_avoids_repeated_cos
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import openbiliclaw.discovery.strategies._utils as utils
-    from openbiliclaw.soul import profile_views
+    from openbiliclaw.llm.embedding import PreparedEmbedding
 
     calls = 0
+    similarity = PreparedEmbedding.similarity
 
-    def count_cosine(left: list[float], right: list[float]) -> float:
+    def count_cosine(left: PreparedEmbedding, right: PreparedEmbedding) -> float:
         nonlocal calls
         calls += 1
-        return 1.0 if left == right else 0.0
+        return similarity(left, right)
 
-    # ``_cosine_similarity_safe`` now lives in ``soul/profile_views`` (Task 5
-    # move); patch it there so the re-exported serializer picks it up.
-    monkeypatch.setattr(profile_views, "_cosine_similarity_safe", count_cosine)
+    monkeypatch.setattr(PreparedEmbedding, "similarity", count_cosine)
 
     profile = SoulProfile(
         preferences=PreferenceLayer(
@@ -395,10 +394,16 @@ def test_query_generation_profile_summary_embedding_selector_avoids_repeated_cos
 
     assert len(summary["interests"]) == 64
     assert len(summary["disliked_topics"]) == 64
-    assert calls < 40_000
+    assert 0 < calls < 40_000
 
 
-def test_query_generation_profile_summary_without_embedding_keeps_weight_order() -> None:
+@pytest.mark.parametrize(
+    "unusable",
+    [[], [0.0, 0.0], [1e308], [1e-250], [float("nan")], [float("inf")]],
+)
+def test_query_generation_profile_summary_without_embedding_keeps_weight_order(
+    unusable: list[float],
+) -> None:
     from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 
     profile = SoulProfile(
@@ -415,10 +420,13 @@ def test_query_generation_profile_summary_without_embedding_keeps_weight_order()
         )
     )
 
-    summary = build_query_generation_profile_summary(profile, embedding_lookup=lambda _text: [])
+    summary = build_query_generation_profile_summary(
+        profile, embedding_lookup=lambda _text: unusable
+    )
 
     assert [item["name"] for item in summary["interests"]] == [f"兴趣-{i}" for i in range(64)]
     assert summary["disliked_topics"] == [f"不喜欢-{i}" for i in range(64)]
+    assert summary == build_query_generation_profile_summary(profile)
 
 
 @pytest.mark.asyncio

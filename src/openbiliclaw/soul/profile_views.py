@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from openbiliclaw.llm.embedding import PreparedEmbedding
     from openbiliclaw.soul.profile import InterestDomain, InterestTag, OnionProfile, SoulProfile
 
 # Profile-summary truncation caps. Lists are weight-sorted before
@@ -103,14 +104,14 @@ class _QueryInterestCandidate:
     category: str
     weight: float
     priority: float
-    vector: list[float]
+    vector: PreparedEmbedding | None
 
 
 @dataclass(frozen=True)
 class _QueryTextCandidate:
     text: str
     priority: float
-    vector: list[float]
+    vector: PreparedEmbedding | None
 
 
 def _format_profile_timestamp(value: object) -> str:
@@ -1746,22 +1747,28 @@ def _coerce_query_embedding_vector(value: object) -> list[float]:
 
 def _query_embedding_reader(
     embedding_lookup: Callable[[str], list[float] | None] | None,
-) -> Callable[[str], list[float]]:
+) -> Callable[[str], PreparedEmbedding | None]:
     """Share usable vectors between dislike and interest selection for this view only."""
-    vectors: dict[str, list[float]] = {}
+    vectors: dict[str, PreparedEmbedding] = {}
 
-    def read(text: str) -> list[float]:
+    def read(text: str) -> PreparedEmbedding | None:
         if embedding_lookup is None:
-            return []
+            return None
         if text in vectors:
             return vectors[text]
         try:
             vector = _coerce_query_embedding_vector(embedding_lookup(text))
         except Exception:
-            return []
-        if any(vector):
-            vectors[text] = vector
-        return vector
+            return None
+        if not vector:
+            return None
+        from openbiliclaw.llm.embedding import PreparedEmbedding
+
+        prepared = PreparedEmbedding(vector)
+        if not prepared.usable:
+            return None
+        vectors[text] = prepared
+        return prepared
 
     return read
 
@@ -1770,12 +1777,10 @@ def _clamp_similarity(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
-def _cosine_similarity_safe(a: list[float], b: list[float]) -> float:
-    if not a or not b:
+def _cosine_similarity_safe(a: PreparedEmbedding | None, b: PreparedEmbedding | None) -> float:
+    if a is None or b is None:
         return 0.0
-    from openbiliclaw.llm.embedding import cosine_similarity
-
-    return _clamp_similarity(cosine_similarity(a, b))
+    return _clamp_similarity(a.similarity(b))
 
 
 def _char_bigrams(text: str) -> set[str]:
@@ -1992,7 +1997,7 @@ def _compact_query_interests(
     value: object,
     *,
     disliked_topics: list[str],
-    embedding_lookup: Callable[[str], list[float]],
+    embedding_lookup: Callable[[str], PreparedEmbedding | None],
 ) -> list[dict[str, object]]:
     if not isinstance(value, list):
         return []
@@ -2019,7 +2024,7 @@ def _compact_query_interests(
                 category=category,
                 weight=weight,
                 priority=1.0 - index / pool_size,
-                vector=[],
+                vector=None,
             )
         )
 
@@ -2047,7 +2052,7 @@ def _query_text_candidates(
     values: list[str],
     *,
     cap: int,
-    embedding_lookup: Callable[[str], list[float]],
+    embedding_lookup: Callable[[str], PreparedEmbedding | None],
 ) -> list[_QueryTextCandidate]:
     pool = values[:cap]
     pool_size = max(1, len(pool) - 1)
@@ -2069,7 +2074,7 @@ def _query_text_candidates(
 def _compact_query_disliked_topics(
     value: object,
     *,
-    embedding_lookup: Callable[[str], list[float]],
+    embedding_lookup: Callable[[str], PreparedEmbedding | None],
     cap: int = _QUERY_DISLIKED_TOPICS_CAP,
 ) -> list[str]:
     if not isinstance(value, list) or cap <= 0:

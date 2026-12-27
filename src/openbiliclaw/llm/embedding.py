@@ -27,10 +27,13 @@ import time
 from collections import OrderedDict
 from contextlib import suppress
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 from openbiliclaw.diagnostics_alerts import record_diagnostics_alert
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +340,35 @@ def keyframe_embedding_cache_key(
     payload = f"kf|{fingerprint}|{signature}|{normalized}|{max(0, int(frame_index))}"
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:40]
     return f"{_IMAGE_CACHE_KEY_PREFIX}{digest}"
+
+
+class PreparedEmbedding:
+    """Snapshot a vector and its norm for repeated, order-preserving cosine comparisons."""
+
+    __slots__ = ("_norm", "_values")
+
+    def __init__(self, values: Sequence[float]) -> None:
+        self._values = tuple(values)
+        # Match cosine_similarity's left-to-right accumulation for stable MMR ties.
+        squared = 0.0
+        for value in self._values:
+            squared += value * value
+        self._norm = math.sqrt(squared) if math.isfinite(squared) else 0.0
+
+    @property
+    def usable(self) -> bool:
+        """Whether the snapshot has a positive, finite norm."""
+        return self._norm > 0.0
+
+    def similarity(self, other: PreparedEmbedding) -> float:
+        """Return cosine similarity, or zero for invalid or mismatched inputs."""
+        if not self.usable or not other.usable or len(self._values) != len(other._values):
+            return 0.0
+        dot = 0.0
+        for x, y in zip(self._values, other._values, strict=True):
+            dot += x * y
+        result = dot / (self._norm * other._norm)
+        return result if math.isfinite(result) else 0.0
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
