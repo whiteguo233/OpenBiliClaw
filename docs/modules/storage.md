@@ -1,5 +1,11 @@
 # 存储层
 
+## 推荐评分信号
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 有效反馈窗口 | `Database.get_feedback_signals(limit=50)` 先筛选 `like`、`save`、`dislike`，再按反馈时间和推荐行 ID 倒序取前 `limit` 条。`load_pool_serve_snapshot(curator_history_limit=...)` 使用同一口径。评论、关闭和低分隐藏仍在历史中。 |
+
 ## 迁移临时锁清理（待发布）
 
 成功迁移回滚副本清理只匹配受迁移运行时 guard 管控的事务私有 `..config.toml.import-<12hex>.lock`（按实际目标配置名），正式 `.config.toml.lock` 保持原 inode，避免解除其它写入者的互斥。

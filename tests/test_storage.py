@@ -6959,6 +6959,26 @@ def test_feedback_signals_return_topic_key_and_group() -> None:
         assert rows[0]["topic_group"] == "动漫"
 
 
+def test_serve_feedback_window_counts_only_preference_signals(tmp_path: Path) -> None:
+    db = Database(tmp_path / "feed.db")
+    db.initialize()
+    try:
+        for index, action in enumerate(("comment", "like", "dislike", "dismiss", "comment", "")):
+            bvid = f"BV{index}"
+            db.cache_content(bvid, title=bvid, source="search", topic_group=f"group {index}")
+            rid = db.insert_recommendation(bvid, confidence=0.9 if action else 0.1)
+            if action:
+                db.update_recommendation_feedback(rid, feedback_type=action)
+        assert db.suppress_low_confidence_recommendations(min_score=0.6) == 1
+
+        snapshot = db.load_pool_serve_snapshot(limit=10, curator_history_limit=2)
+
+        assert {row["feedback_type"] for row in snapshot.feedback_signals} == {"like", "dislike"}
+        assert len(db.get_feedback_signals()) == 2
+    finally:
+        db.close()
+
+
 def test_serve_snapshot_computes_delight_boundary_once_and_discards_it(tmp_path) -> None:
     db = Database(tmp_path / "snapshot.db")
     db.initialize()

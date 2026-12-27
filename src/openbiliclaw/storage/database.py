@@ -13019,8 +13019,10 @@ class Database:
         return [dict(row) for row in cursor.fetchall()]
 
     def get_feedback_signals(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Return recent feedback with UP/topic/franchise info for score
-        adjustment.
+        """Return up to ``limit`` explicit preference signals for ranking.
+
+        Comments, dismissals and automatic suppression stay in history,
+        but must not displace a like, save or dislike in the curator window.
 
         ``franchise_key`` is the LLM-tagged IP / series column (added in
         v0.3.18). Disliking one 原神 video used to only block its exact
@@ -13037,8 +13039,8 @@ class Database:
                 (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
                 (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
             )
-            WHERE r.feedback_type IS NOT NULL
-            ORDER BY r.feedback_at DESC
+            WHERE r.feedback_type IN ('like', 'save', 'dislike')
+            ORDER BY r.feedback_at DESC, r.id DESC
             LIMIT ?
             """,
             (limit,),
