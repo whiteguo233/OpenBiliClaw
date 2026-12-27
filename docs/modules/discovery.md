@@ -824,7 +824,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 **缺口驱动抓取 + 三种执行形态**（`runtime/keyword_fetch.py::KeywordFetchCoordinator`，每个 search 抓取点显式 flag 分支，flag-off 行为逐字不变）：距上次 ≥ 各平台自身 `min_interval`、缺口 > 0、且 store 有可领词 → 原子 `claim` `fetch_batch` 个 → 经 P1.5 注入口（`queries` / `keyword_ids`）喂进搜索：
 
-- **内联评估并入池**（B 站 search、抖音 plugin）：抓 → 评估 → admit 都在本调用内。B 站沿用整轮结算；抖音按关键词分别结算：有结果为 `used`，真实空结果为 `failed`，插件 timeout / failed 无损退回 `pending` 且不增加 attempts，预算耗尽的当前词与尚未执行词回滚，已经成功的前序词仍保留。
+- **同步逐词抓取**（B 站 search、抖音 plugin）。B 站 `SearchStrategy.discover` 接收 `BilibiliSearchBatch` 时，综合排序和最新发布的所有页共用一个词号。至少一页有 BV 号就标记 `used`，实际入池另计产出，保留已有的纯重复词过期规则。没有命中且遇超时、冷却或取消的词与未执行词回到 `pending`。其余已执行的空结果或异常每词只记一次 `failed`。两次请求的间隔结束后复查共享冷却。抖音按关键词分别结算，有结果为 `used`，真实空结果为 `failed`，插件 timeout / failed 无损退回 `pending` 且不增加 attempts，预算耗尽的当前词与尚未执行词回滚，已经成功的前序词仍保留。
 - **fetch-only → 交共享 pipeline 延后入池**（X、YouTube）：producer 只取 raw 候选交 `discovery_candidates`，交付即 `used`（admit 由 `DiscoveryCandidatePipeline` 后续做）。
 - **真正异步**（仅小红书，扩展 out-of-band）：`claim` → 入队带 `source_keyword_id` 的 xhs 任务 → 词 `executing` → task-result 回调标 `used`/`failed`。`claim` 后被预算拒（XHS enqueue `ok=False` / 抖音 `search_aweme` 抛 `DouyinBudgetExhausted`）→ 词 `claimed → pending` 回滚。抖音插件 timeout / failed 与 XHS `rate_limited` 都按瞬时平台故障无损退回 pending、attempts 不变；SQLite 平台冷却期间 XHS producer 不再 claim / 生成新词，来源关闭时 `/next-task` 也不会消费已排队任务。
 

@@ -29,6 +29,7 @@ from openbiliclaw.runtime.image_cache import (
     select_prefetch_targets,
 )
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_BILIBILI as _KW_PLATFORM_BILIBILI
+from openbiliclaw.runtime.keyword_fetch import BilibiliSearchBatch
 from openbiliclaw.runtime.linuxdo_producer import LinuxdoDiscoveryProducer
 from openbiliclaw.runtime.presence import (
     PresenceTracker,
@@ -3579,6 +3580,7 @@ class ContinuousRefreshController:
             coordinator = self.keyword_fetch
             should_claim_search = (
                 "search" in strategies
+                and (not strategy_limits or strategy_limits.get("search", effective_limit) > 0)
                 and coordinator is not None
                 and bool(getattr(coordinator, "should_claim", lambda: False)())
                 and int(current_pool_counts.get("pending_eval", 0) or 0) < effective_limit
@@ -3624,27 +3626,25 @@ class ContinuousRefreshController:
             # P1.8 yield provenance: ``query → keyword id`` for the claimed words
             # so each produced candidate carries ``source_keyword_id`` for
             # admit-time yield backfill. Empty / None on the flag-off path.
-            injected_keyword_ids = (
-                {item.keyword: int(item.id) for item in claimed_search} if claimed_search else None
-            )
-
-            await self._publish_event(
-                {
-                    "type": "refresh.strategy",
-                    "phase": "running",
-                    "strategy": "+".join(effective_strategies),
-                    "message": self._strategy_message(effective_strategies),
-                    **self._pool_count_payload(current_pool_counts),
-                }
-            )
+            injected_keyword_ids = BilibiliSearchBatch(claimed_search) if claimed_search else None
 
             pipeline = self.discovery_candidate_pipeline
             discovered: list[Any] = []
             topic_items: list[Any] = []
             discovered_count = 0
             admitted_count = 0
-            iteration_failed = False
+            batch_result: bool | None = None
             try:
+                await self._publish_event(
+                    {
+                        "type": "refresh.strategy",
+                        "phase": "running",
+                        "strategy": "+".join(effective_strategies),
+                        "message": self._strategy_message(effective_strategies),
+                        **self._pool_count_payload(current_pool_counts),
+                    }
+                )
+                batch_result = False
                 if pipeline is not None:
                     produce_kwargs: dict[str, Any] = {
                         "profile": profile,
@@ -3668,13 +3668,10 @@ class ContinuousRefreshController:
                             if isinstance(supply_result, dict)
                             else 0
                         )
-                        if "explore" in effective_strategies:
-                            supply_attempts = int(
-                                dict(supply_result).get("attempts", 0) or 0
-                                if isinstance(supply_result, dict)
-                                else 0
-                            )
-                            if supply_attempts > 0:
+                        if isinstance(supply_result, dict) and "attempts" in supply_result:
+                            if int(supply_result.get("attempts", 0) or 0) <= 0:
+                                batch_result = None
+                            elif "explore" in effective_strategies:
                                 explore_dispatched_with_budget = True
                     else:
                         produced_count = await pipeline.produce_and_enqueue(**produce_kwargs)
@@ -3727,20 +3724,14 @@ class ContinuousRefreshController:
                     topic_items = discovered
                     discovered_count = len(discovered)
                     admitted_count = discovered_count
-            except Exception:
-                iteration_failed = True
-                if claimed_search and coordinator is not None:
-                    coordinator.mark_failed(claimed_search)
+                if batch_result is not None:
+                    batch_result = discovered_count > 0
+            except asyncio.CancelledError:
+                batch_result = None
                 raise
             finally:
-                if claimed_search and coordinator is not None and not iteration_failed:
-                    # Inline-admit terminal: words that drove a fetch producing
-                    # candidates are ``used``; an empty fetch marks them ``failed``
-                    # (retry). yield backfill is P1.8, decoupled from ``used``.
-                    if discovered_count > 0:
-                        coordinator.mark_used(claimed_search)
-                    else:
-                        coordinator.mark_failed(claimed_search)
+                if injected_keyword_ids is not None and coordinator is not None:
+                    injected_keyword_ids.settle(coordinator, batch_result=batch_result)
             all_discovered.extend(discovered)
             flattened_strategies.extend(effective_strategies)
 

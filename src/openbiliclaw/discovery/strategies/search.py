@@ -31,6 +31,7 @@ from openbiliclaw.discovery.strategies._utils import (
     normalize_match_text,
     parse_duration,
     search_cooldown_remaining,
+    search_timed_out,
     to_int,
 )
 from openbiliclaw.llm.prompts import (
@@ -45,6 +46,7 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     resolve_publication_window,
 )
+from openbiliclaw.runtime.keyword_fetch import BilibiliSearchBatch
 from openbiliclaw.soul.profile_views import eligible_content_interests
 
 if TYPE_CHECKING:
@@ -148,6 +150,9 @@ class SearchStrategy(DiscoveryStrategy):
         Returns:
             Discovered content list.
         """
+        batch = keyword_ids if isinstance(keyword_ids, BilibiliSearchBatch) else None
+        if batch is not None:
+            batch.use_page_outcomes()
         if limit <= 0:
             self.last_intermediates = {"queries": []}
             return []
@@ -193,6 +198,7 @@ class SearchStrategy(DiscoveryStrategy):
             gathered = await self._execute_search_queries(
                 search_client,
                 request_plan,
+                batch=batch,
             )
         finally:
             if search_client is not self.bilibili_client:
@@ -447,6 +453,8 @@ class SearchStrategy(DiscoveryStrategy):
         self,
         client: SupportsSearchClient,
         request_plan: list[_SearchRequest],
+        *,
+        batch: BilibiliSearchBatch | None = None,
     ) -> list[object]:
         """Execute search queries sequentially with delay + storm backoff.
 
@@ -475,6 +483,10 @@ class SearchStrategy(DiscoveryStrategy):
                 gathered.append([])
                 continue
             cooldown_remaining = search_cooldown_remaining(client)
+            if i > 0 and cooldown_remaining <= 0:
+                # Another strategy can trigger the shared cooldown during jitter.
+                await asyncio.sleep(0.5 + random.uniform(0.0, 0.5))
+                cooldown_remaining = search_cooldown_remaining(client)
             if cooldown_remaining > 0:
                 logger.info(
                     "Search: Bilibili search cooldown active (%.0fs left); "
@@ -484,11 +496,6 @@ class SearchStrategy(DiscoveryStrategy):
                 )
                 gathered.extend([] for _ in range(len(request_plan) - i))
                 break
-            if i > 0:
-                # Jitter 0.5–1.0s. Steady-state cost: ~0.75s/query;
-                # under storm: backoff already happens inside client.search,
-                # so this is purely a desync between queries.
-                await asyncio.sleep(0.5 + random.uniform(0.0, 0.5))
             try:
                 if request.pubtime_begin is not None or request.pubtime_end is not None:
                     result = await self._search_with_publication_bounds(client, request)
@@ -507,18 +514,38 @@ class SearchStrategy(DiscoveryStrategy):
                         page=page,
                         page_size=request.page_size,
                     )
+            except asyncio.CancelledError:
+                if batch is not None:
+                    batch.record(query, found=False, interrupted=True)
+                raise
             except Exception as exc:
                 gathered.append(exc)
+                if batch is not None:
+                    batch.record(
+                        query,
+                        found=False,
+                        interrupted=search_timed_out(exc) or search_cooldown_remaining(client) > 0,
+                    )
                 # An exception path doesn't count as v_voucher storm
                 # evidence (could be 412, network blip, etc.); reset.
                 consecutive_empty = 0
                 continue
             gathered.append(result)
+            empty = isinstance(result, list) and not result
+            if empty:
+                cooldown_remaining = search_cooldown_remaining(client)
+            if batch is not None:
+                found = isinstance(result, list) and any(
+                    isinstance(item, dict) and str(item.get("bvid") or "").strip()
+                    for item in result
+                )
+                if not found and not empty:
+                    cooldown_remaining = search_cooldown_remaining(client)
+                batch.record(query, found=found, interrupted=cooldown_remaining > 0)
             # Storm detection: empty result after retries already
             # consumed = IP is being rate-limited *now*. Burning the
             # remaining queries just deepens the hole.
-            if isinstance(result, list) and not result:
-                cooldown_remaining = search_cooldown_remaining(client)
+            if empty:
                 if cooldown_remaining > 0:
                     logger.warning(
                         "v_voucher search cooldown detected (%.0fs left) — "

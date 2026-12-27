@@ -5705,6 +5705,84 @@ async def test_bili_search_flag_on_injects_and_marks_used(tmp_path: Path) -> Non
     assert _bili_kw_statuses(kw_db) == {"kw1": "used", "kw2": "used"}
 
 
+@pytest.mark.parametrize("case", ["partly_dispatched", "already_full", "missing_search", "cancel"])
+async def test_refresh_settles_only_the_search_terms_it_really_fetched(
+    tmp_path: Path, case: str
+) -> None:
+    from openbiliclaw.discovery.engine import (
+        DiscoveredContent,
+        DiscoveryConcurrencyController,
+    )
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    from .test_search_strategy import FakeBilibiliClient, FakeLLMService
+
+    db = Database(tmp_path / "bili_fetch_outcomes.db")
+    db.initialize()
+    db.insert_pending_keywords("bilibili", ["街拍", "蓝染", "园艺"], "dig")
+    client = FakeBilibiliClient({"街拍": [{"bvid": "BVphoto", "title": "扫街随拍"}]})
+    model = FakeLLMService("{}")
+    budget = DiscoveryConcurrencyController(search_budget_total=6)
+    engine = ContentDiscoveryEngine(llm_service=model, database=db, concurrency=budget)
+
+    class Related:
+        name = "related_chain"
+
+        async def discover(self, profile: Any, limit: int = 10) -> list[DiscoveredContent]:
+            return [
+                DiscoveredContent(bvid="BVrelated", title="关联候选", source_strategy=self.name)
+            ]
+
+    class Events:
+        async def publish(self, event: dict[str, object]) -> None:
+            if case == "cancel" and event["type"] == "refresh.strategy":
+                assert list(_bili_kw_statuses(db).values()) == ["claimed"] * 3
+                raise asyncio.CancelledError
+
+    engine.register_strategy(Related())
+    if case != "missing_search":
+        engine.register_strategy(
+            SearchStrategy(model, client, concurrency=budget, llm_evaluation=False)
+        )
+    pipeline = DiscoveryCandidatePipeline(
+        database=db, discovery_engine=engine, pool_target_count=30, max_supply_fill_attempts=1
+    )
+    if case == "already_full":
+        # The controller's readiness snapshot is older than the pipeline's queue.
+        pipeline.enqueue_candidates(
+            [DiscoveredContent(bvid=f"BV{i}", title=f"候选{i}") for i in range(40)],
+            source_context="mixed",
+        )
+    controller = ContinuousRefreshController(
+        memory_manager=_FakeMemoryManager(),
+        database=_KeywordStoreFakeDatabase(
+            [{"id": 1, "event_type": "view"}], pool_count=0, kw_db=db
+        ),
+        soul_engine=_ProfileSoulEngine(),
+        discovery_engine=engine,
+        recommendation_engine=_FakeRecommendationEngine(),
+        discovery_candidate_pipeline=pipeline,
+        candidate_eval_coordinator=SimpleNamespace(notify=lambda *_: None),
+        event_hub=Events(),
+        pool_target_count=30,
+        pool_source_shares=_MULTI_SOURCE_SHARES,
+        keyword_fetch=KeywordFetchCoordinator(database=db, discovery_config=_BiliKwCfg(True)),
+    )
+
+    if case == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await controller.force_refresh()
+    else:
+        await controller.force_refresh()
+    assert not model.calls
+    if case != "partly_dispatched":
+        assert not client.calls
+        assert list(_bili_kw_statuses(db).values()) == ["pending"] * 3
+    else:
+        assert client.calls == ["街拍", "蓝染"]
+        assert _bili_kw_statuses(db) == {"街拍": "used", "蓝染": "failed", "园艺": "pending"}
+
+
 async def test_bili_search_flag_on_store_empty_drops_search_instead_of_legacy_query_gen(
     tmp_path: Path,
 ) -> None:

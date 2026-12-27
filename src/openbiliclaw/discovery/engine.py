@@ -89,6 +89,7 @@ from openbiliclaw.llm.prompt_cache import (
     stable_json_digest,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.runtime.keyword_fetch import BilibiliSearchBatch
 from openbiliclaw.saved_sync.identity import (
     canonical_source_platform,
     content_storage_key,
@@ -1898,6 +1899,23 @@ class ContentDiscoveryEngine:
             self._adapter_registry = AdapterRegistry()
         return self._adapter_registry
 
+    def _select_strategies(
+        self,
+        strategies: list[str] | None,
+        ephemeral: Sequence[DiscoveryStrategy] | None,
+        keyword_ids: dict[str, int] | None,
+        strategy_limits: dict[str, int] | None,
+    ) -> list[DiscoveryStrategy]:
+        pool = list(ephemeral) if ephemeral is not None else self._strategies
+        active = [s for s in pool if s.name in strategies] if strategies else pool
+        if isinstance(keyword_ids, BilibiliSearchBatch) and not any(
+            s.name == "search" and self._strategy_run_limit(s, 1, strategy_limits) > 0
+            for s in active
+        ):
+            # Other strategies may still produce hits when search is unavailable.
+            keyword_ids.use_page_outcomes()
+        return active
+
     async def discover(
         self,
         profile: SoulProfile,
@@ -1944,13 +1962,9 @@ class ContentDiscoveryEngine:
         Returns:
             Combined, deduplicated, and scored list of discovered content.
         """
-        pool_strategies = (
-            list(ephemeral_strategies) if ephemeral_strategies is not None else self._strategies
+        active = self._select_strategies(
+            strategies, ephemeral_strategies, keyword_ids, strategy_limits
         )
-        active = pool_strategies
-        if strategies:
-            active = [s for s in pool_strategies if s.name in strategies]
-
         if not active:
             return []
 
@@ -2011,12 +2025,9 @@ class ContentDiscoveryEngine:
     ) -> list[DiscoveredContent]:
         """Fetch raw candidates without LLM evaluation or content_cache writes."""
 
-        pool_strategies = (
-            list(ephemeral_strategies) if ephemeral_strategies is not None else self._strategies
+        active = self._select_strategies(
+            strategies, ephemeral_strategies, keyword_ids, strategy_limits
         )
-        active = pool_strategies
-        if strategies:
-            active = [s for s in pool_strategies if s.name in strategies]
         if not active:
             return []
 

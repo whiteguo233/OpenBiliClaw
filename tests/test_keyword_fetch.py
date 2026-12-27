@@ -10,6 +10,7 @@ and the B站 controller path in ``test_refresh_runtime.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from openbiliclaw.runtime.keyword_fetch import (
+    BilibiliSearchBatch,
     ClaimedKeyword,
     KeywordFetchCoordinator,
     mark_keyword_terminal_from_xhs_task,
@@ -49,6 +51,94 @@ def _statuses(db: Database, platform: str = "xiaohongshu") -> dict[str, str]:
         (platform,),
     ).fetchall()
     return {str(r["keyword"]): str(r["status"]) for r in rows}
+
+
+# ── Bilibili page results ───────────────────────────────────────────────
+
+
+async def test_cooldown_while_waiting_between_pages_returns_unused_terms(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    from .test_search_strategy import FakeBilibiliClient, FakeLLMService, _build_profile
+
+    class Client(FakeBilibiliClient):
+        remaining = 0.0
+
+        def search_cooldown_remaining(self) -> float:
+            return self.remaining
+
+    client = Client({"街拍": [{"bvid": "BVphoto", "title": "街拍"}]})
+
+    async def enter_cooldown(delay: float) -> None:
+        client.remaining = 5.0
+
+    monkeypatch.setattr(asyncio, "sleep", enter_cooldown)
+    db.insert_pending_keywords("bilibili", ["街拍", "蓝染"], "dig")
+    coord = KeywordFetchCoordinator(database=db, discovery_config=_DiscoveryCfg(True))
+    batch = BilibiliSearchBatch(coord.claim("bilibili"))
+    strategy = SearchStrategy(FakeLLMService("{}"), client, llm_evaluation=False)
+    await strategy.discover(_build_profile(), queries=list(batch), keyword_ids=batch)
+    batch.settle(coord, batch_result=True)
+
+    assert client.calls == ["街拍"]
+    assert _statuses(db, "bilibili") == {"街拍": "used", "蓝染": "pending"}
+
+
+@pytest.mark.parametrize(
+    ("ordinary", "recent", "status", "attempts"),
+    [
+        ("empty", "hit", "used", 0),
+        ("hit", "timeout", "used", 0),
+        ("failed", "empty", "failed", 1),
+        ("timeout", "empty", "pending", 0),
+        ("empty", "cancelled", "pending", 0),
+        ("hit", "cancelled", "used", 0),
+    ],
+)
+async def test_search_merges_page_results_once_per_claimed_term(
+    db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    ordinary: str,
+    recent: str,
+    status: str,
+    attempts: int,
+) -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    from .test_search_strategy import FakeLLMService, _build_profile
+
+    async def skip_delay(delay: float) -> None:
+        pass
+
+    class Client:
+        async def search(self, query: str, **kwargs: Any) -> list[dict[str, str]]:
+            result = recent if kwargs.get("order") == "pubdate" else ordinary
+            if result == "cancelled":
+                raise asyncio.CancelledError
+            if result == "timeout":
+                raise RuntimeError("wrapped timeout") from TimeoutError()
+            if result == "failed":
+                raise RuntimeError("invalid query")
+            return [{"bvid": "BVphoto", "title": "街拍"}] if result == "hit" else []
+
+    monkeypatch.setattr(asyncio, "sleep", skip_delay)
+    db.insert_pending_keywords("bilibili", ["街拍"], "dig")
+    coord = KeywordFetchCoordinator(database=db, discovery_config=_DiscoveryCfg(True))
+    batch = BilibiliSearchBatch(coord.claim("bilibili"))
+    strategy = SearchStrategy(
+        FakeLLMService("{}"), Client(), llm_evaluation=False, recent_lane_queries_per_run=1
+    )
+    try:
+        await strategy.discover(_build_profile(), queries=list(batch), keyword_ids=batch)
+        assert recent != "cancelled"
+    except asyncio.CancelledError:
+        assert recent == "cancelled"
+    batch.settle(coord, batch_result=None)
+
+    row = db.conn.execute("SELECT status, attempts FROM discovery_keywords").fetchone()
+    assert tuple(row) == (status, attempts)
 
 
 # ── flag gate ────────────────────────────────────────────────────────────
