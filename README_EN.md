@@ -464,7 +464,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Active interests → search, related seeds, exploration, rank and copy         │
 │  Platform queries → compact profile and budget → check names and dislikes     │
 │  Explore → check names and cached vector collisions before search             │
-│  Vectors · shared input for filtering, diversity & interests → cache on serve │
+│  Vectors · shared input → check recall text on scoring → cache on serve       │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
 │  Check IDs → retry missing groups → finish assigned copy on backoff           │
 │  Search · rotate terms → reuse pages in batch → settle terms → credit axes    │

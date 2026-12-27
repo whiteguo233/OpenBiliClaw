@@ -362,7 +362,7 @@ legacy Bilibili search without key → verify queue + keyword at read time → p
 interrupted evaluation → cancel_claim → matching evaluating rows → pending_eval (keep retries)
 
 candidate evaluation → effective profile view + exact tail-recall pool + negative exemplars
-                     → prompt-visible content/context digest + embedding namespace
+                     → prompt-visible digest + raw recall fields when enabled + embedding namespace
                      → normal eval LRU lookup ─hit─→ relevance + atomic temporal evidence → caller-group diversity caps
                      └─miss─→ complete recall → LLM batch → time-neutral relevance + temporal v2 evidence group
                                → discovery_candidates → eligible/review_due/expired → content_cache/hold/stale

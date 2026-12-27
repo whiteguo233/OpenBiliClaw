@@ -123,6 +123,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluation_context_fingerprint(profile)` | 对完整有效画像目录、负例、精确模型/容量/打包策略及 scorer 做 SHA-256，不含凭据或时钟 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
+| `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` 召回文本 | 向量服务启用时，评分缓存额外核对标题、完整简介与正文。即使简介因和正文前缀重合而未传入提示，召回证据不同也分别评分。无向量服务和 Jev 沿用各自的输入标识。 |
 | `DiscoveryCandidateWrite.topic_key` / `discovered_content_to_candidate_write()` | 透传发现策略的主题键，未提供时为空。保留首个来源，不把查询字段追加到模型的评分输入。 |
 | `SearchStrategy` 的 B 站查询主题 | 新结果与存储层读取旧结果时共用 `normalize_match_text`，去掉空白并转小写。入队与评分接口不变。 |
 | `ContentDiscoveryEngine.normalize_evaluated_results()` | 待评估池保留策略的原键和评分给出的大类。未给大类时仅用同名标签补缺，Jev 明确的未知分类保持原样。 |
@@ -917,6 +918,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 5.5 内容评估 | ✅ | 单条接口 `evaluate_content()` 只缓存完整、无重复字段的评分对象，批量调用按原来的逐行校验和补发策略处理。 |
 | 评分期间的反馈 | 已实现 | 兴趣召回期间用户否决了某条假设，先前画像的评分仍只对应原画像。新调用不再使用被否决的假设。从画像移除已否决条目不重复请求。 |
 | 评分期间的候选变更 | 已实现 | LLM 与 Jev 按本次发送的候选和向量模型标识记录结果。预筛沿用开始时的标识。切回原输入可复用原评分。 |
+| 评分缓存核对兴趣线索 | 已实现 | 预筛的向量输入和兴趣词匹配依赖三个原始字段。保留其各自的边界，避免把不同的兴趣提示当成同一条评分。 |
 | 纯 Jev 完整评估 | ✅ 实验性，默认不启用 | `eval_scorer="jev"` 替换完整评估；原生 typed questions 组合 13 项 metadata，受控主题 / IP、明确未知、纯文本、无隐式 LLM。双字节预算拆批；超限和矛盾证据分别停放、不缓存。已有有界真实链路验收，中文质量仍未认证。 |
 | 独立 Jev 语义过滤 | ✅ 默认 off | 注入 `JevSemanticFilter`，使用独立 provider 与导演共享预算；窄范围稳定避雷判断、探索保留、完整校准 cohort、隐私安全审计、失败放行。校准 enforce 只在本 wave 延期，下一 claim 强制完整评估，不永久拉黑，不替代 LLM 元数据。 |
 | evaluator prefilter shadow 证据门 | ✅ | 默认仍为 `shadow`：每个未命中评分缓存的候选先生成不含标题、URL、正文或原始画像的审计决策，LLM 返回后用随机 decision id 回填原始模型分数和统一 admission 阈值结果；provider / parse 失败在产品评分路径可保守结算为 0，但审计行保持 unjoined，绝不把合成 0 伪装成 eventual LLM score。required-interest 集合与实际 embedding 输入使用同一份按权重排序的 top-256；无 embedding service 也使用固定域分隔 digest namespace 落下可连接证据，`profile_interests_missing` 与缺失/异常向量一并作为 degraded fail-open 进入 gate。审计写失败同样 fail-open。即使显式配置 `enforce`，当前批无法完整生成并持久化每条决策证据时也整批保留 LLM 路径；`scripts/evaluate_prefilter_shadow_gate.py` 只读冻结 retained cohort 并计算 §6.4 gate，从不自动切换 `enforce`。 |

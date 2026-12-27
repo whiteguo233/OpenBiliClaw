@@ -7201,6 +7201,59 @@ def _tail_recall_vectors(*content_texts: str) -> dict[str, list[float]]:
     }
 
 
+@pytest.mark.parametrize("batch", [True, False])
+@pytest.mark.parametrize("use_vectors", [True, False])
+async def test_scoring_cache_checks_the_recall_text_even_when_the_teaser_is_hidden(
+    batch: bool,
+    use_vectors: bool,
+) -> None:
+    profile = _profile_with_tail_interest()
+
+    def card(description: str) -> DiscoveredContent:
+        return DiscoveredContent(
+            bvid="BVteaser",
+            title="车厢细节",
+            description=description,
+            body_text="车窗和座椅的装配",
+            source_strategy="search",
+        )
+
+    embedding = _NamespacedEmbeddingService(
+        {
+            **_tail_recall_vectors(card("").embedding_text()),
+            card("车窗").embedding_text(): _LOW_SIM_VEC,
+        },
+        fingerprint="same-model",
+    )
+    one = FakeLLMService('{"score": 0.82, "reason": "match", "topic_group": "模型"}')
+    many = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=many if batch else one,
+        embedding_service=embedding if use_vectors else None,
+        eval_prefilter_mode="off",
+    )
+    for teaser in ("", "车窗", "", "车窗"):
+        if batch:
+            await engine.evaluate_content_batch([card(teaser)], profile)
+        else:
+            await engine.evaluate_content(card(teaser), profile)
+    requests = (
+        [_batch_prompt_items(user)[0] for user in many.user_inputs]
+        if batch
+        else [_single_prompt_content_summary(str(call["user_input"])) for call in one.calls]
+    )
+    if use_vectors:
+        assert len(requests) == 2
+        assert requests[0]["related_interests"] == ["稀有铁路模型"]
+        assert "related_interests" not in requests[1]
+        assert embedding.calls.count(card("").embedding_text()) == 1
+        assert embedding.calls.count(card("车窗").embedding_text()) == 1
+    else:
+        assert len(requests) == 1
+        assert "related_interests" not in requests[0]
+    assert all(not item.get("description") for item in requests)
+
+
 @pytest.mark.asyncio
 async def test_single_eval_recall_failure_is_not_cached_and_recovery_re_evaluates() -> None:
     profile = _profile_with_tail_interest()

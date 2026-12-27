@@ -3515,6 +3515,19 @@ class ContentDiscoveryEngine:
         )
         return same_platform and stable_content_type and stable_context and not multimodal_attempted
 
+    def _recall_cache_inputs(self, content: DiscoveredContent) -> dict[str, str]:
+        """Include the source of both vector text and literal interest matches."""
+        if (
+            getattr(self, "_embedding_service", None) is None
+            or getattr(self, "_eval_scorer", "llm") == "jev"
+        ):
+            return {}
+        # A teaser may be absent on the wire yet change the vector or a
+        # word boundary. Preserve all three fields separately, including
+        # malformed source characters that sparse JSON sanitizes later.
+        fields = (content.title, content.description, content.body_text)
+        return {"recall_text": json.dumps(fields, ensure_ascii=True, separators=(",", ":"))}
+
     def _single_eval_cache_key(
         self,
         content: DiscoveredContent,
@@ -3531,6 +3544,7 @@ class ContentDiscoveryEngine:
         prompt_digest = stable_json_digest(
             {
                 "content_summary": _single_evaluation_content_summary(content),
+                **self._recall_cache_inputs(content),
                 "source_context": effective_source_context,
                 "source_platform": content.source_platform or "bilibili",
             }
@@ -3591,6 +3605,7 @@ class ContentDiscoveryEngine:
         prompt_digest = stable_json_digest(
             {
                 "content_item": prompt_visible_content,
+                **self._recall_cache_inputs(content),
                 "batch_source_context": effective_batch_context,
                 "batch_source_platform": effective_batch_platform,
                 "multimodal_enabled": bool(getattr(self, "multimodal_evaluation_enabled", False)),
