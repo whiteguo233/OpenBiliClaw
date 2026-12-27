@@ -127,6 +127,10 @@ keeps one context per sampled event and the titles for exact quotation.
 For regular portraits, structured content feedback supplies the action when
 the source only has a generic prefix. Withdrawn and discounted actions keep
 separate markers. The title-only route filters these before sampling.
+When fewer than half of eligible rows have action times, the first 100
+rows can yield passive views to later explicit actions within the existing
+40-slot reserve. Repeats require matching platform and content ID. The
+sample stays in arrival order without assigning times to undated actions.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
 In preference and awareness inputs, only raw members of a creator inventory

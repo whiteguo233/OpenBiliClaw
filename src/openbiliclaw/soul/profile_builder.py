@@ -353,6 +353,80 @@ def _history_weight(item: dict[str, Any]) -> float:
     return 0.3  # bounced: still evidence, just weak
 
 
+def _has_explicit_history_action(item: dict[str, Any]) -> bool:
+    """Require an active and identifiable interaction for a reserved slot."""
+    kind = event_type_of(item)
+    if kind not in _STRONG_HISTORY_EVENTS and kind != "dislike":
+        return False
+    metadata = event_metadata(item)
+    if metadata.get("retracted") or metadata.get("discounted_by_confusion"):
+        return False
+    if kind == "feedback" and _feedback_action(item) not in {"like", "dislike"}:
+        return False
+    return bool(str(item.get("title") or "").strip())
+
+
+def _history_content_key(item: dict[str, Any]) -> tuple[str, str] | None:
+    """Only a stable, platform-scoped identifier can establish a repeat."""
+    platform = event_source_platform(item)
+    value = item.get("content_id") or event_metadata(item).get("content_id")
+    if not platform or platform == "unknown" or not isinstance(value, str):
+        return None
+    content_id = value.strip()
+    return (platform, content_id) if content_id else None
+
+
+def _is_passive_history_view(item: dict[str, Any]) -> bool:
+    """Protect measured engagement alongside deliberate acts and authored words."""
+    kind = event_type_of(item) or "view"
+    if kind not in {"view", "click"} or item.get("inferred_satisfaction") == "positive":
+        return False
+    category, _ = classify_event_satisfaction(
+        {**item, "event_type": kind, "metadata": event_metadata(item)}
+    )
+    return category != "positive"
+
+
+def _sample_in_arrival_order(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep the original prefix except where passive views can yield to explicit intent."""
+    prefix = items[:limit]
+    reserve = int(limit * _HISTORY_STRONG_RESERVE)
+    needed = reserve - sum(_has_explicit_history_action(item) for item in prefix)
+    if needed <= 0:
+        return prefix
+    replaceable = []
+    seen = set()
+    for i, item in enumerate(prefix):
+        if _is_passive_history_view(item):
+            replaceable.append(i)
+        elif event_type_of(item) != "dialogue":
+            seen.add(_history_content_key(item))
+    needed = min(needed, len(replaceable))
+    if not needed:
+        return prefix
+    extra: list[dict[str, Any]] = []
+    for i in range(limit, len(items)):
+        if _has_explicit_history_action(items[i]):
+            extra.append(items[i])
+            if len(extra) == needed:
+                break
+    if not extra:
+        return prefix
+    # Mark later passive repeats, including views of an item whose explicit
+    # action just entered the sample. Two titles alone cannot prove identity.
+    seen.update(_history_content_key(item) for item in extra)
+    repeats: set[int] = set()
+    for i in replaceable:
+        key = _history_content_key(prefix[i])
+        if key is not None:
+            if key in seen:
+                repeats.add(i)
+            seen.add(key)
+    replaceable.sort(key=lambda i: (i not in repeats, _history_weight(prefix[i]), -i))
+    removed = set(replaceable[: len(extra)])
+    return [item for i, item in enumerate(prefix) if i not in removed] + extra
+
+
 def _sample_representative(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     """Pick ``limit`` rows spread across time, preferring representative ones.
 
@@ -374,8 +448,8 @@ def _sample_representative(items: list[dict[str, Any]], limit: int) -> list[dict
         return list(items)
     dated = [(idx, item, _history_timestamp(item)) for idx, item in enumerate(items)]
     timestamps = [ts for _, _, ts in dated if ts > 0]
-    if len(timestamps) < len(dated) // 2:
-        return items[:limit]  # not enough time signal to bucket honestly
+    if len(timestamps) * 2 < len(dated):
+        return _sample_in_arrival_order(items, limit)
 
     picked: list[tuple[int, dict[str, Any], float]] = []
     chosen: set[int] = set()
@@ -991,11 +1065,8 @@ class ProfileBuilder:
         summary["authored_expressions"] = expressions
         if len(sampled_items) < len(regular_items):
             summary["sampling_hint"] = (
-                f"共 {len(regular_items)} 条历史，按「时间分布 + 代表性权重」抽取 "
-                f"{len(sampled_items)} 条送入分析："
-                "先按时间分成若干段保证长期兴趣不被最近行为淹没，"
-                "段内优先收藏/点赞/投币等明确互动与高完播内容，"
-                "短暂划走的内容只保留少量。标题与行为摘要来自同一批样本。"
+                f"共 {len(regular_items)} 条历史，抽取 {len(sampled_items)} 条，优先明确互动。"
+                "仅在来源时间充足时分时段抽取，不能从排列顺序推断新旧。"
             )
         if contexts:
             summary["contexts"] = [line for _, _, line in contexts]

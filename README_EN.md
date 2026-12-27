@@ -454,7 +454,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Profile & chat · skip greetings → verify quotes, refs and write decisions    │
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Preferences · batch by age and size → keep live follows and dislikes         │
-│  Portrait · check quotes and votes → restore actions → verify titles          │
+│  Portrait · check quotes → sample and retain votes → verify sources           │
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Negative examples · check later likes per platform and item → evaluation     │
 │  Evaluation cancelled → requeue. Provider error → reuse valid results         │
