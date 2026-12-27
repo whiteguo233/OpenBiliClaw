@@ -211,7 +211,7 @@ class ExploreStrategy(DiscoveryStrategy):
         # 1-2 domains' query results consume the entire eval window.
         per_domain: dict[str, list[tuple[DiscoveredContent, float, bool]]] = {}
         seen_bvids: set[str] = set()
-        for (query, novelty_level, interest_anchored, domain_label, _), outcome in zip(
+        for (query, novelty_level, interest_anchored, domain_label, claimed), outcome in zip(
             request_plan[: len(search_outcomes)], search_outcomes, strict=True
         ):
             if isinstance(outcome, BaseException):
@@ -243,6 +243,8 @@ class ExploreStrategy(DiscoveryStrategy):
                     continue
                 seen_bvids.add(content.bvid)
                 content.source_strategy = self.name
+                if claimed is not None:
+                    content.source_keyword_id = claimed.id
                 if domain_label:
                     normalized_domain = re.sub(r"\s+", "", domain_label).lower()[:16]
                     content.topic_group = normalized_domain

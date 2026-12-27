@@ -276,6 +276,81 @@ def _scored(content_id: str, score: float) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+async def test_explore_credits_only_the_first_word_that_produced_an_admitted_video(
+    db: Database,
+) -> None:
+    from datetime import UTC, datetime
+
+    from openbiliclaw.config import DiscoveryConfig
+    from openbiliclaw.discovery.inspiration import AxisRow
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.runtime.keyword_fetch import KeywordFetchCoordinator
+
+    from .test_explore_strategy import FakeBilibiliClient
+
+    ordinary = _seed_used_keyword(db, _BILI, "城市声音")
+    axis = AxisRow("历史", "城市声景", "subgenre", "explore")
+    db.upsert_inspiration_axes([axis], bump_usage=False)
+    words = ["城市声音", "街头录音"]
+    db.insert_pending_keywords(
+        _BILI,
+        words,
+        "dig",
+        keyword_kind="explore",
+        metadata_by_keyword={word: {"angle_id": axis.axis_id} for word in words},
+    )
+    first, second = [
+        row["id"]
+        for row in db.conn.execute(
+            "SELECT id FROM discovery_keywords WHERE keyword_kind='explore' ORDER BY id"
+        )
+    ]
+    client = FakeBilibiliClient(
+        {
+            words[0]: [{"bvid": "BVone", "title": "钟楼报时"}],
+            words[1]: [
+                {"bvid": "BVone", "title": "钟楼报时"},
+                {"bvid": "BVtwo", "title": "河岸蝉鸣"},
+            ],
+        }
+    )
+    model = _ScoringLLM([_scored("BVone", 0.90), _scored("BVtwo", 0.20)])
+    strategy = ExploreStrategy(
+        llm_service=model,
+        bilibili_client=client,
+        keyword_fetch=KeywordFetchCoordinator(
+            database=db, discovery_config=DiscoveryConfig(unified_keyword_planner_enabled=True)
+        ),
+        llm_evaluation=False,
+    )
+    profile = _build_profile()
+    candidates = await strategy.discover(profile)
+    assert model.calls == []
+    assert [item.bvid for item in candidates] == ["BVone", "BVtwo"]
+    db.enqueue_discovery_candidates(
+        [discovered_content_to_candidate_write(item) for item in candidates]
+    )
+    assert db.keyword_yield_count(first) == db.keyword_yield_count(second) == 0
+
+    engine = ContentDiscoveryEngine(llm_service=model, database=db)
+    pipeline = DiscoveryCandidatePipeline(
+        database=db, discovery_engine=engine, pool_target_count=30
+    )
+    result = await pipeline.drain_pending(profile=profile, batch_size=30)
+    assert result["cached"] == 1
+    assert len(model.calls) == 1
+    assert db.keyword_yield_count(first) == 1
+    assert db.keyword_yield_count(second) == db.keyword_yield_count(ordinary) == 0
+    assert [item.source_keyword_id for item in candidates] == [first, second]
+    db.backfill_inspiration_axis_yield(window_days=30, now=datetime.now(UTC))
+    counts = db.conn.execute(
+        "SELECT window_uses, admissions FROM discovery_inspiration_axis WHERE axis_id=?",
+        (axis.axis_id,),
+    ).fetchone()
+    assert tuple(counts) == (2, 1)
+
+
+@pytest.mark.asyncio
 async def test_pipeline_admit_backfills_keyword_yield(db: Database) -> None:
     kid = _seed_used_keyword(db, "youtube", "kw")
     item = DiscoveredContent(
