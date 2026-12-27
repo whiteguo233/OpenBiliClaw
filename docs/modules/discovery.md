@@ -828,7 +828,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 - **fetch-only → 交共享 pipeline 延后入池**（X、YouTube）：producer 只取 raw 候选交 `discovery_candidates`，交付即 `used`（admit 由 `DiscoveryCandidatePipeline` 后续做）。
 - **真正异步**（仅小红书，扩展 out-of-band）：`claim` → 入队带 `source_keyword_id` 的 xhs 任务 → 词 `executing` → task-result 回调标 `used`/`failed`。`claim` 后被预算拒（XHS enqueue `ok=False` / 抖音 `search_aweme` 抛 `DouyinBudgetExhausted`）→ 词 `claimed → pending` 回滚。抖音插件 timeout / failed 与 XHS `rate_limited` 都按瞬时平台故障无损退回 pending、attempts 不变；SQLite 平台冷却期间 XHS producer 不再 claim / 生成新词，来源关闭时 `/next-task` 也不会消费已排队任务。
 
-**yield / 重复率端到端**：候选全程透传 `source_keyword_id`，入池（`_cache_results` 这唯一 admission 收口）按 `(source_keyword_id, content_id)` **幂等**回填 `yield_count`（与 `used` 解耦，覆盖三形态）；连续 0 产出且过保护期的 `used` 词退役为 `expired`。候选预过滤还会按 keyword 汇总 `known_candidate / known_cache / duplicate_in_batch`：某词本轮返回的所有身份都已存在时立即标记 `expired` 并补 `used_at`，让真实重复结果直接驱动下一轮换词，而不是等画像变化。
+**关键词产出与重复率**。候选全程携带 `source_keyword_id`，入池时由 `_cache_results` 按 `(source_keyword_id, content_id)` 幂等回填 `yield_count`，抓取是否完成另计。过保护期仍无入选内容的 `used` 词可退役为 `expired`。候选预过滤按词汇总 `known_candidate / known_cache / duplicate_in_batch`，某词本轮返回的内容都已存在且历史产出为零时可立即标记 `expired` 并补 `used_at`。两项检查都等该词此前送入队列的候选完成评分和准入判断。连续补货再次遇到同一条候选时会照常去重。
 
 **成本可观测**：合并调用是**一次 response**，token 无法在平台间拆分 → 统一记单一 caller `discovery.keyword_planner`（`openbiliclaw cost --by caller` 可见 search 关键词总成本随合并而塌缩）。per-platform 归因不靠冒充 token 拆分，而靠 planner 每轮 emit 的结构化 ledger（`{platform: {generated, yield}}`，`generated` 取本轮产词数、`yield` 取 `keyword_yield_total(platform)` 的累计 admit 产出），落在 `keyword planner cycle ledger` 日志行、并存于 `KeywordPlanner.last_cycle_ledger`。digest 整理另以聚合计数 `current/reused/expired_aged/expired_blocked/expired_excess` 暴露在 `last_digest_grace_ledger` 和日志中，不记录关键词、画像或 digest 正文。
 

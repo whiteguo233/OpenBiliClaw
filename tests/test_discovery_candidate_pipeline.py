@@ -2278,6 +2278,36 @@ def test_pipeline_retires_keyword_when_every_returned_identity_is_known(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_repeated_supply_keeps_the_keyword_while_its_candidate_awaits_scoring(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "multi_fill.db")
+    db.initialize()
+    db.insert_pending_keywords("bilibili", ["街拍"], "digest")
+    [word] = db.claim_keywords("bilibili", 1)
+    keyword_id = int(word["id"])
+    fresh = DiscoveredContent(
+        bvid="BVstreet", title="第一次街拍", source_strategy="search", source_keyword_id=keyword_id
+    )
+    pipeline = DiscoveryCandidatePipeline(
+        database=db,
+        discovery_engine=_SequenceProducingEngine([[fresh], [fresh]]),
+        pool_target_count=30,
+    )
+
+    supply = await pipeline.ensure_pending_supply(
+        profile=_build_profile(), strategies=["search"], limit=2, target_pending=2, max_attempts=2
+    )
+
+    assert supply["inserted"] == 1
+    db.mark_keyword_used(keyword_id)
+    row = db.conn.execute(
+        "SELECT status, yield_count FROM discovery_keywords WHERE id = ?", (keyword_id,)
+    ).fetchone()
+    assert tuple(row) == ("used", 0)
+
+
+@pytest.mark.asyncio
 async def test_pipeline_produce_and_enqueue_short_circuits_when_pool_full(
     tmp_path: Path,
 ) -> None:

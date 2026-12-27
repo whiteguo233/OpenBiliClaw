@@ -105,6 +105,31 @@ class TestIncrementKeywordYield:
 
 
 class TestRetireZeroYield:
+    def test_wait_for_all_pending_stages_before_retiring_a_zero_yield_word(
+        self, db: Database
+    ) -> None:
+        kid = _seed_used_keyword(db, _BILI, "等待评分")
+        _age_used_at(db, kid, days_ago=1)
+        item = DiscoveredContent(bvid="BVwait", title="等待评分", source_keyword_id=kid)
+        db.enqueue_discovery_candidates([discovered_content_to_candidate_write(item)])
+
+        def assert_still_waiting() -> None:
+            assert db.retire_duplicate_only_keywords([kid]) == 0
+            assert db.retire_zero_yield_keywords(_BILI, min_age_minutes=60) == 0
+
+        assert_still_waiting()
+        [row] = db.claim_discovery_candidates_for_eval(limit=1)
+        assert_still_waiting()
+        assert (
+            db.update_discovery_candidate_evaluations(
+                [{"candidate_id": row["id"], "status": "evaluated", "relevance_score": 0.8}]
+            )
+            == 1
+        )
+        assert_still_waiting()
+        db.reject_discovery_candidate(row["id"], status="rejected_franchise_quota")
+        assert db.retire_zero_yield_keywords(_BILI, min_age_minutes=60) == 1
+
     def test_retires_old_zero_yield_used_word(self, db: Database) -> None:
         kid = _seed_used_keyword(db, _BILI, "barren")
         _age_used_at(db, kid, days_ago=1)
