@@ -2074,7 +2074,7 @@ class ContentDiscoveryEngine:
         self,
         results: list[DiscoveredContent],
     ) -> None:
-        """Assign topic_group to items that lack one via embedding similarity.
+        """Prefer exact labels, then use embeddings only for unresolved groups.
 
         Items that already have a topic_group are trusted as-is — they were
         set by LLM evaluation or strategy-level inference and are already
@@ -2089,7 +2089,13 @@ class ContentDiscoveryEngine:
             # Unknown is an explicit controlled-classification outcome, not a
             # request for another scorer to guess a replacement topic.
             return
+        await self.normalize_evaluated_results(results)
         if self._embedding_service is None or not results:
+            return
+        if not any(
+            not (item.topic_group or "").strip() and (item.topic_key or "").strip()
+            for item in results
+        ):
             return
 
         from openbiliclaw.llm.embedding import cosine_similarity
@@ -2141,26 +2147,29 @@ class ContentDiscoveryEngine:
         self,
         results: list[DiscoveredContent],
     ) -> None:
-        """Normalize topic_keys across strategies via embedding-based clustering.
+        """Cluster fallback keys only where no topic group drives selection.
 
         Different strategies produce topic_keys at different granularities:
         - search: fine-grained LLM phrases ("moba经济曲线动态博弈")
         - trending/related_chain: B站 tname categories ("网络游戏")
         - explore: domain labels ("精密机械钟表修复与微观结构")
 
-        This method clusters semantically similar keys and reassigns them
-        to a canonical representative, so downstream diversity logic in
-        _compress_topic_repeats correctly recognizes same-topic items.
+        A classified item is already bucketed by its group. Rewriting the
+        source key would only change subsequent fatigue and feedback matching.
         """
         if self._embedding_service is None or not results:
             return
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
+        ungrouped = [item for item in results if not (item.topic_group or "").strip()]
+        if len(ungrouped) < 2:
+            return
+
         # Step 1: Collect unique topic_keys and embed them
         unique_keys: list[str] = []
         seen: set[str] = set()
-        for item in results:
+        for item in ungrouped:
             key = (item.topic_key or "").strip().lower()
             if key and key not in seen:
                 seen.add(key)
@@ -2219,8 +2228,8 @@ class ContentDiscoveryEngine:
         if not canonical_map:
             return
 
-        # Step 4: Reassign topic_key on items
-        for item in results:
+        # Step 4: Reassign only keys used as buckets.
+        for item in ungrouped:
             key = (item.topic_key or "").strip().lower()
             canonical_key = canonical_map.get(key)
             if canonical_key:

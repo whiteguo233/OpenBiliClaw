@@ -457,7 +457,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Negative examples · check later likes per platform and item → evaluation     │
 │  Evaluation cancelled → requeue owned items and keep retry counters           │
-│  Source or verified old query + category → track repeats and feedback         │
+│  Discovery + queue keep topics → match feedback with verified old queries     │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
 │  Item key → strategy and expiry checks → top up a thin home feed only         │

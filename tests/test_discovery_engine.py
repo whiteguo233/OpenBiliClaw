@@ -3319,6 +3319,79 @@ async def test_discovery_engine_keeps_highest_scored_duplicate() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backfill", [False, True])
+async def test_direct_discovery_keeps_classified_source_topics_without_embedding(
+    backfill: bool,
+) -> None:
+    embeddings = _CountingEmbeddingService(
+        {name: _MATCH_VEC for name in ("底片冲洗", "摄影", "陶瓷手作", "陶艺")}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    film, clay = [
+        DiscoveredContent(
+            bvid=f"BVtopic{i}",
+            title=key,
+            source_strategy="search",
+            topic_key=key,
+            topic_group=group,
+            relevance_score=0.95 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate([("底片冲洗", "摄影"), ("陶瓷手作", "陶艺")])
+    ]
+    engine.register_strategy(
+        _BackfillAwareStrategy(
+            "search",
+            [film] if backfill else [film, clay],
+            backfill_result=[clay] if backfill else [],
+        )
+    )
+
+    results = await engine.discover(_build_profile(), limit=2)
+
+    assert [(item.topic_key, item.topic_group) for item in results] == [
+        ("底片冲洗", "摄影"),
+        ("陶瓷手作", "陶艺"),
+    ]
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_embeddings", [True, False])
+async def test_direct_discovery_matches_exact_group_before_a_tied_vector(
+    with_embeddings: bool,
+) -> None:
+    embeddings = _CountingEmbeddingService({"陶艺": _MATCH_VEC, "film": _MATCH_VEC})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings if with_embeddings else None)
+    labels = [("茶碗", "陶艺"), ("冲洗", "Film"), (" film ", ""), ("", "")]
+    engine.register_strategy(
+        _RecordingStrategy(
+            "search",
+            [
+                DiscoveredContent(
+                    bvid=f"BVgroup{i}",
+                    title=f"作品 {i}",
+                    topic_key=key,
+                    topic_group=group,
+                    source_strategy="search",
+                    relevance_score=0.95 - 0.01 * i,
+                )
+                for i, (key, group) in enumerate(labels)
+            ],
+        )
+    )
+
+    results = await engine.discover(_build_profile(), limit=4)
+
+    assert {item.topic_key: item.topic_group for item in results} == {
+        "茶碗": "陶艺",
+        "冲洗": "Film",
+        " film ": "Film",
+        "": "",
+    }
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
 async def test_discovery_engine_compresses_repeated_topic_keys_in_pool() -> None:
     class _UnlimitedStrategy(_RecordingStrategy):
         async def discover(self, profile: SoulProfile, limit: int = 20) -> list[DiscoveredContent]:
