@@ -83,3 +83,32 @@ def test_overlapping_phrases_on_separate_peers_do_not_prove_a_mismatch() -> None
     ]
     copy = "沿海散步，看看港口夜景，还有海边的红色灯塔和旧防波堤。"
     assert not mismatched_copy_indices(items, {0: copy})
+
+
+@pytest.mark.parametrize("opening", ["旧城修复社：", "  @旧城修复社: "])
+def test_other_creators_explicit_byline_is_not_saved_as_the_cards_author(opening: str) -> None:
+    items: list[dict[str, object]] = [
+        {"title": "修复褪色的旧窗框", "up_name": "旧城修复社"},
+        {"title": "手工印染的三张样片", "up_name": "小镇手工坊"},
+    ]
+    assert mismatched_copy_indices(items, {0: opening + "翻新窗框", 1: opening + "印染样片"}) == {1}
+
+
+@pytest.mark.parametrize(
+    ("own", "peer", "text"),
+    [
+        ({"up_name": "城市地图", "title": "沿海日记来访"}, "沿海日记", "沿海日记：雨中散步"),
+        ({"up_name": "城市地图", "description": "作者沿海日记"}, "沿海日记", "沿海日记: 雨天"),
+        ({"up_name": "城市地图", "body_text": "和沿海日记合作"}, "沿海日记", "沿海日记：雨天"),
+        ({"up_name": "城市地图", "topic_group": "沿海日记"}, "沿海日记", "沿海日记：雨天"),
+        ({"up_name": "@沿海日记"}, "沿海日记", "沿海日记：散步"),
+        ({"up_name": "城市地图"}, "沿海日记", "聊聊沿海日记：雨中散步"),
+        ({"up_name": "城市地图"}, "沿海日记", "沿海日记里的老朋友"),
+        ({"up_name": "城市地图"}, "回顾", "回顾：雨天"),
+        ({}, "沿海日记", "沿海日记：雨天"),
+    ],
+)
+def test_batch_byline_keeps_supported_names_and_ordinary_mentions(
+    own: dict[str, object], peer: str, text: str
+) -> None:
+    assert not mismatched_copy_indices([own, {"up_name": peer}], {0: text})

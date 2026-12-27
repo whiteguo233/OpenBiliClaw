@@ -57,16 +57,41 @@ def _grams(value: object) -> Iterator[str]:
             yield text[i : i + _GRAM_SIZE]
 
 
+def _misplaced_bylines(items: list[dict[str, object]], expressions: dict[int, str]) -> set[int]:
+    """Catch an explicit peer byline, preserving quotes and collaborations."""
+    names = [str(item.get("up_name") or "").strip().lstrip("@").casefold() for item in items]
+    known = set(names)
+    mismatched: set[int] = set()
+    for index, expression in expressions.items():
+        if not names[index]:
+            continue
+        opening = re.match(r"^@?([^:：\r\n]+)[:：]", expression.lstrip())
+        if not opening:
+            continue
+        name = opening[1].strip().casefold()
+        # Require a complete creator name with at least one full matching
+        # fragment. Short names can double as everyday headings.
+        if name not in known or name in names[index] or not next(_grams(name), None):
+            continue
+        if not any(
+            name in str(items[index].get(field) or "").casefold()
+            for field in ("title", "description", "body_text", "topic_group")
+        ):
+            mismatched.add(index)
+    return mismatched
+
+
 def mismatched_copy_indices(
     items: list[dict[str, object]], expressions: dict[int, str]
 ) -> set[int]:
     """Flag strong peer quotes with no independent support on the assigned card."""
     if len(items) < 2:
         return set()
+    mismatched = _misplaced_bylines(items, expressions)
     replies = {i: set(_grams(text)) for i, text in expressions.items()}
     wanted = {gram for grams in replies.values() for gram in grams}
     if len(wanted) < _MIN_FOREIGN_GRAMS:
-        return set()
+        return mismatched
 
     # Retain only fragments present in the output, even for long source articles.
     matches = [
@@ -77,7 +102,6 @@ def mismatched_copy_indices(
     ]
     counts = Counter(gram for match in matches for gram in match)
     exclusive = [{gram for gram in match if counts[gram] == 1} for match in matches]
-    mismatched: set[int] = set()
     for i, grams in replies.items():
         if len(grams) < _MIN_FOREIGN_GRAMS or not grams.isdisjoint(exclusive[i]):
             continue
