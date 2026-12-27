@@ -181,7 +181,8 @@
 | 功能 | 状态 | 说明 |
 |------|------|------|
 | 作者反馈 | 已实现 | 近期偏好查询同时返回平台、数字 ID 与通用作者名，换批快照与直接查询使用同一结果。 |
-| 经典推荐批内顺序 | 已实现 | `persist_pool_serve_async()` 在同一事务内复核并按排名写入。首页按批次从新到旧、同批按引擎顺序展示，历史记录继续按时间倒序。[读回验证](../testing/2026-12-28-recommendation-quality.md#首页和换批的顺序) |
+| 经典推荐批内顺序 | 已实现 | `persist_pool_serve_async()` 在同一事务内复核并按排名写入。待展示记录先读新批次，同批沿用引擎顺序。API 展示时可另做同批负反馈调整，历史保持时间倒序。[读回验证](../testing/2026-12-28-recommendation-quality.md) |
+| 同批负反馈 | 已实现 | 可见推荐 ID 通过 `idx_recommendations_batch_dislikes` 定位同次写入的负反馈，再按内容身份核对最新偏好。批次标记不上送。 |
 | 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
 | 发现策略透传 | 已实现 | 仅为待展示行附带 `source_strategy`，供首页和只读预览复核同一准入规则。 |
 | 重启时的分数复核 | 已实现 | 只在分数落入两道门槛之间时按完整内容键查来源，跨平台同号记录各自适用所属策略的门槛。[边界与耗时](../testing/2026-12-28-recommendation-quality.md#重启时按需查策略) |
@@ -966,6 +967,8 @@ retired = db.retire_temporally_stale_pool_items()
 `batch_insert_eligible_recommendations_and_mark_shown()` 接收按展示顺序排列的候选。事务内按输入顺序复核、去重和写入，整批使用同一个 SQLite 时间戳。第一条通过复核的记录以自己的 ID 为批次起点，其余行把该 ID 记入 `recommendations.serve_batch_start_id`。部分提交仍按位置配对 `PoolServePersistResult.recommendation_ids` 和 `committed_bvids`。
 
 `get_recommendations(exclude_processed=True)` 先按时间与批次起点倒序，再按批内 ID 正序，最后按时效与数量限制返回待展示结果。首条被处理后，同行仍保留批次起点。默认的历史读取继续按时间与 ID 倒序。初始化按现有列检查幂等补充可空整数列，旧行无标记且视为独立记录。无需重放旧数据或重建推荐池。
+
+`get_batch_dislike_signals(recommendation_ids)` 输入当前可见的推荐 ID，一次查询返回同批仍生效的 `dislike`。同内容多条推荐共用最新偏好，同秒按缓存投影和记录 ID 消歧。旧记录的原站 ID 只有唯一命中才可用于改票。返回的目标 ID、批次、细主题、系列、平台和作者 ID 只供本地排序。初始化在补列后建局部索引，仅含负反馈记录。
 
 待展示列表把反馈为空字符串或 `NULL` 的记录视为未处理。数量上限非正时直接返回空列表。一次读取共用同一个时效判定时刻，逐条跳过失效项，收满 `limit` 条或读完就关闭游标。历史查询继续使用 SQL 数量限制并保留过期记录。
 

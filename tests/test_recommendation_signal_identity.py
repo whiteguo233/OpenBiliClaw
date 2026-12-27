@@ -355,6 +355,54 @@ def test_correcting_a_repeated_card_replaces_old_ranking_and_cover_signals(
     assert [r["feedback_type"] for r in db.get_recommendations()] == ["dislike", "like"]
 
 
+def test_batch_dislikes_respect_canonical_identity_and_same_second_corrections(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    prior = db.insert_recommendation("123", item_key="douyin:123", confidence=0.85)
+    other = db.insert_recommendation("123", item_key="twitter:123", confidence=0.85)
+    db.cache_content("BVstart", title="开场", relevance_score=0.9)
+    db.cache_content("BVend", title="结尾", relevance_score=0.9)
+    keys = ["BVstart", "douyin:123", "BVend"]
+    saved = db.persist_pool_serve([{"bvid": key, "confidence": 0.9} for key in keys], keys)
+    start, negative, end = saved.recommendation_ids
+    db.update_recommendation_feedback(negative, feedback_type="dislike")
+    db.update_recommendation_feedback(other, feedback_type="like")
+    matches = db.get_batch_dislike_signals([start, end])
+    assert {(r["recommendation_id"], r["source_platform"]) for r in matches} == {
+        (start, "douyin"),
+        (end, "douyin"),
+    }
+    # The correction arrived on an older card in the same second.
+    db.update_recommendation_feedback(prior, feedback_type="like")
+    with db.conn:
+        db.conn.execute("UPDATE recommendations SET feedback_at='2026-01-01 12:00:00'")
+    assert db.get_batch_dislike_signals([start, end]) == []
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_legacy_native_correction_only_cancels_unambiguous_batch_dislikes(
+    shared_id_pool: Database, ambiguous: bool
+) -> None:
+    db = shared_id_pool
+    db.cache_content("BVstart", title="开场", relevance_score=0.9)
+    db.cache_content("BVend", title="结尾", relevance_score=0.9)
+    keys = ["douyin:123", "BVstart", "BVend"]
+    saved = db.persist_pool_serve([{"bvid": key, "confidence": 0.9} for key in keys], keys)
+    negative, start, end = saved.recommendation_ids
+    db.update_recommendation_feedback(negative, feedback_type="dislike")
+    with db.conn:
+        if not ambiguous:
+            db.conn.execute(
+                "UPDATE content_cache SET content_id='456' WHERE item_key='twitter:123'"
+            )
+        db.conn.execute(
+            "INSERT INTO recommendations (bvid, feedback_type, feedback_at) "
+            "VALUES ('123', 'like', datetime('now', '+1 minute'))"
+        )
+    assert bool(db.get_batch_dislike_signals([start, end])) is ambiguous
+
+
 def test_delayed_feedback_cannot_cross_platforms_or_overwrite_a_correction(
     shared_id_pool: Database,
 ) -> None:

@@ -1152,12 +1152,13 @@ _RECOMMENDATION_DETAIL_SQL = f"""
 # Keep individual card actions in history, but learn only once per content
 # identity. For second-resolution ties use the last action projected onto
 # the cache under the writer lock. A user can revisit an older card last.
+_LATEST_VOTE_ORDER = "r.feedback_at DESC, (r.feedback_type = c.feedback_type) DESC, r.id DESC"
 _RANKED_PREFERENCE_SIGNALS_SQL = f"""
     WITH votes AS (
         SELECT r.id, r.feedback_type, r.feedback_at, c.item_key,
                ROW_NUMBER() OVER (
                    PARTITION BY c.item_key
-                   ORDER BY r.feedback_at DESC, (r.feedback_type = c.feedback_type) DESC, r.id DESC
+                   ORDER BY {_LATEST_VOTE_ORDER}
                ) AS vote_rank
         FROM recommendations AS r
         JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
@@ -13154,6 +13155,50 @@ class Database:
         )
         return [dict(row) for row in cursor.fetchall()]
 
+    def get_batch_dislike_signals(self, recommendation_ids: Sequence[int]) -> list[dict[str, Any]]:
+        """Match visible cards to current dislikes from the same serving transaction.
+
+        A legacy single insert has no siblings. Timestamps cannot identify
+        a batch because multiple serves can complete in the same second.
+        """
+        ids = tuple(dict.fromkeys(recommendation_ids))
+        if len(ids) < 2:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        # Probe only the visible batch anchors, then resolve conflicting
+        # votes by canonical key and legacy identifiers. NOT INDEXED keeps
+        # the inner lookup on the small set of integer primary keys instead
+        # of scanning the full feedback index for each visible sibling.
+        disliked_key = _RECOMMENDATION_ITEM_KEY_SQL.replace("r.", "d.")
+        cursor = self.conn.execute(
+            f"""
+            SELECT t.id AS recommendation_id, COALESCE(t.serve_batch_start_id, t.id) AS batch_id,
+                   item.topic_key, item.franchise_key, item.source_platform, item.up_mid
+            FROM recommendations AS t
+            CROSS JOIN recommendations AS d
+              ON COALESCE(d.serve_batch_start_id, d.id) = COALESCE(t.serve_batch_start_id, t.id)
+            JOIN content_cache AS item ON item.item_key = {disliked_key}
+            WHERE t.id IN ({placeholders}) AND COALESCE(t.feedback_type, '') = ''
+              AND d.feedback_type = 'dislike'
+              AND d.id = (
+                  SELECT r.id FROM recommendations AS r NOT INDEXED
+                  JOIN content_cache AS c ON c.item_key = item.item_key
+                  WHERE r.id IN (
+                      SELECT id FROM recommendations WHERE item_key = item.item_key
+                      UNION ALL SELECT id FROM recommendations WHERE bvid = item.bvid
+                      UNION ALL SELECT id FROM recommendations
+                          WHERE bvid = item.content_id AND item.content_id != ''
+                  )
+                    AND r.feedback_type IN ('like', 'save', 'dislike')
+                    AND {_RECOMMENDATION_ITEM_KEY_SQL} = c.item_key
+                  ORDER BY {_LATEST_VOTE_ORDER}
+                  LIMIT 1
+              )
+            """,
+            ids,
+        )
+        return [dict(row) for row in cursor]
+
     def get_recommendations(
         self,
         limit: int = 100,
@@ -15835,6 +15880,9 @@ class Database:
         self.conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_recommendations_created_id
                 ON recommendations (created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_recommendations_batch_dislikes
+                ON recommendations (COALESCE(serve_batch_start_id, id))
+                WHERE feedback_type = 'dislike';
             CREATE INDEX IF NOT EXISTS idx_recommendations_bvid
                 ON recommendations (bvid);
             CREATE INDEX IF NOT EXISTS idx_events_type_id

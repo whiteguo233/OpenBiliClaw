@@ -10794,6 +10794,14 @@ def create_app(
             # boundary even if the pool was empty or serving failed.
             rows, snapshot_expires_at = _visible_page(history)
 
+        load_dislikes = getattr(ctx.database, "get_batch_dislike_signals", None)
+        if len(rows) > 1 and callable(load_dislikes):
+            from openbiliclaw.recommendation.curator import prioritize_batch_alternatives
+
+            rows = prioritize_batch_alternatives(
+                rows, load_dislikes([int(row["id"]) for row in rows])
+            )
+
         return RecommendationListResponse(
             items=[
                 RecommendationOut(

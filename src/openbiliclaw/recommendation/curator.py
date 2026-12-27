@@ -14,6 +14,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import groupby, pairwise
 from typing import TYPE_CHECKING
 
 from openbiliclaw.discovery.temporal import (
@@ -36,6 +37,8 @@ from openbiliclaw.sources.platforms import (
 )
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from openbiliclaw.discovery.engine import DiscoveredContent
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
     from openbiliclaw.storage.database import Database
@@ -243,6 +246,11 @@ _FEEDBACK_DISLIKE_TOPIC_PENALTY: float = 0.10
 # fresh content but doesn't outright suppress.
 _FEEDBACK_DISLIKE_FRANCHISE_PENALTY: float = 0.07
 _FEEDBACK_LIKE_TOPIC_BONUS: float = 0.05
+# Replayed eight confidence margins for already served cards. 0.02 was
+# the largest that kept every observed positive in the first three in
+# both development slices. Revisit with a new scorer or more feedback.
+# See docs/testing/2026-12-28-recommendation-quality.md.
+_SIBLING_DISLIKE_MARGIN = 0.02
 _AMPLIFICATION_OVER_BUDGET_PENALTY: float = 0.35
 _POOL_LOW_THRESHOLD: int = 50
 _DEFAULT_WEIGHTS = ScoringWeights()
@@ -300,6 +308,104 @@ def _feedback_row_topics(row: dict[str, object]) -> frozenset[str]:
         normalize_amplification_key(str(row.get("topic_group", "") or "")),
     )
     return frozenset(value for value in values if value)
+
+
+def _sibling_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
+    """Only a fine topic, series or platform-scoped numeric creator identifies a repeat."""
+    keys: set[tuple[str, object]] = set()
+    for field_name in ("topic_key", "franchise_key"):
+        label = normalize_amplification_key(str(row.get(field_name) or ""))
+        if label:
+            keys.add((field_name, label))
+    author = _author_key(row.get("source_platform"), row.get("up_mid"), None, None)
+    if author:
+        keys.add(("author", author))
+    return keys
+
+
+def _batch_repeats(rows: list[dict[str, Any]]) -> tuple[int, ...]:
+    """Count adjacent matches and extra copies in the first three on each topic axis."""
+    counts: list[int] = []
+    for key in ("topic_key", "topic_group"):
+        tags = [normalize_amplification_key(str(row.get(key) or "")) for row in rows]
+        counts.append(sum(1 for a, b in pairwise(tags) if a and a == b))
+        head = [tag for tag in tags[:3] if tag]
+        counts.append(len(head) - len(set(head)))
+    return tuple(counts)
+
+
+def prioritize_batch_alternatives(
+    rows: list[dict[str, Any]], dislikes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Move close alternatives ahead of a disliked card's peers within their original batch."""
+    if not dislikes:
+        return rows
+    batches = {signal["recommendation_id"]: signal["batch_id"] for signal in dislikes}
+    avoided: dict[int, set[tuple[str, object]]] = {}
+    for signal in dislikes:
+        avoided.setdefault(signal["batch_id"], set()).update(_sibling_keys(signal))
+
+    ordered: list[dict[str, Any]] = []
+    for batch, group in groupby(rows, key=lambda row: batches.get(row["id"])):
+        original = list(group)
+        if batch is None or len(original) < 2:
+            ordered.extend(original)
+            continue
+        peers = {row["id"] for row in original if _sibling_keys(row) & avoided[batch]}
+        end = len(ordered) + len(original)
+        moved = _move_batch_alternatives(original, peers, before=ordered, after=rows[end:])
+        ordered.extend(moved)
+    return ordered
+
+
+def _move_batch_alternatives(
+    original: list[dict[str, Any]],
+    peers: set[int],
+    *,
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not peers or len(peers) == len(original):
+        return original
+
+    def repeats(candidate: list[dict[str, Any]]) -> tuple[int, ...]:
+        # The first or last card can land next to a matching topic from a
+        # different batch. Protect both the group and the visible screen.
+        counts = _batch_repeats(candidate)
+        if before or after:
+            counts += _batch_repeats(before + candidate + after)
+        return counts
+
+    baseline = repeats(original)
+
+    def preserves_spacing(candidate: list[dict[str, Any]]) -> bool:
+        current = repeats(candidate)
+        return all(a <= b for a, b in zip(current, baseline, strict=True))
+
+    # Moving a block together may be safe when moving its first card alone
+    # would leave matching topics adjacent. Try the complete order first.
+    for check_each in (False, True):
+        result = original
+        for index, row in enumerate(original):
+            if row["id"] in peers:
+                continue
+            # Cross only consecutive peers. Neither set changes its own order.
+            start = index
+            while start and result[start - 1]["id"] in peers:
+                gap = float(result[start - 1]["confidence"]) - float(row["confidence"])
+                if not math.isfinite(gap) or (
+                    gap > _SIBLING_DISLIKE_MARGIN and not math.isclose(gap, _SIBLING_DISLIKE_MARGIN)
+                ):
+                    break
+                start -= 1
+            for position in range(start, index):
+                trial = result[:position] + [row] + result[position:index] + result[index + 1 :]
+                if not check_each or preserves_spacing(trial):
+                    result = trial
+                    break
+        if check_each or preserves_spacing(result):
+            return result
+    return original
 
 
 # ---------------------------------------------------------------------------

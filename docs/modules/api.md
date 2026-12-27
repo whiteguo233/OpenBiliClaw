@@ -625,10 +625,12 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 
 `GET /api/recommendations` 先取 40 条待展示记录，按分数、最新避雷、时效和同系列最多两条的上限计算前 20 张可见卡。可见卡不足 10 张、有库存且未在初始化时，沿用预生成文案尝试补充一批，最多 10 张。仅原始待展示窗口为空时可跳过 30 秒间隔。库存检查或补充后重新校验有效期，补充失败时仍返回原来可展示的卡片。预览只读，不占用补位机会。见[首页补位回放](../testing/2026-12-28-recommendation-quality.md#首页可见卡与补位)。
 
+经典首页在确定可见卡片后调用 `get_batch_dislike_signals` 和 `prioritize_batch_alternatives`。只在同批内调整顺序，不增加模型调用或写推荐历史。调整在下一次读取时可见，已经显示的列表仍由客户端控制。导演模式继续恢复持久化的原屏。
+
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
 | `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。与首页使用同一策略门槛，先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
-| `GET /api/recommendations` | ✅ | 读取未处理历史，按过滤与系列限额后的可见数量决定是否补位。经典模式新批在前，同批保留引擎排序，预览共用该顺序。1 秒快照仅在 TTL 与避雷摘要均有效时复用。加载期间避雷项变化会重读，在系列上限之前过滤。 |
+| `GET /api/recommendations` | ✅ | 按过滤与系列限额后的可见数量决定是否补位。经典模式先读新批次，同批默认保留引擎排序。当前批的有效负反馈可使分数接近的其他内容提前，预览共用该顺序。1 秒快照仅在时效和避雷摘要均有效时复用。 |
 | `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
 | `GET /api/notifications/pending` | ✅ | 单条候选在返回前按最新 dislike 复核；模糊命中时不使用多卡窗口的“全灭恢复”保护。 |
 | profile edit / `POST /api/feedback` | ✅ | durable edit 或单卡反馈 projection 完成后立即失效 recommendation snapshot；单卡反馈仍由 `exclude_processed` 同步隐藏。 |

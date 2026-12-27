@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
 from openbiliclaw.config import Config
-from openbiliclaw.recommendation.curator import PoolCurator
+from openbiliclaw.recommendation.curator import PoolCurator, prioritize_batch_alternatives
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import SoulProfile
 from openbiliclaw.storage.database import Database
@@ -38,6 +38,135 @@ def _stock(db: Database, prefix: str) -> None:
             relevance_score=0.96 - 0.04 * i,
             source="search",
         )
+
+
+def test_home_reacts_to_dislike_without_reordering_other_batches_or_history(tmp_path: Path) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+
+    with closing(Database(tmp_path / "respond.db")) as db:
+        memory = MemoryManager(tmp_path, database=db)
+        memory.initialize()
+
+        def batch(prefix: str) -> list[int]:
+            signals = [
+                ("街头 摄影", "城市纪实", 101),
+                ("街头  摄影", "", 102),
+                ("纪录片", "城市纪实", 103),
+                ("旅行", "", 101),
+                ("星空摄影", "", 104),
+                ("木工", "", 105),
+                ("咖啡", "", 106),
+            ]
+            rows = []
+            for i, (topic, series, author) in enumerate(signals):
+                key = f"{prefix}{i}"
+                db.cache_content(
+                    key,
+                    title=topic,
+                    topic_key=topic,
+                    topic_group="摄影" if i in (0, 1, 4) else topic,
+                    franchise_key=prefix + series if series else "",
+                    up_mid=author,
+                    relevance_score=0.9,
+                    pool_expression="看看" + topic,
+                    pool_topic_label=topic,
+                    source="search",
+                )
+                rows.append({"bvid": key, "expression": "看看" + topic, "confidence": 0.9})
+            saved = db.persist_pool_serve(rows, [str(row["bvid"]) for row in rows])
+            return list(saved.recommendation_ids)
+
+        old = batch("BVearlier")
+        new = batch("BVnew")
+        app = create_app(database=db, memory_manager=memory, soul_engine=_Soul())
+        with closing(TestClient(app)) as client:
+
+            def ids(path: str = "/api/recommendations") -> list[int]:
+                result = client.get(path, params={"limit": 20})
+                assert result.status_code == 200
+                return [row["id"] for row in result.json()["items"]]
+
+            assert ids() == new + old
+            result = client.post(
+                "/api/feedback",
+                json={
+                    "recommendation_id": new[0],
+                    "feedback_type": "dislike",
+                    "request_id": "home-dislike",
+                },
+            )
+            assert result.status_code == 200
+            expected = new[4:] + new[1:4] + old
+            assert ids() == expected
+            assert ids("/api/recommendations/preview") == expected
+            assert [r["id"] for r in db.get_recommendations(limit=20)] == list(reversed(old + new))
+            changed = client.post(
+                "/api/feedback",
+                json={
+                    "recommendation_id": new[0],
+                    "feedback_type": "like",
+                    "request_id": "home-change-mind",
+                },
+            )
+            assert changed.status_code == 200
+            assert ids() == new[1:] + old
+
+
+@pytest.mark.parametrize(
+    ("platform", "author_id", "confidence", "order"),
+    [
+        ("bilibili", 12, 0.88, [2, 1]),
+        ("bilibili", 12, 0.879, [1, 2]),
+        ("douyin", 12, 0.90, [1, 2]),
+        ("bilibili", 0, 0.90, [1, 2]),
+    ],
+)
+def test_batch_dislike_requires_a_close_alternative_and_strong_identity(
+    platform: str, author_id: int, confidence: float, order: list[int]
+) -> None:
+    rows = [
+        dict(id=1, source_platform=platform, up_mid=author_id, up_name="同名", confidence=0.9),
+        dict(id=2, confidence=confidence),
+    ]
+    signals = [
+        dict(recommendation_id=i, batch_id=1, source_platform="bilibili", up_mid=12, up_name="同名")
+        for i in (1, 2)
+    ]
+    result = prioritize_batch_alternatives(rows, signals)
+    assert [r["id"] for r in result] == order
+    assert [r["id"] for r in rows] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("groups", "expected"),
+    [
+        (["甲", "乙", "甲"], [1, 2, 3]),
+        (["甲", "乙", "丙", "乙", "丁"], [2, 3, 1, 4, 5]),
+    ],
+)
+def test_batch_dislike_never_clusters_topics_or_adds_repeats_to_the_first_three(
+    groups: list[str], expected: list[int]
+) -> None:
+    rows = [
+        dict(id=i, topic_key=f"主题{i}", topic_group=group, confidence=0.9)
+        for i, group in enumerate(groups, 1)
+    ]
+    signals = [dict(recommendation_id=row["id"], batch_id=1, topic_key="主题1") for row in rows]
+    result = prioritize_batch_alternatives(rows, signals)
+    assert [r["id"] for r in result] == expected
+
+
+@pytest.mark.parametrize("start", [1, 2])
+def test_batch_feedback_preserves_spacing_across_the_visible_batch_boundary(start: int) -> None:
+    rows = [
+        dict(id=i, topic_key=f"主题{i}", topic_group=topic, confidence=0.9)
+        for i, topic in enumerate(["摄影", "木工", "摄影"], 1)
+    ]
+    signals = [
+        dict(recommendation_id=i, batch_id=start, topic_key=f"主题{start}")
+        for i in [start, start + 1]
+    ]
+    assert prioritize_batch_alternatives(rows, signals) == rows
 
 
 @pytest.mark.parametrize(

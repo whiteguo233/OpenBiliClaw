@@ -71,6 +71,7 @@ HTTPS URL。
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 同批负反馈 | 已实现 | 已生成卡片按最近一次有效反馈调整，批次边界、数量和历史保持不变。只在置信度接近时减少细主题、系列和同平台作者的重复。[回放与边界](../testing/2026-12-28-recommendation-quality.md#已生成卡片如何响应不感兴趣) |
 | 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
 | 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
 | 推荐向量复用 | 已实现 | 预热、实时兴趣排序和多样性共用发现预筛的文本。单一兴趣无需请求向量，短简介可以用正文补充主题。 |
@@ -596,6 +597,8 @@ Content-Type: application/json
 惊喜与普通推荐互斥：被惊喜通道认领的内容（已作为惊喜送达过，或 delight 分数达动态阈值、正式 `pool_expression / pool_topic_label` 已就绪，且 `delight_reason / delight_hook` 已同步为它们的精确快照）会被 `get_pool_candidates` / `count_pool_candidates` 的 servable 闸门排除，普通推荐 serve 与「还有 N 条」计数都不会再出同一条内容。认领不接受可能来自旧版的任意非空 `reason/hook`；尚未生成正式文案或快照尚未同步的行不会被认领，前者仍可进入 expression-copy backlog，后者等待 profile-aware scorer 决定是否进入惊喜。
 
 ### PoolCurator
+
+`prioritize_batch_alternatives(rows, dislikes)` 处理经典首页与预览的可见卡片。用户点「不感兴趣」后，下次读取可让同批其他内容提前。命中信号限规范化后的相同细主题、同一系列或同平台数字作者 ID。大类和显示名不能单独触发。替代项的置信度可以更高或持平，较低时与每张被越过卡片的差值不得超过 0.02。两组各自保留原顺序。先尝试整组调整，若重复增加再尝试逐项移动。批内和全屏都检查细主题和大类的相邻重复与前三重复，不增加任何一项。无反馈、无替代、改票成喜欢都保留原序。
 
 ```python
 from openbiliclaw.recommendation.curator import PoolCurator
