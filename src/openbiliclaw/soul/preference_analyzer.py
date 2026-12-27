@@ -96,6 +96,7 @@ _COMPACT_METADATA_KEYS = frozenset(
         "watch_seconds",
         "video_duration_seconds",
         "feedback_type",
+        "feedback_note",
         "reaction",
         "signal_strength",
         # Retraction discount flag (Phase 0): kept so the budget-overflow /

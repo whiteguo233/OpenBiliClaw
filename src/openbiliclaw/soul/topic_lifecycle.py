@@ -278,6 +278,9 @@ def scan_lifecycle(
             _safe_delta(current, ref).total_seconds() / 86400.0 if ref is not None else None
         )
 
+        if item.get("card_explicit") is True and state == ACTIVE:
+            result.append(item)
+            continue
         if state == TRIAL:
             first_seen = _parse_dt(item.get("first_seen"))
             if (

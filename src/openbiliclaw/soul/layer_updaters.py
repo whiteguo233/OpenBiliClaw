@@ -35,6 +35,80 @@ logger = logging.getLogger(__name__)
 _FEEDBACK_LEDGER_SOURCE = "feedback"
 
 
+def _preference_event(sig: dict[str, object], payload: dict[str, Any]) -> dict[str, Any]:
+    """Expose the user's own card note to both full and compact analysis."""
+    event = dict(payload)
+    if sig.get("signal_type") == SignalType.FEEDBACK.value and "feedback_type" in payload:
+        event["event_type"] = "feedback"
+        event["metadata"] = {
+            "feedback_type": payload["feedback_type"],
+            "feedback_note": payload.get("note", ""),
+        }
+    return event
+
+
+def _protect_card_requests(
+    comments: list[str], preference: dict[str, Any], frozen: set[str]
+) -> None:
+    """Only promote an unambiguous topic explicitly named by the user."""
+    import re
+
+    def key(value: object) -> str:
+        return "".join(str(value).casefold().split())
+
+    topics: dict[str, list[dict[str, Any]]] = {}
+    for item in preference.get("interests", []):
+        if isinstance(item, dict) and item.get("state") != "archived":
+            name = key(item.get("name", ""))
+            topics.setdefault(name, []).append(item)
+            base = re.sub(r"[（(][^()（）]*[）)]$", "", name)
+            if base and base != name:
+                topics.setdefault(base, []).append(item)
+    blocked = {key(t) for t in frozen}
+    dislikes = [key(t) for t in preference.get("disliked_topics", []) if t]
+    for note in comments:
+        text = key(note).rstrip("。！!~～")
+        match = re.fullmatch(
+            r"(?:我(?:一直|长期|一向)(?:都)?喜欢|"
+            r"(?:请|希望你)?(?:以后|今后|长期|持续|以后请)(?:可以)?(?:多多|多|优先|继续)?"
+            r"(?:给我)?推(?:荐)?(?:给我)?(?:一些|一点|点)?|"
+            r"(?:请)?(?:撤回长期偏好[：:]|以后别再推荐|我不再喜欢))"
+            r"([a-z0-9一-鿿+·-]{2,40})",
+            text,
+        )
+        if not match:
+            continue
+        topic = match[1]
+        rows = topics.get(topic, [])
+        if len(rows) != 1 or topic in blocked:
+            continue
+        row = rows[0]
+        if key(row.get("name", "")) in blocked:
+            continue
+        if row.get("card_explicit") and str(row.get("source", "")).casefold() in (
+            "dialogue",
+            "对话",
+        ):
+            row.pop("card_explicit", None)
+            continue
+        if text.startswith(("撤回", "请撤回", "以后别", "请以后别", "我不再", "请我不再")):
+            if row.pop("card_explicit", False):
+                row.pop("explicit_protected", None)
+                row.pop("memory_layer", None)
+            continue
+        if re.search("不|别|暂时|今天|这次|这条|这个|这部|这种|最近|但是|除外|仅限", topic):
+            continue
+        if any(t and (t in key(row["name"]) or topic in t) for t in dislikes):
+            continue
+        if row.get("explicit_protected") or row.get("memory_layer") == "explicit":
+            continue
+        if str(row.get("source", "")).casefold() in ("dialogue", "对话"):
+            continue
+        row.update(
+            card_explicit=True, explicit_protected=True, memory_layer="explicit", state="active"
+        )
+
+
 def _feedback_signal_ids(signals: list[dict[str, object]]) -> list[str]:
     """Signal ids of the FEEDBACK rows in this batch (empty ⇒ not a feedback batch)."""
     return [
@@ -298,10 +372,16 @@ async def _update_interest(
     """
     # Convert signals back to event format for PreferenceAnalyzer
     events: list[dict[str, Any]] = []
+    comments: list[str] = []
     for sig in signals:
         payload = sig.get("payload", {})
         if isinstance(payload, dict):
-            events.append(dict(payload))
+            events.append(_preference_event(sig, payload))
+            if (
+                sig.get("signal_type") == SignalType.FEEDBACK.value
+                and payload.get("feedback_type") == "comment"
+            ):
+                comments.append(str(payload.get("note", "")))
 
     if not events:
         return LayerUpdateResult(layer=OnionLayer.INTEREST, changed=False)
@@ -331,6 +411,7 @@ async def _update_interest(
 
     # Topic freeze (Phase 2): hold back new/upgraded weights on topics under an
     # open confusion so main behavior/feedback updates cannot bypass the freeze.
+    frozen_topics: set[str] = set()
     database = getattr(memory, "_database", None)
     if database is not None:
         try:
@@ -371,6 +452,9 @@ async def _update_interest(
             feedback_hooks.archive_dislikes(updated_preference, sorted(newly_added_dislikes))
         except Exception:
             logger.debug("feedback dislike archive hook failed", exc_info=True)
+
+    if comments:
+        _protect_card_requests(comments, updated_preference, frozen_topics)
 
     # Persist flat preference (unchanged pipeline)
     preference_layer.data.clear()
