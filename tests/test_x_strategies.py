@@ -164,6 +164,39 @@ async def test_search_strategy_falls_back_to_interest_names_without_llm() -> Non
 
 
 @pytest.mark.asyncio
+async def test_search_uses_only_eligible_profile_seeds_but_honors_explicit_queries() -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _profile()
+    for interest in profile.preferences.interests:
+        interest.state = "archived"
+    llm = _FakeLLMService('{"keywords":[]}')
+    client = _FakeXClient()
+    strategy = XSearchStrategy(client=client, llm_service=llm, keywords_per_run=2)
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await strategy.discover(profile)
+        assert llm.calls == client.calls == []
+        await strategy.discover(profile, query="rust async")
+        assert [call[1][0] for call in client.calls] == ["rust async"]
+        assert not llm.calls
+
+        profile.preferences.interests.extend(
+            InterestTag(name=name, category="创作", weight=weight)
+            for name, weight in [("印刷", 0.2), ("纸艺", 0.6), (" 纸艺 ", 0.5)]
+        )
+        await strategy.discover(profile)
+        assert len(llm.calls) == 1
+        assert [call[1][0] for call in client.calls[1:]] == ["纸艺", "印刷"]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_search_strategy_falls_back_on_llm_failure() -> None:
     class _BoomLLM(_FakeLLMService):
         async def complete_structured_task(self, **kwargs: object) -> object:

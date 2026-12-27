@@ -617,6 +617,20 @@ def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[Intere
     return sorted(interests, key=lambda tag: _coerce_profile_float(tag.weight), reverse=True)
 
 
+def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
+    """Return distinct usable search seeds, ranking before deduplication and limiting."""
+    if limit <= 0:
+        return []
+    names: dict[str, None] = {}
+    for tag in ranked_content_interests(profile):
+        name = str(tag.name or "").strip()
+        if name:
+            names[name] = None
+            if len(names) == limit:
+                break
+    return list(names)
+
+
 class ContentInterest(TypedDict):
     """A prompt-ready interest with its original category and weight."""
 

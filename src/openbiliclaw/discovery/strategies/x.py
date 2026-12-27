@@ -39,6 +39,7 @@ from openbiliclaw.discovery.strategies._utils import build_query_generation_prof
 from openbiliclaw.discovery.x_normalize import normalize_tweet
 from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import ranked_query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -241,13 +242,14 @@ class XSearchStrategy:
         return results
 
     async def _generate_keywords(self, profile: SoulProfile) -> list[str]:
-        if not profile.preferences.interests:
+        fallback = ranked_query_interest_names(profile, self.keywords_per_run)
+        if not fallback:
             return []
         keywords = await self._llm_keywords(profile)
         # Deterministic fallback when LLM is unavailable / fails / returns
         # nothing — so the unified planner (and the legacy path) never loses X
         # to a transient failure (mirrors B站/YouTube/抖音).
-        return keywords or _x_interest_fallback(profile, self.keywords_per_run)
+        return keywords or fallback
 
     async def _llm_keywords(self, profile: SoulProfile) -> list[str]:
         if self.llm_service is None:
@@ -284,24 +286,6 @@ def _build_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
         + "请基于上面画像里的兴趣（interests / interest_domains），结合 disliked_topics 避雷，"
         + f"输出 {count} 个适合 X 搜索的关键词。"
     )
-
-
-def _x_interest_fallback(profile: SoulProfile, count: int) -> list[str]:
-    """Deterministic interest-name keywords (mirrors B站/YouTube/抖音 fallback)."""
-    ranked = sorted(
-        profile.preferences.interests, key=lambda tag: float(tag.weight or 0.0), reverse=True
-    )
-    seen: set[str] = set()
-    out: list[str] = []
-    for tag in ranked:
-        name = str(tag.name).strip()
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        out.append(name)
-        if len(out) >= count:
-            break
-    return out
 
 
 # ── XForYouStrategy ──────────────────────────────────────────────────

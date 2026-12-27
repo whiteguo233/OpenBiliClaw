@@ -297,7 +297,7 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 
 ## 公开 API
 
-`KeywordPlanner.run_once()` 在模型不可用或漏掉平台时，依据 `ranked_content_interests(profile)` 选取备用词。
+`KeywordPlanner.run_once()` 在模型不可用或漏掉平台时，依据 `ranked_query_interest_names(profile, limit)` 选取备用词，与 X 和小红书独立生成共用名称去重和排名规则。
 归档过滤打开时，已归档的领域与子兴趣都不能成为主动生成备用词的依据。不删除历史搜索记录，库存宽限期和旧词循环规则保持不变。
 
 补货接口不变。`tests/refill_prompts.py` 仅供测试端的并发与重试计量使用。它检查用户消息候选批次之前的 `tone_profile` 或 `source_context` 分区，不依赖系统指令是否提及输出字段，也不把候选正文当作任务标记。

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 
 from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import ranked_query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.service import LLMService
@@ -67,12 +68,13 @@ async def generate_xhs_keywords(
     Falls back to the profile's interest names (deterministic) when the LLM is
     unavailable / fails / returns nothing usable, so the unified keyword planner
     (and the legacy path) never loses xhs to a transient LLM failure. Returns an
-    empty list only when the profile has no usable interests.
+    empty list when the request is empty or the profile has no usable interests.
     """
-    if not profile.preferences.interests:
+    fallback = ranked_query_interest_names(profile, count)
+    if not fallback:
         return []
     keywords = await _llm_xhs_keywords(llm_service, profile, count)
-    return keywords or _interest_name_fallback(profile, count)
+    return keywords or fallback
 
 
 async def _llm_xhs_keywords(
@@ -120,21 +122,3 @@ async def _llm_xhs_keywords(
         if len(keywords) >= count:
             break
     return keywords
-
-
-def _interest_name_fallback(profile: SoulProfile | OnionProfile, count: int) -> list[str]:
-    """Deterministic interest-name keywords (mirrors B站/YouTube/抖音 fallback)."""
-    ranked = sorted(
-        profile.preferences.interests, key=lambda tag: float(tag.weight or 0.0), reverse=True
-    )
-    seen: set[str] = set()
-    out: list[str] = []
-    for tag in ranked:
-        name = str(tag.name).strip()
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        out.append(name)
-        if len(out) >= count:
-            break
-    return out

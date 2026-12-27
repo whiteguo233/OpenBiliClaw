@@ -81,7 +81,7 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords_with_presence_and_explore_domains,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.soul.profile_views import ranked_content_interests
+from openbiliclaw.soul.profile_views import ranked_query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.config import Config, DiscoveryConfig
@@ -1496,7 +1496,7 @@ class KeywordPlanner:
                     # Call failed entirely, or the model omitted this platform →
                     # deterministic interest-name fallback (P1.3 mirror).
                     cap = max(0, int(self._discovery.gen_batch))
-                    words = self._interest_fallback(profile, cap)
+                    words = ranked_query_interest_names(profile, cap)
 
             if declined:
                 ledger[platform] = 0
@@ -2400,20 +2400,3 @@ class KeywordPlanner:
             logger.info("keyword planner skipped: soul profile unavailable: %s", exc)
             return None
         return cast("SoulProfile | None", profile)
-
-    @staticmethod
-    def _interest_fallback(profile: SoulProfile, count: int) -> list[str]:
-        """Deterministic weight-ranked interest names (mirrors P1.3 XHS/X)."""
-        if count <= 0:
-            return []
-        seen: set[str] = set()
-        out: list[str] = []
-        for tag in ranked_content_interests(profile):
-            name = str(tag.name).strip()
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            out.append(name)
-            if len(out) >= count:
-                break
-        return out

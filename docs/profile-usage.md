@@ -48,6 +48,10 @@ before ranking. Child interests inherit the parent exclusion. The default
 `recommend`) apply the configured value when building their engines. Callers
 apply their existing size limits.
 
+`ranked_query_interest_names(profile, limit)` supplies the planner, X and
+Xiaohongshu with weight-ranked fallback terms. It deduplicates trimmed names
+before limiting. Standalone generation skips a request with no usable names.
+
 `content_interest_candidates(profile, skip_visible=False)` deduplicates names
 within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid
 repeating the first 48 names in its compact view. Live copy considers the
