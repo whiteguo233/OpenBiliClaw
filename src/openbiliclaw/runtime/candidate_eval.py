@@ -430,7 +430,7 @@ class CandidateEvalCoordinator:
             try:
                 outcome = task.result()
             except asyncio.CancelledError:
-                self._release_once(claim, reason="evaluation cancelled")
+                self._release_once(claim, reason="evaluation cancelled", cancelled=True)
                 continue
             except Exception as exc:
                 self._release_once(claim, reason=str(exc))
@@ -450,7 +450,7 @@ class CandidateEvalCoordinator:
                     admission_limit=admission_headroom,
                 )
             except asyncio.CancelledError:
-                self._release_once(claim, reason="evaluation cancelled")
+                self._release_once(claim, reason="evaluation cancelled", cancelled=True)
                 raise
             except Exception as exc:
                 self._release_once(claim, reason=str(exc))
@@ -704,14 +704,23 @@ class CandidateEvalCoordinator:
                     task.cancel()
             if entries:
                 await asyncio.gather(*(task for task, _claim in entries), return_exceptions=True)
-            for _task, claim in entries:
-                self._release_once(claim, reason="coordinator stopping")
+            for task, claim in entries:
+                error = None if task.cancelled() else task.exception()
+                if error is not None:
+                    self._release_once(claim, reason=str(error))
+                else:
+                    self._release_once(claim, reason="coordinator stopping", cancelled=True)
 
-    def _release_once(self, claim: Any, *, reason: str) -> None:
+    def _release_once(self, claim: Any, *, reason: str, cancelled: bool = False) -> None:
         token = str(getattr(claim, "token", ""))
         if token in self._released_tokens:
             return
         self._released_tokens.add(token)
+        if cancelled:
+            cancel = getattr(self.pipeline, "cancel_claim", None)
+            if callable(cancel):
+                cancel(claim)
+                return
         self.pipeline.release_claim(claim, reason=reason, increment_attempts=False)
 
     @staticmethod

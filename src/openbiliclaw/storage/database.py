@@ -8178,6 +8178,26 @@ class Database:
         )
         return int(cursor.rowcount)
 
+    def cancel_discovery_evaluation_claim(
+        self, candidate_ids: Sequence[int], *, claim_token: str
+    ) -> int:
+        """Return interrupted work to the queue without recording a failed evaluation.
+
+        Keep the queue order, semantic review marker and any existing
+        temporal review backoff. A replacement claim owns its own outcome.
+        """
+        ids = [int(value) for value in candidate_ids if int(value) > 0]
+        if not ids or not claim_token:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        cursor = self._execute_write(
+            f"""UPDATE discovery_candidates
+                SET status = 'pending_eval', claimed_at = NULL, claim_token = NULL
+                WHERE id IN ({placeholders}) AND status = 'evaluating' AND claim_token = ?""",
+            (*ids, claim_token),
+        )
+        return int(cursor.rowcount)
+
     def reset_claimed_discovery_candidates_to_pending(
         self,
         candidate_ids: Sequence[int],

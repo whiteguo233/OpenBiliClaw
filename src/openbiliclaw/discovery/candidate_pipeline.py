@@ -695,6 +695,14 @@ class DiscoveryCandidatePipeline:
             result["blocked"] = blocked_count
         return result
 
+    def cancel_claim(self, claim: CandidateEvalClaim) -> int:
+        """Return an interrupted claim without consuming its failure budget."""
+        cancel = getattr(self.database, "cancel_discovery_evaluation_claim", None)
+        if not callable(cancel):
+            return self.release_claim(claim, reason="evaluation cancelled")
+        ids = [int(row["id"]) for row in claim.rows]
+        return int(cancel(ids, claim_token=claim.token))
+
     def release_claim(
         self,
         claim: CandidateEvalClaim,
@@ -838,7 +846,7 @@ class DiscoveryCandidatePipeline:
             result = await self.complete_claim(outcome)
         except asyncio.CancelledError:
             logger.info("discovery candidate batch evaluation cancelled; releasing claims")
-            self.release_claim(claim, reason="evaluation cancelled", increment_attempts=False)
+            self.cancel_claim(claim)
             self.last_admitted_items = list(admitted_items)
             raise
         except Exception as exc:

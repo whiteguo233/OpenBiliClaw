@@ -1559,10 +1559,67 @@ async def test_pipeline_skips_concurrent_drain_calls(
     assert db.count_discovery_candidates_by_status()["cached"] == 1
 
 
+def test_cancelled_review_keeps_retry_state_and_queue_order(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    db.enqueue_discovery_candidates(
+        [
+            DiscoveryCandidateWrite(
+                candidate_key=f"bilibili:{key}",
+                source_platform="bilibili",
+                source_strategy="search",
+                content_id=key,
+                title="Review",
+            )
+            for key in ("BVLATER", "BVEARLY", "BVTIME")
+        ]
+    )
+    db.conn.execute(
+        """UPDATE discovery_candidates SET eval_attempts = 2, batch_eval_attempts = 3,
+           last_seen_at = '2026-01-01 00:00:00', eval_error = CASE
+               WHEN content_id = 'BVTIME' THEN 'temporal_review_due:test'
+               ELSE 'semantic_filter_deferred' END
+           WHERE content_id != 'BVLATER'"""
+    )
+    db.conn.commit()
+    pipeline = DiscoveryCandidatePipeline(
+        database=db,
+        discovery_engine=_BlockingEvalEngine(),  # type: ignore[arg-type]
+        pool_target_count=30,
+        max_batch_eval_attempts=4,
+    )
+    claim = pipeline.claim_batch(limit=2)
+    assert claim is not None
+    assert [item.content_id for item in claim.items] == ["BVEARLY", "BVTIME"]
+    assert claim.items[0].semantic_filter_review
+    retry_at = claim.rows[1]["temporal_review_retry_at"]
+    assert retry_at
+    assert pipeline.cancel_claim(claim) == 2
+    temporal = db.conn.execute(
+        """SELECT eval_error, temporal_review_attempts, temporal_review_retry_at
+           FROM discovery_candidates WHERE content_id = 'BVTIME'"""
+    ).fetchone()
+    assert tuple(temporal) == ("temporal_review_due:test", 1, retry_at)
+    retry = pipeline.claim_batch(limit=2)
+    assert retry is not None
+    assert [item.content_id for item in retry.items] == ["BVEARLY", "BVLATER"]
+    assert retry.items[0].semantic_filter_review
+    assert retry.rows[0]["eval_attempts"] == 2
+    assert retry.rows[0]["batch_eval_attempts"] == 3
+    # A provider exception can use the same words as shutdown. It still counts.
+    assert pipeline.release_claim(retry, reason="evaluation cancelled") == 2
+    assert db.count_discovery_candidates_by_status()["failed_eval"] == 1
+    db.close()
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("coordinated", [False, True])
 async def test_pipeline_releases_eval_claims_when_cancelled(
     tmp_path: Path,
+    coordinated: bool,
 ) -> None:
+    from openbiliclaw.runtime.candidate_eval import CandidateEvalCoordinator, CandidateEvalSnapshot
+
     db = Database(tmp_path / "test.db")
     db.initialize()
     db.enqueue_discovery_candidates(
@@ -1581,19 +1638,56 @@ async def test_pipeline_releases_eval_claims_when_cancelled(
         database=db,
         discovery_engine=engine,  # type: ignore[arg-type]
         pool_target_count=30,
+        max_batch_eval_attempts=1,
     )
 
-    task = asyncio.create_task(pipeline.drain_pending(profile=_build_profile()))
-    await engine.started.wait()
-    assert db.count_discovery_candidates_by_status()["evaluating"] == 1
-
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    if coordinated:
+        coordinator = CandidateEvalCoordinator(
+            pipeline=pipeline,
+            snapshot_provider=lambda: CandidateEvalSnapshot(
+                available=0,
+                target=1,
+                pending_eval=1,
+                evaluating=0,
+                evaluated_pending_admission=0,
+                admitted_pending_copy=0,
+            ),
+            profile_provider=_build_profile,
+            batch_size=1,
+            worker_count=1,
+        )
+        task = asyncio.create_task(coordinator.run_forever())
+        try:
+            await asyncio.wait_for(engine.started.wait(), timeout=5.0)
+            assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+        finally:
+            await coordinator.stop()
         await task
+    else:
+        drain = asyncio.create_task(pipeline.drain_pending(profile=_build_profile()))
+        await engine.started.wait()
+        assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+        drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
 
     counts = db.count_discovery_candidates_by_status()
-    assert counts["pending_eval"] == 1
+    assert counts.get("pending_eval", 0) == 1
     assert counts.get("evaluating", 0) == 0
+    row = db.conn.execute(
+        "SELECT eval_attempts, batch_eval_attempts, claimed_at, claim_token "
+        "FROM discovery_candidates"
+    ).fetchone()
+    assert tuple(row) == (0, 0, None, None)
+    retry = pipeline.claim_batch(limit=1)
+    assert retry is not None
+    assert pipeline.cancel_claim(retry) == 1
+    replacement = pipeline.claim_batch(limit=1)
+    assert replacement is not None
+    assert pipeline.cancel_claim(retry) == 0
+    assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+    assert pipeline.cancel_claim(replacement) == 1
+    db.close()
 
 
 @pytest.mark.asyncio
