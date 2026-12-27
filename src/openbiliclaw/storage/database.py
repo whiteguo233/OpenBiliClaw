@@ -2702,6 +2702,7 @@ class Database:
         *,
         score_expr: str = "COALESCE(relevance_score, 0.0)",
         source_expr: str = "source",
+        defer_source_lookup: bool = False,
     ) -> tuple[str, tuple[Any, ...]]:
         """Return a SQL predicate and params for the shared admission policy."""
         predicate = f"""
@@ -2710,10 +2711,20 @@ class Database:
                 ELSE ?
             END
         """
-        return predicate, (
-            EXPLORE_STRATEGY,
-            EXPLORE_ADMISSION_MIN_SCORE,
-            self._pool_admission_min_score(),
+        floor = self._pool_admission_min_score()
+        params = (EXPLORE_STRATEGY, EXPLORE_ADMISSION_MIN_SCORE, floor)
+        if not defer_source_lookup:
+            return predicate, params
+
+        # Startup resolves the strategy through a correlated history lookup.
+        # Only scores between the two policy floors depend on that lookup.
+        # CASE guarantees lazy evaluation even when the configured floor is
+        # below the exploration floor, or the two coincide.
+        low, high = sorted((floor, EXPLORE_ADMISSION_MIN_SCORE))
+        return (
+            f"CASE WHEN {score_expr} >= ? THEN 1 WHEN {score_expr} < ? THEN 0 "
+            f"ELSE ({predicate}) END",
+            (high, low, *params),
         )
 
     def open_connection(self) -> sqlite3.Connection:
@@ -8976,6 +8987,7 @@ class Database:
         if min_score is None:
             admission_sql, admission_params = self._pool_admission_sql(
                 score_expr=score_expr,
+                defer_source_lookup=True,
                 source_expr=(
                     "(SELECT c.source FROM content_cache AS c "
                     f"WHERE c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL})"

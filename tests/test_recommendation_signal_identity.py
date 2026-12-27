@@ -100,6 +100,45 @@ def test_startup_floor_requires_a_unique_legacy_match_and_respects_recorded_vote
     assert db.suppress_low_confidence_recommendations(0.60) == 1
 
 
+@pytest.mark.parametrize("floor", [0.50, 0.58, 0.60, 0.92])
+def test_cleanup_only_reads_a_source_when_it_can_change_the_decision(
+    tmp_path: Path, floor: float
+) -> None:
+    with closing(Database(tmp_path / "scores.db")) as db:
+        db.initialize()
+        db.set_admission_min_score(floor)
+        low, high = sorted((floor, 0.58))
+        expected: set[str] = set()
+        lookups: set[str] = set()
+        for strategy in ("search", "explore"):
+            for i, score in enumerate([0.1, low - 0.001, low, (low + high) / 2, high, 1.0]):
+                key = f"BV{strategy}{i}"
+                db.cache_content(key, title=key, relevance_score=1.0, source=strategy)
+                db.insert_recommendation(key, confidence=score)
+                if score >= (0.58 if strategy == "explore" else floor):
+                    expected.add(key)
+                if low <= score < high:
+                    lookups.add(key)
+
+        observed: list[str] = []
+
+        def read_strategy(key: str, source: str) -> str:
+            observed.append(key)
+            return source
+
+        # Observe source reads without relying on a particular index or query plan.
+        db.conn.create_function("read_strategy", 2, read_strategy)
+        db.conn.execute(
+            "CREATE TEMP VIEW content_cache AS SELECT item_key, bvid, content_id,"
+            " read_strategy(bvid, source) AS source FROM main.content_cache"
+        )
+        db.suppress_low_confidence_recommendations()
+        db.conn.execute("DROP VIEW temp.content_cache")
+        kept = db.conn.execute("SELECT bvid FROM recommendations WHERE feedback_type IS NULL")
+        assert {row[0] for row in kept} == expected
+        assert set(observed) == lookups
+
+
 def test_history_and_feedback_use_the_recommended_platform(shared_id_pool: Database) -> None:
     db = shared_id_pool
     rid = db.insert_recommendation("123", item_key="douyin:123", confidence=0.85)
