@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, cast
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import (
     build_query_generation_profile_summary,
+    prioritize_automatic_search_terms,
     ranked_query_interest_names,
 )
 
@@ -86,4 +87,5 @@ async def _llm_xhs_keywords(
 
     from openbiliclaw.llm.prompts import parse_platform_search_terms
 
-    return (parse_platform_search_terms(response, key="keywords", summary=summary) or [])[:count]
+    terms = parse_platform_search_terms(response, key="keywords", summary=summary)
+    return prioritize_automatic_search_terms(profile, terms or [])[:count]

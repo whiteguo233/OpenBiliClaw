@@ -110,6 +110,7 @@ TikTok 加入七平台扩展保存矩阵（`docs/modules/saved-sync.md`）：本
 | 凭据写入门面 | ✅ | `CREDENTIAL_SPECS["tiktok"]`：结构门要求 sessionid / sessionid_ss / sid_tt 至少其一，live gate 接 passport 探针；store 落 `data/tiktok_cookie.json` |
 | 插件 Cookie 自动同步 | ✅ | `cookie-sync.ts` 覆盖 tiktok.com：登录检测（sessionid 家族）→ 完整 jar → `/api/sources/tiktok/credential`；按平台防抖 + 小时 alarm + runtime-stream `tiktok_cookie_sync_requested`；登出静默；manifest host_permissions 加 `*://*.tiktok.com/*` |
 | `tiktok_search` discovery | ✅（默认不启用） | 仅当配置登录 Cookie 且 mode 允许 web 时挂载；planner 注入词**原样使用**（不做 hashtag 压缩），LLM 画像兜底生成；搜索响应混合卡片只收视频条目（`require_video` 过滤）；`daily_search_budget` 默认 3 |
+| 独立取词顺序 | ✅ | 自动标签与搜索词优先保留未命中避雷的项，配置常驻标签继续占原位置。 |
 | 地区参数配置化 | ✅ | `region` / `tz_name` 配置项注入 `TiktokWebIdentity`，空值回退默认；应匹配网络出口地区 |
 | yt-dlp 轻量 client | ✅ | `TiktokClient` 封装 `tiktok:user` / `tiktok:tag` flat-extract 与单视频 `TikTok` extract；阻塞调用全部跑在线程池 executor，永不下载媒体 |
 | 条目归一化 | ✅ | `normalize_tiktok_video()`（yt-dlp 条目）与 `parse_tiktok_item()`（web itemStruct）产出等价 `DiscoveredContent`；毫秒 duration 启发式换算为秒，`source_metadata.tiktok_aweme_id` 保留稳定身份 |
@@ -127,6 +128,8 @@ TikTok 加入七平台扩展保存矩阵（`docs/modules/saved-sync.md`）：本
 | 依赖 | ✅ | `curl-cffi>=0.15` 进入默认依赖（Chrome TLS 指纹；与 yt-dlp 可选依赖同包，版本天然兼容） |
 
 ## 公开 API
+
+`TiktokTagStrategy.discover()` 和 `TiktokSearchStrategy.discover()` 对独立生成及备用词先调整顺序再应用上限，常驻标签和注入查询继续走原有处理。
 
 `agent.tools.tiktok_reading.tiktok_document(path)` 只解析固定站点的公开作品路径，按应用网络设置请求，忽略查询参数，不转发登录信息或跟随跳转。页面限 2 MiB、15 秒。未取得匹配的简介时报告缺口。
 

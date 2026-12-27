@@ -77,6 +77,102 @@ def _strategy(kind: str, recorder: _SearchRecorder, count: int = 2) -> Any:
 _SOURCES = ("xhs", "x", "douyin", "youtube", "search", "tag")
 
 
+async def _automatic_reply(
+    kind: str, profile: SoulProfile, terms: list[str] | None, count: int = 2
+) -> tuple[list[str], str]:
+    key = {"tag": "tags", "youtube": "queries"}.get(kind, "keywords")
+    recorder = _SearchRecorder(payload=json.dumps({key: terms}) if terms is not None else None)
+    if kind == "xhs":
+        issued = await generate_xhs_keywords(recorder, profile, count=count)
+    else:
+        await _strategy(kind, recorder, count).discover(profile)
+        issued = recorder.searches
+    assert len(recorder.inputs) == 1
+    return issued, recorder.inputs[0]
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_automatic_search_prefers_other_terms_before_capping_the_model_reply(
+    kind: str,
+) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag("宇宙观测", "自然")],
+            disliked_topics=["科普", "课程营销", "AI", "赞助 抽奖"],
+        )
+    )
+    terms = ["科普", "课程营销话术", "ai", "赞助抽奖活动", "天文科普", "painting"]
+    issued, _ = await _automatic_reply(kind, profile, terms)
+    assert issued == ["天文科普", "painting"]
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_unlisted_dislikes_still_deprioritize_generated_hashtags(kind: str) -> None:
+    # Only a subset of exclusions fits in the query prompt.
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag("野外观测", "自然")],
+            disliked_topics=[*(f"其他避雷{i}" for i in range(140)), "科普"],
+        )
+    )
+    issued, prompt = await _automatic_reply(
+        kind, profile, ["#科普", "科 普", "野外观测", "古树观察"]
+    )
+    assert issued == ["野外观测", "古树观察"]
+    assert "科普" not in prompt
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_failed_generation_prefers_interests_outside_current_dislikes(kind: str) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name, "历史", weight=0.95 - index * 0.1)
+                for index, name in enumerate(
+                    ["科普", "课程营销合集", "古籍修复", "天文科普", "火星探测"]
+                )
+            ],
+            disliked_topics=["科普", "课程营销"],
+        )
+    )
+    issued, _ = await _automatic_reply(kind, profile, None)
+    assert issued == ["古籍修复", "天文科普"]
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_fewer_alternatives_preserve_search_supply_and_order(kind: str) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag("科普", "栏目")],
+            disliked_topics=["科普", "课程营销"],
+        )
+    )
+    for terms, expected in [
+        (["科普", "课程营销"], ["科普", "课程营销"]),
+        (["课程营销", "科普", "野外观测"], ["野外观测", "课程营销", "科普"]),
+    ]:
+        issued, _ = await _automatic_reply(kind, profile, terms, count=3)
+        assert issued == expected
+
+
+@pytest.mark.parametrize("kind", ["x", "douyin", "tag", "search", "youtube"])
+async def test_direct_search_inputs_remain_separate_from_automatic_exclusions(kind: str) -> None:
+    profile = SoulProfile(preferences=PreferenceLayer(disliked_topics=["科普"]))
+    recorder = _SearchRecorder()
+    if kind == "douyin":
+        await DouyinDirectStrategy(
+            recorder, recorder, sources=("search",), seed_keywords=("科普",)
+        ).discover(profile)
+    elif kind == "tag":
+        await TiktokTagStrategy(recorder, recorder, tags=("科普",), tags_per_run=1).discover(
+            profile
+        )
+    else:
+        await _strategy(kind, recorder).discover(profile, queries=["科普"])
+    assert recorder.searches == ["科普"]
+    assert recorder.inputs == []
+
+
 @pytest.mark.parametrize("kind", _SOURCES)
 async def test_search_request_preserves_the_view_and_uses_only_the_actual_count(kind: str) -> None:
     recorder = _SearchRecorder()

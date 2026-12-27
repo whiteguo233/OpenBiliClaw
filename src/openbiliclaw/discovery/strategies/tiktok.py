@@ -59,6 +59,7 @@ from openbiliclaw.soul.profile_views import (
     build_query_generation_profile_summary,
     eligible_content_interests,
     has_query_generation_context,
+    prioritize_automatic_search_terms,
 )
 from openbiliclaw.sources.tiktok import (
     normalize_tiktok_handle,
@@ -267,6 +268,7 @@ class TiktokTagStrategy(DiscoveryStrategy):
                 generated = resolve_search_categories(
                     generated, profile_summary, normalize_tag=normalize_tiktok_tag, exclude=baseline
                 )
+                generated = prioritize_automatic_search_terms(profile, generated)
                 tags = self._dedupe_tags([*baseline, *generated])
                 # Respect a deliberately short answer. If a complete answer
                 # overlapped local settings, recover only those lost slots.
@@ -281,6 +283,7 @@ class TiktokTagStrategy(DiscoveryStrategy):
             for interest in eligible_content_interests(profile)
             if (tag := tag_from_query(interest.name))
         ]
+        fallback = prioritize_automatic_search_terms(profile, fallback)
         return self._dedupe_tags([*tags, *fallback])[: self.tags_per_run]
 
 
@@ -591,11 +594,13 @@ class TiktokSearchStrategy(DiscoveryStrategy):
             )
             terms = parse_platform_search_terms(raw, key="keywords", summary=profile_summary)
             if terms is not None:
-                return terms[: self.keywords_per_run]
+                return prioritize_automatic_search_terms(profile, terms)[: self.keywords_per_run]
         except Exception as exc:
             logger.warning(
                 "tiktok_search: keyword generation failed, falling back to interests: %s", exc
             )
 
         fallback = [interest.name for interest in eligible_content_interests(profile)]
-        return self._dedupe_keywords(fallback)[: self.keywords_per_run]
+        return prioritize_automatic_search_terms(profile, self._dedupe_keywords(fallback))[
+            : self.keywords_per_run
+        ]

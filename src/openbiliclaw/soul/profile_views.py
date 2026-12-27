@@ -42,6 +42,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
+from openbiliclaw.recommendation.exclusion import partition_disliked_items
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -626,18 +628,43 @@ def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[Intere
     )
 
 
+def prioritize_automatic_search_terms(
+    profile: SoulProfile | OnionProfile, terms: Sequence[str]
+) -> list[str]:
+    """Prefer other automatic queries before capping, without vetoing a search."""
+    if not terms:
+        return []
+
+    # A query is a complete topic. The serving matcher keeps broad labels
+    # exact and also checks qualified phrases inside a more specific query.
+    # The prompt view can omit exclusions, so use the full effective profile.
+    def fields(term: str) -> dict[str, str]:
+        # Hashtag delimiters do not change the topic. Do not remove a
+        # trailing sharp from ordinary terms such as C#.
+        topic = term.strip()
+        if topic.startswith(("#", "＃")):
+            return {"topic": topic, "topic_key": topic.strip("#＃")}
+        return {"topic": topic}
+
+    preferred, _ = partition_disliked_items(
+        terms, profile.preferences.disliked_topics, fields=fields
+    )
+    if not preferred or len(preferred) == len(terms):
+        return list(terms)
+    # Matching queries can still supply adjacent content. Keep all terms,
+    # preserving the original order inside each group.
+    leading = set(preferred)
+    return [*preferred, *(term for term in terms if term not in leading)]
+
+
 def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
     """Return distinct usable search seeds, ranking before deduplication and limiting."""
     if limit <= 0:
         return []
-    names: dict[str, None] = {}
-    for tag in ranked_content_interests(profile):
-        name = str(tag.name or "").strip()
-        if name:
-            names[name] = None
-            if len(names) == limit:
-                break
-    return list(names)
+    names = dict.fromkeys(
+        name for tag in ranked_content_interests(profile) if (name := str(tag.name or "").strip())
+    )
+    return prioritize_automatic_search_terms(profile, list(names))[:limit]
 
 
 class ContentInterest(TypedDict):

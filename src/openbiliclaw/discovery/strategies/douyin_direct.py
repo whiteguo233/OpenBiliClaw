@@ -18,7 +18,10 @@ from openbiliclaw.discovery.engine import (
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.soul.profile_views import eligible_content_interests
+from openbiliclaw.soul.profile_views import (
+    eligible_content_interests,
+    prioritize_automatic_search_terms,
+)
 from openbiliclaw.sources.douyin_direct import normalize_aweme_item
 from openbiliclaw.sources.douyin_plugin_search import DouyinBudgetExhausted
 
@@ -293,7 +296,8 @@ class DouyinDirectStrategy(DiscoveryStrategy):
             return seeds
         if self.keywords_per_run <= 0:
             return []
-        fallback = self._dedupe_cap([i.name.strip() for i in eligible_content_interests(profile)])
+        interests = [i.name.strip() for i in eligible_content_interests(profile)]
+        fallback = self._dedupe_cap(prioritize_automatic_search_terms(profile, interests))
         if not fallback:
             return []
         # LLM keyword generation, aligned with B站 / 小红书 / X: feed the same
@@ -336,7 +340,7 @@ class DouyinDirectStrategy(DiscoveryStrategy):
             logger.warning("douyin keyword LLM call failed: %s", exc)
             return []
         terms = parse_platform_search_terms(response, key="keywords", summary=summary)
-        return (terms or [])[: self.keywords_per_run]
+        return prioritize_automatic_search_terms(profile, terms or [])[: self.keywords_per_run]
 
     @staticmethod
     def _normalize_and_dedupe(

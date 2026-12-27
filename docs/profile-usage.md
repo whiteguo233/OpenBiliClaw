@@ -76,6 +76,13 @@ manual queries stay intact.
 The check rejects replacements that match disliked phrases and requires no
 additional profile, model or embedding lookup.
 
+`prioritize_automatic_search_terms(profile, terms)` checks the full effective
+exclusions locally before standalone searches and fallback lists are capped.
+A category matches a whole topic. A qualified phrase can match a longer
+query. Both groups retain their order, with unaffected terms first. A
+short list can still search adjacent content. Explicit inputs and queued
+work retain their original handling. Serving checks the latest preferences.
+
 `content_interest_candidates(profile, skip_visible=False)` deduplicates names
 within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid
 repeating the first 48 names in its compact view. Live copy considers the

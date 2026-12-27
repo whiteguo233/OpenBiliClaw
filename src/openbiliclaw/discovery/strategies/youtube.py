@@ -36,6 +36,7 @@ from openbiliclaw.soul.profile_views import (
     build_query_generation_profile_summary,
     eligible_content_interests,
     has_query_generation_context,
+    prioritize_automatic_search_terms,
 )
 from openbiliclaw.youtube.client import YtScraperClient, normalize_yt_video
 
@@ -213,13 +214,15 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
             )
             terms = parse_platform_search_terms(raw, key="queries", summary=profile_summary)
             if terms is not None:
-                return terms[: self.queries_per_run]
+                return prioritize_automatic_search_terms(profile, terms)[: self.queries_per_run]
         except Exception as exc:
             logger.warning("yt_search: query generation failed, falling back to interests: %s", exc)
 
         # Fallback: use interest names directly
         fallback = [interest.name for interest in eligible_content_interests(profile)]
-        return self._dedupe_queries(fallback)[: self.queries_per_run]
+        return prioritize_automatic_search_terms(profile, self._dedupe_queries(fallback))[
+            : self.queries_per_run
+        ]
 
     async def _evaluate(
         self, candidates: list[DiscoveredContent], profile: SoulProfile, limit: int

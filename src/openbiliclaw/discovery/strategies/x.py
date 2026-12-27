@@ -38,7 +38,10 @@ from openbiliclaw.discovery.strategies._utils import build_query_generation_prof
 from openbiliclaw.discovery.x_normalize import normalize_tweet
 from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.soul.profile_views import ranked_query_interest_names
+from openbiliclaw.soul.profile_views import (
+    prioritize_automatic_search_terms,
+    ranked_query_interest_names,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -234,7 +237,7 @@ class XSearchStrategy:
             return []
 
         terms = parse_platform_search_terms(response, key="keywords", summary=summary)
-        return (terms or [])[: self.keywords_per_run]
+        return prioritize_automatic_search_terms(profile, terms or [])[: self.keywords_per_run]
 
 
 def _build_keyword_user_prompt(summary: dict[str, object], count: int) -> str:
