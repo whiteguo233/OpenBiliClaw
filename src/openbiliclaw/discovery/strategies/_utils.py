@@ -6,6 +6,8 @@ import asyncio
 import re
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
+import httpx
+
 # Profile→prompt serializers were moved to ``soul/profile_views.py`` verbatim
 # (Task 5, Wave B of the profile-views plan) so every profile serialization
 # lives in one module. They are re-exported here — with the two leaf utilities
@@ -112,6 +114,14 @@ def search_cooldown_remaining(client: object) -> float:
         return max(0.0, float(remaining()))
     except Exception:
         return 0.0
+
+
+def search_timed_out(outcome: object) -> bool:
+    """Include the original HTTP error when the Bilibili client wraps a timeout."""
+    return isinstance(outcome, BaseException) and any(
+        isinstance(error, TimeoutError | httpx.TimeoutException)
+        for error in (outcome, outcome.__cause__)
+    )
 
 
 class SupportsRankingClient(Protocol):

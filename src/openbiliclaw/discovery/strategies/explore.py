@@ -30,6 +30,7 @@ from openbiliclaw.discovery.strategies._utils import (
     interest_anchors,
     interleave_buckets,
     search_cooldown_remaining,
+    search_timed_out,
 )
 from openbiliclaw.discovery.strategies.search import SearchStrategy
 from openbiliclaw.llm.json_utils import extract_llm_json_groups
@@ -123,6 +124,9 @@ class ExploreStrategy(DiscoveryStrategy):
         Returns:
             Discovered content list.
         """
+        if limit <= 0 or self.max_domains <= 0 or self.queries_per_domain <= 0:
+            self.last_intermediates = {"domains": [], "queries": []}
+            return []
         cooldown_remaining = search_cooldown_remaining(self.bilibili_client)
         if cooldown_remaining > 0:
             self.last_intermediates = {
@@ -207,12 +211,10 @@ class ExploreStrategy(DiscoveryStrategy):
         # 1-2 domains' query results consume the entire eval window.
         per_domain: dict[str, list[tuple[DiscoveredContent, float, bool]]] = {}
         seen_bvids: set[str] = set()
-        for (query, novelty_level, interest_anchored, domain_label, claimed), outcome in zip(
-            request_plan, search_outcomes, strict=True
+        for (query, novelty_level, interest_anchored, domain_label, _), outcome in zip(
+            request_plan[: len(search_outcomes)], search_outcomes, strict=True
         ):
             if isinstance(outcome, BaseException):
-                if claimed is not None:
-                    self._mark_claimed_query_failed(claimed)
                 logger.error(
                     "Explore query failed: %s",
                     query,
@@ -225,17 +227,7 @@ class ExploreStrategy(DiscoveryStrategy):
                     },
                 )
                 continue
-            if not isinstance(outcome, list):
-                if claimed is not None:
-                    self._mark_claimed_query_failed(claimed)
-                continue
-            if claimed is not None:
-                if outcome:
-                    self._mark_claimed_query_used(claimed)
-                else:
-                    self._mark_claimed_query_failed(claimed)
-                    continue
-            if not outcome:
+            if not isinstance(outcome, list) or not outcome:
                 continue
             bucket_key = domain_label or query
             bucket = per_domain.setdefault(bucket_key, [])
@@ -316,11 +308,16 @@ class ExploreStrategy(DiscoveryStrategy):
         claim = getattr(coordinator, "claim", None)
         if not callable(claim):
             return []
+        count = int(self.max_domains) * int(self.queries_per_domain)
+        if self.concurrency is not None:
+            count = min(count, self.concurrency.search_budget_per_strategy)
+        if count <= 0:
+            return []
         try:
             return list(
                 claim(
                     PLATFORM_BILIBILI,
-                    max(1, int(self.max_domains) * int(self.queries_per_domain)),
+                    count,
                     keyword_kind=KEYWORD_KIND_EXPLORE,
                 )
             )
@@ -373,24 +370,37 @@ class ExploreStrategy(DiscoveryStrategy):
     ) -> list[object]:
         """Execute search queries sequentially with delay to avoid rate-limiting."""
         results: list[object] = []
-        for i, (query, _, _, _, _) in enumerate(request_plan):
-            cooldown_remaining = search_cooldown_remaining(client)
-            if cooldown_remaining > 0:
-                logger.info(
-                    "Explore: Bilibili search cooldown active (%.0fs left); "
-                    "skipping remaining %d query(ies)",
-                    cooldown_remaining,
-                    len(request_plan) - i,
-                )
-                results.extend([] for _ in range(len(request_plan) - i))
-                break
-            if i > 0:
-                await asyncio.sleep(0.6)
-            try:
-                result = await client.search(query, page=1, page_size=10)
-                results.append(result)
-            except Exception as exc:
-                results.append(exc)
+        try:
+            for i, (query, _, _, _, claimed) in enumerate(request_plan):
+                cooldown = search_cooldown_remaining(client)
+                if i and cooldown <= 0:
+                    await asyncio.sleep(0.6)
+                    cooldown = search_cooldown_remaining(client)
+                if cooldown > 0:
+                    logger.info(
+                        "Explore: search cooldown active (%.0fs left); deferring %d queries",
+                        cooldown,
+                        len(request_plan) - i,
+                    )
+                    break
+                outcome: object
+                try:
+                    outcome = await client.search(query, page=1, page_size=10)
+                except Exception as exc:
+                    outcome = exc
+                if claimed is not None:
+                    if isinstance(outcome, list) and outcome:
+                        self._mark_claimed_query_used(claimed)
+                    elif search_timed_out(outcome) or search_cooldown_remaining(client) > 0:
+                        self._rollback_claimed_query(claimed)
+                    else:
+                        self._mark_claimed_query_failed(claimed)
+                results.append(outcome)
+        finally:
+            # A cooldown or cancellation leaves the uncompleted suffix available.
+            for *_, claimed in request_plan[len(results) :]:
+                if claimed is not None:
+                    self._rollback_claimed_query(claimed)
         return results
 
     async def _generate_domains(self, profile: SoulProfile) -> list[dict[str, object]]:
