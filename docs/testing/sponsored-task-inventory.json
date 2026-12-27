@@ -113,14 +113,7 @@
   },
   {
     "file": "src/openbiliclaw/discovery/engine.py",
-    "function": "_related_interests_for_batch_result",
-    "call": "embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/discovery/engine.py",
-    "function": "_related_interests_for_content_result",
+    "function": "_recall_candidate_interests",
     "call": "embedding_service.embed",
     "family": "embedding_text",
     "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
@@ -406,34 +399,6 @@
     "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {
-    "file": "src/openbiliclaw/recommendation/curator.py",
-    "function": "score_candidates_async",
-    "call": "embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/curator.py",
-    "function": "score_candidates_async",
-    "call": "embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/curator.py",
-    "function": "score_candidates_async",
-    "call": "embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/curator.py",
-    "function": "score_candidates_async",
-    "call": "embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
     "file": "src/openbiliclaw/recommendation/director/planner.py",
     "function": "plan",
     "call": "self._llm.complete_structured_task",
@@ -446,6 +411,13 @@
     "call": "complete_structured",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"
+  },
+  {
+    "file": "src/openbiliclaw/recommendation/engine.py",
+    "function": "_copy_embedding",
+    "call": "self._embedding_service.embed",
+    "family": "embedding_text",
+    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {
     "file": "src/openbiliclaw/recommendation/engine.py",
@@ -473,20 +445,6 @@
     "function": "_prewarm_pool_covers",
     "call": "embed_image",
     "family": "embedding_image",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/engine.py",
-    "function": "_select_relevant_interests",
-    "call": "self._embedding_service.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/engine.py",
-    "function": "_select_relevant_interests",
-    "call": "self._embedding_service.embed",
-    "family": "embedding_text",
     "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {
