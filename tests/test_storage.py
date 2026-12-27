@@ -6633,7 +6633,39 @@ class TestEventSatisfactionPersistence:
         ).fetchone()
         assert legacy_row["inferred_satisfaction"] is None
         assert legacy_row["satisfaction_reason"] is None
+        assert db.query_negative_exemplar_events(limit=1) == []
         db.close()
+
+    def test_negative_examples_filter_before_limit_and_require_identity(
+        self, tmp_path: Path
+    ) -> None:
+        db = Database(tmp_path / "corrections.db")
+        db.initialize()
+        try:
+            for platform, content_id, title in (
+                ("bilibili", "", "缺少编号"),
+                ("", "42", "未知平台"),
+                ("bilibili", "42", "已纠正"),
+            ):
+                for action in ("dislike", "like"):
+                    db.insert_event(
+                        "feedback",
+                        title=title,
+                        source_platform=platform,
+                        content_id=content_id,
+                        metadata={"feedback_type": action},
+                    )
+            db.insert_event(
+                "feedback",
+                title="已切换账号",
+                source_platform="bilibili",
+                content_id="43",
+                metadata={"feedback_type": "dislike", "profile_inactive": True},
+            )
+            rows = db.query_negative_exemplar_events(limit=2)
+            assert [row["title"] for row in rows] == ["未知平台", "缺少编号"]
+        finally:
+            db.close()
 
     def test_insert_event_persists_classification(self, tmp_path: Path) -> None:
         """insert_event runs classify_event_satisfaction exactly once and

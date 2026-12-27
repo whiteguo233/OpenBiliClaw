@@ -23,7 +23,8 @@ admitted copy-ready content → unread / current dislikes / temporal / history f
 view / dismiss / dislike → committed state → delight.refreshed → UI refill + bounded supply wake
 
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
-source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → LLM sparse v7 / Jev evaluation
+source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → sparse LLM / Jev evaluation
+negative events → exclude later likes on the same platform and item → examples for discovery and pool classification
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
   → GET /api/qr-info → shared mobile-connection.js → Web / extension QR
@@ -487,7 +488,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - 旧版觉察和洞察将 `preference_prompt_payload` 的结果与画像快照交给 `legacy_cognition_soul_view`。当前偏好保留一份，快照中额外的来源、时间和层级信息继续进入请求。
 - 用户画像覆盖层（`overrides.py`）：用户手动编辑存独立 `profile_overrides.json`，在读收口 `get_profile()` 与镜像收口 `sync_profile_files()` 叠加到 AI 画像之上（有效画像 = AI ⊕ 覆盖），画像重建不覆盖用户编辑；删 / 拉黑经有效 dislikes 影响 discovery / recommendation / delight 硬过滤（Phase 1 后端；编辑 UI 见 Phase 2/3）
 - `event_filters` / `satisfaction_filter_enabled` — 偏好分析前只丢弃 `negative`（quick_exit / explicit_negative）事件，保留 positive / neutral / unknown 作为上下文
-- `negative_exemplars` — 从事件层抽取近期 negative 标题，供 Discovery eval-batch 做负样本锚点
+- `negative_exemplars` 从活跃账号的事件中提取近期负例。SQLite 先按平台和内容核对后续点赞，发现评分和推荐池补分类共用筛选后的标题。
 - 三个公开事件 ID 字段使用严格 JSON string：数字、布尔或其它非字符串不会被 Pydantic 自动转换，
   与缺失、空白、超长输入一样在 route 前 422 且零写入。
 - `/api/events` — 浏览器插件统一行为入口；每个 event 必须携带 trim 后 1–400 字符的 `event_id`，缺失/空白/超长时整个请求在 handler 前 422、零写入。批次内验证后由 `EventIngressService` 在一个 durable transaction 中提交所有有效行与 receipt，raw `dislike` 规范为 `feedback`，未知事件进入响应 `rejected` 明细而不是让整批 500。若 soul 画像明确未初始化，普通行为事件返回 `not_initialized` 拒收且不写 memory；首轮画像信号只由 guided init 来源任务拉取。profile ready 后 HTTP 只做 commit+wake，不同步调用 pipeline/LLM：app-owned `EventProcessingScheduler` 让 `profile_events` generic consumer 与 `content_feedback` consumer 按各自 cursor 扫描显式 owner，使用 event-row 稳定 signal ID，并通过 `checkpointed_enqueue_batch()` 将 buffer+cursor 一次原子发布到 `pipeline_state.json`，随后 owner 调 `tick_if_buffered()`。只有独立周期画像维护调用 `tick()`。retraction 投影属于 generic claim，在 cursor 前完成；hypothesis/import feedback 由其它 owner 处理或只越过 feedback cursor。首次 startup 只同步完成 owner cutover fence 与 scheduler task admission，lifespan 随即返回；consumer/LLM 在 owned background task 中恢复，5 秒安全扫描继续兜底。shutdown 取消并 gather，热重载则保留同步 pause/drain/recover/rebind 屏障。三者共同覆盖 commit→wake、scan→checkpoint、checkpoint→consume 崩溃窗口。`pending_signal_events` 只保留 discovery refresh 水位，不代表画像 backlog。

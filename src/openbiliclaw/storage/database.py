@@ -6236,6 +6236,42 @@ class Database:
             "by_caller": [dict(row) for row in caller_cursor.fetchall()],
         }
 
+    def query_negative_exemplar_events(self, *, limit: int) -> list[dict[str, Any]]:
+        """Read active negative examples, skipping those superseded by a like.
+
+        Only an explicit correction for the same identified item can cancel
+        an example. Comments are classified as engagement too, but don't
+        express that choice. The event history itself stays intact.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT n.title, n.satisfaction_reason, n.created_at
+            FROM events AS n
+            WHERE n.inferred_satisfaction = 'negative'
+              AND CASE WHEN json_valid(n.metadata)
+                       THEN COALESCE(json_extract(n.metadata, '$.profile_inactive'), 0)
+                       ELSE 0 END <> 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM events AS p
+                  WHERE n.source_platform NOT IN ('', 'unknown') AND n.content_id <> ''
+                    AND p.source_platform = n.source_platform AND p.content_id = n.content_id
+                    AND (p.created_at, p.id) > (n.created_at, n.id)
+                    AND p.inferred_satisfaction = 'positive'
+                    -- Test the feedback kind with its payload after the
+                    -- indexed item lookup. A separate event_type predicate
+                    -- can make SQLite scan all later feedback for each row.
+                    AND CASE WHEN p.event_type = 'feedback' AND json_valid(p.metadata) THEN
+                        lower(trim(json_extract(p.metadata, '$.feedback_type'))) = 'like'
+                        AND COALESCE(json_extract(p.metadata, '$.profile_inactive'), 0) <> 1
+                        AND COALESCE(json_extract(p.metadata, '$.retracted'), 0) <> 1
+                    END
+              )
+            ORDER BY n.created_at DESC, n.id DESC LIMIT ?
+            """,
+            (limit,),
+        )
+        return [dict(row) for row in rows]
+
     def query_events(
         self,
         *,
@@ -14620,6 +14656,12 @@ class Database:
             if column_name in existing_columns:
                 continue
             self.conn.execute(f"ALTER TABLE events ADD COLUMN {column_name} {column_type}")
+        # Negative examples are rare. Avoid scanning all view events every
+        # time a new event invalidates discovery's exemplar cache.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_negative_recent "
+            "ON events(created_at DESC, id DESC) WHERE inferred_satisfaction = 'negative'"
+        )
 
     def _ensure_event_ingest_key_column(self) -> None:
         """Add the producer idempotency key and repeatable partial unique index."""

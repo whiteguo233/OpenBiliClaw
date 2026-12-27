@@ -9,9 +9,13 @@ pattern-match clickbait look-alikes against.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.soul.negative_exemplars import recent_negative_exemplars
+from openbiliclaw.storage.database import Database
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _StubEventStore:
@@ -149,3 +153,30 @@ def test_helper_requests_negative_modes_from_event_store() -> None:
     recent_negative_exemplars(store)
     assert store.calls, "helper should call query_events"
     assert store.calls[0]["satisfaction_modes"] == frozenset({"negative"})
+
+
+def test_corrected_dislike_stops_guiding_discovery_only_on_its_platform(tmp_path: Path) -> None:
+    db = Database(tmp_path / "feedback.db")
+    db.initialize()
+    try:
+
+        def feedback(platform: str, action: str, title: str) -> None:
+            db.insert_event(
+                "feedback",
+                source_platform=platform,
+                content_id="42",
+                title=title,
+                metadata={"feedback_type": action},
+            )
+
+        feedback("douyin", "dislike", "篮球收费课")
+        feedback("twitter", "dislike", "绘画广告")
+        feedback("douyin", "like", "篮球收费课")
+
+        assert [r["title"] for r in recent_negative_exemplars(db)] == ["绘画广告"]
+        assert len(db.query_events(satisfaction_modes=frozenset({"negative"}))) == 2
+
+        feedback("douyin", "dislike", "篮球收费课")
+        assert [r["title"] for r in recent_negative_exemplars(db)] == ["篮球收费课", "绘画广告"]
+    finally:
+        db.close()

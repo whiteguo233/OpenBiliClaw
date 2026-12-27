@@ -455,6 +455,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Cognition · shared profile + event rows → check citations → retry as needed  │
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
+│  Negative examples · check later likes per platform and item → evaluation     │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → per-card checks → expiry check → history        │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │

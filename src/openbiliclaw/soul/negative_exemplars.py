@@ -72,10 +72,14 @@ def recent_negative_exemplars(
     now_ts = now or datetime.now()
 
     try:
-        rows = event_store.query_events(
-            satisfaction_modes=frozenset({"negative"}),
-            limit=_FETCH_LIMIT,
-        )
+        read_examples = getattr(event_store, "query_negative_exemplar_events", None)
+        if callable(read_examples):
+            rows = read_examples(limit=_FETCH_LIMIT)
+        else:
+            rows = event_store.query_events(
+                satisfaction_modes=frozenset({"negative"}),
+                limit=_FETCH_LIMIT,
+            )
     except Exception:
         logger.debug("recent_negative_exemplars: query_events failed", exc_info=True)
         return []

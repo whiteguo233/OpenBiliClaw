@@ -5496,6 +5496,48 @@ async def test_eval_cache_rechecks_content_when_negative_exemplars_change() -> N
 
 
 @pytest.mark.asyncio
+async def test_evaluation_drops_a_corrected_anchor_without_replaying_unrelated_events(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "anchors.db")
+    db.initialize()
+    try:
+        llm = _RecordingBatchLLMService(response='[{"score": 0.72, "reason": "兴趣相关"}]')
+        engine = ContentDiscoveryEngine(llm_service=llm, database=db)
+        profile = _build_profile()
+        candidate = DiscoveredContent(bvid="BVnew", title="新书速递", source_strategy="search")
+
+        def feedback(kind: str, **extra: object) -> None:
+            db.insert_event(
+                "feedback",
+                title="好书预约课",
+                source_platform="bilibili",
+                metadata={"bvid": "BVprevious", "feedback_type": kind, **extra},
+            )
+
+        feedback("dislike")
+        await engine.evaluate_content_batch([candidate], profile)
+        assert "好书预约课" in llm.user_inputs[0]
+
+        feedback("comment")
+        feedback("like", profile_inactive=True)
+        await engine.evaluate_content_batch([candidate], profile)
+        assert len(llm.user_inputs) == 1
+
+        feedback("like")
+        await engine.evaluate_content_batch([candidate], profile)
+        assert len(llm.user_inputs) == 2
+        assert "<negative_examples>" not in llm.user_inputs[-1]
+        assert "好书预约课" not in llm.user_inputs[-1]
+
+        feedback("like")
+        await engine.evaluate_content_batch([candidate], profile)
+        assert len(llm.user_inputs) == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_batch_eval_cache_rechecks_content_when_published_at_changes() -> None:
     db = _StubNegativeExemplarsDatabase(rows=[])
     llm = _RecordingBatchLLMService()
