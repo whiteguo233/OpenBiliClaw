@@ -1155,6 +1155,40 @@ async def test_planner_reuses_generation_when_profile_and_pool_snapshot_match(
     assert _pending(db, _BILI, digest) == ["露营 装备 盘点", "和田玉 鉴别 入门"]
 
 
+async def test_cached_generation_ignores_only_changes_to_hidden_interests(db: Database) -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _profile(("滑雪", 0.9), ("自然观察", 0.8))
+    tag = profile.preferences.interests[0]
+    llm = _FakeLLM(payload={_BILI: ["滑雪入门"]})
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 20})
+    )
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        for state, weight, expected, calls in (
+            ("active", 0.9, "滑雪入门", 1),
+            ("archived", 0.9, "公园观鸟", 2),
+            ("archived", 0.2, "公园观鸟", 2),
+            ("active", 0.2, "雪场记录", 3),
+        ):
+            tag.state = state
+            tag.weight = weight
+            llm.payload = {_BILI: [expected]}
+            assert await planner.run_once() == {_BILI: 1}
+            assert len(llm.calls) == calls
+            assert ("滑雪" in llm.calls[-1]["user"]) == (state == "active")
+            assert _pending(db, _BILI, profile_kw_digest(profile)) == [expected]
+            for row in db.claim_keywords(_BILI, 10):
+                db.mark_keyword_failed(int(row["id"]))
+    finally:
+        set_topic_lifecycle_serialization(previous)
+
+
 async def test_planner_appends_due_explore_domains_to_bili_query_cache(
     db: Database,
 ) -> None:
@@ -3033,6 +3067,42 @@ async def test_declined_platform_does_not_recycle(db: Database) -> None:
     # Declined → still empty, the used word was NOT recycled back.
     assert _pending(db, _XHS, digest) == []
     assert ledger[_XHS] == 0
+
+
+async def test_planner_fallback_filters_archived_parents_before_ranking(db: Database) -> None:
+    from openbiliclaw.soul.profile import InterestDomain, InterestSpecific, OnionProfile
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = OnionProfile()
+    profile.interest.likes = [
+        InterestDomain(
+            domain="已归档领域",
+            weight=0.95,
+            state="archived",
+            specifics=[InterestSpecific(name="旧节目", weight=0.98)],
+        ),
+        InterestDomain(domain="古建筑", weight=0.6),
+    ]
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        llm = _RaisingLLM()
+        planner = _make_planner(
+            db,
+            llm=llm,
+            profile=profile,
+            deficit=_FakeDeficitSource(deficits={_BILI: 40, _XHS: 33}),
+        )
+        ledger = await planner.run_once()
+        assert llm.calls == ["discovery.keyword_planner"]
+        for platform in (_BILI, _XHS):
+            assert _pending(db, platform, profile_kw_digest(profile)) == ["古建筑"]
+            assert ledger[platform] == 1
+    finally:
+        set_topic_lifecycle_serialization(previous)
 
 
 async def test_call_failure_falls_back_for_all_due_even_with_decline_shape(

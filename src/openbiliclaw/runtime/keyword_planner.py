@@ -81,6 +81,7 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords_with_presence_and_explore_domains,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import ranked_content_interests
 
 if TYPE_CHECKING:
     from openbiliclaw.config import Config, DiscoveryConfig
@@ -2405,14 +2406,9 @@ class KeywordPlanner:
         """Deterministic weight-ranked interest names (mirrors P1.3 XHS/X)."""
         if count <= 0:
             return []
-        ranked = sorted(
-            profile.preferences.interests,
-            key=lambda tag: float(tag.weight or 0.0),
-            reverse=True,
-        )
         seen: set[str] = set()
         out: list[str] = []
-        for tag in ranked:
+        for tag in ranked_content_interests(profile):
             name = str(tag.name).strip()
             if not name or name in seen:
                 continue

@@ -459,7 +459,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · dates + feedback → ranked copy → keep order on home      │
 │  Item key → strategy and expiry checks → top up a thin home feed only         │
-│  Interests · active tags → direct mentions and semantic matches → live copy   │
+│  Active interests → keyword cache and fallback, scoring and live copy         │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → check IDs & source text → expiry → history      │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │

@@ -39,8 +39,8 @@ and unknown fields, rejects unknown schemas, and never fetches or invents profil
 
 ## Consumer surfaces
 
-`ranked_content_interests(profile)` provides weighted tags for discovery
-prefiltering, long-tail evaluation hints, live recommendation copy and optional
+`ranked_content_interests(profile)` provides weighted tags for keyword cache
+identity, planner fallback, discovery prefiltering, long-tail evaluation hints, live copy and optional
 cover and danmaku matching. With `soul.topic_lifecycle_serialization="on"`,
 it filters archived domains before flattening and excludes archived flat tags
 before ranking. Child interests inherit the parent exclusion. The default
