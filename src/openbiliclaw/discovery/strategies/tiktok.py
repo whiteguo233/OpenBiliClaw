@@ -96,7 +96,7 @@ _TAGS_SYSTEM_PROMPT = """\
 1. 输出必须是严格 JSON，不要附带解释。
 2. tag 是不带 # 的话题标签词，优先英文单词或短组合（不带空格），
    例如 "satisfying"、"booktok"、"historyfacts"；中文话题可用中文标签词。
-3. 数量 4 到 8 个，覆盖用户画像中不同兴趣领域。
+3. 覆盖不同兴趣，最多 max_tags 个，见 user 消息。
 4. 避免与已有很多内容的领域过度集中。
 
 输出格式：
@@ -180,10 +180,7 @@ class TiktokTagStrategy(DiscoveryStrategy):
         baseline = self._dedupe_tags([normalize_tiktok_tag(tag) for tag in self.tags])
         if queries is None:
             # Configured baseline tags are sticky and lead the LLM path.
-            resolved_tags = (
-                await self._generate_tags(profile) if len(baseline) < self.tags_per_run else []
-            )
-            tags = self._dedupe_tags([*baseline, *resolved_tags])[: max(1, self.tags_per_run)]
+            tags = await self._automatic_tags(profile, baseline)
         else:
             # Unified keyword planner injection: the planner emits search
             # phrases, which TikTok can only consume as hashtags. Claimed words
@@ -259,16 +256,20 @@ class TiktokTagStrategy(DiscoveryStrategy):
             deduped.append(tag)
         return deduped
 
-    async def _generate_tags(self, profile: SoulProfile) -> list[str]:
+    async def _automatic_tags(self, profile: SoulProfile, baseline: list[str]) -> list[str]:
+        remaining = self.tags_per_run - len(baseline)
+        if remaining <= 0:
+            return baseline[: max(1, self.tags_per_run)]
         profile_summary = build_query_generation_profile_summary(profile)
         if not has_query_generation_context(profile_summary):
-            return []
+            return baseline
         user_input = json.dumps(
-            {"profile": profile_summary, "max_tags": self.tags_per_run},
+            {"profile": profile_summary, "max_tags": remaining},
             ensure_ascii=False,
             indent=2,
             sort_keys=True,
         )
+        tags = baseline
         try:
             complete_structured = self.llm_service.complete_structured_task
             raw = await complete_structured(
@@ -281,8 +282,12 @@ class TiktokTagStrategy(DiscoveryStrategy):
             )
             terms = parse_platform_search_terms(raw, key="tags")
             if terms is not None:
-                normalized = [normalize_tiktok_tag(tag) for tag in terms]
-                return self._dedupe_tags(normalized)[: self.tags_per_run]
+                generated = self._dedupe_tags([normalize_tiktok_tag(tag) for tag in terms])
+                tags = self._dedupe_tags([*baseline, *generated])
+                # Respect a deliberately short answer. If a complete answer
+                # overlapped local settings, recover only those lost slots.
+                if len(generated) < remaining or len(tags) >= self.tags_per_run:
+                    return tags[: self.tags_per_run]
         except Exception as exc:
             logger.warning("tiktok_tag: tag generation failed, falling back to interests: %s", exc)
 
@@ -292,7 +297,7 @@ class TiktokTagStrategy(DiscoveryStrategy):
             for interest in eligible_content_interests(profile)
             if (tag := tag_from_query(interest.name))
         ]
-        return self._dedupe_tags(fallback)[: self.tags_per_run]
+        return self._dedupe_tags([*tags, *fallback])[: self.tags_per_run]
 
 
 # ---------------------------------------------------------------------------

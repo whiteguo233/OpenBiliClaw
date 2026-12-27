@@ -26,9 +26,11 @@ class _SearchRecorder:
     payload: str | None = None
     inputs: list[str] = field(default_factory=list)
     searches: list[str] = field(default_factory=list)
+    systems: list[str] = field(default_factory=list)
 
     async def complete_structured_task(self, *, user_input: str, **kwargs: object) -> LLMResponse:
         self.inputs.append(user_input)
+        self.systems.append(str(kwargs["system_instruction"]))
         if self.payload is None:
             raise RuntimeError("offline")
         return LLMResponse(content=self.payload, provider="offline")
@@ -178,3 +180,46 @@ async def test_tiktok_skips_generation_when_distinct_configured_tags_fill_the_ba
     await strategy.discover(profile)
     assert len(recorder.inputs) == 1
     assert recorder.searches == ["birds", "walking"]
+
+
+async def test_tiktok_requests_only_the_unfilled_tag_slots() -> None:
+    profile = SoulProfile(core_traits=["有耐心"])
+    recorder = _SearchRecorder(payload='{"tags":["BIRDS","plants","sailing","kayak"]}')
+    strategy = TiktokTagStrategy(
+        recorder, recorder, tags_per_run=3, tags=("#birds", "BIRDS", "  ", "plants")
+    )
+    await strategy.discover(profile)
+    (prompt,) = recorder.inputs
+    assert json.loads(prompt)["max_tags"] == 1
+    assert "max_tags" in recorder.systems[0]
+    assert "birds" not in prompt and "plants" not in prompt
+    assert recorder.searches == ["birds", "plants", "sailing"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "extra"),
+    [
+        ('{"tags":["#BIRDS","sailing"]}', ["sailing", "oldhouses"]),
+        ('{"tags":["BIRDS"]}', []),
+        ('{"tags":[]}', []),
+        ('{"tags":["BIRDS","plants","sailing","kayak"]}', ["sailing", "kayak"]),
+    ],
+)
+async def test_full_tag_reply_colliding_with_configuration_uses_visible_interest(
+    payload: str, extra: list[str]
+) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name=name, category="户外")
+                for name in ["birds", "sailing", "old houses", "星空"]
+            ]
+        )
+    )
+    recorder = _SearchRecorder(payload=payload)
+    strategy = TiktokTagStrategy(
+        recorder, recorder, tags_per_run=4, tags=("#birds", "BIRDS", "plants")
+    )
+    await strategy.discover(profile)
+    assert len(recorder.inputs) == 1
+    assert recorder.searches == ["birds", "plants", *extra]

@@ -45,6 +45,10 @@ async def test_platform_query_replay_measures_the_searches_issued_from_each_prof
             row = report[f"{source}_{count}"]
             assert row["calls"] == 1 and row["input_tokens"] == row["input_chars"] > 0
             assert row["input_bytes"] > row["input_chars"]
+            if source == "tiktok_tag":
+                # No configured tags. Updating the count contract must not
+                # increase input size on this default path (39fdb8482).
+                assert row["input_bytes"] <= 9746
             assert row["interests"] == 60 and row["dislike_preserved"]
             assert row["requested"] == row["dispatched"] == count
             assert row["terms_preserved"]
