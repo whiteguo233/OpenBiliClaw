@@ -598,3 +598,54 @@ def test_home_reads_only_through_the_last_needed_eligible_row(tmp_path: Path, li
         page = db.get_recommendations(limit=limit, exclude_processed=True)
         assert [row["bvid"] for row in page] == ["BVpage4", "BVpage2"][: max(0, limit)]
         assert materialized == ["BVpage5", "BVpage4", "BVpage3", "BVpage2"][: 2 * max(0, limit)]
+
+
+def test_reshuffle_keeps_the_liked_subject_after_conflicting_feedback_in_its_group(
+    tmp_path: Path,
+) -> None:
+    with closing(Database(tmp_path / "contrast.db")) as db:
+        db.initialize()
+        for i, (topic, vote) in enumerate((("胶片冲洗", "like"), ("相机测评", "dislike"))):
+            key = f"BVvoted{i}"
+            db.cache_content(
+                key,
+                title=topic,
+                topic_key=topic,
+                topic_group="摄影",
+                pool_status="shown",
+                relevance_score=0.9,
+                up_mid=10 + i,
+            )
+            rid = db.insert_recommendation(key, confidence=0.9)
+            db.update_recommendation_feedback(rid, feedback_type=vote)
+        # Keep the votes in the preference window after immediate repetition
+        # fatigue has passed.
+        for i in range(30):
+            key = f"BVhistory{i}"
+            db.cache_content(key, title=key, pool_status="shown", relevance_score=0.9)
+            db.insert_recommendation(key, confidence=0.9)
+        topics = ["胶片冲洗", "相机测评", "音乐", "历史", "天文", "建筑", "文物", "昆虫"]
+        for i, topic in enumerate(topics):
+            key = f"BVnext{i}"
+            db.cache_content(
+                key,
+                title=topic,
+                topic_key=topic,
+                topic_group="摄影" if i < 2 else topic,
+                source="search",
+                up_mid=100 + i,
+                style_key=("hands_on", "deep_focus", "daily_wander")[i % 3],
+                pool_expression=f"看看{topic}",
+                pool_topic_label=topic,
+                relevance_score=0.89 if i == 0 else 0.9,
+            )
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        app = create_app(database=db, soul_engine=_Soul(), recommendation_engine=engine)
+        with closing(TestClient(app)) as client:
+            response = client.post("/api/recommendations/reshuffle", json={})
+            assert response.status_code == 200
+            first = [card["bvid"] for card in response.json()["items"][:3]]
+            assert first[0] == "BVnext0"
+            assert "BVnext1" not in first
+            preview = client.get("/api/recommendations/preview", params={"limit": 3})
+            assert [card["bvid"] for card in preview.json()["items"]] == first

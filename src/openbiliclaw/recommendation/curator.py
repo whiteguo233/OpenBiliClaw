@@ -98,6 +98,9 @@ class FeedbackSignals:
     # The legacy numeric set is Bilibili-only. Other IDs and display
     # names must be scoped to their platform, even on a mixed page.
     disliked_authors: frozenset[tuple[str, int | str]] = field(default_factory=frozenset)
+    # Keep shared coarse labels in the two exact-match sets so the async
+    # scorer does not request extra embeddings to resolve a known conflict.
+    mixed_topic_groups: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         aliases = frozenset(normalize_amplification_key(s) for s in self.disliked_franchises)
@@ -302,14 +305,6 @@ def candidate_feedback_topics(item: DiscoveredContent) -> frozenset[str]:
     return frozenset(value for value in values if value)
 
 
-def _feedback_row_topics(row: dict[str, object]) -> frozenset[str]:
-    values = (
-        normalize_amplification_key(str(row.get("topic_key", "") or "")),
-        normalize_amplification_key(str(row.get("topic_group", "") or "")),
-    )
-    return frozenset(value for value in values if value)
-
-
 def _sibling_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
     """Only a fine topic, series or platform-scoped numeric creator identifies a repeat."""
     keys: set[tuple[str, object]] = set()
@@ -510,6 +505,7 @@ class PoolCurator:
         disliked_authors: set[tuple[str, int | str]] = set()
         disliked_topics: set[str] = set()
         liked_topics: set[str] = set()
+        primary_topics: set[str] = set()
         # ``franchise_key`` is the LLM-tagged IP / franchise / series
         # column on content_cache (added in v0.3.18). When the user
         # dislikes any item, every other candidate sharing the same
@@ -518,7 +514,12 @@ class PoolCurator:
         disliked_franchises: set[str] = set()
         for row in feedback_rows:
             ftype = str(row.get("feedback_type", "")).strip()
-            topics = _feedback_row_topics(row)
+            if ftype not in ("like", "save", "dislike"):
+                continue
+            fine = normalize_amplification_key(str(row.get("topic_key") or ""))
+            group = normalize_amplification_key(str(row.get("topic_group") or ""))
+            primary_topics.add(fine or group)
+            topics = {fine, group} - {""}
             if ftype == "dislike":
                 author = _author_key(
                     row.get("source_platform"),
@@ -535,7 +536,7 @@ class PoolCurator:
                 franchise = str(row.get("franchise_key") or "").strip()
                 if franchise:
                     disliked_franchises.add(franchise)
-            elif ftype in ("like", "save"):
+            else:
                 liked_topics.update(topics)
 
         normalized_amplification_keys = frozenset(
@@ -574,6 +575,7 @@ class PoolCurator:
                 disliked_authors=frozenset(disliked_authors),
                 disliked_topic_keys=frozenset(disliked_topics),
                 liked_topic_keys=frozenset(liked_topics),
+                mixed_topic_groups=frozenset((liked_topics & disliked_topics) - primary_topics),
                 disliked_franchises=frozenset(disliked_franchises),
             ),
             newly_confirmed_amplification_keys=normalized_amplification_keys,
@@ -951,9 +953,15 @@ class PoolCurator:
             ):
                 adj -= _FEEDBACK_DISLIKE_UP_PENALTY
         candidate_topics = candidate_feedback_topics(item)
-        if aliases:
-            candidate_topics = candidate_topics.union(
-                *(aliases.get(label, set()) for label in candidate_topics)
+        if candidate_topics & feedback.mixed_topic_groups:
+            # A user can like film developing and dislike camera reviews.
+            # Resolve these votes by exact subject, without transferring
+            # either preference to all photography via semantic aliases.
+            candidate_topics -= feedback.mixed_topic_groups
+        elif aliases:
+            candidate_topics = (
+                candidate_topics.union(*(aliases.get(label, set()) for label in candidate_topics))
+                - feedback.mixed_topic_groups
             )
         if candidate_topics & feedback.disliked_topic_keys:
             adj -= _FEEDBACK_DISLIKE_TOPIC_PENALTY

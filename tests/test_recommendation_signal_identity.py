@@ -422,3 +422,67 @@ def test_delayed_feedback_cannot_cross_platforms_or_overwrite_a_correction(
     db.update_recommendation_feedback(first, feedback_type="dislike", event_id=negative)
 
     assert all(row["feedback_type"] == "like" for row in db.get_cached_content())
+
+
+@pytest.mark.parametrize("positive", ["like", "save"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_mixed_group_votes_distinguish_the_liked_subject_from_the_disliked_one(
+    tmp_path: Path, positive: str, swap: bool
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    feedback = [
+        {"feedback_type": positive, "topic_key": "胶片冲洗", "topic_group": " 摄影 "},
+        {"feedback_type": "dislike", "topic_key": "相机测评", "topic_group": "摄影"},
+    ]
+    if swap:
+        feedback.reverse()
+    ctx = curator.build_context_from_rows([], feedback)
+    cards = [
+        DiscoveredContent(bvid=f"BV{i}", topic_key=topic, topic_group=group, relevance_score=0.9)
+        for i, (topic, group) in enumerate(
+            [("胶片冲洗", "摄影"), ("相机测评", "摄影"), ("建筑构图", "摄影"), ("陶瓷修复", "工艺")]
+        )
+    ]
+    scores = curator.score_candidates(cards, ctx)
+    liked, disliked, novel, unrelated = [scores[item.scoring_key] for item in cards]
+    assert liked > novel == unrelated > disliked
+
+
+def test_only_available_topic_is_still_evidence_even_with_mixed_votes(tmp_path: Path) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    card = DiscoveredContent(bvid="BVphoto", topic_group="摄影", relevance_score=0.9)
+    positive = {"feedback_type": "save", "topic_key": "胶片冲洗", "topic_group": "摄影"}
+    negative = {"feedback_type": "dislike", "topic_key": "相机测评", "topic_group": "摄影"}
+
+    def score(*signals: dict[str, str]) -> float:
+        ctx = curator.build_context_from_rows([], list(signals))
+        return curator.score_candidates([card], ctx)[card.scoring_key]
+
+    assert score(negative) < score() < score(positive)
+    for key in ("", "  ", "摄影"):
+        assert score(negative | {"topic_key": key}, positive) < score()
+
+
+async def test_mixed_group_votes_do_not_need_extra_embedding_calls(tmp_path: Path) -> None:
+    class Embeddings:
+        similarity_threshold = 0.9
+
+        async def embed(self, text: str) -> list[float]:
+            pytest.fail(f"already covered by explicit feedback: {text}")
+
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    ctx = curator.build_context_from_rows(
+        [],
+        [
+            {"feedback_type": "like", "topic_key": "胶片冲洗", "topic_group": "摄影"},
+            {"feedback_type": "dislike", "topic_key": "相机测评", "topic_group": "摄影"},
+        ],
+    )
+    cards = [
+        DiscoveredContent(bvid=f"BV{i}", topic_key=topic, topic_group="摄影", relevance_score=0.9)
+        for i, topic in enumerate(("胶片冲洗", "建筑构图", "相机测评"))
+    ]
+    scores = await curator.score_candidates_async(cards, ctx, embedding_service=Embeddings())
+    assert scores == curator.score_candidates(cards, ctx)
+    liked, novel, disliked = [scores[c.scoring_key] for c in cards]
+    assert liked > novel > disliked

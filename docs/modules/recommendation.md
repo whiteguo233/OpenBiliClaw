@@ -143,6 +143,7 @@ HTTPS URL。
 | 排序反馈窗口 | ✅ | `PoolCurator.build_context()` 和首页、换批使用的快照均取最近 30 条有效偏好。每条内容只学习最新明确选择，与封面画像一致。评论、关闭和系统隐藏不占名额。详见[存储查询](storage.md#推荐评分信号)。 |
 | 稀疏主题与系列名 | ✅ | 按全部近期记录计算主题和来源占比，缺失字段不触发匹配。主题和系列名忽略大小写和多余空白，保留标点及编号。 |
 | 按平台识别点踩作者 | ✅ | 同平台优先匹配数字作者 ID。双方都缺 ID 时，仅用有效显示名做轻度降权。跨平台同名或同号互不影响。 |
+| 同类中的相反反馈 | 已实现 | 同一大类收到正负两种反馈且每条都有更具体的主题时，只对明确命中的细主题调整。作者、系列和重复度仍独立计算。[回放](../testing/2026-12-28-recommendation-quality.md#同一大类中的相反反馈) |
 | 可选语义评分 | ✅ | 异步评分复用同步的曝光上限、反馈与日期逻辑。每个有必要比较的标签最多调用一次 `embed`，单独存在于历史粗分类的标签只查已有缓存。 |
 | v0.3.1 双轴 fatigue + 陡曲线 | ✅ | `PoolCurator` 同时基于 `recent_topic_keys`（细）和 `recent_topic_groups`（粗）算 fatigue 取 max，避免 `动漫杂谈/补番/解说` 等子 topic 各自不触发 fatigue。曲线 `count^1.5/len*5` 让 count=2 即触发 0.47 强抑制；`topic_fatigue` 权重 0.15 → 0.25 |
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
@@ -214,6 +215,8 @@ cover bonus 仍由前者单独控制。
 经典模式下，CLI 的 `recommend` 和 API 都在候选选择时使用 `PoolCurator`。独立 CLI 先把来源发布日期偏好写入当前数据库实例，再向排序器传入 B 站偏好。实时文案只为选出的候选生成。参见[命令行验证](../testing/2026-12-28-recommendation-quality.md#命令行推荐)。
 
 `PoolCurator.build_context()`、`build_context_from_rows()` 和两种候选评分方式共享按平台区分的作者反馈。数字 ID 相同且平台一致时减 0.20。双方都缺数字 ID 时，读取 `author_name`，空值再取 `up_name`，忽略大小写和多余空白。匹配仅减 0.015，相当于默认相关性相差 0.05。未知来源、跨站网页、条目目录和匿名占位名不做昵称匹配。保留原有的主题与系列反馈，作者规则不直接过滤内容。参见[回放验证](../testing/2026-12-28-recommendation-quality.md#作者反馈)。
+
+`PoolCurator.build_context_from_rows()` 还会记录同时收到两种相反反馈的大类。该标签若在任何有效反馈中也是细主题，或是那条反馈唯一的标签，则保留原有反馈分。其余冲突大类只看候选的明确细主题。异步评分沿用相同规则，无须为已知冲突额外生成向量。
 
 `RecommendationEngine(..., batch_platform_cap=0)` 接受每十张卡片的同平台软上限，配置入口为 [scheduler.batch_platform_cap](config.md#推荐批次的平台分散待发布)。零值和单平台候选沿用旧选择器。此选项仅影响经典推荐的新批次，Director、历史展示、反馈键、`serve` / `reshuffle` / `append` 的参数与返回结构均保持原样。
 
@@ -654,10 +657,11 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 - `disliked_topic_keys` — 被 dislike 的话题键集合；每条反馈同时收集候选的
   `topic_key` 与 `topic_group`
 - `disliked_franchises` — 被 dislike 内容所属 franchise / IP 集合，用于同 IP 软降权
-- `liked_topic_keys` — 被 like 的话题键集合；同样同时收集 `topic_key` 与 `topic_group`
+- `liked_topic_keys` 保存点赞和收藏内容的 `topic_key` 与 `topic_group`。
+- `mixed_topic_groups` 保存由明确细主题区分的正负反馈共同指向的大类。这些标签仍参与精确命中检查，避免额外的向量调用。
 
 候选评分会在细粒度 `topic_key` 和粗粒度 `topic_group` 两个轴上匹配这些反馈集合。
-任一轴命中就施加一次对应的 like/dislike 软调整；两个轴同时命中仍只调整一次。
+通常任一轴命中就施加一次对应的软调整，两个轴同时命中仍只调整一次。命中 `mixed_topic_groups` 时只按其余标签的精确匹配调整。
 
 **ScoringContext**：评分时的上下文快照，包含：
 - `recent_topic_keys` — 近期已推荐话题键列表
