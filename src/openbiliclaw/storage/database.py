@@ -971,6 +971,19 @@ def _delight_ready_copy_sql() -> str:
     """
 
 
+def _delight_synced_pool_sql() -> str:
+    """Keep the partial index and the live query on the same static predicates."""
+    return f"""
+        COALESCE(pool_status, 'fresh') IN ('fresh', 'shown')
+        AND COALESCE(feedback_type, '') IN ('', 'like')
+        AND COALESCE(delight_seen, 0) = 0
+        AND COALESCE(delight_score, 0.0) > 0.0
+        {_delight_ready_copy_sql()}
+        AND TRIM(COALESCE(delight_reason, '')) = TRIM(COALESCE(pool_expression, ''))
+        AND TRIM(COALESCE(delight_hook, '')) = TRIM(COALESCE(pool_topic_label, ''))
+    """
+
+
 def _delight_unseen_guard_sql() -> str:
     """Exclude canonical identities already present in the durable seen ledger."""
     return """
@@ -2509,6 +2522,7 @@ class Database:
             self._ensure_content_cache_topic_columns()
             self._ensure_content_cache_pool_copy_columns()
             self._ensure_content_cache_delight_columns()
+            self._ensure_pool_read_indexes()
             self._ensure_content_cache_keyframe_columns()
             self._ensure_content_cache_danmaku_columns()
             self._ensure_content_cache_multisource_columns()
@@ -15037,6 +15051,20 @@ class Database:
                 continue
             self.conn.execute(f"ALTER TABLE content_cache ADD COLUMN {column_name} {column_type}")
 
+    def _ensure_pool_read_indexes(self) -> None:
+        """Index small active populations after upgrading legacy content columns."""
+        # Fresh queries treat legacy NULL as fresh. A constant expression key
+        # keeps both in rowid order while leaving the archived majority out.
+        self.conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_content_cache_pool_fresh
+               ON content_cache(COALESCE(pool_status, 'fresh'))
+               WHERE COALESCE(pool_status, 'fresh') = 'fresh'"""
+        )
+        self.conn.execute(
+            f"""CREATE INDEX IF NOT EXISTS idx_content_cache_pool_delight
+                ON content_cache(bvid) WHERE {_delight_synced_pool_sql()}"""
+        )
+
     def _ensure_content_cache_keyframe_columns(self) -> None:
         """Add video-keyframe prewarm bookkeeping for existing databases.
 
@@ -23148,14 +23176,8 @@ class Database:
         cursor = conn.execute(
             f"""
             SELECT * FROM content_cache
-            WHERE COALESCE(pool_status, 'fresh') IN ('fresh', 'shown')
-              AND COALESCE(feedback_type, '') IN ('', 'like')
-              AND COALESCE(delight_seen, 0) = 0
-              AND COALESCE(delight_score, 0.0) > 0.0
+            WHERE {_delight_synced_pool_sql()}
               AND {admission_sql}
-              {_delight_ready_copy_sql()}
-              AND TRIM(COALESCE(delight_reason, '')) = TRIM(COALESCE(pool_expression, ''))
-              AND TRIM(COALESCE(delight_hook, '')) = TRIM(COALESCE(pool_topic_label, ''))
               AND (COALESCE(feedback_type, '') = 'like' OR NOT EXISTS (
                 SELECT 1 FROM recommendations AS r WHERE r.bvid = content_cache.bvid
               ))
@@ -23230,9 +23252,10 @@ class Database:
         if isinstance(boundary, _DelightReservation):
             identities = boundary.bvids
         else:
-            # Keep the diagnostic threshold in the same transaction-local cache
-            # as readiness reads. The reservation itself is identity-based.
-            self._dynamic_delight_threshold_on(conn, default_threshold=_DELIGHT_CLAIM_MIN_SCORE)
+            # Only snapshots keep the diagnostic threshold. Outside one, a
+            # discarded threshold would read the entire live policy twice.
+            if self._snapshot_delight_thresholds is not None:
+                self._dynamic_delight_threshold_on(conn, default_threshold=_DELIGHT_CLAIM_MIN_SCORE)
             rows = self._selected_delight_rows_on(conn)
             identities = tuple(
                 str(row["bvid"])

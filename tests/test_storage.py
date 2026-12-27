@@ -7011,6 +7011,83 @@ def test_serve_feedback_window_counts_only_preference_signals(tmp_path: Path) ->
         db.close()
 
 
+def test_regular_and_surprise_reads_skip_retired_inventory(tmp_path: Path) -> None:
+    """The active window costs about the same after adding a large archive."""
+    db = Database(tmp_path / "pool-window.db")
+    db.initialize()
+
+    def read_window() -> int:
+        ticks = 0
+
+        def count() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        db.conn.set_progress_handler(count, 100)
+        try:
+            assert [row["bvid"] for row in db.get_pool_candidates()] == ["BVlegacy"]
+            assert db.count_pool_readiness()["available"] == 1
+            assert [row["bvid"] for row in db.get_ranked_delight_candidates()] == ["BVstar"]
+        finally:
+            db.conn.set_progress_handler(None, 0)
+        return ticks
+
+    try:
+        _seed_visible(db, "BVlegacy", title="古桥修缮", source="search")
+        _seed_visible(db, "BVstar", title="观测流星", source="search")
+        db.conn.execute("UPDATE content_cache SET pool_status = NULL")
+        db.conn.commit()
+        assert db.update_delight_score(
+            "BVstar",
+            delight_score=0.91,
+            delight_reason="测试推荐文案",
+            delight_hook="测试主题",
+        )
+        read_window()
+        before = read_window()
+        db.conn.executemany(
+            "INSERT INTO content_cache (bvid, pool_status, delight_score) VALUES (?, ?, 0.95)",
+            ((f"BVold{i}", "shown" if i % 2 else "stale") for i in range(2000)),
+        )
+        db.conn.commit()
+        # Count SQLite instructions, independent of machine speed. A full
+        # scan visits 2,000 extra records even for a single pool query.
+        assert read_window() <= 2 * before + 10
+    finally:
+        db.close()
+
+
+def test_direct_pool_read_checks_the_live_delight_policy_once(tmp_path: Path) -> None:
+    db = Database(tmp_path / "direct-delight.db")
+    db.initialize()
+    readings = 0
+
+    def current_dislikes() -> list[str]:
+        nonlocal readings
+        readings += 1
+        return []
+
+    try:
+        db.set_delight_dislikes_provider(current_dislikes)
+        _seed_visible(db, "BVreserved", title="夜间天文台", source="search")
+        _seed_visible(db, "BVordinary", title="清晨的海港", source="search")
+        assert db.update_delight_score(
+            "BVreserved",
+            delight_score=0.93,
+            delight_reason="测试推荐文案",
+            delight_hook="测试主题",
+        )
+        assert [row["bvid"] for row in db.get_pool_candidates()] == ["BVordinary"]
+        assert readings == 1
+        db.conn.execute("UPDATE content_cache SET pool_expression = '改写后的文案'")
+        db.conn.commit()
+        assert {row["bvid"] for row in db.get_pool_candidates()} == {"BVordinary", "BVreserved"}
+        assert readings == 2
+    finally:
+        db.close()
+
+
 def test_serve_snapshot_computes_delight_boundary_once_and_discards_it(tmp_path) -> None:
     db = Database(tmp_path / "snapshot.db")
     db.initialize()

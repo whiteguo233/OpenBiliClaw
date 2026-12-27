@@ -7,6 +7,9 @@
 | 有效反馈窗口 | `Database.get_feedback_signals(limit=50)` 先筛选 `like`、`save`、`dislike`，每个 `item_key` 只保留最近一次明确选择。时间相同时优先采用已写入内容缓存的选择，再按推荐行 ID 倒序决胜。去重后取前 `limit` 条。`load_pool_serve_snapshot(curator_history_limit=...)` 与 `get_feedback_covers(limit=500)` 使用同一口径，后者要求有封面。历史保留各卡操作。 |
 | 跨平台归属 | `get_recent_recommendation_signals()`、`get_recent_recommendation_signals_since()`、`get_feedback_signals()`、`get_recommendation_by_id()` 和推荐历史均按 `item_key` 关联。无键旧记录先查存储键，最后只接受唯一的原生 ID 匹配。`get_feedback_covers()` 与 `get_notification_candidate()` 返回匹配缓存的存储键，供封面去重与通知确认使用。 |
 | 失效卡片与延迟反馈 | `get_recommendation_by_identity(bvid=..., item_key=...)` 以调用者提供的完整键为准。仅提供 `bvid` 时，存在多个目标则返回 `None`。`update_recommendation_feedback()` 保留每张卡自己的备注，按完整内容键更新缓存。带事件 ID 的重试遵循事件顺序，同号的其他平台互不覆盖。 |
+| `enqueue_discovery_candidates()` | 首次写入已有的 `topic_key` 列，未指定时为空。重复入队继续保留首次来源与主题。 |
+| `get_pool_candidates*`、`load_pool_serve_snapshot`、近期和反馈信号、待处理卡片 | 对缺失细主题的旧版 B 站搜索结果，分批核对候选、缓存与普通关键词。匹配成功时仅在返回值填入 `topic_key`。普通历史详情保持原值，内部查找字段不对外返回。 |
+| `Database.initialize()` 与候选池索引 | 补齐旧版池状态、反馈、文案与惊喜字段后创建 `idx_content_cache_pool_fresh` 和 `idx_content_cache_pool_delight`。重复初始化可复用。索引仅加速筛选，候选顺序与返回结构没有改变。 |
 
 ## 迁移临时锁清理（待发布）
 
@@ -37,8 +40,6 @@
 
 | 已实现能力 / 公共 API | 合同 |
 |---|---|
-| `enqueue_discovery_candidates()` | 首次写入已有的 `topic_key` 列，未指定时为空。重复入队继续保留首次来源与主题。 |
-| `get_pool_candidates*`、`load_pool_serve_snapshot`、近期和反馈信号、待处理卡片 | 对缺失细主题的旧版 B 站搜索结果，分批核对候选、缓存与普通关键词。匹配成功时仅在返回值填入 `topic_key`。普通历史详情保持原值，内部查找字段不对外返回。 |
 | `cancel_discovery_evaluation_claim(ids, claim_token=...)` | 只释放仍由本批持有的 `evaluating` 行并返回行数。清空领取时间和租约，保留失败计数、复核信息和上次发现时间。 |
 | `park_claimed_evaluation_refused_candidates(ids, claim_token=..., reason=...)` | 将预算失败或矛盾时效证据按当前租约 CAS 停放；只接受两种已知原因和 64 位摘要，不修改已有评分或增加重试数 |
 | `count_invalid_evidence_blocked_candidates()` | 单独统计 `invalid_evaluation_evidence:`，不误报为输入超限 |
@@ -197,6 +198,7 @@
 | 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
 | 相对惊喜与精确占位 | ✅ | `get_ranked_delight_candidates()` 先过滤后取前 10%，与普通推荐、库存和整理共享具体身份；支持单条冷启动、同分、已读后补位和旧快照回填。 |
+| 推荐库存局部索引 | ✅ | 把 `NULL` 和 `fresh` 作为同一种新鲜状态收录。惊喜索引仅覆盖状态、反馈、已读、分数与文案同步等固定条件，策略、时效、已看、投票和配额在读取时继续核验。直接取候选只读一次实时惊喜偏好，隔离快照仍保留本事务的诊断阈值。 |
 | 动态来源注册与多来源证据 | ✅ | `custom_sources` 管理实例与份额；候选/cache 新增 `source_id/source_name`，`content_source_provenance` 保留同一 canonical 内容的多来源发现证据。相同 URL 仅占一份库存与反馈身份。公开平台库存合并到 canonical `web`，内部实例配额仍独立。 |
 | 待确认列表批量可见性读取 | ✅ | `get_chat_confirmation_refs(session=...)` 用一次连接/查询读取当前 surface 已打开的活动对象，过滤条件与逐 ref 的 `get_chat_confirmation_turn()` 一致；避免数百个待聊对象每次轮询都创建数百个 SQLite 连接 |
 | 推荐读取事务内复用 | ✅ | 隔离快照和库存读取复用同一事务的动态阈值及相同 SQL 原始行；每次仍执行完整资格过滤与独立 topic window，事务结束清空。 |
