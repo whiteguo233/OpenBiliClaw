@@ -839,6 +839,97 @@ async def test_reshuffle_keeps_a_new_topic_from_a_recent_search(tmp_path: Path) 
         db.close()
 
 
+async def _serve_cached_pair(
+    tmp_path: Path,
+    rows: list[tuple[str, float, list[float]]],
+    *,
+    disliked_author: int | None = None,
+) -> list[str]:
+    db = Database(tmp_path / "feed.db")
+    db.initialize()
+    try:
+        if disliked_author is not None:
+            db.cache_content("BVpast", title="旧卡", topic_group="广告", up_mid=disliked_author)
+            rid = db.insert_recommendation("BVpast", confidence=0.8)
+            db.update_recommendation_feedback(rid, feedback_type="dislike")
+        styles = ("deep_focus", "hands_on", "daily_wander", "quick_scan")
+        vectors = {}
+        for index, (title, score, vector) in enumerate(rows):
+            vectors[title] = vector
+            _seed_visible(
+                db,
+                f"BV{index}",
+                title=title,
+                up_name=title,
+                up_mid=index + 1,
+                source="search",
+                topic_group=title,
+                style_key=styles[index],
+                relevance_score=score,
+            )
+        llm = _DummyLLM()
+        engine = RecommendationEngine(
+            llm=llm,
+            database=db,
+            curator=PoolCurator(db),
+            embedding_service=SimpleNamespace(lookup_cached=lambda text: vectors.get(text, [])),
+        )
+        if disliked_author is None:
+            page = await engine.serve(_build_profile(), limit=2)
+        else:
+            page = await engine.reshuffle_recommendations(profile=_build_profile(), limit=2)
+        assert not llm.calls
+        return [rec.content.title for rec in page]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    "unusable",
+    [[], [0.0, 0.0], [float("nan"), 0.0], [0.0, 1.0, 0.0]],
+    ids=["miss", "zero-norm", "non-finite", "wrong-dimension"],
+)
+async def test_missing_embedding_is_not_evidence_of_novelty(
+    tmp_path: Path, unusable: list[float]
+) -> None:
+    page = await _serve_cached_pair(
+        tmp_path,
+        [
+            ("考古", 0.97, [1.0, 0.0]),
+            ("天文", 0.91, [0.60, 0.80]),
+            ("建筑", 0.86, [0.61, 0.79]),
+            ("唱歌", 0.62, unusable),
+        ],
+    )
+    assert page == ["考古", "天文"]
+
+
+async def test_semantic_distance_alone_does_not_undo_a_recent_dislike(tmp_path: Path) -> None:
+    page = await _serve_cached_pair(
+        tmp_path,
+        [
+            ("山川", 0.98, [1.0, 0.0]),
+            ("物候", 0.85, [0.6, 0.8]),
+            ("测评", 0.97, [0.0, 1.0]),
+        ],
+        disliked_author=3,
+    )
+    assert page == ["山川", "物候"]
+
+
+async def test_measured_novelty_still_breaks_a_near_tie(tmp_path: Path) -> None:
+    page = await _serve_cached_pair(
+        tmp_path,
+        [
+            ("山川", 0.98, [1.0, 0.0]),
+            ("山脉", 0.94, [1.0, 0.0]),
+            ("未知", 0.91, []),
+            ("建筑", 0.89, [0.0, 1.0]),
+        ],
+    )
+    assert page == ["山川", "建筑"]
+
+
 @pytest.mark.asyncio
 async def test_serve_filters_profile_disliked_topics_before_pool_purge_finishes() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:

@@ -10,12 +10,14 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from statistics import median
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from openbiliclaw.discovery.eval_payload import (
@@ -76,6 +78,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _DEFAULT_EXPRESSION_BATCH_SIZE = 30
 _DEFAULT_EXPRESSION_BATCH_CONCURRENCY = 2
+
+# Keep the semantic penalty in the same units as relevance. In the 64-window
+# replay (docs/testing/2026-12-28-recommendation-quality.md), a quarter of
+# the relevance scale retained diversity and nearly unbiased cache coverage.
+# Recheck against both coverage and feedback after an embedding/scorer swap.
+_MMR_REDUNDANCY_WEIGHT = 0.25
 
 # Cover visual alignment → delight bonus (opt-in, only when
 # [llm.embedding].multimodal_enabled + a multimodal embedding model are active).
@@ -4886,6 +4894,13 @@ class RecommendationEngine:
         if limit <= 1 or len(ranked) <= 1:
             return ranked[:limit]
 
+        if embeddings:
+            # A zero or non-finite vector cannot establish orthogonality.
+            # Check once before both MMR and optional platform exchanges.
+            embeddings = {
+                key: vec for key, vec in embeddings.items() if 0.0 < math.hypot(*vec) < math.inf
+            }
+
         pair_cache: dict[tuple[str, str], float] = {}
 
         def spread(batch: list[DiscoveredContent]) -> list[DiscoveredContent]:
@@ -5100,8 +5115,6 @@ class RecommendationEngine:
 
     @staticmethod
     def _amplification_cap(limit: int) -> int:
-        import math
-
         return max(1, math.floor(limit * 0.25))
 
     @staticmethod
@@ -5141,8 +5154,8 @@ class RecommendationEngine:
     ) -> list[DiscoveredContent]:
         """Greedy Maximum Marginal Relevance pick with existing string caps.
 
-        At each step, choose the candidate maximising
-        ``alpha * relevance - beta * max_cosine_to_picked``.
+        At each step choose the candidate maximizing relevance less a
+        cosine redundancy cost expressed in the same units.
 
         ``alpha = beta = 0.5`` (default) gives a balanced relevance /
         diversity trade-off. Bumping ``beta`` up (or ``alpha`` down)
@@ -5213,26 +5226,26 @@ class RecommendationEngine:
         # Caps, relevance weights, tie order and fallback passes stay intact.
         if pair_similarity is None:
             pair_similarity = {}
+        redundancy_weight = beta * _MMR_REDUNDANCY_WEIGHT * effective_bonus_scale
 
         def _max_cos_to_picked(
             cand: DiscoveredContent,
             picked: list[DiscoveredContent],
-        ) -> float:
+        ) -> float | None:
             cand_vec = embeddings.get(cand.scoring_key)
             if not cand_vec or not picked:
-                return 0.0
-            best = 0.0
+                return None
+            best: float | None = None
             for p in picked:
                 p_vec = embeddings.get(p.scoring_key)
-                if not p_vec:
+                if not p_vec or len(p_vec) != len(cand_vec):
                     continue
                 pair = (cand.scoring_key, p.scoring_key)
                 sim = pair_similarity.get(pair)
                 if sim is None:
                     sim = cosine_similarity(cand_vec, p_vec)
                     pair_similarity[pair] = sim
-                if sim > best:
-                    best = sim
+                best = max(best or 0.0, sim)
             return best
 
         selected: list[DiscoveredContent] = []
@@ -5241,14 +5254,22 @@ class RecommendationEngine:
 
         # First pick: highest-relevance compliant item (MMR's "anchor"
         # — no penalty since picked is empty).
-        # Subsequent picks: argmax(alpha*relevance - beta*max_cos_to_picked).
+        # Subsequent picks balance relevance with measured redundancy.
         while len(selected) < limit and remaining:
             best_idx = -1
             best_score = -1e9
+            penalties = [_max_cos_to_picked(cand, selected) for cand in remaining]
+            # Missing evidence is neither a duplicate nor a novel item.
+            # Impute the typical penalty at this pick, keeping measured
+            # zero similarities distinct from cache misses.
+            known = [value for value in penalties if value is not None]
+            neutral = median(known) if known and len(known) != len(remaining) else 0.0
             for idx, cand in enumerate(remaining):
                 rel = _relevance(cand)
-                penalty = _max_cos_to_picked(cand, selected)
-                mmr = alpha * rel - beta * penalty
+                penalty = penalties[idx]
+                if penalty is None:
+                    penalty = neutral
+                mmr = alpha * rel - redundancy_weight * penalty
                 if mmr > best_score:
                     best_score = mmr
                     best_idx = idx
