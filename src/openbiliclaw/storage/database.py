@@ -120,6 +120,7 @@ from openbiliclaw.sources.platforms import (
 )
 
 if TYPE_CHECKING:
+    from openbiliclaw.recommendation.exclusion import PoolServeBackfill
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
     from openbiliclaw.saved_sync.extension_broker import ExtensionNativeSaveJob
 
@@ -425,6 +426,9 @@ _MAINTENANCE_DB_BUSY_TIMEOUT_MS = 75
 # while bounding every write transaction; the async runner releases the lock
 # and yields the loop between batches.
 _POOL_MAINTENANCE_BATCH_SIZE = 50
+# Same cap for inventory, serving and replacement slots. Inherited from
+# get_pool_candidates' 600-row / 270-group calibration; see its docstring.
+_POOL_TOPIC_LIMIT = 3
 # failed_eval dead-letter revival: one resume event re-queues at most this
 # many rows, and each row can be resurrected at most this many times ever
 # (persisted in ``eval_revive_count``) so a process restarting against a
@@ -2805,6 +2809,7 @@ class Database:
         xhs_self_nickname: str = "",
         curator_history_limit: int = 30,
         source_platform: str = "",
+        backfill: PoolServeBackfill | None = None,
     ) -> PoolServeSnapshot:
         """Load a recommendation snapshot on the interactive SQLite worker."""
         loop = asyncio.get_running_loop()
@@ -2817,6 +2822,7 @@ class Database:
                 xhs_self_nickname=xhs_self_nickname,
                 curator_history_limit=curator_history_limit,
                 source_platform=source_platform,
+                backfill=backfill,
             ),
         )
 
@@ -2880,6 +2886,7 @@ class Database:
         xhs_self_nickname: str = "",
         curator_history_limit: int = 30,
         source_platform: str = "",
+        backfill: PoolServeBackfill | None = None,
     ) -> PoolServeSnapshot:
         """Load all hot-path pool state through one isolated read snapshot.
 
@@ -2890,6 +2897,8 @@ class Database:
         shown-commit step is shared with the cross-platform path. Strict mode
         also skips the platform floor — topping a scoped batch up with another
         platform is exactly the leak the scope exists to prevent.
+        A request-local backfill policy can look past excluded rows in
+        this same snapshot. Readiness retains its global inventory meaning.
         """
         scope = normalize_source_platform(source_platform)
         isolated = self._isolated_database(busy_timeout_ms=_INTERACTIVE_DB_BUSY_TIMEOUT_MS)
@@ -2990,6 +2999,19 @@ class Database:
                         if added:
                             topups.append((token, added))
 
+            if backfill and (missing_slots := backfill.shortfall(rows, seen_bvids)):
+                extra = isolated._pool_serve_alternatives(
+                    rows,
+                    backfill,
+                    limit=missing_slots,
+                    scope=scope,
+                    xhs_self_nickname=xhs_self_nickname,
+                    viewed_content_keys=viewed_content_keys,
+                    seen_bvids=seen_bvids,
+                )
+                # The engine identifies the platform floor by its position at the end.
+                rows[loaded_count:loaded_count] = extra
+                loaded_count += len(extra)
             viewed = frozenset(seen_bvids)
             history_limit = max(1, int(curator_history_limit))
             curator_signals = isolated.get_recent_recommendation_signals(limit=history_limit)
@@ -3057,7 +3079,7 @@ class Database:
     def load_pool_platform_availability(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
     ) -> PoolPlatformAvailability:
         """Read total and per-platform servable inventory in one transaction.
@@ -3102,7 +3124,7 @@ class Database:
     async def load_pool_platform_availability_async(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
     ) -> PoolPlatformAvailability:
         """Read platform inventory on the interactive SQLite worker."""
@@ -9220,11 +9242,43 @@ class Database:
             )
         return len(transitions), has_more
 
+    def _pool_serve_alternatives(
+        self,
+        window: list[dict[str, Any]],
+        backfill: PoolServeBackfill,
+        *,
+        limit: int,
+        scope: str,
+        xhs_self_nickname: str,
+        viewed_content_keys: set[str],
+        seen_bvids: set[str],
+    ) -> list[dict[str, Any]]:
+        """Apply request exclusions before the usual topic cap when the head falls short."""
+        rows = self._load_available_pool_candidate_rows_on(
+            self.conn,
+            max_per_topic_group=0,
+            xhs_self_nickname=xhs_self_nickname,
+            _viewed_content_keys=viewed_content_keys,
+            full_rows=True,
+        )
+        if scope:
+            rows = self._available_platform_rows_on(self.conn, scope, _available_rows=rows)
+        else:
+            rows = self._with_search_topics_on(self.conn, rows)
+        eligible = backfill.eligible(rows, seen_bvids)
+        # Count existing safe cards in their original groups so they do not
+        # gain a second quota when we look past excluded higher-scoring rows.
+        capped = self._apply_pool_topic_window(eligible)
+        present = {row["bvid"] for row in window}
+        return self._balance_pool_rows(
+            [row for row in capped if row["bvid"] not in present], limit=limit
+        )
+
     def get_pool_candidates(
         self,
         limit: int = 20,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
@@ -9408,7 +9462,7 @@ class Database:
         platform: str,
         *,
         limit: int | None = None,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
         _available_rows: list[dict[str, Any]] | None = None,
@@ -9522,7 +9576,7 @@ class Database:
     def count_pool_candidates(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
     ) -> int:
@@ -9552,7 +9606,7 @@ class Database:
     def _load_available_pool_candidate_rows(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
@@ -9569,7 +9623,7 @@ class Database:
         self,
         conn: sqlite3.Connection,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
         _now: datetime | None = None,
@@ -9742,7 +9796,7 @@ class Database:
     def _apply_pool_topic_window(
         rows: Sequence[Mapping[str, Any]],
         *,
-        max_per_topic_group: int,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
     ) -> list[dict[str, Any]]:
         """Apply topic rank after canonical seen/linkability filtering.
 
@@ -9775,7 +9829,7 @@ class Database:
         return [row for row in materialized if str(row.get("bvid") or "") in selected_bvids]
 
     def count_pool_available_candidates_by_source(
-        self, *, max_per_topic_group: int = 3, xhs_self_nickname: str = ""
+        self, *, max_per_topic_group: int = _POOL_TOPIC_LIMIT, xhs_self_nickname: str = ""
     ) -> dict[str, int]:
         """Return frontend-visible pool availability grouped by source family."""
         rows = self._load_available_pool_candidate_rows(
@@ -10232,7 +10286,7 @@ class Database:
         pending_copy_rows: Sequence[Mapping[str, Any]],
         *,
         copy_ready_rows: Sequence[Mapping[str, Any]],
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
     ) -> list[dict[str, Any]]:
         """Return pending-copy rows that can increase public availability.
 
@@ -11189,7 +11243,7 @@ class Database:
         raw_ceiling: int,
         source_share_quotas: Mapping[str, int],
         raw_source_share_quotas: Mapping[str, int] | None = None,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         max_per_explore_cluster: int = 3,
         stale_max_age_days: int = 14,
         xhs_self_nickname: str = "",

@@ -1153,6 +1153,117 @@ async def test_serve_filters_profile_disliked_topics_before_pool_purge_finishes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("exact", [False, True])
+async def test_serve_uses_safe_rows_behind_a_topic_window_before_dislike_fallback(
+    tmp_path: Path, exact: bool
+) -> None:
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    try:
+        for index in range(3):
+            _seed_visible(
+                db,
+                f"BVgear{index}",
+                title=f"相机带货第{index}期",
+                topic_group="摄影",
+                topic_key="相机带货" if exact else "器材",
+                relevance_score=0.99 - index / 100,
+            )
+        _seed_visible(
+            db,
+            "BVfilm",
+            title="暗房里的第一张照片",
+            topic_group="摄影",
+            topic_key="胶片冲洗",
+            relevance_score=0.89,
+        )
+        profile = _build_profile()
+        profile.preferences.disliked_topics = ["相机带货"]
+        llm = _DummyLLM()
+        engine = RecommendationEngine(llm=llm, database=db)
+
+        recommendations = await engine.serve(profile, limit=1)
+
+        assert [item.content.bvid for item in recommendations] == ["BVfilm"]
+        assert [row["bvid"] for row in db.get_recommendations(limit=5)] == ["BVfilm"]
+        assert not llm.calls
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
+async def test_serve_backfill_keeps_seen_scope_and_topic_limits(
+    tmp_path: Path, scoped: bool
+) -> None:
+    db = Database(tmp_path / "alternatives.db")
+    db.initialize()
+    try:
+        for i in range(9):
+            _seed_visible(
+                db,
+                f"BVdark{i}",
+                title="胶片冲洗" if i != 2 else "器材带货",
+                topic_group="摄影",
+                relevance_score=0.98 - i / 100,
+            )
+        db.mark_items_seen("bilibili", ["BVdark3"])
+        if scoped:
+            _seed_visible(
+                db,
+                "other",
+                title="旁轴相机",
+                source_platform="zhihu",
+                content_id="answer",
+                content_url="https://www.zhihu.com/question/1/answer/2",
+                topic_group="摄影",
+                relevance_score=0.955,
+            )
+        profile = _build_profile()
+        profile.preferences.disliked_topics = ["器材带货"]
+        engine = RecommendationEngine(llm=_DummyLLM(), database=db)
+
+        recommendations = await engine.serve(
+            profile,
+            limit=5,
+            excluded_bvids=frozenset({"BVdark0", "BVdark4"}),
+            source_platform="bilibili" if scoped else "",
+        )
+
+        assert {item.content.bvid for item in recommendations} == {"BVdark1", "BVdark5", "BVdark6"}
+        assert len(recommendations) == 3
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_serve_skips_deeper_read_with_enough_unblocked_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("a healthy page must not widen its pool scan")
+
+    monkeypatch.setattr(Database, "_pool_serve_alternatives", unexpected)
+    db = Database(tmp_path / "healthy.db")
+    db.initialize()
+    try:
+        for i in range(4):
+            _seed_visible(
+                db,
+                f"BVriver{i}",
+                topic_key="器材带货" if i == 0 else f"摄影{i}",
+                relevance_score=0.99 - i / 100,
+            )
+        profile = _build_profile()
+        profile.preferences.disliked_topics = ["器材带货"]
+        engine = RecommendationEngine(llm=_DummyLLM(), database=db)
+        recommendations = await engine.serve(profile, limit=2)
+        assert {item.content.bvid for item in recommendations} == {"BVriver1", "BVriver2"}
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_serve_falls_back_to_exact_topics_when_fuzzy_dislikes_starve_window() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         db = Database(Path(tmpdir) / "test.db")

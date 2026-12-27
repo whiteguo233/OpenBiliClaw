@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence, Set
+from dataclasses import dataclass
 from typing import TypeVar
 
 _Item = TypeVar("_Item")
@@ -109,6 +110,39 @@ def filter_recommendation_rows(
     if safe or not restore_on_total_fuzzy_match:
         return safe
     return fuzzy
+
+
+@dataclass(frozen=True)
+class PoolServeBackfill:
+    """Request-local exclusions for finding alternatives in the same pool snapshot."""
+
+    target: int
+    excluded_bvids: frozenset[str]
+    disliked_topics: tuple[str, ...]
+
+    def shortfall(self, rows: Sequence[_Row], seen_bvids: Set[str]) -> int:
+        """Only widen if request exclusions actually cost the page usable slots."""
+        if not rows or self.target <= 0:
+            return 0
+        # Prove that a healthy page needs no wider scan by matching just
+        # the requested count. A short but clean inventory needs no retry.
+        head = rows[: self.target]
+        available = len(self.eligible(head, seen_bvids))
+        if available == len(head):
+            return 0
+        available += len(self.eligible(rows[self.target :], seen_bvids))
+        return max(0, self.target - available)
+
+    def eligible(self, rows: Sequence[_Row], seen_bvids: Set[str]) -> list[_Row]:
+        """Keep only usable rows, never restoring phrase matches while looking deeper."""
+        candidates = [
+            row
+            for row in rows
+            if row.get("bvid") not in self.excluded_bvids and row.get("bvid") not in seen_bvids
+        ]
+        return filter_recommendation_rows(
+            candidates, self.disliked_topics, restore_on_total_fuzzy_match=False
+        )
 
 
 def partition_disliked_items(

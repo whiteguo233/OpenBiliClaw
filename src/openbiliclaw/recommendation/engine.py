@@ -51,12 +51,13 @@ from openbiliclaw.llm.json_utils import (
     validated_text_field,
 )
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
-from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
 from openbiliclaw.recommendation.copy_validation import (
     is_model_copy_artifact,
     mismatched_copy_indices,
 )
 from openbiliclaw.recommendation.exclusion import (
+    PoolServeBackfill,
     partition_disliked_items,
     recommendation_row_matches,
 )
@@ -953,6 +954,11 @@ class RecommendationEngine:
             }
             if scope:
                 snapshot_kwargs["source_platform"] = scope
+            dislikes = tuple(
+                getattr(getattr(profile, "preferences", None), "disliked_topics", ()) or ()
+            )
+            if (dislikes or excluded_bvids) and call_accepts_keyword(snapshot_loader, "backfill"):
+                snapshot_kwargs["backfill"] = PoolServeBackfill(limit, excluded_bvids, dislikes)
             snapshot = await snapshot_loader(**snapshot_kwargs)
             pool_readiness = dict(snapshot.readiness)
             discovered_rows = self._rows_to_discovered(list(snapshot.candidate_rows))
