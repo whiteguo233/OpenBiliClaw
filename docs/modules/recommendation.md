@@ -134,6 +134,7 @@ HTTPS URL。
 | v0.3.0 在线 supergroup 合并 | ✅ | `_merge_topic_supergroups` serve 时基于 embedding 把 `动漫杂谈/补番/解说` 等近义 topic 合并为同一聚类，让多样化器把它们当作一个桶 |
 | v0.3.0 reshuffle 性能优化 | ✅ | 三段并发：embedding `asyncio.gather` 并行（替代顺序 await）+ embedding cache key 改为 label-only（命中率 ~0% → ~100%）+ `batch_insert_recommendations` 单 transaction 插入 10 条（10 次 fsync → 1 次）。换一批 2.6s → 0.6s |
 | v0.3.0 supergroup embedding 预热 | ✅ | `prewarm_supergroup_embeddings` 在每次 refresh tick 后台并行预热所有池中 topic_group 的 embedding，让 reshuffle 跑全 cache hit |
+| 来源与兴趣匹配的取舍 | ✅ | 默认 `PoolCurator` 将来源重复扣分与探索加分合计限制在相当于 0.05 的相关性差距内，首页、换批和追加共用。[回放依据](../testing/2026-12-28-recommendation-quality.md#来源权重) |
 | v0.3.1 双轴 fatigue + 陡曲线 | ✅ | `PoolCurator` 同时基于 `recent_topic_keys`（细）和 `recent_topic_groups`（粗）算 fatigue 取 max，避免 `动漫杂谈/补番/解说` 等子 topic 各自不触发 fatigue。曲线 `count^1.5/len*5` 让 count=2 即触发 0.47 强抑制；`topic_fatigue` 权重 0.15 → 0.25 |
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
 | v0.3.44 MMR 多样化 | ✅ | `_select_diversified_batch` 引入 Maximum Marginal Relevance：`score = α*relevance - β*max_cos_to_picked`，靠 embedding 余弦把 LLM 误聚到同一 `topic_label` 伞标签下的硬核内容真正打散。每轮 unique_topics=10/10、top_topic_share≤10% |
@@ -582,10 +583,10 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 | `relevance` | 0.30 |
 | `freshness` | 0.10 |
 | `topic_fatigue` | 0.25 |
-| `source_monotony` | 0.15 |
-| `serendipity` | 0.20 |
+| `source_monotony` | 0.0075 |
+| `serendipity` | 0.0075 |
 
-`serendipity` 加分只对 `explore` 来源发放（满额 1.0）。其余任何 strategy —— 包括 `trending` —— 一律为 0.0：来源只是上下文，不能凭发现路径白拿 rec_score（issue #90）。
+`PoolCurator.score_candidates()` 与 `score_candidates_async()` 都按上表取默认值。仅 `explore` 获得探索加分（#90）。当一张卡来自近期反复使用的策略、另一张来自未出现的 `explore` 时，二者的来源分差最多为 0.015，等于默认相关性权重乘以 0.05。题材、时效、反馈和后续多样化仍能独立影响排序。显式传入的 `ScoringWeights` 保留自定义取值。
 
 `freshness` 现在表示 publication-time temporal bonus，不再读取 `discovered_at`。只有 `breaking/current/versioned`、有效 `published_at` 且分类置信度至少 `0.60` 的候选参与：半衰期分别为 1 / 14 / 60 天，类别权重为 0.85 / 0.60 / 0.30；置信度 `>=0.80` 使用完整权重，`>=0.60 且 <0.80` 使用半量，低于 0.60 为 0。`evergreen/historical/unknown`、缺失/无效/明显未来时间全部保持中性，不会把发现时间冒充发布时间。
 

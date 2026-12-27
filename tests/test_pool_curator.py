@@ -390,6 +390,25 @@ def test_score_candidates_explore_gets_serendipity_bonus() -> None:
     assert scores[explore.scoring_key] > scores[search.scoring_key]
 
 
+async def test_exploration_and_source_fatigue_together_only_break_close_ties(
+    tmp_path: Path,
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "pool.db"))
+    context = ScoringContext(recent_sources=("search",) * 30)
+    items = [
+        DiscoveredContent(bvid="BVclose", source_strategy="search", relevance_score=0.82),
+        DiscoveredContent(bvid="BVexplore", source_strategy="explore", relevance_score=0.80),
+        DiscoveredContent(bvid="BVstrong", source_strategy="search", relevance_score=0.86),
+    ]
+    scores = curator.score_candidates(items, context)
+    assert scores == await curator.score_candidates_async(items, context)
+    assert [x.bvid for x in sorted(items, key=lambda x: -scores[x.scoring_key])] == [
+        "BVstrong",
+        "BVexplore",
+        "BVclose",
+    ]
+
+
 def test_publication_preference_penalizes_out_of_range_bilibili_score() -> None:
     db, _ = _make_db()
     curator = PoolCurator(

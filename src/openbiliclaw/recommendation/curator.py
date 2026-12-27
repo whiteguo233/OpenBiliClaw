@@ -45,8 +45,8 @@ logger = logging.getLogger(__name__)
 class ScoringWeights:
     """Tuneable weights for the composite rec_score.
 
-    Serendipity is weighted higher (0.20) to ensure cross-domain explore
-    content surfaces in recommendations, not just high-relevance safe picks.
+    Serendipity gives a near-tie to cross-domain exploration. The
+    discovery strategy alone should not outrank a much closer match.
 
     ``topic_fatigue`` was raised from 0.15 to 0.25 after observing that
     high-relevance candidates for "洛克王国"/"动漫"/etc. kept winning the
@@ -64,8 +64,11 @@ class ScoringWeights:
     relevance: float = 0.30
     freshness: float = 0.10
     topic_fatigue: float = 0.25
-    source_monotony: float = 0.15
-    serendipity: float = 0.20
+    # Split #385's five-point relevance margin equally between the two
+    # retrieval effects (0.30 * 0.05 / 2). See the joint sweep in
+    # docs/testing/2026-12-28-recommendation-quality.md. Recheck on scorer change.
+    source_monotony: float = 0.0075
+    serendipity: float = 0.0075
 
 
 @dataclass(frozen=True)

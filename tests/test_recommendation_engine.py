@@ -771,6 +771,74 @@ def test_curator_scoring_records_temporal_shadow_without_changing_scores() -> No
         assert curator.audit_calls[0][1] is scores
 
 
+async def test_serve_prefers_a_strong_match_over_a_marginal_explore_hit(tmp_path: Path) -> None:
+    """A source label alone must not take the first slot away from a close match."""
+    db = Database(tmp_path / "feed.db")
+    db.initialize()
+    try:
+        for bvid, topic, strategy, score in (
+            ("BVDOC", "水下考古纪录片", "search", 0.91),
+            ("BVNEW", "餐桌布置", "explore", 0.62),
+        ):
+            _seed_visible(
+                db,
+                bvid,
+                title=topic,
+                up_name=topic,
+                source=strategy,
+                relevance_score=score,
+                topic_group=topic,
+                pool_topic_label=topic,
+            )
+        llm = _DummyLLM()
+        engine = RecommendationEngine(llm=llm, database=db, curator=PoolCurator(db))
+
+        first = await engine.serve(_build_profile(), limit=1)
+
+        assert [rec.content.bvid for rec in first] == ["BVDOC"]
+        assert not llm.calls
+    finally:
+        db.close()
+
+
+async def test_reshuffle_keeps_a_new_topic_from_a_recent_search(tmp_path: Path) -> None:
+    """The retrieval path can repeat even when the actual subject is new."""
+    db = Database(tmp_path / "feed.db")
+    db.initialize()
+    try:
+        _seed_visible(
+            db, "BVPREV", title="海洋环流", up_name="A", source="search", topic_group="海洋"
+        )
+        profile = _build_profile()
+        llm = _DummyLLM()
+        engine = RecommendationEngine(llm=llm, database=db, curator=PoolCurator(db))
+        home = await engine.serve(profile, limit=1)
+        assert [rec.content.bvid for rec in home] == ["BVPREV"]
+        for bvid, topic, strategy, score in (
+            ("BVARCH", "古建筑修复", "search", 0.87),
+            ("BVTREND", "热歌翻唱", "trending", 0.72),
+        ):
+            _seed_visible(
+                db,
+                bvid,
+                title=topic,
+                up_name=topic,
+                source=strategy,
+                relevance_score=score,
+                topic_group=topic,
+                pool_topic_label=topic,
+            )
+
+        page = await engine.reshuffle_recommendations(
+            profile=profile, limit=1, excluded_bvids=["BVPREV"]
+        )
+
+        assert [rec.content.bvid for rec in page] == ["BVARCH"]
+        assert not llm.calls
+    finally:
+        db.close()
+
+
 @pytest.mark.asyncio
 async def test_serve_filters_profile_disliked_topics_before_pool_purge_finishes() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
