@@ -570,6 +570,10 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
     from http.server import ThreadingHTTPServer
 
+    from openbiliclaw.config import Config
+    from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
+    from openbiliclaw.storage.database import Database
+
 
 def _print_page_title(title: str, subtitle: str = "") -> None:
     """Render a consistent page title."""
@@ -1006,10 +1010,34 @@ def _build_soul_engine(*, run_startup_maintenance: bool = True) -> Any:
     )
 
 
+def _configure_content_preferences(database: Database, cfg: Config) -> PublicationDatePreference:
+    """Apply date and archived-interest preferences on either standalone CLI entry."""
+    from openbiliclaw.config import publication_date_preference_for_source, source_date_preferences
+    from openbiliclaw.soul.profile_views import set_topic_lifecycle_serialization
+
+    publication_preference: PublicationDatePreference = publication_date_preference_for_source(
+        getattr(getattr(cfg, "sources", None), "bilibili", None)
+    )
+    set_publication_preference = getattr(database, "set_publication_date_preference", None)
+    if callable(set_publication_preference):
+        set_publication_preference(publication_preference)
+    set_source_preferences = getattr(database, "set_source_publication_date_preferences", None)
+    if callable(set_source_preferences):
+        set_source_preferences(source_date_preferences(cfg))
+    set_topic_lifecycle_serialization(
+        str(getattr(getattr(cfg, "soul", None), "topic_lifecycle_serialization", "off"))
+        .strip()
+        .lower()
+        == "on"
+    )
+    return publication_preference
+
+
 def _build_recommendation_engine() -> Any:
     """Build the recommendation engine with core-memory-aware LLM access."""
     from openbiliclaw.config import load_config
     from openbiliclaw.llm.service import LLMService, module_overrides_from_config
+    from openbiliclaw.recommendation.curator import PoolCurator
     from openbiliclaw.recommendation.engine import (
         RecommendationEngine,
         SupportsEmbeddingService,
@@ -1020,6 +1048,7 @@ def _build_recommendation_engine() -> Any:
     memory = _build_memory_manager()
     database = _get_runtime_database()
     cfg = load_config()
+    publication_preference = _configure_content_preferences(database, cfg)
     configured_copy_target = max(
         0,
         int(getattr(cfg.scheduler, "copy_ready_target_count", 0) or 0),
@@ -1071,6 +1100,7 @@ def _build_recommendation_engine() -> Any:
     return RecommendationEngine(
         llm=llm_service,
         database=database,
+        curator=PoolCurator(database, publication_preference=publication_preference),
         embedding_service=embedding_service,
         xhs_self_info_provider=_xhs_self_info_provider,
         content_evaluator=content_evaluator,
@@ -1553,31 +1583,10 @@ def _build_discovery_engine() -> Any:
     memory = _build_memory_manager()
     database = _get_runtime_database()
     bilibili_client = _build_bilibili_client()
-    from openbiliclaw.config import (
-        load_config,
-        publication_date_preference_for_source,
-        source_date_preferences,
-    )
+    from openbiliclaw.config import load_config
 
     cfg = load_config()
-    publication_preference = publication_date_preference_for_source(
-        getattr(getattr(cfg, "sources", None), "bilibili", None)
-    )
-    set_publication_preference = getattr(database, "set_publication_date_preference", None)
-    if callable(set_publication_preference):
-        set_publication_preference(publication_preference)
-    set_source_preferences = getattr(database, "set_source_publication_date_preferences", None)
-    if callable(set_source_preferences):
-        set_source_preferences(source_date_preferences(cfg))
-    # Topic-lifecycle serialization switch (spec Phase 4); default off.
-    from openbiliclaw.discovery.strategies._utils import set_topic_lifecycle_serialization
-
-    set_topic_lifecycle_serialization(
-        str(getattr(getattr(cfg, "soul", None), "topic_lifecycle_serialization", "off"))
-        .strip()
-        .lower()
-        == "on"
-    )
+    publication_preference = _configure_content_preferences(database, cfg)
     registry = _build_registry()
     llm_service = LLMService(
         registry=registry,

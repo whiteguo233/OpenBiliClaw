@@ -3537,6 +3537,104 @@ def test_profile_command_prints_init_guidance_when_missing_profile(
     assert "openbiliclaw init" in result.stdout
 
 
+@pytest.mark.parametrize(("preference", "exclude_archived"), [("feedback", False), ("date", True)])
+def test_recommend_applies_preferences_before_requesting_realtime_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    runner: CliRunner,
+    preference: str,
+    exclude_archived: bool,
+) -> None:
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.llm.service import LLMService
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+    from openbiliclaw.storage.database import Database
+
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    config = config_module.Config(
+        llm=config_module.LLMConfig(
+            default_provider="ollama",
+            ollama=config_module.LLMProviderConfig(model="local-fixture"),
+        ),
+    )
+    config.soul.topic_lifecycle_serialization = "on" if exclude_archived else "off"
+    if preference == "date":
+        config.sources.bilibili.recommendation_date_preset = "custom"
+        config.sources.bilibili.recommendation_date_start = "2023-01-01"
+        config.sources.bilibili.recommendation_date_end = "2023-12-31"
+        config.sources.bilibili.recommendation_date_weight = 1.0
+    config_module.save_config(config, tmp_path / "config.toml")
+    calls: list[str] = []
+
+    async def reply(self: LLMService, *, user_input: str, **kwargs: object) -> LLMResponse:
+        calls.append(user_input)
+        return LLMResponse(
+            content='{"topic_label":"手作","expression":"木材的拼接细节。"}', provider="local"
+        )
+
+    monkeypatch.setattr(LLMService, "complete_structured_task", reply)
+    monkeypatch.setattr("openbiliclaw.llm.registry.build_embedding_service", lambda *_: None)
+    db = Database(config.data_path / "openbiliclaw.db")
+    db.initialize()
+    try:
+        memory = MemoryManager(config.data_path, database=db)
+        memory.initialize()
+        soul = memory.get_layer("soul")
+        soul.update("personality_portrait", "喜欢实地观察，也喜欢了解手工艺。")
+        soul.update(
+            "interest",
+            {
+                "likes": [
+                    {"domain": "民间手工艺", "weight": 0.8},
+                    {"domain": "旧时综艺", "weight": 0.9, "state": "archived"},
+                ]
+            },
+        )
+        soul.save()
+        if preference == "feedback":
+            db.cache_content("BVrejected", title="上一期", up_mid=42)
+            rid = db.insert_recommendation("BVrejected", confidence=0.8)
+            db.update_recommendation_feedback(rid, feedback_type="dislike")
+        for key, author, title, score in (
+            ("BVrepeat", 42, "航拍湖面", 0.90),
+            ("BVfresh", 88, "木材拼接", 0.85),
+        ):
+            db.cache_content(
+                key,
+                title=title,
+                up_mid=author,
+                up_name=f"作者{author}",
+                source="search",
+                published_at=f"{2023 if author == 88 else 2022}-05-01T12:30:00Z",
+                topic_group=title,
+                relevance_score=score,
+                style_key="hands_on",
+                pool_topic_label=title,
+                pool_expression="推荐内容",
+            )
+    finally:
+        db.close()
+
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(not exclude_archived)
+        result = runner.invoke(app, ["recommend", "--limit", "1"])
+        assert result.exit_code == 0, (result.exception, result.stdout)
+        assert "木材拼接" in result.stdout and "航拍湖面" not in result.stdout
+        assert len(calls) == 1
+        assert "木材拼接" in calls[0] and "航拍湖面" not in calls[0]
+        assert "民间手工艺" in calls[0]
+        assert ("旧时综艺" not in calls[0]) is exclude_archived
+    finally:
+        set_topic_lifecycle_serialization(previous)
+        cli_module._get_runtime_database().close()
+
+
 def test_recommend_prints_discover_guidance_when_no_results(
     monkeypatch: pytest.MonkeyPatch, runner: CliRunner
 ) -> None:

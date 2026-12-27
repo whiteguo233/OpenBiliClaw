@@ -191,6 +191,8 @@ cover bonus 仍由前者单独控制。
 
 ## 公开 API
 
+经典模式下，CLI 的 `recommend` 和 API 都在候选选择时使用 `PoolCurator`。独立 CLI 先把来源发布日期偏好写入当前数据库实例，再向排序器传入 B 站偏好。实时文案只为选出的候选生成。参见[命令行验证](../testing/2026-12-28-recommendation-quality.md#命令行推荐)。
+
 `PoolCurator.build_context()`、`build_context_from_rows()` 和两种候选评分方式共享按平台区分的作者反馈。数字 ID 相同且平台一致时减 0.20。双方都缺数字 ID 时，读取 `author_name`，空值再取 `up_name`，忽略大小写和多余空白。匹配仅减 0.015，相当于默认相关性相差 0.05。未知来源、跨站网页、条目目录和匿名占位名不做昵称匹配。保留原有的主题与系列反馈，作者规则不直接过滤内容。参见[回放验证](../testing/2026-12-28-recommendation-quality.md#作者反馈)。
 
 `RecommendationEngine(..., batch_platform_cap=0)` 接受每十张卡片的同平台软上限，配置入口为 [scheduler.batch_platform_cap](config.md#推荐批次的平台分散待发布)。零值和单平台候选沿用旧选择器。此选项仅影响经典推荐的新批次，Director、历史展示、反馈键、`serve` / `reshuffle` / `append` 的参数与返回结构均保持原样。

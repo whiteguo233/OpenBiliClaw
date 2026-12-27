@@ -168,7 +168,7 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 | `setup-embedding` | 配置本地 Ollama 作为独立 embedding provider（可选） | ✅ |
 | `embedding-cache-stats` | 查看 embedding L2 持久化缓存诊断（行数、载荷、文件/WAL 大小、namespace 分布、容量水位、最近维护） | ✅ |
 | `embedding-cache-clean` | 清理 embedding L2 缓存：迁移旧 JSON 为二进制 + 回收失效 namespace + 物理回收磁盘（默认 dry-run；`--apply` 生效；`--keep-model` / `--keep-legacy` / `--no-compact` / `--batch-size`） | ✅ |
-| `recommend` | 查看推荐，经典模式支持按平台分散 | ✅ |
+| `recommend` | 查看推荐，经典模式在生成文案前应用反馈、发布日期偏好和平台分散规则 | ✅ |
 | `feedback <id> <like\|dislike\|comment\|dismiss> [--request-id <stable-id>]` | 对推荐提交反馈；省略 ID 时生成并回显，跨命令重试必须复用 | ✅ |
 | `profile` | 查看用户画像 | ✅ |
 | `questions` | 只读查看对话确认入口的待聊假设与疑惑 | ✅ |
@@ -1298,6 +1298,8 @@ $ openbiliclaw embedding-cache-clean --apply --keep-legacy --no-compact
 ### `openbiliclaw recommend`
 
 读取推荐缓存，生成朋友式推荐表达，并把已展示条目标记为 `presented=1`。
+
+经典模式从配置读取来源日期偏好，把近期反馈、主题疲劳和探索权重交给 `PoolCurator` 排序，选好卡片后再生成实时文案。独立启动 `discover` 或 `recommend` 都会按本次配置设置 `soul.topic_lifecycle_serialization`。开启时，归档主题和子兴趣不会再通过画像匹配进入提示。
 
 在 `director.mode = "off"` 时，`recommend` 与 API 共用 `scheduler.batch_platform_cap`。设为 3 并运行 `openbiliclaw recommend --limit 5` 时，同一平台的软上限为 2 张。默认 0 保持原排序。
 
