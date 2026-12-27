@@ -5880,6 +5880,46 @@ async def test_eval_cache_hits_for_equivalent_profile_objects() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False])
+async def test_feedback_during_recall_never_rebinds_a_cached_decision(batch: bool) -> None:
+    profile = _profile_with_tail_interest()
+    hint = InsightHypothesis(hypothesis="曾经推荐铁路模型", confidence=0.9)
+    profile.active_insights = [hint]
+    title = "评测铁路模型"
+
+    class FeedbackDuringRecall(_NamespacedEmbeddingService):
+        async def embed(self, text: str) -> list[float]:
+            if text == title:
+                hint.user_verdict = "rejected"
+            return await super().embed(text)
+
+    embedding = FeedbackDuringRecall(_tail_recall_vectors(title), fingerprint="fixed")
+    batch_llm = _DynamicBatchLLMService()
+    single_llm = FakeLLMService('{"score":0.8,"reason":"matched"}')
+    engine = ContentDiscoveryEngine(
+        llm_service=batch_llm if batch else single_llm,
+        embedding_service=embedding,
+        eval_prefilter_mode="off",
+    )
+
+    async def evaluate() -> list[str]:
+        item = DiscoveredContent(bvid="BVfeedback", title=title, source_strategy="search")
+        if batch:
+            assert await engine.evaluate_content_batch([item], profile) == [0.8]
+            return batch_llm.user_inputs
+        assert await engine.evaluate_content(item, profile) == 0.8
+        return [str(call["user_input"]) for call in single_llm.calls]
+
+    first = await evaluate()
+    assert hint.user_verdict == "rejected"
+    assert hint.hypothesis in first[0]
+    second = await evaluate()
+    assert len(second) == 2
+    assert hint.hypothesis not in second[1]
+    assert len(await evaluate()) == 2
+
+
+@pytest.mark.asyncio
 async def test_rejected_insight_cannot_survive_an_evaluation_cache_hit() -> None:
     llm = _RecordingBatchLLMService()
     engine = ContentDiscoveryEngine(

@@ -2325,6 +2325,9 @@ class ContentDiscoveryEngine:
                 )
                 return score
 
+        # Freeze the same input that owns the cache miss before an embedding
+        # request gives concurrent feedback a chance to edit the live profile.
+        profile = copy.deepcopy(profile)
         prefilter_mode = self._normalize_eval_prefilter_mode(
             getattr(self, "eval_prefilter_mode", _EMBEDDING_PREFILTER_DEFAULT_MODE)
         )
@@ -2519,11 +2522,6 @@ class ContentDiscoveryEngine:
             self._llm_service is None and getattr(self, "_eval_scorer", "llm") != "jev"
         ) or not contents:
             return [0.0] * len(contents)
-        if getattr(self, "_eval_scorer", "llm") == "jev":
-            # One source snapshot owns cache lookup, on-demand selection and
-            # cache write even if feedback updates the caller's profile in flight.
-            profile = copy.deepcopy(profile)
-
         from openbiliclaw.llm.prompts import content_evaluation_clock
 
         evaluated_at, evaluation_bucket = content_evaluation_clock()
@@ -2659,6 +2657,9 @@ class ContentDiscoveryEngine:
                 apply_cached_caps=cache_hit_count > 0,
             )
 
+        # Lookup above is synchronous. From the first await through split
+        # retries, the scorer and its cache writes must see that same profile.
+        profile = copy.deepcopy(profile)
         prefilter_mode = self._normalize_eval_prefilter_mode(
             getattr(self, "eval_prefilter_mode", _EMBEDDING_PREFILTER_DEFAULT_MODE)
         )
