@@ -138,6 +138,9 @@ byte-identical across calls**. So:
    `render_platform_query_json()` for the same named query view or its count
    envelope, preserving every field and array position. The evaluation
    prompts keep their own serialization contracts.
+   Ordinary soul profile builds use `_compact_task_json()` for preferences,
+   `_compact_task_rows()` for awareness and insights, and sorted JSON with
+   `indent=0` for history so each title and action keeps its line.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a

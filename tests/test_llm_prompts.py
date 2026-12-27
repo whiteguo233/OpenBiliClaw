@@ -1629,6 +1629,43 @@ def test_soul_profile_prompt_orders_stable_context_before_history() -> None:
     assert tone_idx < preference_idx < awareness_idx < insights_idx < history_idx
 
 
+def test_portrait_keeps_preference_and_history_evidence_without_nested_indentation() -> None:
+    preferences = {
+        "interests": [{"name": "古典  音乐", "weight": 0.7, "evidence_count": 1}],
+        "disliked_topics": ["合成音轨", "夸大对比"],
+    }
+    notes = [{"observation": f'拍摄  "风景"\n第 {i} 次', "trend": ""} for i in range(3)]
+    insights = [{"user_verdict": "confirmed", "hypothesis": "我喜欢示意图", "evidence": []}]
+    history = {
+        "count": 4,
+        "titles": ["取景", "取景", "外景", "原理"],
+        "older_contexts": ["看了取景"],
+        "recent_contexts": ["看了外景", "看了取景"],
+        "undated_contexts": ["收藏了原理"],
+        "confirmed_self_descriptions": ["我喜欢示意图"],
+        "authored_expressions": ['"取景"  实例\n先看图'],
+    }
+    user = build_soul_profile_prompt(
+        history_summary=history,
+        preference_summary=preferences,
+        recent_awareness=notes,
+        active_insights=insights,
+        tone_profile=None,
+    )[1]["content"]
+    for key, expected in {
+        "preference_summary": preferences,
+        "recent_awareness": notes,
+        "active_insights": insights,
+        "history_summary": history,
+    }.items():
+        block = user.split(f"<{key}>")[1].split(f"</{key}>")[0].strip()
+        assert json.loads(block) == expected
+        assert "\n  " not in block
+        assert len(block) < len(json.dumps(expected, ensure_ascii=False, indent=2))
+        if isinstance(expected, list):
+            assert len(block.splitlines()) == len(expected)
+
+
 def test_soul_profile_prompt_serialization_is_deterministic() -> None:
     messages_a = build_soul_profile_prompt(
         history_summary={"b": 2, "a": 1},
