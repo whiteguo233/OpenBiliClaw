@@ -702,6 +702,48 @@ async def test_profile_rebuild_does_not_treat_inventory_or_stale_init_drafts_as_
     assert "_init_cognition_context" in preference
 
 
+async def test_portrait_ignores_navigation_before_sampling_or_counting_authors() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        {"type": kind, "title": "仅界面操作", "author_name": "界面作者"}
+        for _ in range(20)
+        for kind in ("reshuffle", "hover", "scroll", "snapshot", "pause", "seek")
+    ]
+    history.extend(
+        [
+            {"event_type": "favorite", "title": "木版画的套色", "author_name": "版画小课"},
+            {"event_type": "search", "title": "套色", "metadata": {"query": "水印套色"}},
+        ]
+    )
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["count"] == 2
+    assert summary["titles"] == ["木版画的套色", "套色"]
+    assert summary["authors"] == ["版画小课"]
+    assert summary["authored_expressions"] == ["水印套色"]
+    assert "界面" not in prompt and "sampling_hint" not in summary
+    assert len(history) == 122
+
+
+async def test_navigation_alone_cannot_trigger_a_long_history_retry() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    service = SequenceStructuredService(["invalid", _VALID_PROFILE_PAYLOAD])
+    with pytest.raises(SoulProfileBuildError):
+        await ProfileBuilder(service).build(
+            history=[{"event_type": "reshuffle", "title": "换一批"}] * 110 + [{"title": "古琴"}],
+            preference={},
+            awareness_notes=[],
+            active_insights=[],
+        )
+    assert len(service.calls) == 1
+
+
 async def test_profile_prompt_separates_ledger_dialogue_from_content_evidence() -> None:
     from openbiliclaw.soul.profile_builder import ProfileBuilder
 

@@ -22,6 +22,7 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
+from openbiliclaw.sources.event_format import NON_PROFILE_EVENT_TYPES
 
 from .event_provenance import (
     event_metadata,
@@ -368,9 +369,12 @@ class ProfileBuilder:
             # provider causes, not arbitrary words in model output.
             if exc.__cause__ is not None and blocks_structured_repair(exc.__cause__):
                 raise
+            # Only rows eligible for the portrait can justify a size retry.
+            evidence_count = history_summary["count"]
             if (
                 not preference
-                and len(history) < 100
+                and isinstance(evidence_count, int)
+                and evidence_count < _HISTORY_SAMPLE_LIMIT
                 and not isinstance(exc, _MissingInformationPreferencesError)
             ):
                 raise
@@ -802,6 +806,10 @@ class ProfileBuilder:
         favorites_summary: str = ""
         following_summary: str = ""
         for item in history:
+            # Match the incremental learning gate before rows can take a
+            # representative slot or make an incidental author look frequent.
+            if event_type_of(item) in NON_PROFILE_EVENT_TYPES:
+                continue
             if item.get("_favorites_summary"):
                 favorites_summary = str(item["_favorites_summary"])
             elif item.get("_following_summary"):
