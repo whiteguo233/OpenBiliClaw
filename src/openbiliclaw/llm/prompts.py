@@ -1388,22 +1388,34 @@ def parse_search_queries(content: str, *, limit: int) -> list[str]:
     parsed = extract_llm_json_groups(
         content,
         group_keys=("queries",),
-        item_predicate=lambda item: bool(_query_strings(item.get("queries"), 1)),
+        item_predicate=lambda item: bool(distinct_search_terms(item.get("queries"), 1)),
     )
-    return _query_strings(parsed.get("queries") if parsed else None, limit)
+    return distinct_search_terms(parsed.get("queries") if parsed else None, limit)
 
 
-def _query_strings(value: object, limit: int) -> list[str]:
-    """A response can contain nested objects, booleans or nulls alongside valid terms."""
+def distinct_search_terms(
+    value: object,
+    limit: int,
+    *,
+    exclude: Sequence[str] = (),
+    forbidden: tuple[str, ...] = (),
+) -> list[str]:
+    """Keep first spellings and apply the cap after removing unusable and reserved terms."""
     if not isinstance(value, list) or limit <= 0:
         return []
-    terms: dict[str, str] = {}
+    seen = {" ".join(text.split()).casefold() for text in exclude}
+    terms: list[str] = []
     for item in value:
-        if isinstance(item, str) and (term := item.strip()):
-            terms.setdefault(" ".join(term.split()).casefold(), term)
-            if len(terms) >= limit:
-                break
-    return list(terms.values())
+        if not isinstance(item, str) or not (term := item.strip()):
+            continue
+        key = " ".join(term.split()).casefold()
+        if key in seen or any(marker in key for marker in forbidden):
+            continue
+        seen.add(key)
+        terms.append(term)
+        if len(terms) >= limit:
+            break
+    return terms
 
 
 # 100% static system prompt for dialogue-insight extraction (v0.3.174+
@@ -2898,7 +2910,7 @@ def _merged_keyword_payload(
         if explore and isinstance(item.get("explore_domains"), list):
             return True
         return any(
-            item.get(platform) == [] or _query_strings(item.get(platform), 1)
+            item.get(platform) == [] or distinct_search_terms(item.get(platform), 1)
             for platform in platforms
         )
 
@@ -2915,7 +2927,7 @@ def parse_platform_search_terms(response: object, *, key: str) -> list[str] | No
     raw = payload.get(key)
     if not isinstance(raw, list):
         return None
-    terms = _query_strings(raw, len(raw))
+    terms = distinct_search_terms(raw, len(raw))
     return terms if terms or not raw else None
 
 
@@ -2931,7 +2943,9 @@ def _parse_platform_keywords(
         raw = payload.get(platform)
         if not isinstance(raw, list):
             continue
-        terms = _query_strings(raw, len(raw) if per_platform_cap is None else per_platform_cap)
+        terms = distinct_search_terms(
+            raw, len(raw) if per_platform_cap is None else per_platform_cap
+        )
         if not raw or terms:
             present.add(platform)
         result[platform] = terms
@@ -2963,6 +2977,7 @@ def parse_merged_keywords_with_presence_and_explore_domains(
 
     domains: list[dict[str, object]] = []
     seen_domains: set[str] = set()
+    reserved_queries: list[str] = []
     for raw_item in raw_domains:
         if not isinstance(raw_item, dict):
             continue
@@ -2973,10 +2988,13 @@ def parse_merged_keywords_with_presence_and_explore_domains(
         normalized_domain = "".join(domain.split()).lower()
         if not domain or normalized_domain in seen_domains:
             continue
-        queries = _query_strings(raw_item.get("queries"), queries_per_domain)
+        queries = distinct_search_terms(
+            raw_item.get("queries"), queries_per_domain, exclude=reserved_queries
+        )
         if not queries:
             continue
         seen_domains.add(normalized_domain)
+        reserved_queries.extend(queries)
         domains.append(
             {
                 "domain": domain,

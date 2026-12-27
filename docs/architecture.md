@@ -499,6 +499,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - `ranked_query_interest_names` 为统一规划器、小红书和 X 提供同一份去重备用词。独立生成会先检查可用兴趣与数量。
 - `eligible_content_interests` 让抖音、YouTube 和 TikTok 在按原序取词前应用同一归档过滤。YouTube 和 TikTok 另从查询摘要判断是否还有正向兴趣线索。
 - B 站读取同一视图 → 搜索回退词和加分、相关推荐种子、探索的重复主题与关联判断。规划器指定词和创作者种子沿用原路径。
+- `domains` 或 `explore_domains` → 在各自的探索计划内跨方向去重 → 每轮每方向取一词 → 直接搜索按预算截取，或写入探索队列。扩展灵感生成成功时沿用其结果顺序。
 - 分站生成 → `llm.prompts.parse_platform_search_terms` 校验命名数组中已完成的字符串 → 去重与平台限制 → 执行搜索。手工词和规划器注入词不走模型回复解析。
 - 三个公开事件 ID 字段使用严格 JSON string：数字、布尔或其它非字符串不会被 Pydantic 自动转换，
   与缺失、空白、超长输入一样在 route 前 422 且零写入。

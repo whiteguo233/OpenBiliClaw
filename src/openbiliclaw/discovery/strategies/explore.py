@@ -28,11 +28,12 @@ from openbiliclaw.discovery.strategies._utils import (
     cached_embedding_lookup,
     interest_aliases,
     interest_anchors,
+    interleave_buckets,
     search_cooldown_remaining,
 )
 from openbiliclaw.discovery.strategies.search import SearchStrategy
 from openbiliclaw.llm.json_utils import extract_llm_json_groups
-from openbiliclaw.llm.prompts import build_explore_domains_prompt
+from openbiliclaw.llm.prompts import build_explore_domains_prompt, distinct_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.runtime.keyword_fetch import (
     KEYWORD_KIND_EXPLORE,
@@ -45,6 +46,8 @@ if TYPE_CHECKING:
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
     from openbiliclaw.soul.profile import SoulProfile
+
+_ExploreRequest = tuple[str, float, bool, str, ClaimedKeyword | None]
 
 
 # Minimal contract — explore only needs the topic-group-coverage query
@@ -142,7 +145,7 @@ class ExploreStrategy(DiscoveryStrategy):
             }
             if not claimed_queries:
                 return []
-            request_plan: list[tuple[str, float, bool, str, ClaimedKeyword | None]] = [
+            request_plan: list[_ExploreRequest] = [
                 (item.keyword, 0.85, False, "", item) for item in claimed_queries
             ]
         else:
@@ -151,15 +154,18 @@ class ExploreStrategy(DiscoveryStrategy):
             if not domains:
                 return []
 
-            request_plan = []
+            requests_by_domain: list[list[_ExploreRequest]] = []
             for domain in domains:
                 novelty_level = self._clamp_novelty(domain.get("novelty_level", 0.5))
                 interest_anchored = bool(domain.get("interest_anchored", False))
                 domain_name = str(domain.get("domain", "")).strip()
-                for query in self._clean_queries(domain.get("queries", [])):
-                    request_plan.append(
+                requests_by_domain.append(
+                    [
                         (query, novelty_level, interest_anchored, domain_name, None)
-                    )
+                        for query in self._clean_queries(domain.get("queries", []))
+                    ]
+                )
+            request_plan = interleave_buckets(requests_by_domain)
 
         # Respect per-strategy search budget to avoid exhausting IP-level quota.
         if self.concurrency is not None:
@@ -199,7 +205,6 @@ class ExploreStrategy(DiscoveryStrategy):
         # Bucket candidates by domain_label so the downstream eval hard-cap
         # (30) doesn't starve later domains: without bucketing, the first
         # 1-2 domains' query results consume the entire eval window.
-        domain_order: list[str] = []
         per_domain: dict[str, list[tuple[DiscoveredContent, float, bool]]] = {}
         seen_bvids: set[str] = set()
         for (query, novelty_level, interest_anchored, domain_label, claimed), outcome in zip(
@@ -233,9 +238,7 @@ class ExploreStrategy(DiscoveryStrategy):
             if not outcome:
                 continue
             bucket_key = domain_label or query
-            if bucket_key not in per_domain:
-                per_domain[bucket_key] = []
-                domain_order.append(bucket_key)
+            bucket = per_domain.setdefault(bucket_key, [])
             for item_index, item in enumerate(outcome):
                 content = search_strategy._map_search_result(
                     item,
@@ -254,17 +257,11 @@ class ExploreStrategy(DiscoveryStrategy):
                     # Use domain-level granularity for topic_key so content from
                     # the same exploration domain groups together properly
                     content.topic_key = normalized_domain
-                per_domain[bucket_key].append((content, novelty_level, interest_anchored))
+                bucket.append((content, novelty_level, interest_anchored))
 
         # Round-robin interleave across domains so each domain gets fair
         # representation in the 30-item eval window.
-        candidates: list[tuple[DiscoveredContent, float, bool]] = []
-        max_depth = max((len(per_domain[k]) for k in domain_order), default=0)
-        for depth in range(max_depth):
-            for key in domain_order:
-                bucket = per_domain[key]
-                if depth < len(bucket):
-                    candidates.append(bucket[depth])
+        candidates = interleave_buckets(list(per_domain.values()))
         candidates = trim_candidates_for_llm(
             candidates,
             limit=limit,
@@ -372,7 +369,7 @@ class ExploreStrategy(DiscoveryStrategy):
     async def _execute_search_sequential(
         self,
         client: SupportsSearchClient,
-        request_plan: list[tuple[str, float, bool, str, ClaimedKeyword | None]],
+        request_plan: list[_ExploreRequest],
     ) -> list[object]:
         """Execute search queries sequentially with delay to avoid rate-limiting."""
         results: list[object] = []
@@ -473,6 +470,7 @@ class ExploreStrategy(DiscoveryStrategy):
         anchor_set = {alias for item in interests[:5] for alias in interest_aliases(item.name)}
         domains: list[dict[str, object]] = []
         seen_domains: set[str] = set()
+        reserved_queries: list[str] = []
         for item in raw_domains:
             if not isinstance(item, dict):
                 continue
@@ -481,12 +479,13 @@ class ExploreStrategy(DiscoveryStrategy):
                 continue
             domain = name.strip()
             normalized = self._normalize_domain_key(domain)
-            queries = self._clean_queries(item.get("queries"))
+            queries = self._clean_queries(item.get("queries"), exclude=reserved_queries)
             if not domain or normalized in seen_domains or not queries:
                 continue
             if await self._looks_too_similar_async(normalized, current_interests):
                 continue
             seen_domains.add(normalized)
+            reserved_queries.extend(queries)
             reason = item.get("why_it_might_resonate")
             domains.append(
                 {
@@ -648,25 +647,13 @@ class ExploreStrategy(DiscoveryStrategy):
             for item in domains
         )
 
-    def _clean_queries(self, raw_value: object) -> list[str]:
-        if not isinstance(raw_value, list):
-            return []
-        queries: list[str] = []
-        seen: set[str] = set()
-        for item in raw_value:
-            if not isinstance(item, str):
-                continue
-            query = item.strip()
-            lowered = " ".join(query.split()).casefold()
-            if not query or lowered in seen:
-                continue
-            if any(bad in lowered for bad in ("热门", "推荐", "必看")):
-                continue
-            seen.add(lowered)
-            queries.append(query)
-            if len(queries) >= self.queries_per_domain:
-                break
-        return queries
+    def _clean_queries(self, raw_value: object, *, exclude: list[str] | None = None) -> list[str]:
+        return distinct_search_terms(
+            raw_value,
+            self.queries_per_domain,
+            exclude=exclude or (),
+            forbidden=("热门", "推荐", "必看"),
+        )
 
     @staticmethod
     def _clamp_novelty(raw_value: object) -> float:

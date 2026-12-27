@@ -27,6 +27,7 @@ from openbiliclaw.discovery.strategies._utils import (
     cached_embedding_lookup,
     clean_text,
     interest_anchors,
+    interleave_buckets,
     normalize_match_text,
     parse_duration,
     search_cooldown_remaining,
@@ -367,18 +368,7 @@ class SearchStrategy(DiscoveryStrategy):
         candidates_by_query: dict[int, list[DiscoveredContent]],
     ) -> list[DiscoveredContent]:
         """Round-robin candidates so small LLM windows still cover each query."""
-        ordered_query_indices = sorted(candidates_by_query)
-        max_depth = max(
-            (len(candidates_by_query[index]) for index in ordered_query_indices),
-            default=0,
-        )
-        interleaved: list[DiscoveredContent] = []
-        for depth in range(max_depth):
-            for index in ordered_query_indices:
-                bucket = candidates_by_query[index]
-                if depth < len(bucket):
-                    interleaved.append(bucket[depth])
-        return interleaved
+        return interleave_buckets([candidates_by_query[i] for i in sorted(candidates_by_query)])
 
     @classmethod
     def _interleave_search_lanes(
@@ -399,13 +389,7 @@ class SearchStrategy(DiscoveryStrategy):
             recent = recent_candidates_by_query.get(query_index)
             if recent:
                 ordered_buckets.append(recent)
-        max_depth = max((len(bucket) for bucket in ordered_buckets), default=0)
-        return [
-            bucket[depth]
-            for depth in range(max_depth)
-            for bucket in ordered_buckets
-            if depth < len(bucket)
-        ]
+        return interleave_buckets(ordered_buckets)
 
     def create_backfill_strategy(self) -> DiscoveryStrategy | None:
         return replace(

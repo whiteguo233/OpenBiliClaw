@@ -2749,6 +2749,25 @@ def test_parse_merged_keywords_with_presence_and_explore_domains() -> None:
     ]
 
 
+def test_merged_exploration_removes_cross_domain_duplicates_before_both_limits() -> None:
+    _, _, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        json.dumps(
+            {
+                "explore_domains": [
+                    {"domain": "声学", "queries": ["AP 录音"]},
+                    {"domain": "音频", "queries": [" ap  录音 "]},
+                    {"domain": "染色", "queries": ["AP 录音", "蓝染入门"]},
+                ]
+            }
+        ),
+        ["bilibili"],
+        per_platform_cap=3,
+        max_explore_domains=2,
+        queries_per_domain=1,
+    )
+    assert [d["queries"] for d in domains] == [["AP 录音"], ["蓝染入门"]]
+
+
 def test_merged_malformed_entries_are_neither_queries_nor_explicit_declines() -> None:
     keywords, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
         json.dumps(

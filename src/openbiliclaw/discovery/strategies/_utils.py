@@ -55,6 +55,16 @@ if TYPE_CHECKING:
 _T = TypeVar("_T")
 
 
+def interleave_buckets(buckets: list[list[_T]]) -> list[_T]:
+    """Take one entry per bucket each round, preserving order within and across buckets."""
+    return [
+        bucket[depth]
+        for depth in range(max(map(len, buckets), default=0))
+        for bucket in buckets
+        if depth < len(bucket)
+    ]
+
+
 async def _gather_bounded(
     awaitables: list[Awaitable[_T]],
     *,

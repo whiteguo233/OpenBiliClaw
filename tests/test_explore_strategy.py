@@ -681,6 +681,60 @@ async def test_explore_strategy_uses_bounded_evaluation_concurrency() -> None:
 
 
 @pytest.mark.asyncio
+async def test_explore_reuses_slots_from_cross_domain_duplicates_but_not_rejected_domains() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"历史","queries":["航海记录"]},'
+            '{"domain":"城市声景","queries":["AP 录音"]},'
+            '{"domain":"材料工艺","queries":["ap  录音"]},'
+            '{"domain":"航海技术","queries":[" AP 录音 ","航海记录"]}]}'
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        max_domains=2,
+        queries_per_domain=1,
+    )
+    await strategy.discover(_build_profile())
+    assert client.calls == ["AP 录音", "航海记录"]
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_explore_spends_the_first_searches_on_distinct_domains() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"城市声景","queries":["街头采样","录音教程","声音地图"]},'
+            '{"domain":"航海技术","queries":["远洋入门","导航设备"]},'
+            '{"domain":"植物染色","queries":["蓝染手帕"]}]}'
+        ]
+    )
+    expected = ["街头采样", "远洋入门", "蓝染手帕"]
+    client = FakeBilibiliClient(
+        {word: [{"bvid": f"BV{i}", "title": word}] for i, word in enumerate(expected)}
+    )
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=9),
+        llm_evaluation=False,
+    )
+    results = await strategy.discover(_build_profile())
+    assert client.calls == expected
+    assert [item.topic_group for item in results] == ["城市声景", "航海技术", "植物染色"]
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_interleaves_domains_for_eval_fairness() -> None:
     """Two domains with equal novelty must be round-robin interleaved before
     the 30-item eval cap. Verifying via post-eval order works only when

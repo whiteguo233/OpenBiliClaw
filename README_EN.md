@@ -463,7 +463,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → check IDs & source text → expiry → history      │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │
-│  Search · balance sources → check terms & links → deduplicate per platform    │
+│  Search · rotate domains & sources → verify links → deduplicate terms         │
 │  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │

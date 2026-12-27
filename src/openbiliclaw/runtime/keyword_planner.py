@@ -71,11 +71,13 @@ from openbiliclaw.discovery.pool_snapshot import (
 from openbiliclaw.discovery.strategies._utils import (
     build_query_generation_profile_summary,
     cached_embedding_lookup,
+    interleave_buckets,
 )
 from openbiliclaw.llm.json_utils import extract_llm_json_groups_with_stats
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.prompts import (
     build_merged_keywords_prompt,
+    distinct_search_terms,
     keyword_platform_blocks,
     parse_merged_keywords_with_presence,
     parse_merged_keywords_with_presence_and_explore_domains,
@@ -1883,19 +1885,16 @@ class KeywordPlanner:
 
     @staticmethod
     def _explore_domain_queries(explore_domains: list[dict[str, object]]) -> list[str]:
-        queries: list[str] = []
-        seen: set[str] = set()
+        buckets: list[list[str]] = []
+        reserved: list[str] = []
         for domain in explore_domains:
             raw_queries = domain.get("queries", [])
             if not isinstance(raw_queries, (list, tuple)):
                 continue
-            for raw in raw_queries:
-                query = str(raw).strip()
-                if not query or query in seen:
-                    continue
-                seen.add(query)
-                queries.append(query)
-        return queries
+            queries = distinct_search_terms(list(raw_queries), len(raw_queries), exclude=reserved)
+            reserved.extend(queries)
+            buckets.append(queries)
+        return interleave_buckets(buckets)
 
     def _mark_explore_planned(self) -> None:
         source = self._deficit_source

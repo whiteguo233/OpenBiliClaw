@@ -1228,6 +1228,32 @@ async def test_planner_appends_due_explore_domains_to_bili_query_cache(
     assert deficit.explore_marked == 1
 
 
+async def test_planner_spreads_pending_exploration_queries_across_domains(db: Database) -> None:
+    profile = _profile(("人工智能", 0.9))
+    llm = _FakeLLM(
+        payload={
+            _BILI: ["人工智能 盘点"],
+            "explore_domains": [
+                {"domain": "城市声景", "queries": ["街头采样", "录音教程", "声音地图"]},
+                {"domain": "植物染色", "queries": ["蓝染手帕", "染布入门"]},
+                {"domain": "航海技术", "queries": ["远洋导航"]},
+            ],
+        }
+    )
+    deficit = _FakeDeficitSource(deficits={_BILI: 40}, explore_due_soon=True)
+    planner = _make_planner(db, llm=llm, profile=profile, deficit=deficit)
+    await planner.run_once()
+    assert len(llm.calls) == 1
+    assert _pending(db, _BILI, profile_kw_digest(profile), keyword_kind="explore") == [
+        "街头采样",
+        "蓝染手帕",
+        "远洋导航",
+        "录音教程",
+        "染布入门",
+        "声音地图",
+    ]
+
+
 async def test_planner_does_not_request_explore_domains_when_not_due(
     db: Database,
 ) -> None:

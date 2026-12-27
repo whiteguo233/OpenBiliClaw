@@ -313,6 +313,8 @@ Full conversation history remains client-side.
 
 B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 读取各自的 `queries` 和 `domains`。只在对象的指定字段内恢复完整项，忽略前置的空白示例，拒绝顶层的计划数组。
 
+`prompts.distinct_search_terms(value, limit, *, exclude=(), forbidden=())` 只接收含文本词条的数组，剔除已占用的词和指定的禁用片段后再计数。合并规划中的 `explore_domains` 在同一回复的探索方向间去重，保留原始拼写和方向归属。常规搜索词仍按平台独立处理。
+
 `embedding.PreparedEmbedding(values)` 在内存中保留分量副本，一次计算二范数。
 `usable` 表示范数为有限正数。`similarity(other)` 返回余弦相似度，维度不一致、
 任一方不可用或结果非有限时返回 0。只做一次比较时仍可调用 `cosine_similarity(a, b)`。
