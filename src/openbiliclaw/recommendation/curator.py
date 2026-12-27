@@ -101,6 +101,9 @@ class FeedbackSignals:
     # Keep shared coarse labels in the two exact-match sets so the async
     # scorer does not request extra embeddings to resolve a known conflict.
     mixed_topic_groups: frozenset[str] = field(default_factory=frozenset)
+    # A category-only vote must not authorize another exposure to a
+    # different card that happens to use that category as its source key.
+    liked_subjects: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         aliases = frozenset(normalize_amplification_key(s) for s in self.disliked_franchises)
@@ -249,6 +252,11 @@ _FEEDBACK_DISLIKE_TOPIC_PENALTY: float = 0.10
 # fresh content but doesn't outright suppress.
 _FEEDBACK_DISLIKE_FRANCHISE_PENALTY: float = 0.07
 _FEEDBACK_LIKE_TOPIC_BONUS: float = 0.05
+# Use the same five-point relevance margin as #385. In the paired and
+# random reshuffle replays it kept every screen with a strong new topic
+# while excluding weak follow-ups. Recheck after a scorer change.
+# See docs/testing/2026-12-28-recommendation-quality.md.
+_FOLLOWUP_RELEVANCE_MARGIN = 0.05
 # Replayed eight confidence margins for already served cards. 0.02 was
 # the largest that kept every observed positive in the first three in
 # both development slices. Revisit with a new scorer or more feedback.
@@ -509,6 +517,7 @@ class PoolCurator:
         disliked_authors: set[tuple[str, int | str]] = set()
         disliked_topics: set[str] = set()
         liked_topics: set[str] = set()
+        liked_subjects: set[str] = set()
         primary_topics: set[str] = set()
         # ``franchise_key`` is the LLM-tagged IP / franchise / series
         # column on content_cache (added in v0.3.18). When the user
@@ -542,6 +551,8 @@ class PoolCurator:
                     disliked_franchises.add(franchise)
             else:
                 liked_topics.update(topics)
+                if fine and group and fine != group:
+                    liked_subjects.add(fine)
 
         normalized_amplification_keys = frozenset(
             key
@@ -580,6 +591,7 @@ class PoolCurator:
                 disliked_topic_keys=frozenset(disliked_topics),
                 liked_topic_keys=frozenset(liked_topics),
                 mixed_topic_groups=frozenset((liked_topics & disliked_topics) - primary_topics),
+                liked_subjects=frozenset(liked_subjects),
                 disliked_franchises=frozenset(disliked_franchises),
             ),
             newly_confirmed_amplification_keys=normalized_amplification_keys,
@@ -607,6 +619,12 @@ class PoolCurator:
         """Apply one scoring policy, optionally recognizing semantic topic aliases."""
         w = self._weights
         scores: dict[str, float] = {}
+        followups: dict[str, tuple[str, float]] = {}
+        best_relevance = (
+            max((item.relevance_score for item in candidates), default=0.0)
+            if context.feedback.liked_subjects
+            else 0.0
+        )
         for item in candidates:
             base = item.relevance_score * w.relevance
             temporal_bonus = self._temporal_bonus_component(item, context.now) * w.freshness
@@ -623,13 +641,50 @@ class PoolCurator:
             score = base + temporal_bonus - fatigue - monotony + bonus
 
             # Feedback adjustments (additive, outside weight system)
-            score += self._feedback_adjustment(item, context.feedback, aliases)
-            if candidate_amplification_keys(item) & context.over_budget_amplification_keys:
+            adjustment = self._feedback_adjustment(item, context.feedback, aliases)
+            score += adjustment
+            over_budget = not context.over_budget_amplification_keys.isdisjoint(
+                candidate_amplification_keys(item)
+            )
+            if over_budget:
                 score -= _AMPLIFICATION_OVER_BUDGET_PENALTY
 
-            date_decision = self.publication_date_decision(item, now=context.now)
-            scores[item.scoring_key] = max(0.0, score * date_decision.score_multiplier)
+            multiplier = self.publication_date_decision(item, now=context.now).score_multiplier
+            scores[item.scoring_key] = max(0.0, score * multiplier)
+            if (
+                not over_budget
+                and adjustment == _FEEDBACK_LIKE_TOPIC_BONUS
+                and fatigue > adjustment
+                and item.relevance_score >= best_relevance - _FOLLOWUP_RELEVANCE_MARGIN
+                and (subject := self._first_liked_followup(item, context, aliases))
+            ):
+                # Cancel the excess first-exposure penalty for one strong
+                # follow-up. Equal alternatives keep their full standing.
+                neutral = (base + temporal_bonus - monotony + bonus) * multiplier
+                if subject not in followups or neutral > followups[subject][1]:
+                    followups[subject] = (item.scoring_key, neutral)
+        for identity, neutral in followups.values():
+            scores[identity] = max(scores[identity], neutral)
         return scores
+
+    @staticmethod
+    def _first_liked_followup(
+        item: DiscoveredContent,
+        context: ScoringContext,
+        aliases: dict[str, set[str]] | None,
+    ) -> str:
+        """Return the exact positive subject if neither axis has repeated."""
+        key = normalize_amplification_key(item.topic_key or "")
+        group = normalize_amplification_key(item.topic_group or "")
+        if not group or key == group or key not in context.feedback.liked_subjects:
+            return ""
+        if context.recent_topic_keys.count(key) != 1:
+            return ""
+        if aliases and aliases.get(key, set()).intersection(context.recent_topic_keys):
+            return ""
+        groups = context.recent_topic_groups
+        similar = aliases.get(group, set()) if aliases else set()
+        return key if sum(t == group or t in similar for t in groups) <= 1 else ""
 
     def build_temporal_ranking_shadow_audit(
         self,

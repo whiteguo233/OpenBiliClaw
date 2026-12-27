@@ -540,3 +540,86 @@ def test_short_history_still_protects_repeated_disliked_and_unknown_subjects(
     fresh = DiscoveredContent(bvid="BVfilm", topic_group="电影", relevance_score=0.67)
     scores = curator.score_candidates([familiar, fresh], ctx)
     assert scores[familiar.scoring_key] < scores[fresh.scoring_key]
+
+
+@pytest.mark.parametrize("vote", ["like", "save"])
+async def test_one_well_matched_followup_can_compete_after_positive_feedback(
+    tmp_path: Path, vote: str
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    first = {"topic_key": "收音机修复", "topic_group": "音频"}
+    ctx = curator.build_context_from_rows([first], [first | {"feedback_type": vote}])
+    weaker = DiscoveredContent(
+        bvid="BVwood", topic_key="收音机修复", topic_group="木工", relevance_score=0.94
+    )
+    best = DiscoveredContent(
+        bvid="BVradio", topic_key=" 收音机修复 ", topic_group="音频", relevance_score=0.96
+    )
+    fresh = DiscoveredContent(bvid="BVfield", topic_group="观鸟", relevance_score=0.87)
+    equal = DiscoveredContent(bvid="BVnew", topic_group="建筑", relevance_score=0.96)
+    for cards in ([weaker, best, fresh, equal], [equal, best, fresh, weaker]):
+        scores = curator.score_candidates(cards, ctx)
+        assert await curator.score_candidates_async(cards, ctx) == scores
+        assert scores[best.scoring_key] == pytest.approx(scores[equal.scoring_key])
+        assert scores[best.scoring_key] > scores[fresh.scoring_key] > scores[weaker.scoring_key]
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    ["creator", "name", "series", "subject", "group", "repeated", "broad", "only_category"],
+)
+def test_liked_followup_does_not_bypass_negative_or_repeated_signals(
+    tmp_path: Path, conflict: str
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    first = {"topic_key": "收音机修复", "topic_group": "音频"}
+    history = [first]
+    votes = [first | {"feedback_type": "like"}]
+    candidate = DiscoveredContent(
+        bvid="BVrepair",
+        source_platform="bilibili",
+        topic_key="收音机修复",
+        topic_group="音频",
+        relevance_score=0.96,
+        up_mid=5,
+        up_name="维修店",
+        franchise_key="修复日志",
+    )
+    if conflict == "repeated":
+        history.append(first)
+    elif conflict == "broad":
+        history.append({"topic_key": "磁带", "topic_group": "音频"})
+    elif conflict == "only_category":
+        votes = [{"feedback_type": "like", "topic_group": "收音机修复"}]
+    else:
+        negative: dict[str, object] = {
+            "creator": {"up_mid": 5},
+            "name": {"up_name": "维修店"},
+            "series": {"franchise_key": "修复日志"},
+            "subject": {"topic_key": "收音机修复"},
+            "group": {"topic_group": "音频"},
+        }[conflict]
+        if conflict == "name":
+            candidate.up_mid = 0
+        votes.append({"feedback_type": "dislike", "source_platform": "bilibili", **negative})
+    fresh = DiscoveredContent(bvid="BVfield", topic_group="观鸟", relevance_score=0.83)
+    ctx = curator.build_context_from_rows(history, votes)
+    scores = curator.score_candidates([candidate, fresh], ctx)
+    assert scores[candidate.scoring_key] < scores[fresh.scoring_key]
+
+
+def test_only_competitive_followups_get_a_second_look(tmp_path: Path) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    first = {"topic_key": "玻璃烧制", "topic_group": "手工"}
+    ctx = curator.build_context_from_rows([first], [first | {"feedback_type": "like"}])
+    best = DiscoveredContent(bvid="BVfirst", topic_group="建筑", relevance_score=0.95)
+    another = DiscoveredContent(bvid="BVsky", topic_group="观星", relevance_score=0.81)
+    familiar = DiscoveredContent(
+        bvid="BVglass", topic_key="玻璃烧制", topic_group="手工", relevance_score=0.90
+    )
+    cards = [familiar, best, another]
+    scores = curator.score_candidates(cards, ctx)
+    assert scores[best.scoring_key] > scores[familiar.scoring_key] > scores[another.scoring_key]
+    familiar.relevance_score = 0.89
+    scores = curator.score_candidates(cards, ctx)
+    assert scores[familiar.scoring_key] < scores[another.scoring_key]
