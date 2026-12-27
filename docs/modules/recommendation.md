@@ -99,6 +99,7 @@ HTTPS URL。
 | GitHub repository 文字卡 | 🧪 接线；验收见 ledger | `source_platform="github"` / `content_type="repository"` 使用无封面文字卡。当前三端卡片可见的是 owner/name、description，以及由 `stargazers_count` 映射的收藏计数；topics、language、license、forks、issues、watchers 会在 source metadata 链路保留，但现有前端尚未消费 `source_metadata`，因此不宣称已展示。forks / issues / watchers 也不会冒充其它互动。三端真实操作证据以 GitHub 验收 ledger 为准 |
 | 微博文字卡与真实互动 | ✅ | `source_platform="weibo"` / `content_type="post"` 使用无封面文字卡；DTO 透传真实 `reads_count → view_count`、点赞、评论和 `reposts_count → share_count`。没有 favorite / danmaku 字段时保持 0 并隐藏，不用热搜热度或转发数冒充阅读量 |
 | Issue #91 卡片反馈双轴匹配 | ✅ | 卡片 like/dislike 会在 Pool Curator 中同时匹配候选的细粒度 `topic_key` 与粗粒度 `topic_group`；任一轴命中即施加一次软调整，两轴同时命中不会重复加权 |
+| 旧搜索的反馈匹配 | ✅ | 旧 B 站搜索结果缺失细主题时，候选、近期历史、反馈及待处理卡片共用只读核对结果。可以沿相同查询匹配不同评分大类下的候选，无需重新打分。 |
 | 体验优化：画像驱动“老B友”语气 | ✅ | 推荐文案不再固定套模板，而是根据画像 tone profile 调整信息密度、温度、梗感与直给程度；`style_key` 只影响内容切入角度，不再改写用户语气 |
 | M106 候选池即时换一批 | ✅ | `content_cache` 现已作为 discovery pool 使用，popup 可秒级从池子里换一批新推荐 |
 | M107 候选池容量与状态展示 | ✅ | runtime 会按 `pool_target_count` 持续补货，popup 会展示可换数量、最近补货数量和补货方向。`pool_target_count` 表示前端真实可换目标：`count_pool_candidates()` 达标后 refresh（含 force_refresh）返回 `pool_at_cap`，raw 素材库存允许高于目标并由独立 raw ceiling 控制 |

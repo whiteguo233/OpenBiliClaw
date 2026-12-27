@@ -903,7 +903,7 @@ class SearchStrategy(DiscoveryStrategy):
 
     @staticmethod
     def _topic_key_from_query(query: str) -> str:
-        return re.sub(r"\s+", "", query).strip().lower()
+        return normalize_match_text(query)
 
     @staticmethod
     def _topic_group_from_query(query: str) -> str:

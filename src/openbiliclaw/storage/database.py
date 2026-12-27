@@ -1132,6 +1132,14 @@ _RECOMMENDATION_ITEM_KEY_SQL = """
     )
 """
 
+# Project only the lookup identity. The ranking reader removes this field
+# before returning signals or visible cards to callers.
+_SEARCH_ITEM_KEY_SQL = """
+    CASE WHEN c.source = 'search' AND c.source_platform = 'bilibili'
+        AND c.source_keyword_id IS NOT NULL AND COALESCE(c.topic_key, '') = ''
+        THEN c.item_key END AS _search_item_key
+"""
+
 # Only expose the existing public card fields, not internal feed ordering.
 _RECOMMENDATION_DETAIL_SQL = f"""
     SELECT
@@ -9251,7 +9259,64 @@ class Database:
         )
         head_bvids = [str(row["bvid"]) for row in canonical_rows[:fetch_limit]]
         rows = self._load_content_cache_rows_by_bvid_on(self.conn, head_bvids)
-        return self._balance_pool_rows(rows, limit=limit)
+        return self._with_search_topics_on(self.conn, self._balance_pool_rows(rows, limit=limit))
+
+    @staticmethod
+    def _with_search_topics_on(
+        conn: sqlite3.Connection, rows: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Resolve missing legacy search topics without rewriting stored or shared rows."""
+        missing: dict[str, list[int]] = defaultdict(list)
+        for index, row in enumerate(rows):
+            if "_search_item_key" in row:
+                item_key = row.pop("_search_item_key")
+                if item_key:
+                    missing[item_key].append(index)
+            elif (
+                not row.get("topic_key")
+                and row.get("source") == "search"
+                and row.get("source_platform") == "bilibili"
+                and row.get("source_keyword_id")
+                and row.get("item_key")
+            ):
+                missing[row["item_key"]].append(index)
+        if not missing:
+            return rows
+
+        from openbiliclaw.soul.profile_views import normalize_match_text
+
+        # Require agreement between the original queued source and admission.
+        # A later rediscovery may have credited a different keyword.
+        # CROSS JOIN keeps the small visible key set first. On a populated
+        # archive SQLite otherwise scans every cached Bilibili candidate.
+        keys = list(missing)
+        for offset in range(0, len(keys), 500):
+            chunk = keys[offset : offset + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            cursor = conn.execute(
+                f"""SELECT c.item_key, k.keyword
+                    FROM content_cache AS c
+                    CROSS JOIN discovery_candidates AS d ON d.candidate_key = c.item_key
+                        AND d.bvid = c.bvid AND d.source_keyword_id = c.source_keyword_id
+                        AND d.source_platform = c.source_platform AND d.source_strategy = c.source
+                    CROSS JOIN discovery_keywords AS k ON k.id = c.source_keyword_id
+                        AND k.platform = c.source_platform AND k.keyword_kind = 'regular'
+                    WHERE c.item_key IN ({placeholders})
+                        AND c.source_platform = 'bilibili' AND c.source = 'search'
+                        AND d.status = 'cached' AND COALESCE(d.topic_key, '') = ''
+                        AND COALESCE(c.topic_key, '') = ''
+                        AND julianday(k.created_at) <= julianday(d.created_at)
+                        AND julianday(d.created_at) <= julianday(c.discovered_at)
+                        AND julianday(k.created_at) <= julianday(k.used_at)
+                        AND julianday(k.used_at) <= julianday(c.discovered_at)""",
+                chunk,
+            )
+            for item_key, query in cursor:
+                topic = normalize_match_text(query) if isinstance(query, str) else ""
+                if topic:
+                    for index in missing[item_key]:
+                        rows[index] = {**rows[index], "topic_key": topic}
+        return rows
 
     @staticmethod
     def _load_content_cache_rows_by_bvid_on(
@@ -9371,7 +9436,7 @@ class Database:
             selected.append(row)
             if limit is not None and len(selected) >= limit:
                 break
-        return selected
+        return self._with_search_topics_on(conn, selected)
 
     def get_pool_candidates_for_platform(
         self,
@@ -13116,7 +13181,8 @@ class Database:
         """
         cursor = self.conn.execute(
             f"""
-            SELECT r.bvid, c.topic_key, c.topic_group, c.source, r.created_at
+            SELECT r.bvid, c.topic_key, c.topic_group, c.source, r.created_at,
+                   {_SEARCH_ITEM_KEY_SQL}
             FROM recommendations AS r
             JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             ORDER BY r.created_at DESC, r.id DESC
@@ -13124,7 +13190,7 @@ class Database:
             """,
             (limit,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_recent_recommendation_signals_since(
         self,
@@ -13141,7 +13207,8 @@ class Database:
                    c.topic_group,
                    c.source,
                    r.created_at,
-                   r.presented_at
+                   r.presented_at,
+                   {_SEARCH_ITEM_KEY_SQL}
             FROM recommendations AS r
             JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE COALESCE(r.presented_at, r.created_at) >= ?
@@ -13149,7 +13216,7 @@ class Database:
             """,
             (since_text,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_feedback_signals(self, *, limit: int = 50) -> list[dict[str, Any]]:
         """Return the most recent explicit preference per item, up to ``limit``.
@@ -13167,7 +13234,8 @@ class Database:
             f"""
             {_RANKED_PREFERENCE_SIGNALS_SQL}
             SELECT r.feedback_type, c.up_mid, c.up_name, c.source_platform, c.author_name,
-                   c.topic_key, c.topic_group, c.source, c.title, c.franchise_key
+                   c.topic_key, c.topic_group, c.source, c.title, c.franchise_key,
+                   {_SEARCH_ITEM_KEY_SQL}
             FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
             WHERE r.vote_rank = 1
             ORDER BY r.feedback_at DESC, r.id DESC
@@ -13175,7 +13243,7 @@ class Database:
             """,
             (limit,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_recommendation_feed_version(self, pending_ids: Sequence[int] = ()) -> int | None:
         """Return the newest serve ID if the entire history window is still pending.
@@ -13219,7 +13287,8 @@ class Database:
         cursor = self.conn.execute(
             f"""
             SELECT t.id AS recommendation_id, COALESCE(t.serve_batch_start_id, t.id) AS batch_id,
-                   item.topic_key, item.franchise_key, item.source_platform, item.up_mid
+                   item.topic_key, item.franchise_key, item.source_platform, item.up_mid,
+                   {_SEARCH_ITEM_KEY_SQL.replace("c.", "item.")}
             FROM recommendations AS t
             CROSS JOIN recommendations AS d
               ON COALESCE(d.serve_batch_start_id, d.id) = COALESCE(t.serve_batch_start_id, t.id)
@@ -13244,7 +13313,7 @@ class Database:
             """,
             ids,
         )
-        return [dict(row) for row in cursor]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_recommendations(
         self,
@@ -13281,7 +13350,11 @@ class Database:
         # them with OR can make SQLite sort both feedback-index scans before
         # returning a single row, even though a newest-first index exists.
         processed_clause = "AND COALESCE(r.feedback_type, '') = ''" if exclude_processed else ""
-        strategy_column = "COALESCE(c.source, '') AS source_strategy," if exclude_processed else ""
+        strategy_column = (
+            f"COALESCE(c.source, '') AS source_strategy, {_SEARCH_ITEM_KEY_SQL},"
+            if exclude_processed
+            else ""
+        )
         # The batch anchor remains valid when its first row is filtered out.
         # Do not infer batches from timestamps: unrelated writes can tie.
         order_by = (
@@ -13378,7 +13451,7 @@ class Database:
                     eligible.append(row)
                     if len(eligible) == limit:
                         break
-            return eligible
+            return self._with_search_topics_on(self.conn, eligible)
 
     def count_recommendations(self) -> int:
         """Return the total number of stored recommendations."""

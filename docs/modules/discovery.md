@@ -124,6 +124,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
 | `DiscoveryCandidateWrite.topic_key` / `discovered_content_to_candidate_write()` | 透传发现策略的主题键，未提供时为空。保留首个来源，不把查询字段追加到模型的评分输入。 |
+| `SearchStrategy` 的 B 站查询主题 | 新结果与存储层读取旧结果时共用 `normalize_match_text`，去掉空白并转小写。入队与评分接口不变。 |
 | `ContentDiscoveryEngine.normalize_evaluated_results()` | 待评估池保留策略的原键和评分给出的大类。未给大类时仅用同名标签补缺，Jev 明确的未知分类保持原样。 |
 | `DiscoveryCandidatePipeline.cancel_claim(claim)` | 主动取消时按当前租约归还候选，返回实际归还数。无法识别取消的旧存储适配器沿用 `release_claim`。 |
 | `DiscoveryCandidatePipeline.refresh_evaluation_context(profile)` | 仅上下文身份改变时有界重新入队预算/矛盾证据停放项；同配置手动刷新/重启不会重复请求 |
@@ -880,6 +881,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 探索向量复用 | 已实现 | 文字查重忽略空白。语义比较使用原词组，一份回答里按兴趣和维度复用可用的向量及其范数。没有可比兴趣时跳过请求。[成本实测](../testing/2026-12-28-recommendation-quality.md#探索向量请求) |
 | B 站探索入池归因 | 已实现 | `ExploreStrategy` 将最先带回该视频的 `ClaimedKeyword.id` 写入 `source_keyword_id`。词有结果时结算抓取，视频通过准入时才计入关键词产出及后续方向统计。独立生成的探索词不填编号。 |
 | 来源主题跨批复用 | 已实现 | 首次入队保留 `topic_key` 到候选与推荐池，支持同一查询下不同结果的疲劳和反馈匹配。按原有 `topic_group` 处理跨主题分组。 |
+| 旧队列的 B 站搜索主题 | 已实现 | 推荐读取时只接受与首次队列和入池记录一致的普通查询。缺失原记录、来源冲突或后续重新归因时保持原有行为。 |
 | B 站普通搜索补货 | 已实现 | `ContentDiscoveryEngine.produce_candidates` 通过统一词队列补货时，`SearchStrategy` 在本次领取中保留有命中的整页返回。查询、次序、页码、页大小、排序通道和严格日期边界完全相同才可复用。先按原顺序组装，再按本次窗口取候选。 |
 | 内容向量复用 | 已实现 | 预筛、相关兴趣和入池预热复用相同文本，实时推荐与多样性选择沿用同一缓存键。 |
 | 评分映射兼容 | 已实现 | 数组、逐行 JSON、编号映射和完整的单条回复共用逐项验证。单行截断、字段重复和映射编号冲突只影响对应候选。 |
