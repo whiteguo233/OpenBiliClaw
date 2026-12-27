@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from typing import TYPE_CHECKING, get_args
@@ -17,6 +18,10 @@ if TYPE_CHECKING:
 # in groups of 30. Recheck when swapping models, languages or providers.
 _GRAM_SIZE = 4
 _MIN_FOREIGN_GRAMS = 7
+# For shared text, 1/6 was the lowest tested share that added no original
+# flags to either calibration split (7,545 cards, batches of 5 and 30).
+# Recheck on model, language or prompt changes. See the 2026-12-28 replay.
+_MIN_SHARED_CASE_SHARE = 1 / 6
 
 _TONE_VALUES = {
     "信息密度": get_args(Density),
@@ -55,7 +60,7 @@ def _grams(value: object) -> Iterator[str]:
 def mismatched_copy_indices(
     items: list[dict[str, object]], expressions: dict[int, str]
 ) -> set[int]:
-    """Flag strong quotes unique to one peer when no phrase matches the assigned card."""
+    """Flag strong peer quotes with no independent support on the assigned card."""
     if len(items) < 2:
         return set()
     replies = {i: set(_grams(text)) for i, text in expressions.items()}
@@ -72,13 +77,25 @@ def mismatched_copy_indices(
     ]
     counts = Counter(gram for match in matches for gram in match)
     exclusive = [{gram for gram in match if counts[gram] == 1} for match in matches]
-    return {
-        i
-        for i, grams in replies.items()
-        if grams.isdisjoint(matches[i])
-        and any(len(grams & peer) >= _MIN_FOREIGN_GRAMS for peer in exclusive)
+    mismatched: set[int] = set()
+    for i, grams in replies.items():
+        if len(grams) < _MIN_FOREIGN_GRAMS or not grams.isdisjoint(exclusive[i]):
+            continue
         # A guest's channel name can be the title of a different card.
         # Metadata can corroborate the assigned card, never disqualify a peer.
-        and grams.isdisjoint(_grams(items[i].get("up_name")))
-        and grams.isdisjoint(_grams(items[i].get("topic_group")))
-    }
+        if not grams.isdisjoint(_grams(items[i].get("up_name"))) or not grams.isdisjoint(
+            _grams(items[i].get("topic_group"))
+        ):
+            continue
+        # A series name is weak support when the same peer accounts for
+        # every shared phrase and a substantial part of the remaining copy.
+        shared = grams & matches[i]
+        minimum = _MIN_FOREIGN_GRAMS
+        if shared:
+            minimum = max(minimum, math.ceil(len(grams) * _MIN_SHARED_CASE_SHARE))
+        if any(
+            shared <= matches[j] and len(grams & peer) >= minimum
+            for j, peer in enumerate(exclusive)
+        ):
+            mismatched.add(i)
+    return mismatched
