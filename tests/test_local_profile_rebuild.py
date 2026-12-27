@@ -178,10 +178,23 @@ def setup_project(root: Path, url: str, *, has_existing_profile: bool = True) ->
     return data_dir
 
 
-def cli(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def cli(
+    root: Path, *args: str, preload_chat_resource: bool = False
+) -> subprocess.CompletedProcess[str]:
     src = Path(__file__).resolve().parents[1] / "src"
+    command = [sys.executable, "-m", "openbiliclaw.cli"]
+    if preload_chat_resource:
+        # This case exercises cancellation *after* a real HTTP POST. The
+        # first lazy SDK import alone can exceed its one-second deadline.
+        # Use the same module entry point, without a warm-up model call.
+        command = [
+            sys.executable,
+            "-c",
+            "import openai.resources.chat, runpy; "
+            "runpy.run_module('openbiliclaw.cli', run_name='__main__', alter_sys=True)",
+        ]
     return subprocess.run(
-        [sys.executable, "-m", "openbiliclaw.cli", "rebuild-profile", *args],
+        [*command, "rebuild-profile", *args],
         env={
             **os.environ,
             "OPENBILICLAW_PROJECT_ROOT": str(root),
@@ -445,7 +458,14 @@ def test_stage_deadline_cancels_actual_loopback_request_before_publish(tmp_path:
         data = setup_project(tmp_path, url)
         before = local_profile_rebuild.capture_profile_files(data)
         result = cli(
-            tmp_path, "--source", "bilibili", "--apply", "--no-analyze", "--stage-timeout", "1"
+            tmp_path,
+            "--source",
+            "bilibili",
+            "--apply",
+            "--no-analyze",
+            "--stage-timeout",
+            "1",
+            preload_chat_resource=True,
         )
         assert result.returncode == 1
         assert "模型阶段超过等待时间" in result.stdout

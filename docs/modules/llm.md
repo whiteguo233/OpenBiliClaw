@@ -168,6 +168,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 本地 Ollama GPU → CPU 自动回退 | ✅ | 正式向量请求与诊断共享 endpoint/model 模式；CPU 实际返回有效向量后才确认恢复。 |
 | 2.1 Provider 实现 | ✅ | OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go / OpenAI-compatible，带 retry + 超时 |
 | OpenAI SDK 首次资源加载 | ✅ | Chat Completions / Responses 的惰性资源属性在工作线程解析，避免首次就绪探测同步导入 SDK 时阻塞封面、推荐及其它 HTTP 请求；实际异步请求与流仍运行在原事件循环。 |
+| 首次加载期间取消 | 已验证 | 两条接口均在资源解析期间取消。工作线程返回后，不会再迟发模型请求。另以已加载 SDK 的 CLI 回环用例检查发送后取消。 |
 | MiniMax-M4 | ✅ | Discovery on direct MiniMax endpoints, adaptive effort validation and reasoning replay for tool calls |
 | MiniMax-M3.1-Flash 预设 | ✅ | CLI 与 `--llm-preset minimax` 默认 Flash；直连与 OpenRouter 模型发现优先当前文本模型、隐藏历史别名；Flash 自适应推理校验、`reasoning_content` 回放、$0.15 / $0.60（缓存 0.10）计价 |
 | Responses JSON 输入契约（issue #265） | ✅ | 拆分 system 后检查 `input`，缺少 JSON 标记时追加最小 user 指令，避免偏好分析 HTTP 400。 |
@@ -408,6 +409,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 不把网络请求或流消费迁移到线程，不改变公开方法签名、请求参数、动态 token 刷新、重试或
 流式回退语义；SDK 自身继续缓存资源。该路径由网页、插件、移动端和 CLI 共享，无新增配置
 或依赖。模型列表及 embedding 路径本次未调整。
+
+`OpenAIProvider.complete()` 在等待资源解析时收到取消，会向上传播取消。线程可能继续完成惰性导入，但不会再进入本次 `create()`。`tests/test_openai_resource_concurrency.py` 用同步事件控制取消时机，覆盖 Chat Completions 和 Responses。
 
 ### 本地 Ollama 向量运行模式
 
