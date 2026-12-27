@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 
 import pytest
@@ -205,6 +206,67 @@ def test_query_generation_profile_summary_is_compact_and_stable() -> None:
     assert "first_seen" not in json.dumps(summary, ensure_ascii=False)
     assert "last_seen" not in json.dumps(summary, ensure_ascii=False)
     assert "source" not in json.dumps(summary, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(("interest_count", "dislike_count"), [(2, 3), (64, 64), (0, 1)])
+def test_query_summary_skips_embeddings_when_every_topic_fits(
+    interest_count: int, dislike_count: int
+) -> None:
+    from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
+
+    calls: list[str] = []
+
+    def lookup(text: str) -> list[float]:
+        calls.append(text)
+        return [1.0]
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name=f"偏好{i}", category="旅行") for i in range(interest_count)
+            ],
+            disliked_topics=[f"避雷{i}" for i in range(dislike_count)],
+        )
+    )
+    summary = build_query_generation_profile_summary(profile, embedding_lookup=lookup)
+
+    assert summary == build_query_generation_profile_summary(profile)
+    assert len(summary["interests"]) == interest_count
+    assert len(summary["disliked_topics"]) == dislike_count
+    assert calls == []
+
+
+def test_query_summary_reuses_only_valid_embeddings_within_one_build() -> None:
+    from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
+
+    interests = [InterestTag(name=f"偏好{i}", category="摄影") for i in range(65)]
+    dislikes = [f"避雷{i}" for i in range(65)]
+    profile = SoulProfile(
+        preferences=PreferenceLayer(interests=interests, disliked_topics=dislikes)
+    )
+    calls: Counter[str] = Counter()
+
+    def lookup(text: str) -> list[float] | None:
+        calls[text] += 1
+        if calls[text] == 1:
+            if text == "避雷0":
+                return None
+            if text == "避雷1":
+                return [float("nan")]
+            if text == "避雷2":
+                raise RuntimeError("temporary miss")
+            if text == "避雷3":
+                return []
+            if text == "避雷4":
+                return [0.0, 0.0]
+        return [1.0, 0.0]
+
+    distinct = Counter([tag.name for tag in interests] + dislikes)
+    for _ in range(2):
+        calls.clear()
+        summary = build_query_generation_profile_summary(profile, embedding_lookup=lookup)
+        assert len(summary["interests"]) == len(summary["disliked_topics"]) == 64
+        assert calls == distinct + Counter(dislikes[:5])
 
 
 def test_query_generation_profile_summary_uses_embedding_to_keep_interest_variety() -> None:

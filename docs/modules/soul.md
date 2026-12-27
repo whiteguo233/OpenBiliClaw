@@ -282,6 +282,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | v0.3.74 Soul 结构化 JSON 容错统一 | ✅ | ProfileBuilder、PreferenceAnalyzer、DialogueInsightAnalyzer、AwarenessAnalyzer、InsightAnalyzer、LayerUpdaters 和 InterestSpeculator 都收敛到 `llm.json_utils`，每个任务用 predicate 约束自己需要的 schema；MiMo / 非 OpenAI wrapper 不再只修 awareness 一处 |
 | v0.3.147 画像上下文缓存前缀保护 | ✅ | PreferenceAnalyzer、ProfileBuilder、AwarenessAnalyzer、InsightAnalyzer、InterestSpeculator 和 AvoidanceSpeculator 的结构化 prompt 已经把 history / preference / soul_profile / profile_summary 放在 user message；调用 `LLMService` 时在支持路径上关闭额外 core memory 注入，避免把同一份动态画像再次拼进 system prompt |
 | 画像 → LLM 序列化门面 (`soul/profile_views.py`) | ✅ | 三个内容管线序列化器 `build_profile_summary` / `compact_content_prompt_profile_summary` / `build_query_generation_profile_summary` 及 archived-topic 序列化开关的规范实现都在本模块；`discovery/strategies/_utils.py` 只保留向后兼容 re-export。所有 view 是**有效画像的纯确定性函数**（同输入两次调用字节一致），三个内容管线 view 均排除 `personality_portrait`。字节对拍见 `tests/test_profile_views.py`（3 画像 × 3 view = 9 组），结构守护断言三序列化器仅定义于本模块。认知投影 `build_cognition_profile_view_v1` 另外完全排除无界增长的 `archived_interests` 台账（issue #342），台账仅存库、分析器仍从库内做归档去重与复燃；剔除在 `preference_prompt_payload()` 门面执行，故 legacy 与 compact-v1 一致，无台账输入仍逐字节不变 |
+| 关键词画像的向量读取 | ✅ | 兴趣、避雷均可完整保留时跳过向量读取。需要挑选时，两个阶段在本次构建内按原文复用有效向量，缺失与异常可重试。 |
 
 ## 画像 → LLM 序列化门面 (`soul/profile_views.py`)
 
@@ -303,7 +304,9 @@ canonical owner；`discovery.strategies._utils` 的同名符号仅用于旧调�
   内容 prompt 的裁剪（20 核心 / 48 兴趣 / 32 域 × 16 specifics / 12 recent，长期避雷
   不裁剪）。实时文案传入按内容选好的标签时保留标签顺序。
 - `build_query_generation_profile_summary` — discovery 关键词 / 领域生成用的查询瘦身
-  口味 view（MMR 多样化、embedding 可选）。
+  口味 view（MMR 多样化、embedding 可选）。可选的 `embedding_lookup` 只读本地缓存。
+  仅在兴趣或手动优先后的避雷候选需要裁剪时读取。兴趣需要裁剪时仍与完整避雷候选池比较。
+  复用范围限于本次调用，下一次构建可立即使用更新后的缓存。
 - `build_cognition_profile_view_v1` — 认知链路（偏好分析 / 觉察 / 觉察+困惑 / 洞察四个
   `compact-v1` builder）的确定性投影：soul 与 preference 成为 cache-stable 稳定块，
   近期觉察 / 当前洞察进 volatile 块。正向兴趣集合按 `state="archived"` 过滤，并**完全

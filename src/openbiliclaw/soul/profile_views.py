@@ -1744,16 +1744,26 @@ def _coerce_query_embedding_vector(value: object) -> list[float]:
     return vector
 
 
-def _lookup_query_embedding(
-    text: str,
+def _query_embedding_reader(
     embedding_lookup: Callable[[str], list[float] | None] | None,
-) -> list[float]:
-    if embedding_lookup is None:
-        return []
-    try:
-        return _coerce_query_embedding_vector(embedding_lookup(text))
-    except Exception:
-        return []
+) -> Callable[[str], list[float]]:
+    """Share usable vectors between dislike and interest selection for this view only."""
+    vectors: dict[str, list[float]] = {}
+
+    def read(text: str) -> list[float]:
+        if embedding_lookup is None:
+            return []
+        if text in vectors:
+            return vectors[text]
+        try:
+            vector = _coerce_query_embedding_vector(embedding_lookup(text))
+        except Exception:
+            return []
+        if any(vector):
+            vectors[text] = vector
+        return vector
+
+    return read
 
 
 def _clamp_similarity(value: float) -> float:
@@ -1982,7 +1992,7 @@ def _compact_query_interests(
     value: object,
     *,
     disliked_topics: list[str],
-    embedding_lookup: Callable[[str], list[float] | None] | None,
+    embedding_lookup: Callable[[str], list[float]],
 ) -> list[dict[str, object]]:
     if not isinstance(value, list):
         return []
@@ -2009,12 +2019,15 @@ def _compact_query_interests(
                 category=category,
                 weight=weight,
                 priority=1.0 - index / pool_size,
-                vector=_lookup_query_embedding(name, embedding_lookup),
+                vector=[],
             )
         )
 
-    if not candidates:
-        return []
+    if len(candidates) <= _QUERY_INTEREST_TAG_CAP:
+        return [candidate.output for candidate in candidates]
+    candidates = [
+        replace(candidate, vector=embedding_lookup(candidate.text)) for candidate in candidates
+    ]
     disliked_candidates = _query_text_candidates(
         disliked_topics,
         cap=_QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
@@ -2034,7 +2047,7 @@ def _query_text_candidates(
     values: list[str],
     *,
     cap: int,
-    embedding_lookup: Callable[[str], list[float] | None] | None,
+    embedding_lookup: Callable[[str], list[float]],
 ) -> list[_QueryTextCandidate]:
     pool = values[:cap]
     pool_size = max(1, len(pool) - 1)
@@ -2047,7 +2060,7 @@ def _query_text_candidates(
             _QueryTextCandidate(
                 text=clean,
                 priority=1.0 - index / pool_size,
-                vector=_lookup_query_embedding(clean, embedding_lookup),
+                vector=embedding_lookup(clean),
             )
         )
     return candidates
@@ -2056,13 +2069,16 @@ def _query_text_candidates(
 def _compact_query_disliked_topics(
     value: object,
     *,
-    embedding_lookup: Callable[[str], list[float] | None] | None,
+    embedding_lookup: Callable[[str], list[float]],
     cap: int = _QUERY_DISLIKED_TOPICS_CAP,
 ) -> list[str]:
     if not isinstance(value, list) or cap <= 0:
         return []
+    topics = [str(item).strip() for item in value if str(item).strip()]
+    if len(topics) <= cap:
+        return topics
     candidates = _query_text_candidates(
-        [str(item).strip() for item in value if str(item).strip()],
+        topics,
         cap=_QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
         embedding_lookup=embedding_lookup,
     )
@@ -2108,6 +2124,7 @@ def build_query_generation_profile_summary(
     keys stable while preserving the fields that actually shape search terms.
     """
     full = build_profile_summary(profile)
+    read_embedding = _query_embedding_reader(embedding_lookup)
     disliked_topic_candidates = _compact_query_str_list(
         full.get("disliked_topics"),
         _QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
@@ -2120,7 +2137,7 @@ def build_query_generation_profile_summary(
     other_dislikes = (
         _compact_query_disliked_topics(
             [t for t in disliked_topic_candidates if not _is_manual_dislike(profile, t)],
-            embedding_lookup=embedding_lookup,
+            embedding_lookup=read_embedding,
             cap=remaining_dislike_slots,
         )
         if remaining_dislike_slots > 0
@@ -2141,7 +2158,7 @@ def build_query_generation_profile_summary(
         "interests": _compact_query_interests(
             full.get("interests"),
             disliked_topics=disliked_topic_candidates,
-            embedding_lookup=embedding_lookup,
+            embedding_lookup=read_embedding,
         ),
         "disliked_topics": manual_dislikes + other_dislikes,
         "deep_needs": _compact_query_str_list(full.get("deep_needs"), _QUERY_PROFILE_LIST_CAP),
