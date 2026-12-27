@@ -1120,6 +1120,22 @@ _RECOMMENDATION_ITEM_KEY_SQL = """
     )
 """
 
+# Keep individual card actions in history, but learn only once per content
+# identity. For second-resolution ties use the last action projected onto
+# the cache under the writer lock. A user can revisit an older card last.
+_RANKED_PREFERENCE_SIGNALS_SQL = f"""
+    WITH votes AS (
+        SELECT r.id, r.feedback_type, r.feedback_at, c.item_key,
+               ROW_NUMBER() OVER (
+                   PARTITION BY c.item_key
+                   ORDER BY r.feedback_at DESC, (r.feedback_type = c.feedback_type) DESC, r.id DESC
+               ) AS vote_rank
+        FROM recommendations AS r
+        JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+        WHERE r.feedback_type IN ('like', 'save', 'dislike')
+    )
+"""
+
 _SCHEMA_SQL = """
 -- Event log (behavioral data from browser extension)
 CREATE TABLE IF NOT EXISTS events (
@@ -13024,7 +13040,7 @@ class Database:
         return [dict(row) for row in cursor.fetchall()]
 
     def get_feedback_signals(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Return up to ``limit`` explicit preference signals for ranking.
+        """Return the most recent explicit preference per item, up to ``limit``.
 
         Comments, dismissals and automatic suppression stay in history,
         but must not displace a like, save or dislike in the curator window.
@@ -13037,11 +13053,11 @@ class Database:
         """
         cursor = self.conn.execute(
             f"""
+            {_RANKED_PREFERENCE_SIGNALS_SQL}
             SELECT r.feedback_type, c.up_mid, c.up_name, c.topic_key,
                    c.topic_group, c.source, c.title, c.franchise_key
-            FROM recommendations AS r
-            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
-            WHERE r.feedback_type IN ('like', 'save', 'dislike')
+            FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
+            WHERE r.vote_rank = 1
             ORDER BY r.feedback_at DESC, r.id DESC
             LIMIT ?
             """,
@@ -18807,7 +18823,7 @@ class Database:
         return str(latest) if latest is not None else ""
 
     def get_feedback_covers(self, *, limit: int = 500) -> list[dict[str, Any]]:
-        """All feedback rows with a joinable cover_url, regardless of score.
+        """Latest explicit preference per item with a cover, regardless of score.
 
         ``rebuild_visual_profile`` needs EVERY liked/disliked cover to build
         taste centroids — including feedback on low-relevance items the user
@@ -18820,14 +18836,12 @@ class Database:
         """
         cursor = self.conn.execute(
             f"""
+            {_RANKED_PREFERENCE_SIGNALS_SQL}
             SELECT r.feedback_type, c.bvid,
                    COALESCE(c.cover_url, '') AS cover_url
-            FROM recommendations AS r
-            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
-            WHERE r.feedback_type IS NOT NULL
-              AND r.feedback_type != ''
-              AND COALESCE(c.cover_url, '') != ''
-            ORDER BY r.feedback_at DESC
+            FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
+            WHERE r.vote_rank = 1 AND COALESCE(c.cover_url, '') != ''
+            ORDER BY r.feedback_at DESC, r.id DESC
             LIMIT ?
             """,
             (max(1, int(limit)),),

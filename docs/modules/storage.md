@@ -4,7 +4,7 @@
 
 | 已实现能力 | 公开接口与行为 |
 | --- | --- |
-| 有效反馈窗口 | `Database.get_feedback_signals(limit=50)` 先筛选 `like`、`save`、`dislike`，再按反馈时间和推荐行 ID 倒序取前 `limit` 条。`load_pool_serve_snapshot(curator_history_limit=...)` 使用同一口径。评论、关闭和低分隐藏仍在历史中。 |
+| 有效反馈窗口 | `Database.get_feedback_signals(limit=50)` 先筛选 `like`、`save`、`dislike`，每个 `item_key` 只保留最近一次明确选择。时间相同时优先采用已写入内容缓存的选择，再按推荐行 ID 倒序决胜。去重后取前 `limit` 条。`load_pool_serve_snapshot(curator_history_limit=...)` 与 `get_feedback_covers(limit=500)` 使用同一口径，后者要求有封面。历史保留各卡操作。 |
 | 跨平台归属 | `get_recent_recommendation_signals()`、`get_recent_recommendation_signals_since()`、`get_feedback_signals()`、`get_recommendation_by_id()` 和推荐历史均按 `item_key` 关联。无键旧记录先查存储键，最后只接受唯一的原生 ID 匹配。`get_feedback_covers()` 与 `get_notification_candidate()` 返回匹配缓存的存储键，供封面去重与通知确认使用。 |
 | 失效卡片与延迟反馈 | `get_recommendation_by_identity(bvid=..., item_key=...)` 以调用者提供的完整键为准。仅提供 `bvid` 时，存在多个目标则返回 `None`。`update_recommendation_feedback()` 保留每张卡自己的备注，按完整内容键更新缓存。带事件 ID 的重试遵循事件顺序，同号的其他平台互不覆盖。 |
 

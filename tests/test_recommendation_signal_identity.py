@@ -135,6 +135,22 @@ def _record_vote(db: Database, rid: int, action: str) -> int:
     )
 
 
+def test_correcting_a_repeated_card_replaces_old_ranking_and_cover_signals(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    key = "douyin:123"
+    older = db.insert_recommendation(key, item_key=key, confidence=0.85)
+    newer = db.insert_recommendation(key, item_key=key, confidence=0.85)
+    # Revisit the older history card last. IDs alone do not express vote order.
+    db.update_recommendation_feedback(newer, feedback_type="dislike")
+    db.update_recommendation_feedback(older, feedback_type="like")
+
+    assert [r["feedback_type"] for r in db.get_feedback_signals()] == ["like"]
+    assert [r["feedback_type"] for r in db.get_feedback_covers()] == ["like"]
+    assert [r["feedback_type"] for r in db.get_recommendations()] == ["dislike", "like"]
+
+
 def test_delayed_feedback_cannot_cross_platforms_or_overwrite_a_correction(
     shared_id_pool: Database,
 ) -> None:
