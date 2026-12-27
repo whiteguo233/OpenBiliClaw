@@ -144,6 +144,12 @@ In preference and awareness inputs, only raw members of a creator inventory
 collapse into one row. Live follows on the same platform and previously
 summarized inventories keep their own place in the batch.
 
+Awareness counts eligible behavior for early runs. A dislike or a comment
+with text can still trigger a run after a burst of navigation. The cycle
+reads up to 900 raw events, filters out controls and profile verdicts, then
+processes new evidence in event ID order. It saves progress per successful
+batch. A window with only controls advances without an awareness request.
+
 Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 `build_shared_evaluation_profiles()` 将相同负偏好/风格/场景因子化到共享 `profile`；
 多候选时，每条候选都已选中且完全相同的整字段也可共享一次。
