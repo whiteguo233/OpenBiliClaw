@@ -254,6 +254,10 @@ _FEEDBACK_LIKE_TOPIC_BONUS: float = 0.05
 # both development slices. Revisit with a new scorer or more feedback.
 # See docs/testing/2026-12-28-recommendation-quality.md.
 _SIBLING_DISLIKE_MARGIN = 0.02
+# Among the eight short-history windows replayed on 2026-12-28, 20 was
+# the largest floor preserving every aggregate discovery count on both
+# development slices before diversification. Recheck on scorer changes.
+_SINGLE_GROUP_WINDOW = 20
 _AMPLIFICATION_OVER_BUDGET_PENALTY: float = 0.35
 _POOL_LOW_THRESHOLD: int = 50
 _DEFAULT_WEIGHTS = ScoringWeights()
@@ -842,6 +846,8 @@ class PoolCurator:
         topic: str,
         recent_topics: tuple[str, ...],
         aliases: dict[str, set[str]] | None = None,
+        *,
+        first_match_window: int = 0,
     ) -> float:
         """Saturating fatigue from how often *topic* appeared in recent history.
 
@@ -867,7 +873,10 @@ class PoolCurator:
             count += sum(t in aliases[label] for t in recent_topics)
         if count == 0:
             return 0.0
-        return float(min(1.0, (count**1.5) / max(1, len(recent_topics)) * 5.0))
+        window = len(recent_topics)
+        if count == 1:
+            window = max(window, first_match_window)
+        return float(min(1.0, (count**1.5) / window * 5.0))
 
     @classmethod
     def _combined_topic_fatigue(
@@ -884,15 +893,31 @@ class PoolCurator:
         动漫解说) keep escaping per-key fatigue but together saturate
         the user's tolerance for one ``topic_group``.
         """
-        key_fatigue = cls._topic_fatigue(
-            (item.topic_key or "").strip(),
-            context.recent_topic_keys,
-            aliases,
-        )
+        key = normalize_amplification_key(item.topic_key or "")
+        group = normalize_amplification_key(item.topic_group or "")
+        key_fatigue = cls._topic_fatigue(key, context.recent_topic_keys, aliases)
+        # One earlier photo should not saturate the category on a new
+        # installation. Require a different, known subject on both cards.
+        first_match_window = 0
+        if (
+            key
+            and group
+            and key != group
+            and not key_fatigue
+            and len(context.recent_topic_groups) < _SINGLE_GROUP_WINDOW
+            and any(
+                old_key and old_key != group and old_group == group
+                for old_key, old_group in zip(
+                    context.recent_topic_keys, context.recent_topic_groups, strict=False
+                )
+            )
+        ):
+            first_match_window = _SINGLE_GROUP_WINDOW
         group_fatigue = cls._topic_fatigue(
-            (item.topic_group or "").strip(),
+            group,
             context.recent_topic_groups,
             aliases,
+            first_match_window=first_match_window,
         )
         return max(key_fatigue, group_fatigue)
 

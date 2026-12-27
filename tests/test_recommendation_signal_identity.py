@@ -486,3 +486,57 @@ async def test_mixed_group_votes_do_not_need_extra_embedding_calls(tmp_path: Pat
     assert scores == curator.score_candidates(cards, ctx)
     liked, novel, disliked = [scores[c.scoring_key] for c in cards]
     assert liked > novel > disliked
+
+
+@pytest.mark.parametrize("history_size", [1, 5, 10])
+def test_first_reshuffle_still_prefers_a_strong_new_subject_in_a_familiar_group(
+    tmp_path: Path, history_size: int
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    history = [{"topic_key": "胶片显影", "topic_group": "摄影"}]
+    history.extend(
+        {"topic_key": f"乐器{i}", "topic_group": "音乐"} for i in range(history_size - 1)
+    )
+    ctx = curator.build_context_from_rows(history, [])
+    candidates = [
+        DiscoveredContent(bvid=f"BV{i}", topic_key=subject, topic_group=group, relevance_score=rel)
+        for i, (subject, group, rel) in enumerate(
+            [
+                ("候鸟抓拍", "摄影", 0.94),
+                ("摇滚演出", "演出", 0.92),
+                ("车展速报", "汽车", 0.67),
+                ("胶片显影", "摄影", 0.94),
+            ]
+        )
+    ]
+    scores = curator.score_candidates(candidates, ctx)
+    adjacent, fresh, weak, repeated = [scores[c.scoring_key] for c in candidates]
+    assert fresh > adjacent > weak > repeated
+
+
+@pytest.mark.parametrize(
+    ("previous", "current", "repeat", "negative"),
+    [
+        ("", "候鸟抓拍", False, False),
+        ("摄影", "候鸟抓拍", False, False),
+        ("胶片显影", "", False, False),
+        ("胶片显影", "摄影", False, False),
+        ("胶片显影", " 候鸟抓拍 ", True, False),
+        ("胶片显影", "候鸟抓拍", False, True),
+    ],
+)
+def test_short_history_still_protects_repeated_disliked_and_unknown_subjects(
+    tmp_path: Path, previous: str, current: str, repeat: bool, negative: bool
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    history = [{"topic_key": previous, "topic_group": "摄影"}]
+    if repeat:
+        history.append({"topic_key": "人像", "topic_group": "摄影"})
+    votes = [history[0] | {"feedback_type": "dislike"}] if negative else []
+    ctx = curator.build_context_from_rows(history, votes)
+    familiar = DiscoveredContent(
+        bvid="BVphoto", topic_group="摄影", topic_key=current, relevance_score=0.94
+    )
+    fresh = DiscoveredContent(bvid="BVfilm", topic_group="电影", relevance_score=0.67)
+    scores = curator.score_candidates([familiar, fresh], ctx)
+    assert scores[familiar.scoring_key] < scores[fresh.scoring_key]
