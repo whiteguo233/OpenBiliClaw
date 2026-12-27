@@ -311,6 +311,8 @@ Full conversation history remains client-side.
 
 `prompts.parse_platform_search_terms(response, key=...)` 支持文本回复、模型响应对象与已解析字典。按指定字段处理 `keywords`、`queries` 或 `tags`，按大小写折叠与空白归一化去重，保留首次出现的拼法。显式空列表返回 `[]`，无法识别的回复返回 `None`。损坏的文本仅恢复同一数组内已完成的项。
 
+B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 读取各自的 `queries` 和 `domains`。只在对象的指定字段内恢复完整项，忽略前置的空白示例，拒绝顶层的计划数组。
+
 `embedding.PreparedEmbedding(values)` 在内存中保留分量副本，一次计算二范数。
 `usable` 表示范数为有限正数。`similarity(other)` 返回余弦相似度，维度不一致、
 任一方不可用或结果非有限时返回 0。只做一次比较时仍可调用 `cosine_similarity(a, b)`。

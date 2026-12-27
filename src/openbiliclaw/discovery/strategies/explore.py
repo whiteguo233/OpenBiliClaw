@@ -31,7 +31,7 @@ from openbiliclaw.discovery.strategies._utils import (
     search_cooldown_remaining,
 )
 from openbiliclaw.discovery.strategies.search import SearchStrategy
-from openbiliclaw.llm.json_utils import extract_llm_json_object
+from openbiliclaw.llm.json_utils import extract_llm_json_groups
 from openbiliclaw.llm.prompts import build_explore_domains_prompt
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.runtime.keyword_fetch import (
@@ -450,8 +450,9 @@ class ExploreStrategy(DiscoveryStrategy):
                 reasoning_effort=None,
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = extract_llm_json_object(
+            parsed = extract_llm_json_groups(
                 str(getattr(response, "content", "")),
+                group_keys=("domains",),
                 item_predicate=self._has_domain_queries,
             )
         except Exception:

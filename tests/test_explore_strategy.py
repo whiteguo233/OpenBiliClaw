@@ -348,6 +348,31 @@ async def test_explore_strategy_reuses_domains_when_profile_and_pool_unchanged()
 
 
 @pytest.mark.asyncio
+async def test_explore_retries_an_array_of_plans_and_reuses_one_complete_domain() -> None:
+    from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
+
+    complete = '{"domain":"园林","queries":["借景手法"]}'
+    llm = FakeLLMService(
+        [
+            '[{"domains":[]},{"domains":[' + complete + "]}]",
+            '{"domains":[' + complete + ',{"domain":"半',
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+    profile = _build_profile()
+
+    await strategy.discover(profile)
+    assert client.calls == []
+    assert len(llm.calls) == 1
+
+    await strategy.discover(profile)
+    await strategy.discover(profile)
+    assert client.calls == ["借景手法", "借景手法"]
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_explore_validates_queries_before_domain_cap_and_recovers_after_empty() -> None:
     from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
 

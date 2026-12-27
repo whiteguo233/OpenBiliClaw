@@ -10,7 +10,6 @@ from openbiliclaw.discovery.style_keys import STYLE_KEY_PROMPT_TEXT, normalize_s
 from openbiliclaw.i18n.output_language import append_output_language
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_groups,
-    extract_llm_json_object,
     finite_model_number,
 )
 from openbiliclaw.soul.event_prompt_views import (
@@ -1386,8 +1385,10 @@ def parse_search_queries(content: str, *, limit: int) -> list[str]:
     """Extract distinct nonempty query strings from a structured Bilibili reply."""
     if limit <= 0:
         return []
-    parsed = extract_llm_json_object(
-        content, item_predicate=lambda item: bool(_query_strings(item.get("queries"), 1))
+    parsed = extract_llm_json_groups(
+        content,
+        group_keys=("queries",),
+        item_predicate=lambda item: bool(_query_strings(item.get("queries"), 1)),
     )
     return _query_strings(parsed.get("queries") if parsed else None, limit)
 

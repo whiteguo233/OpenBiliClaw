@@ -1144,6 +1144,28 @@ async def test_search_strategy_falls_back_when_llm_returns_invalid_json() -> Non
 
 
 @pytest.mark.asyncio
+async def test_search_retries_after_ambiguous_plans_then_caches_a_valid_reply() -> None:
+    from openbiliclaw.discovery.strategies.strategies import SearchStrategy
+
+    llm = FakeLLMService('[{"queries":["任一"]},{"queries":["任二"]}]')
+    client = FakeBilibiliClient({})
+    strategy = SearchStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+    profile = _build_profile()
+
+    await strategy.discover(profile)
+    assert client.calls[:2] == ["纪录片", "摄影"]
+    assert not {"任一", "任二"}.intersection(client.calls)
+    assert len(llm.calls) == 1
+
+    client.calls.clear()
+    llm.content = '{"data":{"queries":["微距摄影", "半'
+    await strategy.discover(profile)
+    await strategy.discover(profile)
+    assert client.calls == ["微距摄影", "微距摄影"]
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_search_strategy_continues_when_single_query_fails() -> None:
     from openbiliclaw.discovery.strategies.strategies import SearchStrategy
 
