@@ -2857,6 +2857,38 @@ def _merged_keyword_payload(
     return extract_llm_json_groups(content, group_keys=keys, item_predicate=has_answer)
 
 
+def _unambiguous_search_categories(
+    by_category: dict[str, list[str]],
+    domains: object,
+    normalize: Callable[[str], str],
+) -> bool:
+    """Check a group of echoed categories against both bounded interest views."""
+    if any(len(names) != 1 for names in by_category.values()):
+        return False
+    # A lone category next to an unrelated specific could be exploratory.
+    # Require an explicit parent-child pair in both views in that case.
+    supported = len(by_category) > 1
+    # The flat list and the hierarchy are capped independently. A second
+    # visible child, or a category used as a name elsewhere, rules out a
+    # unique choice even if the flat list only contains one child.
+    if isinstance(domains, list):
+        for row in domains:
+            if not isinstance(row, dict) or not isinstance(row.get("specifics"), list):
+                continue
+            domain = normalize(str(row.get("domain") or ""))
+            for value in row["specifics"]:
+                child = normalize(str(value or ""))
+                if not child or child == domain:
+                    continue
+                if child in by_category:
+                    return False
+                if domain in by_category:
+                    if child != normalize(by_category[domain][0]):
+                        return False
+                    supported = True
+    return supported
+
+
 def resolve_search_categories(
     terms: list[str],
     summary: dict[str, object],
@@ -2899,12 +2931,21 @@ def resolve_search_categories(
         or returned - specific != by_category.keys()
     ):
         return terms
+    # Mixed answers need an explicit child per category, or a group of
+    # categories with exactly one visible interpretation each.
+    if (
+        specific
+        and not all(
+            any(normalize(name) in specific for name in names) for names in by_category.values()
+        )
+        and not _unambiguous_search_categories(
+            by_category, summary.get("interest_domains"), normalize
+        )
+    ):
+        return terms
     replacements: dict[str, str] = {}
     for category, names in by_category.items():
-        # Mixed replies must already include a child of this exact category.
         # Never fill a short answer or invent a term outside the visible view.
-        if specific and not any(normalize(name) in specific for name in names):
-            return terms
         alternative = next((name for name in names if normalize(name) not in returned), None)
         if alternative is None:
             return terms

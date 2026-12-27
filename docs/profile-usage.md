@@ -67,9 +67,12 @@ use the same view, including exclusions and other available profile signals.
 
 Each standalone generator checks its reply against the same request summary.
 A list of categories can use the corresponding specific interests. In a
-mixed list, every term must match the summary and each category must already
-have a named child in the reply before another child can replace it. Literal
-phrases, independent names, exploratory terms and manual queries stay intact.
+mixed list, each term must match the view. Each category can have a named
+child in the reply. Otherwise each needs a unique candidate, with no
+conflicting name or second child in the hierarchy.
+A single category next to unrelated interests needs the same child in
+both views. Literal phrases, independent names, exploratory terms and
+manual queries stay intact.
 The check rejects replacements that match disliked phrases and requires no
 additional profile, model or embedding lookup.
 

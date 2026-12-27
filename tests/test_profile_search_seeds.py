@@ -13,6 +13,7 @@ from openbiliclaw.discovery.strategies.tiktok import TiktokSearchStrategy, Tikto
 from openbiliclaw.discovery.strategies.x import XSearchStrategy
 from openbiliclaw.discovery.strategies.youtube import YoutubeSearchStrategy
 from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.prompts import parse_platform_search_terms
 from openbiliclaw.soul.profile import (
     InterestDomain,
     InterestLayer,
@@ -386,6 +387,75 @@ async def test_search_replaces_the_category_next_to_a_specific_interest(kind: st
 
     assert issued == ["苔藓种植", "鸟类迁徙", "暗房冲洗"]
     assert len(recorder.inputs) == 1
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_several_unambiguous_categories_can_accompany_a_named_interest(kind: str) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag("陶器修补", "手艺"),
+                InterestTag("自然录音", "音乐"),
+                InterestTag("风暴追踪", "气象"),
+            ]
+        )
+    )
+    key = {"tag": "tags", "youtube": "queries"}.get(kind, "keywords")
+    recorder = _SearchRecorder(payload=json.dumps({key: ["音乐", "风暴追踪", "手艺"]}))
+    if kind == "xhs":
+        issued = await generate_xhs_keywords(recorder, profile, count=4)
+    else:
+        await _strategy(kind, recorder, 4).discover(profile)
+        issued = recorder.searches
+
+    assert issued == ["自然录音", "风暴追踪", "陶器修补"]
+    assert len(recorder.inputs) == 1
+
+
+@pytest.mark.parametrize("corroborated", [False, True])
+def test_one_category_next_to_a_different_interest_needs_hierarchy_support(
+    corroborated: bool,
+) -> None:
+    summary: dict[str, object] = {
+        "interests": [
+            {"category": "文物", "name": "漆器修复"},
+            {"category": "手艺", "name": "手工装帧"},
+        ]
+    }
+    if corroborated:
+        summary["interest_domains"] = [{"domain": "文物", "specifics": ["漆器修复"]}]
+    terms = ["文物", "手工装帧"]
+    expected = ["漆器修复", "手工装帧"] if corroborated else terms
+    assert (
+        parse_platform_search_terms({"queries": terms}, key="queries", summary=summary) == expected
+    )
+    assert parse_platform_search_terms({"queries": ["文物"]}, key="queries", summary=summary) == [
+        "文物"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("domain", "extra"),
+    [
+        ("手艺", "苇席编织"),  # The flat view omitted a second child.
+        ("表演", "音乐"),  # A category also appears as an independent name.
+    ],
+)
+def test_mixed_reply_respects_ambiguity_visible_only_in_the_hierarchy(
+    domain: str, extra: str
+) -> None:
+    summary: dict[str, object] = {
+        "interests": [
+            {"category": "音乐", "name": "自然录音"},
+            {"category": "手艺", "name": "陶器修补"},
+            {"category": "气象", "name": "风暴追踪"},
+        ],
+        "interest_domains": [{"domain": domain, "specifics": [extra]}],
+    }
+    terms = ["音乐", "风暴追踪", "手艺"]
+    assert (
+        parse_platform_search_terms({"keywords": terms}, key="keywords", summary=summary) == terms
+    )
 
 
 @pytest.mark.parametrize("kind", ["search", "tag"])

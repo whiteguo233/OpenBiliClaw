@@ -463,7 +463,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
 │  Item key → strategy and expiry checks → top up a thin home feed only         │
 │  Active interests → search, related seeds, exploration, rank and copy         │
-│  Platform queries → compact profile and budget → check names and dislikes     │
+│  Platform queries · compact view → check both interest lists and limits       │
 │  Explore → check names and cached vector collisions before search             │
 │  Vectors · reuse old hits or embed title once → scoring / feed cache          │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
