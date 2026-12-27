@@ -5843,6 +5843,54 @@ async def test_classify_batch_matches_results_by_bvid_when_response_reorders() -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("field", ["expression", "topic_label"])
+async def test_copy_skips_echoed_tone_controls_before_a_valid_answer(
+    tmp_path: Path, batched: bool, field: str
+) -> None:
+    answer = {"expression": "这节课聊信息密度，看看作者怎么删掉套话。", "topic_label": "写作"}
+    echo = "- 信息密度: balanced\n- 情j绪温度: warm\n- 直给程度：direct"
+
+    class _Writer:
+        calls = 0
+
+        async def complete_structured_task(self, **_: Any) -> LLMResponse:
+            self.calls += 1
+            sections = [{**answer, field: echo}, answer]
+            return LLMResponse(
+                content="\n".join(
+                    json.dumps([dict(row, bvid="BVlesson")] if batched else row) for row in sections
+                ),
+                provider="test",
+            )
+
+    writer = _Writer()
+    db = Database(tmp_path / "tone.db")
+    db.initialize()
+    try:
+        item = DiscoveredContent(
+            bvid="BVlesson",
+            title="写作课讲信息密度",
+            topic_group="写作",
+            style_key="hands_on",
+            relevance_score=0.94,
+            source_strategy="search",
+        )
+        engine = RecommendationEngine(llm=writer, database=db)
+        if batched:
+            _seed_pool(db, [item], precomputed=False)
+            assert await engine.precompute_pool_copy(profile=_build_profile(), delight_limit=0) == 1
+            stored = db.get_pool_candidates()[0]
+            result = (stored["pool_expression"], stored["pool_topic_label"])
+        else:
+            result = await engine.generate_expression(item, _build_profile())
+        assert result == (answer["expression"], answer["topic_label"])
+        assert writer.calls == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batched", [False, True])
 async def test_copy_ignores_blank_schema_before_the_answer(tmp_path: Path, batched: bool) -> None:
     class _Echo:
         async def complete_structured_task(
@@ -7624,6 +7672,52 @@ async def test_realtime_batch_persists_history_without_overwriting_pool(tmp_path
         assert history[item.bvid] == f"{item.bvid} 的按需推荐文案。"
         assert cached[item.bvid]["pool_expression"] == item.pool_expression
         assert cached[item.bvid]["pool_topic_label"] == item.pool_topic_label
+
+
+@pytest.mark.asyncio
+async def test_realtime_tone_echo_uses_that_cards_existing_pair_once(tmp_path: Path) -> None:
+    class _Writer:
+        calls = 0
+
+        async def complete_structured_task(self, **_: Any) -> LLMResponse:
+            self.calls += 1
+            rows = [
+                {
+                    "bvid": "BVsky",
+                    "expression": "- 信息密度: balanced\n- 情绪温度：cool",
+                    "topic_label": "生成的主题",
+                },
+                {"bvid": "BVroad", "expression": "路边的花开了。", "topic_label": "沿途花草"},
+            ]
+            return LLMResponse(content=json.dumps({"items": rows}), provider="test")
+
+    db = Database(tmp_path / "live-tone.db")
+    db.initialize()
+    try:
+        _seed_visible(
+            db,
+            "BVsky",
+            title="拍摄星空",
+            topic_group="天文",
+            pool_expression="一起看星空。",
+            pool_topic_label="观星",
+            source="search",
+        )
+        _seed_visible(db, "BVroad", title="路边的花", topic_group="园艺", source="explore")
+        writer = _Writer()
+        engine = RecommendationEngine(llm=writer, database=db)
+        cards = await engine.generate_recommendations(None, _build_profile(), limit=2)
+        assert {card.content.bvid: (card.expression, card.topic_label) for card in cards} == {
+            "BVsky": ("一起看星空。", "观星"),
+            "BVroad": ("路边的花开了。", "沿途花草"),
+        }
+        assert {row["expression"] for row in db.get_recommendations()} == {
+            "一起看星空。",
+            "路边的花开了。",
+        }
+        assert writer.calls == 1
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio

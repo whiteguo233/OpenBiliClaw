@@ -27,7 +27,7 @@ source metadata (including XHS note body / tag names) → candidate storage → 
 negative events → exclude later likes on the same platform and item → examples for discovery and pool classification
 latest explicit preferences → platform and author from the same item → curator ranking
 classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
-batch copy → match IDs → check quotes against original cards → save valid pairs or use existing copy
+batch copy → reject echoed settings → match IDs → check quotes → save valid pairs or use existing copy
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
 eligible tags → interest_matching (mentions + semantic evidence) → discovery hints / live copy
 live copy → one vector lookup per distinct text in the batch → shared or per-card interests
@@ -607,7 +607,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - 经典 CLI 的 `recommend` 独立装配 `PoolCurator`，与 API 一样先应用日期偏好和反馈排序。CLI 的发现与推荐共用日期和兴趣归档设置，启动任一入口都能按本次配置筛选。
 - `recommendation/copy_validation.py` 在本地检查批量文案是否明显串用了另一卡的原文。后台重试仅发送未完成项，原批次仍参与本地校验。实时请求遇到错配复用该卡已有文案或标题。
 - 推荐文案复用紧凑画像层，候选保留完整正文、独有简介和评估时间。跨平台批次逐条传入平台。模型先提炼主题再撰写文案，批量返回的 `items` 和旧数组都核对唯一标识。旧池补分类沿用相同的标识校验，避免站内同号串写。
-- 推荐生成、旧文案回退和 `Database.update_pool_copy` 共用 `llm.json_utils` 的整段回答校验。被误填入文案或标签的模型结果不计入已完成，其他有效行可独立写入。
+- 推荐生成、旧文案回退和 `Database.update_pool_copy` 共用 `recommendation.copy_validation`，复用 `llm.json_utils` 的整段回答检测和 `soul.tone` 的语气取值。回显两项不同语气设置时跳过该字段，保留同批其他可验证文案。
 - 实时推荐每批共用一次画像。兴趣排序相同就提到画像前缀，排序不同则逐条归属。只更新本次推荐历史，最终时效检查仍晚于模型调用。前台坏行优先使用该条已有的完整文案与标签，后台任务保留重试策略。
 - 发现评估、补分类与文案共用 `llm.batch_retry.BatchRetryQueue`。每个工作协程先排完同层重试再处理子批，不引入额外并发。发现和文案保留已成功的行，补分类整批写入。免费模型输入超限或补分类需要拆半时，预算须能覆盖两半。Jev 继续独立管理拆分。
 - 评分与文案按行检查返回值。模型输出混有空值时，数组和逐行 JSON 保留原位置。发现评估和推荐补分类通过 `discovery.eval_payload.parse_batch_evaluation_payload` 读取完整评分行，按编号返回的对象可独立恢复未损坏的条目。生产稀疏评估沿用请求内 ID，旧评估、补分类与文案共用 `discovery.eval_payload.resolve_content_results`，跨平台同号必须有额外标识消歧。

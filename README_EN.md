@@ -463,7 +463,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Item key → strategy and expiry checks → top up a thin home feed only         │
 │  Active interests → search, related seeds, exploration, scoring and copy      │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
-│  Live copy · shared profile → check IDs & source text → expiry → history      │
+│  Live copy · skip echoed settings → check IDs, text and expiry → history      │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │
 │  Search · rotate terms → reuse pages in batch → settle terms → credit axes    │
 │  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │

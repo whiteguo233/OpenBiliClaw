@@ -47,13 +47,15 @@ from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
     extract_llm_json_object,
-    is_serialized_llm_payload,
     model_text,
     validated_text_field,
 )
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.recommendation.copy_validation import mismatched_copy_indices
+from openbiliclaw.recommendation.copy_validation import (
+    is_model_copy_artifact,
+    mismatched_copy_indices,
+)
 from openbiliclaw.recommendation.exclusion import (
     partition_disliked_items,
     recommendation_row_matches,
@@ -377,7 +379,7 @@ def _expression_content_summary(
 def _copy_text(value: object) -> str:
     """Keep displayable text while excluding nested or stringified model answers."""
     text = model_text(value)
-    return "" if is_serialized_llm_payload(text) else text
+    return "" if is_model_copy_artifact(text) else text
 
 
 def _has_copy_fields(result: dict[str, Any]) -> bool:

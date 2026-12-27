@@ -194,7 +194,7 @@
 | 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
 | 发现策略透传 | 已实现 | 仅为待展示行附带 `source_strategy`，供首页和只读预览复核同一准入规则。 |
 | 重启时的分数复核 | 已实现 | 只在分数落入两道门槛之间时按完整内容键查来源，跨平台同号记录各自适用所属策略的门槛。[边界与耗时](../testing/2026-12-28-recommendation-quality.md#重启时按需查策略) |
-| 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答时跳过该次写入，保留原配对。 |
+| 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答或多项内部语气设置时跳过本次写入，保留原配对。 |
 | 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
 | 相对惊喜与精确占位 | ✅ | `get_ranked_delight_candidates()` 先过滤后取前 10%，与普通推荐、库存和整理共享具体身份；支持单条冷启动、同分、已读后补位和旧快照回填。 |
@@ -276,7 +276,7 @@ fresh servable pool predicate，并可按 embedding fingerprint、正维度和 s
 
 `Database.query_negative_exemplar_events(*, limit: int)` 返回用于评分的 `title`、`satisfaction_reason` 与 `created_at`。先排除失活账号的事件。仅在平台已知且内容编号非空时，后来的有效 `feedback_type=like` 才撤下同一内容的旧负例。同秒时按事件 ID 先后判断。评论、已撤销的点赞和其它平台的同号内容不影响选择。`query_events()` 和事件原文保持不变。
 
-`Database.update_pool_copy(bvid, *, expression, topic_label)` 在执行更新前对两项分别调用 `llm.json_utils.is_serialized_llm_payload`。任一项被识别为完整模型结果时记录错误并返回，接口与表结构不变。
+`Database.update_pool_copy(bvid, *, expression, topic_label)` 在更新前对两项分别调用 `recommendation.copy_validation.is_model_copy_artifact`。任一项含整段模型结果或回显多项语气设置时，记录错误并保留原配对。接口与表结构不变。
 
 `update_recommendation_feedback(..., event_id=...)` 在一个 SQLite 写事务中核对事件、推荐记录和共享缓存。按事件 ID 判断顺序，使用原始事件时间。新版事件使用推荐命名空间，旧版缺失该字段时校验 BVID 或导演批次标记。跳过无效 JSON 和无关事件。不传事件 ID 的直接写入沿用原有行为。
 

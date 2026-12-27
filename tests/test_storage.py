@@ -7011,6 +7011,27 @@ def test_serve_feedback_window_counts_only_preference_signals(tmp_path: Path) ->
         db.close()
 
 
+@pytest.mark.parametrize("field", ["expression", "topic_label"])
+def test_pool_copy_preserves_valid_text_when_the_writer_echoes_tone_settings(
+    tmp_path: Path, field: str
+) -> None:
+    db = Database(tmp_path / "copy-tone.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVtones", title="表达训练", source="search")
+        good = {"expression": "原片只提到信息密度: dense，看看示范。", "topic_label": "表达"}
+        db.update_pool_copy("BVtones", **good)
+        echo = "梗感强度：low。情绪温度: WARM。"
+        db.update_pool_copy("BVtones", **{**good, field: echo})
+        row = db.get_pool_candidates()[0]
+        assert (row["pool_expression"], row["pool_topic_label"]) == (
+            good["expression"],
+            good["topic_label"],
+        )
+    finally:
+        db.close()
+
+
 def test_regular_and_surprise_reads_skip_retired_inventory(tmp_path: Path) -> None:
     """The active window costs about the same after adding a large archive."""
     db = Database(tmp_path / "pool-window.db")

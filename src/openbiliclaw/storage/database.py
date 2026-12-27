@@ -5,7 +5,7 @@ content cache, and recommendation history.
 """
 
 # [INPUT]: SQLite 数据库、规范化事件与推荐/来源持久化请求
-# [OUTPUT]: 事件读写与迁移、推荐文案与标签写入校验、惊喜与普通库存共享精确 Top-K 占位
+# [OUTPUT]: 事件读写与迁移、拒绝模型整段回答和语气设置回显、惊喜与普通库存共享精确 Top-K 占位
 # [POS]: 所有 durable 事件字段的最终存储边界，负责兼容迁移而不推断未知来源
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -70,9 +70,9 @@ from openbiliclaw.discovery.temporal import (
     parse_temporal_evaluation,
     schedule_temporal_evaluation,
 )
-from openbiliclaw.llm.json_utils import is_serialized_llm_payload
 from openbiliclaw.local_day import local_day_window
 from openbiliclaw.published_time import normalize_published_time
+from openbiliclaw.recommendation.copy_validation import is_model_copy_artifact
 from openbiliclaw.saved_sync.identity import (
     canonical_source_platform,
     content_storage_key,
@@ -12808,11 +12808,9 @@ class Database:
         topic_label: str,
     ) -> None:
         """Persist precomputed popup copy for one pooled candidate."""
-        if is_serialized_llm_payload(expression) or is_serialized_llm_payload(topic_label):
-            # Sink defense only — the upstream validators are what actually
-            # keep repr'd payloads out. This exists so a future parsing
-            # regression cannot silently reach users as card copy again.
-            logger.error("Refusing to persist serialized LLM payload as pool copy for %s", bvid)
+        if is_model_copy_artifact(expression) or is_model_copy_artifact(topic_label):
+            # Preserve both fields if an alternate writer bypasses generation checks.
+            logger.error("Refusing to persist a model artifact as pool copy for %s", bvid)
             return
         self._execute_write(
             """
