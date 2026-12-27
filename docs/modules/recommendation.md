@@ -142,6 +142,7 @@ HTTPS URL。
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
 | MMR 多样化 | ✅ | `_select_diversified_batch` 用语义冗余惩罚分散相似内容。按相关性权重换算分值。无法比较的卡片按本轮已知惩罚的中位数处理，避免向量缺失反而抢占前排。[遮挡回放](../testing/2026-12-28-recommendation-quality.md#向量覆盖与前排相关性) |
 | 主题交错 | ✅ | 保留已选首条，优先用不同主题隔开重复内容。同一主题内保持原有顺序。[组合检查](../testing/2026-12-28-recommendation-quality.md#主题交错) |
+| 归档兴趣过滤 | ✅ | 实时文案、封面和弹幕等可选兴趣匹配按画像的归档开关取标签。 |
 | v0.3.45 MMR embedding 提前 warm | ✅ | `warm_mmr_embeddings` 在 discovery 入池 + `classify_pool_backlog` 落库后立即并行 warm L2 SQLite embedding cache（cache key 文本由 `_mmr_embedding_text` 静态方法做 single source of truth），serve() 用 `asyncio.gather` 并行兜底,新增 `MMR embedding fetch: coverage=N/M elapsed=Xms` 埋点。换一批 P50 双峰（0.7s / 6-10s）收敛到稳定 <1s。v0.3.124+（lever 4）：冷启动伴侣 `prewarm_pool_mmr_embeddings()` 返回 `-1`＝没东西可暖(无 embedding service / 空池，良性)、`0`＝有候选但全嵌入失败(后端不可达)、`>0`＝已暖,供启动包装器区分良性冷启动与真故障 |
 | 换批默认硬去重 + 批次事件 | ✅ | 桌面 Web、移动 Web 与扩展 side panel 调用 `POST /api/recommendations/reshuffle` 时都会携带当前卡片 ID；桌面平台 Tab 还会排除该平台本会话已加载卡片。API/引擎把 `excluded_bvids` 贯穿到最终过滤，并把候选读取窗口扩大为基础窗口加排除数，避免旧卡因平台保底或 top-40 截断回流。成功换批只写一条 satisfaction-neutral、强度 `0.1` 的 `reshuffle` 批次事件，不再把整屏逐条伪装成 `dismiss`；误导性的“换一批时忽略当前”开关已移除。空响应或失败仍保留当前列表；CLI 是无持久卡片状态的单次输出，不适用列表保留语义。 |
 | issue #98 CPU 排序脱离事件循环 | ✅ | `_select_diversified_batch_async()` 与 `_build_supergroup_canonical_map_async()` 通过 `asyncio.to_thread()` 执行 MMR/多样性选择和 supergroup 两两 union-find；同步纯函数仍是唯一算法实现，异步包装保持完全相同的确定性输出。MMR 日志拆分 `selector_worker_ms` 与 `event_loop_resume_delay_ms`，不再把 worker 已完成后主协程迟迟未恢复的停顿误算成算法 CPU 时间。线程主要用于保持 asyncio 响应，不承诺绕过 Python GIL 提升吞吐。 |
@@ -192,6 +193,8 @@ cover bonus 仍由前者单独控制。
 `RecommendationEngine(..., batch_platform_cap=0)` 接受每十张卡片的同平台软上限，配置入口为 [scheduler.batch_platform_cap](config.md#推荐批次的平台分散待发布)。零值和单平台候选沿用旧选择器。此选项仅影响经典推荐的新批次，Director、历史展示、反馈键、`serve` / `reshuffle` / `append` 的参数与返回结构均保持原样。
 
 ### 推荐文案与补分类
+
+`generate_expression()` 和 `serve(expression_mode="realtime")` 用 `ranked_content_interests()` 选取候选兴趣。开启归档过滤后，旧领域与子兴趣均不进入匹配。原始画像和历史记录保持不变。
 
 生成文案时，`_profile_blocks()` 在计算各层缓存键之前调用 `omit_empty_content_profile_fields()`。从空字段变为已填写时，对应层会重新生成。补分类保留原有画像格式。
 

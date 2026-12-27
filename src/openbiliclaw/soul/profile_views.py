@@ -39,13 +39,13 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from openbiliclaw.soul.profile import InterestDomain, OnionProfile, SoulProfile
+    from openbiliclaw.soul.profile import InterestDomain, InterestTag, OnionProfile, SoulProfile
 
 # Profile-summary truncation caps. Lists are weight-sorted before
 # truncation so the strongest interests survive the cut, not whichever
@@ -596,6 +596,21 @@ def topic_lifecycle_serialization_enabled() -> bool:
 
 def _is_archived_state(value: object) -> bool:
     return str(value or "").strip().lower() == "archived"
+
+
+def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
+    """Rank eligible interest tags for content matching before applying any cap."""
+    from openbiliclaw.soul.profile import OnionProfile
+
+    exclude_archived = topic_lifecycle_serialization_enabled()
+    if exclude_archived and isinstance(profile, OnionProfile):
+        # Flattening first would discard the parent state of each specific.
+        active = [d for d in profile.interest.likes if not _is_archived_state(d.state)]
+        profile = replace(profile, interest=replace(profile.interest, likes=active))
+    interests = profile.preferences.interests
+    if exclude_archived:
+        interests = [tag for tag in interests if not _is_archived_state(tag.state)]
+    return sorted(interests, key=lambda tag: _coerce_profile_float(tag.weight), reverse=True)
 
 
 def _likes_by_weight(

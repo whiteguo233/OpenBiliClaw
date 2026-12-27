@@ -55,7 +55,10 @@ from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
-from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
+from openbiliclaw.soul.profile_views import (
+    omit_empty_content_profile_fields,
+    ranked_content_interests,
+)
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
 from openbiliclaw.sources.platforms import (
     CANONICAL_SOURCE_FAMILIES,
@@ -72,7 +75,7 @@ if TYPE_CHECKING:
     from openbiliclaw.runtime.serve_outbox import ServeOutbox
     from openbiliclaw.runtime.serve_snapshot import ServeSnapshotStore
     from openbiliclaw.runtime.task_registry import BackgroundTaskRegistry
-    from openbiliclaw.soul.profile import InterestTag, SoulProfile
+    from openbiliclaw.soul.profile import SoulProfile
     from openbiliclaw.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -288,11 +291,6 @@ class ExpressionCopyTransientError(Exception):
     kind: str
     completed: int = 0
     retry_after: float = 0.0
-
-
-def _interests_by_weight(profile: SoulProfile) -> list[InterestTag]:
-    """Interest tags sorted by weight (desc) so truncation keeps the strongest."""
-    return sorted(profile.preferences.interests, key=lambda tag: tag.weight, reverse=True)
 
 
 def _profile_style_summary(profile: SoulProfile) -> dict[str, object]:
@@ -1552,7 +1550,7 @@ class RecommendationEngine:
         # wider pool improves coverage without growing prompt size.
         all_interests = [
             {"name": item.name, "category": item.category, "weight": item.weight}
-            for item in _interests_by_weight(profile)[:256]
+            for item in ranked_content_interests(profile)[:256]
         ]
         if top_k <= 0 or not all_interests:
             return []
@@ -2673,7 +2671,7 @@ class RecommendationEngine:
 
         anchors: list[str] = []
         seen: set[str] = set()
-        for interest in _interests_by_weight(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
+        for interest in ranked_content_interests(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
             name = str(getattr(interest, "name", "") or "").strip()
             if name and name not in seen:
                 seen.add(name)
@@ -3893,7 +3891,7 @@ class RecommendationEngine:
             return []
         anchors: list[str] = []
         seen: set[str] = set()
-        for interest in _interests_by_weight(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
+        for interest in ranked_content_interests(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
             name = str(getattr(interest, "name", "") or "").strip()
             if name and name not in seen:
                 seen.add(name)

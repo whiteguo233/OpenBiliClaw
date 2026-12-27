@@ -39,6 +39,13 @@ and unknown fields, rejects unknown schemas, and never fetches or invents profil
 
 ## Consumer surfaces
 
+`ranked_content_interests(profile)` provides weighted tags for discovery
+prefiltering, long-tail evaluation hints, live recommendation copy and optional
+cover and danmaku matching. With `soul.topic_lifecycle_serialization="on"`,
+it filters archived domains before flattening and excludes archived flat tags
+before ranking. Child interests inherit the parent exclusion. The default
+`"off"` keeps the previous order. Callers apply their existing size limits.
+
 Dialogue insight extraction and posture gates apply `structured_core_memory`
 to the effective core-memory summary. The gate keeps all digest rows in order, one
 per line, and requires one complete decision. The last five valid observations retain

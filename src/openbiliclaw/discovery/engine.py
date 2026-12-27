@@ -99,6 +99,7 @@ from openbiliclaw.soul.profile_views import (
     PROFILE_CONTEXT_VERSION,
     build_profile_catalog,
     omit_empty_content_profile_fields,
+    ranked_content_interests,
 )
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
@@ -240,14 +241,6 @@ def _coerce_recall_weight(value: object) -> float:
     return 0.0
 
 
-def _profile_interests_by_weight(profile: SoulProfile) -> list[object]:
-    preferences = getattr(profile, "preferences", None)
-    raw_interests = getattr(preferences, "interests", []) if preferences is not None else []
-    if not isinstance(raw_interests, list):
-        return []
-    return sorted(raw_interests, key=_profile_interest_weight, reverse=True)
-
-
 def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]]:
     """Tail interests only: ranks beyond the compact block's top-48.
 
@@ -256,7 +249,7 @@ def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]
     young profile (<= 48 interests) this list is empty and recall costs zero.
     """
     interests: list[dict[str, object]] = []
-    tail = _profile_interests_by_weight(profile)[_CONTENT_PROMPT_INTEREST_CAP:_EVAL_RECALL_POOL_CAP]
+    tail = ranked_content_interests(profile)[_CONTENT_PROMPT_INTEREST_CAP:_EVAL_RECALL_POOL_CAP]
     for interest in tail:
         name = str(getattr(interest, "name", "") or "").strip()
         if not name:
@@ -1352,7 +1345,9 @@ class ContentDiscoveryEngine:
     def _embedding_prefilter_content_text(content: DiscoveredContent) -> str:
         return content.embedding_text()
 
-    def _embedding_prefilter_interest_labels(self, profile: SoulProfile) -> list[str]:
+    def _embedding_prefilter_interest_labels(
+        self, profile: SoulProfile, required: list[str]
+    ) -> list[str]:
         labels: list[str] = []
         seen: set[str] = set()
 
@@ -1363,20 +1358,10 @@ class ContentDiscoveryEngine:
             labels.append(label)
             seen.add(label)
 
-        ranked_interests = sorted(
-            profile.preferences.interests,
-            key=_profile_interest_weight,
-            reverse=True,
-        )
-        # Enforce must see every interest that the downstream long-tail recall
-        # can surface. Restricting this to the compact prompt's visible block
-        # would reject candidates matching ranks 49..256 before recall ran.
-        for interest in ranked_interests[:_EVAL_RECALL_POOL_CAP]:
-            append_label(interest.name)
+        for name in required:
+            append_label(name)
 
-        compact_profile = compact_evaluation_profile_summary(
-            self._evaluation_profile_summary(profile)
-        )
+        compact_profile = self._evaluation_profile_summary(profile)
         raw_domains = compact_profile.get("interest_domains")
         if isinstance(raw_domains, list):
             for domain in raw_domains[:_CONTENT_PROMPT_DOMAIN_CAP]:
@@ -1520,10 +1505,6 @@ class ContentDiscoveryEngine:
         if embedding_service is None:
             return record_batch_failure("embedding_service_missing")
 
-        preferences = getattr(profile, "preferences", None)
-        interests = getattr(preferences, "interests", None)
-        if not interests:
-            return record_batch_failure(PREFILTER_NO_INTERESTS_STATUS)
         if not any(
             classify_prefilter_context(source_context, content.source_strategy) != "explore"
             for content in contents
@@ -1531,7 +1512,13 @@ class ContentDiscoveryEngine:
             return record_batch_failure(PREFILTER_EXPLORE_EXEMPT_STATUS)
 
         try:
-            labels = self._embedding_prefilter_interest_labels(profile)
+            # Include the full eligible recall pool, even tags below the
+            # prompt's top 48. Archived domains must not re-enter via children.
+            interests = ranked_content_interests(profile)[:_EVAL_RECALL_POOL_CAP]
+            if not interests:
+                return record_batch_failure(PREFILTER_NO_INTERESTS_STATUS)
+            required = [tag.name.strip() for tag in interests if tag.name.strip()]
+            labels = self._embedding_prefilter_interest_labels(profile, required)
         except Exception:
             logger.warning(
                 "embedding prefilter: interest labels unavailable; failing open", exc_info=True
@@ -1542,16 +1529,7 @@ class ContentDiscoveryEngine:
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
-        ranked_required_interests = sorted(
-            interests,
-            key=_profile_interest_weight,
-            reverse=True,
-        )
-        required_labels = {
-            str(getattr(interest, "name", "") or "").strip()
-            for interest in ranked_required_interests[:_EVAL_RECALL_POOL_CAP]
-            if str(getattr(interest, "name", "") or "").strip()
-        }
+        required_labels = set(required)
 
         def valid_vector(
             raw_vector: object,

@@ -7025,6 +7025,33 @@ async def test_realtime_cards_share_profile_keep_full_evidence_and_match_reverse
 
 
 @pytest.mark.asyncio
+async def test_realtime_interest_matching_respects_the_profile_archive_toggle() -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _build_profile()
+    profile.preferences.interests.insert(
+        0, InterestTag(name="旧综艺", category="综艺", weight=1.0, state="archived")
+    )
+    llm = _DummyLLM()
+    engine = RecommendationEngine(llm=llm, database=_LegacyCompatDB([]))
+    item = DiscoveredContent(bvid="BV1", title="雪山之巅")
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        for hide_archived in (False, True, False):
+            set_topic_lifecycle_serialization(hide_archived)
+            await engine.generate_expression(item, profile)
+            prompt = str(llm.calls[-1]["user_input"])
+            assert ("旧综艺" not in prompt) == hide_archived
+            assert "纪录片" in prompt
+        assert profile.preferences.interests[0].state == "archived"
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_realtime_batch_keeps_semantic_interest_order_per_card() -> None:
     embedded: list[str] = []
 

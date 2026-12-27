@@ -1050,6 +1050,51 @@ async def test_related_interests_returns_empty_when_embedding_fails() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prefilter", ["off", "shadow", "enforce"])
+async def test_archived_domain_and_children_stay_out_of_evaluation_recall(
+    prefilter: str,
+) -> None:
+    from openbiliclaw.soul.profile import InterestDomain, InterestSpecific, OnionProfile
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = OnionProfile()
+    profile.interest.likes = [
+        *(InterestDomain(domain=f"日常{n}", weight=0.9) for n in range(48)),
+        InterestDomain(
+            domain="旧综艺",
+            weight=0.8,
+            state="archived",
+            specifics=[InterestSpecific(name="旧节目", weight=0.75)],
+        ),
+        InterestDomain(domain="民俗乐器", weight=0.65),
+    ]
+    vectors = {tag.name: _MATCH_VEC for tag in profile.preferences.interests}
+    vectors["二胡手工制作"] = _MATCH_VEC
+    embeddings = _CountingEmbeddingService(vectors)
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode=prefilter
+    )
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await engine.evaluate_content_batch(
+            [DiscoveredContent(bvid="BVmusic", title="二胡手工制作", source_strategy="search")],
+            profile,
+        )
+        assert len(llm.user_inputs) == 1
+        assert _batch_prompt_items(llm.user_inputs[0])[0]["related_interests"] == ["民俗乐器"]
+        for label in ("旧综艺", "旧节目"):
+            assert label not in llm.user_inputs[0]
+            assert label not in embeddings.calls
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_evaluate_batch_adds_related_interests_without_changing_profile_prefix() -> None:
     profile = _profile_with_tail_interest()
     content = DiscoveredContent(
