@@ -146,6 +146,11 @@ view can yield to an equal-weight record within that period. Evidence is
 tracked by input position, including separate occurrences of one object.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
+Analysis rules v2 distinguish feedback direction and retractions and
+exclude controls without content. The receipt is independent of the
+profile schema. Only a completed full build advances the global version.
+An older profile stays usable until the user chooses to rebuild it.
+
 The free portrait route skips the request when all three sources are empty
 after filtering. It keeps the same tentative snapshot and evidence links.
 A user statement or confirmation alone still goes to the model. A request

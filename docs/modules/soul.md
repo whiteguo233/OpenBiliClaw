@@ -238,6 +238,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 画像证据与衰减一致性（2026-09-16） | ✅ | 增量画像只把本轮 `last_seen` 变化的兴趣计为新生命周期证据，保留项不再虚增 `evidence_count` 或复活；偏好权重用持久化 `last_decay_at` 增量衰减，同一快照重复处理与按日分批处理结果一致。 |
 | SoulEngine.get_effective_disliked_topics() | ✅ | base（raw soul.interest.dislikes ∪ raw preference.disliked_topics）再套覆盖层 remove/add（remove 最后生效），供推荐 / delight 最终过滤，用户移除项不被 raw 反向打穿；`get_profile()` 会在 Soul 重建前把该快照覆盖进有效画像 |
 | SoulEngine.apply_user_edit() | ✅ | 折叠一次确定性编辑：存覆盖层 → 同步正向/避雷两套 speculator → 记 `source=manual` cognition → 重渲染有效画像镜像并通知两端 → 新增 dislike 按编辑前后差集把 `purge_pool_for_new_dislikes` 清池**调度为 `asyncio` 后台 detached 任务**（embedding 召回 + LLM 分类耗时数十秒，绝不能阻塞编辑响应，否则前端看着像「加了没保存」；`_schedule_dislike_purge` 派发，`wait_for_pending_edits()` 供测试 / 优雅关闭等待） |
+| 画像分析规则 v2 | ✅ | 区分明确互动、撤销与界面操作。完整构建成功记录 v2，限来源重算单独记录，旧画像可继续使用。 |
 | AwarenessAnalyzer | ✅ | 近期事件 → `AwarenessNote` 列表，支持同日去重；解析 LLM 响应时复用 `llm.json_utils.extract_llm_json_list()`，兼容 `results/items/notes/data/observations/recent_observations/latest/latest_observations` 等 object-wrapped array、reasoning 模型 bare singular-note dict、wrapper-key 下单 note、fenced JSON、JSONL 和 MiMo malformed `{ [ ... ] }`；prompt 按画像 → 偏好 → 近期事件排序以保留缓存前缀，并把近期 `dislike` / `thumbs_down` / negative 事件视为“最近开始避开 X”的保守观察信号 |
 | 事件时间溯源（event_provenance） | ✅ | `soul/event_provenance.py` 在 cognition prompt 边界统一投影事件：`created_at` 是写入时刻，一律不进入 prompt；只把可验证的动作时刻投影为 `metadata.timestamp`（UTC ISO，兼容 epoch 秒、毫秒及数字字符串）；无效或未来值可回退到其他动作时间字段，没有可用动作时间则标记 `time_quality="ingest"`（时间未知）。内容发布时间不作为动作时间（issue #368）。`metadata.snapshot` / `import_source` 标记的存量关注合并成一行「账号导入存量：关注了 N 位创作者（时间区间）」，创作者名单保留在 `metadata.creators` 供创作者偏好使用；组内只有 1 条时仍按真实行为处理。`build_preference_analysis_prompt` / `build_awareness_prompt` / `build_awareness_with_confusions_prompt` 三条路径共用该投影，输入行不被原地修改 |
 | InsightAnalyzer | ✅ | 觉察 + 偏好 + 画像 → `InsightHypothesis` 列表，支持假设合并；解析 LLM 响应时复用共享 JSON helper，兼容对象封装、示例后的最终数组、JSONL 和 MiMo 的无名数组。新假设的文字依据按顺序去重，排除纯日期、无更新提示、MBTI 标签和没有原始观察支持的假设原文。跳过只含缺少数据提示的笔记。空结果要求外层完整，区分明确空数组与整批损坏，避免误推进处理进度。 |
@@ -755,6 +756,8 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 综合完成后，CLI 在现有数据目录运行锁内备份并发布两层和有效画像镜像。`profile_analysis_rules.json` 独立于画像结构版本，记录引导初始化或全范围本地重算所用
 的分析算法，有限来源重算仅记范围回执。元数据参与本地重算的恢复边界；正常增量同步、
 账本与用户修正不依赖该文件。CLI 查看与预检可提示旧规则，但默认不执行重算。
+
+`analysis_rules_notice(data_dir, *, include_current)` 解释规则 v2 的行为筛选和反馈方向。旧版忽略标记只作用于原版本。`updated_analysis_rules(existing, *, mode, events, source="")` 对指定来源仅返回更新了 `last_scoped_rebuild` 的记录。完整重建后才发布新的全局版本，遇到高于本应用的版本仍拒绝降级。
 
 #### 偏好层合并规则
 

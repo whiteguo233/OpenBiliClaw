@@ -71,6 +71,8 @@ openbiliclaw rebuild-profile --source instagram --limit 5000 --apply
 只记录忽略状态，不修改画像规则版本。较新应用写入的规则版本不能用旧应用执行重算。限来源重算只记
 范围回执，不把其它来源标记为已重算；`--no-analyze` 不改变规则版本。
 
+当前分析规则为 v2。`openbiliclaw profile` 会向 v1 用户解释点踩、撤销与界面操作的筛选变化。旧版忽略标记不影响新提示。执行 `openbiliclaw rebuild-profile --skip-upgrade` 后，`profile` 隐藏本版提醒，显式预检仍显示版本。
+
 会在 `memory/profile_rebuild_backups/before-*/` 保留旧文件。普通写入错误或 Ctrl-C
 会自动回滚；进程被强制结束时，下次启动后端会在打开实时运行组件前按恢复记录校验并回滚。
 如发现第三方新改动或备份缺损，暂停恢复而不是覆盖改动，请核对指定备份的
@@ -176,6 +178,7 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 | `keyword-inspiration-dry-run` | 真实调用当前 LLM + inspiration 搜索 provider 链，预览关键词生成中间链路，不写关键词池；支持 `--persist-axes` | ✅ |
 | `keyword-inspiration-preview` | `keyword-inspiration-dry-run` 的等价别名；支持 `--persist-axes` | ✅ |
 | `keyword-inspiration-report` | 输出 inspiration / merged 关键词 cohort 对比和 replace 启用门禁判定 | ✅ |
+| `rebuild-profile` | 预检或按范围重算本地画像。v2 提示说明行为筛选规则，`--skip-upgrade` 只忽略当前版本提醒。 | ✅ |
 | `profile-consolidate` | LLM 整理合并画像里重复的喜欢 / 讨厌主题；也支持一级分类词表迁移（默认 dry-run；`--apply` 写入；`--revert <run_id>` 回滚） | ✅ |
 | `profile-repair-provenance` | ✅ | 一次性修复被错误来源污染的画像数据：① 删除 insight `evidence` 里把 MBTI 类型当证据的条目，删空则作废该假设（confidence ≤0.2、`invalidated_reason`）；② 校验觉察笔记的「同一天 / 快速切换」断言——用事件真实交互时间（`view_at`/`fav_time`/`mtime`/`interaction_time`…）重算，跨度 >36h 的**证实为假**才隔离到 `quarantined_notes`，无法验证的保留并计数；③ 把对话来源、且名字是复合运维短语（「系统配置与测试」）的兴趣移到 `archived_interests`、避雷移到 `archived_disliked_topics`，单个运维词（「软件测试」）只列为待人工确认。默认 dry-run，`--apply` 前先把三层文件备份到 `data/memory/provenance_repair_runs/<ts>/`；写入前需停掉后端 |
 | `discover` | 手动触发发现 | ✅ |
