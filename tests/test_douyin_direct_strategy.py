@@ -140,6 +140,38 @@ async def test_strategy_uses_profile_interests_as_fallback_keywords() -> None:
 
 
 @pytest.mark.asyncio
+async def test_douyin_seeds_skip_hidden_interests_without_reordering_the_rest() -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _profile()
+    for tag in profile.preferences.interests:
+        tag.state = "archived"
+    llm = _FakeKeywordLLM('{"keywords":[]}')
+    client = _RecordingSearchClient()
+    strategy = DouyinDirectStrategy(
+        client=client, sources=("search",), llm_service=llm, keywords_per_run=2
+    )
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await strategy.discover(profile)
+        assert llm.calls == []
+        assert client.keywords == []
+        profile.preferences.interests.extend(
+            InterestTag(name=name, category="艺术", weight=weight)
+            for name, weight in [("书法", 0.4), ("绘画", 0.8)]
+        )
+        await strategy.discover(profile)
+        assert len(llm.calls) == 1
+        assert client.keywords == ["书法", "绘画"]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_strategy_uses_client_search_source_strategy() -> None:
     class PluginSearchClient(_FakeDouyinClient):
         search_source_strategy = "dy-plugin-search"

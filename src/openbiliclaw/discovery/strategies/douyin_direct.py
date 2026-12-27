@@ -19,6 +19,7 @@ from openbiliclaw.discovery.engine import (
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import eligible_content_interests
 from openbiliclaw.sources.douyin_direct import normalize_aweme_item
 from openbiliclaw.sources.douyin_plugin_search import DouyinBudgetExhausted
 
@@ -333,6 +334,11 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         seeds = self._dedupe_cap([str(k).strip() for k in self.seed_keywords])
         if seeds:
             return seeds
+        if self.keywords_per_run <= 0:
+            return []
+        fallback = self._dedupe_cap([i.name.strip() for i in eligible_content_interests(profile)])
+        if not fallback:
+            return []
         # LLM keyword generation, aligned with B站 / 小红书 / X: feed the same
         # build_profile_summary dict and rewrite into Douyin-native search terms.
         llm_keywords = await self._generate_keywords_llm(profile)
@@ -341,7 +347,7 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         # Fallback (no llm_service wired / call failed / empty): raw interest
         # names — the original deterministic behavior, so Douyin keeps
         # discovering even when no LLM is injected.
-        return self._dedupe_cap([str(i.name).strip() for i in profile.preferences.interests])
+        return fallback
 
     def _dedupe_cap(self, candidates: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -356,7 +362,7 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         return deduped
 
     async def _generate_keywords_llm(self, profile: SoulProfile) -> list[str]:
-        if self.llm_service is None or not profile.preferences.interests:
+        if self.llm_service is None:
             return []
         try:
             complete_structured = self.llm_service.complete_structured_task

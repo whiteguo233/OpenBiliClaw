@@ -50,8 +50,12 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
-from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    build_query_generation_profile_summary,
+    eligible_content_interests,
+    has_query_generation_context,
+)
 from openbiliclaw.sources.tiktok import (
     normalize_tiktok_handle,
     normalize_tiktok_tag,
@@ -182,10 +186,12 @@ class TiktokTagStrategy(DiscoveryStrategy):
         queries: list[str] | None = None,
         keyword_ids: dict[str, int] | None = None,
     ) -> list[DiscoveredContent]:
-        baseline = [tag for tag in (normalize_tiktok_tag(t) for t in self.tags) if tag]
+        baseline = self._dedupe_tags([normalize_tiktok_tag(tag) for tag in self.tags])
         if queries is None:
-            resolved_tags = await self._generate_tags(profile)
             # Configured baseline tags are sticky and lead the LLM path.
+            resolved_tags = (
+                await self._generate_tags(profile) if len(baseline) < self.tags_per_run else []
+            )
             tags = self._dedupe_tags([*baseline, *resolved_tags])[: max(1, self.tags_per_run)]
         else:
             # Unified keyword planner injection: the planner emits search
@@ -264,6 +270,8 @@ class TiktokTagStrategy(DiscoveryStrategy):
 
     async def _generate_tags(self, profile: SoulProfile) -> list[str]:
         profile_summary = build_query_generation_profile_summary(profile)
+        if not has_query_generation_context(profile_summary):
+            return []
         user_input = json.dumps(
             {"profile": profile_summary, "max_tags": self.tags_per_run},
             ensure_ascii=False,
@@ -290,11 +298,12 @@ class TiktokTagStrategy(DiscoveryStrategy):
             logger.warning("tiktok_tag: tag generation failed, falling back to interests: %s", exc)
 
         # Fallback: compact interest names into hashtag candidates.
-        return [
+        fallback = [
             tag
-            for interest in profile.preferences.interests
+            for interest in eligible_content_interests(profile)
             if (tag := tag_from_query(interest.name))
-        ][: self.tags_per_run]
+        ]
+        return self._dedupe_tags(fallback)[: self.tags_per_run]
 
 
 # ---------------------------------------------------------------------------
@@ -584,7 +593,11 @@ class TiktokSearchStrategy(DiscoveryStrategy):
         return deduped
 
     async def _generate_keywords(self, profile: SoulProfile) -> list[str]:
+        if self.keywords_per_run <= 0:
+            return []
         profile_summary = build_query_generation_profile_summary(profile)
+        if not has_query_generation_context(profile_summary):
+            return []
         user_input = json.dumps(
             {"profile": profile_summary, "max_keywords": self.keywords_per_run},
             ensure_ascii=False,
@@ -612,6 +625,5 @@ class TiktokSearchStrategy(DiscoveryStrategy):
                 "tiktok_search: keyword generation failed, falling back to interests: %s", exc
             )
 
-        return [interest.name for interest in profile.preferences.interests][
-            : self.keywords_per_run
-        ]
+        fallback = [interest.name for interest in eligible_content_interests(profile)]
+        return self._dedupe_keywords(fallback)[: self.keywords_per_run]

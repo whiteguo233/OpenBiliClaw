@@ -602,8 +602,8 @@ def _is_archived_state(value: object) -> bool:
     return str(value or "").strip().lower() == "archived"
 
 
-def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
-    """Rank eligible interest tags for content matching before applying any cap."""
+def eligible_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
+    """Select eligible tags before limiting while preserving the profile's original order."""
     from openbiliclaw.soul.profile import OnionProfile
 
     exclude_archived = topic_lifecycle_serialization_enabled()
@@ -613,8 +613,17 @@ def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[Intere
         profile = replace(profile, interest=replace(profile.interest, likes=active))
     interests = profile.preferences.interests
     if exclude_archived:
-        interests = [tag for tag in interests if not _is_archived_state(tag.state)]
-    return sorted(interests, key=lambda tag: _coerce_profile_float(tag.weight), reverse=True)
+        return [tag for tag in interests if not _is_archived_state(tag.state)]
+    return list(interests)
+
+
+def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
+    """Rank eligible interest tags for content matching before applying any cap."""
+    return sorted(
+        eligible_content_interests(profile),
+        key=lambda tag: _coerce_profile_float(tag.weight),
+        reverse=True,
+    )
 
 
 def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
@@ -2127,6 +2136,25 @@ def _compact_query_str_list(value: object, cap: int) -> list[str]:
     if not isinstance(value, list):
         return []
     return [text for text in (str(item).strip() for item in value[:cap]) if text]
+
+
+def has_query_generation_context(summary: Mapping[str, object]) -> bool:
+    """Check for a search direction beyond style defaults and exclusions."""
+    return any(
+        summary.get(key)
+        for key in (
+            "interests",
+            "interest_domains",
+            "speculative_interests",
+            "core_traits",
+            "deep_needs",
+            "cognitive_style",
+            "motivational_drivers",
+            "values",
+            "current_phase",
+            "life_stage",
+        )
+    )
 
 
 def build_query_generation_profile_summary(

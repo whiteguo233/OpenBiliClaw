@@ -31,8 +31,12 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
-from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    build_query_generation_profile_summary,
+    eligible_content_interests,
+    has_query_generation_context,
+)
 from openbiliclaw.youtube.client import YtScraperClient, normalize_yt_video
 
 if TYPE_CHECKING:
@@ -207,7 +211,11 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
         return deduped
 
     async def _generate_queries(self, profile: SoulProfile) -> list[str]:
+        if self.queries_per_run <= 0:
+            return []
         profile_summary = build_query_generation_profile_summary(profile)
+        if not has_query_generation_context(profile_summary):
+            return []
         user_input = json.dumps(
             {"profile": profile_summary, "max_queries": self.queries_per_run},
             ensure_ascii=False,
@@ -232,11 +240,8 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
             logger.warning("yt_search: query generation failed, falling back to interests: %s", exc)
 
         # Fallback: use interest names directly
-        return [
-            str(interest.name).strip()
-            for interest in profile.preferences.interests
-            if str(interest.name).strip()
-        ][: self.queries_per_run]
+        fallback = [interest.name for interest in eligible_content_interests(profile)]
+        return self._dedupe_queries(fallback)[: self.queries_per_run]
 
     async def _evaluate(
         self, candidates: list[DiscoveredContent], profile: SoulProfile, limit: int

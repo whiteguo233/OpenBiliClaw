@@ -52,6 +52,11 @@ apply their existing size limits.
 Xiaohongshu with weight-ranked fallback terms. It deduplicates trimmed names
 before limiting. Standalone generation skips a request with no usable names.
 
+`eligible_content_interests(profile)` preserves the source order for Douyin,
+YouTube and TikTok fallbacks. YouTube and TikTok also accept broader signals
+from `has_query_generation_context(summary)`, including deep needs. Style
+defaults and exclusions alone provide no positive direction.
+
 `content_interest_candidates(profile, skip_visible=False)` deduplicates names
 within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid
 repeating the first 48 names in its compact view. Live copy considers the
