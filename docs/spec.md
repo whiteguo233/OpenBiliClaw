@@ -204,6 +204,7 @@ GitHub 纳入统一关键词 planner 与 `platform_guides.query_style`，使用�
 - **评估主动取消**。直接评估和后台协调器按本批租约释放仍在评估的候选。保留排队时间和复核状态，只有评估失败才扣减失败预算。
 - **评估服务失败**。同轮停止领取新批次和发起补救请求。保留已发出且有效的评分，日期证据需要修正时等修正流程结束后再缓存该条。所有任务退出后仍向上抛出原始异常。
 - **来源主题和评分大类**。首次入队保留来源词，队列不为短标签追加向量请求。直接发现和补货优先对齐已有大类，无大类时的临时别名只影响当轮选卡。缓存和后续反馈保留各自的原来源词。
+- **短词与大类**。同名标签优先匹配，其他标签先核对词序与词边界，再检查向量相似性。唯一最高分才能补齐大类。仅部分共有的词在补类时使用较严格门槛，当轮选卡继续使用原语义门槛。
 - **历史搜索记录**。旧 B 站搜索卡片缺少主题时，读取侧按内容身份、来源、原队列及时间核实关键词。只在当前推荐和反馈返回值中补上核实过的主题。
 - **来源定向回填**：主策略不足时，历史 `content_cache` backfill 先按本轮 strategy 的 `source_platform` 在 SQL 中过滤，再做平衡与 `LIMIT`；空 legacy 平台只归 B 站。一次 B 站 / YouTube / 抖音定向运行不能被其它平台的高分历史行补满。
 
@@ -810,7 +811,7 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ API CandidateEvalCoordinator: available + eligible copy-pending + evaluated -> 3×30 -> serial admit │ │
 │  │ 服务失败 → 停发同轮请求 → 回收在途有效评分并报错       │  │
 │  │ 主动取消 → 核对租约 → 按原顺序归队，保留复审退避       │  │
-│  │ 直接发现 → 同轮复用有效标签向量 → 初筛与候选补货       │  │
+│  │ 直接发现 → 核对文字 → 同轮复用向量 → 唯一匹配才补类   │  │
 │  │ 临时主题只用于选卡 → 原来源词进入补货、缓存和反馈     │  │
 │  │ evaluator: time-neutral relevance + atomic grounded temporal evidence -> tri-state eligibility │ │
 │  │ temporal policy: 1/14/60d review clock; versioned 120d TTL; deadline/terminal evidence expires; gaps fail-neutral │ │

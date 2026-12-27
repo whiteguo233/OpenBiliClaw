@@ -72,6 +72,7 @@ from openbiliclaw.discovery.temporal import (
     parse_temporal_evaluation,
     schedule_temporal_evaluation,
 )
+from openbiliclaw.discovery.topic_labels import TopicLabel
 from openbiliclaw.llm.base import is_reasoning_budget_exhausted
 from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.evaluation_wire import (
@@ -1993,7 +1994,6 @@ class ContentDiscoveryEngine:
             keywords=keywords,
             keyword_ids=keyword_ids,
         )
-        # Normalize topic_group using embeddings before dedup
         topic_vectors: dict[str, PreparedEmbedding] = {}
         final_results = await self._select_discovery_batch(
             primary_results, effective_limit, pool_snapshot, topic_vectors
@@ -2102,15 +2102,16 @@ class ContentDiscoveryEngine:
         return [originals.get(self._content_identity(item), item) for item in selected]
 
     async def _topic_vector(
-        self, label: str, vectors: dict[str, PreparedEmbedding]
+        self, label: str, vectors: dict[str, PreparedEmbedding], attempted: set[str]
     ) -> PreparedEmbedding | None:
         """Share usable vectors only within this discovery and its backfill."""
         from openbiliclaw.llm.embedding import PreparedEmbedding
 
         if label in vectors:
             return vectors[label]
-        if self._embedding_service is None:
+        if label in attempted or self._embedding_service is None:
             return None
+        attempted.add(label)
         values = await self._embedding_service.embed(label)
         if values:
             vector = PreparedEmbedding(values)
@@ -2119,163 +2120,111 @@ class ContentDiscoveryEngine:
                 return vector
         return None
 
+    async def _match_topic_label(
+        self,
+        key: str,
+        labels: dict[str, TopicLabel],
+        vectors: dict[str, PreparedEmbedding],
+        attempted: set[str],
+        *,
+        for_group: bool,
+    ) -> str | None:
+        """Compare eligible labels once per pass, abstaining on a tied best score."""
+        if not labels or self._embedding_service is None:
+            return None
+        terms = TopicLabel(key)
+        threshold = self._embedding_service.similarity_threshold
+        best: str | None = None
+        best_score = 0.0
+        for label, candidate in labels.items():
+            cutoff = terms.threshold(candidate, threshold, for_group=for_group)
+            if cutoff is None:
+                continue
+            centroid = await self._topic_vector(label, vectors, attempted)
+            if centroid is None:
+                continue
+            vec = await self._topic_vector(key, vectors, attempted)
+            if vec is None:
+                return None
+            score = vec.similarity(centroid)
+            if score < cutoff:
+                continue
+            if score > best_score:
+                best = label
+                best_score = score
+            elif score == best_score:
+                best = None
+        return best
+
     async def _normalize_topic_groups(
         self,
         results: list[DiscoveredContent],
         vectors: dict[str, PreparedEmbedding] | None = None,
     ) -> None:
-        """Prefer exact labels, then use embeddings only for unresolved groups.
-
-        Items that already have a topic_group are trusted as-is — they were
-        set by LLM evaluation or strategy-level inference and are already
-        coarse labels.  Re-merging short Chinese labels via embedding produces
-        false positives (e.g. "国际史实" → "人工智能" at threshold 0.82)
-        because short text embeddings are deceptively close in cosine space.
-
-        This method only operates on items WITHOUT a topic_group, attempting
-        to assign them to an existing cluster from items that do have one.
-        """
+        """Keep supplied groups and require text plus vector evidence for new matches."""
         if getattr(self, "_eval_scorer", "llm") == "jev":
-            # Unknown is an explicit controlled-classification outcome, not a
-            # request for another scorer to guess a replacement topic.
+            # An unknown controlled topic must stay unknown.
             return
         await self.normalize_evaluated_results(results)
         if self._embedding_service is None or not results:
             return
-        if not any(
-            not (item.topic_group or "").strip() and (item.topic_key or "").strip()
-            for item in results
-        ):
+
+        groups: dict[str, str] = {}
+        ungrouped: dict[str, list[DiscoveredContent]] = {}
+        for item in results:
+            group = (item.topic_group or "").strip()
+            if group:
+                groups.setdefault(group.lower(), group)
+            elif key := (item.topic_key or "").strip().lower():
+                ungrouped.setdefault(key, []).append(item)
+        if not groups or not ungrouped:
             return
 
         if vectors is None:
             vectors = {}
-
-        # Build cluster centroids from items that already have a topic_group
-        clusters: dict[str, PreparedEmbedding] = {}
-        for item in results:
-            group = (item.topic_group or "").strip().lower()
-            if not group or group in clusters:
-                continue
-            vec = await self._topic_vector(group, vectors)
-            if vec:
-                clusters[group] = vec
-
-        if not clusters:
-            return
-
-        # Only try to assign topic_group to items that don't have one
-        # Use a stricter threshold for short-label merging
-        threshold = min(0.92, self._embedding_service.similarity_threshold + 0.10)
-        for item in results:
-            if (item.topic_group or "").strip():
-                continue
-            topic = (item.topic_key or "").strip().lower()
-            if not topic:
-                continue
-            vec = await self._topic_vector(topic, vectors)
-            if not vec:
-                continue
-
-            best_label: str | None = None
-            best_sim = 0.0
-            for label, centroid in clusters.items():
-                sim = vec.similarity(centroid)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_label = label
-
-            if best_label is not None and best_sim >= threshold:
-                item.topic_group = best_label
-                logger.debug(
-                    "Topic assigned: %r → %r (sim=%.3f)",
-                    topic,
-                    best_label,
-                    best_sim,
-                )
+        attempted: set[str] = set()
+        labels = {key: TopicLabel(key) for key in groups}
+        for key, items in ungrouped.items():
+            match = await self._match_topic_label(key, labels, vectors, attempted, for_group=True)
+            if match is not None:
+                for item in items:
+                    item.topic_group = groups[match]
 
     async def _selection_topic_aliases(
         self,
         results: list[DiscoveredContent],
         vectors: dict[str, PreparedEmbedding],
     ) -> dict[str, str]:
-        """Cluster fallback keys only where no topic group drives selection.
-
-        Different strategies produce topic_keys at different granularities:
-        - search: fine-grained LLM phrases ("moba经济曲线动态博弈")
-        - trending/related_chain: B站 tname categories ("网络游戏")
-        - explore: domain labels ("精密机械钟表修复与微观结构")
-
-        A classified item is already bucketed by its group. Rewriting the
-        source key would only change subsequent fatigue and feedback matching.
-        """
-        if self._embedding_service is None or not results:
+        """Cluster unclassified source words for this selection only."""
+        if self._embedding_service is None:
+            return {}
+        keys = dict.fromkeys(
+            key
+            for item in results
+            if not (item.topic_group or "").strip()
+            and (key := (item.topic_key or "").strip().lower())
+        )
+        if len(keys) < 2:
             return {}
 
-        ungrouped = [item for item in results if not (item.topic_group or "").strip()]
-        if len(ungrouped) < 2:
-            return {}
-
-        # Step 1: Collect unique topic_keys and embed them
-        unique_keys: list[str] = []
-        seen: set[str] = set()
-        for item in ungrouped:
-            key = (item.topic_key or "").strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                unique_keys.append(key)
-
-        if len(unique_keys) <= 1:
-            return {}
-
-        # Embed all unique keys
-        key_vectors: dict[str, PreparedEmbedding] = {}
-        for key in unique_keys:
-            vec = await self._topic_vector(key, vectors)
-            if vec:
-                key_vectors[key] = vec
-
-        if len(key_vectors) <= 1:
-            return {}
-
-        # Step 2: Greedy agglomerative clustering
-        threshold = self._embedding_service.similarity_threshold  # ~0.82
-        clusters: list[tuple[str, list[str]]] = []
-
-        for key, vec in key_vectors.items():
-            best_cluster_idx: int | None = None
-            best_sim = 0.0
-            for idx, (canonical, _members) in enumerate(clusters):
-                centroid = key_vectors.get(canonical)
-                if centroid is None:
-                    continue
-                sim = vec.similarity(centroid)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_cluster_idx = idx
-
-            if best_cluster_idx is not None and best_sim >= threshold:
-                clusters[best_cluster_idx][1].append(key)
+        # Keep the first member as the centroid, as in the original greedy pass.
+        labels: dict[str, TopicLabel] = {}
+        clusters: dict[str, list[str]] = {}
+        attempted: set[str] = set()
+        for key in keys:
+            match = await self._match_topic_label(key, labels, vectors, attempted, for_group=False)
+            if match is None:
+                labels[key] = TopicLabel(key)
+                clusters[key] = [key]
             else:
-                clusters.append((key, [key]))
+                clusters[match].append(key)
 
-        # Step 3: For each cluster, pick canonical label (medium-length preferred)
-        canonical_map: dict[str, str] = {}  # original_key → canonical_key
-        for _canonical, members in clusters:
-            if len(members) <= 1:
-                continue
-            best_label = members[0]
-            best_score = self._label_quality_score(members[0])
-            for member in members[1:]:
-                score = self._label_quality_score(member)
-                if score > best_score:
-                    best_score = score
-                    best_label = member
-            for member in members:
-                if member != best_label:
-                    canonical_map[member] = best_label
-
-        return canonical_map
+        aliases: dict[str, str] = {}
+        for members in clusters.values():
+            if len(members) > 1:
+                best = max(members, key=self._label_quality_score)
+                aliases.update((name, best) for name in members if name != best)
+        return aliases
 
     @staticmethod
     def _label_quality_score(label: str) -> float:

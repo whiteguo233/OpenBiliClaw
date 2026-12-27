@@ -3356,10 +3356,10 @@ async def test_direct_discovery_keeps_classified_source_topics_without_embedding
 
 
 @pytest.mark.asyncio
-async def test_direct_discovery_reuses_topic_vectors_until_backfill_finishes() -> None:
-    embeddings = _CountingEmbeddingService(
-        {"木工": [1, 0, 0], "天文": [0, 1, 0], "陶艺": [0, 0, 1]}
-    )
+@pytest.mark.parametrize("suffix", ["", "入门"])
+async def test_direct_discovery_reuses_topic_vectors_until_backfill_finishes(suffix: str) -> None:
+    wood, sky, clay = [label + suffix for label in ["木工", "天文", "陶艺"]]
+    embeddings = _CountingEmbeddingService({wood: [1, 0, 0], sky: [0, 1, 0], clay: [0, 0, 1]})
     engine = ContentDiscoveryEngine(embedding_service=embeddings)
     items = [
         DiscoveredContent(
@@ -3370,9 +3370,7 @@ async def test_direct_discovery_reuses_topic_vectors_until_backfill_finishes() -
             source_strategy="search",
             relevance_score=0.96 - 0.01 * i,
         )
-        for i, (key, group) in enumerate(
-            [("榫卯", "木工"), ("天文", ""), (" 天文 ", ""), ("陶艺", "")]
-        )
+        for i, (key, group) in enumerate([("榫卯", wood), (sky, ""), (f" {sky} ", ""), (clay, "")])
     ]
     engine.register_strategy(_BackfillAwareStrategy("search", items[:3], backfill_result=items[3:]))
 
@@ -3380,7 +3378,8 @@ async def test_direct_discovery_reuses_topic_vectors_until_backfill_finishes() -
         embeddings.calls.clear()
         results = await engine.discover(_build_profile(), limit=4, fully_parallel=True)
         assert {r.bvid for r in results} == {r.bvid for r in items}
-        assert sorted(embeddings.calls) == ["天文", "木工", "陶艺"]
+        assert sorted(embeddings.calls) == ([sky, wood, clay] if suffix else [])
+        assert {r.topic_key for r in results} == {"榫卯", sky, f" {sky} ", clay}
 
 
 @pytest.mark.asyncio
@@ -3476,6 +3475,94 @@ async def test_backfill_retains_alias_sources_with_the_same_id_on_different_plat
         ("x", "1"): "木工入门",
     }
     assert {id(r) for r in results} == {id(r) for r in items}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group", "topic"),
+    [("木工", "天文"), ("故事", "事故"), ("art", "party"), ("桌面游戏", "面包烘焙")],
+)
+async def test_unrelated_source_keys_do_not_inherit_a_group_from_coincident_vectors(
+    group: str, topic: str
+) -> None:
+    embeddings = _CountingEmbeddingService({group: _MATCH_VEC, topic: _MATCH_VEC})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(
+            bvid=f"BVloose{i}",
+            title=f"作品 {i}",
+            topic_key=key,
+            topic_group=label,
+            source_strategy="search",
+        )
+        for i, (key, label) in enumerate([("来源", group), (topic, "")])
+    ]
+    engine.register_strategy(_RecordingStrategy("search", items))
+    results = await engine.discover(_build_profile(), limit=2)
+    assert {r.topic_key: r.topic_group for r in results} == {"来源": group, topic: ""}
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_short_label_uses_ordered_evidence_and_leaves_a_tied_group_empty(
+    reverse: bool,
+) -> None:
+    groups = ["人工智能", "胶片摄影", "风景摄影", "Rust"]
+    if reverse:
+        groups.reverse()
+    candidates = ["人工智能入门", "摄影入门", "Rust 编程", "胶片冲洗摄影"]
+    values = {g.lower(): [1.0, 0.0] for g in groups}
+    values.update({s.lower(): [1.0, 0.6] for s in candidates})
+    values["摄影入门"] = [1.0, 0.0]
+    engine = ContentDiscoveryEngine(embedding_service=_CountingEmbeddingService(values))
+    entries = [(f"来源 {g}", g) for g in groups] + [(k, "") for k in candidates]
+    items = [
+        DiscoveredContent(
+            bvid=f"BVlabel{i}",
+            title=f"作品 {i}",
+            source_strategy="search",
+            topic_key=key,
+            topic_group=group,
+            relevance_score=0.95 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate(entries)
+    ]
+    engine.register_strategy(_RecordingStrategy("search", items))
+    results = await engine.discover(_build_profile(), limit=len(items))
+    assert {r.topic_key: r.topic_group for r in results if r.topic_key in candidates} == {
+        "人工智能入门": "人工智能",
+        "摄影入门": "",
+        "Rust 编程": "Rust",
+        "胶片冲洗摄影": "胶片摄影",
+    }
+
+
+@pytest.mark.asyncio
+async def test_partial_overlap_can_space_cards_without_inferring_a_persistent_group() -> None:
+    def contents(group: str) -> list[DiscoveredContent]:
+        return [
+            DiscoveredContent(
+                bvid=f"BVbread{i}",
+                title=f"作品 {i}",
+                source_strategy="search",
+                topic_key=key,
+                topic_group=group if i == 0 else "",
+                relevance_score=0.95 - 0.01 * i,
+            )
+            for i, key in enumerate(["面包烘焙", "手工烤面包", "陶艺"])
+        ]
+
+    for group in ("", "面包烘焙"):
+        vectors = _CountingEmbeddingService({"面包烘焙": [1, 0], "手工烤面包": [1, 0.6]})
+        engine = ContentDiscoveryEngine(embedding_service=vectors)
+        items = contents(group)
+        engine.register_strategy(_RecordingStrategy("search", items))
+        result = await engine.discover(_build_profile(), limit=3)
+        assert not items[1].topic_group
+        assert items[1].topic_key == "手工烤面包"
+        if not group:
+            assert [x.topic_key for x in result] == ["面包烘焙", "陶艺", "手工烤面包"]
 
 
 @pytest.mark.asyncio
