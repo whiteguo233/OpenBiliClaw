@@ -882,6 +882,58 @@ def test_build_context_reads_recommendation_history() -> None:
     assert "search" in ctx.recent_sources
 
 
+async def test_missing_topic_labels_do_not_turn_one_repeat_into_thirty(tmp_path: Path) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    familiar = DiscoveredContent(bvid="BV1", topic_key="考古", relevance_score=0.90)
+    new = DiscoveredContent(bvid="BV2", topic_key="徒步", relevance_score=0.70)
+    for repeats in (1, 2):
+        recent: list[dict[str, object]] = [
+            {"topic_key": "考古" if i < repeats else "", "topic_group": f"题材{i}"}
+            for i in range(30)
+        ]
+        context = curator.build_context_from_rows(recent, [])
+
+        scores = curator.score_candidates([familiar, new], context)
+        assert scores == await curator.score_candidates_async([familiar, new], context)
+        if repeats == 1:
+            assert scores[familiar.scoring_key] > scores[new.scoring_key]
+        else:
+            assert scores[familiar.scoring_key] < scores[new.scoring_key]
+
+
+def test_recent_topics_ignore_case_and_spacing_but_keep_punctuation(tmp_path: Path) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    ctx = curator.build_context_from_rows(
+        [{"topic_group": "  Rust   GUI ", "topic_key": "C++"}], []
+    )
+    items = [
+        DiscoveredContent(bvid="BVgroup", topic_group="rust gui", relevance_score=0.82),
+        DiscoveredContent(bvid="BVkey", topic_key="c++", relevance_score=0.82),
+        DiscoveredContent(bvid="BVother", topic_key="C", relevance_score=0.82),
+    ]
+    scores = curator.score_candidates(items, ctx)
+    group, key, other = (scores[item.scoring_key] for item in items)
+    assert group == key < other
+
+
+async def test_disliked_series_survives_spelling_variants_without_substring_bans(
+    tmp_path: Path,
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    ctx = curator.build_context_from_rows(
+        [], [{"feedback_type": "dislike", "franchise_key": "  Project   Alpha  "}]
+    )
+    items = [
+        DiscoveredContent(bvid="BValias", franchise_key="project alpha", relevance_score=0.86),
+        DiscoveredContent(bvid="BVspinoff", franchise_key="Project Alpha 2", relevance_score=0.80),
+        DiscoveredContent(bvid="BVother", franchise_key="Beta", relevance_score=0.80),
+    ]
+    scores = curator.score_candidates(items, ctx)
+    assert scores == await curator.score_candidates_async(items, ctx)
+    alias, spinoff, other = (scores[item.scoring_key] for item in items)
+    assert alias < spinoff == other
+
+
 def test_get_recommendation_signals_since_uses_presented_at_rolling_budget_window() -> None:
     db, _ = _make_db()
     now = datetime.now(UTC)

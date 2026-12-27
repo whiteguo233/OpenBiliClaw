@@ -86,6 +86,10 @@ class FeedbackSignals:
     # title hits the same franchise.
     disliked_franchises: frozenset[str] = field(default_factory=frozenset)
 
+    def __post_init__(self) -> None:
+        aliases = frozenset(normalize_amplification_key(s) for s in self.disliked_franchises)
+        object.__setattr__(self, "disliked_franchises", aliases - {""})
+
 
 @dataclass(frozen=True)
 class ScoringContext:
@@ -98,6 +102,15 @@ class ScoringContext:
     newly_confirmed_amplification_keys: frozenset[str] = field(default_factory=frozenset)
     over_budget_amplification_keys: frozenset[str] = field(default_factory=frozenset)
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        # Normalize once per page, including for callers constructing a
+        # context directly. Preserve blank slots in the fatigue denominator.
+        for name, labels in (
+            ("recent_topic_keys", self.recent_topic_keys),
+            ("recent_topic_groups", self.recent_topic_groups),
+        ):
+            object.__setattr__(self, name, tuple(normalize_amplification_key(s) for s in labels))
 
 
 @dataclass(frozen=True)
@@ -325,21 +338,12 @@ class PoolCurator:
         rolling_window_hours: int = 24,
     ) -> ScoringContext:
         """Build scoring context from a caller-owned consistent DB snapshot."""
-        topic_keys = tuple(
-            str(row.get("topic_key", "")).strip()
-            for row in signals
-            if str(row.get("topic_key", "")).strip()
-        )
-        topic_groups = tuple(
-            str(row.get("topic_group", "")).strip()
-            for row in signals
-            if str(row.get("topic_group", "")).strip()
-        )
-        sources = tuple(
-            str(row.get("source", "")).strip()
-            for row in signals
-            if str(row.get("source", "")).strip()
-        )
+        # Keep one slot per recommendation on each axis. Missing labels
+        # cannot match, but dropping them would turn one repeat in a sparse
+        # 30-card history into a 100% share.
+        topic_keys = tuple(str(row.get("topic_key") or "").strip() for row in signals)
+        topic_groups = tuple(str(row.get("topic_group") or "").strip() for row in signals)
+        sources = tuple(str(row.get("source") or "").strip() for row in signals)
 
         disliked_ups: set[int] = set()
         disliked_topics: set[str] = set()
@@ -358,7 +362,7 @@ class PoolCurator:
                 if isinstance(up_mid, int) and up_mid > 0:
                     disliked_ups.add(up_mid)
                 disliked_topics.update(topics)
-                franchise = str(row.get("franchise_key", "")).strip()
+                franchise = str(row.get("franchise_key") or "").strip()
                 if franchise:
                     disliked_franchises.add(franchise)
             elif ftype in ("like", "save"):
@@ -669,7 +673,10 @@ class PoolCurator:
         """
         if not topic or not recent_topics:
             return 0.0
-        count = sum(1 for t in recent_topics if t == topic)
+        label = normalize_amplification_key(topic)
+        if not label:
+            return 0.0
+        count = recent_topics.count(label)
         if count == 0:
             return 0.0
         return float(min(1.0, (count**1.5) / max(1, len(recent_topics)) * 5.0))
@@ -745,7 +752,7 @@ class PoolCurator:
             adj -= _FEEDBACK_DISLIKE_TOPIC_PENALTY
         if candidate_topics & feedback.liked_topic_keys:
             adj += _FEEDBACK_LIKE_TOPIC_BONUS
-        item_franchise = (getattr(item, "franchise_key", "") or "").strip()
+        item_franchise = normalize_amplification_key(getattr(item, "franchise_key", "") or "")
         if item_franchise and item_franchise in feedback.disliked_franchises:
             adj -= _FEEDBACK_DISLIKE_FRANCHISE_PENALTY
         return adj
@@ -856,7 +863,9 @@ class PoolCurator:
                 )
                 if liked_topic_match:
                     adj += _FEEDBACK_LIKE_TOPIC_BONUS
-                item_franchise = (getattr(item, "franchise_key", "") or "").strip()
+                item_franchise = normalize_amplification_key(
+                    getattr(item, "franchise_key", "") or ""
+                )
                 if item_franchise and item_franchise in context.feedback.disliked_franchises:
                     adj -= _FEEDBACK_DISLIKE_FRANCHISE_PENALTY
                 score += adj

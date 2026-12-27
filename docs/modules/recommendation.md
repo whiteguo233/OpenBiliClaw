@@ -136,6 +136,7 @@ HTTPS URL。
 | v0.3.0 supergroup embedding 预热 | ✅ | `prewarm_supergroup_embeddings` 在每次 refresh tick 后台并行预热所有池中 topic_group 的 embedding，让 reshuffle 跑全 cache hit |
 | 来源与兴趣匹配的取舍 | ✅ | 默认 `PoolCurator` 将来源重复扣分与探索加分合计限制在相当于 0.05 的相关性差距内，首页、换批和追加共用。[回放依据](../testing/2026-12-28-recommendation-quality.md#来源权重) |
 | 排序反馈窗口 | ✅ | `PoolCurator.build_context()` 和首页、换批使用的快照均取最近 30 条有效偏好。每条内容只学习最新明确选择，与封面画像一致。评论、关闭和系统隐藏不占名额。详见[存储查询](storage.md#推荐评分信号)。 |
+| 稀疏主题与系列名 | ✅ | 按全部近期记录计算主题和来源占比，缺失字段不触发匹配。主题和系列名忽略大小写和多余空白，保留标点及编号。 |
 | v0.3.1 双轴 fatigue + 陡曲线 | ✅ | `PoolCurator` 同时基于 `recent_topic_keys`（细）和 `recent_topic_groups`（粗）算 fatigue 取 max，避免 `动漫杂谈/补番/解说` 等子 topic 各自不触发 fatigue。曲线 `count^1.5/len*5` 让 count=2 即触发 0.47 强抑制；`topic_fatigue` 权重 0.15 → 0.25 |
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
 | v0.3.44 MMR 多样化 | ✅ | `_select_diversified_batch` 引入 Maximum Marginal Relevance：`score = α*relevance - β*max_cos_to_picked`，靠 embedding 余弦把 LLM 误聚到同一 `topic_label` 伞标签下的硬核内容真正打散。每轮 unique_topics=10/10、top_topic_share≤10% |
@@ -652,6 +653,8 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 
 ```python
 # 从当前数据库状态构建评分上下文
+# recent_topic_keys、recent_topic_groups、recent_sources 各行对齐，缺失时保留空串。
+# 两条主题轴与 disliked_franchises 都折叠多余空白并统一为小写。
 context: ScoringContext = curator.build_context()
 
 # 对候选列表评分，返回 scoring_key → rec_score 的映射（不修改输入）
