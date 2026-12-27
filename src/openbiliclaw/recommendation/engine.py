@@ -4953,6 +4953,7 @@ class RecommendationEngine:
             }
 
         pair_cache: dict[tuple[str, str], float] = {}
+        guard = cls._normalize_amplification_guard(amplification_guard)
 
         def spread(batch: list[DiscoveredContent]) -> list[DiscoveredContent]:
             if not batch_platform_cap or len(batch) < 2:
@@ -4968,19 +4969,7 @@ class RecommendationEngine:
                 spread_platforms,
             )
 
-            guarded = cls._normalize_amplification_guard(amplification_guard)
-
             def describe(item: DiscoveredContent) -> SpreadCandidate:
-                topic = cls._broad_topic_token(item)
-                style = cls._style_token(item)
-                buckets = {("style", style, cls._style_cap(limit))}
-                if topic:
-                    buckets.add(("broad", topic, cls._broad_topic_cap(limit)))
-                for token in cls._diversity_tokens(item):
-                    buckets.add(("topic", token, cls._topic_cap(limit)))
-                if guarded:
-                    for key in cls._candidate_amplification_keys(item) & guarded:
-                        buckets.add(("guard", key, cls._amplification_cap(limit)))
                 score = (
                     score_override.get(item.scoring_key, 0.0)
                     if score_override
@@ -4990,10 +4979,10 @@ class RecommendationEngine:
                 return SpreadCandidate(
                     item=item,
                     platform=normalize_source_platform(item.source_platform),
-                    topic=topic,
+                    topic=cls._broad_topic_token(item),
                     score=score,
                     accessible=cls._accessible_style_priority(item) > 0,
-                    buckets=frozenset(buckets),
+                    buckets=cls._exchange_buckets(item, limit, guard),
                 )
 
             return spread_platforms(
@@ -5005,6 +4994,16 @@ class RecommendationEngine:
                 embeddings=embeddings,
                 similarities=pair_cache,
             )
+
+        def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
+            items = cls._ensure_accessible_entry(
+                ranked=ranked,
+                selected=items[:limit],
+                limit=limit,
+                score_override=score_override,
+                guard=guard,
+            )
+            return spread(cls._interleave_by_topic(items))
 
         # MMR path (v0.3.44+): when embeddings are available, replace the
         # simple relevance-ordered greedy selection with Maximum Marginal
@@ -5020,30 +5019,20 @@ class RecommendationEngine:
                 limit=limit,
                 score_override=score_override,
                 embeddings=embeddings,
-                amplification_guard=amplification_guard,
+                guard=guard,
                 alpha=mmr_alpha,
                 beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
                 bonus_scale=effective_bonus_scale,
                 pair_similarity=pair_cache,
             )
-            return spread(batch)
-
-        def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
-            items = cls._ensure_accessible_entry(
-                ranked=ranked,
-                selected=items[:limit],
-                limit=limit,
-                score_override=score_override,
-            )
-            return spread(cls._interleave_by_topic(items[:limit]))
+            return _finalize(batch)
 
         per_topic_cap = cls._topic_cap(limit)
         soft_topic_cap = cls._soft_topic_cap(limit)
         per_style_cap = cls._style_cap(limit)
         broad_cap = cls._broad_topic_cap(limit)
         amplification_cap = cls._amplification_cap(limit)
-        guard = cls._normalize_amplification_guard(amplification_guard)
         selected: list[DiscoveredContent] = []
         deferred: list[DiscoveredContent] = []
         topic_counts: dict[str, int] = {}
@@ -5196,7 +5185,7 @@ class RecommendationEngine:
         limit: int,
         score_override: dict[str, float] | None,
         embeddings: dict[str, list[float]],
-        amplification_guard: set[str] | frozenset[str] | None,
+        guard: frozenset[str],
         alpha: float,
         beta: float,
         relevance_bonus: dict[str, float] | None = None,
@@ -5223,7 +5212,6 @@ class RecommendationEngine:
         per_style_cap = cls._style_cap(limit)
         broad_cap = cls._broad_topic_cap(limit)
         amplification_cap = cls._amplification_cap(limit)
-        guard = cls._normalize_amplification_guard(amplification_guard)
         topic_counts: dict[str, int] = {}
         broad_topic_counts: dict[str, int] = {}
         style_counts: dict[str, int] = {}
@@ -5379,14 +5367,23 @@ class RecommendationEngine:
                 top_share * 100,
             )
 
-        # Reuse legacy finalization (accessible_entry + interleave).
-        finalized = cls._ensure_accessible_entry(
-            ranked=ranked,
-            selected=selected[:limit],
-            limit=limit,
-            score_override=score_override,
-        )
-        return cls._interleave_by_topic(finalized[:limit])
+        return selected
+
+    @classmethod
+    def _exchange_buckets(
+        cls, item: DiscoveredContent, limit: int, guard: frozenset[str]
+    ) -> frozenset[tuple[str, str, int]]:
+        """Apply the same quotas to accessible-entry and platform exchanges."""
+        buckets = {("style", cls._style_token(item), cls._style_cap(limit))}
+        topic = cls._broad_topic_token(item)
+        if topic:
+            buckets.add(("broad", topic, cls._broad_topic_cap(limit)))
+        for token in cls._diversity_tokens(item):
+            buckets.add(("topic", token, cls._topic_cap(limit)))
+        if guard:
+            for key in cls._candidate_amplification_keys(item) & guard:
+                buckets.add(("guard", key, cls._amplification_cap(limit)))
+        return frozenset(buckets)
 
     @classmethod
     def _ensure_accessible_entry(
@@ -5396,6 +5393,7 @@ class RecommendationEngine:
         selected: list[DiscoveredContent],
         limit: int,
         score_override: dict[str, float] | None,
+        guard: frozenset[str],
     ) -> list[DiscoveredContent]:
         """Inject one easier-entry item when a full batch is uniformly hard.
 
@@ -5407,18 +5405,17 @@ class RecommendationEngine:
         if any(cls._accessible_style_priority(item) > 0 for item in selected):
             return selected
 
-        selected_ids = {item.bvid for item in selected}
-        selected_topic_counts: Counter[str] = Counter()
-        for item in selected:
-            selected_topic_counts.update(cls._diversity_tokens(item))
-
+        selected_ids = {item.scoring_key for item in selected}
+        # Keep the original allowance on the actual swap. Account for rounding
+        # at decimal boundaries such as 0.8 - 0.7.
+        max_loss = 0.10 + 1e-12
         weakest_score = min(cls._effective_score(item, score_override) for item in selected)
-        min_candidate_score = max(0.0, weakest_score - 0.10)
+        min_candidate_score = max(0.0, weakest_score - max_loss)
 
         candidates = [
             item
             for item in ranked
-            if item.bvid not in selected_ids
+            if item.scoring_key not in selected_ids
             and cls._accessible_style_priority(item) > 0
             and cls._effective_score(item, score_override) >= min_candidate_score
         ]
@@ -5430,25 +5427,24 @@ class RecommendationEngine:
             ),
         )
 
-        topic_cap = cls._topic_cap(limit)
+        if not candidates:
+            return selected
+        occupied = [cls._exchange_buckets(item, limit, guard) for item in selected]
+        counts = Counter(bucket for buckets in occupied for bucket in buckets)
         for candidate in candidates:
-            candidate_tokens = cls._diversity_tokens(candidate)
-            replacement_idx: int | None = None
-            for idx in range(len(selected) - 1, -1, -1):
+            incoming = cls._exchange_buckets(candidate, limit, guard)
+            score = cls._effective_score(candidate, score_override)
+            # Preserve the leading pick. Only newly occupied buckets can grow.
+            for idx in range(len(selected) - 1, 0, -1):
                 current = selected[idx]
-                if cls._accessible_style_priority(current) > 0:
+                if candidate.relevance_score < current.relevance_score - max_loss:
                     continue
-                remaining_topics = Counter(selected_topic_counts)
-                remaining_topics.subtract(cls._diversity_tokens(current))
-                if candidate_tokens and any(
-                    remaining_topics.get(token, 0) >= topic_cap for token in candidate_tokens
-                ):
+                if score < cls._effective_score(current, score_override) - max_loss:
                     continue
-                replacement_idx = idx
-                break
-            if replacement_idx is not None:
+                if any(counts[bucket] >= bucket[2] for bucket in incoming - occupied[idx]):
+                    continue
                 swapped = list(selected)
-                swapped[replacement_idx] = candidate
+                swapped[idx] = candidate
                 return swapped
         return selected
 

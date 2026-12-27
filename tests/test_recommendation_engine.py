@@ -579,6 +579,87 @@ def test_select_diversified_batch_caps_newly_confirmed_amplification_direction()
     assert sum(i.topic_group == "城市基础设施观察" for i in selected) <= 1
 
 
+@pytest.mark.parametrize("use_mmr", [False, True])
+@pytest.mark.parametrize("curated", [False, True])
+@pytest.mark.parametrize("protected_position", [0, 1, 4])
+def test_accessible_entry_keeps_new_interest_cap_and_leading_pick(
+    use_mmr: bool, curated: bool, protected_position: int
+) -> None:
+    items = [
+        DiscoveredContent(
+            bvid=f"BV{index}",
+            title=f"作品{index}",
+            topic_group=f"方向{index}",
+            topic_key="轨道  交通" if index in {protected_position, 5} else f"展览{index}",
+            style_key="daily_wander" if index == 5 else "",
+            relevance_score=0.99 - index * 0.035,
+        )
+        for index in range(6)
+    ]
+    batch = RecommendationEngine._select_diversified_batch(
+        items,
+        limit=5,
+        score_override=(
+            {item.scoring_key: 0.5 + 0.3 * item.relevance_score for item in items}
+            if curated
+            else None
+        ),
+        embeddings={item.scoring_key: [1.0] for item in items} if use_mmr else {},
+        amplification_guard={" 轨道 交通 "},
+    )
+
+    assert len(batch) == 5
+    assert batch[0] == items[0]
+    assert sum(item.topic_key == "轨道  交通" for item in batch) == 1
+    assert (items[5] in batch) == (protected_position == 4)
+
+
+def test_accessible_entry_can_distinguish_items_without_bvid() -> None:
+    items = [
+        DiscoveredContent(
+            source_platform="youtube",
+            content_id=f"clip{index}",
+            title=f"视频{index}",
+            topic_group=f"主题{1 if index == 5 else index}",
+            topic_key="摄影" if index in {1, 5} else f"艺术{index}",
+            style_key="daily_wander" if index == 5 else "",
+            relevance_score=0.95 - index * 0.01,
+        )
+        for index in range(6)
+    ]
+    batch = RecommendationEngine._select_diversified_batch(
+        items, limit=5, amplification_guard={"摄影"}
+    )
+
+    assert all(not item.bvid for item in batch)
+    assert [item.content_id for item in batch] == ["clip0", "clip5", "clip2", "clip3", "clip4"]
+
+
+@pytest.mark.parametrize("use_mmr", [False, True])
+def test_accessible_entry_respects_legacy_broad_topic_cap(use_mmr: bool) -> None:
+    keys = ["城乡建筑史", "城乡建筑摄影", "古典音乐", "摄影构图", "绘画技法", "城乡建筑散步"]
+    items = [
+        DiscoveredContent(
+            bvid=f"BV{index}",
+            title=key,
+            topic_key=key,
+            style_key="daily_wander" if index == 5 else "",
+            relevance_score=0.99 - index * 0.035,
+        )
+        for index, key in enumerate(keys)
+    ]
+    batch = RecommendationEngine._select_diversified_batch(
+        items,
+        limit=5,
+        embeddings={item.scoring_key: [1.0] for item in items} if use_mmr else {},
+    )
+
+    assert len(batch) == 5
+    assert batch[0] == items[0]
+    assert sum(item.topic_key.startswith("城乡建筑") for item in batch) <= 2
+    assert items[1] in batch
+
+
 def test_expression_tone_profile_does_not_soften_based_on_style_key() -> None:
     profile = _build_profile()
     profile.preferences.style.depth_preference = 0.95
