@@ -11,7 +11,7 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 from itertools import combinations
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openbiliclaw.discovery.engine import (
     DiscoveredContent,
@@ -518,6 +518,7 @@ class ExploreStrategy(DiscoveryStrategy):
                 )
         anchor_set = {alias for item in interests[:5] for alias in interest_aliases(item.name)}
         domains: list[dict[str, object]] = []
+        deferred: list[dict[str, object]] = []
         seen_domains: set[str] = set()
         reserved_queries: list[str] = []
         interest_vectors: dict[tuple[str, int], PreparedEmbedding] = {}
@@ -532,22 +533,37 @@ class ExploreStrategy(DiscoveryStrategy):
             queries = self._clean_queries(item.get("queries"), exclude=reserved_queries)
             if not domain or normalized in seen_domains or not queries:
                 continue
-            if await self._looks_too_similar_async(domain, current_interests, interest_vectors):
+            match = await self._domain_match(domain, current_interests, interest_vectors)
+            if match == "similar":
                 continue
             seen_domains.add(normalized)
-            reserved_queries.extend(queries)
             reason = item.get("why_it_might_resonate")
-            domains.append(
-                {
-                    "domain": domain,
-                    "why_it_might_resonate": reason.strip() if isinstance(reason, str) else "",
-                    "novelty_level": self._clamp_novelty(item.get("novelty_level", 0.5)),
-                    "queries": queries,
-                }
-            )
+            entry: dict[str, object] = {
+                "domain": domain,
+                "why_it_might_resonate": reason.strip() if isinstance(reason, str) else "",
+                "novelty_level": self._clamp_novelty(item.get("novelty_level", 0.5)),
+                "queries": queries,
+            }
+            if match == "collision":
+                # An uncertain direction must not take another one's slot or
+                # reserve its query. Keep overflow terms for a second pass.
+                entry["queries"] = item.get("queries")
+                deferred.append(entry)
+                continue
+            reserved_queries.extend(queries)
+            domains.append(entry)
             if len(domains) >= self.max_domains:
                 break
         result = self._prioritize_domains(domains, anchor_set)
+        for entry in deferred:
+            if len(result) >= self.max_domains:
+                break
+            queries = self._clean_queries(entry["queries"], exclude=reserved_queries)
+            if queries:
+                reserved_queries.extend(queries)
+                entry["queries"] = queries
+                entry["interest_anchored"] = self._is_interest_anchored(entry, anchor_set)
+                result.append(entry)
         if result:
             self._store_domains(cache_key, result)
         return result
@@ -585,38 +601,35 @@ class ExploreStrategy(DiscoveryStrategy):
             copy.deepcopy(domains),
         )
 
-    async def _looks_too_similar_async(
+    async def _domain_match(
         self,
         domain: str,
         current_interests: dict[str, str],
         interest_vectors: dict[tuple[str, int], PreparedEmbedding],
-    ) -> bool:
-        """Check if domain is too similar to existing interests.
-
-        Check text first. Only compare embeddings when both sides exist.
-        """
+    ) -> Literal["similar", "distinct", "collision"]:
+        """Distinguish repeat topics from ambiguous embedding matches."""
         if not domain or not current_interests:
-            return False
+            return "distinct"
         # Fast path: exact or near-exact string match
         key = self._normalize_domain_key(domain)
         for other in current_interests:
             if abs(len(key) - len(other)) < 3 and (other in key or key in other):
-                return True
+                return "similar"
 
         # Semantic check: catch near-synonyms like "AI应用" vs "人工智能"
         # Threshold 0.85 = only reject very close synonyms, not loosely related topics
         # (0.75 was too strict — rejected most domains when user has broad interests)
         if self.embedding_service is None:
-            return False
+            return "distinct"
         from openbiliclaw.llm.embedding import PreparedEmbedding
 
         try:
             raw = await self.embedding_service.embed(domain)
             candidate = PreparedEmbedding(raw)
         except Exception:
-            return False
+            return "distinct"
         if not candidate.usable:
-            return False
+            return "distinct"
         lookup = cached_embedding_lookup(self.embedding_service)
         matches: list[tuple[str, PreparedEmbedding]] = []
         for name in current_interests.values():
@@ -643,9 +656,11 @@ class ExploreStrategy(DiscoveryStrategy):
                 interest_vectors[cache_key] = reference
             if candidate.similarity(reference) >= 0.85:
                 if len(current_interests) < _MIN_COLLISION_MATCHES:
-                    return True
+                    return "similar"
                 matches.append((name, reference))
-        return bool(matches) and not _ambiguous_domain_match(domain, candidate, matches)
+        if not matches:
+            return "distinct"
+        return "collision" if _ambiguous_domain_match(domain, candidate, matches) else "similar"
 
     @staticmethod
     def _normalize_domain_key(value: str) -> str:

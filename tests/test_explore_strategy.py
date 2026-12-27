@@ -948,6 +948,63 @@ async def test_explore_requires_independent_evidence_of_an_exact_collision(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_domains", "budget", "wanted"),
+    [
+        (1, 2, [("航海知识", "海图图例")]),
+        (2, 1, [("航海知识", "海图图例")]),
+        (2, 2, [("航海知识", "海图图例"), ("帆船", "帆船航行")]),
+    ],
+)
+async def test_explore_collision_does_not_take_a_clear_domains_slot_or_query(
+    max_domains: int, budget: int, wanted: list[tuple[str, str]]
+) -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    names = ["围棋", "陶艺", "吉他", "壁画"]
+    provider = _ExploreVectors(
+        {**{name: [1.0, 0.0] for name in [*names, "帆船"]}, "航海知识": [0.0, 1.0]}
+    )
+    embeddings = EmbeddingService(provider)
+    for name in names:
+        await embeddings.embed(name)
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in names]
+        )
+    )
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"帆船","queries":["海图图例","帆船航行"]},'
+            '{"domain":"航海知识","queries":["海图图例"],"why_it_might_resonate":"壁画"}]}'
+        ]
+    )
+    client = FakeBilibiliClient(
+        {
+            "海图图例": [{"bvid": "BV1", "title": "海图图例"}],
+            "帆船航行": [{"bvid": "BV2", "title": "帆船航行"}],
+        }
+    )
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        embedding_service=embeddings,
+        max_domains=max_domains,
+        queries_per_domain=1,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=budget * 3),
+    )
+    for _ in range(2):
+        results = await strategy.discover(profile)
+        assert client.calls == [word for _, word in wanted]
+        assert [(card.topic_group, card.title) for card in results] == wanted
+        client.calls.clear()
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_explore_skips_semantic_comparisons_without_interests() -> None:
     from openbiliclaw.discovery.strategies.explore import ExploreStrategy
     from openbiliclaw.llm.embedding import EmbeddingService
