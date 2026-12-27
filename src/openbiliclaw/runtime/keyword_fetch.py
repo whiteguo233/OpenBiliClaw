@@ -111,6 +111,15 @@ class BilibiliSearchBatch(dict[str, int]):
         self._used: set[int] = set()
         self._failed: set[int] = set()
         self._deferred: set[int] = set()
+        self._page_owner: object | None = None
+        self._pages: dict[object, list[dict[str, object]]] = {}
+
+    def pages_for(self, client: object) -> dict[object, list[dict[str, object]]]:
+        """Scope successful raw search pages to this claim and its original client."""
+        if self._page_owner is not client:
+            self._pages = {}
+            self._page_owner = client
+        return self._pages
 
     def use_page_outcomes(self) -> None:
         """Leave untouched terms pending even if another strategy produces candidates."""
@@ -130,6 +139,8 @@ class BilibiliSearchBatch(dict[str, int]):
 
     def settle(self, coordinator: KeywordFetchCoordinator, *, batch_result: bool | None) -> None:
         """Use a legacy producer's result only when it actually ran and supplied no details."""
+        self._pages.clear()
+        self._page_owner = None
         if not self._observed and batch_result is not None:
             mark = coordinator.mark_used if batch_result else coordinator.mark_failed
             mark(list(self._claimed))

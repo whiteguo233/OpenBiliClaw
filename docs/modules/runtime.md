@@ -156,6 +156,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | B 站探索待用词 | 直接使用合并回复的探索词时，各方向轮流入队，保留方向内部顺序。成功生成的灵感搜索结果仍使用自身排序，普通搜索与探索队列继续独立。 |
 | B 站探索词归还 | `ExploreStrategy` 在每次请求结束后通知 `KeywordFetchCoordinator`。已完成的请求保留各自结果，未完成的同步查询用 `rollback` 归还，继续遵守平台冷却。 |
 | B 站普通搜索词 | `ContinuousRefreshController` 将同次领取的词放进兼容 `dict[str, int]` 的 `BilibiliSearchBatch`。`use_page_outcomes()` 启用逐词结算，`record()` 记录每次请求，`settle()` 在刷新退出时调用。搜索缺席、实际补货次数为零、派发前取消时归还原词。只提供整批结果的旧适配器保留整批结算。 |
+| 复用本次搜索结果 | `BilibiliSearchBatch.pages_for(client)` 只服务本次领取的原始候选补货，客户端改变后重新取页。空结果、缺少有效视频编号和失败请求不保存。结算释放引用，不持久化，不跨刷新。 |
 | 追踪 B 站探索词 | `KeywordFetchCoordinator.claim` 交出的行号随探索候选进入评估。已用词、入选条数和后续方向得分各有独立的统计时点。 |
 | GitHub 显式初始化补池 | 与 Instagram 共用来源 producer → 同步 flush 评估 → 推荐文案的完成边界；不以未选择的 B站替代。 |
 

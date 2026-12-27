@@ -189,22 +189,7 @@ class SearchStrategy(DiscoveryStrategy):
                 "request_count": recent_request_count,
                 "page_size": max(1, int(self.recent_lane_page_size)),
             }
-        # Use a dedicated API client for search to avoid session-level
-        # rate-limiting from B站.  The shared client accumulates request
-        # history from other strategies (trending, related_chain, explore)
-        # which triggers v_voucher challenges on the search endpoint.
-        search_client = self._create_search_client()
-        try:
-            gathered = await self._execute_search_queries(
-                search_client,
-                request_plan,
-                batch=batch,
-            )
-        finally:
-            if search_client is not self.bilibili_client:
-                close = getattr(search_client, "close", None)
-                if callable(close):
-                    await close()
+        gathered = await self._fetch_pages(request_plan, batch)
 
         api_result_count = 0
         recent_api_result_count = 0
@@ -449,12 +434,40 @@ class SearchStrategy(DiscoveryStrategy):
             logger.debug("Could not create dedicated search client, using shared")
         return self.bilibili_client
 
+    async def _fetch_pages(
+        self, request_plan: list[_SearchRequest], batch: BilibiliSearchBatch | None
+    ) -> list[object]:
+        """A larger raw-supply retry can take more rows from the same successful page."""
+        pages = (
+            batch.pages_for(self.bilibili_client)
+            if batch is not None and discovery_raw_candidate_mode_enabled()
+            else {}
+        )
+        missing = [request for request in request_plan if request not in pages]
+        if not missing:
+            return [pages[request] for request in request_plan]
+        search_client = self._create_search_client()
+        try:
+            results = await self._execute_search_queries(
+                search_client, missing, batch=batch, pages=pages
+            )
+        finally:
+            if search_client is not self.bilibili_client:
+                close = getattr(search_client, "close", None)
+                if callable(close):
+                    await close()
+        if len(missing) == len(request_plan):
+            return results
+        fetched = dict(zip(missing, results, strict=True))
+        return [fetched[r] if r in fetched else pages[r] for r in request_plan]
+
     async def _execute_search_queries(
         self,
         client: SupportsSearchClient,
         request_plan: list[_SearchRequest],
         *,
         batch: BilibiliSearchBatch | None = None,
+        pages: dict[object, list[dict[str, object]]] | None = None,
     ) -> list[object]:
         """Execute search queries sequentially with delay + storm backoff.
 
@@ -542,6 +555,8 @@ class SearchStrategy(DiscoveryStrategy):
                 if not found and not empty:
                     cooldown_remaining = search_cooldown_remaining(client)
                 batch.record(query, found=found, interrupted=cooldown_remaining > 0)
+                if found and pages is not None:
+                    pages[request] = result
             # Storm detection: empty result after retries already
             # consumed = IP is being rate-limited *now*. Burning the
             # remaining queries just deepens the hole.
