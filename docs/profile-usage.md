@@ -124,6 +124,9 @@ latest 20 confirmed or validated hypotheses form a chronological union.
 All explicit confirmations remain available separately. Creator inventories
 and stale initialization drafts are excluded. `build_portrait_history_view`
 keeps one context per sampled event and the titles for exact quotation.
+For regular portraits, structured content feedback supplies the action when
+the source only has a generic prefix. Withdrawn and discounted actions keep
+separate markers. The title-only route filters these before sampling.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
 Jev 完整评估先按候选选择不依赖同行的视图，再由具名

@@ -778,6 +778,112 @@ async def test_profile_prompt_separates_ledger_dialogue_from_content_evidence() 
     assert isinstance(history[0]["metadata"], str)
 
 
+async def test_portrait_recovers_content_feedback_direction_from_ledger_and_live_events() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+    from openbiliclaw.sources.event_format import build_event, format_event_context
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    ledger = build_event(
+        event_type="feedback",
+        source_platform="youtube",
+        title="机场延时",
+        metadata={"feedback_type": "dislike"},
+    )
+    ledger["metadata"] = json.dumps(ledger["metadata"])
+    native = (
+        format_event_context(event_type="dislike", source_platform="bilibili", title="航拍技巧")
+        + ",备注:太晃了"
+    )
+    await ProfileBuilder(service).build(
+        history=[
+            ledger,
+            {"type": "feedback", "title": "竹编", "metadata": {"reaction": "thumbs_up"}},
+            {
+                "event_type": "feedback",
+                "title": "航拍技巧",
+                "context": native,
+                "metadata": {"feedback_type": "dislike"},
+            },
+            {
+                "event_type": "feedback",
+                "title": "配音",
+                "metadata": {"feedback_type": "dismiss"},
+            },
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    negative, positive, original, skipped = summary["contexts"]
+    assert "标记不喜欢《机场延时》" in negative and "YouTube" in negative
+    assert "点赞了《竹编》" in positive
+    assert original == native
+    assert "忽略了《配音》" in skipped and "不喜欢" not in skipped
+    assert summary["authored_expressions"] == []
+    assert "反馈过" in str(ledger["context"]) and isinstance(ledger["metadata"], str)
+
+
+async def test_portrait_replaces_only_the_action_of_unattributed_feedback() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+    from openbiliclaw.sources.event_format import build_event
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    event = build_event(
+        event_type="feedback",
+        source_platform="",
+        author="原作者",
+        title="反馈过《版画》",
+        metadata={"reaction": "thumbs_down"},
+    )
+    await ProfileBuilder(service).build(
+        history=[
+            event,
+            {"type": "feedback", "title": "篆刻", "metadata": {"feedback_type": "like"}},
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["contexts"] == ["标记不喜欢《反馈过《版画》》,作者:原作者", "点赞了《篆刻》"]
+
+
+async def test_portrait_distinguishes_withdrawals_and_corrections_from_dislikes() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        {"event_type": "like", "title": "海报设计", "metadata": {"retracted": True}},
+        {
+            "event_type": "feedback",
+            "title": "海报设计",
+            "metadata": {"feedback_type": "retraction", "reaction": "thumbs_down"},
+        },
+        {"type": "retraction", "title": "晒图", "context": "原动作(已撤销)"},
+        {
+            "event_type": "favorite",
+            "title": "花窗",
+            "context": "某站已收藏花窗",
+            "metadata": {"discounted_by_confusion": True},
+        },
+    ]
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    original, withdrawal, marked, corrected = summary["contexts"]
+    assert "点赞了《海报设计》(已撤销)" in original
+    assert "海报设计" in withdrawal and withdrawal.endswith("(已撤销)")
+    assert marked == "原动作(已撤销)"
+    assert corrected == "某站已收藏花窗(因误判降权)"
+    assert "不喜欢" not in str(summary)
+    assert history[3]["context"] == "某站已收藏花窗"
+
+
 async def test_profile_prompt_describes_each_event_once_even_across_time_groups() -> None:
     from openbiliclaw.soul.profile_builder import ProfileBuilder
 

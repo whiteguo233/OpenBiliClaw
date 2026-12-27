@@ -257,6 +257,69 @@ def _eligible_for_title_grounding(item: dict[str, Any]) -> bool:
     return True
 
 
+def _feedback_action(item: dict[str, Any]) -> str:
+    """Recover the content action when a producer recorded generic feedback."""
+    metadata = event_metadata(item)
+    category, reason = classify_event_satisfaction(
+        {**item, "event_type": "feedback", "metadata": metadata}
+    )
+    if reason == "retraction":
+        return "retraction"
+    if reason == "explicit_negative":
+        return "dislike"
+    if category == "positive":
+        return "like"
+    kind = str(metadata.get("feedback_type") or "").strip().lower()
+    return kind if kind in {"dismiss", "comment"} else "feedback"
+
+
+def _history_context(item: dict[str, Any]) -> str:
+    """Render one action while preserving source wording, notes and corrections."""
+    from openbiliclaw.sources.event_format import (
+        RETRACTION_RENDER_MARKER,
+        SOURCE_BILIBILI,
+        format_event_context,
+    )
+
+    kind = event_type_of(item) or "view"
+    action = _feedback_action(item) if kind == "feedback" else kind
+    metadata = event_metadata(item)
+    platform = event_source_platform(item)
+    if not platform and kind != "feedback":
+        platform = SOURCE_BILIBILI  # Raw Bilibili history predates source attribution.
+    title = str(item.get("title") or "").strip()
+    context = str(item.get("context") or "").strip()
+    if not context:
+        if not title:
+            return ""
+        author = (
+            str(item.get("author_name") or "").strip()
+            or str(item.get("author") or "").strip()
+            or str(item.get("up_name") or "").strip()
+            or str(metadata.get("author", "") or metadata.get("up_name", "") or "").strip()
+        )
+        context = format_event_context(
+            event_type=action, source_platform=platform, title=title, author=author
+        )
+    elif action != kind and action != "retraction":
+        # The API supplies an action and possibly a note. CLI / chat can
+        # supply just the generic prefix. Never substitute inside a title.
+        generic = format_event_context(event_type=kind, source_platform=platform, title=title)
+        if context.startswith(generic):
+            specific = format_event_context(
+                event_type=action, source_platform=platform, title=title
+            )
+            context = specific + context[len(generic) :]
+
+    if action == "retraction" or metadata.get("retracted"):
+        marker = RETRACTION_RENDER_MARKER
+    elif metadata.get("discounted_by_confusion"):
+        marker = "(因误判降权)"
+    else:
+        return context
+    return context if context.endswith(marker) else context + marker
+
+
 def _history_weight(item: dict[str, Any]) -> float:
     """How representative this row is of the user, not how recent it is."""
     item = normalize_ledger_view(item)
@@ -878,48 +941,12 @@ class ProfileBuilder:
         author_counts = Counter(authors)
         top_authors = [name for name, _ in author_counts.most_common(50)]
 
-        # v0.3.23+: per-item natural-language context. For history rows
-        # that already carry ``context`` (xhs items, future sources that
-        # plumbed through event_format) we use it verbatim. For raw B站
-        # history items we synthesize from event_format.format_event_context
-        # so the LLM sees a uniform stream of "在 X 平台干了 Y" sentences
-        # regardless of where the signal originated. This makes
-        # cross-platform behaviour readable instead of forcing the model
-        # to reverse-engineer it from titles + author lists.
-        from openbiliclaw.sources.event_format import (
-            SOURCE_BILIBILI,
-            format_event_context,
-        )
-
-        def _item_context(item: dict[str, Any]) -> str:
-            existing = str(item.get("context") or "").strip()
-            if existing:
-                return existing
-            metadata = event_metadata(item)
-            source_platform = event_source_platform(item) or SOURCE_BILIBILI
-            event_type = event_type_of(item) or "view"  # raw history items are implicitly views
-            title = str(item.get("title") or "").strip()
-            author = (
-                str(item.get("author_name") or "").strip()
-                or str(item.get("author") or "").strip()
-                or str(item.get("up_name") or "").strip()
-                or str(metadata.get("author", "") or metadata.get("up_name", "") or "").strip()
-            )
-            if not title:
-                return ""
-            return format_event_context(
-                event_type=event_type,
-                source_platform=source_platform,
-                title=title,
-                author=author,
-            )
-
         # Only source timestamps establish chronology. Keep undated events
         # out of both comparison groups. Equal timestamps stay together.
         contexts = [
             (_history_timestamp(item), str(item.get("title") or "").strip(), line)
             for item in content_items
-            if (line := _item_context(item))
+            if (line := _history_context(item))
         ]
         recent_titles: list[str] = []
         older_titles: list[str] = []
