@@ -5508,24 +5508,36 @@ class RecommendationEngine:
         cls,
         items: list[DiscoveredContent],
     ) -> list[DiscoveredContent]:
-        """Reorder items so same-topic content is maximally spread apart.
-
-        Uses round-robin from groups sorted by size (largest first).
-        """
+        """Keep the leading pick, then space repeats in selection order."""
         if len(items) <= 2:
             return items
-        groups: dict[str, list[DiscoveredContent]] = {}
-        for item in items:
-            key = cls._broad_topic_token(item) or item.bvid
-            groups.setdefault(key, []).append(item)
-        buckets = sorted(groups.values(), key=len, reverse=True)
-        result: list[DiscoveredContent] = []
-        while buckets:
-            for bucket in buckets:
-                if bucket:
-                    result.append(bucket.pop(0))
-            buckets = [b for b in buckets if b]
-        return result
+        # Unclassified cards have no evidence of sharing a topic.
+        topics = [cls._broad_topic_token(item) or i for i, item in enumerate(items)]
+        if len(set(topics)) in (1, len(items)):
+            return items
+
+        order = [0]
+        pending = list(range(1, len(items)))
+        remaining = Counter(topics[1:])
+        shown = Counter(topics[:1])
+
+        def priority(index: int) -> tuple[bool, bool, int]:
+            topic = topics[index]
+            # If one topic occupies over half the remaining slots, delaying
+            # it costs a separator. Otherwise give less-seen topics a turn.
+            return (
+                topic == topics[order[-1]],
+                2 * remaining[topic] <= len(pending),
+                shown[topic],
+            )
+
+        while pending:
+            pick = min(pending, key=priority)  # stable for equally eligible cards
+            pending.remove(pick)
+            order.append(pick)
+            remaining[topics[pick]] -= 1
+            shown[topics[pick]] += 1
+        return [items[i] for i in order]
 
     @staticmethod
     def _normalize_topic_token(value: str) -> str:

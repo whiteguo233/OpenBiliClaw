@@ -141,6 +141,7 @@ HTTPS URL。
 | v0.3.1 双轴 fatigue + 陡曲线 | ✅ | `PoolCurator` 同时基于 `recent_topic_keys`（细）和 `recent_topic_groups`（粗）算 fatigue 取 max，避免 `动漫杂谈/补番/解说` 等子 topic 各自不触发 fatigue。曲线 `count^1.5/len*5` 让 count=2 即触发 0.47 强抑制；`topic_fatigue` 权重 0.15 → 0.25 |
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
 | MMR 多样化 | ✅ | `_select_diversified_batch` 用语义冗余惩罚分散相似内容。按相关性权重换算分值。无法比较的卡片按本轮已知惩罚的中位数处理，避免向量缺失反而抢占前排。[遮挡回放](../testing/2026-12-28-recommendation-quality.md#向量覆盖与前排相关性) |
+| 主题交错 | ✅ | 保留已选首条，优先用不同主题隔开重复内容。同一主题内保持原有顺序。[组合检查](../testing/2026-12-28-recommendation-quality.md#主题交错) |
 | v0.3.45 MMR embedding 提前 warm | ✅ | `warm_mmr_embeddings` 在 discovery 入池 + `classify_pool_backlog` 落库后立即并行 warm L2 SQLite embedding cache（cache key 文本由 `_mmr_embedding_text` 静态方法做 single source of truth），serve() 用 `asyncio.gather` 并行兜底,新增 `MMR embedding fetch: coverage=N/M elapsed=Xms` 埋点。换一批 P50 双峰（0.7s / 6-10s）收敛到稳定 <1s。v0.3.124+（lever 4）：冷启动伴侣 `prewarm_pool_mmr_embeddings()` 返回 `-1`＝没东西可暖(无 embedding service / 空池，良性)、`0`＝有候选但全嵌入失败(后端不可达)、`>0`＝已暖,供启动包装器区分良性冷启动与真故障 |
 | 换批默认硬去重 + 批次事件 | ✅ | 桌面 Web、移动 Web 与扩展 side panel 调用 `POST /api/recommendations/reshuffle` 时都会携带当前卡片 ID；桌面平台 Tab 还会排除该平台本会话已加载卡片。API/引擎把 `excluded_bvids` 贯穿到最终过滤，并把候选读取窗口扩大为基础窗口加排除数，避免旧卡因平台保底或 top-40 截断回流。成功换批只写一条 satisfaction-neutral、强度 `0.1` 的 `reshuffle` 批次事件，不再把整屏逐条伪装成 `dismiss`；误导性的“换一批时忽略当前”开关已移除。空响应或失败仍保留当前列表；CLI 是无持久卡片状态的单次输出，不适用列表保留语义。 |
 | issue #98 CPU 排序脱离事件循环 | ✅ | `_select_diversified_batch_async()` 与 `_build_supergroup_canonical_map_async()` 通过 `asyncio.to_thread()` 执行 MMR/多样性选择和 supergroup 两两 union-find；同步纯函数仍是唯一算法实现，异步包装保持完全相同的确定性输出。MMR 日志拆分 `selector_worker_ms` 与 `event_loop_resume_delay_ms`，不再把 worker 已完成后主协程迟迟未恢复的停顿误算成算法 CPU 时间。线程主要用于保持 asyncio 响应，不承诺绕过 Python GIL 提升吞吐。 |
@@ -231,6 +232,8 @@ cover bonus 仍由前者单独控制。
 桌面 Web 的后台恢复、配置应用和状态水合在本地已有推荐卡片时只同步 runtime / 库存，跳过可能触发首屏 `serve()` 补池的 `GET /api/recommendations`；空列表首屏与用户明确手动刷新仍读取推荐快照。该边界不改变 `reshuffle` / `append` 的显式消费契约。
 
 ### RecommendationEngine
+
+`serve()`、换批和追加在选片与补位后保留首条。其余位置避开上一条的粗主题，优先展示本批出现次数少的主题，同等条件下保持选片顺序。若某一主题超过剩余位置的一半，先用掉一个该主题的名额才能留足间隔。此步只调整批内顺序，缺少主题的卡片分开处理。可选的平台分散仍在交错后执行。
 
 `serve()`、`reshuffle_recommendations()`、`append_recommendations()` 对入选窗口使用同一算法。部分向量可用时，MMR 取每个候选与已选集合的最大非负余弦相似度 `s`。无有效配对时用当前剩余候选已测到的 `s` 中位数，均无可比向量时惩罚为零。空、零范数、非有限向量或维度不符的配对不作比较。有效且正交的向量保留实测零。分数为 `α × 排序分 − β × 0.25 × 相关性权重 × s`，默认 `α = β = 0.5`，有默认 Curator 时相关性权重为 0.30，直接使用原始相关性时为 1。没有有效向量时仍使用主题与风格约束。此步骤无模型调用。
 

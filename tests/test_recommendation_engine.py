@@ -839,6 +839,53 @@ async def test_reshuffle_keeps_a_new_topic_from_a_recent_search(tmp_path: Path) 
         db.close()
 
 
+@pytest.mark.parametrize("cached", [False, True])
+async def test_serve_preserves_the_leading_matches_when_spacing_repeated_topics(
+    tmp_path: Path, cached: bool
+) -> None:
+    db = Database(tmp_path / "topics.db")
+    db.initialize()
+    try:
+        styles = ("deep_focus", "hands_on", "daily_wander")
+        for index, (topic, score) in enumerate(
+            [
+                ("考古", 0.96),
+                ("天文", 0.91),
+                ("建筑", 0.89),
+                ("潜水", 0.88),
+                ("音乐", 0.86),
+                ("音乐", 0.85),
+            ]
+        ):
+            _seed_visible(
+                db,
+                f"BV{index}",
+                title=f"{topic} {index}",
+                up_mid=index + 1,
+                source="search",
+                topic_group=topic,
+                style_key=styles[index % len(styles)],
+                relevance_score=score,
+            )
+        llm = _DummyLLM()
+        engine = RecommendationEngine(
+            llm=llm,
+            database=db,
+            curator=PoolCurator(db),
+            embedding_service=(
+                SimpleNamespace(lookup_cached=lambda text: [1.0, 0.0]) if cached else None
+            ),
+        )
+
+        page = await engine.serve(_build_profile(), limit=6)
+        assert [item.content.topic_group for item in page[:3]] == ["考古", "天文", "建筑"]
+        assert [item.content.topic_group for item in page[3:]] == ["音乐", "潜水", "音乐"]
+        assert page[3].content.title == "音乐 4"
+        assert not llm.calls
+    finally:
+        db.close()
+
+
 async def _serve_cached_pair(
     tmp_path: Path,
     rows: list[tuple[str, float, list[float]]],
