@@ -419,12 +419,21 @@ class PoolCurator:
         The returned dict can be passed as ``score_override`` to the
         engine's diversified batch selector.
         """
+        return self._score(candidates, context)
+
+    def _score(
+        self,
+        candidates: list[DiscoveredContent],
+        context: ScoringContext,
+        aliases: dict[str, set[str]] | None = None,
+    ) -> dict[str, float]:
+        """Apply one scoring policy, optionally recognizing semantic topic aliases."""
         w = self._weights
         scores: dict[str, float] = {}
         for item in candidates:
             base = item.relevance_score * w.relevance
             temporal_bonus = self._temporal_bonus_component(item, context.now) * w.freshness
-            fatigue = self._combined_topic_fatigue(item, context) * w.topic_fatigue
+            fatigue = self._combined_topic_fatigue(item, context, aliases) * w.topic_fatigue
             monotony = (
                 self._source_monotony(
                     item.source_strategy,
@@ -437,7 +446,7 @@ class PoolCurator:
             score = base + temporal_bonus - fatigue - monotony + bonus
 
             # Feedback adjustments (additive, outside weight system)
-            score += self._feedback_adjustment(item, context.feedback)
+            score += self._feedback_adjustment(item, context.feedback, aliases)
             if candidate_amplification_keys(item) & context.over_budget_amplification_keys:
                 score -= _AMPLIFICATION_OVER_BUDGET_PENALTY
 
@@ -656,7 +665,11 @@ class PoolCurator:
         return dict(sorted(Counter(values[identity] for identity in identities).items()))
 
     @staticmethod
-    def _topic_fatigue(topic: str, recent_topics: tuple[str, ...]) -> float:
+    def _topic_fatigue(
+        topic: str,
+        recent_topics: tuple[str, ...],
+        aliases: dict[str, set[str]] | None = None,
+    ) -> float:
         """Saturating fatigue from how often *topic* appeared in recent history.
 
         Curve (with the canonical ``len(recent)=30``):
@@ -677,6 +690,8 @@ class PoolCurator:
         if not label:
             return 0.0
         count = recent_topics.count(label)
+        if aliases and label in aliases:
+            count += sum(t in aliases[label] for t in recent_topics)
         if count == 0:
             return 0.0
         return float(min(1.0, (count**1.5) / max(1, len(recent_topics)) * 5.0))
@@ -686,6 +701,7 @@ class PoolCurator:
         cls,
         item: DiscoveredContent,
         context: ScoringContext,
+        aliases: dict[str, set[str]] | None = None,
     ) -> float:
         """Fatigue across both topic_key (fine) and topic_group (coarse).
 
@@ -698,10 +714,12 @@ class PoolCurator:
         key_fatigue = cls._topic_fatigue(
             (item.topic_key or "").strip(),
             context.recent_topic_keys,
+            aliases,
         )
         group_fatigue = cls._topic_fatigue(
             (item.topic_group or "").strip(),
             context.recent_topic_groups,
+            aliases,
         )
         return max(key_fatigue, group_fatigue)
 
@@ -730,6 +748,7 @@ class PoolCurator:
     def _feedback_adjustment(
         item: DiscoveredContent,
         feedback: FeedbackSignals,
+        aliases: dict[str, set[str]] | None = None,
     ) -> float:
         """Additive score adjustment based on recent user feedback.
 
@@ -748,6 +767,10 @@ class PoolCurator:
         if item.up_mid and item.up_mid in feedback.disliked_up_mids:
             adj -= _FEEDBACK_DISLIKE_UP_PENALTY
         candidate_topics = candidate_feedback_topics(item)
+        if aliases:
+            candidate_topics = candidate_topics.union(
+                *(aliases.get(label, set()) for label in candidate_topics)
+            )
         if candidate_topics & feedback.disliked_topic_keys:
             adj -= _FEEDBACK_DISLIKE_TOPIC_PENALTY
         if candidate_topics & feedback.liked_topic_keys:
@@ -764,114 +787,65 @@ class PoolCurator:
         *,
         embedding_service: SupportsEmbeddingService | None = None,
     ) -> dict[str, float]:
-        """Async version of score_candidates with embedding-based fatigue/feedback.
+        """Add semantic topic matches to the same policy used for exact ranking.
 
-        Uses embedding cosine similarity instead of exact string match for
-        topic_fatigue and feedback_adjustment when embedding_service is available.
+        Only request vectors for non-exact comparisons. A missing vector leaves
+        the exact matches intact and is eligible for retry on the next page.
         """
-        w = self._weights
-        scores: dict[str, float] = {}
-
-        # Pre-embed recent topics and feedback topics for reuse
-        _recent_vecs: dict[str, list[float]] = {}
-        _disliked_vecs: dict[str, list[float]] = {}
-        _liked_vecs: dict[str, list[float]] = {}
-        if embedding_service is not None:
-            for t in set(context.recent_topic_keys):
-                if t.strip():
-                    vec = await embedding_service.embed(t)
-                    if vec:
-                        _recent_vecs[t] = vec
-            for t in context.feedback.disliked_topic_keys:
-                vec = await embedding_service.embed(t)
-                if vec:
-                    _disliked_vecs[t] = vec
-            for t in context.feedback.liked_topic_keys:
-                vec = await embedding_service.embed(t)
-                if vec:
-                    _liked_vecs[t] = vec
+        if embedding_service is None:
+            return self.score_candidates(candidates, context)
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
+        # Fatigue compares like axes. Feedback can match either topic axis,
+        # and an exact match already accounts for that polarity in full.
+        pairs: set[tuple[str, str]] = set()
         for item in candidates:
-            base = item.relevance_score * w.relevance
-            temporal_bonus = self._temporal_bonus_component(item, context.now) * w.freshness
-            monotony = (
-                self._source_monotony(
-                    item.source_strategy,
-                    context.recent_sources,
-                )
-                * w.source_monotony
-            )
-            bonus = self._serendipity_bonus(item.source_strategy) * w.serendipity
+            topics = candidate_feedback_topics(item)
+            for raw, recent in (
+                (item.topic_key, context.recent_topic_keys),
+                (item.topic_group, context.recent_topic_groups),
+            ):
+                label = normalize_amplification_key(raw or "")
+                if label:
+                    pairs.update((label, ref) for ref in recent if ref and ref != label)
+            for signals in (
+                context.feedback.liked_topic_keys,
+                context.feedback.disliked_topic_keys,
+            ):
+                if not topics & signals:
+                    pairs.update((label, ref) for label in topics for ref in signals if ref)
 
-            # Embedding-based topic fatigue (when available) or the
-            # exact-string fallback. Either path takes both axes (topic_key
-            # for fine, topic_group for coarse) and uses the max — so a
-            # candidate trips fatigue if EITHER its specific topic OR its
-            # broader cluster has been served too often recently.
-            topic_label = (item.topic_group or item.topic_key).strip()
-            if embedding_service is not None and topic_label:
-                topic_vec = await embedding_service.embed(topic_label)
-                if topic_vec and _recent_vecs:
-                    sim_count = sum(
-                        cosine_similarity(topic_vec, rv) >= embedding_service.similarity_threshold
-                        for rv in _recent_vecs.values()
-                    )
-                    fatigue = min(
-                        1.0,
-                        (sim_count**1.5) / max(1, len(context.recent_topic_keys)) * 5.0,
-                    )
-                else:
-                    fatigue = self._combined_topic_fatigue(item, context)
-            else:
-                fatigue = self._combined_topic_fatigue(item, context)
-            fatigue *= w.topic_fatigue
+        # The previous scorer embedded candidate labels, fine history and
+        # feedback. Adding the coarse axis must not expand that provider
+        # budget. Reuse available group vectors or retain exact matches.
+        references = (
+            set(context.recent_topic_keys)
+            | context.feedback.liked_topic_keys
+            | context.feedback.disliked_topic_keys
+        )
+        vectors: dict[str, list[float]] = {}
+        lookup = getattr(embedding_service, "lookup_cached", None)
+        if callable(lookup):
+            for ref in sorted({ref for _, ref in pairs} - references):
+                cached = lookup(ref)
+                if cached:
+                    vectors[ref] = cached
 
-            score = base + temporal_bonus - fatigue - monotony + bonus
+        needed: set[str] = set()
+        for label, ref in pairs:
+            if ref in references or ref in vectors:
+                needed.update((label, ref))
+        for label in sorted(needed - vectors.keys()):
+            vec = await embedding_service.embed(label)
+            if vec:
+                vectors[label] = vec
 
-            # Embedding-based feedback adjustment
-            candidate_topics = candidate_feedback_topics(item)
-            candidate_topic_vecs = []
-            if embedding_service is not None:
-                for candidate_topic in candidate_topics:
-                    vector = await embedding_service.embed(candidate_topic)
-                    if vector:
-                        candidate_topic_vecs.append(vector)
-
-            if embedding_service is not None:
-                adj = 0.0
-                if item.up_mid and item.up_mid in context.feedback.disliked_up_mids:
-                    adj -= _FEEDBACK_DISLIKE_UP_PENALTY
-                disliked_topic_match = bool(
-                    candidate_topics & context.feedback.disliked_topic_keys
-                ) or any(
-                    cosine_similarity(topic_vec, disliked_vec)
-                    >= embedding_service.similarity_threshold
-                    for topic_vec in candidate_topic_vecs
-                    for disliked_vec in _disliked_vecs.values()
-                )
-                if disliked_topic_match:
-                    adj -= _FEEDBACK_DISLIKE_TOPIC_PENALTY
-                liked_topic_match = bool(
-                    candidate_topics & context.feedback.liked_topic_keys
-                ) or any(
-                    cosine_similarity(topic_vec, liked_vec)
-                    >= embedding_service.similarity_threshold
-                    for topic_vec in candidate_topic_vecs
-                    for liked_vec in _liked_vecs.values()
-                )
-                if liked_topic_match:
-                    adj += _FEEDBACK_LIKE_TOPIC_BONUS
-                item_franchise = normalize_amplification_key(
-                    getattr(item, "franchise_key", "") or ""
-                )
-                if item_franchise and item_franchise in context.feedback.disliked_franchises:
-                    adj -= _FEEDBACK_DISLIKE_FRANCHISE_PENALTY
-                score += adj
-            else:
-                score += self._feedback_adjustment(item, context.feedback)
-
-            date_decision = self.publication_date_decision(item, now=context.now)
-            scores[item.scoring_key] = max(0.0, score * date_decision.score_multiplier)
-        return scores
+        aliases: dict[str, set[str]] = {}
+        for label, ref in pairs:
+            if label not in vectors or ref not in vectors:
+                continue
+            similarity = cosine_similarity(vectors[label], vectors[ref])
+            if similarity >= embedding_service.similarity_threshold:
+                aliases.setdefault(label, set()).add(ref)
+        return self._score(candidates, context, aliases)

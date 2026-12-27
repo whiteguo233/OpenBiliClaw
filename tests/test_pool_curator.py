@@ -752,6 +752,102 @@ async def test_async_scoring_uses_same_publication_temporal_bonus_as_sync() -> N
     assert async_scores == sync_scores
 
 
+async def test_async_scoring_preserves_the_exposure_budget_without_vectors(tmp_path: Path) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    context = ScoringContext(over_budget_amplification_keys=frozenset({"城市观察"}))
+    cards = [
+        DiscoveredContent(bvid="BV1", topic_group="城市观察", relevance_score=0.92),
+        DiscoveredContent(bvid="BV2", topic_group="考古", relevance_score=0.79),
+    ]
+    sync = curator.score_candidates(cards, context)
+    assert sync[cards[1].scoring_key] > sync[cards[0].scoring_key]
+    assert await curator.score_candidates_async(cards, context) == sync
+
+
+async def test_no_embedding_requests_without_any_topic_to_compare(tmp_path: Path) -> None:
+    class Recorder:
+        similarity_threshold = 0.9
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def embed(self, text: str) -> list[float]:
+            self.calls.append(text)
+            return [1.0, 0.0]
+
+    service = Recorder()
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    context = ScoringContext(over_budget_amplification_keys=frozenset({"考古"}))
+    cards = [DiscoveredContent(bvid="BV1", topic_group="考古", relevance_score=0.9)]
+
+    scores = await curator.score_candidates_async(cards, context, embedding_service=service)
+    assert service.calls == []
+    assert scores == curator.score_candidates(cards, context)
+
+
+async def test_semantic_repeats_count_occurrences_and_embed_each_label_once(tmp_path: Path) -> None:
+    class Topics:
+        similarity_threshold = 0.9
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def embed(self, text: str) -> list[float]:
+            self.calls.append(text)
+            return [0.0, 1.0] if text == "运动" else [1.0, 0.0]
+
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    context = ScoringContext(
+        recent_topic_groups=("声乐", "声乐") + ("",) * 28,
+        feedback=FeedbackSignals(disliked_topic_keys=frozenset({"声乐"})),
+        over_budget_amplification_keys=frozenset({"运动"}),
+    )
+    cards = [
+        DiscoveredContent(bvid=f"BV{i}", topic_group=group, relevance_score=0.88)
+        for i, group in enumerate(("唱歌", "唱歌", "声乐", "运动"))
+    ]
+    service = Topics()
+
+    scores = await curator.score_candidates_async(cards, context, embedding_service=service)
+
+    exact = curator.score_candidates(cards, context)
+    assert (
+        scores[cards[0].scoring_key] == scores[cards[1].scoring_key] == exact[cards[2].scoring_key]
+    )
+    assert scores[cards[2].scoring_key] == exact[cards[2].scoring_key]
+    assert scores[cards[3].scoring_key] == exact[cards[3].scoring_key]
+    assert sorted(service.calls) == sorted(["唱歌", "声乐", "运动"])
+
+
+async def test_coarse_history_extends_fatigue_only_with_available_vectors(tmp_path: Path) -> None:
+    class CachedTopics:
+        similarity_threshold = 0.9
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.cache: dict[str, list[float]] = {}
+
+        def lookup_cached(self, text: str) -> list[float]:
+            return self.cache.get(text, [])
+
+        async def embed(self, text: str) -> list[float]:
+            self.calls.append(text)
+            return [1.0, 0.0]
+
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    cards = [DiscoveredContent(bvid="BV1", topic_group="竹笛", relevance_score=0.90)]
+    ctx = ScoringContext(recent_topic_groups=("笛子",) + ("",) * 29)
+    service = CachedTopics()
+    cold = await curator.score_candidates_async(cards, ctx, embedding_service=service)
+    assert service.calls == []
+    assert cold == curator.score_candidates(cards, ctx)
+
+    service.cache["笛子"] = [1.0, 0.0]
+    warm = await curator.score_candidates_async(cards, ctx, embedding_service=service)
+    assert service.calls == ["竹笛"]
+    assert warm[cards[0].scoring_key] < cold[cards[0].scoring_key]
+
+
 async def test_async_feedback_embedding_checks_key_and_group_once() -> None:
     class FakeEmbeddingService:
         similarity_threshold = 0.99
