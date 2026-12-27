@@ -779,7 +779,7 @@ _EmbeddingProbeOutcome = Literal["ready", "failed", "timed_out"]
 _LAN_IP_TTL_SECONDS = 30.0
 _AUTO_REPLENISH_DEBOUNCE_SECONDS = 30.0
 _FEEDBACK_BATCH_DEBOUNCE_SECONDS = 5.0
-# GET /api/recommendations serves from the pool when the unprocessed history
+# GET /api/recommendations serves from the pool when the visible history
 # window is thinner than this — a first page of 2-3 cards reads as "broken"
 # even though the pool has stock (issue #81 挤牙膏首载).
 _FIRST_PAGE_TOPUP_FLOOR = 10
@@ -10721,14 +10721,22 @@ def create_app(
                     filtered.append(row)
             return filtered
 
-        # Pull a 2x window so the per-franchise cap below still has 20
+        def _visible_page(history: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float]:
+            eligible = _filter_low_confidence(history)
+            if disliked_topics:
+                from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+
+                eligible = filter_recommendation_rows(eligible, disliked_topics)
+            eligible, expires_at = _recommendation_snapshot_rows_and_expiry(eligible)
+            return _cap_by_franchise(eligible, max_per_franchise=2)[:20], expires_at
+
+        # Pull a 2x window so the per-franchise cap still has 20
         # survivors to return after dropping over-represented IPs.
         # Without the wider pool, capping 原神 at 2 in a 20-row request
         # would leave gaps that other items further back in time would
         # have filled.
-        rows = _filter_low_confidence(
-            ctx.database.get_recommendations(limit=40, exclude_processed=True)
-        )
+        history = ctx.database.get_recommendations(limit=40, exclude_processed=True)
+        rows, snapshot_expires_at = _visible_page(history)
 
         # Fresh-install bootstrap + thin-first-page top-up (issue #81):
         # ``recommendations`` table is the write-only history of items we've
@@ -10756,37 +10764,35 @@ def create_app(
             and ctx.recommendation_engine is not None
             and ctx.soul_engine is not None
             and (
-                not rows
+                # Only a genuinely empty history bypasses the debounce.
+                # Recent dislikes can hide all 40 rows on every poll.
+                not history
                 or time.monotonic() - first_page_topup_attempted_at
                 >= _FIRST_PAGE_TOPUP_DEBOUNCE_SECONDS
             )
         ):
+            pool_count = 0
             with suppress(Exception):
                 pool_count_fn = getattr(ctx.database, "count_pool_candidates", None)
                 pool_count = int(pool_count_fn()) if callable(pool_count_fn) else 0
-                if pool_count > 0:
-                    first_page_topup_attempted_at = time.monotonic()
-                    row_count_before = len(rows)
+            if pool_count > 0:
+                first_page_topup_attempted_at = time.monotonic()
+                with suppress(Exception):
+                    row_count_before = len(history)
                     profile = await ctx.soul_engine.get_profile()
                     await ctx.recommendation_engine.serve(profile, limit=10)
-                    rows = _filter_low_confidence(
-                        ctx.database.get_recommendations(limit=40, exclude_processed=True)
-                    )
+                    history = ctx.database.get_recommendations(limit=40, exclude_processed=True)
                     await _publish_pool_status_snapshot()
                     logger.info(
                         "GET /api/recommendations top-up: history had %d "
                         "unprocessed row(s) (pool_count=%d → now %d rows)",
                         row_count_before,
                         pool_count,
-                        len(rows),
+                        len(history),
                     )
-
-        if disliked_topics:
-            from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
-
-            rows = filter_recommendation_rows(rows, disliked_topics)
-        rows, snapshot_expires_at = _recommendation_snapshot_rows_and_expiry(rows)
-        rows = _cap_by_franchise(rows, max_per_franchise=2)[:20]
+            # The inventory read or the serve attempt can cross an expiry
+            # boundary even if the pool was empty or serving failed.
+            rows, snapshot_expires_at = _visible_page(history)
 
         return RecommendationListResponse(
             items=[

@@ -2,6 +2,7 @@
 
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,126 @@ def _stock(db: Database, prefix: str) -> None:
             relevance_score=0.96 - 0.04 * i,
             source="search",
         )
+
+
+@pytest.mark.parametrize(
+    ("blocked", "shared_series", "visible", "new"),
+    [(12, False, 0, 6), (0, True, 2, 6), (3, False, 9, 6), (2, False, 10, 0)],
+)
+def test_home_tops_up_based_on_visible_cards_after_dislikes_and_series_cap(
+    tmp_path: Path, blocked: int, shared_series: bool, visible: int, new: int
+) -> None:
+    class Soul(_Soul):
+        def get_effective_disliked_topics(self) -> list[str]:
+            return ["广告"]
+
+        async def get_profile(self) -> SoulProfile:
+            profile = SoulProfile()
+            profile.preferences.disliked_topics = self.get_effective_disliked_topics()
+            return profile
+
+    with closing(Database(tmp_path / "visible.db")) as db:
+        db.initialize()
+        for i in range(12):
+            key = f"BVpast{i}"
+            topic = "广告" if i < blocked else f"天文{i}"
+            db.cache_content(
+                key,
+                title=key,
+                pool_status="shown",
+                topic_group=topic,
+                franchise_key="同一系列" if shared_series else "",
+                relevance_score=0.9,
+            )
+            db.insert_recommendation(key, topic=topic, confidence=0.9)
+        _stock(db, "BVfresh")
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        app = create_app(database=db, soul_engine=Soul(), recommendation_engine=engine)
+        with closing(TestClient(app)) as client:
+            preview = client.get("/api/recommendations/preview", params={"limit": 20})
+            assert len(preview.json()["items"]) == visible
+            assert db.count_recommendations() == 12
+            cards = client.get("/api/recommendations").json()["items"]
+            assert len(cards) == visible + new
+            assert all(card["topic_label"] != "广告" for card in cards)
+            assert [c["bvid"] for c in cards[new:]] == [c["bvid"] for c in preview.json()["items"]]
+            assert db.count_recommendations() == 12 + new
+
+
+def test_hidden_history_cannot_bypass_top_up_debounce_when_a_snapshot_changes(
+    tmp_path: Path,
+) -> None:
+    class UnavailableSoul(_Soul):
+        reads = 0
+        topics = ["广告"]
+
+        def get_effective_disliked_topics(self) -> list[str]:
+            return self.topics
+
+        async def get_profile(self) -> SoulProfile:
+            self.reads += 1
+            raise RuntimeError("profile unavailable")
+
+    with closing(Database(tmp_path / "debounce.db")) as db:
+        db.initialize()
+        for i in range(12):
+            db.insert_recommendation(f"BVpast{i}", topic="广告", confidence=0.9)
+        _stock(db, "BVnew")
+        soul = UnavailableSoul()
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        app = create_app(database=db, soul_engine=soul, recommendation_engine=engine)
+        with closing(TestClient(app)) as client:
+            assert client.get("/api/recommendations").json()["items"] == []
+            assert soul.reads == 1
+            # A different digest forces a cache miss without waiting for the TTL.
+            soul.topics = ["广告", "综艺"]
+            assert client.get("/api/recommendations").json()["items"] == []
+            assert soul.reads == 1
+            assert db.count_recommendations() == 12
+
+
+def test_card_expiring_while_checking_empty_stock_is_not_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial = datetime.now(UTC)
+    clock = initial
+    advance_on_read = False
+
+    class Clock:
+        @classmethod
+        def now(cls, tz: object) -> datetime:
+            return clock
+
+    class EmptyStock(Database):
+        def count_pool_candidates(self, *args: object, **kwargs: object) -> int:
+            nonlocal clock
+            if advance_on_read:
+                clock = initial + timedelta(hours=2)
+            return 0
+
+    with closing(EmptyStock(tmp_path / "expiry.db")) as db:
+        db.initialize()
+        db.cache_content(
+            "BVsoon",
+            title="临近失效",
+            pool_status="shown",
+            relevance_score=0.9,
+            temporal_class="breaking",
+            temporal_confidence=0.95,
+            temporal_reason="当日新闻，采用三天时效",
+            temporal_policy_version="v1",
+            published_at=(initial - timedelta(days=3) + timedelta(hours=1)).isoformat(),
+        )
+        db.insert_recommendation("BVsoon", confidence=0.9)
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        app = create_app(database=db, soul_engine=_Soul(), recommendation_engine=engine)
+        monkeypatch.setattr("openbiliclaw.api.app.datetime", Clock)
+        with closing(TestClient(app)) as client:
+            assert len(client.get("/api/recommendations/preview").json()["items"]) == 1
+            advance_on_read = True
+            home = client.get("/api/recommendations").json()["items"]
+            assert clock > initial
+            assert home == []
 
 
 @pytest.mark.parametrize(("stored_floor", "floor"), [(0.60, 0.60), (0.72, 0.72), (0.60, 0.72)])
