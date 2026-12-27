@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -26,7 +27,10 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompts import build_preference_analysis_prompt
 from openbiliclaw.llm.service import LLMServiceError, is_llm_rate_limit_error
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
-from openbiliclaw.soul.event_filters import filter_events_by_satisfaction
+from openbiliclaw.soul.event_filters import (
+    eligible_for_profile_history,
+    filter_events_by_satisfaction,
+)
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
 from openbiliclaw.soul.event_provenance import (
     CREATOR_SNAPSHOT_EVENT_TYPES,
@@ -238,6 +242,14 @@ class PreferenceAnalyzer:
         would block for minutes.
         """
         events = self._maybe_filter_events(events)
+        if not events:
+            # No new behavior to explain. Keep the stored state isolated
+            # from downstream mutation and never re-emit old init drafts.
+            retained = deepcopy(
+                {k: v for k, v in existing_preference.items() if k != INIT_COGNITION_CONTEXT_KEY}
+            )
+            await self._emit_progress(progress_callback, 1, 1)
+            return retained
         now_reference = datetime.now(UTC)
         awareness_reference: datetime | None = (
             now_reference if ground_init_awareness or archive_historical_interests else None
@@ -555,7 +567,7 @@ class PreferenceAnalyzer:
         self,
         events: list[dict[str, object]],
     ) -> list[dict[str, object]]:
-        """Drop passive negative events when the flag is on.
+        """Select behavior rows before both planning and actual preference extraction.
 
         The ``"unknown"`` bucket is included so pre-classification legacy
         rows (NULL ``inferred_satisfaction``) still feed the analyzer.
@@ -563,6 +575,10 @@ class PreferenceAnalyzer:
         satisfaction evidence, but they are still useful preference context.
         Explicit dislike feedback is kept so it can feed disliked_topics.
         """
+        # UI receipts and hypothesis verdicts are outside content analysis
+        # regardless of the optional satisfaction filter. Exclude them before
+        # they can split a request or affect the platform mix.
+        events = [event for event in events if eligible_for_profile_history(event)]
         if not self.satisfaction_filter_enabled:
             return events
         filtered = [event for event in events if self._keeps_event_under_satisfaction_filter(event)]

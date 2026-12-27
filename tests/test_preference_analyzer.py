@@ -1783,6 +1783,93 @@ async def test_analyze_events_passes_unfiltered_when_satisfaction_flag_off() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("satisfaction_filter", [False, True])
+@pytest.mark.parametrize("snapshot", [False, True])
+async def test_preferences_reserve_chunks_for_behavior_and_keep_content_dislikes(
+    satisfaction_filter: bool,
+    snapshot: bool,
+) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service, satisfaction_filter_enabled=satisfaction_filter)
+    events = [
+        {"event_type": "hover", "title": "悬停记录"},
+        {"event_type": "reshuffle", "title": "换批记录"},
+        {
+            "event_type": "feedback",
+            "title": "猜测裁决",
+            "metadata": json.dumps({"hypothesis": "猜测裁决", "signal": "reject"}),
+        },
+        {
+            "event_type": "feedback",
+            "title": "不喜欢的教程",
+            "inferred_satisfaction": "negative",
+            "metadata": {"feedback_type": "dislike", "event_namespace": "recommendation"},
+        },
+        {
+            "event_type": "favorite",
+            "title": "收藏的食谱",
+            "metadata": {"snapshot": snapshot},
+        },
+    ]
+    await analyzer.analyze_events(events=events, existing_preference={}, event_chunk_size=3)
+    # Undated imported favorites must still be isolated from live feedback.
+    assert len(service.calls) == (2 if snapshot else 1)
+    prompts = [str(call["user_input"]) for call in service.calls]
+    if snapshot:
+        assert not any("不喜欢的教程" in p and "收藏的食谱" in p for p in prompts)
+    prompt = "".join(prompts)
+    assert "悬停记录" not in prompt and "换批记录" not in prompt and "猜测裁决" not in prompt
+    assert "不喜欢的教程" in prompt and "dislike" in prompt
+    assert "收藏的食谱" in prompt
+    assert len(events) == 5
+    if not snapshot:
+        assert analyzer.planned_batch_count(events, event_chunk_size=3) == len(service.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        [
+            {"event_type": "scroll"},
+            {"event_type": "feedback", "metadata": {"event_namespace": "probe"}},
+        ],
+        [
+            {
+                "event_type": "click",
+                "inferred_satisfaction": "negative",
+                "satisfaction_reason": "quick_exit",
+            }
+        ],
+        [],
+    ],
+)
+async def test_empty_preference_evidence_skips_provider_and_completes_progress(
+    events: list[dict[str, object]],
+) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service)
+    likes = [{"name": "算法", "weight": 0.67}]
+    existing = {
+        "interests": likes,
+        "disliked_topics": ["营销"],
+        "_init_cognition_context": {"old": True},
+    }
+    progress = []
+
+    async def on_progress(done: int, total: int) -> None:
+        progress.append((done, total))
+
+    result = await analyzer.analyze_events(
+        events=events, existing_preference=existing, progress_callback=on_progress
+    )
+    assert service.calls == []
+    assert result == {"interests": likes, "disliked_topics": ["营销"]}
+    assert result["interests"] is not likes and "_init_cognition_context" in existing
+    assert progress == [(1, 1)]
+
+
+@pytest.mark.asyncio
 async def test_analyze_events_default_drops_quick_exit_but_keeps_explicit_dislike() -> None:
     """Default path should drop accidental quick exits but retain explicit dislikes.
 

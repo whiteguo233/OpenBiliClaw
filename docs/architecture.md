@@ -7,7 +7,9 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 ## 系统概览
 
 ```text
-Local evidence → skip UI telemetry and profile verdicts → sample history + bounded observations and hypotheses → portrait
+Local evidence → skip UI telemetry and profile verdicts
+               ├ satisfaction filter → timed preference batches or retain prior state if empty
+               ├ sample history + bounded observations and hypotheses → portrait
                └ user statements and explicit confirmations → personal evidence
 Profile / awareness / insight → validate text, evidence & finite scores → store usable rows
 Role / posture decisions → one complete object with unique keys → check typed fields
