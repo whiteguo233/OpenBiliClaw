@@ -10,6 +10,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field, replace
+from itertools import combinations
 from typing import TYPE_CHECKING, Any, Protocol
 
 from openbiliclaw.discovery.engine import (
@@ -49,6 +50,38 @@ if TYPE_CHECKING:
     from openbiliclaw.soul.profile import SoulProfile
 
 _ExploreRequest = tuple[str, float, bool, str, ClaimedKeyword | None]
+
+# Same 0.85 gate as the original domain filter. In the 2026-12-28
+# 48-topic replay, four hits was the smallest crowd that kept every
+# long-label synonym decision under both tested encoders. Recalibrate
+# on embedding model or language changes.
+_MIN_COLLISION_MATCHES = 4
+
+
+def _ambiguous_domain_match(
+    domain: str,
+    candidate: PreparedEmbedding,
+    matches: list[tuple[str, PreparedEmbedding]],
+) -> bool:
+    """Detect uninformative exact collisions among unrelated short labels."""
+    if len(matches) < _MIN_COLLISION_MATCHES:
+        return False
+
+    def letters(text: str) -> set[str]:
+        return {char for char in text.casefold() if char.isalnum()}
+
+    characters = letters(domain)
+    neighbors = [(chars, ref) for name, ref in matches if (chars := letters(name))]
+    if len(neighbors) < _MIN_COLLISION_MATCHES:
+        return False
+    if not any(candidate.coordinates == ref.coordinates for _, ref in neighbors):
+        return False
+    if not characters or any(not characters.isdisjoint(chars) for chars, _ in neighbors):
+        return False
+    return any(
+        left.coordinates == right.coordinates and left_chars.isdisjoint(right_chars)
+        for (left_chars, left), (right_chars, right) in combinations(neighbors, 2)
+    )
 
 
 # Minimal contract — explore only needs the topic-group-coverage query
@@ -584,12 +617,22 @@ class ExploreStrategy(DiscoveryStrategy):
             return False
         if not candidate.usable:
             return False
+        lookup = cached_embedding_lookup(self.embedding_service)
+        matches: list[tuple[str, PreparedEmbedding]] = []
         for name in current_interests.values():
             cache_key = (name, len(raw))
             reference = interest_vectors.get(cache_key)
             if reference is None:
                 try:
-                    vector = await self.embedding_service.embed(name)
+                    # After the original first match, only cached evidence
+                    # can make the decision more specific. Never spend an
+                    # additional provider request to check for collisions.
+                    if matches:
+                        if lookup is None:
+                            continue
+                        vector = lookup(name)
+                    else:
+                        vector = await self.embedding_service.embed(name)
                     if len(vector) != len(raw):
                         continue
                     reference = PreparedEmbedding(vector)
@@ -599,9 +642,10 @@ class ExploreStrategy(DiscoveryStrategy):
                     continue
                 interest_vectors[cache_key] = reference
             if candidate.similarity(reference) >= 0.85:
-                logger.debug("Explore domain rejected (semantic): %r ≈ %r", domain, name)
-                return True
-        return False
+                if len(current_interests) < _MIN_COLLISION_MATCHES:
+                    return True
+                matches.append((name, reference))
+        return bool(matches) and not _ambiguous_domain_match(domain, candidate, matches)
 
     @staticmethod
     def _normalize_domain_key(value: str) -> str:

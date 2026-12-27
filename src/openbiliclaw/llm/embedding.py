@@ -356,6 +356,11 @@ class PreparedEmbedding:
         self._norm = math.sqrt(squared) if math.isfinite(squared) else 0.0
 
     @property
+    def coordinates(self) -> tuple[float, ...]:
+        """Return the immutable original coordinates for exact collision checks."""
+        return self._values
+
+    @property
     def usable(self) -> bool:
         """Whether the snapshot has a positive, finite norm."""
         return self._norm > 0.0

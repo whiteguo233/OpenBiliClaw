@@ -833,6 +833,121 @@ class _ExploreVectors:
 
 
 @pytest.mark.asyncio
+async def test_explore_keeps_a_new_direction_when_unrelated_interest_vectors_collapse() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    known = ["围棋", "陶艺", "吉他", "壁画", "纪录片"]
+    provider = _ExploreVectors(
+        {
+            "围棋": [1.0, 0.0],
+            "陶艺": [1.0, 0.0],
+            "吉他": [0.99, 0.05],
+            "壁画": [0.98, 0.1],
+            "纪录片": [0.0, 1.0],
+            "帆船": [1.0, 0.0],
+            "棋艺": [1.0, 0.0],
+            "纪实影像": [0.1, 0.95],
+        }
+    )
+    embeddings = EmbeddingService(provider)
+    for name in known:
+        await embeddings.embed(name)
+    provider.calls.clear()
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in known]
+        )
+    )
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"围棋","queries":["围棋布局"]},'
+            '{"domain":"棋艺","queries":["棋局复盘"]},'
+            '{"domain":"纪实影像","queries":["纪实片"]},'
+            '{"domain":"帆船","queries":["海上航行"]}]}'
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+
+    await strategy.discover(profile)
+
+    assert client.calls == ["海上航行"]
+    assert provider.calls == ["棋艺", "纪实影像", "帆船"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [0, 2, 3, 4])
+async def test_explore_checks_collisions_without_extra_provider_requests(warm: int) -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    names = ["围棋", "陶艺", "吉他", "壁画"]
+    provider = _ExploreVectors({name: [1.0, 0.0] for name in [*names, "帆船"]})
+    embeddings = EmbeddingService(provider)
+    for name in names[:warm]:
+        await embeddings.embed(name)
+    provider.calls.clear()
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in names]
+        )
+    )
+    llm = FakeLLMService(['{"domains":[{"domain":"帆船","queries":["海上航行"]}]}'])
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+
+    await strategy.discover(profile)
+
+    assert client.calls == (["海上航行"] if warm == 4 else [])
+    assert provider.calls == (["帆船"] if warm else ["帆船", "围棋"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "angles", "target"),
+    [
+        (["围棋", "陶艺", "吉他", "壁画"], [0.0, 0.0, 0.1, 0.2], 0.05),
+        (["围棋", "陶艺", "吉他", "壁画"], [0.0, 0.05, 0.1, 0.2], 0.0),
+        (["围棋", "棋谱", "吉他", "壁画"], [0.0, 0.0, 0.1, 0.2], 0.0),
+        (["围棋", "！", "吉他", "壁画"], [0.0, 0.0, 0.1, 0.2], 0.0),
+    ],
+)
+async def test_explore_requires_independent_evidence_of_an_exact_collision(
+    names: list[str], angles: list[float], target: float
+) -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    vectors = {name: [1.0, value] for name, value in zip(names, angles, strict=True)}
+    provider = _ExploreVectors({**vectors, "帆船": [1.0, target]})
+    embeddings = EmbeddingService(provider)
+    for name in names:
+        await embeddings.embed(name)
+    provider.calls.clear()
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in names]
+        )
+    )
+    llm = FakeLLMService(['{"domains":[{"domain":"帆船","queries":["海上航行"]}]}'])
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+
+    await strategy.discover(profile)
+
+    assert client.calls == []
+    assert provider.calls == ["帆船"]
+
+
+@pytest.mark.asyncio
 async def test_explore_skips_semantic_comparisons_without_interests() -> None:
     from openbiliclaw.discovery.strategies.explore import ExploreStrategy
     from openbiliclaw.llm.embedding import EmbeddingService

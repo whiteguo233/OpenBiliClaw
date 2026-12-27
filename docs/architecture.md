@@ -29,6 +29,7 @@ latest explicit preferences → platform and author from the same item → curat
 classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
 batch copy → reject echoed settings → match IDs → check quotes → save valid pairs or use existing copy
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
+explore → match names → check repeated embedding coordinates in cache → apply search budget
 eligible tags → interest_matching (mentions + semantic evidence) → discovery hints / live copy
 live copy → one vector lookup per distinct text in the batch → shared or per-card interests
 
@@ -547,6 +548,7 @@ Web durable turn 只在成功 completion CAS 后交接认知与成功事件；�
 - 「已消费」事件（`view` / `favorite` / `like` / `coin`，2026-07-26 起不再只有 `view`）在与事件行相同的 SQLite 事务内 upsert canonical `seen_items(source_platform:content_id)`；旧库按游标回填全部历史，类型集扩大时按 `scanned_event_types_version` 自动倒回重扫一次，不再用“最近 2000 条”扫描充当推荐去重。另有两条**非事件**入口：account sync 每轮把完整 B 站收藏快照经 `Database.mark_items_seen()` 直接写入账本；三端惊喜卡“× / 看过了”经 `Database.mark_delight_seen()` 先写 canonical ledger、再置 `delight_notified`。二者都幂等且不产生偏好事件，因此不会重复计入学习信号。普通推荐与 delight 动态阈值、打分 backlog、计数、pending 出口统一硬过滤这份账本。`reshuffle` 只记录一次强度 `0.1`、satisfaction-neutral 的批次导航事实，不把当前十张卡伪装成十条负反馈。
 
 ### Content Discovery (`discovery/`)
+- 探索短词先比较文字。向量命中后，仅借助已缓存的有效兴趣向量核对碰撞。多个无共同字词的名称出现相同向量时，保留符合条件的新方向供后续检索。
 - 搜索和探索把实际需求数量与画像分开发送。多平台常规补词保留各平台历史，验证字符串并过滤近期同类词后按缺口写入。解析失败不占用后续缓存，扩展搜索共享 B 站搜索解析器。输出要求只列字段，避免示例选题干扰。可识别外层包装，显式空数组仍表示本轮弃权。
 - 灵感搜索的 24 个证据名额按兴趣轮流分配。只有同一兴趣、同次搜索且来源元数据一致的材料才合并提取词。对可明确识别的 B 站、抖音视频与 X 帖子，将长编号换成本轮证据标识。方向与关键词按组恢复完整记录。模型新建的检索方向在写入和向量化前核对所属兴趣，并将该兴趣已知的标识还原为原始链接。
 - 多策略内容发现覆盖十四平台与 Web：B 站四策略、小红书、抖音、YouTube、TikTok、X、GitHub、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、Instagram 与 Web。`runtime.source_policy` 以默认 `5:1:1:1:1:1:1:1:1:1:1:1:1:1:1` 比例补池，关闭来源不占 quota，Web 没有 enabled recipe 时也不占 quota；GitHub 的 `search/ranked/latest` 只读取公开 repository，分支预算在 canonical 去重和最终保留后扣减。统一 `KeywordPlanner` 只生产并管理关键词生命周期，实际抓取、去重与候选入池仍由来源 producer 负责。

@@ -28,11 +28,13 @@ def test_prepared_embeddings_keep_pairwise_scores_exact_after_source_mutation() 
     vectors = [[rng.uniform(-1, 1) for _ in range(37)] for _ in range(19)]
     vectors.extend([[1.0], [-1.0], [2.0, 3.0], [], [0.0], [1e308], [1e-250], [float("nan")]])
     prepared = [PreparedEmbedding(vector) for vector in vectors]
+    coordinates = tuple(vectors[0])
     expected = [[cosine_similarity(a, b) for b in vectors] for a in vectors]
     for vector in vectors:
         vector.clear()
 
     assert all(entry.usable for entry in prepared[:-5])
+    assert prepared[0].coordinates == coordinates
     assert not any(entry.usable for entry in prepared[-5:])
     assert [[a.similarity(b) for b in prepared] for a in prepared] == expected
 

@@ -137,6 +137,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 查询画像向量相似度 | 已实现 | `PreparedEmbedding` 固定分量快照和范数，供同一批次的多次比较使用，累加顺序与 `cosine_similarity` 一致。 |
+| 向量分量核对 | 已实现 | 可以从预计算向量读取不可变分量，区分完全相同的表示与仅余弦接近的表示。 |
 | 推荐向量入口审计 | 已实现 | `scripts/audit_sponsored_coverage.py` 记录发现兴趣匹配、异步候选排序、实时文案三处复用后的实际调用点。生成[调用清单](../testing/sponsored-task-inventory.json)后按模块核对，向量仍使用独立配置的 `EmbeddingService`。 |
 | 分站搜索词解析 | 已实现 | 只接受指定数组内已闭合的非空字符串。去重后交给平台做搜索词或标签处理，不把对象、数字或布尔值转换为词。 |
 | 认知偏好复用 | 已实现 | 旧版输入保留完整偏好块，只从画像快照删除可验证的重复列表。两份记录不一致时保留原字段。 |
@@ -317,6 +318,7 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `prompts.distinct_search_terms(value, limit, *, exclude=(), forbidden=())` 只接收含文本词条的数组，剔除已占用的词和指定的禁用片段后再计数。合并规划中的 `explore_domains` 在同一回复的探索方向间去重，保留原始拼写和方向归属。常规搜索词仍按平台独立处理。
 
 `embedding.PreparedEmbedding(values)` 在内存中保留分量副本，一次计算二范数。
+`PreparedEmbedding.coordinates` 返回构造时的不可变分量元组。完全相等只描述模型输出，不表示两个词必然同义。
 `usable` 表示范数为有限正数。`similarity(other)` 返回余弦相似度，维度不一致、
 任一方不可用或结果非有限时返回 0。只做一次比较时仍可调用 `cosine_similarity(a, b)`。
 
