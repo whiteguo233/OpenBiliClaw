@@ -129,6 +129,10 @@ the source only has a generic prefix. Withdrawn and discounted actions keep
 separate markers. The title-only route filters these before sampling.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
+In preference and awareness inputs, only raw members of a creator inventory
+collapse into one row. Live follows on the same platform and previously
+summarized inventories keep their own place in the batch.
+
 Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 `build_shared_evaluation_profiles()` 将相同负偏好/风格/场景因子化到共享 `profile`；
 多候选时，每条候选都已选中且完全相同的整字段也可共享一次。

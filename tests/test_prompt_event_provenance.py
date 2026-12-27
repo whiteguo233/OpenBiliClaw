@@ -48,6 +48,36 @@ def test_preference_prompt_collapses_a_follow_import() -> None:
     assert "2026-10-27 04:56:39" not in user_prompt
 
 
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_preference_prompt_keeps_a_live_follow_beside_imported_creators(
+    view: str, position: int
+) -> None:
+    events = [
+        _snapshot_follow("旧关注甲", 1_584_271_945),
+        _snapshot_follow("旧关注乙", 1_700_000_000),
+    ]
+    events.insert(
+        position,
+        {
+            "event_type": "follow",
+            "title": "刚关注的木雕课",
+            "metadata": {"timestamp": 1_790_000_000, "source": "account_sync"},
+        },
+    )
+    messages = build_preference_analysis_prompt(
+        events=events, existing_preference={}, input_view=view
+    )
+    user = messages[1]["content"]
+    rows = json.loads(user.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert len(rows) == 2
+    live, inventory = rows if position == 0 else reversed(rows)
+    assert live["title"] == "刚关注的木雕课"
+    assert "snapshot_total" not in live["metadata"]
+    assert inventory["metadata"]["snapshot_total"] == 2
+    assert inventory["metadata"]["creators"] == ["旧关注甲", "旧关注乙"]
+
+
 def test_preference_prompt_marks_undated_rows_as_time_unknown() -> None:
     events = [
         {

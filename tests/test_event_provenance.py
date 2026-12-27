@@ -159,6 +159,21 @@ def test_snapshot_follow_batch_collapses_into_one_inventory_row() -> None:
     assert "2020" in str(row["context"])
 
 
+def test_prepared_inventories_keep_creator_names_and_counts_when_replayed() -> None:
+    first = prepare_cognition_events([_follow("甲"), _follow("乙")])
+    second = prepare_cognition_events([_follow("丙"), _follow("丁")])
+    live = _follow("新增", snapshot=False, mtime=1_790_000_000)
+    events = [*first, live, *second, _follow("另一个导入")]
+    before = json.dumps(events, ensure_ascii=False, sort_keys=True)
+    rows = prepare_cognition_events(events)
+    assert rows[0] == first[0]
+    assert rows[1]["title"] == "新增"
+    assert rows[2] == second[0]
+    assert rows[3]["title"] == "另一个导入"
+    assert prepare_cognition_events(rows) == rows
+    assert json.dumps(events, ensure_ascii=False, sort_keys=True) == before
+
+
 def test_single_new_follow_is_still_behaviour_not_inventory() -> None:
     """Steady-state sync discovering one new creator is a real action."""
     row = _follow("新关注", mtime=1_790_000_000, snapshot=False)

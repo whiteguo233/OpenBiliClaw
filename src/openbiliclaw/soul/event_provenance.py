@@ -261,17 +261,21 @@ def collapse_snapshot_creators(
     the creator names (``metadata.creators``) and the real follow window
     (``first_at`` / ``last_at``) so affinity and timeframe survive.
 
-    Groups of fewer than two rows are left untouched: one newly followed
-    creator during steady-state sync is a genuine action.
+    Only raw imported follows participate. A live follow and a previously
+    summarized inventory retain their own positions, even on the same source.
+    Groups of fewer than two raw rows are left untouched.
     """
     groups: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
-    for event in events:
-        if not is_snapshot_event(event):
-            continue
+    membership: dict[int, tuple[str, str]] = {}
+    for index, event in enumerate(events):
         event_type = event_type_of(event)
         if event_type not in CREATOR_SNAPSHOT_EVENT_TYPES:
             continue
-        groups.setdefault((event_type, event_source_platform(event)), []).append(event)
+        if not is_snapshot_event(event) or SNAPSHOT_TOTAL_METADATA_KEY in event_metadata(event):
+            continue
+        key = (event_type, event_source_platform(event))
+        membership[index] = key
+        groups.setdefault(key, []).append(event)
 
     collapsible = {key: rows for key, rows in groups.items() if len(rows) >= 2}
     if not collapsible:
@@ -279,15 +283,17 @@ def collapse_snapshot_creators(
 
     emitted: set[tuple[str, str]] = set()
     collapsed: list[dict[str, Any]] = []
-    for event in events:
-        key = (event_type_of(event), event_source_platform(event))
-        if key not in collapsible:
+    for index, event in enumerate(events):
+        # A live follow shares its kind and platform with an inventory,
+        # but was never a member. Emit the inventory at its first real row.
+        group = membership.get(index)
+        if group is None or group not in collapsible:
             collapsed.append(dict(event))
             continue
-        if key in emitted:
+        if group in emitted:
             continue
-        emitted.add(key)
-        collapsed.append(_snapshot_creator_row(key, collapsible[key]))
+        emitted.add(group)
+        collapsed.append(_snapshot_creator_row(group, collapsible[group]))
     return collapsed
 
 
