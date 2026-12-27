@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -631,6 +632,33 @@ def test_compact_prompt_builders_preserve_legacy_and_system_bytes(case_index: in
     assert compact[0] == explicit_legacy[0]
     assert len(compact[1]["content"]) <= len(explicit_legacy[1]["content"]) * maximum_ratio
     assert fixture == before
+
+
+@pytest.mark.parametrize(
+    ("view", "original_bytes", "digest"),
+    [
+        ("legacy", 10005, "29b66cad1ccddcf42c9ad01a853d8608419af424927e69ba54866f86db424863"),
+        ("compact-v1", 8139, "fd9984e5330eba8e9a4cdcfd4c5a9aa16cfdd5c04808ff0aa8d38f25ff15c397"),
+    ],
+)
+def test_preference_rows_keep_the_system_and_all_decoded_evidence(
+    view: str, original_bytes: int, digest: str
+) -> None:
+    # 82e49d87b, before changing the whitespace in either named view.
+    _, builder, kwargs, _ = _prompt_cases(_fixture())[0]
+    system, user = (m["content"] for m in builder(**kwargs, input_view=view))
+    sections = {
+        key: user.split(f"<{key}>")[1].split(f"</{key}>")[0].strip()
+        for key in ("existing_preference", "recent_awareness", "active_insights", "event_batch")
+    }
+    data = {key: json.loads(raw) for key, raw in sections.items()}
+    canonical = json.dumps(
+        [system, data], sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    assert hashlib.sha256(canonical.encode()).hexdigest() == digest
+    for key, expected_rows in (("recent_awareness", 2), ("active_insights", 2), ("event_batch", 9)):
+        assert len(sections[key].splitlines()) == expected_rows
+    assert len(user.encode()) < original_bytes
 
 
 @pytest.mark.parametrize("view", ["legacy", "compact-v1"])

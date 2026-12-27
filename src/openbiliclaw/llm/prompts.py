@@ -52,9 +52,11 @@ def _compact_task_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _compact_task_rows(rows: Sequence[object]) -> str:
+def _compact_task_rows(
+    rows: Sequence[object], *, render: Callable[[object], str] = _compact_task_json
+) -> str:
     """Separate evidence records visually without indenting nested fields."""
-    return "[" + ",\n".join(_compact_task_json(row) for row in rows) + "]"
+    return "[" + ",\n".join(render(row) for row in rows) + "]"
 
 
 def content_evaluation_clock(*, now: datetime | None = None) -> tuple[str, str]:
@@ -479,11 +481,8 @@ def build_preference_analysis_prompt(
     ``awareness_notes`` / ``active_insights`` are optional cognition context —
     the incremental interest line passes its recent tail so a batch of events
     is interpreted against what the system already believes about the user,
-    not in a vacuum. ``None`` keeps the prompt byte-identical to the
-    pre-context builder, which is what every other caller (init chunks,
-    feedback batch) still sends: their replay invariance is preserved by
-    construction. Sections are ordered stable → variable so the provider-side
-    prompt cache keeps its prefix.
+    not in a vacuum. Both named views use the same stable ordering and
+    keep one evidence record per line. Omit absent context sections.
     """
     from openbiliclaw.sources.event_format import render_retraction_marked_events
 
@@ -496,83 +495,31 @@ def build_preference_analysis_prompt(
     # Provenance first: the model must never see an ingest timestamp dressed up
     # as event time, and an account import must not arrive as N behaviour rows.
     rendered_events = prepare_cognition_events(render_retraction_marked_events(events))
+    notes: Sequence[object] = awareness_notes or ()
+    insights: Sequence[object] = active_insights or ()
     if selected_view == "compact-v1":
         profile_view = build_cognition_profile_view_v1(
             preference_summary=existing_preference,
             recent_awareness=awareness_notes,
             active_insights=active_insights,
         )
-        sections = [
-            "<existing_preference>",
-            json.dumps(
-                profile_view.stable_preference,
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</existing_preference>",
-        ]
-        if profile_view.recent_awareness:
-            sections += [
-                "<recent_awareness>",
-                json.dumps(
-                    profile_view.recent_awareness,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-                "</recent_awareness>",
-            ]
-        if profile_view.active_insights:
-            sections += [
-                "<active_insights>",
-                json.dumps(
-                    profile_view.active_insights,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-                "</active_insights>",
-            ]
-        sections += [
-            "<event_batch>",
-            json.dumps(
-                build_cognition_event_view_v1(rendered_events).as_list(),
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            ),
-            "</event_batch>",
-        ]
-        return [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": "\n\n".join(sections)},
-        ]
+        existing_preference = profile_view.stable_preference
+        notes = profile_view.recent_awareness
+        insights = profile_view.active_insights
+        rendered_events = build_cognition_event_view_v1(rendered_events).as_list()
 
     sections = [
         "<existing_preference>",
-        json.dumps(existing_preference, ensure_ascii=False, indent=2),
+        _compact_task_json(existing_preference),
         "</existing_preference>",
     ]
-    if awareness_notes:
-        sections += [
-            "<recent_awareness>",
-            json.dumps(awareness_notes, ensure_ascii=False, indent=2, sort_keys=True),
-            "</recent_awareness>",
-        ]
-    if active_insights:
-        sections += [
-            "<active_insights>",
-            json.dumps(active_insights, ensure_ascii=False, indent=2, sort_keys=True),
-            "</active_insights>",
-        ]
+    if notes:
+        sections += ["<recent_awareness>", _compact_task_rows(notes), "</recent_awareness>"]
+    if insights:
+        sections += ["<active_insights>", _compact_task_rows(insights), "</active_insights>"]
     sections += [
         "<event_batch>",
-        json.dumps(
-            rendered_events,
-            ensure_ascii=False,
-            indent=2,
-        ),
+        _compact_task_rows(rendered_events, render=_query_json),
         "</event_batch>",
     ]
     user_prompt = "\n\n".join(sections)
@@ -1319,7 +1266,7 @@ def build_insight_prompt(
 
 
 def _query_json(value: object) -> str:
-    """Stable keyword input, with one space after keys and no array indentation."""
+    """Stable keyword or event JSON, with one space after keys and no array indentation."""
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ": "))
 
 

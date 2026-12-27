@@ -141,6 +141,10 @@ byte-identical across calls**. So:
    Ordinary soul profile builds use `_compact_task_json()` for preferences,
    `_compact_task_rows()` for awareness and insights, and sorted JSON with
    `indent=0` for history so each title and action keeps its line.
+   Both preference views use `_compact_task_json` for stable preference and
+   `_compact_task_rows` for notes, insights and events. Pass `render=_query_json`
+   for events to retain the space after keys. Measure the actual rendering
+   when fitting independent chunks.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a
