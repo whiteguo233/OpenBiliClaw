@@ -7032,6 +7032,44 @@ def test_pool_copy_preserves_valid_text_when_the_writer_echoes_tone_settings(
         db.close()
 
 
+def test_seen_ledger_keeps_legacy_aliases_isolated_from_foreign_bv_ids(tmp_path: Path) -> None:
+    db = Database(tmp_path / "seen.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVFOREIGN", title="本站未看", source="search")
+        _seed_visible(db, "BVLEGACY", title="旧记录", source="search")
+        ledger = [
+            ("bilibili:BVLEGACY", " BILI ", "BVLEGACY"),
+            ("bilibili:BVRAW", "bilibili", "BVRAW"),
+            ("bilibili:av42", "bilibili", "av42"),
+            ("youtube:BVFOREIGN", "youtube", "BVFOREIGN"),
+        ]
+        db.conn.executemany(
+            """
+            INSERT INTO seen_items (
+                item_key, source_platform, content_id, first_event_id, last_event_id,
+                first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            ledger,
+        )
+        db.conn.commit()
+        db.conn.execute("PRAGMA reverse_unordered_selects = ON")
+        keys = {key for key, _, _ in ledger}
+        raw = {"BVLEGACY", "BVRAW"}
+        assert db.get_recent_viewed_content_keys(limit=1) == keys | raw
+        assert db.get_recent_viewed_bvids(limit=1) == raw
+        db.get_seen_bvids().clear()
+        db.get_seen_content_keys().clear()
+        assert db.get_seen_bvids() == raw
+        assert db.get_seen_content_keys() == keys | raw
+        snapshot = db.load_pool_serve_snapshot(limit=5)
+        assert snapshot.seen_bvids == raw
+        assert [c["bvid"] for c in snapshot.candidate_rows] == ["BVFOREIGN"]
+    finally:
+        db.close()
+
+
 def test_regular_and_surprise_reads_skip_retired_inventory(tmp_path: Path) -> None:
     """The active window costs about the same after adding a large archive."""
     db = Database(tmp_path / "pool-window.db")

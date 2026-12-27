@@ -12353,21 +12353,22 @@ class Database:
             cached_keys, cached_bvids = cached
             return set(cached_keys), set(cached_bvids)
 
-        rows = conn.execute(
-            """
-            SELECT item_key, source_platform, content_id
-            FROM seen_items
-            ORDER BY item_key
-            """
-        ).fetchall()
-        seen_keys = {str(row["item_key"]) for row in rows if str(row["item_key"] or "")}
-        seen_bvids = {
-            str(row["content_id"])
-            for row in rows
-            if canonical_source_platform(str(row["source_platform"] or ""))
-            == _BILIBILI_SOURCE_FAMILY
-            and str(row["content_id"] or "").startswith("BV")
-        }
+        # The all-time ledger is unbounded. Build both sets in one scan
+        # without sorting or retaining a second copy as sqlite3.Row objects.
+        seen_keys: set[str] = set()
+        seen_bvids: set[str] = set()
+        with closing(conn.cursor()) as cursor:
+            cursor.row_factory = None
+            cursor.execute("SELECT item_key, source_platform, content_id FROM seen_items")
+            for item_key, platform, content_id in cursor:
+                if item_key:
+                    seen_keys.add(str(item_key))
+                raw_id = str(content_id or "")
+                if raw_id.startswith("BV") and (
+                    platform == _BILIBILI_SOURCE_FAMILY
+                    or canonical_source_platform(str(platform or "")) == _BILIBILI_SOURCE_FAMILY
+                ):
+                    seen_bvids.add(raw_id)
         seen_keys.update(seen_bvids)
         with self._seen_state_lock:
             self._seen_state_cache.clear()
