@@ -37,3 +37,11 @@ pytest -q tests/test_pool_curator.py tests/test_recommendation_engine.py \
   tests/test_recommendation_exclusion.py tests/test_platform_spread*.py \
   tests/test_pool_snapshot.py tests/test_serve_snapshot.py
 ```
+
+## 跨平台与反馈窗口
+
+`tests/test_recommendation_signal_identity.py` 在临时数据库放入两个平台同号、题材不同的条目。检查首页读取的题材、24 小时窗口、通知确认、反馈目标和封面归属，并倒序提交反馈，重试更正前的操作。缺少平台键的旧记录只在归属唯一时参与反馈匹配。`test_serve_feedback_window_counts_only_preference_signals` 用两格的窗口检查评论、关闭、低分隐藏不会挤走有效偏好。
+
+本地只读样本共 7,330 条推荐记录，最新 30 条带反馈的记录中有 25 次明确偏好。样本未出现跨平台原生 ID 冲突，因此只用构造案例验证冲突，不估算这项修复的线上发生率。
+
+在同一个 SQLite 只读事务中，交错运行起点与调整后的查询，先预热 5 次，再各计时 100 次。查询最近 30 条反馈的中位耗时从 4.829 ms 降至 1.275 ms（仅筛选偏好时是 1.037 ms）。最近 30 条推荐的中位耗时从 0.530 ms 到 0.516 ms。测试包含取回查询结果，不含完整请求、模型或界面耗时。这里的调整只包括偏好窗口和跨平台匹配。

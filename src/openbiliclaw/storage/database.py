@@ -1109,6 +1109,17 @@ _CHAT_SESSION_TURN_MEMBERSHIP_SQL = (
     "AND t.session_id = s.session_id)"
 )
 
+# Use the same identity for recommendation history, feedback and fatigue
+# (recommendations aliased r). A legacy native ID is only safe if unique.
+_RECOMMENDATION_ITEM_KEY_SQL = """
+    COALESCE(
+        NULLIF(r.item_key, ''),
+        (SELECT NULLIF(item_key, '') FROM content_cache WHERE bvid = r.bvid),
+        (SELECT CASE WHEN COUNT(*) = 1 THEN NULLIF(MIN(item_key), '') END
+         FROM content_cache WHERE content_id = r.bvid)
+    )
+"""
+
 _SCHEMA_SQL = """
 -- Event log (behavioral data from browser extension)
 CREATE TABLE IF NOT EXISTS events (
@@ -12976,13 +12987,10 @@ class Database:
         per-key fatigue never fires across them.
         """
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT r.bvid, c.topic_key, c.topic_group, c.source, r.created_at
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             ORDER BY r.created_at DESC, r.id DESC
             LIMIT ?
             """,
@@ -12999,7 +13007,7 @@ class Database:
         self._ensure_fresh_read()
         since_text = since.isoformat(sep=" ")
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT r.bvid,
                    c.topic_key,
                    c.topic_group,
@@ -13007,10 +13015,7 @@ class Database:
                    r.created_at,
                    r.presented_at
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE COALESCE(r.presented_at, r.created_at) >= ?
             ORDER BY COALESCE(r.presented_at, r.created_at) DESC, r.id DESC
             """,
@@ -13031,14 +13036,11 @@ class Database:
         matches — without relying on title-string heuristics.
         """
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT r.feedback_type, c.up_mid, c.up_name, c.topic_key,
                    c.topic_group, c.source, c.title, c.franchise_key
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.feedback_type IN ('like', 'save', 'dislike')
             ORDER BY r.feedback_at DESC, r.id DESC
             LIMIT ?
@@ -13141,15 +13143,7 @@ class Database:
                 COALESCE(c.source_rank, 0) AS source_rank,
                 COALESCE(c.up_mid, 0) AS up_mid
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.item_key = COALESCE(
-                NULLIF(r.item_key, ''),
-                (SELECT item_key FROM content_cache WHERE bvid = r.bvid),
-                (
-                    SELECT CASE WHEN COUNT(*) = 1 THEN MIN(item_key) END
-                    FROM content_cache
-                    WHERE content_id = r.bvid
-                )
-            )
+            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE (
                 COALESCE(c.source_platform, '') != 'xiaohongshu'
                 OR COALESCE(c.content_url, '') LIKE '%xsec_token=%'
@@ -13202,7 +13196,7 @@ class Database:
         """Return temporally eligible recommendations not yet presented."""
         self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT COALESCE(c.published_at, '') AS published_at,
                    COALESCE(c.temporal_class, 'unknown') AS temporal_class,
                    COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
@@ -13216,15 +13210,7 @@ class Database:
                    COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
                    COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.item_key = COALESCE(
-                NULLIF(r.item_key, ''),
-                (SELECT item_key FROM content_cache WHERE bvid = r.bvid),
-                (
-                    SELECT CASE WHEN COUNT(*) = 1 THEN MIN(item_key) END
-                    FROM content_cache
-                    WHERE content_id = r.bvid
-                )
-            )
+            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
             """
         )
@@ -13242,10 +13228,10 @@ class Database:
     ) -> dict[str, Any] | None:
         """Return one recommendation worth notifying the user about."""
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT
                 r.id,
-                r.bvid,
+                c.bvid,
                 r.expression,
                 r.confidence,
                 r.topic,
@@ -13272,10 +13258,7 @@ class Database:
                 c.notification_sent,
                 c.notified_at
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
               AND c.notification_sent = 0
               AND r.confidence >= ?
@@ -13326,7 +13309,7 @@ class Database:
         """Return a single recommendation row by primary key."""
         self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT
                 r.*,
                 r.topic AS topic_label,
@@ -13338,10 +13321,7 @@ class Database:
                 COALESCE(c.source_id, '') AS source_id,
                 COALESCE(c.source_name, '') AS source_name
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.id = ?
             """,
             (recommendation_id,),
@@ -13361,13 +13341,26 @@ class Database:
 
         Used as a feedback fallback when a client holds a stale history row id
         after backend restarts/migrations but still knows the content bvid or
-        item key.
+        item key. An explicit key takes priority over a raw native ID.
+        With only a native ID, do not guess between multiple platforms.
         """
-        if not bvid.strip() and not item_key.strip():
+        if item_key.strip():
+            predicate = "r.item_key = ? OR (r.item_key = '' AND c.item_key = ?)"
+            params: tuple[str, ...] = (item_key.strip(), item_key.strip())
+        elif bvid.strip():
+            predicate = f"""
+                r.bvid = ? AND (r.item_key != '' OR c.item_key IS NOT NULL)
+                AND (
+                    SELECT COUNT(DISTINCT {_RECOMMENDATION_ITEM_KEY_SQL})
+                    FROM recommendations AS r WHERE r.bvid = ?
+                ) = 1
+            """
+            params = (bvid.strip(), bvid.strip())
+        else:
             return None
         self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT
                 r.*,
                 r.topic AS topic_label,
@@ -13379,16 +13372,12 @@ class Database:
                 COALESCE(c.source_id, '') AS source_id,
                 COALESCE(c.source_name, '') AS source_name
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
-            WHERE (? != '' AND r.bvid = ?)
-               OR (? != '' AND r.item_key = ?)
+            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+            WHERE {predicate}
             ORDER BY r.created_at DESC, r.id DESC
             LIMIT 1
             """,
-            (bvid.strip(), bvid.strip(), item_key.strip(), item_key.strip()),
+            params,
         )
         row = cursor.fetchone()
         if row is None:
@@ -13419,15 +13408,15 @@ class Database:
             (feedback_type, feedback_type, feedback_note, recommendation_id),
         )
         self._execute_write(
-            """
+            f"""
             UPDATE content_cache
             SET pool_status = 'feedbacked',
                 feedback_type = ?,
                 feedback_at = CURRENT_TIMESTAMP
-            WHERE bvid = (
-                SELECT bvid
-                FROM recommendations
-                WHERE id = ?
+            WHERE item_key = (
+                SELECT {_RECOMMENDATION_ITEM_KEY_SQL}
+                FROM recommendations AS r
+                WHERE r.id = ?
             )
             """,
             (feedback_type, recommendation_id),
@@ -13439,8 +13428,8 @@ class Database:
         """Repair a committed event without letting a delayed retry win over newer feedback."""
         with self.write_tx() as conn:
             event = conn.execute(
-                """
-                SELECT e.created_at, r.bvid
+                f"""
+                SELECT e.created_at, {_RECOMMENDATION_ITEM_KEY_SQL} AS item_key
                 FROM events e JOIN recommendations r ON r.id = ?
                 WHERE e.id = ? AND e.event_type = 'feedback' AND json_valid(e.metadata)
                   AND json_extract(e.metadata, '$.recommendation_id') = r.id
@@ -13456,14 +13445,15 @@ class Database:
             # shared across cards, whereas each recommendation owns its note.
             # idx_events_type_id bounds the scan to feedback after this event.
             newer = conn.execute(
-                """
+                f"""
                 WITH later AS (
                     SELECT CASE WHEN json_valid(metadata) THEN metadata END AS meta
                     FROM events WHERE event_type = 'feedback' AND id > ?
                 )
                 SELECT count(*) AS for_content, max(r.id = ?) AS for_card
                 FROM later CROSS JOIN recommendations r
-                WHERE r.id = json_extract(meta, '$.recommendation_id') AND r.bvid = ?
+                WHERE r.id = json_extract(meta, '$.recommendation_id')
+                  AND (r.id = ? OR {_RECOMMENDATION_ITEM_KEY_SQL} = ?)
                   AND json_extract(meta, '$.feedback_type')
                       IN ('like', 'dislike', 'comment', 'dismiss', 'skip', 'explicit_request')
                   AND (
@@ -13474,7 +13464,7 @@ class Database:
                       ))
                   )
                 """,
-                (event_id, recommendation_id, event["bvid"]),
+                (event_id, recommendation_id, recommendation_id, event["item_key"]),
             ).fetchone()
             if newer["for_card"]:
                 return
@@ -13491,9 +13481,9 @@ class Database:
                     """
                     UPDATE content_cache
                     SET pool_status = 'feedbacked', feedback_type = ?, feedback_at = ?
-                    WHERE bvid = ?
+                    WHERE item_key = ?
                     """,
-                    (kind, event["created_at"], event["bvid"]),
+                    (kind, event["created_at"], event["item_key"]),
                 )
 
     def mark_recommendations_presented(self, recommendation_ids: list[int]) -> None:
@@ -18829,15 +18819,11 @@ class Database:
         by feedback time so the most recent reactions win deduplication.
         """
         cursor = self.conn.execute(
-            """
-            SELECT r.feedback_type, r.bvid,
+            f"""
+            SELECT r.feedback_type, c.bvid,
                    COALESCE(c.cover_url, '') AS cover_url
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c
-                   ON c.bvid = COALESCE(
-                        (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                        (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-                   )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.feedback_type IS NOT NULL
               AND r.feedback_type != ''
               AND COALESCE(c.cover_url, '') != ''
