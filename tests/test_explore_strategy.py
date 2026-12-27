@@ -820,3 +820,115 @@ async def test_explore_fills_unused_domain_slots_without_losing_the_interest_anc
     await strategy.discover(_build_profile())
     assert client.calls[4:] == expected
     assert len(llm.calls) == 1
+
+
+@dataclass
+class _ExploreVectors:
+    values: dict[str, list[float]] = field(default_factory=dict)
+    calls: list[str] = field(default_factory=list)
+
+    async def embed(self, text: str, *, model: str) -> list[float]:
+        self.calls.append(text)
+        return self.values.get(text, [])
+
+
+@pytest.mark.asyncio
+async def test_explore_skips_semantic_comparisons_without_interests() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    llm = FakeLLMService(['{"domains":[{"domain":"航海技术","queries":["帆船导航"]}]}'])
+    client = FakeBilibiliClient({})
+    provider = _ExploreVectors()
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        embedding_service=EmbeddingService(provider),
+    )
+    await strategy.discover(SoulProfile(deep_needs=["动手做东西"]))
+    assert client.calls == ["帆船导航"]
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_explore_preserves_word_boundaries_and_reuses_warm_interest_vectors() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    provider = _ExploreVectors(
+        {
+            "film photography": [1.0, 0.0],
+            "analog photography": [0.99, 0.1],
+            "city planning": [0.0, 1.0],
+        }
+    )
+    embeddings = EmbeddingService(provider)
+    await embeddings.embed("Film Photography")
+    provider.calls.clear()
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"FilmPhotography","queries":["胶片基础"]},'
+            '{"domain":"Analog Photography","queries":["胶片暗房"]},'
+            '{"domain":"City Planning","queries":["城市街道"]}]}'
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+    await strategy.discover(
+        SoulProfile(
+            preferences=PreferenceLayer(
+                interests=[InterestTag(name="Film Photography", category="艺术", weight=0.9)]
+            )
+        )
+    )
+    assert provider.calls == ["analog photography", "city planning"]
+    assert client.calls == ["城市街道"]
+
+
+@pytest.mark.asyncio
+async def test_explore_reuses_valid_interests_per_answer_and_retries_missing_vectors() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    class Recovering(_ExploreVectors):
+        async def embed(self, text: str, *, model: str) -> list[float]:
+            vector = await super().embed(text, model=model)
+            if text == "历史" and self.calls.count(text) == 1:
+                return []
+            return vector
+
+    provider = Recovering(
+        {
+            "纪录片": [1.0, 0.0, 0.0],
+            "历史": [0.0, 1.0, 0.0],
+            "航海技术": [0.0, 0.0, 1.0],
+            "历代兴衰": [0.0, 0.96, 0.04],
+            "影像纪实": [0.96, 0.04, 0.0],
+        }
+    )
+    reply = (
+        '{"domains":['
+        '{"domain":"航海技术","queries":["帆船导航"]},'
+        '{"domain":"历代兴衰","queries":["朝代变迁"]},'
+        '{"domain":"影像纪实","queries":["纪实影像"]}]}'
+    )
+    llm = FakeLLMService([reply, reply])
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        embedding_service=EmbeddingService(provider, cache_size=0),
+        domain_cache_ttl_seconds=0,
+    )
+    await strategy.discover(_build_profile())
+    assert client.calls == ["帆船导航"]
+    assert provider.calls.count("纪录片") == 1
+    assert provider.calls.count("历史") == 2
+    await strategy.discover(_build_profile())
+    assert provider.calls.count("纪录片") == 2
+    assert provider.calls.count("历史") == 3

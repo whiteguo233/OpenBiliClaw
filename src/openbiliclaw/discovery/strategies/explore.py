@@ -44,7 +44,7 @@ from openbiliclaw.runtime.keyword_fetch import (
 from openbiliclaw.soul.profile_views import eligible_content_interests
 
 if TYPE_CHECKING:
-    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
     from openbiliclaw.soul.profile import SoulProfile
 
@@ -474,15 +474,20 @@ class ExploreStrategy(DiscoveryStrategy):
             return []
 
         interests = eligible_content_interests(profile)
-        current_interests = {
-            self._normalize_domain_key(interest_item.name)
-            for interest_item in interests[:10]
-            if interest_item.name.strip()
-        }
+        # The compact keys catch spelling variants, while the actual
+        # embedding text must keep word boundaries and match the warmer.
+        current_interests: dict[str, str] = {}
+        for interest in interests[:10]:
+            interest_name = interest.name.strip()
+            if interest_name:
+                current_interests.setdefault(
+                    self._normalize_domain_key(interest_name), interest_name
+                )
         anchor_set = {alias for item in interests[:5] for alias in interest_aliases(item.name)}
         domains: list[dict[str, object]] = []
         seen_domains: set[str] = set()
         reserved_queries: list[str] = []
+        interest_vectors: dict[tuple[str, int], PreparedEmbedding] = {}
         for item in raw_domains:
             if not isinstance(item, dict):
                 continue
@@ -494,7 +499,7 @@ class ExploreStrategy(DiscoveryStrategy):
             queries = self._clean_queries(item.get("queries"), exclude=reserved_queries)
             if not domain or normalized in seen_domains or not queries:
                 continue
-            if await self._looks_too_similar_async(normalized, current_interests):
+            if await self._looks_too_similar_async(domain, current_interests, interest_vectors):
                 continue
             seen_domains.add(normalized)
             reserved_queries.extend(queries)
@@ -547,53 +552,55 @@ class ExploreStrategy(DiscoveryStrategy):
             copy.deepcopy(domains),
         )
 
-    async def _looks_too_similar_async(self, domain: str, current_interests: set[str]) -> bool:
+    async def _looks_too_similar_async(
+        self,
+        domain: str,
+        current_interests: dict[str, str],
+        interest_vectors: dict[tuple[str, int], PreparedEmbedding],
+    ) -> bool:
         """Check if domain is too similar to existing interests.
 
-        Uses embedding cosine similarity when available, falls back to substring check.
-        Threshold for "too similar" is 0.75 (stricter than dedup's 0.82 —
-        we want explore to be genuinely novel).
+        Check text first. Only compare embeddings when both sides exist.
         """
-        if not domain:
+        if not domain or not current_interests:
             return False
         # Fast path: exact or near-exact string match
-        for interest_val in current_interests:
-            if not interest_val:
-                continue
-            if domain == interest_val:
-                return True
-            if interest_val in domain and len(domain) - len(interest_val) < 3:
-                return True
-            if domain in interest_val and len(interest_val) - len(domain) < 3:
+        key = self._normalize_domain_key(domain)
+        for other in current_interests:
+            if abs(len(key) - len(other)) < 3 and (other in key or key in other):
                 return True
 
         # Semantic check: catch near-synonyms like "AI应用" vs "人工智能"
         # Threshold 0.85 = only reject very close synonyms, not loosely related topics
         # (0.75 was too strict — rejected most domains when user has broad interests)
-        if self.embedding_service is not None:
-            from openbiliclaw.llm.embedding import cosine_similarity
+        if self.embedding_service is None:
+            return False
+        from openbiliclaw.llm.embedding import PreparedEmbedding
 
-            similarity_reject_threshold = 0.85
-            try:
-                domain_vec = await self.embedding_service.embed(domain)
-                if domain_vec:
-                    for interest_val in current_interests:
-                        if not interest_val:
-                            continue
-                        interest_vec = await self.embedding_service.embed(interest_val)
-                        if (
-                            interest_vec
-                            and cosine_similarity(domain_vec, interest_vec)
-                            >= similarity_reject_threshold
-                        ):
-                            logger.debug(
-                                "Explore domain rejected (semantic): %r ≈ %r",
-                                domain,
-                                interest_val,
-                            )
-                            return True
-            except Exception:
-                pass  # Fall through to False on embedding failure
+        try:
+            raw = await self.embedding_service.embed(domain)
+            candidate = PreparedEmbedding(raw)
+        except Exception:
+            return False
+        if not candidate.usable:
+            return False
+        for name in current_interests.values():
+            cache_key = (name, len(raw))
+            reference = interest_vectors.get(cache_key)
+            if reference is None:
+                try:
+                    vector = await self.embedding_service.embed(name)
+                    if len(vector) != len(raw):
+                        continue
+                    reference = PreparedEmbedding(vector)
+                except Exception:
+                    continue
+                if not reference.usable:
+                    continue
+                interest_vectors[cache_key] = reference
+            if candidate.similarity(reference) >= 0.85:
+                logger.debug("Explore domain rejected (semantic): %r ≈ %r", domain, name)
+                return True
         return False
 
     @staticmethod
