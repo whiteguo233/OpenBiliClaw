@@ -1,4 +1,4 @@
-"""Filter helpers for the inferred_satisfaction signal.
+"""Select behavior evidence for profile history and filter inferred satisfaction.
 
 The classifier in ``openbiliclaw.sources.event_format`` tags every event
 at ingest time. Downstream consumers (preference analyzer, awareness
@@ -16,8 +16,32 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from openbiliclaw.sources.event_format import NON_PROFILE_EVENT_TYPES
+
+from .event_provenance import event_metadata, event_type_of
+
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
+
+
+def eligible_for_profile_history(event: Mapping[str, Any]) -> bool:
+    """Keep content actions and authored words separate from UI and profile verdicts.
+
+    An insight may have been corrected after the event. Its current verdict
+    belongs to the insight layer, never to a list of viewed or liked titles.
+    Explicit feedback about content stays available for preference analysis.
+    """
+    kind = event_type_of(event)
+    if kind in NON_PROFILE_EVENT_TYPES:
+        return False
+    if kind != "feedback":
+        return True
+    metadata = event_metadata(event)
+    namespace = str(metadata.get("event_namespace") or "").strip().lower()
+    if namespace in {"hypothesis", "probe"}:
+        return False
+    # Older insight feedback stored the hypothesis and signal directly.
+    return not (metadata.get("hypothesis") and metadata.get("signal"))
 
 
 def filter_events_by_satisfaction(

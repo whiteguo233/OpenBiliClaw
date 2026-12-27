@@ -22,8 +22,8 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
-from openbiliclaw.sources.event_format import NON_PROFILE_EVENT_TYPES
 
+from .event_filters import eligible_for_profile_history
 from .event_provenance import (
     event_metadata,
     event_source_platform,
@@ -808,7 +808,7 @@ class ProfileBuilder:
         for item in history:
             # Match the incremental learning gate before rows can take a
             # representative slot or make an incidental author look frequent.
-            if event_type_of(item) in NON_PROFILE_EVENT_TYPES:
+            if not eligible_for_profile_history(item):
                 continue
             if item.get("_favorites_summary"):
                 favorites_summary = str(item["_favorites_summary"])

@@ -133,6 +133,51 @@ async def test_normal_free_instance_adapter_keeps_all_profile_layers(
     assert provider.calls
 
 
+async def test_settlements_never_supply_content_titles_or_override_a_current_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    service = GroundedFreeService("Qwen/Qwen3-8B")
+    history = [
+        {
+            "type": "feedback",
+            "title": "旧猜测",
+            "metadata": json.dumps({"hypothesis": "旧猜测", "signal": "confirm"}),
+        },
+        {
+            "event_type": "feedback",
+            "title": "否定的猜测",
+            "metadata": {"hypothesis": "否定的猜测", "signal": "reject"},
+        },
+        {
+            "event_type": "feedback",
+            "title": "探针确认",
+            "metadata": {"event_namespace": "probe", "feedback_type": "like"},
+        },
+        {
+            "event_type": "feedback",
+            "title": "画像确认",
+            "metadata": {"event_namespace": "hypothesis"},
+        },
+        {"event_type": "feedback", "title": "拍摄星轨", "metadata": {"feedback_type": "like"}},
+    ]
+    await ProfileBuilder(service).build(
+        history=history,
+        preference={},
+        awareness_notes=[],
+        active_insights=[
+            {"hypothesis": "旧猜测", "user_verdict": "rejected"},
+            {"hypothesis": "我喜欢长曝光", "user_verdict": "confirmed"},
+        ],
+    )
+    assert json.loads(service.calls[0]["user_input"]) == {
+        "sources": [{"index": 0, "title": "拍摄星轨"}],
+        "user_statements": [],
+        "user_confirmed": ["我喜欢长曝光"],
+    }
+    assert isinstance(history[0]["metadata"], str)
+
+
 async def test_self_description_and_content_preferences_survive_together(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
