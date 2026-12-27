@@ -136,6 +136,10 @@ view can yield to an equal-weight record within that period. Evidence is
 tracked by input position, including separate occurrences of one object.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
+A bare search-button click on the Douyin home or featured page carries
+the page title. Preference and portrait inputs skip this UI record, keeping
+actual searches, content targets, measured clicks and explicit feedback.
+
 In preference and awareness inputs, only raw members of a creator inventory
 collapse into one row. Live follows on the same platform and previously
 summarized inventories keep their own place in the batch.

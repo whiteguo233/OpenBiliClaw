@@ -702,6 +702,40 @@ async def test_profile_rebuild_does_not_treat_inventory_or_stale_init_drafts_as_
     assert "_init_cognition_context" in preference
 
 
+async def test_profile_excludes_only_unattributed_douyin_search_button_clicks() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    metadata = {"tagName": "BUTTON", "text": "搜索", "href": None, "source_platform": "douyin"}
+    button = {"type": "click", "url": "https://www.douyin.com/", "metadata": metadata}
+    controls = [{**button, "title": "首页操作", "author": "页面标题"} for _ in range(101)]
+    evidence = [
+        {**button, "title": "停留", "metadata": {**metadata, "watch_seconds": 0}},
+        {**button, "title": "搜索词", "metadata": {**metadata, "query": "暗房"}},
+        {**button, "title": "目标", "metadata": {**metadata, "href": "/video/12345678"}},
+        {**button, "title": "作品", "content_id": "12345678"},
+        {**button, "title": "短视频", "metadata": {**metadata, "aweme_id": "12345678"}},
+        {**button, "title": "收藏", "type": "favorite"},
+        {**button, "title": "反馈", "inferred_satisfaction": "negative"},
+        {**button, "title": "其他来源", "source_platform": "bilibili"},
+        {**button, "title": "有参数", "url": "https://www.douyin.com/?modal_id=12345678"},
+        {**button, "title": "详情页", "url": "https://www.douyin.com/video/12345678"},
+        {**button, "title": "无法解析来源", "url": "https://["},
+        {**button, "title": "同名其他站", "url": "https://www.douyin.com.example.com/"},
+        {**button, "title": "关键词跳转", "metadata": {**metadata, "text": "搜索手工艺"}},
+        {**button, "title": "卡片正文", "metadata": {**metadata, "tagName": "SPAN"}},
+    ]
+    await ProfileBuilder(service).build(
+        history=controls + evidence, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["titles"] == [row["title"] for row in evidence]
+    assert summary["count"] == len(evidence)
+    assert "页面标题" not in prompt and "首页操作" not in prompt
+    assert "sampling_hint" not in summary
+
+
 async def test_portrait_ignores_navigation_before_sampling_or_counting_authors() -> None:
     from openbiliclaw.soul.profile_builder import ProfileBuilder
 

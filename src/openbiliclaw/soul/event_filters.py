@@ -15,13 +15,62 @@ the NULL branch by hand.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
-from openbiliclaw.sources.event_format import NON_PROFILE_EVENT_TYPES
+from openbiliclaw.sources.event_format import NON_PROFILE_EVENT_TYPES, SOURCE_DOUYIN
 
-from .event_provenance import event_metadata, event_type_of
+from .event_provenance import event_metadata, event_source_platform, event_type_of
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+
+
+def _is_search_button_click(event: Mapping[str, Any]) -> bool:
+    """Recognize the extension's bare Douyin search control on a feed page.
+
+    The collector uses the current page title. Either the user or the
+    discovery dispatcher can press the same button. A query, content target
+    or dwell measurement is separate evidence, so keep ambiguous clicks.
+    """
+    metadata = event_metadata(event)
+    if (
+        metadata.get("tagName") != "BUTTON"
+        or metadata.get("text") != "搜索"
+        or event_source_platform(event) != SOURCE_DOUYIN
+        or event.get("inferred_satisfaction") not in (None, "", "unknown")
+    ):
+        return False
+    try:
+        page = urlsplit(str(event.get("url") or ""))
+    except ValueError:
+        return False
+    if (
+        page.scheme not in {"http", "https"}
+        or page.hostname not in {"www.douyin.com", "douyin.com"}
+        or page.path.rstrip("/") not in {"", "/jingxuan"}
+        or page.query
+        or page.fragment
+    ):
+        return False
+    for key in (
+        "query",
+        "search_query",
+        "href",
+        "content_id",
+        "aweme_id",
+        "video_id",
+        "target_url",
+        "recommendation_id",
+        "watch_seconds",
+        "dwell_source",
+        "feedback_type",
+        "reaction",
+        "comment_text",
+        "user_message",
+    ):
+        if event.get(key) not in (None, "") or metadata.get(key) not in (None, ""):
+            return False
+    return True
 
 
 def eligible_for_profile_history(event: Mapping[str, Any]) -> bool:
@@ -34,6 +83,8 @@ def eligible_for_profile_history(event: Mapping[str, Any]) -> bool:
     kind = event_type_of(event)
     if kind in NON_PROFILE_EVENT_TYPES:
         return False
+    if kind == "click":
+        return not _is_search_button_click(event)
     if kind != "feedback":
         return True
     metadata = event_metadata(event)

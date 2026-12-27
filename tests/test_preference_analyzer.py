@@ -1783,6 +1783,44 @@ async def test_analyze_events_passes_unfiltered_when_satisfaction_flag_off() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filter_enabled", [False, True])
+async def test_preference_budget_ignores_bare_search_buttons_but_keeps_actual_queries(
+    filter_enabled: bool,
+) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service, satisfaction_filter_enabled=filter_enabled)
+    controls = [
+        {
+            "event_type": "click",
+            "source_platform": "douyin",
+            "url": "https://www.douyin.com/jingxuan",
+            "title": "精选页标题",
+            "metadata": json.dumps(
+                {"tagName": "BUTTON", "text": "搜索", "href": None, "aweme_id": None}
+            ),
+        }
+        for _ in range(8)
+    ]
+    # Empty evidence still completes a single progress unit locally.
+    assert analyzer.planned_batch_count(controls, event_chunk_size=3) == 1
+    await analyzer.analyze_events(events=controls, existing_preference={}, event_chunk_size=3)
+    assert not service.calls
+    mixed = [
+        *controls,
+        {"event_type": "search", "source_platform": "douyin", "metadata": {"query": "蓝晒相纸"}},
+        {"event_type": "like", "source_platform": "douyin", "title": "蓝晒作品"},
+        {"event_type": "feedback", "title": "粗糙教程", "metadata": {"feedback_type": "dislike"}},
+    ]
+    assert analyzer.planned_batch_count(mixed, event_chunk_size=3) == 1
+    await analyzer.analyze_events(events=mixed, existing_preference={}, event_chunk_size=3)
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "精选页标题" not in prompt
+    assert "蓝晒相纸" in prompt and "蓝晒作品" in prompt and "粗糙教程" in prompt
+    assert isinstance(controls[0]["metadata"], str)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("satisfaction_filter", [False, True])
 @pytest.mark.parametrize("snapshot", [False, True])
 async def test_preferences_reserve_chunks_for_behavior_and_keep_content_dislikes(
