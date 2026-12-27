@@ -2982,6 +2982,55 @@ async def test_sole_decline_skips_current_cycle_then_reconsiders(db: Database) -
     assert _pending(db, _BILI, profile_kw_digest(profile)) == ["阳台 盆栽 种植"]
 
 
+@pytest.mark.parametrize("with_explore", [False, True])
+async def test_merged_search_prefers_alternatives_before_family_and_slot_limits(
+    db: Database, with_explore: bool
+) -> None:
+    profile = _profile(("水下摄影", 0.9), ("城市", 0.8))
+    profile.preferences.disliked_topics = ["摄影盘点", "科普", "营销课程"]
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(
+        payload={
+            _BILI: ["水下摄影 盘点", "城市公园 攻略", "水下摄影", "天文科普", "野鸟"],
+            _XHS: ["营销课程", "城市漫步"],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10, _XHS: 10}, explore_due_soon=with_explore),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=1, gen_batch=2),
+    )
+    assert await planner.run_once() == {_BILI: 2, _XHS: 2}
+    assert len(llm.calls) == 1
+    assert _pending(db, _BILI, digest) == ["水下摄影", "天文科普"]
+    assert _pending(db, _XHS, digest) == ["城市漫步", "营销课程"]
+
+
+async def test_reused_generation_keeps_preferred_family_variants(db: Database) -> None:
+    profile = _profile(("水下摄影", 0.9))
+    profile.preferences.disliked_topics = ["摄影盘点", "营销课程"]
+    digest = profile_kw_digest(profile)
+    llm = _FakeLLM(payload={_BILI: ["水下摄影 盘点", "营销课程", "水下摄影", "野鸟"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=1, gen_batch=2),
+    )
+    for _ in range(2):
+        assert await planner.run_once() == {_BILI: 2}
+        assert len(llm.calls) == 1
+        assert _pending(db, _BILI, digest) == ["水下摄影", "野鸟"]
+        for row in db.claim_keywords(_BILI, 10):
+            db.mark_keyword_failed(int(row["id"]))
+
+
 async def test_merged_reply_fills_real_deficit_after_novelty_filter(db: Database) -> None:
     profile = _profile(("城市", 0.9))
     digest = profile_kw_digest(profile)

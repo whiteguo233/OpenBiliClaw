@@ -83,7 +83,10 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords_with_presence_and_explore_domains,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.soul.profile_views import ranked_query_interest_names
+from openbiliclaw.soul.profile_views import (
+    prioritize_automatic_search_terms,
+    ranked_query_interest_names,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.config import Config, DiscoveryConfig
@@ -1465,6 +1468,13 @@ class KeywordPlanner:
                             target_platforms,
                             per_platform_cap=None,
                         )
+                    # The generation cache and _insert both collapse each
+                    # family to its first member. Choose the preferred form
+                    # once, before either pass. The digest covers all dislikes.
+                    generated = {
+                        name: prioritize_automatic_search_terms(profile, terms)
+                        for name, terms in generated.items()
+                    }
                     self._store_generation(cache_key, blocks, generated, present, explore_domains)
                 except Exception:
                     logger.exception(

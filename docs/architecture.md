@@ -517,6 +517,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - `negative_exemplars` 从活跃账号的事件中提取近期负例。SQLite 先按平台和内容核对后续点赞，发现评分和推荐池补分类共用筛选后的标题。
 - `profile_views.ranked_content_interests` 在分层画像转为标签前应用已有的归档开关。关键词缓存摘要、规划器备用词、语义预筛、发现评分和推荐文案共用这份排序。
 - `ranked_query_interest_names` 为统一规划器、小红书和 X 提供同一份去重备用词。独立生成会先检查可用兴趣与数量。
+- 统一规划器常规词 → `prioritize_automatic_search_terms` 分平台核对完整避雷表 → 按同族冷却、容量选择 → 生成缓存和待搜索队列。独立探索域保留原覆盖顺序。
 - `eligible_content_interests` 让抖音、YouTube 和 TikTok 在按原序取词前应用同一归档过滤。YouTube 和 TikTok 另从查询摘要判断是否还有正向兴趣线索。
 - B 站读取同一视图 → 搜索回退词和加分、相关推荐种子、探索的重复主题与关联判断。规划器指定词和创作者种子沿用原路径。
 - `domains` 或 `explore_domains` → 在各自的探索计划内跨方向去重 → 每轮每方向取一词 → 直接搜索按预算截取，或写入探索队列。扩展灵感生成成功时沿用其结果顺序。
