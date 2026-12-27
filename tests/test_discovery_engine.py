@@ -5794,6 +5794,42 @@ async def test_evaluation_drops_a_corrected_anchor_without_replaying_unrelated_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["title", "embedding"])
+async def test_batch_cache_binds_to_inputs_sent_before_provider_returns(edit: str) -> None:
+    embedding = _NamespacedEmbeddingService({}, fingerprint="old")
+    item = DiscoveredContent(bvid="BVedit", title="缓慢的河流", source_strategy="search")
+
+    class EditingProvider(_DynamicBatchLLMService):
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            result = await super().complete_structured_task(
+                system_instruction=kwargs["system_instruction"],
+                user_input=kwargs["user_input"],
+            )
+            if len(self.user_inputs) == 1:
+                if edit == "title":
+                    item.title = "急流中的漂流竞速"
+                else:
+                    embedding.embedding_fingerprint = "updated"
+            return result
+
+    llm = EditingProvider()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        embedding_service=embedding,
+        eval_prefilter_mode="off",
+    )
+    for _ in range(3):
+        assert await engine.evaluate_content_batch([item], _build_profile()) == [0.8]
+    assert len(llm.user_inputs) == 2
+    assert "缓慢的河流" in llm.user_inputs[0]
+    assert item.title in llm.user_inputs[1]
+    item.title = "缓慢的河流"
+    embedding.embedding_fingerprint = "old"
+    assert await engine.evaluate_content_batch([item], _build_profile()) == [0.8]
+    assert len(llm.user_inputs) == 2
+
+
+@pytest.mark.asyncio
 async def test_batch_eval_cache_rechecks_content_when_published_at_changes() -> None:
     db = _StubNegativeExemplarsDatabase(rows=[])
     llm = _RecordingBatchLLMService()

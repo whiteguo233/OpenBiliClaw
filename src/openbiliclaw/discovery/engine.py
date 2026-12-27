@@ -2609,19 +2609,22 @@ class ContentDiscoveryEngine:
         negative_examples = self._get_negative_exemplars()
         if not negative_examples:
             negative_examples = None
-        profile_digest = self._evaluation_profile_digest(profile)
-        negative_digest = self._negative_examples_digest(negative_examples)
-        uncached_indices: list[int] = []
-        cache_hit_count = 0
-        for i, content in enumerate(eval_contents):
-            cache_key = self._batch_eval_cache_key(
-                content,
+        profile_digest = self._evaluation_profile_digest(profile) if normal_cache_enabled else None
+        lookup_keys = (
+            self._batch_eval_cache_keys(
+                eval_contents,
                 profile_digest=profile_digest,
-                negative_digest=negative_digest,
+                negative_examples=negative_examples,
                 evaluation_bucket=evaluation_bucket,
                 source_context=source_context,
             )
-            cached = self._get_eval_cache_entry(cache_key) if normal_cache_enabled else None
+            if profile_digest is not None
+            else {}
+        )
+        uncached_indices: list[int] = []
+        cache_hit_count = 0
+        for i, content in enumerate(eval_contents):
+            cached = self._get_eval_cache_entry(lookup_keys[i]) if i in lookup_keys else None
             if cached is not None:
                 # The cache tuple grew first to carry franchise_key and now
                 # temporal semantics. Keep both legacy 4/5-field shapes safe
@@ -2699,7 +2702,7 @@ class ContentDiscoveryEngine:
                 prefilter_contents,
                 profile,
                 source_context=source_context,
-                profile_digest=profile_digest,
+                profile_digest=profile_digest or self._evaluation_profile_digest(profile),
             )
             shadow_contents = prefilter_contents
             shadow_eval_indices = tuple(uncached_indices)
@@ -2777,16 +2780,9 @@ class ContentDiscoveryEngine:
                             evidence_text=_temporal_evidence_text(content),
                         )
                         scores[eval_indices[eval_content_index]] = prefilter_score
-                        if normal_cache_enabled:
-                            cache_key = self._batch_eval_cache_key(
-                                content,
-                                profile_digest=profile_digest,
-                                negative_digest=negative_digest,
-                                evaluation_bucket=evaluation_bucket,
-                                source_context=source_context,
-                            )
+                        if eval_content_index in lookup_keys:
                             self._set_eval_cache_entry(
-                                cache_key,
+                                lookup_keys[eval_content_index],
                                 _eval_cache_entry_for_content(content),
                             )
                     uncached_indices = [
@@ -3544,6 +3540,7 @@ class ContentDiscoveryEngine:
         negative_digest: str,
         evaluation_bucket: str = "",
         source_context: str = "",
+        embedding_namespace: str = "",
     ) -> str:
         if not evaluation_bucket:
             from openbiliclaw.llm.prompts import content_evaluation_clock
@@ -3600,9 +3597,35 @@ class ContentDiscoveryEngine:
             f"{cache_content_identity}:content:{prompt_digest}:"
             f"evaluation_bucket:{evaluation_bucket}:"
             f"profile:{profile_digest}:neg:{negative_digest}:"
-            f"embed:{self._evaluation_embedding_namespace()}:"
+            f"embed:{embedding_namespace or self._evaluation_embedding_namespace()}:"
             f"prefilter:{prefilter_mode}{transport_suffix}"
         )
+
+    def _batch_eval_cache_keys(
+        self,
+        batch: Sequence[DiscoveredContent],
+        *,
+        profile_digest: str,
+        negative_examples: list[dict[str, object]] | None,
+        evaluation_bucket: str,
+        source_context: str,
+        indices: set[int] | frozenset[int] | None = None,
+    ) -> dict[int, str]:
+        """Bind results to the inputs observed before the provider can yield."""
+        negative_digest = self._negative_examples_digest(negative_examples)
+        embedding_namespace = self._evaluation_embedding_namespace()
+        return {
+            index: self._batch_eval_cache_key(
+                content,
+                profile_digest=profile_digest,
+                negative_digest=negative_digest,
+                evaluation_bucket=evaluation_bucket,
+                source_context=source_context,
+                embedding_namespace=embedding_namespace,
+            )
+            for index, content in enumerate(batch)
+            if indices is None or index in indices
+        }
 
     async def _evaluate_batch_once(
         self,
@@ -3753,8 +3776,18 @@ class ContentDiscoveryEngine:
         if not negative_examples:
             negative_examples = None
         negative_examples_for_prompt = cast("list[dict[str, object]] | None", negative_examples)
-        profile_digest = self._evaluation_profile_digest(profile)
-        negative_digest = self._negative_examples_digest(negative_examples_for_prompt)
+        cache_keys = (
+            self._batch_eval_cache_keys(
+                batch,
+                profile_digest=self._evaluation_profile_digest(profile),
+                negative_examples=negative_examples_for_prompt,
+                evaluation_bucket=evaluation_bucket,
+                source_context=source_context,
+                indices=recall.complete_indices,
+            )
+            if normal_cache_enabled and recall.complete_indices
+            else {}
+        )
         compact_json = bool(getattr(self, "compact_evaluation_json", False))
         if canonical_batch is not None:
             profile_data = omit_empty_content_profile_fields(profile_data)
@@ -3881,15 +3914,8 @@ class ContentDiscoveryEngine:
             ) == "sponsored" and _needs_sponsored_temporal_repair(content, visible_item):
                 temporal_repairs.append((i, content, visible_item))
 
-            cache_key = self._batch_eval_cache_key(
-                content,
-                profile_digest=profile_digest,
-                negative_digest=negative_digest,
-                evaluation_bucket=evaluation_bucket,
-                source_context=source_context,
-            )
-            if normal_cache_enabled and i in recall.complete_indices:
-                pending_cache.append((cache_key, content))
+            if i in cache_keys:
+                pending_cache.append((cache_keys[i], content))
             results.append(score)
 
         if temporal_repairs:
@@ -4031,21 +4057,18 @@ class ContentDiscoveryEngine:
         negatives = cast("list[dict[str, object]] | None", negative_examples or None)
         profile_catalog = build_profile_catalog(profile)
         recovery_fingerprint = self.evaluation_context_fingerprint(profile)
-        profile_digest = self._evaluation_profile_digest(profile)
-        negative_digest = self._negative_examples_digest(negatives)
-        # Keys are frozen before awaiting the provider; later item mutation
-        # cannot write an old result under a new content/profile identity.
-        cache_keys = {
-            index: self._batch_eval_cache_key(
-                content,
-                profile_digest=profile_digest,
-                negative_digest=negative_digest,
+        cache_keys = (
+            self._batch_eval_cache_keys(
+                batch,
+                profile_digest=self._evaluation_profile_digest(profile),
+                negative_examples=negatives,
                 evaluation_bucket=evaluation_bucket,
                 source_context=source_context,
+                indices=cache_indices,
             )
-            for index, content in enumerate(batch)
-            if index in cache_indices
-        }
+            if cache_indices
+            else {}
+        )
         payload = await evaluator.evaluate(
             profile_summary=profile_catalog,
             content_items=content_items,
