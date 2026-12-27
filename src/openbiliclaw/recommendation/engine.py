@@ -54,7 +54,10 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.copy_validation import mismatched_copy_indices
-from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
+from openbiliclaw.recommendation.exclusion import (
+    partition_disliked_items,
+    recommendation_row_matches,
+)
 from openbiliclaw.saved_sync.identity import content_storage_key
 from openbiliclaw.soul.interest_matching import (
     interest_mentions,
@@ -5919,16 +5922,29 @@ class RecommendationEngine:
             return candidates
         return [item for item in candidates if item.bvid not in viewed_bvids]
 
+    @staticmethod
+    def _dislike_fields(item: DiscoveredContent) -> Mapping[str, object]:
+        """Use the same evidence names as the cached recommendation rows."""
+        return {
+            "title": item.title,
+            "pool_topic_label": item.pool_topic_label,
+            "topic_key": item.topic_key,
+            "topic_group": item.topic_group,
+            "description": item.description,
+            "up_name": item.up_name,
+            "body_text": item.body_text,
+            "tags": item.tags,
+        }
+
     @classmethod
     def _exclude_disliked_topic_candidates(
         cls,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
     ) -> list[DiscoveredContent]:
-        terms = cls._normalized_disliked_topics(profile)
-        if not terms:
-            return candidates
-        return [item for item in candidates if not cls._matches_disliked_topic(item, terms)]
+        topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
+        safe, _ = partition_disliked_items(candidates, topics, fields=cls._dislike_fields)
+        return safe
 
     @classmethod
     def _exclude_disliked_topic_candidates_for_serve(
@@ -5936,46 +5952,19 @@ class RecommendationEngine:
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
     ) -> list[DiscoveredContent]:
-        """Keep exact topic bans when fuzzy dislike matching starves a serve window.
-
-        Preference analysis stores natural-language avoid phrases. Matching those
-        phrases against titles, descriptions, authors, tags, and body text is a
-        useful purge-race guard, but a generic phrase such as ``视频`` or ``内容``
-        can otherwise remove every candidate indefinitely. Only a total fuzzy
-        wipeout activates this fail-safe; structured topic fields remain hard
-        exclusions, so confirmed category-level dislikes are never restored.
-        """
-        filtered = cls._exclude_disliked_topic_candidates(candidates, profile)
-        if not candidates or filtered:
-            return filtered
-
-        terms = cls._normalized_disliked_topics(profile)
-        exact_only = [
-            item for item in candidates if not cls._matches_disliked_topic_exact(item, terms)
-        ]
-        if not exact_only:
-            return filtered
+        """Allow phrase-only matches if the entire serve window would be empty."""
+        topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
+        safe, fuzzy = partition_disliked_items(candidates, topics, fields=cls._dislike_fields)
+        if safe or not fuzzy:
+            return safe
 
         logger.warning(
             "serve dislike fail-safe restored %d/%d candidate(s) after fuzzy "
             "disliked_topics matched the entire window; exact topic bans remain active",
-            len(exact_only),
+            len(fuzzy),
             len(candidates),
         )
-        return exact_only
-
-    @classmethod
-    def _normalized_disliked_topics(cls, profile: SoulProfile) -> list[str]:
-        raw_topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
-        result: list[str] = []
-        seen: set[str] = set()
-        for topic in raw_topics:
-            term = cls._normalize_dislike_match_text(topic)
-            if len(term) < 2 or term in seen:
-                continue
-            seen.add(term)
-            result.append(term)
-        return result
+        return fuzzy
 
     @classmethod
     def _matches_disliked_topic(
@@ -5983,44 +5972,7 @@ class RecommendationEngine:
         item: DiscoveredContent,
         disliked_terms: list[str],
     ) -> bool:
-        if cls._matches_disliked_topic_exact(item, disliked_terms):
-            return True
-        search_fields = [
-            cls._normalize_dislike_match_text(item.title),
-            cls._normalize_dislike_match_text(item.pool_topic_label),
-            cls._normalize_dislike_match_text(item.description),
-            cls._normalize_dislike_match_text(item.up_name),
-            cls._normalize_dislike_match_text(item.body_text or ""),
-            *[cls._normalize_dislike_match_text(tag) for tag in item.tags],
-        ]
-        # Scope parity with recommendation.exclusion: only phrase terms may
-        # substring-match prose; a bare category label ("科普" / "崩坏") is a
-        # structured-topic exclusion, never a site-wide title filter.
-        for term in phrase_dislike_terms(disliked_terms):
-            if any(term in field for field in search_fields if field):
-                return True
-        return False
-
-    @classmethod
-    def _matches_disliked_topic_exact(
-        cls,
-        item: DiscoveredContent,
-        disliked_terms: list[str],
-    ) -> bool:
-        exact_fields = {
-            cls._normalize_dislike_match_text(item.topic_key),
-            cls._normalize_dislike_match_text(item.topic_group),
-            cls._normalize_dislike_match_text(item.pool_topic_label),
-        }
-        exact_fields.discard("")
-        return any(term in exact_fields for term in disliked_terms)
-
-    @staticmethod
-    def _normalize_dislike_match_text(value: object) -> str:
-        text = str(value or "").strip().lower()
-        if not text:
-            return ""
-        return re.sub(r"\s+", "", text)
+        return recommendation_row_matches(cls._dislike_fields(item), disliked_terms)
 
     @staticmethod
     def _parse_tags(value: object) -> list[str]:

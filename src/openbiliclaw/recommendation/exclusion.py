@@ -19,10 +19,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from typing import TypeVar
 
+_Item = TypeVar("_Item")
 _Row = TypeVar("_Row", bound=Mapping[str, object])
 
 # A dislike term counts as a *phrase* (specific enough to substring-match prose)
@@ -105,23 +105,51 @@ def filter_recommendation_rows(
     prose — see ``dislike_term_scope`` for the calibration.
     """
 
-    items = list(rows)
-    terms = normalize_disliked_topics(disliked_topics)
-    if not items or not terms:
-        return items
-    filtered = [row for row in items if not recommendation_row_matches(row, terms)]
-    if filtered or not restore_on_total_fuzzy_match:
-        return filtered
-    return [row for row in items if not recommendation_row_matches_exact(row, terms)]
+    safe, fuzzy = partition_disliked_items(rows, disliked_topics, fields=lambda row: row)
+    if safe or not restore_on_total_fuzzy_match:
+        return safe
+    return fuzzy
+
+
+def partition_disliked_items(
+    items: Sequence[_Item],
+    disliked_topics: Sequence[str],
+    *,
+    fields: Callable[[_Item], Mapping[str, object]],
+) -> tuple[list[_Item], list[_Item]]:
+    """Return safe items and phrase-only matches, omitting hard bans from both.
+
+    Preserve input order. A caller may restore the second list only if its
+    surface permits the empty-window fallback and the first list is empty.
+    """
+    if not items:
+        return [], []
+    normalized = normalize_disliked_topics(disliked_topics)
+    if not normalized:
+        return list(items), []
+    terms = frozenset(normalized)
+    phrases = [term for term in normalized if _is_phrase(term)]
+    safe: list[_Item] = []
+    fuzzy: list[_Item] = []
+    for item in items:
+        row = fields(item)
+        if _matches_exact(row, terms):
+            continue
+        if _matches_phrase(row, phrases):
+            fuzzy.append(item)
+        else:
+            safe.append(item)
+    return safe, fuzzy
+
+
+def _is_phrase(text: str) -> bool:
+    return len(text) >= _PHRASE_MIN_CHARS or any(marker in text for marker in _PHRASE_MARKERS)
 
 
 def dislike_term_scope(term: str) -> str:
     """Return ``"phrase"`` for specific avoid patterns, ``"category"`` for labels."""
 
-    text = normalize_dislike_match_text(term)
-    if len(text) >= _PHRASE_MIN_CHARS or any(marker in text for marker in _PHRASE_MARKERS):
-        return "phrase"
-    return "category"
+    return "phrase" if _is_phrase(normalize_dislike_match_text(term)) else "category"
 
 
 def phrase_dislike_terms(terms: Sequence[str]) -> list[str]:
@@ -130,9 +158,21 @@ def phrase_dislike_terms(terms: Sequence[str]) -> list[str]:
     result: list[str] = []
     for term in terms:
         normalized = normalize_dislike_match_text(term)
-        if normalized and dislike_term_scope(normalized) == "phrase":
+        if normalized and _is_phrase(normalized):
             result.append(normalized)
     return result
+
+
+def _tag_fields(value: object) -> Sequence[object]:
+    """Compare each live or JSON-encoded tag separately, keeping legacy plain text."""
+    if isinstance(value, str) and value.lstrip().startswith("["):
+        try:
+            decoded = json.loads(value)
+        except (ValueError, RecursionError):
+            return (value,)
+        if isinstance(decoded, list):
+            return decoded
+    return value if isinstance(value, list | tuple) else (value,)
 
 
 def recommendation_row_matches(row: Mapping[str, object], disliked_terms: Sequence[str]) -> bool:
@@ -145,19 +185,23 @@ def recommendation_row_matches(row: Mapping[str, object], disliked_terms: Sequen
 
     if recommendation_row_matches_exact(row, disliked_terms):
         return True
-    prose_terms = phrase_dislike_terms(disliked_terms)
+    return _matches_phrase(row, phrase_dislike_terms(disliked_terms))
+
+
+def _matches_phrase(row: Mapping[str, object], prose_terms: Sequence[str]) -> bool:
     if not prose_terms:
         return False
     fields = [
         normalize_dislike_match_text(row.get("title")),
         normalize_dislike_match_text(row.get("topic")),
         normalize_dislike_match_text(row.get("topic_label")),
+        normalize_dislike_match_text(row.get("pool_topic_label")),
         normalize_dislike_match_text(row.get("description")),
         normalize_dislike_match_text(row.get("body_text")),
         normalize_dislike_match_text(row.get("up_name")),
-        normalize_dislike_match_text(row.get("tags")),
+        *(normalize_dislike_match_text(tag) for tag in _tag_fields(row.get("tags"))),
     ]
-    return any(term in field for term in prose_terms for field in fields if field)
+    return any(term in field for field in fields if field for term in prose_terms)
 
 
 def recommendation_row_matches_exact(
@@ -166,19 +210,18 @@ def recommendation_row_matches_exact(
 ) -> bool:
     """Return whether a structured topic field exactly matches a dislike."""
 
-    exact_fields = {
-        normalize_dislike_match_text(row.get("topic")),
-        normalize_dislike_match_text(row.get("topic_label")),
-        normalize_dislike_match_text(row.get("topic_key")),
-        normalize_dislike_match_text(row.get("topic_group")),
-        normalize_dislike_match_text(row.get("pool_topic_label")),
-    }
-    exact_fields.discard("")
-    return any(term in exact_fields for term in disliked_terms)
+    return _matches_exact(row, frozenset(disliked_terms))
+
+
+def _matches_exact(row: Mapping[str, object], terms: Set[str]) -> bool:
+    for key in ("topic", "topic_label", "topic_key", "topic_group", "pool_topic_label"):
+        value = normalize_dislike_match_text(row.get(key))
+        if value and value in terms:
+            return True
+    return False
 
 
 def normalize_dislike_match_text(value: object) -> str:
     """Match the established serve-time lowercase/whitespace normalization."""
 
-    text = str(value or "").strip().lower()
-    return re.sub(r"\s+", "", text) if text else ""
+    return "".join(str(value or "").lower().split())

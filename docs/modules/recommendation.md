@@ -71,6 +71,7 @@ HTTPS URL。
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
 | 推荐向量复用 | 已实现 | 预热、实时兴趣排序和多样性共用发现预筛的文本。单一兴趣无需请求向量，短简介可以用正文补充主题。 |
 | 文案画像 | 已实现 | 单卡和批量生成保留原有画像层顺序、真实日期、来源与权重，跳过未填写的可选字段。 |
 | 实时推荐合并请求 | 已实现 | 默认预计算模式不变。实时多卡每批最多 30 条，复用画像前缀，逐条保留兴趣排序与完整简介，缺项不触发前台逐卡重发。免费组件明确拒绝时跳过本轮剩余请求。 |
@@ -195,6 +196,10 @@ HTTPS URL。
 cover bonus 仍由前者单独控制。
 
 ## 公开 API
+
+`recommendation.exclusion.partition_disliked_items(items, disliked_topics, fields=...)` 按输入顺序返回未命中项与仅命中短语的项。完全命中结构化主题的记录从两个列表中移除。每批只规范化一次避雷词，结构化主题包括 `topic`、`topic_label`、`topic_key`、`topic_group` 和 `pool_topic_label`。短语还可命中原始及改写后的展示标签、标题、作者、简介、正文和各个标签。JSON 数组按单个标签解码，互不拼接。
+
+`filter_recommendation_rows(rows, disliked_topics, *, restore_on_total_fuzzy_match=True)` 与推荐引擎共用该判断。整批没有安全候选时，普通列表可以保留仅命中短语的卡片。单条推送传 `False`，禁用这项回退。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。
 
 `recommendation.copy_validation.mismatched_copy_indices(items, expressions)` 仅供批量响应校验。对推荐语和候选文本忽略大小写、空白、标点后，比对连续四个字的片段。仅在本卡标题、简介、正文、作者和主题均无任何片段命中，且同一张其他卡的标题、简介或正文贡献至少七个不同且独有的片段时，整对文案和标签作废。不同卡的证据不累加。主题、作者只用于保护本卡。短改写或混入少量错误细节可能无法检出。[回放与限制](../testing/2026-12-28-recommendation-quality.md#文案与原文归属)。
 
