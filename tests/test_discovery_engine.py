@@ -1050,6 +1050,76 @@ async def test_related_interests_returns_empty_when_embedding_fails() -> None:
 
 
 @pytest.mark.asyncio
+async def test_recall_prefers_a_distinctive_match_over_generic_profile_similarity() -> None:
+    profile = _profile_with_ranked_interests()
+    generic = {f"旅行记录{index}": [1.0, index / 100, 0.0] for index in range(7)}
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="旅行", weight=0.85) for name in generic
+    )
+    profile.preferences.interests.append(InterestTag(name="观鸟", category="自然", weight=0.2))
+    content = DiscoveredContent(bvid="BVbird", title="从脚趾颜色辨认几种白鹭")
+    embeddings = _CountingEmbeddingService(
+        {**generic, "观鸟": [0.0, 1.0, 0.0], content.title: [0.8, 0.6, 0.0]}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch([content], profile)
+
+    hints = _batch_prompt_items(llm.user_inputs[0])[0].get("related_interests")
+    assert isinstance(hints, list) and hints[0] == "观鸟"
+
+
+@pytest.mark.asyncio
+async def test_recall_leaves_hints_empty_when_all_similarities_are_generic() -> None:
+    profile = _profile_with_ranked_interests()
+    labels = {f"旅行记录{index}": [1.0, index / 100, 0.0] for index in range(8)}
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="旅行", weight=0.8) for name in labels
+    )
+    generic = DiscoveredContent(bvid="BVfaucet", title="水龙头配件规格")
+    direct = DiscoveredContent(bvid="BVtrip", title="旅行记录3")
+    embeddings = _CountingEmbeddingService({**labels, generic.title: [0.6, 0.0, 0.8]})
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    scores = await engine.evaluate_content_batch([generic, direct], profile)
+
+    assert scores == [0.8, 0.8]
+    unrelated, named = _batch_prompt_items(llm.user_inputs[0])
+    assert "related_interests" not in unrelated
+    hints = named.get("related_interests")
+    assert isinstance(hints, list) and hints[0] == "旅行记录3"
+    assert len(embeddings.calls) == len(labels) + 2
+
+
+@pytest.mark.asyncio
+async def test_a_single_tail_interest_keeps_the_original_semantic_floor() -> None:
+    profile = _profile_with_tail_interest()
+    cards = [
+        DiscoveredContent(bvid="BVtracks", title="沙盘里的微缩轨道"),
+        DiscoveredContent(bvid="BVstove", title="燃气灶拆装"),
+    ]
+    embeddings = _CountingEmbeddingService(
+        {"稀有铁路模型": [2.0, 0.0], cards[0].title: [0.46, 0.89], cards[1].title: [0.44, 0.90]}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch(cards, profile)
+
+    tracks, stove = _batch_prompt_items(llm.user_inputs[0])
+    assert tracks.get("related_interests") == ["稀有铁路模型"]
+    assert "related_interests" not in stove
+
+
+@pytest.mark.asyncio
 async def test_visible_tail_interest_survives_the_embedding_window_and_weight_bias() -> None:
     profile = _profile_with_ranked_interests()
     other = {"赛艇": [1.0, 0.1], "摄影": [1.0, 0.2], "射箭": [1.0, 0.3]}
@@ -6658,11 +6728,16 @@ async def test_batch_eval_partial_recall_failure_only_skips_failed_item_cache() 
 
 
 @pytest.mark.asyncio
-async def test_batch_eval_empty_interest_vector_is_not_a_stable_zero_recall() -> None:
+@pytest.mark.parametrize("invalid", ["missing", "zero-interest", "zero-content"])
+async def test_batch_eval_empty_interest_vector_is_not_a_stable_zero_recall(invalid: str) -> None:
     profile = _profile_with_tail_interest()
     content_text = "\u7a00\u6709\u94c1\u8def\u6a21\u578b \u5411\u91cf\u6062\u590d"
     vectors = _tail_recall_vectors(content_text)
-    vectors.pop("\u7a00\u6709\u94c1\u8def\u6a21\u578b")
+    unavailable = content_text if invalid == "zero-content" else "稀有铁路模型"
+    if invalid == "missing":
+        vectors.pop(unavailable)
+    else:
+        vectors[unavailable] = [0.0, 0.0]
     embedding = _NamespacedEmbeddingService(vectors, fingerprint="stable-model")
     llm = _DynamicBatchLLMService()
     engine = ContentDiscoveryEngine(
@@ -6682,7 +6757,7 @@ async def test_batch_eval_empty_interest_vector_is_not_a_stable_zero_recall() ->
     await engine.evaluate_content_batch([candidate()], profile)
     assert "related_interests" not in _batch_prompt_items(llm.user_inputs[0])[0]
 
-    embedding.vectors["\u7a00\u6709\u94c1\u8def\u6a21\u578b"] = _MATCH_VEC
+    embedding.vectors[unavailable] = _MATCH_VEC
     await engine.evaluate_content_batch([candidate()], profile)
     await engine.evaluate_content_batch([candidate()], profile)
 

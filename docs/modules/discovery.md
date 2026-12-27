@@ -349,7 +349,7 @@ typed Web API 与正式 `WebDiscoveryProducer` 不会调用这条 browser + LLM 
 
    进入批量 LLM 评估前，`evaluate_content_batch()` 会读取 `Database.get_seen_content_keys()`，并通过 `sources.platforms.normalize_source_platform()` 生成统一的 `source_platform:content_id`，判断所有已知已看过的 B 站 / 小红书 / 抖音 / YouTube / X / 知乎 / Reddit / Bangumi / Linux.do / V2EX / 微博 / GitHub 候选；命中项直接记为 0 分并从 prompt 中剔除，避免为已看内容消耗 discovery token。身份来自持久化 `seen_items`、不再受最近 2000 条事件窗口限制；GitHub 使用 numeric repository ID，不以可改名的 owner/name 作为身份。
 
-   evaluator 使用的是 `compact_content_prompt_profile_summary(build_profile_summary(profile))`，不是完整无限画像：核心 traits / cognitive style / values / motivational drivers / deep needs 各保留前 20 条，扁平 `interests` 实验性保留前 48 条，`interest_domains` 保留前 32 个域且每域最多 16 个 specifics，`recent_awareness` 和 `active_insights` 各取最新 12 条（insight evidence 最多 8 条，speculative interests 最多 12 条），并剔除 recent 条目中的 timestamp / session 等易变字段；`disliked_topics` 不做额外裁剪，继续按存储上限完整进入 prompt。为了不让真正成熟画像的长尾兴趣被 compact block 挤掉，每个候选 item 还可附带自己的 `related_interests`：recall pool 只取**画像块之外**的长尾兴趣（权重排名 49..256——前 48 名已在 compact block 里，重复召回只浪费 token；画像不超过 48 个兴趣时该字段恒为空、零开销），按候选标题 / 摘要 embedding 与兴趣 embedding 的相似度和兴趣权重加权排序（当前实现为 `similarity*0.7 + weight*0.3`），取最多 3 个兴趣名字符串。这个字段挂在 `content_items` / 单条 `content_summary` 上，不进入 profile block；`_evaluation_profile_digest()` 同时 digest compact summary 和 recall pool 的精确 `(name, category, weight)`，权重尾数变化也会失效缓存。没有 embedding service 是明确的 production no-recall 模式；若已配置 embedding 却发生异常、空向量、非数值 / 非有限向量或维度不一致，本轮仍可按 compact profile 给分，但该候选不会写入 normal eval cache，服务恢复后会重新做 recall 与 LLM 评估。96 / 16 在真实标准请求只节省 `0.67%` 输入 token 且严格 replay 仍以 `18% > 16%` flip-rate 失败；48 / 16 在当前 93 项画像的分层 profile block 确定性缩短 `26.02%`、极限 fixture 缩短 `67.82%`，但只有新的 100×3 replay 通过后才能作为 landing 配置。
+   evaluator 使用的是 `compact_content_prompt_profile_summary(build_profile_summary(profile))`，不是完整无限画像：核心 traits / cognitive style / values / motivational drivers / deep needs 各保留前 20 条，扁平 `interests` 实验性保留前 48 条，`interest_domains` 保留前 32 个域且每域最多 16 个 specifics，`recent_awareness` 和 `active_insights` 各取最新 12 条（insight evidence 最多 8 条，speculative interests 最多 12 条），并剔除 recent 条目中的 timestamp / session 等易变字段；`disliked_topics` 不做额外裁剪，继续按存储上限完整进入 prompt。为了不让真正成熟画像的长尾兴趣被 compact block 挤掉，每个候选还可附带自己的 `related_interests`。在按权重排序的第 49–256 个兴趣中去掉与前 48 个同名的标签，保留每个名字第一次出现的位置。原文直接提到的词优先，语义补充按 `余弦相似度 − 标签平均相似度 + 0.05 × 兴趣权重` 排序。具体门槛见[公开 API](#公开-api)。合计最多 3 个名字，兴趣不超过 48 个时不启动补充召回。这个字段挂在 `content_items` / 单条 `content_summary` 上，不进入 profile block；`_evaluation_profile_digest()` 同时 digest compact summary 和 recall pool 的精确 `(name, category, weight)`，权重尾数变化也会失效缓存。没有 embedding service 是明确的 production no-recall 模式；若已配置 embedding 却发生异常、空向量、非数值 / 非有限向量或维度不一致，本轮仍可按 compact profile 给分，但该候选不会写入 normal eval cache，服务恢复后会重新做 recall 与 LLM 评估。96 / 16 在真实标准请求只节省 `0.67%` 输入 token 且严格 replay 仍以 `18% > 16%` flip-rate 失败；48 / 16 在当前 93 项画像的分层 profile block 确定性缩短 `26.02%`、极限 fixture 缩短 `67.82%`，但只有新的 100×3 replay 通过后才能作为 landing 配置。
 
    之后 evaluator 会按 `[discovery].eval_prefilter_mode` 运行 embedding 预过滤。默认 `shadow` 只计算低相似 would-filter 集合并打 `prefilter-shadow` 日志，所有候选仍进入 LLM，便于统计误杀；`enforce` 才会把非 `explore` 且与 top-256 recall-visible 兴趣标签 + 32 个 compact 兴趣域都低相似的候选写入低分评估缓存并从 LLM batch 中剔除，避免在长尾兴趣召回发生前误杀第 65–256 名兴趣。余弦相似度会夹在 `0..1` 后再映射预筛分数，不会产生负相关性分数。若单批会被过滤超过 50%，会 fail-open 退回全量 LLM 评估，避免坏 embedding 状态掐断供给。
 
@@ -850,6 +850,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 | 本轮修复 | 行为 |
 |---|---|
+| 长尾语义匹配 | 只用现有向量，扣除兴趣词对整组标签的普遍相似度，减少泛化标签反复占满三个提示。全零向量的降级结果不写评分缓存。 |
 | 直接提及的长尾兴趣 | 先保留当前内容明确提到的兴趣，再用语义相似度补充。同名标签只查一次，短词与长词重叠时优先识别完整词。 |
 | 区分同向量的兴趣词 | 评分时若两个不同的长尾兴趣有相同向量，只把当前候选明确提到的词补入 `related_interests`。不增加向量调用。 |
 | 归档后停止补充旧兴趣 | 开启画像归档过滤时，语义预筛和补充兴趣在同一份有效标签里选取，缓存摘要跟随有效兴趣变化。 |
@@ -962,6 +963,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 推荐预热只在安全成功条件下写完成状态，便于下一轮重试失败的 source / sprite / embedding。
 
 ## 公开 API
+
+单条和批量评分先保留原文明示的长尾词。其余词的余弦相似度要同时达到 0.45 和这个词在本组兴趣中的平均相似度。计算平均值时相同单位向量只投一票，自身那一票用 0.45，保留单个兴趣时的旧门槛。每个词按超出自身平均值的相似度加 `0.05 × 权重` 排序。补充兴趣不合格时仍评估该候选。缺向量、全零、非有限数、维度冲突的降级结果不写常规评分缓存。评分缓存区分策略版本，既有向量缓存可直接复用。详见[长尾回放](../testing/2026-12-28-recommendation-quality.md#长尾兴趣的区分度)。
 
 `evaluate_content()` 和 `evaluate_content_batch()` 共用逐候选匹配。长尾兴趣池跳过前 48 个扁平标签中已有的名称，池内同名保留权重最高的一条。匹配依据取评分可见的标题、简介、正文，允许命中向量前 200 字之外的内容。单字符、纯数字或符号只在等于整段字段时匹配。直接提及排在语义补充之前，合计最多三个名字。证据只供评分参考，保留原有的负反馈约束。单条与批量回放各自记录本次匹配。未配置向量、服务失败或维度异常沿用原有降级策略。
 

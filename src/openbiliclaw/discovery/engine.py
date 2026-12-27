@@ -14,6 +14,7 @@ import inspect
 import json
 import logging
 import math
+import operator
 import re
 import time
 from abc import ABC, abstractmethod
@@ -198,6 +199,9 @@ _EMBEDDING_PREFILTER_REASON = "embedding 预过滤: 与所有兴趣相似度极�
 _NEGATIVE_EXAMPLES_UNSET = object()
 _EVAL_RECALL_POOL_CAP = 256
 _EVAL_RECALL_MIN_SIMILARITY = 0.45
+# On the 2026-12-28 recall replay a 0.05 weight bonus retained the same
+# implicit matches as zero and improved sibling ranking. Recheck per model.
+_EVAL_RECALL_WEIGHT_BONUS = 0.05
 _BATCH_DESCRIPTION_LIMIT = 400
 compact_evaluation_profile_summary = compact_content_prompt_profile_summary
 
@@ -240,6 +244,50 @@ def _coerce_recall_weight(value: object) -> float:
         except ValueError:
             return 0.0
     return 0.0
+
+
+@dataclass(frozen=True)
+class _RecallLabel:
+    """One distinct label and its typical similarity to this profile's interests."""
+
+    name: str
+    weight: float
+    unit: tuple[float, ...]
+    background: float
+    ambiguous: bool
+
+
+def _unit_embedding(vector: list[float]) -> tuple[float, ...]:
+    norm = math.hypot(*vector)
+    if not norm or not math.isfinite(norm):
+        return ()
+    return tuple(value / norm for value in vector)
+
+
+def _recall_labels(
+    interests: list[dict[str, object]], vectors: list[list[float]]
+) -> list[_RecallLabel]:
+    units = [_unit_embedding(v) for v in vectors]
+    if not all(units):
+        return []
+    counts = Counter(units)
+    # Dotting a unit vector with this mean equals its mean cosine against
+    # all distinct directions. A model collapsing many short labels to
+    # one direction must not give that direction extra weight.
+    center = tuple(sum(column) / len(counts) for column in zip(*counts, strict=True))
+    # A label's cosine with itself is always 1. Replace that single vote
+    # with the existing recall floor. A lone interest keeps its old gate.
+    self_bias = (1.0 - _EVAL_RECALL_MIN_SIMILARITY) / len(counts)
+    return [
+        _RecallLabel(
+            name=str(interest["name"]),
+            weight=_coerce_recall_weight(interest.get("weight")),
+            unit=unit,
+            background=sum(map(operator.mul, unit, center)) - self_bias,
+            ambiguous=counts[unit] > 1,
+        )
+        for interest, unit in zip(interests, units, strict=True)
+    ]
 
 
 def _interest_mentions(names: Sequence[str], fields: tuple[str, ...]) -> set[str]:
@@ -3356,14 +3404,9 @@ class ContentDiscoveryEngine:
         if interest_dimension == 0:
             return _BatchRelatedInterestRecall({}, frozenset())
 
-        # Some models map distinct short labels to the very same vector.
-        # No cosine score can tell those interests apart for a given card.
-        labels_by_vector: dict[tuple[float, ...], set[str]] = {}
-        for interest, vector in zip(interests, interest_vectors, strict=True):
-            labels_by_vector.setdefault(tuple(vector), set()).add(str(interest["name"]))
-        ambiguous = {
-            name for group in labels_by_vector.values() if len(group) > 1 for name in group
-        }
+        labels = _recall_labels(interests, interest_vectors)
+        if not labels:
+            return _BatchRelatedInterestRecall({}, frozenset())
 
         related_by_index: dict[int, list[str]] = {}
         complete_indices: set[int] = set()
@@ -3382,12 +3425,13 @@ class ContentDiscoveryEngine:
             if self._embedding_vector_dimension(content_vec) != interest_dimension:
                 continue
             try:
+                unit = _unit_embedding(content_vec)
+                if not unit:
+                    continue
                 related = self._score_related_interests(
-                    content_vec,
-                    interests,
-                    interest_vectors,
+                    unit,
+                    labels,
                     top_k=top_k,
-                    ambiguous=ambiguous,
                     evidence=(
                         content.title,
                         (content.description or "")[:description_limit],
@@ -3448,32 +3492,23 @@ class ContentDiscoveryEngine:
 
     @staticmethod
     def _score_related_interests(
-        content_vec: list[float],
-        interests: list[dict[str, object]],
-        interest_vectors: list[list[float]],
+        unit: tuple[float, ...],
+        labels: list[_RecallLabel],
         *,
         top_k: int,
-        ambiguous: set[str],
         evidence: tuple[str, ...],
     ) -> list[str]:
-        from openbiliclaw.llm.embedding import cosine_similarity
-
-        mentions = _interest_mentions([str(item["name"]) for item in interests], evidence)
+        mentions = _interest_mentions([label.name for label in labels], evidence)
         scored: list[tuple[str, bool, float]] = []
-        for interest, interest_vec in zip(interests, interest_vectors, strict=False):
-            if not interest_vec:
+        for label in labels:
+            direct = label.name.casefold() in mentions
+            if label.ambiguous and not direct:
                 continue
-            name = str(interest["name"])
-            direct = name.casefold() in mentions
-            if name in ambiguous and not direct:
+            similarity = sum(map(operator.mul, unit, label.unit))
+            if not direct and similarity < max(_EVAL_RECALL_MIN_SIMILARITY, label.background):
                 continue
-            weight = _coerce_recall_weight(interest.get("weight", 0.0))
-            sim = cosine_similarity(content_vec, interest_vec)
-            if not direct and sim < _EVAL_RECALL_MIN_SIMILARITY:
-                # Recall is a targeted hint, not a mandatory tag: an item
-                # unrelated to every tail interest gets no entries at all.
-                continue
-            scored.append((name, direct, sim * 0.7 + weight * 0.3))
+            score = similarity - label.background + label.weight * _EVAL_RECALL_WEIGHT_BONUS
+            scored.append((label.name, direct, score))
 
         # A visible mention may fall outside the embedding's 200-character
         # window. Reserve room for it before filling with semantic matches.
@@ -3517,7 +3552,8 @@ class ContentDiscoveryEngine:
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
             "recall_pool_cap": _EVAL_RECALL_POOL_CAP,
             "recall_min_similarity": _EVAL_RECALL_MIN_SIMILARITY,
-            "recall_policy": "visible-mentions-v2",
+            "recall_policy": "centered-v3",
+            "recall_weight_bonus": _EVAL_RECALL_WEIGHT_BONUS,
         }
         for attribute in (
             "embedding_fingerprint",
