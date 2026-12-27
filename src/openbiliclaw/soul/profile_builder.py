@@ -14,10 +14,12 @@ if TYPE_CHECKING:
 from openbiliclaw.llm.base import LLMProviderError, LLMResponse, blocks_structured_repair
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_groups_with_stats,
     extract_llm_json_object,
     finite_model_number,
     format_parse_failure,
     model_text_items,
+    parse_complete_llm_json_object,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
@@ -700,8 +702,12 @@ class ProfileBuilder:
             )
         except (LLMProviderError, LLMServiceError) as exc:
             raise SoulProfileBuildError(str(exc)) from exc
-        payload = self._parse_response(response.content)
-        if not personal_evidence:
+        payload = (
+            self._parse_passive_choices(response.content)
+            if passive_grounding
+            else self._parse_response(response.content)
+        )
+        if not personal_evidence and not passive_grounding:
             # Consumption does not establish social behaviour or identity.
             mbti = payload.get("mbti")
             if isinstance(mbti, dict) and isinstance(mbti.get("dimensions"), dict):
@@ -719,6 +725,8 @@ class ProfileBuilder:
                 personal_evidence=personal_evidence,
                 require_evidence=source_grounding,
             )
+            if passive_grounding:
+                self._validate_payload(payload)
         return self._assemble_profile(payload, awareness_notes, active_insights)
 
     def _assemble_profile(
@@ -877,6 +885,26 @@ class ProfileBuilder:
             compact["titles"] = titles[:12]
         compact["authored_expressions"] = history_summary.get("authored_expressions", [])
         return compact
+
+    def _parse_passive_choices(self, content: str) -> dict[str, object]:
+        """Read whole citations only. All portrait fields are written locally."""
+        result = extract_llm_json_groups_with_stats(
+            content,
+            group_keys=("information_preferences",),
+            item_predicate=lambda obj: isinstance(obj.get("information_preferences"), list),
+        )
+        if result.payload is not None:
+            if result.salvaged:
+                logger.warning(
+                    "Recovered complete portrait choices, discarded %d damaged entries",
+                    result.dropped_count,
+                )
+            return {"information_preferences": result.payload["information_preferences"]}
+        # Older providers sometimes wrap a full portrait in "profile" or
+        # "soul_profile". Never use tolerant repair on a partial source index.
+        if parse_complete_llm_json_object(content) is None:
+            raise SoulProfileBuildError("LLM returned invalid JSON for title-only soul profile.")
+        return self._parse_response(content)
 
     def _parse_response(self, content: str) -> dict[str, object]:
         if not content.strip():

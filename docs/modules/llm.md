@@ -43,6 +43,7 @@
 | 已实现功能 | 公共接口与行为 |
 | --- | --- |
 | 三种静态画像 system | `build_soul_profile_prompt(...)` 签名不变；普通、免费被动、免费自述 system 分别使用模块级常量，动态来源/自述放 user JSON，统一确定性序列化。 |
+| 标题引用的解析 | 只有标题的免费画像可按 `information_preferences` 分组恢复完整记录，拒绝猜测来源编号。普通与自述使用既有的整份画像校验。 |
 | 自述与信息偏好并存 | 免费自述 user 输入同时包含用户原话、明确确认与内容来源；模型仍不能把视频标题当成职业或经历自述。有效闭集信息偏好由后端生成待确认的内容侧画像。 |
 | 当前 Provider 名称兼容 | 普通固定实例返回 `siliconflow_free` 时，与旧 `sponsored` 路径一样经过画像来源校验和初步字段生成。 |
 
@@ -401,6 +402,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_preference_analysis_prompt(...)` 保留 `legacy` 默认和 `compact-v1` 可选投影。两者先标记撤回并执行时间、账号库存规则，再将偏好用 `_compact_task_json` 渲染，将三组记录用 `_compact_task_rows` 渲染。事件沿用键后单空格。系统提示及段落顺序固定。预算内能装入更多记录时，同平台同类账号关注可能合成更少的库存行，仍受单组创作者名上限约束。
 
 `build_soul_profile_prompt(..., passive_grounding=False, authored_grounding=False)` 可为免费被动历史切换到有来源编号的信息偏好提取，或在存在用户原文/明确确认时只整理这些个人证据；调用方负责校验来源与闭集标签。两种窄任务均关闭隐式思考。`build_temporal_repair_prompt(items)` 只接受本次候选的局部ID和内容，不包含画像、相关性评分或评估时钟；由 `discovery.temporal_repair` 通过同一 LLMService/gate 调用，归入 `evaluation` 路由及补池评估队列，与原评估同优先级；空池时不能把它停在维护队列，否则评估和入池会互相等待。两接口均不改变模型路由或允许付费回退。
+
+`passive_grounding=True` 的回答在 `ProfileBuilder` 内按 `extract_llm_json_groups_with_stats()` 提取完整引用。直接返回的列表字段足以供后端生成待确认画像。同一对象里有重复键时放弃该条，分组恢复只记录丢弃数量。
 
 `describe_llm_failure(exc)` 的模型缺失说明不默认指向本机 Ollama；仅同一异常包含 Ollama 和模型缺失信号时追加服务所在机器的拉取建议。固定安全文案不回显原始异常、API Key 或地址凭据；API、桌面/移动 Web、插件与 CLI 消费同一错误边界。签名与错误分类未变。
 

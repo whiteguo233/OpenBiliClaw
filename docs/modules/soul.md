@@ -72,6 +72,7 @@
 | 已实现功能 | 公共接口与行为 |
 | --- | --- |
 | 有来源的初步画像 | `ProfileBuilder.build(...)` / `SoulEngine.build_initial_profile(...)` 签名不变。免费模型选择 `information_preferences` 的闭集种类与当前请求标题索引；通过校验后，后端把它投影为核心特质、需求、价值偏好、驱动力、认知风格和内容侧当前关注。四个推测层持久化「内容侧初步推测，待确认」，不再无条件清空，也不把它们当作稳定心理事实。 |
+| 只返回信息偏好 | 仅有标题时，允许省略由程序生成的字段。核验每个完整对象的种类与本次来源，拒绝从半截数字恢复编号，同批保留通过校验的项。 |
 | 证据为空 | 免费画像若既无可用标题、也无原话和用户明确确认，本地直接生成原有的保守结果。自动验证或模型推测无法代替明确确认。 |
 | 统一 Provider 标识 | 同时识别当前 `siliconflow_free`、旧 `sponsored` 和实际免费模块路由，正常实例适配器改写 Provider 名称后仍执行同一画像处理。自有模型路径保持原语义。 |
 | 完整性失败不覆盖旧画像 | 有内容来源而无有效信息偏好时，最多重试一次；重试保留最多 12 个标题并重新编号，持续失败抛出 `SoulProfileBuildError`，在画像提交屏障前终止，不覆盖 `soul.json`。12 是修复后紧凑重试的来源预算，不是人格置信度阈值。 |
@@ -214,6 +215,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 同批导入关注与单独动作 | 已实现 | 只合并同类同平台的原始导入行，保留同批普通关注及已有清单各自的顺序、姓名、时间和数量。 |
 | Init 认知草稿落库（2026-07-26+） | ✅ | `analyze_events` 在偏好落盘后调 `_persist_init_cognition_drafts`，把 `_init_cognition_context` 的觉察/洞察经与常规认知**同一条 merge 路径**写入 `awareness.json` / `insight.json`（去重、生命周期、`user_verdict` 语义一致）。觉察挂本轮 init 记入事件账本的真实 event id（上限 `_INIT_DRAFT_EVIDENCE_CAP=300`）并标 `source_event_ids_approximate=True`——模型是按轮归属而非按条，不假装精确。洞察一律 `validated=False` / `user_verdict=""`（是待确认的假设，不是结论）。落库记 `init_cognition_persist` 台账；整段 best-effort，失败只 WARNING 不影响 init。**动机**：草稿此前只影响首份画像随即丢弃，加上 init 历史当时不入事件表，认知循环连重新提炼的素材都没有，导致全新装机后「待聊确认」是空的 |
 | 空来源的免费画像 | ✅ | 过滤后零标题且无个人证据时跳过模型，共用画像投影与快照装配。已有觉察和洞察继续按 8 / 6 窗口展示。 |
+| 免费画像的引用完整性 | ✅ | 无用户原话或确认时只需完整的 `information_preferences` 条目。保留可验证的同批记录，重复字段或被截断的引用不能独立成为画像依据。 |
 | 收藏作为独立行进画像（2026-07-26+） | ✅ | `build_initial_profile` 收到的 `combined_history` 里每条收藏各自成行（`event_type="favorite"`），不再塌成 `[收藏夹汇总]` 一行。`event_type` 承重：强信号权重 3.0 + 采样 40% 预留份额 + 语境渲染成「收藏了」；`_history_timestamp` 读 `fav_time` 让收藏参与时间分层。**动机**：旧实现里 `_favorites` 列表写入了却无人读取，`_summarize_history` 只取汇总句，于是用户主动收藏的内容在画像里一个标题都不可见 |
 | Init chunk cognition context | ✅ | 初始化用来源动作时间（UTC）分开分析近 90 天与历史/未知/存量事件，避免无逐项证据的混合摘要进入近期观察。单条导入观看/收藏等按可信原始时间判断，关注等库存与聚合行不冒充近期动作。无法解析或转为 UTC 时越界的日期视为未知。只保留全部证据均明确近期的批次所产观察，模型日期不作凭据；观察日期取批次最新真实动作的 UTC 日期（近似，不是逐项证据）。历史与未知事件仍参与偏好和洞察生成，分片合并仍轮转去重、遵循原上限；不重写旧画像。 |
 | 初始化分片可观测性 | ✅ | `PreferenceAnalyzer` 为每个并发分片记录带序号的 started / done / failed / cancelled 生命周期和墙钟耗时；guided init 同时把严格递增的完成数回调给 CLI/API。日志只增强定位能力，不改变分片并发、失败传播、超时取消或偏好合并语义 |
@@ -713,10 +715,10 @@ Linux.do bootstrap signals 来自扩展在真实 `linux.do` tab 中执行的同�
 
 GitHub bootstrap signals 由后端官方 REST client 读取公开 starred repositories。每条只产生 `favorite`，canonical identity 为 `github:repository:<numeric id>`，行为时间优先使用 star media type 的 `starred_at`；forks、watchers、open issues 不映射为 share/view/comment。该批次只在显式 init 或按需 fetch 产生，不能被描述成后台增量同步。
 
-这里有两个重要约束：
+画像写入前会校验以下内容。
 
-- `personality_portrait` prompt 目标为 150-260 字，后端校验容忍 120-500 字；超出范围认为画像无效
-- 如果 LLM 返回坏 JSON 或空内容，旧画像不会被覆盖；初始化大批量 history 触发风控 / 坏 JSON 时会移除原始标题和 context，用结构化偏好、来源分布、觉察和洞察重试一次
+- `personality_portrait` 在构建完成时必须是去空白后 30 到 500 字的字符串。常规和含个人证据的回答需要返回该字段。只有标题的免费请求由程序生成该段文字。
+- 如果没有可用结果，旧画像不会被覆盖。可恢复的格式或输入大小错误最多重试一次。常规重试省略历史标题和上下文，免费来源核验仍保留前 12 个可用标题及自述。
 - 辅助字段（如 `motivational_drivers`、`values`、`deep_needs`）缺失或轻微格式不符时会补空值并记录 warning，避免真实 provider 少吐一个列表字段导致首次初始化失败
 
 所以初始化不是“随便生成一段描述”，而是一次严格结构化的建档。
@@ -1160,7 +1162,9 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 
 `collapse_snapshot_creators(events)` 按输入位置记录导入成员。至少两条原始关注或订阅才合并，在第一条成员的位置输出清单。其他同类记录独立保留，已有 `snapshot_total` 的汇总行不再参与。偏好和两种觉察提示均沿用 `prepare_cognition_events`。
 
-`ProfileBuilder.build()` 签名不变。历史按源时间分成较新/较旧样本，不按输入数组位置推断先后；无日期只保留内容，同一时刻不会被拆成前后变化。免费模式且没有用户原文时，关闭隐式思考，模型只能从闭集信息偏好中选择并引用本次标题；程序生成保留不确定性的画像文案，身份/阶段显示“暂无明确自述”，心理特质等留空。用户评论、搜索与对话原文单独进入 `authored_expressions`，不会把观看标题或助手话语当作自述。最短文案从120字降至30字，避免无依据填充。 后续聊天/反馈/假设确认触发免费画像重建时，会读取最近最多512条有效原始事件并规范化元数据，保留用户原话；用户明确确认的洞察以 `confirmed_self_descriptions` 单独传递。高置信度、自动验证或被拒绝的假设不能冒充用户确认，避免保守初始画像覆盖后续学到的信息。有自述/确认时改用只整理个人证据的窄提示，避免完整画像模板把明确职业也返回成未知。
+`ProfileBuilder.build()` 按来源时间区分较新、较旧样本。无日期时只保留内容，同一时刻的事件不拆成前后变化。免费模式只有标题时关闭隐式思考。`_parse_passive_choices()` 按 `information_preferences` 读取完整引用，`_apply_information_profile()` 核验闭集类别和来源后在本地生成画像。各层观察均保留不确定性，身份标为“暂无明确自述”，不保存模型臆测的 MBTI。无法核验的偏好不能支撑初始化。
+
+评论、搜索与对话原文单独进入 `authored_expressions`。后续聊天、反馈和假设确认触发的免费画像重建会读取最近最多 512 条有效原始事件。仅用户明确确认的洞察可进入 `confirmed_self_descriptions`。存在自述或确认时，模型须给出完整画像段落，观看标题和助手话语均不算自述。
 
 超过 100 条且有来源时间的记录不足一半时，`ProfileBuilder.build` 保留原始顺序，从后续有标题的明确互动补足至多 40 个保留位。关闭、笼统反馈、已撤销或误判降权的动作不能占用新增保留位。只有普通浏览或点击可以让位，已知正向、完播、认真阅读和用户原文保留。优先替换同平台同 `content_id` 的重复浏览，随后按观看权重从低到高、相同权重从后往前替换。无补入项时沿用原先前 100 条。
 
@@ -1613,7 +1617,7 @@ profile = await builder.build(
 )
 # 返回 OnionProfile，自动填充五层结构
 
-assert 120 <= len(profile.personality_portrait) <= 500
+assert 30 <= len(profile.personality_portrait.strip()) <= 500
 assert len(profile.core_traits) >= 3
 assert profile.core.mbti.type  # MBTI 现已包含
 assert profile.values_layer.motivational_drivers

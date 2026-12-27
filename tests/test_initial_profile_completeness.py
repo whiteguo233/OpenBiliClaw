@@ -86,6 +86,102 @@ async def test_each_grounded_information_kind_can_seed_the_profile(kind: str) ->
     )
 
 
+class _PortraitReply:
+    def __init__(self, content: str) -> None:
+        self.content = content
+        self.calls = 0
+
+    async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return LLMResponse(provider="siliconflow_free", content=self.content)
+
+
+async def test_passive_free_profile_can_use_choices_without_a_model_portrait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+
+    service = _PortraitReply(
+        json.dumps(
+            {
+                "information_preferences": [
+                    {"kind": "steps", "source_index": 0},
+                    {"kind": "story", "source_index": 1},
+                    {"kind": "principles", "source_index": False},
+                ],
+                "life_stage": "木工",
+                "mbti": {"type": "INTP", "confidence": 1},
+            }
+        )
+    )
+    profile = await ProfileBuilder(service).build(
+        history=[{"event_type": "favorite", "title": "木凳制作步骤"}],
+        preference={"interests": [{"name": "木工"}]},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    assert service.calls == 1
+    assert profile.cognitive_style == ["按步骤展开的内容"]
+    assert "待你确认" in profile.personality_portrait
+    assert "木工" not in profile.personality_portrait
+    assert profile.life_stage == "暂无明确自述"
+    assert not profile._raw_mbti["type"]
+    assert profile.core_traits and "待确认" in profile.core_traits[0]
+
+
+@pytest.mark.parametrize("ending", ["0", '1,"source_index":0}]}'])
+async def test_passive_free_profile_never_guesses_a_partial_or_duplicate_source_index(
+    monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+
+    service = _PortraitReply(
+        '{"personality_portrait":"旧式回答即使有一段满足长度要求的描述，也需要完整的真实来源来支撑信息偏好。",'
+        '"information_preferences":[{"kind":"steps","source_index":' + ending
+    )
+    with pytest.raises(SoulProfileBuildError):
+        await ProfileBuilder(service).build(
+            history=[{"title": "步骤演示"}], preference={}, awareness_notes=[], active_insights=[]
+        )
+
+
+async def test_passive_free_profile_keeps_only_the_complete_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+
+    service = _PortraitReply(
+        '{"information_preferences":[{"kind":"steps","source_index":0},'
+        '{"kind":"story","source_index":1'
+    )
+    profile = await ProfileBuilder(service).build(
+        history=[{"title": "分步教学"}, {"title": "小城故事"}],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    assert profile.cognitive_style == ["按步骤展开的内容"]
+    assert service.calls == 1
+
+
+@pytest.mark.parametrize("sponsored", [True, False])
+async def test_choices_do_not_replace_a_personal_or_regular_portrait(
+    monkeypatch: pytest.MonkeyPatch, sponsored: bool
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: sponsored)
+
+    service = _PortraitReply('{"information_preferences":[{"kind":"steps","source_index":0}]}')
+    with pytest.raises(SoulProfileBuildError, match="personality_portrait"):
+        await ProfileBuilder(service).build(
+            history=[{"title": "分步教学"}],
+            preference={},
+            awareness_notes=[],
+            active_insights=(
+                [{"hypothesis": "我是教师", "user_verdict": "confirmed"}] if sponsored else []
+            ),
+        )
+
+
 async def test_invalid_free_grounding_cannot_finish_initialization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

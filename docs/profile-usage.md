@@ -165,6 +165,11 @@ The free portrait route skips the request when all three sources are empty
 after filtering. It keeps the same tentative snapshot and evidence links.
 A user statement or confirmation alone still goes to the model. A request
 with titles still requires valid information preferences tied to those titles.
+With titles alone, a complete cited choice can support local projection even
+if the model leaves out its portrait. The parser discards unfinished records
+and repeated keys before validating each choice. A partial index cannot cite
+a different title. Keep the full portrait requirement for regular builds and
+for free requests containing statements or confirmations.
 Both free portrait modes keep each source number and its original title
 on one line. Repeated titles keep their own positions. Confirmations and
 statements remain separate lists with all user whitespace preserved.
