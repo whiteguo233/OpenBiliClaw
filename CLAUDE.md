@@ -141,6 +141,9 @@ byte-identical across calls**. So:
    Ordinary soul profile builds use `_compact_task_json()` for preferences,
    `_compact_task_rows()` for awareness and insights, and sorted JSON with
    `indent=0` for history so each title and action keeps its line.
+   For grounded portraits keep each `sources` record on one line with
+   `_compact_task_rows()`. Use `_compact_task_json()` for `user_confirmed`
+   and `user_statements` in that order. Preserve all source indices.
    Both preference views use `_compact_task_json` for stable preference and
    `_compact_task_rows` for notes, insights and events. Pass `render=_query_json`
    for events to retain the space after keys. Measure the actual rendering

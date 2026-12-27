@@ -1666,6 +1666,39 @@ def test_portrait_keeps_preference_and_history_evidence_without_nested_indentati
             assert len(block.splitlines()) == len(expected)
 
 
+@pytest.mark.parametrize("authored", [False, True])
+def test_grounded_portrait_keeps_one_complete_source_per_line(authored: bool) -> None:
+    titles = ['第一条 "原片"\n  有空白', "重复项", "重复项", "作品和细节" * 250]
+    statements = ['先画  "结构"\n再读原理', "留白"]
+    confirmations = ["我喜欢例子"]
+    history = {
+        "titles": titles,
+        "authored_expressions": statements,
+        "confirmed_self_descriptions": confirmations,
+    }
+    messages = build_soul_profile_prompt(
+        history_summary=history,
+        preference_summary={"interests": ["助手的旧印象"]},
+        tone_profile=None,
+        passive_grounding=not authored,
+        authored_grounding=authored,
+    )
+    expected: dict[str, object] = {
+        "sources": [{"index": i, "title": title} for i, title in enumerate(titles)]
+    }
+    if authored:
+        expected.update(user_statements=statements, user_confirmed=confirmations)
+    user = messages[1]["content"]
+    assert json.loads(user) == expected
+    assert list(json.loads(user)) == sorted(expected)
+    rows = [line for line in user.splitlines() if '"index"' in line]
+    assert len(rows) == len(titles)
+    for i, title in enumerate(titles):
+        assert f'"index":{i},"title":' in rows[i]
+        assert json.dumps(title, ensure_ascii=False) in rows[i]
+    assert len(user) < len(json.dumps(expected, ensure_ascii=False, sort_keys=True, indent=2))
+
+
 def test_soul_profile_prompt_serialization_is_deterministic() -> None:
     messages_a = build_soul_profile_prompt(
         history_summary={"b": 2, "a": 1},

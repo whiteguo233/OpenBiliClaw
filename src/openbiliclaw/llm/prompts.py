@@ -703,53 +703,33 @@ def build_soul_profile_prompt(
     authored_grounding: bool = False,
 ) -> list[dict[str, str]]:
     """Build a cache-friendly prompt for initial soul-profile generation."""
-    system_prompt = _SOUL_PROFILE_SYSTEM_PROMPT
-    if passive_grounding:
-        system_prompt = _PASSIVE_SOUL_PROFILE_SYSTEM_PROMPT
+    if passive_grounding or authored_grounding:
+        # Keep every source number on the same line as its original title.
+        # Only the static JSON frame is assembled here. All data is encoded.
         titles = history_summary.get("titles")
+        sources = (
+            [{"index": i, "title": title} for i, title in enumerate(titles)]
+            if isinstance(titles, list)
+            else []
+        )
+        fields = ['"sources":' + _compact_task_rows(sources)]
+        system_prompt = _PASSIVE_SOUL_PROFILE_SYSTEM_PROMPT
+        if not passive_grounding:
+            system_prompt = _AUTHORED_SOUL_PROFILE_SYSTEM_PROMPT
+            fields.extend(
+                [
+                    '"user_confirmed":'
+                    + _compact_task_json(history_summary.get("confirmed_self_descriptions", [])),
+                    '"user_statements":'
+                    + _compact_task_json(history_summary.get("authored_expressions", [])),
+                ]
+            )
         return [
             {"role": "system", "content": system_prompt},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "sources": [
-                            {"index": index, "title": title} for index, title in enumerate(titles)
-                        ]
-                        if isinstance(titles, list)
-                        else []
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-            },
+            {"role": "user", "content": "{" + ",\n".join(fields) + "}"},
         ]
-    if authored_grounding:
-        titles = history_summary.get("titles")
-        return [
-            {
-                "role": "system",
-                "content": _AUTHORED_SOUL_PROFILE_SYSTEM_PROMPT,
-            },
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "sources": [
-                            {"index": index, "title": title} for index, title in enumerate(titles)
-                        ]
-                        if isinstance(titles, list)
-                        else [],
-                        "user_statements": history_summary.get("authored_expressions", []),
-                        "user_confirmed": history_summary.get("confirmed_self_descriptions", []),
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                ),
-            },
-        ]
+
+    system_prompt = _SOUL_PROFILE_SYSTEM_PROMPT
     preference_summary = build_profile_rebuild_preference(preference_summary)
     normalized_awareness = recent_awareness or []
     normalized_insights = active_insights or []

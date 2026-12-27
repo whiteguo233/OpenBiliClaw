@@ -155,6 +155,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
 | 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。批量逐条只请求 ID、主题和文案，数字与限制条件应出现在展示文案中。只有标题或重复标题时只谈标题线索。 |
 | 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
+| 免费画像输入 | 已实现 | 每条来源的编号和标题同行，保留重复条目。自述模式另含明确确认和原话数组，继续使用原有两份静态指令。 |
 | 常规画像输入格式 | 已实现 | 偏好用有序紧凑 JSON，觉察和洞察每条一行，历史保留换行并移除缩进。免费来源核对格式独立。 |
 | 偏好分析输入格式 | 已实现 | 两种视图的已有偏好用排序稳定的紧凑 JSON，觉察、洞察和事件一条一行。按实际发送长度计划分批。 |
 | 空库存时的反馈分析 | 已实现 | 补货等待者优先。统一兴趣线达到反馈阈值后，偏好分析可以使用一个空闲后台名额，仍计入后台请求次数、每日预算和总并发。 |
@@ -384,6 +385,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_soul_profile_prompt()` 的参数不变。普通模式的历史块保留完整样本标题，按来源时间分别发送 `recent_contexts`、`older_contexts` 和 `undated_contexts`，没有可用动作时间时沿用 `contexts`。分组原文未包含相应标题时，保留分组标题供核对。仅用户原话和明确确认可支撑个人身份。见[画像证据窗口](soul.md#公开-api)。
 
 普通画像的 `preference_summary` 使用 `_compact_task_json`，`recent_awareness` 和 `active_insights` 使用 `_compact_task_rows`，最后的 `history_summary` 采用 `indent=0`。由此保留列表的换行和字符串内部空白，同时去除嵌套缩进。三类静态指令和来源编号规则不变。
+
+`build_soul_profile_prompt()` 在 `passive_grounding` 或 `authored_grounding` 下用 `_compact_task_rows` 逐条输出 `sources`。每条仍为包含 `index` 和 `title` 的对象。自述模式在来源后按键名顺序用 `_compact_task_json` 序列化 `user_confirmed` 和 `user_statements`，每条字符串的原文保留。
 
 `build_preference_analysis_prompt(...)` 保留 `legacy` 默认和 `compact-v1` 可选投影。两者先标记撤回并执行时间、账号库存规则，再将偏好用 `_compact_task_json` 渲染，将三组记录用 `_compact_task_rows` 渲染。事件沿用键后单空格。系统提示及段落顺序固定。预算内能装入更多记录时，同平台同类账号关注可能合成更少的库存行，仍受单组创作者名上限约束。
 

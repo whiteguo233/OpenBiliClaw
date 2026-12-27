@@ -140,6 +140,9 @@ The free portrait route skips the request when all three sources are empty
 after filtering. It keeps the same tentative snapshot and evidence links.
 A user statement or confirmation alone still goes to the model. A request
 with titles still requires valid information preferences tied to those titles.
+Both free portrait modes keep each source number and its original title
+on one line. Repeated titles keep their own positions. Confirmations and
+statements remain separate lists with all user whitespace preserved.
 
 A bare search-button click on the Douyin home or featured page carries
 the page title. Preference and portrait inputs skip this UI record, keeping
