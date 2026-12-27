@@ -1193,6 +1193,32 @@ async def test_visible_tail_interest_survives_the_embedding_window_and_weight_bi
 
 
 @pytest.mark.asyncio
+async def test_tail_hints_respect_current_dislikes_before_embedding_and_cache_reuse() -> None:
+    profile = _profile_with_ranked_interests()
+    names = ["科普", "课程营销包装解析", "天文科普"]
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="知识", weight=0.2) for name in names
+    )
+    card = DiscoveredContent(bvid="BVsky", title="科普与课程营销包装解析，天文科普")
+    vectors = _CountingEmbeddingService({name: _MATCH_VEC for name in [*names, card.title]})
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=vectors, eval_prefilter_mode="off"
+    )
+    profile.preferences.disliked_topics = ["科普", "营销包装"]
+    await engine.evaluate_content_batch([card], profile)
+    assert _batch_prompt_items(llm.user_inputs[0])[0]["related_interests"] == ["天文科普"]
+    assert vectors.calls == ["天文科普", card.title]
+    assert len(profile.preferences.interests) == 51
+
+    profile.preferences.disliked_topics.clear()
+    await engine.evaluate_content_batch([card], profile)
+    await engine.evaluate_content_batch([card], profile)
+    assert len(llm.user_inputs) == 2
+    assert _batch_prompt_items(llm.user_inputs[1])[0]["related_interests"] == names
+
+
+@pytest.mark.asyncio
 async def test_interest_mentions_distinguish_nested_terms_and_repeated_profile_names() -> None:
     profile = _profile_with_ranked_interests()
     profile.preferences.interests.extend(

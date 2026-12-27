@@ -7565,6 +7565,39 @@ async def test_live_copy_keeps_explicit_interest_when_vectors_are_unavailable(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("title", "dislikes", "expected"),
+    [
+        ("路边偶遇", ["纪录片", "夜市"], ["夜市摄影"]),
+        ("＃夜市＃与夜市摄影", ["夜市"], ["夜市摄影"]),
+        ("路边偶遇", ["纪录片", "夜市", "夜市摄影"], []),
+    ],
+)
+async def test_live_copy_omits_disliked_hints_even_without_vectors(
+    title: str, dislikes: list[str], expected: list[str]
+) -> None:
+    profile = _build_profile()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="＃夜市＃", category="旅行", weight=0.8),
+            InterestTag(name="夜市摄影", category="旅行", weight=0.5),
+        ]
+    )
+    profile.preferences.disliked_topics = dislikes
+    llm = _DummyLLM()
+    engine = RecommendationEngine(llm=llm, database=_LegacyCompatDB([]))
+    await engine.generate_expression(DiscoveredContent(bvid="BVvisit", title=title), profile)
+
+    prompt = str(llm.calls[0]["user_input"])
+    hints = []
+    if "<profile_interests>" in prompt:
+        block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+        hints = json.loads(block).get("interests", [])
+    assert [hint["name"] for hint in hints] == expected
+    assert all(term in prompt for term in dislikes)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["single-interest", "multiple", "partial"])
 async def test_live_batch_omits_unmatched_hints_instead_of_borrowing_a_shared_prior(
     mode: str,

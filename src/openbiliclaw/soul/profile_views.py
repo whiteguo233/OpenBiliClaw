@@ -628,6 +628,15 @@ def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[Intere
     )
 
 
+def _topic_fields(term: str) -> dict[str, str]:
+    """Match whole topics, including platform hashtags, with the serving rules."""
+    # A trailing sharp can be part of an ordinary name such as C#.
+    topic = term.strip()
+    if topic.startswith(("#", "＃")):
+        return {"topic": topic, "topic_key": topic.strip("#＃")}
+    return {"topic": topic}
+
+
 def prioritize_automatic_search_terms(
     profile: SoulProfile | OnionProfile, terms: Sequence[str]
 ) -> list[str]:
@@ -638,16 +647,8 @@ def prioritize_automatic_search_terms(
     # A query is a complete topic. The serving matcher keeps broad labels
     # exact and also checks qualified phrases inside a more specific query.
     # The prompt view can omit exclusions, so use the full effective profile.
-    def fields(term: str) -> dict[str, str]:
-        # Hashtag delimiters do not change the topic. Do not remove a
-        # trailing sharp from ordinary terms such as C#.
-        topic = term.strip()
-        if topic.startswith(("#", "＃")):
-            return {"topic": topic, "topic_key": topic.strip("#＃")}
-        return {"topic": topic}
-
     preferred, _ = partition_disliked_items(
-        terms, profile.preferences.disliked_topics, fields=fields
+        terms, profile.preferences.disliked_topics, fields=_topic_fields
     )
     if not preferred or len(preferred) == len(terms):
         return list(terms)
@@ -678,7 +679,7 @@ class ContentInterest(TypedDict):
 def content_interest_candidates(
     profile: SoulProfile | OnionProfile, *, skip_visible: bool = False
 ) -> list[ContentInterest]:
-    """Deduplicate ranked tags, optionally excluding names shown in the compact block."""
+    """Return distinct positive hints, optionally skipping names in the compact block."""
     offset = _CONTENT_PROMPT_INTEREST_CAP if skip_visible else 0
     interests: list[ContentInterest] = []
     ranked = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
@@ -696,7 +697,15 @@ def content_interest_candidates(
                 "weight": _coerce_profile_float(interest.weight),
             }
         )
-    return interests
+    # These tags are positive evidence for a specific card. Unlike broad
+    # search seeds, they can be omitted even when no other interest remains.
+    # Filter after the visible offset so the compact block stays aligned.
+    safe, _ = partition_disliked_items(
+        interests,
+        profile.preferences.disliked_topics,
+        fields=lambda item: _topic_fields(item["name"]),
+    )
+    return safe
 
 
 def _likes_by_weight(

@@ -92,6 +92,12 @@ Live copy retains up to five explicit interests per card. When fewer than
 three are explicit, semantic evidence can fill the list to three. Discovery
 keeps the original recall limit.
 
+Both paths check hint names against effective disliked topics after fixing
+the visible window and before any embedding lookup. Match whole category
+names and qualified phrases with the serving rules. Even the no-vector
+fallback may return no positive hints. Search can still supply neighboring
+content. The original profile and its shared domain view stay intact.
+
 If vectors are disabled or unavailable, live copy can still match phrases
 in the card's title, description or body. Only a batch with no usable vector
 comparisons and no mentions falls back to up to five shared profile interests.

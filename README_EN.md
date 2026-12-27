@@ -464,6 +464,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Item key → strategy and expiry checks → top up a thin home feed only         │
 │  Active interests → search, related seeds, exploration, rank and copy         │
 │  Platform and merged queries · prefer alternatives before dedup and caps      │
+│  Scoring and live copy · check dislikes before matching interests per card    │
 │  Explore → check names and cached vector collisions before search             │
 │  Vectors · reuse old hits or embed title once → scoring / feed cache          │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
