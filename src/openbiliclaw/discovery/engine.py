@@ -114,7 +114,7 @@ from openbiliclaw.soul.profile_views import (
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from openbiliclaw.discovery.jev_evaluator import JevContentEvaluator
     from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
@@ -872,8 +872,12 @@ class DiscoveredContent:
         """
         return self.item_key or self.bvid
 
-    def embedding_text(self) -> str:
-        """Share discovery's existing vector input across consumers.
+    def embedding_text(self, *, lookup_cached: Callable[[str], list[float]] | None = None) -> str:
+        """Share one vector input across scoring, diversity and live copy.
+
+        An exact title copied into otherwise empty fields is one piece of
+        evidence. Keep using an existing vector for the old repeated input
+        when available, without storing it under another text's key.
 
         Leave the 200-character limit to EmbeddingService, which strips and
         lowercases before slicing. Pre-slicing can change the last character
@@ -882,6 +886,15 @@ class DiscoveredContent:
         title = (self.title or "").strip()
         description = (self.description or "").strip()
         body = (self.body_text or "").strip()
+        if title and (not description or description == title) and (not body or body == title):
+            if (description or body) and lookup_cached is not None:
+                legacy = f"{title} {title}"
+                try:
+                    if lookup_cached(legacy):
+                        return legacy
+                except Exception:
+                    logger.debug("Repeated-title vector lookup unavailable", exc_info=True)
+            return title
         parts = (title, description, body if body != description else "")
         return " ".join(part for part in parts if part)
 
@@ -1333,8 +1346,10 @@ class ContentDiscoveryEngine:
         return _EVAL_SCORER_DEFAULT
 
     @staticmethod
-    def _embedding_prefilter_content_text(content: DiscoveredContent) -> str:
-        return content.embedding_text()
+    def _embedding_prefilter_content_text(
+        content: DiscoveredContent, service: SupportsEmbeddingService | None = None
+    ) -> str:
+        return content.embedding_text(lookup_cached=getattr(service, "lookup_cached", None))
 
     def _embedding_prefilter_interest_labels(
         self, profile: SoulProfile, required: list[str]
@@ -1588,7 +1603,7 @@ class ContentDiscoveryEngine:
                     fail_open=False,
                 )
                 continue
-            content_text = self._embedding_prefilter_content_text(content)
+            content_text = self._embedding_prefilter_content_text(content, embedding_service)
             if not content_text:
                 record(
                     index,
@@ -3335,7 +3350,7 @@ class ContentDiscoveryEngine:
         for index, content in enumerate(contents):
             try:
                 content_vec = await embedding_service.embed(
-                    self._embedding_prefilter_content_text(content)
+                    self._embedding_prefilter_content_text(content, embedding_service)
                 )
             except Exception:
                 logger.debug(
@@ -3447,7 +3462,7 @@ class ContentDiscoveryEngine:
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
             "recall_pool_cap": CONTENT_INTEREST_POOL_CAP,
             "recall_min_similarity": INTEREST_MIN_SIMILARITY,
-            "recall_policy": "centered-v4",
+            "recall_policy": "centered-v5",
             "recall_weight_bonus": INTEREST_WEIGHT_BONUS,
         }
         for attribute in (
@@ -5540,7 +5555,7 @@ class ContentDiscoveryEngine:
         embedding_service = self._embedding_service
 
         async def _warm(item: DiscoveredContent) -> None:
-            text = item.embedding_text()
+            text = self._embedding_prefilter_content_text(item, embedding_service)
             if not text:
                 return
             try:

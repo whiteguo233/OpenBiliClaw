@@ -1594,10 +1594,11 @@ class RecommendationEngine:
         if not by_name:
             return [[] for _ in batch]
 
-        texts = [item.embedding_text() for item in batch]
+        service = self._embedding_service if len(interests) > 1 else None
+        texts = [self._mmr_embedding_text(item, service) for item in batch]
         vectors: dict[str, tuple[float, ...]] = {}
         requested = dict.fromkeys(texts)
-        if self._embedding_service is not None and len(interests) > 1:
+        if service is not None:
             for text in requested:
                 if unit := await self._copy_embedding(text):
                     vectors[text] = unit
@@ -4781,9 +4782,11 @@ class RecommendationEngine:
         return content.topic_group.strip() or content.title.strip() or "聊聊这条"
 
     @staticmethod
-    def _mmr_embedding_text(content: DiscoveredContent) -> str:
+    def _mmr_embedding_text(
+        content: DiscoveredContent, service: SupportsEmbeddingService | None = None
+    ) -> str:
         """Use the same text as discovery and live interest selection."""
-        return content.embedding_text()
+        return content.embedding_text(lookup_cached=getattr(service, "lookup_cached", None))
 
     async def _fetch_candidate_embeddings(
         self,
@@ -4809,7 +4812,7 @@ class RecommendationEngine:
             return {}
         result: dict[str, list[float]] = {}
         for c in candidates:
-            text = self._mmr_embedding_text(c)
+            text = self._mmr_embedding_text(c, self._embedding_service)
             if not text:
                 continue
             vec = lookup(text)
@@ -4835,7 +4838,7 @@ class RecommendationEngine:
             return 0
 
         async def _warm(c: DiscoveredContent) -> bool:
-            text = self._mmr_embedding_text(c)
+            text = self._mmr_embedding_text(c, embedding_service)
             if not text:
                 return False
             try:

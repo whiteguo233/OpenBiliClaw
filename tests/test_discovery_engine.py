@@ -7255,6 +7255,32 @@ async def test_scoring_cache_checks_the_recall_text_even_when_the_teaser_is_hidd
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_cached", [True, False])
+async def test_repeated_title_uses_one_input_for_prefilter_and_tail_recall(
+    legacy_cached: bool,
+) -> None:
+    profile = _profile_with_tail_interest()
+    title = "车厢涂装"
+    legacy = "车厢涂装 车厢涂装"
+    expected = legacy if legacy_cached else title
+    vectors = {tag.name: _LOW_SIM_VEC for tag in profile.preferences.interests}
+    vectors.update(_tail_recall_vectors(expected))
+    embedding = _CountingEmbeddingService(vectors)
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, embedding_service=embedding)
+    card = DiscoveredContent(
+        bvid="BVpaint", title=title, description=title, body_text=title, source_strategy="search"
+    )
+    scores = await engine.evaluate_content_batch([card], profile)
+
+    assert scores == [0.8]
+    assert [text for text in embedding.calls if text in {title, legacy}] == [expected, expected]
+    assert _batch_prompt_items(llm.user_inputs[0])[0]["related_interests"] == ["稀有铁路模型"]
+    assert await engine.evaluate_content_batch([card], profile) == scores
+    assert len(llm.user_inputs) == 1
+
+
+@pytest.mark.asyncio
 async def test_single_eval_recall_failure_is_not_cached_and_recovery_re_evaluates() -> None:
     profile = _profile_with_tail_interest()
     content_text = "\u7a00\u6709\u94c1\u8def\u6a21\u578b \u5f00\u7bb1\u8bc4\u6d4b"

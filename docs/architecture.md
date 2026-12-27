@@ -32,7 +32,8 @@ batch copy → reject echoed settings → match IDs → check quotes → save va
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
 explore → match names → check repeated embedding coordinates in cache → apply search budget
 eligible tags → interest_matching → discovery hints / live copy / platform query checks
-live copy → one vector lookup per distinct text in the batch → shared or per-card interests
+title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
+live copy → one vector request per distinct text in the batch → shared or per-card interests
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
   → GET /api/qr-info → shared mobile-connection.js → Web / extension QR
@@ -574,7 +575,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - 直接发现 → `discovery.topic_labels.TopicLabel` 核对共有文字和词序 → 对有依据的词对比较语义 → 决定是否补齐大类或当轮错开。已有大类使用原写法，并列结果保留未知。同一轮共享成功向量与范数，向量服务的跨轮缓存策略独立。
 - 无大类候选 → 当轮临时主题别名 → 池快照排序和去重 → 按来源身份取回原候选 → 补货或缓存。后续反馈沿用原 `topic_key`。
 - 旧版 B 站搜索记录缺少主题时，存储层核对当前页的队列、缓存和关键词，成功后把原查询按搜索策略相同的规则归一化。推荐池、未处理卡片与反馈信号共享这套读取逻辑。
-- 发现预筛、关联兴趣、推荐多样性预热和实时兴趣排序统一从 `DiscoveredContent.embedding_text()` 取标题、简介和补充正文。普通向量服务按原有顺序清理首尾空白、转小写、取前 200 字，仍隔离不同模型。换一批的多样性计算只查缓存。
+- 发现预筛、关联兴趣、推荐多样性预热和实时兴趣排序统一从 `DiscoveredContent.embedding_text(lookup_cached=...)` 取文本。若只有标题且多处重复，先查旧输入的向量，缺失时只取单份标题。普通向量服务继续清理首尾空白、转小写、取前 200 字，隔离不同模型。换一批只查缓存。
 - 评分与文案在分层渲染前调用 `soul.profile_views.omit_empty_content_profile_fields`，去掉可选空字段，保留零值和避雷列表。稀疏评分在生成候选和缓存键时使用相同的简介去重规则。复核时效只取评分请求中可见的原文与时间标签。旧版评估入口仍使用原始摘要格式。
 - evaluator wire 默认使用 canonical compact `sparse-json` envelope 与请求内 `0..N-1` local ID；严格按 local ID 绑定结果和图片锚点，URL、全局 ID、重复字段及空/零可选字段不进入模型 wire。`published_at` 仍按候选保留，exact UTC `evaluated_at` 仍在顶层 evaluation context；输出同时带时间中性的相关性与完整 temporal v2 证据组，cache namespace 为 v6（active / terminal 状态证据必须是无条件的当前事实）。显式 `production` 保留历史 pretty-JSON/global-ID rollback，`row-wire-v1` 只作历史 replay seam，遇到新增 `published_at` 会显式拒绝而非静默丢字段。
 - 候选分层、去重和缓存写入：`discovery.admission` 定义贯穿候选评估、缓存写入与数据库展示的唯一相关性准入策略——非 `explore` 至少使用全局门槛，精确 `explore` 唯一使用 `0.58`；`discovery.temporal` 独立提供三态生命周期。达标且 `eligible` 的候选通过 `cache_evaluated_results()` admission 到正式推荐池 `content_cache`，`_cache_results()` 写前再次 fail closed，数据库取池 / 回填 / delight 等出口再执行同一来源感知条件；`review_due` 进入可逆 hold，`expired` 进入终态。写入时 `pool_status='suppressed'` 的旧候选只有在新分数达标且完整复审证据仍 eligible 时才自动复活成 `'fresh'`，`temporal_review_hold` 也只有新一轮完整复审能恢复。`DiscoveredContent.item_key` 由共享 identity helper 派生；B 站缓存仍使用 raw BV storage key，其它平台使用 namespaced key，原始 ID 独立保留在 `content_id`。非空 `item_key` 由 partial unique index 保护，空串仅容纳不知道该 additive 列的旧写入器；当前初始化会补全空 identity、合并 canonical 冲突并恢复 partial unique。`content_cache` 是 recommendation serve 的唯一正式池，`discovery_candidates` 是 discovery 阶段的待评估 / 已评估队列。

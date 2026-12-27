@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 
 from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
-from openbiliclaw.llm.embedding import EmbeddingService
+from openbiliclaw.llm.embedding import EmbeddingCache, EmbeddingService
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _CountingProvider:
@@ -23,8 +28,11 @@ class _CountingProvider:
     ("title", "description", "body", "expected"),
     [
         ("标题", "", "", "标题"),
-        # Preserve the established discovery key even if a source repeats its title.
-        ("标题", "标题", "", "标题 标题"),
+        ("标题", "标题", "", "标题"),
+        ("标题", "标题", "标题", "标题"),
+        ("重复 重复", "", "", "重复 重复"),
+        ("相册", "相 册", "", "相册 相 册"),
+        ("AI", "ai", "", "AI ai"),
         ("标题", " 标题 ", "正文", "标题 标题 正文"),
         ("", "", "正文", "正文"),
         ("标题", "", "标题后的正文", "标题 标题后的正文"),
@@ -37,7 +45,7 @@ class _CountingProvider:
         ("", " ", "", ""),
     ],
 )
-def test_vector_consumers_agree_on_existing_discovery_text(
+def test_vector_consumers_agree_on_cold_discovery_text(
     title: str, description: str, body: str, expected: str
 ) -> None:
     content = DiscoveredContent(title=title, description=description, body_text=body)
@@ -132,3 +140,61 @@ async def test_empty_content_skips_warmers_and_keeps_interest_weights() -> None:
     selected = await rec._select_relevant_interests(item, profile, top_k=1)
     assert [interest["name"] for interest in selected] == ["摄影"]
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("description,body", [(" 摄影 ", ""), ("", "摄影"), ("摄影", "摄影")])
+async def test_a_repeated_title_needs_one_short_embedding_across_all_consumers(
+    description: str, body: str
+) -> None:
+    provider = _CountingProvider()
+    service = EmbeddingService(provider, model="unit")
+    discovery = ContentDiscoveryEngine(llm_service=None, embedding_service=service)
+    rec = RecommendationEngine(llm=None, database=None, embedding_service=service)
+    card = DiscoveredContent(bvid="BVrepeat", title="摄影", description=description, body_text=body)
+    plain = DiscoveredContent(bvid="BVplain", title="摄影")
+    assert await rec._fetch_candidate_embeddings([card]) == {}
+    assert provider.calls == []
+    await discovery._warm_mmr_embeddings([card])
+    assert await rec.warm_mmr_embeddings([card, plain]) == 2
+    assert await rec._fetch_candidate_embeddings([card, plain]) == {
+        card.scoring_key: [1.0, 0.0],
+        plain.scoring_key: [1.0, 0.0],
+    }
+    assert provider.calls == ["摄影"]
+    assert (card.description, card.body_text) == (description, body)
+
+
+@pytest.mark.asyncio
+async def test_repeated_title_can_use_the_previous_key_after_a_restart(tmp_path: Path) -> None:
+    cache = EmbeddingCache(tmp_path / "embeddings.db")
+    cache.initialize()
+    provider = _CountingProvider()
+    try:
+        old = EmbeddingService(provider, model="unit", persistent_cache=cache)
+        await old.embed("港口摄影 港口摄影")
+        provider.calls.clear()
+        service = EmbeddingService(provider, model="unit", persistent_cache=cache)
+        rec = RecommendationEngine(llm=None, database=None, embedding_service=service)
+        card = DiscoveredContent(bvid="BVport", title="港口摄影", description="港口摄影")
+        assert await rec._fetch_candidate_embeddings([card]) == {card.scoring_key: [1.0, 0.0]}
+        assert await rec.warm_mmr_embeddings([card]) == 1
+        discovery = ContentDiscoveryEngine(llm_service=None, embedding_service=service)
+        await discovery._warm_mmr_embeddings([card])
+        assert provider.calls == []
+        assert not service.lookup_cached("港口摄影")
+        profile = SoulProfile(
+            preferences=PreferenceLayer(
+                interests=[InterestTag("艺术", "创作"), InterestTag("摄影", "创作")]
+            )
+        )
+        assert (await rec._select_relevant_interests(card, profile))[0]["name"] == "摄影"
+        assert set(provider.calls) == {"艺术", "摄影"}
+        # No cached vector should leak into a different model namespace.
+        fresh = EmbeddingService(provider, model="another", persistent_cache=cache)
+        switched = RecommendationEngine(llm=None, database=None, embedding_service=fresh)
+        assert await switched._fetch_candidate_embeddings([card]) == {}
+        assert await switched.warm_mmr_embeddings([card]) == 1
+        assert provider.calls[-1] == "港口摄影"
+    finally:
+        cache.close()
