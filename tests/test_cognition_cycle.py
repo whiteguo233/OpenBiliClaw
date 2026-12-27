@@ -17,14 +17,18 @@ day. The tests here lock in two behaviors:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.service import LLMProviderExecutionError
+from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
 from openbiliclaw.memory.manager import MemoryManager
-from openbiliclaw.soul.awareness_analyzer import AwarenessGenerationError
+from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer, AwarenessGenerationError
 from openbiliclaw.soul.cognition_cycle import CognitionCycle
 
 if TYPE_CHECKING:
@@ -143,7 +147,6 @@ async def test_awareness_defers_unavailable_provider_without_losing_watermark(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     from openbiliclaw.llm.base import LLMAuthError, LLMRateLimitError
-    from openbiliclaw.llm.service import LLMProviderExecutionError
     from openbiliclaw.soul import cognition_cycle
 
     failures = {
@@ -442,6 +445,151 @@ class _RecordingInsightAnalyzer:
 
 def _event_ids(call_events: list[dict[str, Any]]) -> set[int]:
     return {int(e["id"]) for e in call_events}
+
+
+class _LimitedAwarenessService:
+    """Simulate the direct free provider and its registry-wrapped form."""
+
+    def __init__(self, limit: int, *, wrapped: bool) -> None:
+        self.limit = limit
+        self.wrapped = wrapped
+        self.attempts: list[list[int]] = []
+        self.lookback: list[int] = []
+        self.blocked_id: int | None = None
+
+    async def complete_structured_task(self, *, user_input: str, **kwargs: Any) -> LLMResponse:
+        section = user_input.partition("<recent_events>")[2].partition("</recent_events>")[0]
+        ids = [int(event["id"]) for event in json.loads(section)]
+        self.attempts.append(ids)
+        previous = user_input.partition("<read_only_lookback>")[2].partition(
+            "</read_only_lookback>"
+        )[0]
+        self.lookback.append(len(json.loads(previous)) if previous else 0)
+        if len(ids) + self.lookback[-1] > self.limit or self.blocked_id in ids:
+            exc = SponsoredRequestTooLargeError("context budget exceeded")
+            if self.wrapped:
+                raise LLMProviderExecutionError("completion failed") from exc
+            raise exc
+        note = {"observation": f"观察 {ids}", "source_event_ids": ids}
+        return LLMResponse(
+            provider="test",
+            content=json.dumps({"notes": [note], "confusions": []}),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_awareness_splits_only_the_oversized_batch_and_keeps_citations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    monkeypatch.setattr("openbiliclaw.soul.cognition_cycle._AWARENESS_RETRY_BACKOFF_SECONDS", 0)
+    memory = _seed_memory(tmp_path, event_count=8)
+    service = _LimitedAwarenessService(2, wrapped=wrapped)
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=AwarenessAnalyzer(service),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        awareness_event_batch_size=6,
+    )
+    result = await cycle.run_if_due(now=datetime(2026, 12, 28, 3))
+    assert result.errors == []
+    assert service.attempts == [
+        [1, 2, 3, 4, 5, 6],
+        [1, 2, 3],
+        [1, 2],
+        [3],
+        [4, 5, 6],
+        [4, 5],
+        [6],
+        [7, 8],
+    ]
+    notes = cycle._load_awareness_notes()  # noqa: SLF001
+    assert [note.source_event_ids for note in notes] == [[1, 2], [3], [4, 5], [6], [7, 8]]
+    assert all(not note.source_event_ids_approximate for note in notes)
+    assert result.awareness_generated == 5
+    assert cycle._load_state()["last_awareness_event_id"] == 8  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_oversized_awareness_omits_only_read_only_history_before_splitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    memory = _seed_memory(tmp_path, event_count=1)
+    service = _LimitedAwarenessService(2, wrapped=False)
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=AwarenessAnalyzer(service, confusions_prompt_view="compact-v1"),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+    )
+    now = datetime(2026, 12, 28, 3)
+    assert not (await cycle.run_if_due(now=now)).errors
+    _add_events(memory, 2, prefix="近期")
+    result = await cycle.run_if_due(now=now + timedelta(days=1))
+    assert not result.errors
+    assert service.attempts == [[1], [2, 3], [2, 3]]
+    assert service.lookback == [0, 1, 0]
+    notes = cycle._load_awareness_notes()  # noqa: SLF001
+    assert [note.source_event_ids for note in notes] == [[1], [2, 3]]
+
+
+@pytest.mark.asyncio
+async def test_irreducible_event_resumes_after_the_last_successful_half(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    memory = _seed_memory(tmp_path, event_count=4)
+    last = memory._database.insert_event("scroll")  # noqa: SLF001
+    service = _LimitedAwarenessService(4, wrapped=True)
+    service.blocked_id = 3
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=AwarenessAnalyzer(service),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+    )
+    now = datetime(2026, 12, 28, 3)
+    assert (await cycle.run_if_due(now=now)).errors
+    assert service.attempts == [[1, 2, 3, 4], [1, 2], [3, 4], [3]]
+    state = cycle._load_state()  # noqa: SLF001
+    assert state["last_awareness_event_id"] == 2 and not state.get("last_awareness_at")
+
+    service.blocked_id = None
+    assert not (await cycle.run_if_due(now=now + timedelta(minutes=1))).errors
+    assert service.attempts[4:] == [[3, 4]]
+    assert service.lookback[-1] == 2
+    notes = cycle._load_awareness_notes()  # noqa: SLF001
+    assert [note.source_event_ids for note in notes] == [[1, 2], [3, 4]]
+    assert cycle._load_state()["last_awareness_event_id"] == last  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["output", "rate_limit"])
+async def test_smaller_awareness_cannot_repair_output_ceiling_or_later_throttle(
+    tmp_path: Path, blocked: str
+) -> None:
+    from openbiliclaw.llm.base import LLMRateLimitError
+
+    class RejectedService:
+        attempts = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            self.attempts += 1
+            size = SponsoredRequestTooLargeError("too large")
+            if blocked == "rate_limit":
+                raise LLMRateLimitError("retry later") from size
+            raise LLMProviderExecutionError("completion failed") from size
+
+    service = RejectedService()
+    cycle = CognitionCycle(
+        memory=_seed_memory(tmp_path),
+        awareness_analyzer=AwarenessAnalyzer(service),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        cognition_max_tokens=64000 if blocked == "output" else 8192,
+    )
+    assert (await cycle.run_if_due(now=datetime(2026, 12, 28, 3))).errors
+    assert service.attempts == 1
+    state = cycle._load_state()  # noqa: SLF001
+    assert not state.get("last_awareness_at") and not state.get("last_awareness_event_id")
 
 
 @pytest.mark.asyncio

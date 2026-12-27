@@ -104,6 +104,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 批量评分提示 | 稀疏输入使用独立的静态规则，保留 13 类观看方式、批内系列归一、低分空理由、封面与负反馈判断、8 项时效校验。 |
 | sparse 评估元信息 | 保留原生回复/转发/书签数、缺少绝对日期时的原始时间标签、GitHub 有界语义元信息。静态提示说明同义计数不能相加、缺失不等于零、仓库推送不等于发布时间。 |
 | 免费评估上下文保护 | `SponsoredRequestTooLargeError` 保留类型和 cause；Discovery 对多条候选有界拆分，未修改模型窗口、签名合同或正文。单条超限仍报错。 |
+| 免费觉察上下文保护 | 觉察检查上游返回的超限类型及既有结构化输出约束。移除可选回看后按需拆批，使用原路由、预算和证据校验。 |
 
 公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。v9 的用户消息有独立摘要校验，系统提示固定样本为 `tests/golden/evaluation/sparse-system-v9.txt`。
 
@@ -114,6 +115,8 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 觉察示例来源 | 示例source_event_ids为空，避免小模型复制并不存在的示例编号；实际允许的来源在user输入中提供。 |
 
 公开API与调用约定：觉察prompt builder的公开签名不变。免费觉察的当前批次/回看/纠错输入由Soul调用者组织；推荐导演仅对免费路线请求扁平的有序引用列表。二者继续经过正常用量记录和输出验证。
+
+`SponsoredRequestTooLargeError` 也可能表示输出配额超出签名限制。`CognitionCycle` 通过现有 `DEFAULT_SPONSORED_REGISTRY` 核对输出上限，避免在缩短输入无效时重复请求。
 
 
 > 运行时并发由单一 `LLMConcurrencyGate` 管理：所有 provider 请求受总 gate（默认 3）约束，后台还受 `max(1, total-1)`（默认 2）约束。后台 admission 依据 canonical durable inventory 把工作分为 `refill.expression > refill.evaluation > refill.supply > maintenance`；有 refill waiter 时保证下一批新准入至少两个 refill 槽并可借满三个，库存为零时仅允许达到阈值的反馈偏好分析使用空闲后台名额，其他新 maintenance 仍会等待（**park 有 5 分钟上限** `MAINTENANCE_STARVATION_GRACE_SECONDS`：库存持续为零且补货始终不来时——所有 source 关闭、凭据失效或网络不通——到点强制放行并打 WARNING 指出补货可能失败。画像流水线归 `soul.*` = maintenance，无上限的 park 会让日常浏览静默停止更新画像，而 maintenance 本身不可能把池子补上；库存恢复非 EMPTY 时该豁免立即撤销并为下次重新武装）。对话、`api.sentiment`、用户主动发起的 `api.config_probe` 与「聊一聊」agent loop 两条车道（`agent.chat` 交互对话、`agent.task` 用户显式发起的后台任务）是交互流量——后台任务不是 daemon maintenance，不会被空库存的 refill 保留位 park；用户准备/重试自定义来源使用精确 `sources.web.workflow.interactive` caller，同为 interactive，避免空池时建源等待补池形成阻塞；后台流程修复仍使用 `sources.web.workflow` maintenance，不借用用户优先级；未知 caller 只告警一次并按 maintenance 处理。旧 `bypass_semaphore=True` 只绕过后台 gate，`PrioritySemaphore` 仍从 `llm.service` 兼容导出。

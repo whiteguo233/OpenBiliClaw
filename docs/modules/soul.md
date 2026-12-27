@@ -245,6 +245,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | CognitionCycle | ✅ | 半日节流生成 awareness + insight 并同步到 `OnionProfile`；仅在 preference 与 soul 都为空的早期初始化状态跳过，已有任一层时仍会运行，避免已初始化画像因 preference 暂空而长期不产出觉察；awareness 失败时单次重试（间隔 2s），仍失败则记 WARNING 且**不推进** `last_awareness_at`，下一 tick 立即重试而不是空等 12h |
 | CognitionCycle 游标增量取数 | ✅ | 觉察/洞察改**内容游标 + 大批量**取数，取代旧固定窗口（觉察曾 `query_events(limit=50)`、洞察曾全量读觉察）。觉察按 `last_awareness_event_id`（写进 `cognition_cycle_state.json`）只读 `id > 水位` 的事件，无新事件即跳过不调 LLM；单批容量 `_AWARENESS_EVENT_BATCH_SIZE=300`（面向 256k+ 长上下文，记录较长时输入可超过 100k token），有效行为超过上限才分批；每批成功后**逐批推进水位**（中途失败不丢已处理批），首批从最近 10 条中选已处理的有效行为作趋势上下文；积压超 `_AWARENESS_BACKLOG_CAP=900` 时水位跳到最新窗口并记 WARNING（不静默丢）。洞察按 `last_insight_awareness_index`（觉察 append-only 的位置游标）只读新觉察、单批 `_INSIGHT_NOTE_BATCH_SIZE=150`（cap 450），并把当前活跃假设作 `existing_hypotheses` 上下文透传（`build_insight_prompt` 新增形参，system 仍静态、缓存不破）。批量 LLM 调用用更大的 `_COGNITION_MAX_TOKENS=32768`，两个 analyzer 的 `analyze()` 新增 `max_tokens` 形参。issue #169 起，`_AWARENESS_EVENT_BATCH_SIZE` / `_INSIGHT_NOTE_BATCH_SIZE` / `_COGNITION_MAX_TOKENS` 三处常量可通过 `[soul] awareness_event_batch_size` / `insight_note_batch_size` / `cognition_max_tokens` 配置覆盖（默认值仍为 300 / 150 / 32768），适配 80-100K 上下文的本地模型（如 qwen3.8-27B） |
 | 觉察的行为依据 | ✅ | `CognitionCycle` 提前触发先读 30 条，满窗夹有无关事件且暂不满足条件时再查到 900 条。使用 `eligible_for_profile_history`，排除界面操作、画像判断结果和未指定内容的抖音搜索按钮。直接点踩和带正文的评论、弹幕可提前触发，原有去抖和次数限制继续生效。 |
+| 觉察输入超限 | ✅ | 免费模型明确报告输入过大时，先略过首批只读历史，仍超限时仅对当前批按编号对半拆分。两半分别提取、引用、落盘。单条失败留待下轮。 |
 | SoulEngine.generate_awareness_note() | ✅ | 有事件时生成并持久化 `awareness.json`，空事件窗口跳过模型。 |
 | SoulEngine.generate_insight() | ✅ | 只用含有效文字观察的笔记生成并持久化 `insight.json`，无可用观察时跳过模型。 |
 | SoulEngine.update_from_feedback() | ✅ | compatibility facade 仍按 feedback event → 假设对象 → rebuild marker 的历史顺序工作；三段分别提取为 `apply_feedback_object()`（confirm→validated+置信度≥0.75，reject→未验证+≤0.35）、`mark_feedback_rebuild()` 与只读 `feedback_result()`。对话结算公开 admission façade `submit_hypothesis_settlement()` / `submit_confusion_answer_settlement()` / `submit_confusion_settlement()` 只构造 immutable payload 并等待唯一 queue worker；仅实际 worker Task 可调用 `_apply_*`。内部层先校验受理时冻结的 `AnchorAdmissionSnapshot`，再读取/创建 immutable ref winner。旧 `settle_*` direct executor、执行期 current-anchor 补抓、claim/lease/segment CAS 与恢复 scanner 均已删除；`applied=1` 才发布对象与全端投影。卡片四动作、legacy、锚建立/释放/恢复、普通 chat settles、探针与疑惑归属重放均已接入同一队列。 |
@@ -1126,6 +1127,8 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 `CognitionCycle.run_if_due()` 在服务不可用时保留未完成批次的水位，下一轮仍能补齐。`PreferenceAnalyzer.analyze_events()` 通过 `is_llm_rate_limit_error(exc, retryable_only=True)` 判断能否等待后重试。服务商暂时限流沿用原退避策略，本地预算拒绝、免费模型配额耗尽或余额不足时立即返回并保留原始错误链。
 
 `CognitionCycle.run_if_due()` 以原始窗口的 900 条为限，按事件编号递增处理有效行为。有过滤时按最少批次数均分，前面的批次最多多一条。首批的历史上下文同样过滤，只允许本批新增行为充当引用。成功后逐批保存末条编号，末批成功才一并略过尾部界面记录。整个窗口没有有效行为时只移动事件游标，跳过觉察请求。超过积压上限仍按原策略告警并略过旧窗口。
+
+`CognitionCycle.run_if_due()` 同时识别直接与包装异常中的 `SponsoredRequestTooLargeError`。每次拆分严格减少当前批条数，原始行为保持完整。若只读历史正好导致超限，去掉回看便可保留整批。配置的输出上限超过 `llm.structured` 签名约束或出现鉴权、限流、预算等拒绝时不拆分。其他可恢复的结构错误仍至多重试一次。遇到不可拆的单条时保留已完成的进度和未处理的记录。
 
 `build_profile_summary()`、`compact_content_prompt_profile_summary()`、`speculation()` 及聊天记忆视图不会把 `user_verdict="rejected"` 的记录当成现有偏好，旧记录的高置信度或已验证标记也不能覆盖用户裁决。保留原始画像及本地台账，认知增量分析仍能读取带裁决的历史。评估缓存根据有效摘要变化失效。
 

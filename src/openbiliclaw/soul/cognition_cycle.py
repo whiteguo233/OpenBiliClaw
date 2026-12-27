@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.llm.base import LLMBudgetExhaustedError, blocks_structured_repair
+from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError, find_sponsored_error
 from openbiliclaw.soul.awareness_analyzer import AwarenessGenerationError, AwarenessGroundingError
 from openbiliclaw.soul.confusion import ConfusionManager
 from openbiliclaw.soul.event_filters import eligible_for_profile_history
@@ -499,7 +500,8 @@ class CognitionCycle:
         later-chunk failure. A small lookback of already-processed events rides
         in the first chunk so observations stay trend-aware when little is new.
 
-        Each chunk retries a recoverable ``AwarenessGenerationError`` once.
+        Split oversized input in order. Each chunk retries a recoverable
+        ``AwarenessGenerationError`` once.
         Rejected requests skip this immediate retry. A persistent failure bubbles
         up to ``run_if_due`` — the watermark stays at the last good chunk, so
         the next tick resumes from there instead of waiting the full throttle.
@@ -543,7 +545,9 @@ class CognitionCycle:
         batches = list(
             _chunk(rows, self._awareness_event_batch_size, balance=len(rows) < raw_count)
         )
-        for batch_index, batch in enumerate(batches):
+        batch_index = 0
+        while batch_index < len(batches):
+            batch = batches[batch_index]
             events_for_call = (lookback + batch) if batch_index == 0 else batch
             # Evidence chain: attribute produced notes to THIS round's consumed
             # events (the batch), not the read-only lookback context.
@@ -561,6 +565,21 @@ class CognitionCycle:
                     f"awareness stopped before batch {batch_index + 1}/{len(batches)}: {exc}"
                 )
                 break
+            except (AwarenessGenerationError, SponsoredRequestTooLargeError) as exc:
+                if not self._can_shorten_awareness(exc):
+                    raise
+                if batch_index == 0 and lookback:
+                    # Keep the current evidence together when omitting only
+                    # previously processed history makes the request fit.
+                    lookback = []
+                    continue
+                # Only the rejected batch changes. Its children keep the
+                # normal per-success cursor and never share citation IDs.
+                if len(batch) < 2:
+                    raise
+                middle = (len(batch) + 1) // 2
+                batches[batch_index : batch_index + 1] = [batch[:middle], batch[middle:]]
+                continue
             if new_notes:
                 existing = self._load_awareness_notes()
                 merged = self._awareness_analyzer.merge_notes(existing, new_notes)
@@ -586,7 +605,23 @@ class CognitionCycle:
             watermark = max(watermark, batch_max_id)
             state["last_awareness_event_id"] = watermark
             self._save_state(state)
+            batch_index += 1
         return total_added
+
+    def _can_shorten_awareness(self, exc: BaseException) -> bool:
+        """Only shrink a typed input rejection, never an output or fallback refusal."""
+        if not isinstance(find_sponsored_error(exc), SponsoredRequestTooLargeError):
+            return False
+        # The SDK uses the same error code for an excessive output allowance.
+        # The fallback provider may also have stopped on its own rate limit.
+        from openbiliclaw.llm.sponsored_tasks import DEFAULT_SPONSORED_REGISTRY
+
+        contract = DEFAULT_SPONSORED_REGISTRY.get("llm.structured")
+        return (
+            contract is not None
+            and self._cognition_max_tokens <= contract.max_output_tokens
+            and not blocks_structured_repair(exc)
+        )
 
     async def _awareness_with_retry(
         self,
@@ -612,6 +647,8 @@ class CognitionCycle:
                 source_event_ids=source_event_ids,
             )
         except AwarenessGenerationError as exc:
+            if isinstance(find_sponsored_error(exc), SponsoredRequestTooLargeError):
+                raise
             if exc.__cause__ is not None and blocks_structured_repair(exc.__cause__):
                 raise
             await asyncio.sleep(_AWARENESS_RETRY_BACKOFF_SECONDS)
