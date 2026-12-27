@@ -4858,6 +4858,107 @@ async def test_expression_precompute_accepts_pretty_printed_singleton_object() -
 
 
 @pytest.mark.asyncio
+async def test_pool_copy_rejects_foreign_facts_but_keeps_a_shared_creator_name(
+    tmp_path: Path,
+) -> None:
+    name = "港湾老家具修复研究工作室"
+    fact = "用第一层棉布包住椅脚再涂植物蜡"
+    rows = [
+        ("BVchair", "木椅保养", name, fact, f"来看看{name}的新作品。"),
+        ("BVvisit", f"探访{name}", "街边采访", "参观木工房", "逛了一圈，聊聊匠人的日常。"),
+        ("BVcup", "茶具开箱", "泡茶录", "三个小茶碗", f"有个小细节，{fact}。"),
+    ]
+    calls = 0
+
+    class PoolModel:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            nonlocal calls
+            calls += 1
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {"bvid": key, "topic_label": title, "expression": copy}
+                        for key, title, _, _, copy in rows
+                    ]
+                )
+            )
+
+    db = Database(tmp_path / "copy.db")
+    db.initialize()
+    try:
+        for key, title, author, description, _ in rows:
+            db.cache_content(
+                key,
+                title=title,
+                description=description,
+                up_name=author,
+                style_key="tutorial",
+                topic_group=title,
+                relevance_score=0.9,
+                source="search",
+            )
+        engine = RecommendationEngine(llm=PoolModel(), database=db)
+        completed = await engine.drain_pending_expression_copy(profile=_build_profile(), limit=3)
+        copies = {row["bvid"]: row["pool_expression"] for row in db.get_cached_content(limit=3)}
+        assert copies == {"BVchair": rows[0][-1], "BVvisit": rows[1][-1], "BVcup": ""}
+        assert completed == 2
+        assert calls == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_pool_copy_retry_checks_omitted_card_evidence_without_resending_it(
+    tmp_path: Path,
+) -> None:
+    facts = {
+        "BVriver": "在河滩南端记录到十二只白鹭",
+        "BVmusic": "只用口琴录制森林关卡的旋律",
+        "BVwood": "旧木板裁成六片做成了巢箱",
+    }
+    requests: list[set[str]] = []
+
+    class StaleModel:
+        async def complete_structured_task(
+            self, *, user_input: str, **kwargs: object
+        ) -> LLMResponse:
+            keys = {str(item["bvid"]) for item in _content_batch_from_prompt(user_input)}
+            requests.append(keys)
+            if len(requests) > 1:
+                assert facts["BVriver"] not in user_input
+            copies = {
+                "BVriver": "看看这群白鹭。",
+                "BVmusic": facts["BVriver"] if len(requests) == 1 else facts["BVmusic"],
+                "BVwood": f"翻到这条，{facts['BVriver']}。",
+            }
+            return LLMResponse(
+                content=json.dumps(
+                    [{"bvid": k, "topic_label": "分享", "expression": copies[k]} for k in keys]
+                )
+            )
+
+    db = Database(tmp_path / "retry.db")
+    db.initialize()
+    try:
+        for key, title in facts.items():
+            db.cache_content(
+                key, title=title, style_key="tutorial", topic_group=title, relevance_score=0.9
+            )
+        engine = RecommendationEngine(llm=StaleModel(), database=db)
+        completed = await engine.drain_pending_expression_copy(profile=_build_profile(), limit=3)
+        assert requests == [set(facts), {"BVmusic", "BVwood"}]
+        copies = {row["bvid"]: row["pool_expression"] for row in db.get_cached_content(limit=3)}
+        assert copies == {
+            "BVriver": "看看这群白鹭。",
+            "BVmusic": facts["BVmusic"],
+            "BVwood": "",
+        }
+        assert completed == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_expression_malformed_singleton_stays_pending_without_single_fallback() -> None:
     class _MalformedLLM:
         def __init__(self) -> None:
@@ -7013,6 +7114,52 @@ async def test_serve_compatibility_path_keeps_legacy_shape_without_scope() -> No
 
     assert stub.plain_calls  # the historical cross-platform window
     assert stub.platform_calls == []  # platform floor sees both platforms present
+
+
+@pytest.mark.asyncio
+async def test_realtime_rejects_swapped_facts_under_valid_ids_without_extra_requests() -> None:
+    rows = [
+        _pool_row("BVbread", "bilibili"),
+        _pool_row("ZHclay", "zhihu"),
+        _pool_row("BVstation", "bilibili"),
+    ]
+    bread = "室温19度时，第一次发酵花了65分钟。室温改变后要看面团状态。"
+    clay = "第一次用400克陶土做杯子，杯沿留了3毫米。这里只记录了拉坯。"
+    rows[0].update(title="雨天做面包", description=bread)
+    rows[1].update(title="陶杯拉坯初学", body_text=clay, content_type="article")
+    rows[2].update(title="旧车站建筑导览", description="候车室修复了22扇百叶窗")
+    db = _LegacyCompatDB(rows)
+    calls = 0
+
+    class MixedUpModel:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            nonlocal calls
+            calls += 1
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {"bvid": "ZHclay", "topic_label": "做陶杯", "expression": bread},
+                        {
+                            "bvid": "BVstation",
+                            "topic_label": "修缮",
+                            "expression": "看看那22扇窗。",
+                        },
+                        {"bvid": "BVbread", "topic_label": "做面包", "expression": clay},
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+
+    engine = RecommendationEngine(llm=MixedUpModel(), database=db)  # type: ignore[arg-type]
+    result = await engine.serve(_build_profile(), limit=3, expression_mode="realtime")
+
+    assert calls == 1
+    assert {card.content.bvid: (card.expression, card.topic_label) for card in result} == {
+        "BVbread": ("BVbread 的文案。", "主题"),
+        "ZHclay": ("ZHclay 的文案。", "主题"),
+        "BVstation": ("看看那22扇窗。", "修缮"),
+    }
+    assert {row["expression"] for row in db.inserted} == {card.expression for card in result}
 
 
 @pytest.mark.asyncio

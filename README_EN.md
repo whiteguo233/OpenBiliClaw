@@ -460,7 +460,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Classic CLI & API · date preferences + feedback → rank cards → write copy    │
 │  Interests · apply archive setting → rank labels for filtering and copy       │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
-│  Live copy · shared profile → per-card checks → expiry check → history        │
+│  Live copy · shared profile → check IDs & source text → expiry → history      │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │
 │  Search · balance sources → check terms & links → deduplicate per platform    │
 │  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │

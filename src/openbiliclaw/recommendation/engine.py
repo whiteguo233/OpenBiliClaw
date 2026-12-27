@@ -53,6 +53,7 @@ from openbiliclaw.llm.json_utils import (
 )
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.recommendation.copy_validation import mismatched_copy_indices
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
 from openbiliclaw.soul.profile_views import (
@@ -4195,9 +4196,12 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         fallback_to_single: bool = True,
+        omitted_peers: tuple[DiscoveredContent, ...] = (),
     ) -> int:
         """Write validated rows to the pool and leave missing rows pending."""
-        generated = await self._generate_batch_expressions(batch, profile)
+        generated = await self._generate_batch_expressions(
+            batch, profile, omitted_peers=omitted_peers
+        )
         for index, (expression, topic_label) in generated.items():
             item = batch[index]
             self._database.update_pool_copy(
@@ -4218,6 +4222,7 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         realtime: bool = False,
+        omitted_peers: tuple[DiscoveredContent, ...] = (),
     ) -> dict[int, tuple[str, str]]:
         """Return only unambiguous copy indexed by input position, without writing the pool."""
         from openbiliclaw.llm.prompts import build_batch_expression_prompt
@@ -4334,7 +4339,18 @@ class RecommendationEngine:
                 len(duplicated),
             )
 
-        return {i: pair for i, pair in gathered.items() if pair[0] not in duplicated}
+        distinct = {i: pair for i, pair in gathered.items() if pair[0] not in duplicated}
+        # Split retries can repeat the same bad copy even after its source
+        # dropped out of the prompt. Use the original evidence locally only.
+        evidence = content_items + [
+            _expression_content_summary(item, batched=True) for item in omitted_peers
+        ]
+        mismatched = mismatched_copy_indices(evidence, {i: pair[0] for i, pair in distinct.items()})
+        if mismatched:
+            logger.warning("Discarding %d batch expressions quoting another card", len(mismatched))
+            for i in mismatched:
+                del distinct[i]
+        return distinct
 
     async def _precompute_batch_with_split_retry(
         self,
@@ -4350,8 +4366,11 @@ class RecommendationEngine:
         completed = 0
         exhausted: Exception | None = None
         for items, depth in attempts:
+            omitted = tuple(item for item in batch if item not in items) if depth else ()
             try:
-                completed += await self._precompute_batch(items, profile, fallback_to_single=False)
+                completed += await self._precompute_batch(
+                    items, profile, fallback_to_single=False, omitted_peers=omitted
+                )
             except ExpressionBatchMalformed as exc:
                 completed += exc.completed
                 # A lone malformed copy stays pending for the next normal
