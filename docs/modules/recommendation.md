@@ -147,6 +147,7 @@ HTTPS URL。
 | 归档兴趣过滤 | ✅ | 实时文案、封面和弹幕等可选兴趣匹配按画像的归档开关取标签。 |
 | 逐卡兴趣 | ✅ | 实时文案优先匹配可见的完整短语。每批只查询一次相同兴趣，维度冲突或缺失的向量不会以高权重挤占健康匹配的位置。[对照数据](../testing/2026-12-28-recommendation-quality.md#实时逐卡兴趣) |
 | 实时兴趣数量 | ✅ | 每张卡直接提到的兴趣最多留五个，语义匹配只负责补到三个。[校准与留出](../testing/2026-12-28-recommendation-quality.md#实时兴趣数量) |
+| 无向量时的实时匹配 | ✅ | 无可用向量时仍优先使用本条标题、简介和正文里的兴趣。整批均无匹配依据时保留共享偏好。[无向量回放](../testing/2026-12-28-recommendation-quality.md#无向量的实时文案) |
 | v0.3.45 MMR embedding 提前 warm | ✅ | `warm_mmr_embeddings` 在 discovery 入池 + `classify_pool_backlog` 落库后立即并行 warm L2 SQLite embedding cache（cache key 文本由 `_mmr_embedding_text` 静态方法做 single source of truth），serve() 用 `asyncio.gather` 并行兜底,新增 `MMR embedding fetch: coverage=N/M elapsed=Xms` 埋点。换一批 P50 双峰（0.7s / 6-10s）收敛到稳定 <1s。v0.3.124+（lever 4）：冷启动伴侣 `prewarm_pool_mmr_embeddings()` 返回 `-1`＝没东西可暖(无 embedding service / 空池，良性)、`0`＝有候选但全嵌入失败(后端不可达)、`>0`＝已暖,供启动包装器区分良性冷启动与真故障 |
 | 换批默认硬去重 + 批次事件 | ✅ | 桌面 Web、移动 Web 与扩展 side panel 调用 `POST /api/recommendations/reshuffle` 时都会携带当前卡片 ID；桌面平台 Tab 还会排除该平台本会话已加载卡片。API/引擎把 `excluded_bvids` 贯穿到最终过滤，并把候选读取窗口扩大为基础窗口加排除数，避免旧卡因平台保底或 top-40 截断回流。成功换批只写一条 satisfaction-neutral、强度 `0.1` 的 `reshuffle` 批次事件，不再把整屏逐条伪装成 `dismiss`；误导性的“换一批时忽略当前”开关已移除。空响应或失败仍保留当前列表；CLI 是无持久卡片状态的单次输出，不适用列表保留语义。 |
 | issue #98 CPU 排序脱离事件循环 | ✅ | `_select_diversified_batch_async()` 与 `_build_supergroup_canonical_map_async()` 通过 `asyncio.to_thread()` 执行 MMR/多样性选择和 supergroup 两两 union-find；同步纯函数仍是唯一算法实现，异步包装保持完全相同的确定性输出。MMR 日志拆分 `selector_worker_ms` 与 `event_loop_resume_delay_ms`，不再把 worker 已完成后主协程迟迟未恢复的停顿误算成算法 CPU 时间。线程主要用于保持 asyncio 响应，不承诺绕过 Python GIL 提升吞吐。 |
@@ -211,6 +212,8 @@ cover bonus 仍由前者单独控制。
 当一张卡或一整批卡的兴趣排名相同时，`profile_interests` 保留已选顺序。分卡的 `related_interests` 也保持该顺序。这样批量合并不会让通用权重较高的旧兴趣挤到内容匹配项前面。
 
 `generate_expression()` 和 `serve(expression_mode="realtime")` 会保留最多五个原文明示兴趣。启用向量匹配且明示词不足三个时，只用通过相似度校验的兴趣补到三个。缺少证据时允许留空。
+
+未配置向量服务、服务暂不可用、兴趣向量维度不兼容时，先在每条内容里做完整短语匹配。同一批只有一部分卡片命中时，未命中的卡片省略 `related_interests`。都无法用向量判断且没有直接命中时，继续共享原来按权重排序的最多五个兴趣。这个回退同样适用于单卡。只配置一个兴趣时无需查询向量。
 
 `generate_expression()` 和 `serve(expression_mode="realtime")` 用 `ranked_content_interests()` 选取候选兴趣。开启归档过滤后，旧领域与子兴趣均不进入匹配。原始画像和历史记录保持不变。
 

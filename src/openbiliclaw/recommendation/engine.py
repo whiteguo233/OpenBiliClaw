@@ -57,6 +57,7 @@ from openbiliclaw.recommendation.copy_validation import mismatched_copy_indices
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
 from openbiliclaw.soul.interest_matching import (
+    interest_mentions,
     prepare_interest_labels,
     rank_related_interests,
     unit_embedding,
@@ -1578,25 +1579,24 @@ class RecommendationEngine:
             return [[] for _ in batch]
         interests = content_interest_candidates(profile)
         by_name: dict[str, dict[str, object]] = {tag["name"]: dict(tag) for tag in interests}
-        fallback = list(by_name.values())[:top_k]
-        if self._embedding_service is None or len(interests) <= 1:
-            return [fallback for _ in batch]
+        if not by_name:
+            return [[] for _ in batch]
 
         texts = [item.embedding_text() for item in batch]
         vectors: dict[str, tuple[float, ...]] = {}
         requested = dict.fromkeys(texts)
-        for text in requested:
-            if unit := await self._copy_embedding(text):
-                vectors[text] = unit
-        if not vectors:
-            return [fallback for _ in batch]
+        if self._embedding_service is not None and len(interests) > 1:
+            for text in requested:
+                if unit := await self._copy_embedding(text):
+                    vectors[text] = unit
 
         # Avoid re-requesting a missing interest for every card. Only
         # successful results live in this batch; the next batch can retry.
         dimensions = {len(vector) for vector in vectors.values()}
-        for name in by_name:
-            if name not in requested and (unit := await self._copy_embedding(name)):
-                vectors[name] = unit
+        if dimensions:
+            for name in by_name:
+                if name not in requested and (unit := await self._copy_embedding(name)):
+                    vectors[name] = unit
         units = [vectors.get(name, ()) for name in by_name]
         labels_by_dimension = {}
         for dim in dimensions:
@@ -1604,21 +1604,24 @@ class RecommendationEngine:
             if any(aligned):
                 labels_by_dimension[dim] = prepare_interest_labels(interests, aligned)
 
+        names = list(by_name)
         results = []
         for item, text in zip(batch, texts, strict=True):
             unit = vectors.get(text, ())
             labels = labels_by_dimension.get(len(unit))
+            evidence = (item.title, item.description, item.body_text)
             if labels is None:
-                results.append(fallback)
-                continue
-            ranked = rank_related_interests(
-                unit,
-                labels,
-                top_k=top_k,
-                evidence=(item.title, item.description, item.body_text),
-                fill_to=_LIVE_COPY_FILL_TO,
-            )
+                mentions = interest_mentions(names, evidence)
+                ranked = [name for name in names if name.casefold() in mentions][:top_k]
+            else:
+                ranked = rank_related_interests(
+                    unit, labels, top_k=top_k, evidence=evidence, fill_to=_LIVE_COPY_FILL_TO
+                )
             results.append([by_name[name] for name in ranked])
+        if not labels_by_dimension and not any(results):
+            # Use the legacy shared prior only when no card has evidence.
+            fallback = list(by_name.values())[:top_k]
+            return [fallback for _ in batch]
         return results
 
     async def prewarm_supergroup_embeddings(self) -> int:
@@ -4279,7 +4282,8 @@ class RecommendationEngine:
             if any(selection != interests for selection in selections[1:]):
                 interests = []
                 for fields, selection in zip(content_items, selections, strict=True):
-                    fields["related_interests"] = selection
+                    if selection:
+                        fields["related_interests"] = selection
         else:
             tone_profile = build_tone_profile(
                 profile=profile,

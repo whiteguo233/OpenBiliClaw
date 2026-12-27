@@ -7315,6 +7315,88 @@ async def test_live_copy_keeps_healthy_evidence_after_a_failed_interest_lookup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("service", ["off", "missing-card", "missing-labels", "wrong-dimension"])
+async def test_live_copy_keeps_explicit_interest_when_vectors_are_unavailable(
+    service: str,
+) -> None:
+    calls: list[str] = []
+
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            calls.append(text)
+            if service == "missing-card":
+                raise TimeoutError("no content embedding")
+            if "河边" in text:
+                return [1.0, 0.0]
+            return [1.0, 0.0, 0.0] if service == "wrong-dimension" else []
+
+    profile = _build_profile()
+    profile.preferences.interests.extend(
+        InterestTag(name=f"摄影器材{i}", category="器材", weight=0.9) for i in range(5)
+    )
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="象棋", category="运动", weight=0.8),
+            InterestTag(name="国际象棋", category="益智", weight=0.2),
+        ]
+    )
+    item = DiscoveredContent(
+        bvid="BVriver", title="河边散步", body_text="沿着石板路走。" * 40 + "围观国际象棋对局"
+    )
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm,
+        database=_LegacyCompatDB([]),
+        embedding_service=None if service == "off" else Embedding(),
+    )
+    await engine.generate_expression(item, profile)
+
+    prompt = str(llm.calls[0]["user_input"])
+    block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+    assert json.loads(block)["interests"] == [
+        {"name": "国际象棋", "category": "益智", "weight": 0.2}
+    ]
+    if service in {"off", "missing-card"}:
+        assert calls == ([] if service == "off" else [item.embedding_text()])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["single-interest", "multiple", "partial"])
+async def test_live_batch_omits_unmatched_hints_instead_of_borrowing_a_shared_prior(
+    mode: str,
+) -> None:
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            if "公交车" in text:
+                return []
+            return [0.0, 1.0] if text == "纪录片" else [1.0, 0.0]
+
+    profile = _build_profile()
+    if mode != "single-interest":
+        profile.preferences.interests.append(InterestTag(name="观鸟", category="自然", weight=0.2))
+    rows = [_pool_row("BV1", "bilibili"), _pool_row("BV2", "bilibili")]
+    match = "纪录片" if mode == "single-interest" else "观鸟"
+    rows[0]["title"] = f"{match}爱好者的一天"
+    rows[1]["title"] = "末班公交车时间变更"
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm,
+        database=_LegacyCompatDB(rows),
+        embedding_service=Embedding() if mode == "partial" else None,
+    )
+    result = await engine.serve(profile, limit=2, expression_mode="realtime")
+    assert len(result) == 2
+    assert len(llm.calls) == 1
+    prompt = str(llm.calls[0]["user_input"])
+    items = {entry["bvid"]: entry for entry in _content_batch_from_prompt(prompt)}
+    assert [hint["name"] for hint in items["BV1"]["related_interests"]] == [match]
+    assert "related_interests" not in items["BV2"]
+    if "<profile_interests>" in prompt:
+        block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+        assert not json.loads(block).get("interests")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mentioned", [0, 1, 4, 5, 6])
 async def test_live_copy_limits_indirect_hints_without_cutting_explicit_interests(
     mentioned: int,

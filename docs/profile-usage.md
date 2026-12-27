@@ -57,6 +57,12 @@ Live copy retains up to five explicit interests per card. When fewer than
 three are explicit, semantic evidence can fill the list to three. Discovery
 keeps the original recall limit.
 
+If vectors are disabled or unavailable, live copy can still match phrases
+in the card's title, description or body. Only a batch with no usable vector
+comparisons and no mentions falls back to up to five shared profile interests.
+In a batch with different selections, cards with no matches omit
+`related_interests`. The shared list stays empty in this case.
+
 When single-card or shared batch copy supplies a list ranked for that content,
 `compact_content_prompt_profile_summary(..., preserve_interest_order=True)`
 keeps its order and weight values. Evaluation, pool classification and copy
