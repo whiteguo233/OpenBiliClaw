@@ -86,6 +86,8 @@ class DiscoveryCandidateWrite:
     # candidate (NULL for non-search / legacy / flag-off). Survives the
     # discovery_candidates round-trip so admit can backfill yield.
     source_keyword_id: int | None = None
+    # Keep the source's topic distinct from the group assigned by evaluation.
+    topic_key: str = ""
 
 
 def _canonical_platform(raw_platform: object) -> str:
@@ -240,6 +242,7 @@ def discovered_content_to_candidate_write(
         score_threshold=score_threshold,
         raw_payload=payload,
         source_keyword_id=getattr(item, "source_keyword_id", None),
+        topic_key=item.topic_key,
     )
 
 

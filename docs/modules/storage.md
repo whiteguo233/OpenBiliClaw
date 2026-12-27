@@ -37,6 +37,7 @@
 
 | 已实现能力 / 公共 API | 合同 |
 |---|---|
+| `enqueue_discovery_candidates()` | 首次写入已有的 `topic_key` 列，未指定时为空。重复入队继续保留首次来源与主题。 |
 | `cancel_discovery_evaluation_claim(ids, claim_token=...)` | 只释放仍由本批持有的 `evaluating` 行并返回行数。清空领取时间和租约，保留失败计数、复核信息和上次发现时间。 |
 | `park_claimed_evaluation_refused_candidates(ids, claim_token=..., reason=...)` | 将预算失败或矛盾时效证据按当前租约 CAS 停放；只接受两种已知原因和 64 位摘要，不修改已有评分或增加重试数 |
 | `count_invalid_evidence_blocked_candidates()` | 单独统计 `invalid_evaluation_evidence:`，不误报为输入超限 |
@@ -185,6 +186,7 @@
 | 经典推荐批内顺序 | 已实现 | `persist_pool_serve_async()` 在同一事务内复核并按排名写入。待展示记录先读新批次，同批沿用引擎顺序。API 展示时可另做同批负反馈调整，历史保持时间倒序。[读回验证](../testing/2026-12-28-recommendation-quality.md) |
 | 同批负反馈 | 已实现 | 可见推荐 ID 通过 `idx_recommendations_batch_dislikes` 定位同次写入的负反馈，再按内容身份核对最新偏好。批次标记不上送。 |
 | 候选评估取消 | 已实现 | 租约匹配才归还原队列，重复取消和过期租约不改后续任务。时效复审已设置的下次可评估时间继续生效。 |
+| 来源主题保留 | 已实现 | 领取、评估、入池及推荐历史信号可沿用首次写入的主题键，与评分大类分列。无需变更表结构。 |
 | 首页快照核对 | 已实现 | 按最新推荐 ID 和窗口中各记录当前的反馈判断能否沿用原页。事件先到时，以实际落到推荐记录的处理结果为准。 |
 | 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
 | 发现策略透传 | 已实现 | 仅为待展示行附带 `source_strategy`，供首页和只读预览复核同一准入规则。 |

@@ -315,6 +315,63 @@ def _seed_visible_pool_row(db: Database, bvid: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_source_topics_stay_distinct_through_evaluation_without_extra_embedding(
+    tmp_path: Path,
+) -> None:
+    class AmbiguousEmbeddings:
+        similarity_threshold = 0.82
+
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def embed(self, text: str) -> list[float]:
+            self.sent.append(text)
+            return [1.0, 0.0]
+
+        def lookup_cached(self, text: str) -> list[float]:
+            return [1.0, 0.0]
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    try:
+        embeddings = AmbiguousEmbeddings()
+        keys = ["暗房配方", "长焦追拍"]
+        llm = _ScoringLLM([{"score": 0.89, "reason": "fit", "topic_group": "摄影"} for _ in keys])
+        pipeline = DiscoveryCandidatePipeline(
+            database=db,
+            discovery_engine=ContentDiscoveryEngine(
+                llm_service=llm,
+                database=db,
+                embedding_service=embeddings,  # type: ignore[arg-type]
+                eval_prefilter_mode="off",
+            ),
+            pool_target_count=30,
+        )
+        items = [
+            DiscoveredContent(
+                title=f"摄影课 {index}",
+                bvid=f"BVphoto{index}",
+                source_strategy="search",
+                topic_key=key,
+            )
+            for index, key in enumerate(keys)
+        ]
+        assert pipeline.enqueue_candidates(items) == 2
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=30)
+        assert result["cached"] == 2
+        assert len(llm.calls) == 1
+        assert all(k not in str(llm.calls[0]["user_input"]) for k in keys)
+        rows = db.conn.execute(
+            """SELECT d.topic_key, c.topic_key, c.topic_group
+               FROM discovery_candidates d JOIN content_cache c USING(bvid) ORDER BY d.id"""
+        )
+        assert [tuple(row) for row in rows] == [(key, key, "摄影") for key in keys]
+        assert not set(keys).intersection(embeddings.sent)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_staged_claim_evaluate_complete_matches_legacy_drain(tmp_path: Path) -> None:
     db = Database(tmp_path / "test.db")
     db.initialize()

@@ -1076,6 +1076,26 @@ async def test_single_tail_interest_keeps_the_inclusive_cosine_floor() -> None:
 
 
 @pytest.mark.asyncio
+async def test_queued_topics_only_fill_missing_groups_from_an_exact_label() -> None:
+    embeddings = _CountingEmbeddingService(
+        {"摄影": _MATCH_VEC, "海钓": _MATCH_VEC, "film": _LOW_SIM_VEC}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(topic_key="长焦", topic_group="摄影"),
+        DiscoveredContent(topic_key="海钓"),
+        DiscoveredContent(topic_key="胶片", topic_group="Film"),
+        DiscoveredContent(topic_key=" film "),
+        DiscoveredContent(topic_key=""),
+    ]
+
+    await engine.normalize_evaluated_results(items)
+
+    assert [item.topic_group for item in items] == ["摄影", "", "Film", "Film", ""]
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
 async def test_recall_prefers_a_distinctive_match_over_generic_profile_similarity() -> None:
     profile = _profile_with_ranked_interests()
     generic = {f"旅行记录{index}": [1.0, index / 100, 0.0] for index in range(7)}

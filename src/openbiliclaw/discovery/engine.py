@@ -5169,10 +5169,24 @@ class ContentDiscoveryEngine:
         return self.cache_evaluated_results_detailed(results).newly_cached
 
     async def normalize_evaluated_results(self, results: list[DiscoveredContent]) -> None:
-        """Apply discovery topic normalization before evaluated candidates are cached."""
+        """Preserve source topics across claims and fill only exact missing groups.
 
-        await self._normalize_topic_groups(results)
-        await self._normalize_topic_keys(results)
+        The queue uses the same key for fatigue and feedback across batches.
+        Clustering short search terms with arbitrary neighbours can change that
+        key or assign an unrelated group. Keep those terms local to the queue.
+        """
+        if getattr(self, "_eval_scorer", "llm") == "jev":
+            # An unknown controlled topic must stay unknown.
+            return
+        groups: dict[str, str] = {}
+        for item in results:
+            label = (item.topic_group or "").strip()
+            if label:
+                groups.setdefault(label.casefold(), label)
+        for item in results:
+            if not (item.topic_group or "").strip():
+                key = (item.topic_key or "").strip().casefold()
+                item.topic_group = groups.get(key, "")
 
     def cache_admission_block_reason(self, item: DiscoveredContent) -> str:
         """Return why an evaluated item should not be written to ``content_cache``."""

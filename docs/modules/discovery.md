@@ -123,6 +123,8 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluation_context_fingerprint(profile)` | 对完整有效画像目录、负例、精确模型/容量/打包策略及 scorer 做 SHA-256，不含凭据或时钟 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
+| `DiscoveryCandidateWrite.topic_key` / `discovered_content_to_candidate_write()` | 透传发现策略的主题键，未提供时为空。保留首个来源，不把查询字段追加到模型的评分输入。 |
+| `ContentDiscoveryEngine.normalize_evaluated_results()` | 待评估池保留策略的原键和评分给出的大类。未给大类时仅用同名标签补缺，Jev 明确的未知分类保持原样。 |
 | `DiscoveryCandidatePipeline.cancel_claim(claim)` | 主动取消时按当前租约归还候选，返回实际归还数。无法识别取消的旧存储适配器沿用 `release_claim`。 |
 | `DiscoveryCandidatePipeline.refresh_evaluation_context(profile)` | 仅上下文身份改变时有界重新入队预算/矛盾证据停放项；同配置手动刷新/重启不会重复请求 |
 | `DiscoveryCandidatePipeline.input_budget_blocked_count()` | 读取持久化停放数；claim 提交另报 `blocked`，不冒充 evaluated/rejected/stale |
@@ -377,7 +379,7 @@ typed Web API 与正式 `WebDiscoveryProducer` 不会调用这条 browser + LLM 
    **候选 sparse JSON 已上线，row-wire 继续拒绝**：batch evaluator 默认使用 `sparse-json` canonical envelope，每次请求分配 `0..N-1` local ID，只保留 title / author 与非空正文、简介、权威 `published_at`、时长、互动、标签、目录指标、tail recall 和真实图片引用；URL、全局内容 ID、重复作者/来源字段、零值不进入模型 wire；原生回复、转发、书签指标在 v7 中保留。同平台/类型提到 batch defaults，mixed batch 才逐项携带；只有 effective context 精确等于 `explore` 才标 `mode=explore`。顶层 `evaluation_context` 另携带精确 UTC `evaluated_at`；二者只用于 `temporal_*` 判断，不改写 relevance。输出仍为严格 JSON，并要求每个成员完整携带模型拥有的八个 temporal v2 字段；多成员必须按 local ID 绑定，缺失/重复/未知成员走 bounded repair，禁止按位置误绑。真实 100×3 中 sparse 相对历史 production 的 prompt/total 中位分别节省 `27.99% / 24.05%` 并通过全部门，因此继续作为默认；sparse landing 曾把 cache namespace 从 v3 升至 v4，temporal v2 原子证据契约升至 v5，无条件 state 证据契约升至 v6，元信息补齐升至 v7。显式 `evaluation_candidate_transport="production"` 保留 pretty JSON/global-ID 回滚；`row-wire-v1` 因冻结列协议不能承载 `published_at`，编码时会明确拒绝，而且相对 sparse 的 prompt 中位只省 `2.20%`、未达锁定 `5%`，故仍严格限制为 replay-only。**入 wire 的文本统一过 `_sanitize_wire_text()` 清洗（#284）**：来源数据夹带的 C0 控制字符（`\t \r \n` 之外）与 DEL 在 `build_canonical_evaluation_batch` 边界被剥除、孤立代理项被替换，清洗后为空串的 tag 条目被丢弃，正文、简介、`published_at` 清洗后为空则整字段省略；此前单条脏候选会让 `_validate_text` 抛错、整批 burn 完 `batch_eval_attempts` 进 `failed_eval`。清洗只作用于发给 LLM 的副本，存储行保留原文；wire 校验器本身保持严格，继续拦截 LLM 响应侧的非法文本。已死信的历史行由 coordinator 启动时的 `revive_failed_eval_candidates` 自动复活重评。
 
 5. **按相关性、时效三态、供给层级和池子上限入推荐池**
-   通过相关性阈值且 temporal disposition 为 `eligible` 的候选会先调用 `ContentDiscoveryEngine.normalize_evaluated_results()` 复用 discovery 旧路径的 topic_group / topic_key embedding normalization，再交给 `cache_evaluated_results()` 复用既有 `_cache_results()` 入库逻辑，写入正式推荐池 `content_cache`。`_cache_results()` 在真正写库前会再次调用同一 admission + temporal policy，任何兼容 / 手动调用即使绕过候选队列，也不能把未评估、缺分、低分、待复审或明确过期内容写入可服务池；`review_due` 使用可逆 hold/requeue，只有 `expired` 才终态拒绝。`Database.cache_content()` 的缺省分数为 `0.0`，不再凭空赋予 `0.60`。数据库的普通取池、缓存回填、平台补位、文案预计算、池配额统计、历史推荐和 delight 出口同样使用来源感知的准入条件，所以 `explore=0.58` 能真实展示，而任意非 `explore=0.58` 仍被拒绝。写入前会检查 `count_pool_candidates()`；如果 `pool_available_count >= pool_target_count`，pipeline 直接停止 drain，runtime 也不会继续 discovery。因此“推荐池到了上限就不 discovery”的边界仍以正式可换池为准。成功 admission 的 item 会保存在 pipeline 的 `last_admitted_items` 中，供 runtime 更新 `recent_pool_topics`。
+   通过相关性阈值且 temporal disposition 为 `eligible` 的候选会先调用 `ContentDiscoveryEngine.normalize_evaluated_results()` 保留来源主题和已有大类，缺失大类只与同批已有标签做全名匹配，再交给 `cache_evaluated_results()` 复用既有 `_cache_results()` 入库逻辑，写入正式推荐池 `content_cache`。`_cache_results()` 在真正写库前会再次调用同一 admission + temporal policy，任何兼容 / 手动调用即使绕过候选队列，也不能把未评估、缺分、低分、待复审或明确过期内容写入可服务池；`review_due` 使用可逆 hold/requeue，只有 `expired` 才终态拒绝。`Database.cache_content()` 的缺省分数为 `0.0`，不再凭空赋予 `0.60`。数据库的普通取池、缓存回填、平台补位、文案预计算、池配额统计、历史推荐和 delight 出口同样使用来源感知的准入条件，所以 `explore=0.58` 能真实展示，而任意非 `explore=0.58` 仍被拒绝。写入前会检查 `count_pool_candidates()`；如果 `pool_available_count >= pool_target_count`，pipeline 直接停止 drain，runtime 也不会继续 discovery。因此“推荐池到了上限就不 discovery”的边界仍以正式可换池为准。成功 admission 的 item 会保存在 pipeline 的 `last_admitted_items` 中，供 runtime 更新 `recent_pool_topics`。
 
    如果评估后 admission 途中正式池达到上限，剩余通过阈值的候选会保留在 `evaluated`。每次 admission tick（包括没有 headroom 的安全清扫）都会按当前时间复检：`eligible` 等待池子掉回目标以下后优先重试，`review_due` 回到 `pending_eval` 重新评估，只有 grounded deadline 已过或 terminal state 明确的 `expired` 才终态化为 `rejected_temporal_stale`。单次持久清扫最多处理 500 条；即使积压更多，canonical 计数与读取也会立即过滤全部 review-due / expired `evaluated`，因此未落生命周期状态的尾部同样不占 projected、来源配额或 raw maintenance 名额，后续 tick 再分批补齐审计状态。旧 v1 `breaking/current` 行跨过 3 / 60 天时只走 `review_due`，不会仅因年龄被终态化。
 
@@ -776,9 +778,9 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 例如：
 
 - 搜索词是“中东局势 因果链”时，搜索策略可能直接把这个 query 归一化成一个 `topic_key`
-- 相关推荐链从某个 seed 视频扩出来时，会把整条链绑定到同一个 `topic_key`
+- 相关推荐链优先使用 B 站分区名，缺少分区时沿用种子主题。探索策略有方向名称时按该方向分组。
 
-这样做的目的，是让引擎能识别“这些片虽然标题不同，但其实是在讲同一个方向”，从而在入池时先压掉部分重复项。
+来源主题的粒度不一。同一搜索词下的结果可能属于不同大类，分区名也可能涵盖多个细分兴趣。入队时保留首个来源给出的值。再次发现同一内容不会改写该值，空值不从文案猜测。
 
 ### style_key
 
@@ -877,6 +879,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | B 站探索方向补位 | 已实现 | 独立生成探索词时，关联已有兴趣的方向较少，允许其余可用的新方向填满名额。复用原模型结果，维持搜索预算。[对照](../testing/2026-12-28-recommendation-quality.md#探索方向补位) |
 | 探索向量复用 | 已实现 | 文字查重忽略空白。语义比较使用原词组，一份回答里按兴趣和维度复用可用的向量及其范数。没有可比兴趣时跳过请求。[成本实测](../testing/2026-12-28-recommendation-quality.md#探索向量请求) |
 | B 站探索入池归因 | 已实现 | `ExploreStrategy` 将最先带回该视频的 `ClaimedKeyword.id` 写入 `source_keyword_id`。词有结果时结算抓取，视频通过准入时才计入关键词产出及后续方向统计。独立生成的探索词不填编号。 |
+| 来源主题跨批复用 | 已实现 | 首次入队保留 `topic_key` 到候选与推荐池，支持同一查询下不同结果的疲劳和反馈匹配。按原有 `topic_group` 处理跨主题分组。 |
 | B 站普通搜索补货 | 已实现 | `ContentDiscoveryEngine.produce_candidates` 通过统一词队列补货时，`SearchStrategy` 在本次领取中保留有命中的整页返回。查询、次序、页码、页大小、排序通道和严格日期边界完全相同才可复用。先按原顺序组装，再按本次窗口取候选。 |
 | 内容向量复用 | 已实现 | 预筛、相关兴趣和入池预热复用相同文本，实时推荐与多样性选择沿用同一缓存键。 |
 | 评分映射兼容 | 已实现 | 数组、逐行 JSON、编号映射和完整的单条回复共用逐项验证。单行截断、字段重复和映射编号冲突只影响对应候选。 |

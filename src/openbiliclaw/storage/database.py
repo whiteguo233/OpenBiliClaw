@@ -7357,11 +7357,12 @@ class Database:
                     source_keyword_id,
                     rating_score,
                     rating_count,
-                    source_rank
+                    source_rank,
+                    topic_key
                 )
                 VALUES (
                     ?, 'pending_eval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -7405,6 +7406,7 @@ class Database:
                     float(self._candidate_value(candidate, "rating_score", 0.0) or 0.0),
                     max(0, int(self._candidate_value(candidate, "rating_count", 0) or 0)),
                     max(0, int(self._candidate_value(candidate, "source_rank", 0) or 0)),
+                    str(self._candidate_value(candidate, "topic_key", "") or "").strip(),
                 ),
             )
             if source_platform:

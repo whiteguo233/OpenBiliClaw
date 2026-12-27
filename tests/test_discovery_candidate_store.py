@@ -103,6 +103,31 @@ def test_enqueue_discovery_candidates_dedupes_by_source_key(tmp_path: Path) -> N
     assert counts["pending_eval"] == 1
 
 
+def test_source_topic_key_follows_first_candidate_through_claim_and_rediscovery(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    try:
+        item = DiscoveredContent(
+            title="一座桥的修缮过程",
+            bvid="BVtopic",
+            source_strategy="search",
+            topic_key="木拱桥榫卯",
+        )
+        assert db.enqueue_discovery_candidates([discovered_content_to_candidate_write(item)]) == 1
+        item.topic_key = "另一条查询"
+        assert db.enqueue_discovery_candidates([discovered_content_to_candidate_write(item)]) == 0
+        rows = db.claim_discovery_candidates_for_eval(limit=1, claim_token="owner")
+        assert len(rows) == 1
+        assert row_to_discovered_content(rows[0]).topic_key == "木拱桥榫卯"
+        item.topic_key = "评估期间再次发现"
+        assert db.enqueue_discovery_candidates([discovered_content_to_candidate_write(item)]) == 0
+        assert db.get_discovery_candidates_by_ids([rows[0]["id"]])[0]["topic_key"] == "木拱桥榫卯"
+    finally:
+        db.close()
+
+
 def test_claim_pending_candidates_interleaves_sources(tmp_path: Path) -> None:
     db = Database(tmp_path / "test.db")
     db.initialize()
