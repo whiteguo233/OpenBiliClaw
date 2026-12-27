@@ -29,6 +29,7 @@ latest explicit preferences → platform and author from the same item → curat
 classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
 batch copy → match IDs → check quotes against original cards → save valid pairs or use existing copy
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
+live copy → interests in card order → shared or per-item prompt with original weights
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
   → GET /api/qr-info → shared mobile-connection.js → Web / extension QR

@@ -318,7 +318,8 @@ def _recommendation_profile_summary(
     one.
     """
     return compact_content_prompt_profile_summary(
-        build_profile_summary(profile, interests=interests)
+        build_profile_summary(profile, interests=interests),
+        preserve_interest_order=interests is not None,
     )
 
 

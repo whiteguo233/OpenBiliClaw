@@ -299,7 +299,7 @@ canonical owner；`discovery.strategies._utils` 的同名符号仅用于旧调�
   内容 prompt 的统一输入。
 - `compact_content_prompt_profile_summary` — 对 `build_profile_summary` dict 做高频
   内容 prompt 的裁剪（20 核心 / 48 兴趣 / 32 域 × 16 specifics / 12 recent，长期避雷
-  不裁剪）。
+  不裁剪）。实时文案传入按内容选好的标签时保留标签顺序。
 - `build_query_generation_profile_summary` — discovery 关键词 / 领域生成用的查询瘦身
   口味 view（MMR 多样化、embedding 可选）。
 - `build_cognition_profile_view_v1` — 认知链路（偏好分析 / 觉察 / 觉察+困惑 / 洞察四个
@@ -1044,6 +1044,8 @@ system prompt 的核心约束是：
 换句话说，系统当前追求的是：**先把“你最近说了什么、做了什么”记稳，再在足够证据累计后，谨慎地改写“你是谁”**。
 
 ## 公开 API
+
+`profile_views.compact_content_prompt_profile_summary(summary, *, preserve_interest_order=False)` 默认先按权重选前 48 个兴趣。实时文案已经完成逐条匹配时，传 `True` 直接取输入的前 48 个兴趣，保留每个原始权重。两种方式均复制列表，兴趣域和其他字段仍用原规则。
 
 `profile_views.ranked_content_interests(profile)` 接受扁平画像或分层画像，返回按权重从高到低排列的兴趣标签。先遵循 `topic_lifecycle_serialization` 开关，再由调用方按各自需要截取。函数不改写原始画像，也不把生命周期字段带到模型输入。
 

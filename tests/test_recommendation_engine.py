@@ -7217,6 +7217,38 @@ async def test_realtime_cards_share_profile_keep_full_evidence_and_match_reverse
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_realtime_profile_preserves_card_relevance_order_for_shared_interests(
+    limit: int,
+) -> None:
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            return [0.0, 1.0] if text == "纪录片" else [1.0, 0.0]
+
+    profile = _build_profile()
+    profile.preferences.interests.append(InterestTag(name="摄影", category="艺术", weight=0.2))
+    rows = [_pool_row(f"BVfilm{i}", "bilibili") for i in range(limit)]
+    for i, row in enumerate(rows):
+        row["title"] = f"摄影纪录片中的机位选择 第{i + 1}集"
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm, database=_LegacyCompatDB(rows), embedding_service=Embedding()
+    )
+    cards = await engine.serve(profile, limit=limit, expression_mode="realtime")
+
+    assert len(cards) == limit
+    assert len(llm.calls) == 1
+    prompt = str(llm.calls[0]["user_input"])
+    block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+    interests = json.loads(block)["interests"]
+    assert [(item["name"], item["weight"]) for item in interests] == [
+        ("摄影", 0.2),
+        ("纪录片", 0.9),
+    ]
+    assert [i.name for i in profile.preferences.interests] == ["纪录片", "摄影"]
+
+
+@pytest.mark.asyncio
 async def test_realtime_interest_matching_respects_the_profile_archive_toggle() -> None:
     from openbiliclaw.soul.profile_views import (
         set_topic_lifecycle_serialization,

@@ -204,6 +204,8 @@ cover bonus 仍由前者单独控制。
 
 ### 推荐文案与补分类
 
+当一张卡或一整批卡的兴趣排名相同时，`profile_interests` 保留已选顺序。分卡的 `related_interests` 也保持该顺序。这样批量合并不会让通用权重较高的旧兴趣挤到内容匹配项前面。
+
 `generate_expression()` 和 `serve(expression_mode="realtime")` 用 `ranked_content_interests()` 选取候选兴趣。开启归档过滤后，旧领域与子兴趣均不进入匹配。原始画像和历史记录保持不变。
 
 生成文案时，`_profile_blocks()` 在计算各层缓存键之前调用 `omit_empty_content_profile_fields()`。从空字段变为已填写时，对应层会重新生成。补分类保留原有画像格式。

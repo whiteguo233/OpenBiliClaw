@@ -48,6 +48,12 @@ before ranking. Child interests inherit the parent exclusion. The default
 `recommend`) apply the configured value when building their engines. Callers
 apply their existing size limits.
 
+When single-card or shared batch copy supplies a list ranked for that content,
+`compact_content_prompt_profile_summary(..., preserve_interest_order=True)`
+keeps its order and weight values. Evaluation, pool classification and copy
+without a preselected list keep the default weight ordering. The cap is 48 in
+both modes.
+
 Dialogue insight extraction and posture gates apply `structured_core_memory`
 to the effective core-memory summary. The gate keeps all digest rows in order, one
 per line, and requires one complete decision. The last five valid observations retain

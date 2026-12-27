@@ -458,7 +458,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Negative examples · check later likes per platform and item → evaluation     │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · date preferences + feedback → rank cards → write copy    │
-│  Interests · apply archive setting → rank labels for filtering and copy       │
+│  Interests · apply archive settings → preserve per-card order in live copy    │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → check IDs & source text → expiry → history      │
 │  Scoring & copy · verify complete rows and unique IDs → retry missing groups  │

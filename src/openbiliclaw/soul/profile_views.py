@@ -1125,13 +1125,16 @@ def _compact_active_insights(value: object) -> list[object]:
 
 def compact_content_prompt_profile_summary(
     profile_summary: dict[str, object],
+    *,
+    preserve_interest_order: bool = False,
 ) -> dict[str, object]:
     """Return a smaller profile summary for high-volume content prompts.
 
     Discovery evaluation, recommendation expression, and pool classification
     all pay profile context repeatedly. Keep the highest-signal interests plus
     the newest awareness/insight windows, while preserving hard negatives such
-    as ``disliked_topics`` unchanged.
+    as ``disliked_topics`` unchanged. When live copy has already ranked the
+    interests for a specific card, keep that order while applying the same cap.
     """
 
     compacted = dict(profile_summary)
@@ -1140,9 +1143,11 @@ def compact_content_prompt_profile_summary(
             profile_summary.get(key),
             _CONTENT_PROMPT_CORE_CAP,
         )
-    compacted["interests"] = _cap_weighted_profile_dicts(
-        profile_summary.get("interests"),
-        _CONTENT_PROMPT_INTEREST_CAP,
+    interests = profile_summary.get("interests")
+    compacted["interests"] = (
+        interests[:_CONTENT_PROMPT_INTEREST_CAP]
+        if preserve_interest_order and isinstance(interests, list)
+        else _cap_weighted_profile_dicts(interests, _CONTENT_PROMPT_INTEREST_CAP)
     )
     compacted["interest_domains"] = _compact_interest_domains(
         profile_summary.get("interest_domains"),

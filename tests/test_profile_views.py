@@ -524,6 +524,20 @@ def _module_defines(path: Path, names: set[str]) -> set[str]:
     return found
 
 
+def test_presorted_copy_interests_keep_the_same_cap_without_reordering_other_views() -> None:
+    from openbiliclaw.soul.profile_views import compact_content_prompt_profile_summary
+
+    ranked = [{"name": str(i), "weight": i / 50} for i in range(50)]
+    summary: dict[str, object] = {"interests": ranked, "disliked_topics": ["跳过这些"]}
+    for_copy = compact_content_prompt_profile_summary(summary, preserve_interest_order=True)
+    for_eval = compact_content_prompt_profile_summary(summary)
+
+    assert for_copy["interests"] == ranked[:48]
+    assert for_eval["interests"] == list(reversed(ranked))[:48]
+    assert for_copy["disliked_topics"] == for_eval["disliked_topics"] == ["跳过这些"]
+    assert ranked[0]["name"] == "0"
+
+
 def test_serializers_defined_only_in_profile_views() -> None:
     """The three serializer ``def``s appear in exactly one file: profile_views."""
     names = set(_SERIALIZER_NAMES)
