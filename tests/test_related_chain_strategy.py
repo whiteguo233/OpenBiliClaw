@@ -249,6 +249,35 @@ def _event(bvid: str, *, event_type: str = "view", title: str = "seed") -> dict[
 
 
 @pytest.mark.asyncio
+async def test_related_search_picks_two_distinct_active_seeds_before_the_creator() -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    client = FakeRelatedClient(related_by_bvid={})
+    strategy = RelatedChainStrategy(
+        bilibili_client=client,
+        llm_service=FakeLLMService([]),
+        memory_manager=FakeMemoryManager([]),
+        llm_evaluation=False,
+    )
+    profile = _build_profile()
+    profile.preferences.interests[:0] = [
+        InterestTag(name="旧领域", category="旧分类", state="archived"),
+        InterestTag(name=" 纪录片 ", category="知识"),
+        InterestTag(name="", category="知识"),
+    ]
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await strategy.discover(profile)
+        assert client.search_calls == ["纪录片", "历史", profile.preferences.favorite_up_users[0]]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_related_chain_uses_event_seeds_first() -> None:
     from openbiliclaw.discovery.strategies.strategies import RelatedChainStrategy
 

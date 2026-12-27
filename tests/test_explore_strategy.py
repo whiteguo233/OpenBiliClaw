@@ -407,6 +407,40 @@ async def test_explore_validates_queries_before_domain_cap_and_recovers_after_em
 
 
 @pytest.mark.asyncio
+async def test_explore_checks_current_topics_and_anchors_after_excluding_archives() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _build_profile()
+    profile.preferences.interests[:0] = [
+        InterestTag(name=f"旧领域{i}", category="旧分类", state="archived") for i in range(10)
+    ]
+    client = FakeBilibiliClient({})
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"历史","queries":["历史旧闻"]},'
+            '{"domain":"录音文化","queries":["城市采样"],"why_it_might_resonate":"旧领域0"},'
+            '{"domain":"航海技术","queries":["远洋入门"],"why_it_might_resonate":"历史"}]}'
+        ]
+    )
+    strategy = ExploreStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await strategy.discover(profile)
+        assert client.calls == ["城市采样", "远洋入门"]
+        domains = strategy.last_intermediates["domains"]
+        assert isinstance(domains, list)
+        assert [item["interest_anchored"] for item in domains] == [False, True]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_prioritizes_interest_anchored_domains() -> None:
     from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
 

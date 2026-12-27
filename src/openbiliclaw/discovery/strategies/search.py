@@ -44,6 +44,7 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     resolve_publication_window,
 )
+from openbiliclaw.soul.profile_views import eligible_content_interests
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
@@ -715,7 +716,7 @@ class SearchStrategy(DiscoveryStrategy):
         queries: list[str] = []
         seen: set[str] = set()
 
-        for interest_item in profile.preferences.interests:
+        for interest_item in eligible_content_interests(profile):
             query = str(interest_item.name).strip()
             if not query or query in seen:
                 continue

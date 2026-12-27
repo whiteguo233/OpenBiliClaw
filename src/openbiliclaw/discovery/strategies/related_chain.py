@@ -34,6 +34,7 @@ from openbiliclaw.soul.event_provenance import (
     is_snapshot_event,
     recent_init_evidence_time,
 )
+from openbiliclaw.soul.profile_views import eligible_content_interests
 
 if TYPE_CHECKING:
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
@@ -478,11 +479,13 @@ class RelatedChainStrategy(DiscoveryStrategy):
             )
             return []
 
-        queries: list[tuple[str, str | None]] = [
-            (interest_item.name.strip(), None)
-            for interest_item in profile.preferences.interests[:2]
-            if interest_item.name.strip()
-        ]
+        queries: list[tuple[str, str | None]] = []
+        for interest_item in eligible_content_interests(profile):
+            name = interest_item.name.strip()
+            if name and (name, None) not in queries:
+                queries.append((name, None))
+                if len(queries) == 2:
+                    break
         if self.concurrency is not None and self.concurrency.search_budget_per_strategy <= 0:
             return []
         special = await self._special_creator_seed()

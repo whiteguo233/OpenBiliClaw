@@ -1055,6 +1055,8 @@ system prompt 的核心约束是：
 
 `profile_views.eligible_content_interests(profile)` 返回按画像原序排列的有效标签。`has_query_generation_context(summary)` 检查查询摘要里的兴趣、推测兴趣、特质、动机、需求、价值观、认知风格或人生阶段。
 
+B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也读取 `eligible_content_interests`。开关生效时在取前几项前排除归档父领域及其子兴趣。
+
 `profile_views.ranked_query_interest_names(profile, limit)` 按有效权重排序，去掉首尾空白与重名，保留首次出现的拼法。没有有效兴趣或数量非正时返回空列表。
 
 `profile_views.content_interest_candidates(profile, *, skip_visible=False)` 从前 256 个有效标签中排除空名和同名项。按权重从高到低保留原始分类与权重。评分传 `skip_visible=True` 时还会跳过摘要中的前 48 个名称。每项都是有 `name`、`category` 和 `weight` 的 `ContentInterest`。

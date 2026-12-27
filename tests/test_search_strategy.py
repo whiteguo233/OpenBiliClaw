@@ -1144,6 +1144,38 @@ async def test_search_strategy_falls_back_when_llm_returns_invalid_json() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filter_archived", [False, True])
+async def test_search_fallback_and_scoring_follow_active_interests(filter_archived: bool) -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _build_profile()
+    profile.preferences.interests[0].state = "archived"
+    client = FakeBilibiliClient(
+        {"创作": [{"bvid": "BV1A", "title": "纪录片"}, {"bvid": "BV1B", "title": "普通"}]}
+    )
+    strategy = SearchStrategy(
+        llm_service=FakeLLMService("{}"),
+        bilibili_client=client,
+        llm_evaluation=False,
+        queries_per_run=1,
+    )
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(filter_archived)
+        await strategy.discover(profile)
+        assert client.calls == ["摄影" if filter_archived else "纪录片"]
+        hits = await strategy.discover(profile, queries=["创作"])
+        scores = {hit.bvid: hit.relevance_score for hit in hits}
+        assert (scores["BV1A"] > scores["BV1B"]) is (not filter_archived)
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
 async def test_search_retries_after_ambiguous_plans_then_caches_a_valid_reply() -> None:
     from openbiliclaw.discovery.strategies.strategies import SearchStrategy
 

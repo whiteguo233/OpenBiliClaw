@@ -52,8 +52,10 @@ apply their existing size limits.
 Xiaohongshu with weight-ranked fallback terms. It deduplicates trimmed names
 before limiting. Standalone generation skips a request with no usable names.
 
-`eligible_content_interests(profile)` preserves the source order for Douyin,
-YouTube and TikTok fallbacks. YouTube and TikTok also accept broader signals
+`eligible_content_interests(profile)` preserves the source order for Bilibili,
+Douyin, YouTube and TikTok fallbacks. Bilibili also uses this view for related
+seeds, interest bonuses and identifying topics already covered in exploration.
+YouTube and TikTok also accept broader signals
 from `has_query_generation_context(summary)`, including deep needs. Style
 defaults and exclusions alone provide no positive direction.
 

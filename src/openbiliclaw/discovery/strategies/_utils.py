@@ -35,6 +35,7 @@ from openbiliclaw.soul.profile_views import (
 from openbiliclaw.soul.profile_views import (
     compact_content_prompt_profile_summary as compact_content_prompt_profile_summary,
 )
+from openbiliclaw.soul.profile_views import eligible_content_interests
 from openbiliclaw.soul.profile_views import (
     normalize_match_text as normalize_match_text,
 )
@@ -224,7 +225,7 @@ def interest_aliases(name: str) -> set[str]:
 def interest_anchors(profile: SoulProfile) -> list[tuple[str, float]]:
     """Build weighted interest anchor pairs from the top profile interests."""
     anchors: dict[str, float] = {}
-    for interest_item in profile.preferences.interests[:5]:
+    for interest_item in eligible_content_interests(profile)[:5]:
         raw_name = str(interest_item.name).strip()
         if not raw_name:
             continue

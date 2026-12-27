@@ -39,6 +39,7 @@ from openbiliclaw.runtime.keyword_fetch import (
     PLATFORM_BILIBILI,
     ClaimedKeyword,
 )
+from openbiliclaw.soul.profile_views import eligible_content_interests
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
@@ -463,12 +464,13 @@ class ExploreStrategy(DiscoveryStrategy):
         if not isinstance(raw_domains, list):
             return []
 
+        interests = eligible_content_interests(profile)
         current_interests = {
             self._normalize_domain_key(interest_item.name)
-            for interest_item in profile.preferences.interests[:10]
+            for interest_item in interests[:10]
             if interest_item.name.strip()
         }
-        anchor_set = self._interest_anchor_set(profile)
+        anchor_set = {alias for item in interests[:5] for alias in interest_aliases(item.name)}
         domains: list[dict[str, object]] = []
         seen_domains: set[str] = set()
         for item in raw_domains:
@@ -586,12 +588,6 @@ class ExploreStrategy(DiscoveryStrategy):
     @staticmethod
     def _normalize_domain_key(value: str) -> str:
         return re.sub(r"\s+", "", value).strip().lower()
-
-    def _interest_anchor_set(self, profile: SoulProfile) -> set[str]:
-        anchors: set[str] = set()
-        for interest_item in profile.preferences.interests[:5]:
-            anchors.update(interest_aliases(str(interest_item.name)))
-        return {anchor for anchor in anchors if anchor}
 
     def _prioritize_domains(
         self,
