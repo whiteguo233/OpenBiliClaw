@@ -137,6 +137,10 @@ keeps one context per sampled event and the titles for exact quotation.
 For regular portraits, structured content feedback supplies the action when
 the source only has a generic prefix. Withdrawn and discounted actions keep
 separate markers. The title-only route filters these before sampling.
+A remaining dislike also removes older titles for the same platform and
+content ID from the free portrait. An explicit later like can restore them.
+Use trusted source times or the order of local feedback rows. Retain user
+statements and never match by title alone.
 When fewer than half of eligible rows have action times, the first 100
 rows can yield passive views to later explicit actions within the existing
 40-slot reserve. Repeats require matching platform and content ID. The

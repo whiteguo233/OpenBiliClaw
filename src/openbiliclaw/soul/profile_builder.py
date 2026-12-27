@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -26,9 +27,13 @@ from openbiliclaw.sources.event_format import classify_event_satisfaction
 
 from .event_filters import eligible_for_profile_history
 from .event_provenance import (
+    TIME_QUALITY_METADATA_KEY,
+    TIME_QUALITY_SOURCE,
     event_metadata,
     event_source_platform,
+    event_source_time,
     event_type_of,
+    is_snapshot_event,
     normalize_ledger_view,
 )
 from .profile import SoulProfile, awareness_note_from_dict, insight_hypothesis_from_dict
@@ -376,6 +381,73 @@ def _history_content_key(item: dict[str, Any]) -> tuple[str, str] | None:
     return (platform, content_id) if content_id else None
 
 
+def _uncorrected_dislike(votes: list[tuple[dict[str, Any], bool]]) -> bool:
+    """Require a demonstrably later like to clear a dislike in title-only evidence."""
+    if not any(negative for _, negative in votes):
+        return False
+    if all(negative for _, negative in votes):
+        return True
+    # Prefer the time the user acted, including when imports arrive in reverse.
+    now = datetime.now(UTC)
+    dated = [
+        (when, negative)
+        for row, negative in votes
+        if event_metadata(row).get(TIME_QUALITY_METADATA_KEY) in (None, "", TIME_QUALITY_SOURCE)
+        if (when := event_source_time(row, not_after=now)) is not None
+    ]
+    if len(dated) == len(votes):
+        return max(dated)[1]
+    # Local feedback may lack source times. Use the same ledger order as
+    # negative exemplars, never the order a caller supplied the history in.
+    ledger = [
+        (created, number, negative)
+        for row, negative in votes
+        if event_type_of(row) == "feedback"
+        and not is_snapshot_event(row)
+        and isinstance((created := row.get("created_at")), str)
+        and created
+        and type(number := row.get("id")) is int
+        and number > 0
+    ]
+    return len(ledger) != len(votes) or max(ledger)[2]
+
+
+def _title_grounding_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep a rejected item out of a title list that loses action direction."""
+    votes: dict[tuple[str, str], list[tuple[dict[str, Any], bool]]] = {}
+    eligible: list[dict[str, Any]] = []
+    for row in history:
+        metadata = event_metadata(row)
+        if metadata.get("profile_inactive"):
+            continue
+        if "metadata" in row and not isinstance(row["metadata"], dict):
+            row = {**row, "metadata": metadata}
+        if _eligible_for_title_grounding(row):
+            eligible.append(row)
+        kind = event_type_of(row)
+        if kind not in {"feedback", "like", "dislike"} or not eligible_for_profile_history(row):
+            continue
+        action = _feedback_action(row) if kind == "feedback" else kind
+        if action not in {"like", "dislike"}:
+            continue
+        if metadata.get("retracted") or metadata.get("discounted_by_confusion"):
+            continue
+        if key := _history_content_key(row):
+            votes.setdefault(key, []).append((row, action == "dislike"))
+    rejected = {key for key, rows in votes.items() if _uncorrected_dislike(rows)}
+    if not rejected:
+        return eligible
+
+    kept: list[dict[str, Any]] = []
+    for row in eligible:
+        if _history_content_key(row) not in rejected:
+            kept.append(row)
+        elif event_type_of(row) in {"dialogue", "search", "comment", "reply", "danmaku"}:
+            # The user's words remain evidence independent of the title.
+            kept.append({**row, "title": ""})
+    return kept
+
+
 def _is_passive_history_view(item: dict[str, Any]) -> bool:
     """Protect measured engagement alongside deliberate acts and authored words."""
     kind = event_type_of(item) or "view"
@@ -523,7 +595,7 @@ class ProfileBuilder:
             # Only this route reduces content actions to index + title.
             # Filter before sampling and use the same list for validation
             # and compact retry, so source_index always means the same thing.
-            history = [row for row in history if _eligible_for_title_grounding(row)]
+            history = _title_grounding_history(history)
         history_summary = self._summarize_history(history)
         try:
             return await self._build_from_summary(

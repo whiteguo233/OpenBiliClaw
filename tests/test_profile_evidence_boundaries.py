@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import TYPE_CHECKING, Any
 
@@ -168,6 +169,107 @@ async def test_title_only_preference_sources_cannot_turn_rejections_into_interes
     ]
     assert requests[0].get("user_confirmed", []) == (["我喜欢示意图"] if authored else [])
     assert profile.cognitive_style == ["按步骤展开的内容"]
+
+
+class _TitleSources:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+
+    async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+        self.requests.append(json.loads(kwargs["user_input"]))
+        return LLMResponse(
+            provider="sponsored",
+            content=json.dumps(
+                {
+                    "information_preferences": [{"kind": "steps", "source_index": 0}],
+                    "personality_portrait": "你会从内容中寻找具体做法和步骤。" * 4,
+                }
+            ),
+        )
+
+
+async def test_rejected_item_cannot_supply_an_older_title_as_positive_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    service = _TitleSources()
+
+    item = {"source_platform": "bilibili", "content_id": "v-7"}
+    earlier = {**item, "type": "view", "title": "海报设计"}
+    negative = {
+        **item,
+        "event_type": "feedback",
+        "metadata": json.dumps({"feedback_type": "dislike"}),
+    }
+    history = [
+        negative,
+        {**item, "event_type": "like", "title": "旧标题"},
+        earlier,
+        {**item, "type": "comment", "title": "评论所在内容", "comment_text": "我想学构图"},
+        {**earlier, "source_platform": "youtube", "title": "跨站同号"},
+        {**earlier, "content_id": "v-8"},
+        {**earlier, "content_id": "", "title": "缺少编号"},
+    ]
+    original = copy.deepcopy(history)
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    assert len(service.requests) == 1
+    assert service.requests[0]["sources"] == [
+        {"index": 0, "title": "跨站同号"},
+        {"index": 1, "title": "海报设计"},
+        {"index": 2, "title": "缺少编号"},
+    ]
+    assert "我想学构图" in service.requests[0]["user_statements"]
+    assert history == original
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_title_evidence_respects_later_votes_independently_of_input_order(
+    monkeypatch: pytest.MonkeyPatch, reverse: bool
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    service = _TitleSources()
+
+    def vote(key: str, number: int, action: str, **metadata: Any) -> dict[str, Any]:
+        return {
+            "source_platform": "xhs",
+            "event_type": "feedback",
+            "title": key,
+            "id": number,
+            "created_at": "2026-01-03 00:00:00",
+            "metadata": {"content_id": key, "feedback_type": action, **metadata},
+        }
+
+    history = [
+        vote("同秒改赞", 1, "dislike"),
+        vote("同秒改赞", 2, "like"),
+        vote("后来点踩", 3, "like"),
+        vote("后来点踩", 4, "dislike"),
+        vote("赞已撤回", 5, "dislike"),
+        vote("赞已撤回", 6, "like", retracted=True),
+        vote("晚导入的旧赞", 7, "dislike", timestamp=1_750_000_000),
+        vote("晚导入的旧赞", 8, "like", timestamp=1_700_000_000),
+        vote("晚导入的旧踩", 9, "like", timestamp=1_750_000_000),
+        vote("晚导入的旧踩", 10, "dislike", timestamp=1_700_000_000),
+        vote("兴趣探针", 11, "like"),
+        vote("兴趣探针", 12, "dislike", event_namespace="probe"),
+        vote("原账号", 13, "like"),
+        vote("原账号", 14, "dislike", profile_inactive=True),
+        vote("旧账号的赞", 15, "dislike"),
+        vote("旧账号的赞", 16, "like", profile_inactive=True),
+        vote("无日期的导入", 17, "dislike"),
+        vote("无日期的导入", 18, "like", event_namespace="import"),
+    ]
+    if reverse:
+        history.reverse()
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    assert len(service.requests) == 1
+    assert sorted(row["title"] for row in service.requests[0]["sources"]) == sorted(
+        ["同秒改赞", "晚导入的旧踩", "兴趣探针", "原账号"]
+    )
 
 
 async def test_grounding_retry_uses_only_the_visible_filtered_title_prefix(
