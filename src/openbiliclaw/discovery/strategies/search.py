@@ -64,6 +64,15 @@ RECENT_SUPPLY_LANE_PAGE_SIZE = 5
 
 
 @dataclass(frozen=True)
+class _SearchSlots:
+    """Term demand and the two request limits at a given number of available terms."""
+
+    terms: int
+    ordinary: int
+    recent: int
+
+
+@dataclass(frozen=True)
 class _SearchRequest:
     """One bounded Bilibili search request with its supply-lane provenance."""
 
@@ -139,6 +148,9 @@ class SearchStrategy(DiscoveryStrategy):
         Returns:
             Discovered content list.
         """
+        if limit <= 0:
+            self.last_intermediates = {"queries": []}
+            return []
         cooldown_remaining = search_cooldown_remaining(self.bilibili_client)
         if cooldown_remaining > 0:
             self.last_intermediates = {
@@ -156,14 +168,15 @@ class SearchStrategy(DiscoveryStrategy):
             resolved_queries = await self._generate_queries(profile, pool_snapshot=pool_snapshot)
         else:
             resolved_queries = self._dedupe_queries(queries)
-        queries = resolved_queries
+        queries, request_plan = self._build_request_plan(resolved_queries)
         self.last_intermediates = {"queries": list(queries)}
+        if not request_plan:
+            return []
         anchor_list = interest_anchors(profile)
         candidates: list[DiscoveredContent] = []
         candidates_by_query: dict[int, list[DiscoveredContent]] = {}
         recent_candidates_by_query: dict[int, list[DiscoveredContent]] = {}
         seen_bvids: set[str] = set()
-        effective_queries, request_plan = self._build_request_plan(queries)
         recent_request_count = sum(bool(request.discovery_lane) for request in request_plan)
         if recent_request_count:
             self.last_intermediates["recent_lane"] = {
@@ -295,32 +308,38 @@ class SearchStrategy(DiscoveryStrategy):
             )
         return results
 
+    def _request_slots(self, count: int) -> _SearchSlots:
+        """Allocate ordinary and recent requests, with a normal page for each recent term."""
+        if count <= 0:
+            return _SearchSlots(0, 0, 0)
+        pages = max(1, int(self.max_pages))
+        recent = min(count, max(0, int(self.recent_lane_queries_per_run)))
+        if self.concurrency is None:
+            return _SearchSlots(count, count * pages, recent)
+        budget = max(0, int(self.concurrency.search_budget_per_strategy))
+        if budget < pages:
+            return _SearchSlots(min(1, budget), min(1, budget), 0)
+        # Preserve the existing number of normal and recent requests. Spread the
+        # normal slots over more first pages before spending any on follow-ups.
+        reserved = min(recent, budget - pages)
+        complete = min(count, (budget - reserved) // pages)
+        ordinary = complete * pages
+        # A recent reservation can depend on the reply length. Keep enough terms
+        # to preserve it, then recompute both lanes from the actual usable reply.
+        terms = min(count, max(ordinary, reserved))
+        return _SearchSlots(terms, ordinary, min(recent, complete, budget - ordinary))
+
     def _build_request_plan(
         self,
         queries: list[str],
     ) -> tuple[list[str], list[_SearchRequest]]:
         """Build a base + recent request plan within the existing API budget."""
 
-        max_pages = max(1, int(self.max_pages))
-        desired_recent = min(max(0, int(self.recent_lane_queries_per_run)), len(queries))
-        effective_queries = list(queries)
-        budget: int | None = None
-        if self.concurrency is not None:
-            budget = max(1, int(self.concurrency.search_budget_per_strategy))
-            # Reserve recent capacity only when at least one complete normal
-            # query still fits.  The lane therefore cannot silently exceed the
-            # strategy's existing request budget.
-            recent_reservation = min(desired_recent, max(0, budget - max_pages))
-            primary_budget = max(1, budget - recent_reservation)
-            max_queries = primary_budget // max_pages
-            if len(effective_queries) > max_queries:
-                logger.debug(
-                    "Search: trimming queries from %d to %d (search budget + recent lane)",
-                    len(effective_queries),
-                    max_queries,
-                )
-                effective_queries = effective_queries[:max_queries]
-
+        slots = self._request_slots(len(queries))
+        effective_queries = queries[: slots.ordinary]
+        if not effective_queries:
+            return [], []
+        pages, extra = divmod(slots.ordinary, len(effective_queries))
         pubtime_begin, pubtime_end = self._strict_pubtime_bounds()
         request_plan = [
             _SearchRequest(
@@ -332,10 +351,8 @@ class SearchStrategy(DiscoveryStrategy):
                 pubtime_end=pubtime_end,
             )
             for query_index, query in enumerate(effective_queries)
-            for page in range(1, max_pages + 1)
+            for page in range(1, pages + 1 + int(query_index < extra))
         ]
-        remaining_budget = desired_recent if budget is None else max(0, budget - len(request_plan))
-        recent_count = min(desired_recent, len(effective_queries), remaining_budget)
         request_plan.extend(
             _SearchRequest(
                 query_index=query_index,
@@ -347,7 +364,7 @@ class SearchStrategy(DiscoveryStrategy):
                 pubtime_begin=pubtime_begin,
                 pubtime_end=pubtime_end,
             )
-            for query_index, query in enumerate(effective_queries[:recent_count])
+            for query_index, query in enumerate(effective_queries[: slots.recent])
         )
         return effective_queries, request_plan
 
@@ -585,7 +602,7 @@ class SearchStrategy(DiscoveryStrategy):
         *,
         pool_snapshot: object | None = None,
     ) -> list[str]:
-        query_count = min(self.queries_per_run, 10)
+        query_count = self._request_slots(min(self.queries_per_run, 10)).terms
         if query_count <= 0:
             return []
         pool_hints: dict[str, object] | None = None
@@ -607,7 +624,7 @@ class SearchStrategy(DiscoveryStrategy):
                         type(raw_hints).__name__,
                     )
 
-        cache_key = self._query_cache_key(profile, pool_hints)
+        cache_key = self._query_cache_key(profile, pool_hints, query_count)
         if cache_key is not None:
             cached = self._cached_queries(cache_key)
             if cached is not None:
@@ -648,12 +665,13 @@ class SearchStrategy(DiscoveryStrategy):
                 return queries
         except Exception:
             logger.exception("Search query generation failed; falling back to local queries.")
-        return self._fallback_queries(profile)
+        return self._fallback_queries(profile)[:query_count]
 
     def _query_cache_key(
         self,
         profile: SoulProfile,
         pool_hints: dict[str, object] | None,
+        query_count: int,
     ) -> str | None:
         try:
             hints_blob = json.dumps(
@@ -665,7 +683,7 @@ class SearchStrategy(DiscoveryStrategy):
         except (TypeError, ValueError):
             return None
         hints_digest = hashlib.sha256(hints_blob.encode("utf-8")).hexdigest()[:12]
-        return f"{profile_kw_digest(profile)}:{min(self.queries_per_run, 10)}:{hints_digest}"
+        return f"{profile_kw_digest(profile)}:{query_count}:{hints_digest}"
 
     def _cached_queries(self, cache_key: str) -> list[str] | None:
         cached = self._query_cache.get(cache_key)

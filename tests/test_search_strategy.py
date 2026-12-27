@@ -818,6 +818,113 @@ async def test_search_strategy_uses_llm_queries_and_searches_each_query() -> Non
 
 
 @pytest.mark.asyncio
+async def test_search_keeps_a_first_page_when_the_budget_cannot_fit_a_second() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient({"摄影": [{"bvid": "BV1", "title": "城市街拍"}]})
+    llm = FakeLLMService('{"queries":["摄影","历史"]}')
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=3),
+        max_pages=2,
+        recent_lane_queries_per_run=1,
+        llm_evaluation=False,
+    )
+    hits = await strategy.discover(_build_profile())
+    assert client.calls == ["摄影"]
+    assert [hit.bvid for hit in hits] == ["BV1"]
+    assert client.call_details[0]["page"] == 1
+    assert client.call_details[0]["order"] == "totalrank"
+    assert "<query_count>\n\n1\n\n</query_count>" in str(llm.calls[0]["user_input"])
+
+
+@pytest.mark.asyncio
+async def test_search_trades_followup_pages_for_first_pages_without_more_requests() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient(
+        {word: [{"bvid": f"BV{i}", "title": word}] for i, word in enumerate(["摄影", "历史"])}
+    )
+    llm = FakeLLMService("{}")
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=12),
+        max_pages=2,
+        recent_lane_queries_per_run=1,
+        llm_evaluation=False,
+    )
+    hits = await strategy.discover(
+        _build_profile(),
+        queries=["摄影", "历史", "建筑"],
+        keyword_ids={"摄影": 10, "历史": 20, "建筑": 30},
+    )
+    assert len(client.calls) == 3
+    assert client.calls == ["摄影", "历史", "摄影"]
+    assert [call["page"] for call in client.call_details] == [1, 1, 1]
+    assert [call["order"] for call in client.call_details] == ["totalrank", "totalrank", "pubdate"]
+    assert [hit.source_keyword_id for hit in hits] == [10, 20]
+    assert not llm.calls
+
+
+@pytest.mark.asyncio
+async def test_query_cache_tracks_executable_count_and_skips_zero_result_requests() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient({})
+    llm = FakeLLMService('{"queries":["摄影","历史","音乐"]}')
+    budget = DiscoveryConcurrencyController(search_budget_total=3)
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=budget,
+        llm_evaluation=False,
+    )
+    profile = _build_profile()
+    await strategy.discover(profile, limit=0)
+    assert not llm.calls and not client.calls
+    await strategy.discover(profile)
+    strategy.queries_per_run = 9
+    await strategy.discover(profile)
+    assert len(llm.calls) == 1
+    assert client.calls == ["摄影", "摄影"]
+
+    budget.search_budget_total = 6
+    await strategy.discover(profile)
+    assert len(llm.calls) == 2
+    assert "<query_count>\n\n2\n\n</query_count>" in str(llm.calls[-1]["user_input"])
+    assert client.calls == ["摄影", "摄影", "摄影", "历史"]
+
+
+@pytest.mark.asyncio
+async def test_search_shares_a_large_recent_reservation_with_a_short_reply() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient(
+        {word: [{"bvid": f"BV{i}", "title": word}] for i, word in enumerate(["摄影", "历史"])}
+    )
+    llm = FakeLLMService('{"queries":["摄影","历史"]}')
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=18),
+        queries_per_run=3,
+        max_pages=2,
+        recent_lane_queries_per_run=4,
+        llm_evaluation=False,
+    )
+    await strategy.discover(_build_profile())
+    recent = [
+        word
+        for word, details in zip(client.calls, client.call_details, strict=True)
+        if details["order"] == "pubdate"
+    ]
+    assert recent == ["摄影", "历史"]
+    assert len(client.calls) <= 6
+
+
+@pytest.mark.asyncio
 async def test_search_strategy_recent_lane_is_bounded_budgeted_and_provenanced() -> None:
     from openbiliclaw.discovery.candidate_pool import discovered_content_to_candidate_write
     from openbiliclaw.discovery.strategies.strategies import SearchStrategy
