@@ -373,7 +373,10 @@ def _query_profile() -> SoulProfile:
 class _PlatformQueryProbe:
     """Record the actual profile and collect the queries sent to a fake search client."""
 
-    def __init__(self, recorder: _Recorder, case: str, field: str) -> None:
+    def __init__(
+        self, recorder: _Recorder, case: str, field: str, reply: tuple[str, ...] | None
+    ) -> None:
+        self.reply = reply
         self.recorder = recorder
         self.case = case
         self.field = field
@@ -399,8 +402,8 @@ class _PlatformQueryProbe:
             interests=len(summary["interests"]),
             dislike_preserved="理财荐股" in summary["disliked_topics"],
         )
-        # Return an extra item to exercise each platform's real output cap.
-        return LLMResponse(content=json.dumps({self.field: _TOPICS}), provider="test")
+        payload = {self.field: self.reply} if self.reply is not None else {}
+        return LLMResponse(content=json.dumps(payload), provider="test")
 
     async def search(self, word: str, **kwargs: object) -> list[Any]:
         self.terms.append(word)
@@ -411,44 +414,113 @@ class _PlatformQueryProbe:
     search_aweme = search
 
 
-async def run_platform_query_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
-    """Exercise six independent query paths at two budgets, without network or user data."""
+_QUERY_SOURCES = ("xhs", "x", "douyin", "youtube", "tiktok", "tiktok_tag")
+
+
+async def _dispatch_platform_queries(
+    recorder: _Recorder,
+    source: str,
+    profile: SoulProfile,
+    case: str,
+    count: int,
+    reply: tuple[str, ...] | None,
+) -> list[str]:
+    """Collect the words that reach the platform boundary with a fixed model reply."""
     from openbiliclaw.discovery.strategies.douyin_direct import DouyinDirectStrategy
     from openbiliclaw.discovery.strategies.tiktok import TiktokSearchStrategy, TiktokTagStrategy
     from openbiliclaw.discovery.strategies.x import XSearchStrategy
     from openbiliclaw.discovery.strategies.youtube import YoutubeSearchStrategy
     from openbiliclaw.sources.xhs_keyword_gen import generate_xhs_keywords
 
+    field = {"youtube": "queries", "tiktok_tag": "tags"}.get(source, "keywords")
+    probe = _PlatformQueryProbe(recorder, case, field, reply)
+    # Strategies have different client protocols. The probe implements
+    # just the provider and search methods used in these automatic paths.
+    client: Any = probe
+    if source == "xhs":
+        return await generate_xhs_keywords(client, profile, count=count)
+    strategy: Any
+    if source == "x":
+        strategy = XSearchStrategy(client, client, keywords_per_run=count)
+    elif source == "douyin":
+        strategy = DouyinDirectStrategy(client, client, sources=("search",), keywords_per_run=count)
+    elif source == "youtube":
+        strategy = YoutubeSearchStrategy(client, client, queries_per_run=count)
+    elif source == "tiktok":
+        strategy = TiktokSearchStrategy(client, client, keywords_per_run=count)
+    elif source == "tiktok_tag":
+        strategy = TiktokTagStrategy(client, client, tags_per_run=count)
+    else:
+        raise ValueError(f"Unknown synthetic source {source}")
+    await strategy.discover(profile)
+    return probe.terms
+
+
+async def run_platform_query_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Exercise six independent query paths at two budgets, without network or user data."""
     recorder = _Recorder(count_tokens)
     profile = _query_profile()
-    for source in ("xhs", "x", "douyin", "youtube", "tiktok", "tiktok_tag"):
-        field = {"youtube": "queries", "tiktok_tag": "tags"}.get(source, "keywords")
+    for source in _QUERY_SOURCES:
         for count in (1, 4):
             case = f"{source}_{count}"
-            probe = _PlatformQueryProbe(recorder, case, field)
-            # Strategies use different provider and client protocols. The probe
-            # only implements the calls exercised in these automatic searches.
-            client: Any = probe
-            if source == "xhs":
-                probe.terms = await generate_xhs_keywords(client, profile, count=count)
-            else:
-                strategy: Any
-                if source == "x":
-                    strategy = XSearchStrategy(client, client, keywords_per_run=count)
-                elif source == "douyin":
-                    strategy = DouyinDirectStrategy(
-                        client, client, sources=("search",), keywords_per_run=count
-                    )
-                elif source == "youtube":
-                    strategy = YoutubeSearchStrategy(client, client, queries_per_run=count)
-                elif source == "tiktok":
-                    strategy = TiktokSearchStrategy(client, client, keywords_per_run=count)
-                else:
-                    strategy = TiktokTagStrategy(client, client, tags_per_run=count)
-                await strategy.discover(profile)
+            terms = await _dispatch_platform_queries(
+                recorder, source, profile, case, count, _TOPICS
+            )
             recorder.report[case].update(
-                dispatched=len(probe.terms),
-                terms_preserved=probe.terms == list(_TOPICS[:count]),
+                dispatched=len(terms),
+                terms_preserved=terms == list(_TOPICS[:count]),
+            )
+    return recorder.report
+
+
+async def run_search_quality_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Replay independently labeled alternatives, exclusions and new search directions."""
+    recorder = _Recorder(count_tokens)
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag("鸟类迁徙", "自然", weight=0.9),
+                InterestTag("苔藓种植", "自然", weight=0.8),
+                InterestTag("暗房冲洗", "摄影", weight=0.7),
+            ],
+            disliked_topics=["科普", "课程营销", "理财荐股"],
+        )
+    )
+    # Labels are fixture facts. Do not grade the production matcher with itself.
+    named = {"鸟类迁徙", "苔藓种植", "暗房冲洗"}
+    new = {"出海观星", "天文科普"}
+    conflicts = {"课程营销合集", "科普"}
+    fixtures = (
+        ("specific", ("自然", "鸟类迁徙", "暗房冲洗"), ("苔藓种植", "鸟类迁徙", "暗房冲洗")),
+        ("ambiguous", ("自然", "暗房冲洗"), ("自然", "暗房冲洗")),
+        ("explore", ("自然", "鸟类迁徙", "出海观星"), ("自然", "鸟类迁徙", "出海观星")),
+        (
+            "avoid",
+            ("科普", "课程营销合集", "天文科普", "暗房冲洗", "鸟类迁徙"),
+            ("天文科普", "暗房冲洗", "鸟类迁徙"),
+        ),
+        ("limited", ("课程营销合集", "科普", "出海观星"), ("出海观星", "课程营销合集", "科普")),
+        ("fallback", None, ("鸟类迁徙", "苔藓种植")),
+        ("empty", (), ("鸟类迁徙", "苔藓种植")),
+    )
+    for source in _QUERY_SOURCES:
+        for name, reply, expected in fixtures:
+            case = f"{source}_{name}"
+            terms = await _dispatch_platform_queries(
+                recorder, source, profile, case, len(expected), reply
+            )
+            # These sources honor an explicitly empty array. A missing
+            # field is a malformed response and uses the fallback on all six.
+            decline = name == "empty" and source in {"youtube", "tiktok", "tiktok_tag"}
+            distinct = set(terms)
+            recorder.report[case].update(
+                dispatched=len(terms),
+                expected_order=tuple(terms) == (() if decline else expected),
+                duplicates=len(terms) - len(distinct),
+                named_interests=len(distinct & named),
+                new_directions=len(distinct & new),
+                conflicts=sum(term in conflicts for term in terms),
+                first_conflict=bool(terms and terms[0] in conflicts),
             )
     return recorder.report
 
@@ -719,6 +791,11 @@ def main() -> None:
         help="Measure automatic search generation on five platforms and TikTok tags.",
     )
     suite.add_argument(
+        "--search-quality",
+        action="store_true",
+        help="Check synthetic search terms for known interests, dislikes and exploration.",
+    )
+    suite.add_argument(
         "--retry-stress",
         action="store_true",
         help="Run long-input failure and recovery scenarios separately.",
@@ -756,6 +833,8 @@ def main() -> None:
         run = run_content_embedding_benchmark
     elif args.platform_queries:
         run = run_platform_query_benchmark
+    elif args.search_quality:
+        run = run_search_quality_benchmark
     elif args.retry_positions:
         run = run_retry_positions
     elif args.awareness:

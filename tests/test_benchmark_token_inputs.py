@@ -85,6 +85,41 @@ async def test_platform_query_replay_measures_the_searches_issued_from_each_prof
 
 
 @pytest.mark.asyncio
+async def test_search_quality_replay_measures_the_issued_terms_and_conflicts() -> None:
+    from scripts.benchmark_token_inputs import run_search_quality_benchmark
+
+    report = await run_search_quality_benchmark(count_tokens=len)
+    sources = ("xhs", "x", "douyin", "youtube", "tiktok", "tiktok_tag")
+    # Counts describe terms actually sent to search, after caps and fallbacks.
+    expected = {
+        "specific": (3, 3, 0, 0),
+        "ambiguous": (2, 1, 0, 0),
+        "explore": (3, 1, 1, 0),
+        "avoid": (3, 2, 1, 0),
+        "limited": (3, 0, 1, 2),
+        "fallback": (2, 2, 0, 0),
+        "empty": (2, 2, 0, 0),
+    }
+    assert set(report) == {f"{source}_{case}" for source in sources for case in expected}
+    for source in sources:
+        for case, labels in expected.items():
+            stats = report[f"{source}_{case}"]
+            if case == "empty" and source in {"youtube", "tiktok", "tiktok_tag"}:
+                labels = (0, 0, 0, 0)
+            assert stats["calls"] == 1 and stats["input_tokens"] == stats["input_chars"] > 0
+            assert stats["expected_order"]
+            assert stats["duplicates"] == 0
+            assert stats["first_conflict"] is False
+            assert (
+                stats["dispatched"],
+                stats["named_interests"],
+                stats["new_directions"],
+                stats["conflicts"],
+            ) == labels
+    assert "鸟类迁徙" not in json.dumps(report, ensure_ascii=False)
+
+
+@pytest.mark.asyncio
 async def test_insight_benchmark_preserves_every_decoded_field_and_verdict() -> None:
     # Digests from a39abebc5 cover the four decoded user blocks in each
     # profile view. The static system instruction is measured separately.

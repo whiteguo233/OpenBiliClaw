@@ -194,6 +194,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账和角色证据逐条分行。 |
 | 洞察输入与回答格式 | ✅ | 只给字段结构和空结果，移除可以直接照抄的判断和证据。 `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
 | 多平台取词输入回放 | 已实现 | `--platform-queries` 以同一组 60 个虚构兴趣，测试独立生成 1 个和 4 个词的输入长度、画像摘要和最终搜索词。 |
+| 分站搜索效果回放 | 已实现 | `--search-quality` 以 7 种固定回复覆盖 6 路自动取词。记录请求规模、最终搜索词顺序、不同兴趣数、避雷冲突与新方向数。 |
 | 候选向量输入回放 | 已实现 | `--content-embeddings` 在三种初始缓存上跟踪两次预热与只读选卡。以虚构线索校验每张卡的向量，不连接模型。 |
 | 检索词格式占位 | 已实现 | 搜索、独立取词和合并取词共用同一检查，分配名额前跳过仅含省略号的词条。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
@@ -380,6 +381,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `python -m scripts.benchmark_token_inputs --retry-positions` 调用 `run_retry_positions()`，用倒序和固定乱序回放 192 组故障，返回各组请求数、批量大小、输入量、正确写回数和异常接收数。可选分词器和接入方式与 `--retry-stress` 相同，不访问真实模型。见[逐位置故障回放](../testing/2026-12-27-token-quality.md#逐位置故障回放)。
 
 `python -m scripts.benchmark_token_inputs --platform-queries` 调用 `run_platform_query_benchmark()`。它让模型替身返回超出需求的完整词组，逐路检查小红书生成结果和 X、抖音、YouTube、TikTok 搜索或标签实际交给假客户端的词。`profile_sha256` 覆盖解码后的整份画像，`system_sha256` 用于检查同一来源变更数量时指令是否保持静态。可选 `--encoding o200k_base` 或 `--encoding cl100k_base`。无模型、平台或用户数据库访问，分词器首次使用可能下载词表。
+
+`python -m scripts.benchmark_token_inputs --search-quality` 调用 `run_search_quality_benchmark(count_tokens=...)`。小红书统计生成器返回的词，其余五路由替身客户端记录。固定标签独立于被测匹配器。`expected_order` 包含平台对空数组的处理差异，漏字段另测。只输出聚合值与摘要，不访问账号、站点和真实模型。
 
 `python -m scripts.benchmark_token_inputs --content-embeddings` 调用 `run_content_embedding_benchmark()`。`cold`、`partial`、`legacy` 使用同一批 8 张虚构卡，分别预置 0、1、3 个历史双标题向量。`calls` 和输入量排除预置成本，`matching_vectors` 校验 7 张有效卡的线索，`calls_after_discovery` 和 `read_only_calls` 分别检查二次预热与选卡读缓存的额外调用。向量提供方由确定性替身代替，不能用命中数推断语义准确率。
 
