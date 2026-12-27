@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -354,10 +355,8 @@ async def _exercise_copy(recorder: _Recorder, root: Path, profile: SoulProfile) 
         db.close()
 
 
-async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
-    """Measure model-bound text and structural correctness on fixed synthetic inputs."""
-    recorder = _Recorder(count_tokens)
-    profile = SoulProfile(
+def _query_profile() -> SoulProfile:
+    return SoulProfile(
         core_traits=["好奇", "细致"],
         preferences=PreferenceLayer(
             interests=[
@@ -368,6 +367,95 @@ async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report
             disliked_topics=["理财荐股"],
         ),
     )
+
+
+class _PlatformQueryProbe:
+    """Record the actual profile and collect the queries sent to a fake search client."""
+
+    def __init__(self, recorder: _Recorder, case: str, field: str) -> None:
+        self.recorder = recorder
+        self.case = case
+        self.field = field
+        self.terms: list[str] = []
+
+    async def complete_structured_task(
+        self, *, system_instruction: str, user_input: str, **kwargs: Any
+    ) -> LLMResponse:
+        stats = self.recorder.record(self.case, system_instruction + user_input)
+        if user_input.startswith("<profile_summary>"):
+            summary = _section(user_input, "profile_summary")
+            match = re.search(r"输出\s*(\d+)\s*个", user_input.rsplit("</profile_summary>", 1)[1])
+            requested = int(match[1]) if match else None
+        else:
+            envelope = json.loads(user_input)
+            summary = envelope["profile"]
+            requested = envelope[f"max_{self.field}"]
+        canonical = json.dumps(summary, sort_keys=True, ensure_ascii=False)
+        stats.update(
+            requested=requested,
+            system_sha256=hashlib.sha256(system_instruction.encode()).hexdigest(),
+            profile_sha256=hashlib.sha256(canonical.encode()).hexdigest(),
+            interests=len(summary["interests"]),
+            dislike_preserved="理财荐股" in summary["disliked_topics"],
+        )
+        # Return an extra item to exercise each platform's real output cap.
+        return LLMResponse(content=json.dumps({self.field: _TOPICS}), provider="test")
+
+    async def search(self, word: str, **kwargs: object) -> list[Any]:
+        self.terms.append(word)
+        return []
+
+    search_videos = search
+    get_tag_videos = search
+    search_aweme = search
+
+
+async def run_platform_query_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Exercise six independent query paths at two budgets, without network or user data."""
+    from openbiliclaw.discovery.strategies.douyin_direct import DouyinDirectStrategy
+    from openbiliclaw.discovery.strategies.tiktok import TiktokSearchStrategy, TiktokTagStrategy
+    from openbiliclaw.discovery.strategies.x import XSearchStrategy
+    from openbiliclaw.discovery.strategies.youtube import YoutubeSearchStrategy
+    from openbiliclaw.sources.xhs_keyword_gen import generate_xhs_keywords
+
+    recorder = _Recorder(count_tokens)
+    profile = _query_profile()
+    for source in ("xhs", "x", "douyin", "youtube", "tiktok", "tiktok_tag"):
+        field = {"youtube": "queries", "tiktok_tag": "tags"}.get(source, "keywords")
+        for count in (1, 4):
+            case = f"{source}_{count}"
+            probe = _PlatformQueryProbe(recorder, case, field)
+            # Strategies use different provider and client protocols. The probe
+            # only implements the calls exercised in these automatic searches.
+            client: Any = probe
+            if source == "xhs":
+                probe.terms = await generate_xhs_keywords(client, profile, count=count)
+            else:
+                strategy: Any
+                if source == "x":
+                    strategy = XSearchStrategy(client, client, keywords_per_run=count)
+                elif source == "douyin":
+                    strategy = DouyinDirectStrategy(
+                        client, client, sources=("search",), keywords_per_run=count
+                    )
+                elif source == "youtube":
+                    strategy = YoutubeSearchStrategy(client, client, queries_per_run=count)
+                elif source == "tiktok":
+                    strategy = TiktokSearchStrategy(client, client, keywords_per_run=count)
+                else:
+                    strategy = TiktokTagStrategy(client, client, tags_per_run=count)
+                await strategy.discover(profile)
+            recorder.report[case].update(
+                dispatched=len(probe.terms),
+                terms_preserved=probe.terms == list(_TOPICS[:count]),
+            )
+    return recorder.report
+
+
+async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Measure model-bound text and structural correctness on fixed synthetic inputs."""
+    recorder = _Recorder(count_tokens)
+    profile = _query_profile()
     with tempfile.TemporaryDirectory() as tmp:
         await _exercise_memory(recorder, Path(tmp))
         await _exercise_copy(recorder, Path(tmp), profile)
@@ -548,6 +636,11 @@ def main() -> None:
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument(
+        "--platform-queries",
+        action="store_true",
+        help="Measure automatic search generation on five platforms and TikTok tags.",
+    )
+    suite.add_argument(
         "--retry-stress",
         action="store_true",
         help="Run long-input failure and recovery scenarios separately.",
@@ -581,7 +674,9 @@ def main() -> None:
 
         counter = count
     run = run_retry_stress if args.retry_stress else run_benchmark
-    if args.retry_positions:
+    if args.platform_queries:
+        run = run_platform_query_benchmark
+    elif args.retry_positions:
         run = run_retry_positions
     elif args.awareness:
         run = run_awareness_benchmark

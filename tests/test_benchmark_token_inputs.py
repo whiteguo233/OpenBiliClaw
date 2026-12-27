@@ -9,6 +9,7 @@ from scripts.benchmark_token_inputs import (
     run_awareness_benchmark,
     run_benchmark,
     run_insight_benchmark,
+    run_platform_query_benchmark,
     run_retry_positions,
     run_retry_stress,
 )
@@ -26,6 +27,28 @@ _ORIGINAL_INPUT_BYTES = {
     "pool_copy": 22_451,
     "partial_evaluation": 147_634,
 }
+
+
+@pytest.mark.asyncio
+async def test_platform_query_replay_measures_the_searches_issued_from_each_profile() -> None:
+    report = await run_platform_query_benchmark(count_tokens=len)
+    cases = ("xhs", "x", "douyin", "youtube", "tiktok", "tiktok_tag")
+    assert set(report) == {f"{source}_{count}" for source in cases for count in (1, 4)}
+    # Hash the decoded profile from 39fdb8482, independent of whitespace,
+    # platform instructions and the requested count.
+    assert {row["profile_sha256"] for row in report.values()} == {
+        "797e721937523dc6f79191de1cf8e8872d12434360d986f9e7c3473099407c2a"
+    }
+    for source in cases:
+        assert report[f"{source}_1"]["system_sha256"] == report[f"{source}_4"]["system_sha256"]
+        for count in (1, 4):
+            row = report[f"{source}_{count}"]
+            assert row["calls"] == 1 and row["input_tokens"] == row["input_chars"] > 0
+            assert row["input_bytes"] > row["input_chars"]
+            assert row["interests"] == 60 and row["dislike_preserved"]
+            assert row["requested"] == row["dispatched"] == count
+            assert row["terms_preserved"]
+    assert "古典音乐" not in json.dumps(report, ensure_ascii=False)
 
 
 @pytest.mark.asyncio

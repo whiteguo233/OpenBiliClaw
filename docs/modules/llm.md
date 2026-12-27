@@ -184,6 +184,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 画像整理裁决 prompt | ✅ | `build_profile_consolidation_prompt()` 保持静态 system + 确定性 user JSON；likes 从“仅严格同义”调整为“是否重复占用同一推荐意图”，允许合并“搞笑 / 娱乐搞笑”这类无新增选择价值的同粒度标签，同时明确保留“篮球 / NBA”“AI技术 / AI视频技术”等会改变召回范围的父子兴趣。每个簇携带 `known_distinct_pairs`，模型不得重判或合并用户回滚 / 当前策略已确认分开的 pair；代码侧仍作相同约束的强校验。dislikes 继续只合并近乎同义项并严禁向上泛化 |
 | 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账和角色证据逐条分行。 |
 | 洞察输入与回答格式 | ✅ | 只给字段结构和空结果，移除可以直接照抄的判断和证据。 `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
+| 多平台取词输入回放 | 已实现 | `--platform-queries` 以同一组 60 个虚构兴趣，测试独立生成 1 个和 4 个词的输入长度、画像摘要和最终搜索词。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
@@ -357,6 +358,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_batch_expression_prompt()` 支持候选内可选的 `related_interests`。各条排序一致时由共享画像提供兴趣。逐条关联的兴趣仅用于解释看点，不能充当内容证据。结尾明确要求每项只写三个非空字段，在 `expression` 内转述关键事实。解析器仍兼容额外字段，但不会把它们当作文案。
 
 `python -m scripts.benchmark_token_inputs --retry-positions` 调用 `run_retry_positions()`，用倒序和固定乱序回放 192 组故障，返回各组请求数、批量大小、输入量、正确写回数和异常接收数。可选分词器和接入方式与 `--retry-stress` 相同，不访问真实模型。见[逐位置故障回放](../testing/2026-12-27-token-quality.md#逐位置故障回放)。
+
+`python -m scripts.benchmark_token_inputs --platform-queries` 调用 `run_platform_query_benchmark()`。它让模型替身返回超出需求的完整词组，逐路检查小红书生成结果和 X、抖音、YouTube、TikTok 搜索或标签实际交给假客户端的词。`profile_sha256` 覆盖解码后的整份画像，`system_sha256` 用于检查同一来源变更数量时指令是否保持静态。可选 `--encoding o200k_base` 或 `--encoding cl100k_base`。无模型、平台或用户数据库访问，分词器首次使用可能下载词表。
 
 `llm.batch_retry.BatchRetryQueue(batch, *, max_depth, max_extra_requests)` 在当前工作协程中按序产生批次和深度。用 `retry_missing(missing, request_size=..., depth=..., require_all=False)` 登记尚缺结果的成员。部分成功只重试缺失子集，整批失败拆半。登记时预留次数，`require_all=True` 时不接受只够一半的预算。队列不访问模型或缓存。
 
