@@ -362,3 +362,86 @@ async def test_tiktok_preserves_clear_search_terms_inside_specific_interests(kin
     recorder = _SearchRecorder(payload=json.dumps({"tags": terms, "keywords": terms}))
     await _strategy(kind, recorder, 3).discover(profile)
     assert recorder.searches == ["古典音乐", "FILM", "painting"]
+
+
+@pytest.mark.parametrize("kind", _SOURCES)
+async def test_search_replaces_the_category_next_to_a_specific_interest(kind: str) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag("鸟类迁徙", "自然", weight=0.9),
+                InterestTag("苔藓种植", "自然", weight=0.8),
+                InterestTag("暗房冲洗", "摄影", weight=0.7),
+            ]
+        )
+    )
+    terms = ["自然", "鸟类迁徙", "暗房冲洗"]
+    key = {"tag": "tags", "youtube": "queries"}.get(kind, "keywords")
+    recorder = _SearchRecorder(payload=json.dumps({key: terms}))
+    if kind == "xhs":
+        issued = await generate_xhs_keywords(recorder, profile, count=4)
+    else:
+        await _strategy(kind, recorder, 4).discover(profile)
+        issued = recorder.searches
+
+    assert issued == ["苔藓种植", "鸟类迁徙", "暗房冲洗"]
+    assert len(recorder.inputs) == 1
+
+
+@pytest.mark.parametrize("kind", ["search", "tag"])
+@pytest.mark.parametrize("disliked", ["苔藓种植", "苔藓"])
+async def test_a_category_never_expands_to_a_disliked_phrase(kind: str, disliked: str) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag("鸟类迁徙", "自然"), InterestTag("苔藓种植", "自然")],
+            disliked_topics=[disliked],
+        )
+    )
+    terms = ["自然", "鸟类迁徙"]
+    recorder = _SearchRecorder(payload=json.dumps({"keywords": terms, "tags": terms}))
+    await _strategy(kind, recorder).discover(profile)
+    assert recorder.searches == terms
+
+
+@pytest.mark.parametrize(
+    "terms",
+    [
+        ["自然", "暗房冲洗"],  # a child of a different category
+        ["自然", "鸟类迁徙", "出海观星"],  # an exploratory term
+        ["自然", "鸟类迁徙", "苔藓种植"],  # already covers both available children
+        ["自然", "摄影", "鸟类迁徙"],  # only one of the categories is grounded
+    ],
+)
+async def test_mixed_answers_require_a_distinct_unused_interest_for_every_category(
+    terms: list[str],
+) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag("鸟类迁徙", "自然"),
+                InterestTag("苔藓种植", "自然"),
+                InterestTag("暗房冲洗", "摄影"),
+            ]
+        )
+    )
+    recorder = _SearchRecorder(payload=json.dumps({"queries": terms}))
+    await _strategy("youtube", recorder, 4).discover(profile)
+    assert recorder.searches == terms
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("oil painting", "oilpainting"), ("AI tools workshop", "设计"), ("AI", "设计")],
+)
+async def test_generated_tags_check_dislikes_before_removing_spaces(
+    name: str, expected: str
+) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag("画图", "设计"), InterestTag(name, "设计")],
+            disliked_topics=["AI"],
+        )
+    )
+    recorder = _SearchRecorder(payload=json.dumps({"tags": ["设计", "画图"]}))
+    await _strategy("tag", recorder).discover(profile)
+    assert recorder.searches == [expected, "画图"]

@@ -211,7 +211,7 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
                 caller="yt_search.generate_queries",
                 **without_core_memory_kwargs(complete_structured),
             )
-            terms = parse_platform_search_terms(raw, key="queries")
+            terms = parse_platform_search_terms(raw, key="queries", summary=profile_summary)
             if terms is not None:
                 return terms[: self.queries_per_run]
         except Exception as exc:

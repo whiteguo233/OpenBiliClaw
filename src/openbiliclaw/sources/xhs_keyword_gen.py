@@ -11,7 +11,10 @@ import logging
 from typing import TYPE_CHECKING, cast
 
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.soul.profile_views import ranked_query_interest_names
+from openbiliclaw.soul.profile_views import (
+    build_query_generation_profile_summary,
+    ranked_query_interest_names,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.service import LLMService
@@ -27,19 +30,9 @@ _SYSTEM_PROMPT = """\
 只返回 JSON 对象，唯一字段 "keywords" 为不重复的字符串数组。"""
 
 
-def _build_user_prompt(profile: SoulProfile | OnionProfile, count: int) -> str:
-    # Query-trimmed profile: the same MMR-reduced taste shape the main
-    # search/explore/keyword_planner paths use for query generation. Lazy import
-    # keeps sources/ off discovery/ at module load. Deterministic (no embedding
-    # lookup passed) so the prompt-cache prefix stays byte-stable.
-    from openbiliclaw.discovery.strategies._utils import (
-        build_query_generation_profile_summary,
-    )
+def _build_user_prompt(summary: dict[str, object], count: int) -> str:
     from openbiliclaw.llm.prompts import render_platform_query_json
 
-    # The helper is annotated for SoulProfile but supports OnionProfile too
-    # (back-compat properties); the producer hands us either.
-    summary = build_query_generation_profile_summary(cast("SoulProfile", profile))
     return (
         "<profile_summary>\n"
         + render_platform_query_json(summary)
@@ -76,10 +69,12 @@ async def _llm_xhs_keywords(
 ) -> list[str]:
     """The LLM attempt; returns ``[]`` on any failure so the caller can fall back."""
     try:
+        # Pass the same trimmed view to the model and the reply parser.
+        summary = build_query_generation_profile_summary(cast("SoulProfile", profile))
         complete_structured = llm_service.complete_structured_task
         response = await complete_structured(
             system_instruction=_SYSTEM_PROMPT,
-            user_input=_build_user_prompt(profile, count),
+            user_input=_build_user_prompt(summary, count),
             temperature=0.8,
             max_tokens=512,
             caller="sources.xhs.keyword_gen",
@@ -91,4 +86,4 @@ async def _llm_xhs_keywords(
 
     from openbiliclaw.llm.prompts import parse_platform_search_terms
 
-    return (parse_platform_search_terms(response, key="keywords") or [])[:count]
+    return (parse_platform_search_terms(response, key="keywords", summary=summary) or [])[:count]

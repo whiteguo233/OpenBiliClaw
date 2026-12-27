@@ -19,6 +19,7 @@ from openbiliclaw.soul.event_prompt_views import (
     normalize_cognition_input_view,
 )
 from openbiliclaw.soul.event_provenance import prepare_cognition_events
+from openbiliclaw.soul.interest_matching import interest_mentions
 from openbiliclaw.soul.profile_views import (
     build_cognition_profile_view_v1,
     build_profile_rebuild_preference,
@@ -35,7 +36,7 @@ from .consolidation_prompt import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from openbiliclaw.soul.tone import ToneProfile
 
@@ -2928,8 +2929,86 @@ def _merged_keyword_payload(
     return extract_llm_json_groups(content, group_keys=keys, item_predicate=has_answer)
 
 
-def parse_platform_search_terms(response: object, *, key: str) -> list[str] | None:
-    """Extract finished terms from one named field, preserving an explicit empty list."""
+def resolve_search_categories(
+    terms: list[str],
+    summary: dict[str, object],
+    *,
+    normalize_tag: Callable[[str], str] | None = None,
+    exclude: Sequence[str] = (),
+) -> list[str]:
+    """Recover unused specific names when a reply only copies the query view."""
+    interests = summary.get("interests")
+    if len(terms) < 2 or not isinstance(interests, list):
+        return terms
+
+    def normalize(text: str) -> str:
+        if normalize_tag is not None:
+            return "".join(text.split()).lstrip("#").casefold()
+        return " ".join(text.split()).casefold()
+
+    keys = [normalize(term) for term in terms]
+    returned = set(keys)
+    specific: set[str] = set()
+    by_category: dict[str, list[str]] = {}
+    for row in interests:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "").strip()
+        category = normalize(str(row.get("category") or ""))
+        name_key = normalize(name)
+        # A hierarchy lists each domain as its own first tag. A name
+        # present independently under another domain remains a real query.
+        if not name_key or name_key == category:
+            continue
+        if name_key in returned:
+            specific.add(name_key)
+        if category in returned:
+            by_category.setdefault(category, []).append(name)
+    # Keep exploratory phrases and labels that double as independent interests.
+    if (
+        not by_category
+        or specific & by_category.keys()
+        or returned - specific != by_category.keys()
+    ):
+        return terms
+    replacements: dict[str, str] = {}
+    for category, names in by_category.items():
+        # Mixed replies must already include a child of this exact category.
+        # Never fill a short answer or invent a term outside the visible view.
+        if specific and not any(normalize(name) in specific for name in names):
+            return terms
+        alternative = next((name for name in names if normalize(name) not in returned), None)
+        if alternative is None:
+            return terms
+        # A category like "月食" is already a grounded search for "月食观测".
+        if not interest_mentions([category], (alternative,)):
+            replacements[category] = alternative
+    if not replacements:
+        return terms
+    disliked = summary.get("disliked_topics")
+    avoid = list(exclude)
+    if isinstance(disliked, list):
+        # Check word boundaries before removing spaces to form a hashtag.
+        new_names = tuple(" ".join(name.split()) for name in replacements.values())
+        phrases = [" ".join(str(term).split()) for term in disliked]
+        if interest_mentions(phrases, new_names):
+            return terms
+        avoid.extend(normalize(str(term)) for term in disliked)
+    resolved = [replacements.get(key, term) for key, term in zip(keys, terms, strict=True)]
+    if normalize_tag is not None:
+        resolved = [normalize_tag("".join(name.split())) for name in resolved]
+    checked = distinct_search_terms(resolved, len(terms), exclude=avoid)
+    return checked if len(checked) == len(terms) else terms
+
+
+def parse_platform_search_terms(
+    response: object, *, key: str, summary: dict[str, object] | None = None
+) -> list[str] | None:
+    """Parse a named array and optionally resolve category echoes against the request view.
+
+    Keep an explicit empty list distinct from a malformed reply. Hashtag callers
+    should resolve only after platform normalization and local deduplication.
+    """
     content = getattr(response, "content", response)
     payload = _merged_keyword_payload(content, [key]) if isinstance(content, str) else content
     if not isinstance(payload, dict):
@@ -2938,6 +3017,8 @@ def parse_platform_search_terms(response: object, *, key: str) -> list[str] | No
     if not isinstance(raw, list):
         return None
     terms = distinct_search_terms(raw, len(raw))
+    if terms and summary is not None:
+        return resolve_search_categories(terms, summary)
     return terms if terms or not raw else None
 
 

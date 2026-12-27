@@ -65,10 +65,13 @@ Object keys are sorted and strings and arrays keep their content and order.
 Only the user message carries the requested count. Both TikTok strategies
 use the same view, including exclusions and other available profile signals.
 
-TikTok automatic keyword and tag generation also reads the exact summary
-used for the request. A reply containing multiple category names alone may
-use their specific interests. Literal phrases and independent interest names
-remain unchanged. The check needs no additional profile or embedding lookup.
+Each standalone generator checks its reply against the same request summary.
+A list of categories can use the corresponding specific interests. In a
+mixed list, every term must match the summary and each category must already
+have a named child in the reply before another child can replace it. Literal
+phrases, independent names, exploratory terms and manual queries stay intact.
+The check rejects replacements that match disliked phrases and requires no
+additional profile, model or embedding lookup.
 
 `content_interest_candidates(profile, skip_visible=False)` deduplicates names
 within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid

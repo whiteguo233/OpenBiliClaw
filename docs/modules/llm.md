@@ -140,7 +140,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 向量分量核对 | 已实现 | 可以从预计算向量读取不可变分量，区分完全相同的表示与仅余弦接近的表示。 |
 | 推荐向量入口审计 | 已实现 | `scripts/audit_sponsored_coverage.py` 记录发现兴趣匹配、异步候选排序、实时文案三处复用后的实际调用点。生成[调用清单](../testing/sponsored-task-inventory.json)后按模块核对，向量仍使用独立配置的 `EmbeddingService`。 |
 | 分站取词输入 | 已实现 | `render_platform_query_json` 将独立搜索和标签请求的画像或数量对象写成键名有序的紧凑 JSON，保留每个字段、字符串和数组位置。 |
-| 分站搜索词解析 | 已实现 | 只接受指定数组内已闭合的非空字符串。去重后交给平台做搜索词或标签处理，不把对象、数字或布尔值转换为词。 |
+| 分站搜索词解析 | 已实现 | 只接受指定数组内已闭合的非空字符串。按需使用本次摘要将笼统分类细化为尚未返回的具体兴趣，保留探索词与短回复。标签先按平台规则规范化。 |
 | 认知偏好复用 | 已实现 | 旧版输入保留完整偏好块，只从画像快照删除可验证的重复列表。两份记录不一致时保留原字段。 |
 | 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。输出结构只说明字段和类型，不预填可被照搬的示例词。 |
 | 灵感检索提示 | 已实现 | 灵感规划的用户区块也采用稳定排序的紧凑 JSON。材料不足时只可使用同兴趣已有方向的具体例子，不能把提示里的专名当成证据。 |
@@ -317,6 +317,8 @@ Full conversation history remains client-side.
 `prompts.render_platform_query_json(value)` 接受命名查询视图或包含它的数量对象，复用 `_compact_task_json`。B 站取词使用的 `_query_json` 保留冒号后的空格。
 
 `prompts.parse_platform_search_terms(response, key=...)` 支持文本回复、模型响应对象与已解析字典。按指定字段处理 `keywords`、`queries` 或 `tags`，按大小写折叠与空白归一化去重，保留首次出现的拼法。显式空列表返回 `[]`，无法识别的回复返回 `None`。损坏的文本仅恢复同一数组内已完成的项。
+
+`prompts.parse_platform_search_terms(response, key=..., summary=...)` 可接收同一请求的查询摘要，复用 `resolve_search_categories(terms, summary, normalize_tag=None, exclude=())`。标签入口自行调用后者，传入标签规范化函数和常驻标签。先按原始词边界检查避雷短语，再核对去空格的标签。两个入口均不补齐短回答，不触发新请求。
 
 B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 读取各自的 `queries` 和 `domains`。只在对象的指定字段内恢复完整项，忽略前置的空白示例，拒绝顶层的计划数组。
 

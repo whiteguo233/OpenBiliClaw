@@ -219,10 +219,11 @@ class XSearchStrategy:
         if self.llm_service is None:
             return []
         try:
+            summary = build_query_generation_profile_summary(profile)
             complete_structured = self.llm_service.complete_structured_task
             response = await complete_structured(
                 system_instruction=_KEYWORDS_SYSTEM_PROMPT,
-                user_input=_build_keyword_user_prompt(profile, self.keywords_per_run),
+                user_input=_build_keyword_user_prompt(summary, self.keywords_per_run),
                 temperature=0.8,
                 max_tokens=512,
                 caller="discovery.x.keyword_gen",
@@ -232,16 +233,11 @@ class XSearchStrategy:
             logger.warning("x keyword LLM call failed: %s", exc)
             return []
 
-        terms = parse_platform_search_terms(response, key="keywords")
+        terms = parse_platform_search_terms(response, key="keywords", summary=summary)
         return (terms or [])[: self.keywords_per_run]
 
 
-def _build_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
-    # Query-trimmed profile: the same MMR-reduced taste shape the main
-    # search/explore/keyword_planner paths use for query generation — stable
-    # taste, not high-churn full-profile state. Deterministic (no embedding
-    # lookup passed), so the prompt-cache prefix stays byte-stable.
-    summary = build_query_generation_profile_summary(profile)
+def _build_keyword_user_prompt(summary: dict[str, object], count: int) -> str:
     return (
         "<profile_summary>\n"
         + render_platform_query_json(summary)
