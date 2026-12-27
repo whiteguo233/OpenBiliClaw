@@ -50,8 +50,9 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
-from openbiliclaw.llm.prompts import parse_platform_search_terms
+from openbiliclaw.llm.prompts import distinct_search_terms, parse_platform_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.interest_matching import interest_mentions
 from openbiliclaw.soul.profile_views import (
     build_query_generation_profile_summary,
     eligible_content_interests,
@@ -116,6 +117,55 @@ _SEARCH_SYSTEM_PROMPT = """\
 输出格式：
 {"keywords": ["machine learning", "cooking tips", ...]}
 """
+
+
+def _specific_interest_terms(
+    terms: list[str], summary: dict[str, object], *, baseline_tags: list[str] | None = None
+) -> list[str]:
+    """Recover specific names when the entire reply echoes interest categories."""
+    interests = summary.get("interests")
+    if len(terms) < 2 or not isinstance(interests, list):
+        return terms
+    hashtags = baseline_tags is not None
+
+    def normalize(text: str) -> str:
+        if hashtags:
+            return "".join(text.split()).lstrip("#").casefold()
+        return " ".join(text.split()).casefold()
+
+    keys = [normalize(term) for term in terms]
+    categories = set(keys)
+    by_category: dict[str, str] = {}
+    for row in interests:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("name") or "").strip()
+        category = normalize(str(row.get("category") or ""))
+        name_key = normalize(name)
+        # A hierarchy lists each domain as its own first tag. A name
+        # present independently under another domain remains a real query.
+        if name_key == category:
+            continue
+        if name_key in categories:
+            return terms
+        if category in categories and name:
+            # Use only the ordered interests seen by this generation call.
+            by_category.setdefault(category, name)
+    if by_category.keys() != categories:
+        return terms
+    # A category like "月食" is already a grounded search for "月食观测".
+    resolved = [
+        term if interest_mentions([key], (by_category[key],)) else by_category[key]
+        for key, term in zip(keys, terms, strict=True)
+    ]
+    if hashtags:
+        resolved = [normalize_tiktok_tag("".join(name.split())) for name in resolved]
+    disliked = summary.get("disliked_topics")
+    avoid = list(baseline_tags or ())
+    if isinstance(disliked, list):
+        avoid.extend(normalize(str(term)) for term in disliked)
+    checked = distinct_search_terms(resolved, len(terms), exclude=avoid)
+    return checked if len(checked) == len(terms) else terms
 
 
 def _record_batch_failures(
@@ -283,6 +333,9 @@ class TiktokTagStrategy(DiscoveryStrategy):
             terms = parse_platform_search_terms(raw, key="tags")
             if terms is not None:
                 generated = self._dedupe_tags([normalize_tiktok_tag(tag) for tag in terms])
+                generated = _specific_interest_terms(
+                    generated, profile_summary, baseline_tags=baseline
+                )
                 tags = self._dedupe_tags([*baseline, *generated])
                 # Respect a deliberately short answer. If a complete answer
                 # overlapped local settings, recover only those lost slots.
@@ -610,7 +663,7 @@ class TiktokSearchStrategy(DiscoveryStrategy):
             )
             terms = parse_platform_search_terms(raw, key="keywords")
             if terms is not None:
-                return terms[: self.keywords_per_run]
+                return _specific_interest_terms(terms, profile_summary)[: self.keywords_per_run]
         except Exception as exc:
             logger.warning(
                 "tiktok_search: keyword generation failed, falling back to interests: %s", exc

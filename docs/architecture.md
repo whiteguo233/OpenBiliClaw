@@ -31,7 +31,7 @@ active profile names + recent signals → two new leaders → limited category p
 batch copy → reject echoed settings → match IDs → check quotes → save valid pairs or use existing copy
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
 explore → match names → check repeated embedding coordinates in cache → apply search budget
-eligible tags → interest_matching (mentions + semantic evidence) → discovery hints / live copy
+eligible tags → interest_matching → discovery hints / live copy / TikTok phrase checks
 live copy → one vector lookup per distinct text in the batch → shared or per-card interests
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
@@ -513,6 +513,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - 同批候选补货扩大窗口 → 优先取本批相同请求已取得的完整页 → 补齐其余请求 → 按原计划合并后截取候选。搜索页只在领取和结算之间保留。
 - `ClaimedKeyword.id` → 探索候选 `source_keyword_id` → 候选队列和内容缓存 → 入池时去重记录关键词产出 → 按现有方向关联重算探索方向得分。重复视频保留首个来源，低分淘汰不计入产出。
 - 分站生成 → `llm.prompts.parse_platform_search_terms` 校验命名数组中已完成的字符串 → 去重与平台限制 → 执行搜索。手工词和规划器注入词不走模型回复解析。
+- TikTok 独立生成时，搜索词和话题标签若整组仅有分类名，按请求中的兴趣名和 `soul.interest_matching.interest_mentions` 核对具体词与短语。保留多样的原回复与规划器注入词。
 - 三个公开事件 ID 字段使用严格 JSON string：数字、布尔或其它非字符串不会被 Pydantic 自动转换，
   与缺失、空白、超长输入一样在 route 前 422 且零写入。
 - `/api/events` — 浏览器插件统一行为入口；每个 event 必须携带 trim 后 1–400 字符的 `event_id`，缺失/空白/超长时整个请求在 handler 前 422、零写入。批次内验证后由 `EventIngressService` 在一个 durable transaction 中提交所有有效行与 receipt，raw `dislike` 规范为 `feedback`，未知事件进入响应 `rejected` 明细而不是让整批 500。若 soul 画像明确未初始化，普通行为事件返回 `not_initialized` 拒收且不写 memory；首轮画像信号只由 guided init 来源任务拉取。profile ready 后 HTTP 只做 commit+wake，不同步调用 pipeline/LLM：app-owned `EventProcessingScheduler` 让 `profile_events` generic consumer 与 `content_feedback` consumer 按各自 cursor 扫描显式 owner，使用 event-row 稳定 signal ID，并通过 `checkpointed_enqueue_batch()` 将 buffer+cursor 一次原子发布到 `pipeline_state.json`，随后 owner 调 `tick_if_buffered()`。只有独立周期画像维护调用 `tick()`。retraction 投影属于 generic claim，在 cursor 前完成；hypothesis/import feedback 由其它 owner 处理或只越过 feedback cursor。首次 startup 只同步完成 owner cutover fence 与 scheduler task admission，lifespan 随即返回；consumer/LLM 在 owned background task 中恢复，5 秒安全扫描继续兜底。shutdown 取消并 gather，热重载则保留同步 pause/drain/recover/rebind 屏障。三者共同覆盖 commit→wake、scan→checkpoint、checkpoint→consume 崩溃窗口。`pending_signal_events` 只保留 discovery refresh 水位，不代表画像 backlog。

@@ -59,6 +59,11 @@ YouTube and TikTok also accept broader signals
 from `has_query_generation_context(summary)`, including deep needs. Style
 defaults and exclusions alone provide no positive direction.
 
+TikTok automatic keyword and tag generation also reads the exact summary
+used for the request. A reply containing multiple category names alone may
+use their specific interests. Literal phrases and independent interest names
+remain unchanged. The check needs no additional profile or embedding lookup.
+
 `content_interest_candidates(profile, skip_visible=False)` deduplicates names
 within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid
 repeating the first 48 names in its compact view. Live copy considers the

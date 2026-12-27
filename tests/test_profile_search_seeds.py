@@ -13,7 +13,15 @@ from openbiliclaw.discovery.strategies.tiktok import TiktokSearchStrategy, Tikto
 from openbiliclaw.discovery.strategies.x import XSearchStrategy
 from openbiliclaw.discovery.strategies.youtube import YoutubeSearchStrategy
 from openbiliclaw.llm.base import LLMResponse
-from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
+from openbiliclaw.soul.profile import (
+    InterestDomain,
+    InterestLayer,
+    InterestSpecific,
+    InterestTag,
+    OnionProfile,
+    PreferenceLayer,
+    SoulProfile,
+)
 from openbiliclaw.soul.profile_views import (
     set_topic_lifecycle_serialization,
     topic_lifecycle_serialization_enabled,
@@ -223,3 +231,94 @@ async def test_full_tag_reply_colliding_with_configuration_uses_visible_interest
     await strategy.discover(profile)
     assert len(recorder.inputs) == 1
     assert recorder.searches == ["birds", "plants", *extra]
+
+
+@pytest.mark.parametrize("kind", ["tag", "search"])
+async def test_tiktok_resolves_a_whole_answer_of_category_echoes_in_returned_order(
+    kind: str,
+) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name="城市观鸟", category="自然", weight=0.6),
+                InterestTag(name="film photography", category="Art", weight=0.8),
+                InterestTag(name="候鸟迁徙", category="自然", weight=0.9),
+            ]
+        )
+    )
+    recorder = _SearchRecorder(payload='{"tags":["#ART","自然"],"keywords":["ART","自然"]}')
+    strategy = _strategy(kind, recorder)
+    await strategy.discover(profile)
+    first = "filmphotography" if kind == "tag" else "film photography"
+    assert recorder.searches == [first, "候鸟迁徙"]
+    await strategy.discover(profile, queries=["ART", "自然"])
+    assert recorder.searches[2:] == ["ART", "自然"]
+    assert len(recorder.inputs) == 1
+
+
+@pytest.mark.parametrize("kind", ["tag", "search"])
+@pytest.mark.parametrize("guard", ["named", "disliked", "collision", "mixed", "single", "filler"])
+async def test_tiktok_keeps_ambiguous_and_exploratory_model_terms(kind: str, guard: str) -> None:
+    art = InterestTag(name="胶片摄影", category="艺术")
+    nature = InterestTag(name="候鸟迁徙", category="自然")
+    profile = SoulProfile(preferences=PreferenceLayer(interests=[art, nature]))
+    terms = ["艺术", "自然"]
+    if guard == "named":
+        profile.preferences.interests.append(InterestTag("自然", "其他"))
+    elif guard == "disliked":
+        profile.preferences.disliked_topics.append(art.name)
+    elif guard == "collision":
+        nature.name = art.name
+    elif guard == "mixed":
+        terms[1] = "寺庙建筑"
+    elif guard == "single":
+        terms.pop()
+    elif guard == "filler":
+        art.name = "..."
+    recorder = _SearchRecorder(payload=json.dumps({"tags": terms, "keywords": terms}))
+    await _strategy(kind, recorder).discover(profile)
+    assert recorder.searches == terms
+
+
+@pytest.mark.parametrize("kind", ["tag", "search"])
+async def test_tiktok_uses_specific_interests_under_self_named_domains(kind: str) -> None:
+    profile = OnionProfile(
+        interest=InterestLayer(
+            likes=[
+                InterestDomain("自然", specifics=[InterestSpecific("城市观鸟")]),
+                InterestDomain("艺术", specifics=[InterestSpecific("胶片摄影")]),
+            ]
+        )
+    )
+    recorder = _SearchRecorder(payload='{"tags":["艺术","自然"],"keywords":["艺术","自然"]}')
+    await _strategy(kind, recorder).discover(profile)
+    assert recorder.searches == ["胶片摄影", "城市观鸟"]
+
+
+async def test_tiktok_keeps_distinct_categories_when_a_specific_tag_is_configured() -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag("城市观鸟", "自然"), InterestTag("暗房冲洗", "摄影")]
+        )
+    )
+    recorder = _SearchRecorder(payload='{"tags":["自然","摄影"]}')
+    strategy = TiktokTagStrategy(recorder, recorder, tags=("#城市观鸟",), tags_per_run=3)
+    await strategy.discover(profile)
+    assert recorder.searches == ["城市观鸟", "自然", "摄影"]
+
+
+@pytest.mark.parametrize("kind", ["tag", "search"])
+async def test_tiktok_preserves_clear_search_terms_inside_specific_interests(kind: str) -> None:
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag("古典音乐欣赏", "古典音乐"),
+                InterestTag("film cameras", "Film"),
+                InterestTag("painting", "AI"),
+            ]
+        )
+    )
+    terms = ["古典音乐", "FILM", "AI"]
+    recorder = _SearchRecorder(payload=json.dumps({"tags": terms, "keywords": terms}))
+    await _strategy(kind, recorder, 3).discover(profile)
+    assert recorder.searches == ["古典音乐", "FILM", "painting"]
