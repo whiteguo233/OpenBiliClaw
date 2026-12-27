@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -10,6 +11,7 @@ import pytest
 
 from openbiliclaw.discovery.engine import DiscoveredContent
 from openbiliclaw.recommendation.curator import PoolCurator
+from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
 
 if TYPE_CHECKING:
@@ -623,3 +625,131 @@ def test_only_competitive_followups_get_a_second_look(tmp_path: Path) -> None:
     familiar.relevance_score = 0.89
     scores = curator.score_candidates(cards, ctx)
     assert scores[familiar.scoring_key] < scores[another.scoring_key]
+
+
+def _new_subject_cards() -> list[DiscoveredContent]:
+    return [
+        DiscoveredContent(
+            bvid=f"BV{i}",
+            topic_key=subject,
+            topic_group=group,
+            relevance_score=score,
+            source_strategy="search",
+            up_mid=10 + i,
+        )
+        for i, (subject, group, score) in enumerate(
+            [
+                ("海边录音", "声音", 0.94),
+                ("修复壁画", "美术", 0.91),
+                ("车展速报", "汽车", 0.77),
+                ("候鸟抓拍", "摄影", 0.92),
+                ("星野追踪", "摄影", 0.91),
+            ]
+        )
+    ]
+
+
+async def test_active_interest_recovers_only_one_new_subject_after_two_fresh_leaders(
+    tmp_path: Path,
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    ctx = curator.build_context_from_rows([{"topic_key": "胶片显影", "topic_group": "摄影"}], [])
+    profile = SoulProfile(
+        preferences=PreferenceLayer(interests=[InterestTag(" 摄影 ", "爱好", weight=0.7)])
+    )
+    cards = _new_subject_cards()
+    original = curator.score_candidates(cards, ctx)
+    assert original[cards[2].scoring_key] > original[cards[3].scoring_key]
+    enriched = ctx.with_profile(profile)
+    profile.preferences.interests.clear()
+    for batch in (cards, list(reversed(cards))):
+        scores = curator.score_candidates(batch, enriched)
+        assert scores == await curator.score_candidates_async(batch, enriched)
+        assert sorted(scores, key=scores.__getitem__, reverse=True) == [
+            cards[i].scoring_key for i in (0, 1, 3, 2, 4)
+        ]
+        assert {k for k in original if original[k] != scores[k]} == {cards[3].scoring_key}
+    assert curator.score_candidates(cards, enriched.with_profile(profile)) == original
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "weak",
+        "trial",
+        "archived",
+        "decaying",
+        "disliked_author",
+        "disliked_key",
+        "disliked_group",
+        "same_key",
+        "same_as_leader",
+        "same_leaders",
+        "unknown_history",
+        "twice",
+        "leaders_repeat",
+        "first_active",
+        "second_active",
+        "third_active",
+        "third_liked",
+        "third_explore",
+        "third_close",
+        "guarded",
+        "not_competitive",
+    ],
+)
+def test_interest_followup_does_not_override_a_protected_or_ambiguous_choice(
+    tmp_path: Path, reason: str
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    interests = [InterestTag("摄影", "爱好", weight=0.9)]
+    history = [{"topic_key": "胶片显影", "topic_group": "摄影"}]
+    votes: list[dict[str, object]] = []
+    first, second, third, candidate = _new_subject_cards()[:4]
+    if reason == "weak":
+        interests[0].weight = 0.69
+    elif reason in ("trial", "archived", "decaying"):
+        interests[0].state = reason
+    elif reason.startswith("disliked"):
+        negative: dict[str, object] = {
+            "disliked_author": {"up_mid": candidate.up_mid},
+            "disliked_key": {"topic_key": candidate.topic_key},
+            "disliked_group": {"topic_group": candidate.topic_group},
+        }[reason]
+        votes.append({"feedback_type": "dislike", "source_platform": "bilibili", **negative})
+    elif reason == "same_key":
+        candidate.topic_key = " 胶片显影 "
+    elif reason == "same_as_leader":
+        candidate.topic_key = first.topic_key
+    elif reason == "same_leaders":
+        second.topic_key = first.topic_key
+    elif reason == "unknown_history":
+        history[0]["topic_key"] = ""
+    elif reason == "twice":
+        history.append({"topic_key": "相纸放大", "topic_group": "摄影"})
+    elif reason == "leaders_repeat":
+        second.topic_group = first.topic_group
+    elif reason == "first_active":
+        interests.append(InterestTag("海边录音", "爱好", weight=0.8))
+    elif reason == "second_active":
+        interests.append(InterestTag("美术", "爱好", weight=0.3))
+    elif reason == "third_active":
+        interests.append(InterestTag("汽车", "爱好", weight=0.3))
+    elif reason == "third_liked":
+        votes.append({"feedback_type": "save", "topic_key": third.topic_key})
+    elif reason == "third_explore":
+        third.source_strategy = "explore"
+    elif reason == "third_close":
+        third.relevance_score = 0.83
+    elif reason == "not_competitive":
+        candidate.relevance_score = 0.87
+        third.relevance_score = 0.71
+
+    ctx = curator.build_context_from_rows(history, votes)
+    if reason == "guarded":
+        ctx = replace(ctx, over_budget_amplification_keys=frozenset({"摄影"}))
+    profile = SoulProfile(preferences=PreferenceLayer(interests=interests))
+    cards = [first, second, third, candidate]
+    assert curator.score_candidates(cards, ctx.with_profile(profile)) == curator.score_candidates(
+        cards, ctx
+    )

@@ -27,6 +27,7 @@ source metadata (including XHS note body / tag names) → candidate storage → 
 negative events → exclude later likes on the same platform and item → examples for discovery and pool classification
 latest explicit preferences → platform and author from the same item → curator ranking
 classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
+active profile names + recent signals → two new leaders → limited category penalty relief
 batch copy → reject echoed settings → match IDs → check quotes → save valid pairs or use existing copy
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
 explore → match names → check repeated embedding coordinates in cache → apply search budget
@@ -600,6 +601,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - `SourceRecipe` — 源任务持久化与分发
 
 ### Recommendation Engine (`recommendation/`)
+- 经典推荐和 Director 的候选评分临时读取活跃兴趣名。原评分前两条均为新的不同方向，第三条明显偏弱时，才允许一项高权重兴趣中的新细主题减少大类重复扣分，随后沿用原有选卡约束。
 - 经典推荐的显示顺序为 `serve()` 选卡和交错 → SQLite 事务逐项复核并记录首条 ID → 首页及预览按新批优先、同批按排名读取 → 依据当前批次有效负反馈调整分数接近的卡片。反馈仍以推荐 ID 定位。普通历史和导演模式沿用原有顺序。
 - API 复用经典首页快照 → 存储层核对最新推荐 ID 和原窗口中仍待展示的记录 → 比对同批有效负反馈。其他服务写入的新批次和改票都可以让快照失效。补位中的窗口变化只追加一次只读刷新。
 - 经典首页与预览按 `item_key` 关联的发现策略复核分数。`Database.get_recommendations(exclude_processed=True)` 附带内部 `source_strategy`，API 用 `discovery.admission.effective_admission_threshold()` 区分精确的 `explore` 策略和普通来源。HTTP 卡片不增加字段。

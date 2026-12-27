@@ -10,9 +10,10 @@ async def test_quality_benchmark_compares_matching_dislikes_and_discovery() -> N
     # Rotate the four acquisition strategies without changing the labels.
     assert report.screens == 8
     assert report.top_slots == 24
-    # Floors from the fixed bbeffb7d6 pool. Check each axis independently.
+    # Keep the two fresh leaders on reshuffle while admitting a strong,
+    # different subject from a known interest ahead of the weak third card.
     assert report.home_matches >= 12
-    assert report.reshuffle_matches >= 6
+    assert report.reshuffle_matches >= 9
     assert report.matches == report.home_matches + report.reshuffle_matches
     assert report.reopened_matches == report.matches
     assert report.model_requests == 0

@@ -804,6 +804,7 @@ class RecommendationEngine:
             self._score_candidates_with_curator,
             candidates,
             (list(snapshot.curator_signals), list(snapshot.feedback_signals)),
+            profile,
         )
         score_override = score_override or {}
         candidates.sort(
@@ -1115,6 +1116,7 @@ class RecommendationEngine:
             self._score_candidates_with_curator,
             candidates,
             curator_snapshot,
+            profile,
         )
 
         # v0.3.44+: pre-fetch embeddings for MMR-based diversification.
@@ -5783,6 +5785,7 @@ class RecommendationEngine:
             list[dict[str, object]],
         ]
         | None = None,
+        profile: SoulProfile | None = None,
     ) -> tuple[dict[str, float] | None, frozenset[str]]:
         """Build curator context and scores outside the asyncio event loop."""
         if self._curator is None:
@@ -5792,6 +5795,11 @@ class RecommendationEngine:
             context = build_from_rows(*curator_snapshot)
         else:
             context = self._curator.build_context()
+        if profile is not None and len(candidates) > 3:
+            from openbiliclaw.recommendation.curator import ScoringContext
+
+            if isinstance(context, ScoringContext) and context.recent_topic_groups:
+                context = context.with_profile(profile)
         scores = self._curator.score_candidates(candidates, context)
         record_temporal_shadow = getattr(
             self._curator,

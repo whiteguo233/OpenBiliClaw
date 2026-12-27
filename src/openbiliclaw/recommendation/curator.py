@@ -12,7 +12,7 @@ import logging
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from itertools import groupby, pairwise
 from typing import TYPE_CHECKING
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
     from openbiliclaw.discovery.engine import DiscoveredContent
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.soul.profile import SoulProfile
     from openbiliclaw.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,8 @@ class ScoringContext:
     newly_confirmed_amplification_keys: frozenset[str] = field(default_factory=frozenset)
     over_budget_amplification_keys: frozenset[str] = field(default_factory=frozenset)
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
+    active_interests: frozenset[str] = field(default_factory=frozenset)
+    strong_interests: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         # Normalize once per page, including for callers constructing a
@@ -130,6 +133,20 @@ class ScoringContext:
             ("recent_topic_groups", self.recent_topic_groups),
         ):
             object.__setattr__(self, name, tuple(normalize_amplification_key(s) for s in labels))
+
+    def with_profile(self, profile: SoulProfile) -> ScoringContext:
+        """Bind active interest names for this ranking, without carrying the profile onward."""
+        from openbiliclaw.soul.profile_views import eligible_content_interests
+
+        active: set[str] = set()
+        strong: set[str] = set()
+        for tag in eligible_content_interests(profile):
+            name = normalize_amplification_key(tag.name)
+            if name and tag.state == "active":
+                active.add(name)
+                if _STRONG_INTEREST_WEIGHT <= tag.weight <= 1.0:
+                    strong.add(name)
+        return replace(self, active_interests=frozenset(active), strong_interests=frozenset(strong))
 
 
 @dataclass(frozen=True)
@@ -266,6 +283,12 @@ _SIBLING_DISLIKE_MARGIN = 0.02
 # the largest floor preserving every aggregate discovery count on both
 # development slices before diversification. Recheck on scorer changes.
 _SINGLE_GROUP_WINDOW = 20
+# In the 12,600 paired reshuffles, 0.70 was the lowest weight that
+# preserved the adjacent-topic count with a ten-point relevance gap.
+# Recheck both with new profile weights or a new evaluation model.
+# See docs/testing/2026-12-28-recommendation-quality.md.
+_STRONG_INTEREST_WEIGHT = 0.70
+_NEW_SUBJECT_GAP = 0.10
 _AMPLIFICATION_OVER_BUDGET_PENALTY: float = 0.35
 _POOL_LOW_THRESHOLD: int = 50
 _DEFAULT_WEIGHTS = ScoringWeights()
@@ -665,7 +688,79 @@ class PoolCurator:
                     followups[subject] = (item.scoring_key, neutral)
         for identity, neutral in followups.values():
             scores[identity] = max(scores[identity], neutral)
+        if len(candidates) > 3 and not context.strong_interests.isdisjoint(
+            context.recent_topic_groups
+        ):
+            self._consider_new_subject(candidates, context, scores, aliases)
         return scores
+
+    def _consider_new_subject(
+        self,
+        candidates: list[DiscoveredContent],
+        context: ScoringContext,
+        scores: dict[str, float],
+        aliases: dict[str, set[str]] | None,
+    ) -> None:
+        """Keep two new directions ahead of one strong alternative to a weak third card."""
+        ranked = sorted(candidates, key=lambda c: scores[c.scoring_key], reverse=True)
+        first, second, third = ranked[:3]
+        if (
+            third.source_strategy == "explore"
+            or candidate_feedback_topics(third) & context.active_interests
+            or self._feedback_adjustment(third, context.feedback, aliases) > 0
+        ):
+            return
+        occupied = set(context.recent_topic_keys) | set(context.recent_topic_groups)
+        for lead in (first, second):
+            labels = candidate_feedback_topics(lead)
+            if (
+                len(labels) < 2
+                or labels & context.active_interests
+                or labels & occupied
+                or (aliases and any(aliases.get(label, set()) & occupied for label in labels))
+                or self._feedback_adjustment(lead, context.feedback, aliases) < 0
+            ):
+                return
+            occupied.update(labels)
+
+        best = max(c.relevance_score for c in candidates)
+        weaker_lead = min(first.relevance_score, second.relevance_score)
+        ceiling = math.nextafter(scores[second.scoring_key], -math.inf)
+        proposal: tuple[str, float] | None = None
+        for item in ranked[3:]:
+            group = normalize_amplification_key(item.topic_group)
+            key = normalize_amplification_key(item.topic_key)
+            if (
+                group not in context.strong_interests
+                or not key
+                or key in occupied
+                or item.relevance_score < best - _FOLLOWUP_RELEVANCE_MARGIN
+                or item.relevance_score > weaker_lead + _FOLLOWUP_RELEVANCE_MARGIN
+                or item.relevance_score < third.relevance_score + _NEW_SUBJECT_GAP
+                or context.recent_topic_groups.count(group) != 1
+                or candidate_feedback_topics(item) & context.feedback.disliked_topic_keys
+                or self._feedback_adjustment(item, context.feedback, aliases) != 0
+                or candidate_amplification_keys(item) & context.over_budget_amplification_keys
+            ):
+                continue
+            previous = context.recent_topic_groups.index(group)
+            history = context.recent_topic_keys
+            if previous >= len(history) or history[previous] in ("", group):
+                continue
+            if aliases and (aliases.get(key, set()) | aliases.get(group, set())) & occupied:
+                continue
+            # Only reduce excess category fatigue. Preserve date, source and
+            # relevance terms, and never let this card pass the two leaders.
+            penalty = (
+                self._combined_topic_fatigue(item, context, aliases) * self._weights.topic_fatigue
+            )
+            relief = penalty - self._weights.relevance * _NEW_SUBJECT_GAP
+            multiplier = self.publication_date_decision(item, now=context.now).score_multiplier
+            score = min(ceiling, scores[item.scoring_key] + relief * multiplier)
+            if score > scores[third.scoring_key] and (proposal is None or score > proposal[1]):
+                proposal = item.scoring_key, score
+        if proposal:
+            scores[proposal[0]] = proposal[1]
 
     @staticmethod
     def _first_liked_followup(
