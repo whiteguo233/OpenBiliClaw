@@ -457,7 +457,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Negative examples · check later likes per platform and item → evaluation     │
 │  Evaluation cancelled → requeue. Provider error → reuse valid results         │
-│  Discovery + backfill share label vectors → retain topics for feedback        │
+│  Discovery + backfill reuse vectors → group locally, keep source terms        │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
 │  Item key → strategy and expiry checks → top up a thin home feed only         │

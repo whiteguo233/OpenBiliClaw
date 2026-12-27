@@ -1994,14 +1994,9 @@ class ContentDiscoveryEngine:
             keyword_ids=keyword_ids,
         )
         # Normalize topic_group using embeddings before dedup
-        merged_primary = self._merge_and_rank(primary_results)
         topic_vectors: dict[str, PreparedEmbedding] = {}
-        await self._normalize_topic_groups(merged_primary, topic_vectors)
-        await self._normalize_topic_keys(merged_primary, topic_vectors)
-        merged_primary = self._apply_pool_snapshot_rerank(merged_primary, pool_snapshot)
-        final_results = self._compress_topic_repeats(
-            merged_primary,
-            limit=effective_limit,
+        final_results = await self._select_discovery_batch(
+            primary_results, effective_limit, pool_snapshot, topic_vectors
         )
 
         primary_target = min(self._target_primary_count, effective_limit)
@@ -2013,13 +2008,8 @@ class ContentDiscoveryEngine:
                 existing=final_results,
                 pool_snapshot=pool_snapshot,
             )
-            all_results = self._merge_and_rank([*final_results, *backfill_results])
-            await self._normalize_topic_groups(all_results, topic_vectors)
-            await self._normalize_topic_keys(all_results, topic_vectors)
-            all_results = self._apply_pool_snapshot_rerank(all_results, pool_snapshot)
-            final_results = self._compress_topic_repeats(
-                all_results,
-                limit=effective_limit,
+            final_results = await self._select_discovery_batch(
+                [*final_results, *backfill_results], effective_limit, pool_snapshot, topic_vectors
             )
 
         self._cache_results(final_results)
@@ -2084,6 +2074,32 @@ class ContentDiscoveryEngine:
             item_threshold = thresholds.get(strategy_key)
             if item_threshold is not None:
                 item.score_threshold = item_threshold
+
+    async def _select_discovery_batch(
+        self,
+        results: list[DiscoveredContent],
+        limit: int,
+        pool_snapshot: Any | None,
+        vectors: dict[str, PreparedEmbedding],
+    ) -> list[DiscoveredContent]:
+        """Use temporary aliases for selection and return the original source items."""
+        merged = self._merge_and_rank(results)
+        await self._normalize_topic_groups(merged, vectors)
+        aliases = await self._selection_topic_aliases(merged, vectors)
+        originals: dict[str, DiscoveredContent] = {}
+        if aliases:
+            for i, item in enumerate(merged):
+                if item.topic_group.strip():
+                    continue
+                alias = aliases.get(item.topic_key.strip().lower())
+                if alias:
+                    originals[self._content_identity(item)] = item
+                    merged[i] = replace(item, topic_key=alias)
+        ranked = self._apply_pool_snapshot_rerank(merged, pool_snapshot)
+        selected = self._compress_topic_repeats(ranked, limit=limit)
+        if not originals:
+            return selected
+        return [originals.get(self._content_identity(item), item) for item in selected]
 
     async def _topic_vector(
         self, label: str, vectors: dict[str, PreparedEmbedding]
@@ -2178,11 +2194,11 @@ class ContentDiscoveryEngine:
                     best_sim,
                 )
 
-    async def _normalize_topic_keys(
+    async def _selection_topic_aliases(
         self,
         results: list[DiscoveredContent],
         vectors: dict[str, PreparedEmbedding],
-    ) -> None:
+    ) -> dict[str, str]:
         """Cluster fallback keys only where no topic group drives selection.
 
         Different strategies produce topic_keys at different granularities:
@@ -2194,11 +2210,11 @@ class ContentDiscoveryEngine:
         source key would only change subsequent fatigue and feedback matching.
         """
         if self._embedding_service is None or not results:
-            return
+            return {}
 
         ungrouped = [item for item in results if not (item.topic_group or "").strip()]
         if len(ungrouped) < 2:
-            return
+            return {}
 
         # Step 1: Collect unique topic_keys and embed them
         unique_keys: list[str] = []
@@ -2210,7 +2226,7 @@ class ContentDiscoveryEngine:
                 unique_keys.append(key)
 
         if len(unique_keys) <= 1:
-            return
+            return {}
 
         # Embed all unique keys
         key_vectors: dict[str, PreparedEmbedding] = {}
@@ -2220,7 +2236,7 @@ class ContentDiscoveryEngine:
                 key_vectors[key] = vec
 
         if len(key_vectors) <= 1:
-            return
+            return {}
 
         # Step 2: Greedy agglomerative clustering
         threshold = self._embedding_service.similarity_threshold  # ~0.82
@@ -2259,21 +2275,7 @@ class ContentDiscoveryEngine:
                 if member != best_label:
                     canonical_map[member] = best_label
 
-        if not canonical_map:
-            return
-
-        # Step 4: Reassign only keys used as buckets.
-        for item in ungrouped:
-            key = (item.topic_key or "").strip().lower()
-            canonical_key = canonical_map.get(key)
-            if canonical_key:
-                logger.debug(
-                    "Topic key normalized: %r → %r (strategy=%s)",
-                    item.topic_key,
-                    canonical_key,
-                    item.source_strategy,
-                )
-                item.topic_key = canonical_key
+        return canonical_map
 
     @staticmethod
     def _label_quality_score(label: str) -> float:

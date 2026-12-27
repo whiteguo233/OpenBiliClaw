@@ -3414,6 +3414,71 @@ async def test_topic_vector_miss_can_recover_in_backfill(unusable: list[float]) 
 
 
 @pytest.mark.asyncio
+async def test_unclassified_topics_share_selection_buckets_without_losing_source_words(
+    tmp_path: Path,
+) -> None:
+    class AllItems(_RecordingStrategy):
+        async def discover(self, profile: SoulProfile, limit: int = 20) -> list[DiscoveredContent]:
+            return list(self._result)
+
+    vectors = _CountingEmbeddingService({"陶艺": [1, 0], "陶艺拉坯": [1, 0.06], "木工": [0, 1]})
+    db = Database(tmp_path / "selection.db")
+    db.initialize()
+    engine = ContentDiscoveryEngine(embedding_service=vectors, database=db)
+    labels = [" 陶艺 ", "陶艺拉坯", "木工"]
+    items = [
+        DiscoveredContent(
+            bvid=f"BVlocal{i}",
+            title=f"作品 {i}",
+            topic_key=key,
+            source_strategy="search",
+            relevance_score=0.94 - 0.01 * i,
+        )
+        for i, key in enumerate(labels)
+    ]
+    engine.register_strategy(AllItems("search", items))
+    results = await engine.discover(_build_profile(), limit=2)
+    assert [r.bvid for r in results] == ["BVlocal0", "BVlocal2"]
+    assert [r.topic_key for r in results] == [" 陶艺 ", "木工"]
+    assert [r.topic_key for r in items] == labels
+    assert all(not r.topic_group for r in items)
+    assert results[0] is items[0]
+    cached = db.get_cached_content(limit=3)
+    assert {row["bvid"]: row["topic_key"].strip() for row in cached} == {
+        "BVlocal0": "陶艺",
+        "BVlocal2": "木工",
+    }
+
+
+@pytest.mark.asyncio
+async def test_backfill_retains_alias_sources_with_the_same_id_on_different_platforms() -> None:
+    vectors = _CountingEmbeddingService(
+        {"陶艺": [1, 0], "陶艺拉坯": [1, 0.05], "木工": [0, 1], "木工入门": [0.05, 1]}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=vectors)
+    items = [
+        DiscoveredContent(
+            content_id=str(i % 2),
+            source_platform="youtube" if i < 2 else "x",
+            title=f"作品 {i}",
+            topic_key=key,
+            source_strategy="search",
+            relevance_score=0.92 - 0.01 * i,
+        )
+        for i, key in enumerate(["陶艺", "陶艺拉坯", "木工", "木工入门"])
+    ]
+    engine.register_strategy(_BackfillAwareStrategy("search", items[:2], backfill_result=items[2:]))
+    results = await engine.discover(_build_profile(), limit=4, fully_parallel=True)
+    assert {(r.source_platform, r.content_id): r.topic_key for r in results} == {
+        ("youtube", "0"): "陶艺",
+        ("youtube", "1"): "陶艺拉坯",
+        ("x", "0"): "木工",
+        ("x", "1"): "木工入门",
+    }
+    assert {id(r) for r in results} == {id(r) for r in items}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_embeddings", [True, False])
 async def test_direct_discovery_matches_exact_group_before_a_tied_vector(
     with_embeddings: bool,

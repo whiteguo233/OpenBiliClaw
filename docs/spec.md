@@ -203,7 +203,7 @@ GitHub 纳入统一关键词 planner 与 `platform_guides.query_style`，使用�
 - **统一待评估池与准入**：API daemon 的不同来源 raw candidates 进入 `discovery_candidates` 后，由唯一 `CandidateEvalCoordinator` tokenized claim；默认 3 个 30 条 LLM worker 并行，任一完成即补位，SQLite 完成提交与 admission 串行。pipeline 单次 enqueue callback 立即唤醒这个 owner，refresh / managed producer 不再同步 drain。raw 清空且 projected 仍低于目标时，coordinator 调用 quota-aware supply wave，即时 tick 所有欠份额 producer 并执行 B 站 refresh；同平台周期 / 即时 tick 由 per-source lock 去重。补池生产性以真实 `inserted/enqueued` 为准，全部 duplicate 即使跑过策略也进入 30/60/120/300/600 秒退避，真实入队立即清零。串行 lane 先原子持久化全部 token-owned 相关性与 temporal v2 证据组，再按 `target - available - admitted_pending_available` 执行相关性门和三态 eligibility；`review_due` 重新排队复审，`expired` 终态拒绝，只有 `eligible` 可 admission。raw 重抓、旧缓存或不完整评估不能局部覆盖证据组，也不能复活 hold/stale 行。`admitted_pending_available` 只统计补齐表达后能进入当前 topic 三条展示窗口的 pending-copy，超过 headroom 的达标结果保留为 `evaluated`。评估输入包含正文 / 标签 / 互动指标；`[discovery].eval_prefilter_mode` 默认 shadow 只记录 would-filter，enforce 才会让明显低相似且非 explore 的候选本地低分缓存并跳过 LLM；多模态评估开启且模型支持图像时会复用运行时图片缓存。OpenClaw direct one-shot 不启动 daemon owner，`recommend(refresh_if_needed=True)` 的首轮 source supply / inline claim 固定 ≤4，并在 durable admission 后同步 drain ≤4 条 expression copy。调度 projected 固定为 `available + admitted_pending_available + evaluated_pending_admission`，普通 raw 与同 topic 深层 pending-copy 不计入；表达协调器以 `max(copy-ready 缺口, min(available 缺口, admitted_pending_available))` 接手已入池 eligible 素材。来源只影响取数方式、配额和 prompt 上下文，平台节流、raw ceiling 与相关性阈值不变。
 - **评估主动取消**。直接评估和后台协调器按本批租约释放仍在评估的候选。保留排队时间和复核状态，只有评估失败才扣减失败预算。
 - **评估服务失败**。同轮停止领取新批次和发起补救请求。保留已发出且有效的评分，日期证据需要修正时等修正流程结束后再缓存该条。所有任务退出后仍向上抛出原始异常。
-- **来源主题和评分大类**。首次入队保留来源词，队列不为短标签追加向量请求。直接发现和补充候选优先对齐已有大类，保留已分类候选的来源词，分别跟踪具体主题和大类的重复与反馈。
+- **来源主题和评分大类**。首次入队保留来源词，队列不为短标签追加向量请求。直接发现和补货优先对齐已有大类，无大类时的临时别名只影响当轮选卡。缓存和后续反馈保留各自的原来源词。
 - **历史搜索记录**。旧 B 站搜索卡片缺少主题时，读取侧按内容身份、来源、原队列及时间核实关键词。只在当前推荐和反馈返回值中补上核实过的主题。
 - **来源定向回填**：主策略不足时，历史 `content_cache` backfill 先按本轮 strategy 的 `source_platform` 在 SQL 中过滤，再做平衡与 `LIMIT`；空 legacy 平台只归 B 站。一次 B 站 / YouTube / 抖音定向运行不能被其它平台的高分历史行补满。
 
@@ -811,7 +811,7 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  │ 服务失败 → 停发同轮请求 → 回收在途有效评分并报错       │  │
 │  │ 主动取消 → 核对租约 → 按原顺序归队，保留复审退避       │  │
 │  │ 直接发现 → 同轮复用有效标签向量 → 初筛与候选补货       │  │
-│  │ 发现与入队保留已分类来源词 → 结合核实的旧词匹配反馈   │  │
+│  │ 临时主题只用于选卡 → 原来源词进入补货、缓存和反馈     │  │
 │  │ evaluator: time-neutral relevance + atomic grounded temporal evidence -> tri-state eligibility │ │
 │  │ temporal policy: 1/14/60d review clock; versioned 120d TTL; deadline/terminal evidence expires; gaps fail-neutral │ │
 │  │ OpenClaw refresh: first source/eval <=4 -> copy <=4/no split retry -> canonical subset; both hosts recover first │ │
