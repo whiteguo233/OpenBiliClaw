@@ -220,6 +220,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | SocraticDialogue.respond_stream()（issue #83） | ✅ | `respond()` 的流式变体：逐 token yield 回复增量（`LLMService.stream_socratic_dialogue()`），历史追加 / 回滚 / 学习语义与 `respond()` 完全一致；工具回合保持一次性工具流、最终回复作为单个 delta 吐出；service 缺少流式方法时回退一次性 `complete_socratic_dialogue()`。CLI `chat` 与 legacy `/api/chat/stream` 均走此路径 |
 | 对话内链接摄入（issue #83，`sources/link_ingest.py`） | ✅ | `SocraticDialogue` 可选接收 `LinkIngestor`；`respond()`、`respond_stream()` 与 `stream_agent_reply()` 在 user turn append 后、LLM 调用前对消息做链接预处理：提取 URL（中文句读可直接跟在 URL 后，保留百分号转义；无 `://` 快速短路）→ 展开 b23.tv / xhslink.com 短链（跟随重定向，8s 超时 + 256 KiB 上限 + 非 HTML 拒绝，httpx 一律 `trust_env=False`）→ 按 `sources/platforms.py` 注册表识别平台（bilibili 复用 `BilibiliAPIClient.get_video_info` 拿标题/简介/UP 主/标签，其余平台抓 title/description/og 元数据）→ 摘要块注入当轮 prompt（历史与审计仍存用户原文，仅靠 `relation_prefix` 让后续轮次知道「分享了链接《…》」），并把每个抓取成功的链接经注入的 `event_sink`（生产 = `MemoryManager.propagate_event`）记为 `share` 事件（显式正向偏好，默认强度 0.85，用户消息摘录进 `comment_text`）。单链接失败降级为「仅链接」形态进上下文，事件写入失败只记 WARNING，绝不阻塞聊天；未接 ingestor 时 prompt 逐字节不变 |
 | ProfileBuilder 历史抽样 | 已实现 | `_summarize_history` 保留总数与抽样说明。来源时间覆盖至少一半时，最多 100 条中用 40% 的预算优先明确互动，其余分 6 个时段按代表性选取。仅有播放位置按普通浏览处理。时间不足时按到达顺序为有效互动留位。 |
+| 时段内的重复浏览 | 已实现 | 各段选取边界上优先保留不重复的内容。仅在权重相同且平台与内容编号能证明重复时，延后普通点击和浏览。现有来源不足时仍用重复记录填满配额。 |
 | ProfileBuilder | ✅ | 结构化 prompt + JSON 校验 + `OnionProfile` 构建；`build_soul_profile_prompt()` 的 system prompt 保持静态，user prompt 按 `<tone_profile>` → `<preference_summary>` → `<recent_awareness>` → `<active_insights>` → `<history_summary>` 排列并使用确定性 JSON，让超大的历史摘要位于 provider cache 前缀末端 |
 | SoulEngine.build_initial_profile() | ✅ | 从 history + preference 生成并持久化 `soul.json` |
 | SoulEngine.get_profile() | ✅ | 从 soul 层读取画像并叠加用户覆盖层返回**有效画像**，未初始化时抛明确异常 |
@@ -1132,6 +1133,8 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 `ProfileBuilder.build()` 签名不变。历史按源时间分成较新/较旧样本，不按输入数组位置推断先后；无日期只保留内容，同一时刻不会被拆成前后变化。免费模式且没有用户原文时，关闭隐式思考，模型只能从闭集信息偏好中选择并引用本次标题；程序生成保留不确定性的画像文案，身份/阶段显示“暂无明确自述”，心理特质等留空。用户评论、搜索与对话原文单独进入 `authored_expressions`，不会把观看标题或助手话语当作自述。最短文案从120字降至30字，避免无依据填充。 后续聊天/反馈/假设确认触发免费画像重建时，会读取最近最多512条有效原始事件并规范化元数据，保留用户原话；用户明确确认的洞察以 `confirmed_self_descriptions` 单独传递。高置信度、自动验证或被拒绝的假设不能冒充用户确认，避免保守初始画像覆盖后续学到的信息。有自述/确认时改用只整理个人证据的窄提示，避免完整画像模板把明确职业也返回成未知。
 
 超过 100 条且有来源时间的记录不足一半时，`ProfileBuilder.build` 保留原始顺序，从后续有标题的明确互动补足至多 40 个保留位。关闭、笼统反馈、已撤销或误判降权的动作不能占用新增保留位。只有普通浏览或点击可以让位，已知正向、完播、认真阅读和用户原文保留。优先替换同平台同 `content_id` 的重复浏览，随后按观看权重从低到高、相同权重从后往前替换。无补入项时沿用原先前 100 条。
+
+来源时间覆盖至少一半时，`ProfileBuilder.build(...)` 按输入下标跟踪候选。各时段的配额与强度优先级不变。在当前配额的最后一个权重档位，见过的普通浏览可让位，出现同名而没有稳定编号的内容仍按原序竞争。最终按来源时间和输入次序输出。
 
 `AwarenessAnalyzer.analyze()` 签名不变；`analyze_with_confusions()` 新增可选 `validation_feedback`。实际免费模型返回的 `source_event_ids` 如果包含批次外编号，生成任何笔记前抛出 `AwarenessGenerationError`；已有认知周期负责有界重试并在失败时保留水位。未给编号仍按原有规则标注近似来源，不能把显式错误引用降级后悄悄落库。 免费觉察的 `date` 由代码取其引用事件中最近的真实发生日（UTC）；任一引用缺少可靠时间就留空，不用入库时间、其它未引用事件或模型示例日期补齐。对“连续N天”（数字或常见中文数词）的明确断言，校验被引用日期是否真正连续且足够；不支持则抛同一生成错误，让原有周期有界重试。这不是通用自然语言事实验证器。
 

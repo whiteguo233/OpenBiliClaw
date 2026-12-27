@@ -446,49 +446,53 @@ def _sample_representative(items: list[dict[str, Any]], limit: int) -> list[dict
     """
     if limit <= 0 or len(items) <= limit:
         return list(items)
-    dated = [(idx, item, _history_timestamp(item)) for idx, item in enumerate(items)]
-    timestamps = [ts for _, _, ts in dated if ts > 0]
-    if len(timestamps) * 2 < len(dated):
+    timestamps = [_history_timestamp(item) for item in items]
+    if sum(ts > 0 for ts in timestamps) * 2 < len(items):
         return _sample_in_arrival_order(items, limit)
 
-    picked: list[tuple[int, dict[str, Any], float]] = []
-    chosen: set[int] = set()
-
+    # Select input positions, not object identities. Equal timestamps keep
+    # the caller's order even when the same mapping occurs more than once.
+    ordered = sorted(range(len(items)), key=timestamps.__getitem__)
+    weights = [_history_weight(item) for item in items]
     reserve = int(limit * _HISTORY_STRONG_RESERVE)
-    by_weight = sorted(dated, key=lambda row: (-_history_weight(row[1]), row[2], row[0]))
-    for row in by_weight:
-        if len(picked) >= reserve or _history_weight(row[1]) < _STRONG_HISTORY_WEIGHT:
-            break
-        picked.append(row)
-        chosen.add(id(row[1]))
+    strong = [i for i in ordered if weights[i] >= _STRONG_HISTORY_WEIGHT]
+    chosen = set(strong[:reserve])
+    seen = {_history_content_key(items[i]) for i in chosen}
 
-    remaining = limit - len(picked)
-    if remaining > 0:
-        ordered = sorted(
-            (row for row in dated if id(row[1]) not in chosen),
-            key=lambda row: (row[2], row[0]),
-        )
-        span = max(1, len(ordered))
-        buckets: list[list[tuple[int, dict[str, Any], float]]] = [
-            [] for _ in range(_HISTORY_TIME_BUCKETS)
-        ]
-        for position, row in enumerate(ordered):
-            index = min(_HISTORY_TIME_BUCKETS - 1, position * _HISTORY_TIME_BUCKETS // span)
-            buckets[index].append(row)
-        for bucket_index, bucket in enumerate(buckets):
-            share = remaining // max(1, _HISTORY_TIME_BUCKETS - bucket_index)
-            ranked = sorted(bucket, key=lambda row: (-_history_weight(row[1]), row[2]))
-            take = ranked[:share]
-            picked.extend(take)
-            chosen.update(id(taken[1]) for taken in take)
-            remaining -= len(take)
-        if remaining > 0:  # thin buckets left budget on the table
-            leftovers = sorted(
-                (row for row in dated if id(row[1]) not in chosen),
-                key=lambda row: (-_history_weight(row[1]), row[2]),
-            )
-            picked.extend(leftovers[:remaining])
-    return [row[1] for row in sorted(picked, key=lambda row: (row[2], row[0]))]
+    def take(indices: list[int], quota: int) -> None:
+        if quota <= 0 or not indices:
+            return
+        ranked = sorted(indices, key=weights.__getitem__, reverse=True)
+        cutoff = weights[ranked[min(quota, len(ranked)) - 1]]
+        deferred: list[int] = []
+        for i in ranked:
+            if not quota or weights[i] < cutoff:
+                break
+            key = _history_content_key(items[i])
+            # Only the tied rows at the quota boundary compete. Keep stronger
+            # interactions, and backfill repeats before accepting weaker ones.
+            if (
+                weights[i] == cutoff
+                and key is not None
+                and key in seen
+                and _is_passive_history_view(items[i])
+            ):
+                deferred.append(i)
+                continue
+            chosen.add(i)
+            seen.add(key)
+            quota -= 1
+        chosen.update(deferred[:quota])
+
+    remaining = [i for i in ordered if i not in chosen]
+    buckets: list[list[int]] = [[] for _ in range(_HISTORY_TIME_BUCKETS)]
+    for position, i in enumerate(remaining):
+        buckets[position * _HISTORY_TIME_BUCKETS // len(remaining)].append(i)
+    for j, bucket in enumerate(buckets):
+        take(bucket, (limit - len(chosen)) // (_HISTORY_TIME_BUCKETS - j))
+    if len(chosen) < limit:
+        take([i for i in remaining if i not in chosen], limit - len(chosen))
+    return [items[i] for i in ordered if i in chosen]
 
 
 @dataclass

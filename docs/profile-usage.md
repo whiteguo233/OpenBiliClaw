@@ -131,6 +131,9 @@ When fewer than half of eligible rows have action times, the first 100
 rows can yield passive views to later explicit actions within the existing
 40-slot reserve. Repeats require matching platform and content ID. The
 sample stays in arrival order without assigning times to undated actions.
+With enough source times, each period keeps its quota. A repeated passive
+view can yield to an equal-weight record within that period. Evidence is
+tracked by input position, including separate occurrences of one object.
 The persisted evidence and the 8/6 display windows retain their provenance.
 
 In preference and awareness inputs, only raw members of a creator inventory

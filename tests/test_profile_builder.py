@@ -985,6 +985,60 @@ async def test_undated_profile_keeps_engaged_views_and_caps_reserved_actions() -
     ]
 
 
+@pytest.mark.parametrize("weaker_alternatives", [False, True])
+async def test_dated_profile_exchanges_only_tied_passive_repeats_in_each_period(
+    weaker_alternatives: bool,
+) -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    # The first two buckets get 16 of their 20 rows each. Row 1 repeats
+    # inside one bucket, and row 20 repeats the same item in the next.
+    history = [
+        {
+            "event_type": "view",
+            "title": f"课程{i}",
+            "source_platform": "youtube" if i == 2 else "bilibili",
+            "content_id": "lesson" if i in {0, 1, 2, 3, 20} else str(i),
+            "timestamp": 1_700_000_000 + i,
+        }
+        for i in range(120)
+    ]
+    history[3].update({"event_type": "click", "watch_seconds": 90})
+    if weaker_alternatives:
+        for i in [16, 17, 18, 19, 36, 37, 38, 39]:
+            history[i].update({"watch_seconds": 2, "duration": 100})
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    indices = [int(title.removeprefix("课程")) for title in summary["titles"]]
+    assert len(indices) == 100 and indices == sorted(indices)
+    assert {0, 2, 3} <= set(indices)
+    assert [i for i in indices if i in {1, 16, 20, 36}] == (
+        [1, 20] if weaker_alternatives else [16, 36]
+    )
+    assert sum(i < 20 for i in indices) == sum(20 <= i < 40 for i in indices) == 16
+
+
+async def test_dated_profile_depends_on_evidence_not_object_identity() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    action = {"event_type": "like", "title": "重复的明确互动", "timestamp": 1_700_000_000}
+    histories = [[action] * 101, [dict(action) for _ in range(101)]]
+    prompts = []
+    for history in histories:
+        service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+        await ProfileBuilder(service).build(
+            history=history, preference={}, awareness_notes=[], active_insights=[]
+        )
+        prompts.append(str(service.calls[0]["user_input"]))
+    assert prompts[0] == prompts[1]
+    summary = json.loads(prompts[0].split("<history_summary>")[1].split("</history_summary>")[0])
+    assert len(summary["titles"]) == 100 and summary["count"] == 101
+
+
 async def test_profile_prompt_describes_each_event_once_even_across_time_groups() -> None:
     from openbiliclaw.soul.profile_builder import ProfileBuilder
 
