@@ -25,6 +25,7 @@ from unittest.mock import patch
 
 from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
 from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.embedding import EmbeddingService
 from openbiliclaw.llm.prompts import (
     build_explore_domains_prompt,
     build_search_queries_prompt,
@@ -452,6 +453,78 @@ async def run_platform_query_benchmark(*, count_tokens: _TokenCounter | None = N
     return recorder.report
 
 
+class _EmbeddingProbe:
+    """Count normalized inputs reaching the provider and encode a few test facts."""
+
+    cues = ("立交桥", "月食", "骑行", "木管", "逆光", "发音练习")
+
+    def __init__(self, recorder: _Recorder) -> None:
+        self.recorder = recorder
+        self.calls = 0
+
+    async def embed(self, text: str, *, model: str = "") -> list[float]:
+        if self.recorder.scope:
+            self.calls += 1
+            self.recorder.record(self.recorder.scope, text)
+        return [float(cue in text) for cue in self.cues]
+
+
+async def run_content_embedding_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Replay discovery, both warmers and cache-only serving with fictional cards."""
+    examples = [
+        ("立交桥设计", "立交桥设计", "", 0),
+        ("立交桥设计", "", "", 0),
+        ("月食观测", "", "月食观测", 1),
+        ("山地骑行路线", "山地骑行路线", "山地骑行路线", 2),
+        ("古典音乐赏析", "木管的音色", "", 3),
+        ("街头人像", "街头人像", "逆光时如何曝光", 4),
+        ("外语发音", "发音练习", "发音练习", 5),
+        ("", "", "", None),
+    ]
+    cards = [
+        DiscoveredContent(bvid=f"BVprobe{i}", title=title, description=desc, body_text=body)
+        for i, (title, desc, body, _) in enumerate(examples)
+    ]
+    recorder = _Recorder(count_tokens)
+    for case, legacy_indices in (("cold", ()), ("partial", (2,)), ("legacy", (0, 2, 3))):
+        probe = _EmbeddingProbe(recorder)
+        service = EmbeddingService(probe, model="synthetic")
+        recorder.scope = ""
+        for index in legacy_indices:
+            title = cards[index].title
+            await service.embed(f"{title} {title}")
+
+        recorder.scope = case
+        discovery = ContentDiscoveryEngine(llm_service=None, embedding_service=service)
+        engine = RecommendationEngine(
+            llm=recorder, database=Database(":memory:"), embedding_service=service
+        )
+
+        initial = await engine._fetch_candidate_embeddings(cards)
+        reads = probe.calls
+        await discovery._warm_mmr_embeddings(cards)
+        after_discovery = probe.calls
+        warmed = await engine.warm_mmr_embeddings(cards)
+        before_read = probe.calls
+        vectors = await engine._fetch_candidate_embeddings(cards)
+        matching = sum(
+            vectors.get(card.scoring_key)
+            == [float(i == cue) for i in range(len(_EmbeddingProbe.cues))]
+            for card, (*_, cue) in zip(cards, examples, strict=True)
+            if cue is not None
+        )
+        recorder.report[case].update(
+            cards=len(cards),
+            initial_hits=len(initial),
+            final_hits=len(vectors),
+            warmed=warmed,
+            matching_vectors=matching,
+            calls_after_discovery=probe.calls - after_discovery,
+            read_only_calls=reads + probe.calls - before_read,
+        )
+    return recorder.report
+
+
 async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report:
     """Measure model-bound text and structural correctness on fixed synthetic inputs."""
     recorder = _Recorder(count_tokens)
@@ -636,6 +709,11 @@ def main() -> None:
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument(
+        "--content-embeddings",
+        action="store_true",
+        help="Measure text sent for candidate vectors with cold and pre-existing caches.",
+    )
+    suite.add_argument(
         "--platform-queries",
         action="store_true",
         help="Measure automatic search generation on five platforms and TikTok tags.",
@@ -674,7 +752,9 @@ def main() -> None:
 
         counter = count
     run = run_retry_stress if args.retry_stress else run_benchmark
-    if args.platform_queries:
+    if args.content_embeddings:
+        run = run_content_embedding_benchmark
+    elif args.platform_queries:
         run = run_platform_query_benchmark
     elif args.retry_positions:
         run = run_retry_positions

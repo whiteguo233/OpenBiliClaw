@@ -8,6 +8,7 @@ import pytest
 from scripts.benchmark_token_inputs import (
     run_awareness_benchmark,
     run_benchmark,
+    run_content_embedding_benchmark,
     run_insight_benchmark,
     run_platform_query_benchmark,
     run_retry_positions,
@@ -27,6 +28,27 @@ _ORIGINAL_INPUT_BYTES = {
     "pool_copy": 22_451,
     "partial_evaluation": 147_634,
 }
+
+
+@pytest.mark.asyncio
+async def test_embedding_replay_counts_new_provider_requests_and_checks_card_evidence() -> None:
+    report = await run_content_embedding_benchmark(count_tokens=len)
+    assert set(report) == {"cold", "partial", "legacy"}
+    # UTF-8 budgets on cecee14de, including the independent backlighting cue.
+    for case, hits, calls, budget in [
+        ("cold", 0, 6, 151),
+        ("partial", 1, 5, 139),
+        ("legacy", 3, 4, 121),
+    ]:
+        row = report[case]
+        assert row["cards"] == 8
+        assert row["initial_hits"] == hits
+        assert row["calls"] == calls
+        assert row["warmed"] == row["matching_vectors"] == row["final_hits"] == 7
+        assert row["calls_after_discovery"] == row["read_only_calls"] == 0
+        assert 0 < row["input_bytes"] <= budget
+        assert row["input_tokens"] == row["input_chars"] > 0
+        assert "月食" not in json.dumps(row, ensure_ascii=False)
 
 
 @pytest.mark.asyncio
