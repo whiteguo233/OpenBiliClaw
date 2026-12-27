@@ -801,6 +801,51 @@ async def test_serve_prefers_a_strong_match_over_a_marginal_explore_hit(tmp_path
         db.close()
 
 
+@pytest.mark.parametrize(
+    ("feedback", "expected"), [("dislike", "另一个频道"), ("like", "同一频道")]
+)
+async def test_reshuffle_uses_live_channel_feedback_without_model_calls(
+    tmp_path: Path, feedback: str, expected: str
+) -> None:
+    db = Database(tmp_path / "channels.db")
+    db.initialize()
+    try:
+        for index, (channel, topic, score) in enumerate(
+            [
+                ("同一频道", "沙洲", 0.95),
+                ("同一频道", "榫卯", 0.88),
+                ("另一个频道", "江南园林", 0.85),
+            ]
+        ):
+            key = f"channel000{index}"
+            _seed_visible(
+                db,
+                f"youtube:{key}",
+                title=topic,
+                author_name=channel,
+                source="youtube-search",
+                source_platform="youtube",
+                content_id=key,
+                content_url=f"https://www.youtube.com/watch?v={key}",
+                relevance_score=score,
+                topic_group=topic,
+                pool_topic_label=topic,
+            )
+        llm = _DummyLLM()
+        engine = RecommendationEngine(llm=llm, database=db, curator=PoolCurator(db))
+        profile = _build_profile()
+        home = await engine.serve(profile, limit=1)
+        assert [item.content.title for item in home] == ["沙洲"]
+
+        await engine.record_feedback(home[0].recommendation_id, feedback_type=feedback)
+        page = await engine.reshuffle_recommendations(profile=profile, limit=1)
+
+        assert [item.content.author_name for item in page] == [expected]
+        assert not llm.calls
+    finally:
+        db.close()
+
+
 async def test_reshuffle_keeps_a_new_topic_from_a_recent_search(tmp_path: Path) -> None:
     """The retrieval path can repeat even when the actual subject is new."""
     db = Database(tmp_path / "feed.db")

@@ -25,6 +25,7 @@ view / dismiss / dislike → committed state → delight.refreshed → UI refill
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
 source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → sparse LLM / Jev evaluation
 negative events → exclude later likes on the same platform and item → examples for discovery and pool classification
+latest explicit preferences → platform and author from the same item → curator ranking
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener

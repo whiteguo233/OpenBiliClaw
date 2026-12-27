@@ -180,6 +180,7 @@
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
+| 作者反馈 | 已实现 | 近期偏好查询同时返回平台、数字 ID 与通用作者名，换批快照与直接查询使用同一结果。 |
 | 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答时跳过该次写入，保留原配对。 |
 | 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
@@ -252,6 +253,8 @@ fresh servable pool predicate，并可按 embedding fingerprint、正维度和 s
 增量补列，旧的无 provenance 行不会被当作当前 embedding namespace 的完成结果。
 
 ## 公开 API
+
+`Database.get_feedback_signals()` 从同一条 `content_cache` 记录补充 `source_platform` 与 `author_name`，同时保留 `up_mid` 和 `up_name`。调用参数、取数窗口和数据库结构不变。显示名仅供推荐排序时在同一平台内弱匹配，不用作内容标识。
 
 `Database.query_negative_exemplar_events(*, limit: int)` 返回用于评分的 `title`、`satisfaction_reason` 与 `created_at`。先排除失活账号的事件。仅在平台已知且内容编号非空时，后来的有效 `feedback_type=like` 才撤下同一内容的旧负例。同秒时按事件 ID 先后判断。评论、已撤销的点赞和其它平台的同号内容不影响选择。`query_events()` 和事件原文保持不变。
 

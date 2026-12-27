@@ -137,6 +137,7 @@ HTTPS URL。
 | 来源与兴趣匹配的取舍 | ✅ | 默认 `PoolCurator` 将来源重复扣分与探索加分合计限制在相当于 0.05 的相关性差距内，首页、换批和追加共用。[回放依据](../testing/2026-12-28-recommendation-quality.md#来源权重) |
 | 排序反馈窗口 | ✅ | `PoolCurator.build_context()` 和首页、换批使用的快照均取最近 30 条有效偏好。每条内容只学习最新明确选择，与封面画像一致。评论、关闭和系统隐藏不占名额。详见[存储查询](storage.md#推荐评分信号)。 |
 | 稀疏主题与系列名 | ✅ | 按全部近期记录计算主题和来源占比，缺失字段不触发匹配。主题和系列名忽略大小写和多余空白，保留标点及编号。 |
+| 按平台识别点踩作者 | ✅ | 同平台优先匹配数字作者 ID。双方都缺 ID 时，仅用有效显示名做轻度降权。跨平台同名或同号互不影响。 |
 | 可选语义评分 | ✅ | 异步评分复用同步的曝光上限、反馈与日期逻辑。每个有必要比较的标签最多调用一次 `embed`，单独存在于历史粗分类的标签只查已有缓存。 |
 | v0.3.1 双轴 fatigue + 陡曲线 | ✅ | `PoolCurator` 同时基于 `recent_topic_keys`（细）和 `recent_topic_groups`（粗）算 fatigue 取 max，避免 `动漫杂谈/补番/解说` 等子 topic 各自不触发 fatigue。曲线 `count^1.5/len*5` 让 count=2 即触发 0.47 强抑制；`topic_fatigue` 权重 0.15 → 0.25 |
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
@@ -189,6 +190,8 @@ HTTPS URL。
 cover bonus 仍由前者单独控制。
 
 ## 公开 API
+
+`PoolCurator.build_context()`、`build_context_from_rows()` 和两种候选评分方式共享按平台区分的作者反馈。数字 ID 相同且平台一致时减 0.20。双方都缺数字 ID 时，读取 `author_name`，空值再取 `up_name`，忽略大小写和多余空白。匹配仅减 0.015，相当于默认相关性相差 0.05。未知来源、跨站网页、条目目录和匿名占位名不做昵称匹配。保留原有的主题与系列反馈，作者规则不直接过滤内容。参见[回放验证](../testing/2026-12-28-recommendation-quality.md#作者反馈)。
 
 `RecommendationEngine(..., batch_platform_cap=0)` 接受每十张卡片的同平台软上限，配置入口为 [scheduler.batch_platform_cap](config.md#推荐批次的平台分散待发布)。零值和单平台候选沿用旧选择器。此选项仅影响经典推荐的新批次，Director、历史展示、反馈键、`serve` / `reshuffle` / `append` 的参数与返回结构均保持原样。
 
@@ -614,7 +617,8 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 #### 关键数据结构
 
 **FeedbackSignals**：追踪用户反馈信号，包含以下字段：
-- `disliked_up_mids` — 被 dislike 的 UP 主 mid 集合
+- `disliked_up_mids` 保留 B 站点踩作者的数字 mid，兼容只传这个字段的调用方。
+- `disliked_authors` 保存其他平台的数字作者编号及无编号时的有效显示名，每个键都含平台。
 - `disliked_topic_keys` — 被 dislike 的话题键集合；每条反馈同时收集候选的
   `topic_key` 与 `topic_group`
 - `disliked_franchises` — 被 dislike 内容所属 franchise / IP 集合，用于同 IP 软降权

@@ -13090,8 +13090,8 @@ class Database:
         cursor = self.conn.execute(
             f"""
             {_RANKED_PREFERENCE_SIGNALS_SQL}
-            SELECT r.feedback_type, c.up_mid, c.up_name, c.topic_key,
-                   c.topic_group, c.source, c.title, c.franchise_key
+            SELECT r.feedback_type, c.up_mid, c.up_name, c.source_platform, c.author_name,
+                   c.topic_key, c.topic_group, c.source, c.title, c.franchise_key
             FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
             WHERE r.vote_rank = 1
             ORDER BY r.feedback_at DESC, r.id DESC

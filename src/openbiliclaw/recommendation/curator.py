@@ -26,7 +26,14 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     evaluate_publication_preference,
 )
-from openbiliclaw.sources.platforms import source_family
+from openbiliclaw.sources.platforms import (
+    CANONICAL_SOURCE_FAMILIES,
+    PLATFORM_BANGUMI,
+    PLATFORM_BILIBILI,
+    PLATFORM_WEB,
+    normalize_source_platform,
+    source_family,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -85,6 +92,9 @@ class FeedbackSignals:
     # it the curator subtracts a soft penalty from any candidate whose
     # title hits the same franchise.
     disliked_franchises: frozenset[str] = field(default_factory=frozenset)
+    # The legacy numeric set is Bilibili-only. Other IDs and display
+    # names must be scoped to their platform, even on a mixed page.
+    disliked_authors: frozenset[tuple[str, int | str]] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         aliases = frozenset(normalize_amplification_key(s) for s in self.disliked_franchises)
@@ -203,6 +213,28 @@ _TEMPORAL_RANKING_SHADOW_POLICY_VERSION = "temporal-ranking-shadow-v1"
 _TEMPORAL_RANKING_SHADOW_TOP_K = (10, 50, 100)
 _TEMPORAL_AUDIT_CLASSES = TEMPORAL_CLASSES
 _FEEDBACK_DISLIKE_UP_PENALTY: float = 0.20
+# A display name is weak evidence. Only reverse ties within the same
+# 5-point relevance margin as #385 (0.30 × 0.05 at the default weights).
+_FEEDBACK_DISLIKE_NAME_PENALTY: float = 0.015
+_ANONYMOUS_AUTHORS = frozenset(
+    {
+        "anonymous",
+        "unknown",
+        "none",
+        "null",
+        "n/a",
+        "deleted",
+        "removed",
+        "[deleted]",
+        "[removed]",
+        "匿名",
+        "匿名用户",
+        "未知",
+        "未知作者",
+        "佚名",
+        "已注销",
+    }
+)
 _FEEDBACK_DISLIKE_TOPIC_PENALTY: float = 0.10
 # Softer than topic penalty — franchise propagation is a heuristic
 # (substring match on title), so we don't want a single 原神 dislike
@@ -219,6 +251,29 @@ _DEFAULT_WEIGHTS = ScoringWeights()
 def normalize_amplification_key(value: str) -> str:
     """Normalize a topic/domain label used by amplification guards."""
     return " ".join(value.strip().lower().split())
+
+
+def _author_key(
+    platform: object, up_mid: object, author_name: object, up_name: object
+) -> tuple[str, int | str] | None:
+    """Use a numeric creator ID when present, otherwise a platform-local display name."""
+    if isinstance(up_mid, int) and not isinstance(up_mid, bool) and up_mid > 0:
+        return normalize_source_platform(platform, default=PLATFORM_BILIBILI), up_mid
+    family = normalize_source_platform(platform)
+    # Web bylines span unrelated sites. Catalogue credits may name a
+    # publisher or a whole production team instead of an account.
+    if family not in CANONICAL_SOURCE_FAMILIES or family in {PLATFORM_WEB, PLATFORM_BANGUMI}:
+        return None
+    name = str(author_name or "").strip() or str(up_name or "").strip()
+    normalized = " ".join(name.casefold().split())
+    if (
+        not normalized
+        or normalized.removeprefix("u/").removeprefix("@") in _ANONYMOUS_AUTHORS
+        or normalize_source_platform(normalized) == family
+        or not any(char.isalpha() for char in normalized)
+    ):
+        return None
+    return family, normalized
 
 
 def candidate_amplification_keys(item: DiscoveredContent) -> set[str]:
@@ -346,6 +401,7 @@ class PoolCurator:
         sources = tuple(str(row.get("source") or "").strip() for row in signals)
 
         disliked_ups: set[int] = set()
+        disliked_authors: set[tuple[str, int | str]] = set()
         disliked_topics: set[str] = set()
         liked_topics: set[str] = set()
         # ``franchise_key`` is the LLM-tagged IP / franchise / series
@@ -358,9 +414,17 @@ class PoolCurator:
             ftype = str(row.get("feedback_type", "")).strip()
             topics = _feedback_row_topics(row)
             if ftype == "dislike":
-                up_mid = row.get("up_mid")
-                if isinstance(up_mid, int) and up_mid > 0:
-                    disliked_ups.add(up_mid)
+                author = _author_key(
+                    row.get("source_platform"),
+                    row.get("up_mid"),
+                    row.get("author_name"),
+                    row.get("up_name"),
+                )
+                if author:
+                    if author[0] == PLATFORM_BILIBILI and isinstance(author[1], int):
+                        disliked_ups.add(author[1])
+                    else:
+                        disliked_authors.add(author)
                 disliked_topics.update(topics)
                 franchise = str(row.get("franchise_key") or "").strip()
                 if franchise:
@@ -401,6 +465,7 @@ class PoolCurator:
             recent_sources=sources,
             feedback=FeedbackSignals(
                 disliked_up_mids=frozenset(disliked_ups),
+                disliked_authors=frozenset(disliked_authors),
                 disliked_topic_keys=frozenset(disliked_topics),
                 liked_topic_keys=frozenset(liked_topics),
                 disliked_franchises=frozenset(disliked_franchises),
@@ -764,8 +829,21 @@ class PoolCurator:
         most rows pay zero franchise penalty — only matched IPs do.
         """
         adj = 0.0
-        if item.up_mid and item.up_mid in feedback.disliked_up_mids:
-            adj -= _FEEDBACK_DISLIKE_UP_PENALTY
+        if feedback.disliked_up_mids or feedback.disliked_authors:
+            author = _author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
+            if author and author in feedback.disliked_authors:
+                adj -= (
+                    _FEEDBACK_DISLIKE_UP_PENALTY
+                    if isinstance(author[1], int)
+                    else _FEEDBACK_DISLIKE_NAME_PENALTY
+                )
+            elif (
+                author
+                and author[0] == PLATFORM_BILIBILI
+                and isinstance(author[1], int)
+                and author[1] in feedback.disliked_up_mids
+            ):
+                adj -= _FEEDBACK_DISLIKE_UP_PENALTY
         candidate_topics = candidate_feedback_topics(item)
         if aliases:
             candidate_topics = candidate_topics.union(

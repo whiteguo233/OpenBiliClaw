@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from openbiliclaw.discovery.engine import DiscoveredContent
+from openbiliclaw.recommendation.curator import PoolCurator
 from openbiliclaw.storage.database import Database
 
 if TYPE_CHECKING:
@@ -46,6 +47,106 @@ def test_history_and_feedback_use_the_recommended_platform(shared_id_pool: Datab
     assert [r["topic_group"] for r in snapshot.feedback_signals] == ["声乐"]
     assert [r["topic_group"] for r in snapshot.curator_signals] == ["声乐"]
     assert [r["topic_group"] for r in recent] == ["声乐"]
+
+
+def test_author_dislike_only_breaks_close_ties_on_the_same_platform(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    rejected = DiscoveredContent(
+        content_id="old",
+        title="老片",
+        author_name="  城市   WALK ",
+        source_platform="youtube",
+    )
+    db.cache_content(rejected.item_key, **rejected.to_cache_kwargs())
+    rid = db.insert_recommendation("old", item_key=rejected.item_key, confidence=0.85)
+    db.update_recommendation_feedback(rid, feedback_type="dislike")
+    curator = PoolCurator(db)
+
+    def card(
+        key: str, score: float, name: str = "城市 walk", platform: str = "youtube"
+    ) -> DiscoveredContent:
+        return DiscoveredContent(
+            content_id=key, title=key, up_name=name, source_platform=platform, relevance_score=score
+        )
+
+    close = card("same", 0.88)
+    strong = card("excellent", 0.96)
+    alternate = card("other", 0.85, "其他作者")
+    unrelated = card("foreign", 0.88, platform="douyin")
+    cards = [close, strong, alternate, unrelated]
+    snapshot = db.load_pool_serve_snapshot(limit=10)
+    ctx = curator.build_context_from_rows([], list(snapshot.feedback_signals))
+    scores = curator.score_candidates(cards, ctx)
+
+    assert scores[close.scoring_key] < scores[alternate.scoring_key] < scores[strong.scoring_key]
+    assert scores[unrelated.scoring_key] > scores[alternate.scoring_key]
+
+    db.update_recommendation_feedback(rid, feedback_type="like")
+    restored = curator.score_candidates(cards, curator.build_context())
+    assert restored[close.scoring_key] > restored[alternate.scoring_key]
+
+
+@pytest.mark.parametrize("platform, other", [("bilibili", "douyin"), ("douyin", "bilibili")])
+def test_numeric_author_feedback_is_also_scoped_to_its_platform(
+    shared_id_pool: Database, platform: str, other: str
+) -> None:
+    curator = PoolCurator(shared_id_pool)
+    ctx = curator.build_context_from_rows(
+        [],
+        [
+            {
+                "up_mid": 42,
+                "up_name": "轻舟",
+                "source_platform": platform,
+                "feedback_type": "dislike",
+            }
+        ],
+    )
+
+    def card(key: str, site: str, mid: int) -> DiscoveredContent:
+        return DiscoveredContent(
+            content_id=key, source_platform=site, up_mid=mid, up_name="轻舟", relevance_score=0.9
+        )
+
+    same = card("same", platform, 42)
+    distinct = card("distinct", platform, 77)
+    foreign = card("foreign", other, 42)
+    unknown = card("unknown", platform, 0)
+    scores = curator.score_candidates([same, distinct, foreign, unknown], ctx)
+    assert scores[same.scoring_key] < scores[distinct.scoring_key]
+    assert (
+        scores[foreign.scoring_key] == scores[distinct.scoring_key] == scores[unknown.scoring_key]
+    )
+
+
+def test_author_placeholders_never_link_unrelated_items(shared_id_pool: Database) -> None:
+    curator = PoolCurator(shared_id_pool)
+    examples = [
+        ("reddit", "[deleted]"),
+        ("reddit", "u/[removed]"),
+        ("zhihu", "匿名用户"),
+        ("douyin", "未知作者"),
+        ("youtube", "YouTube"),
+        ("twitter", "None"),
+        ("xiaohongshu", "   "),
+        ("web", "站内编辑"),
+        ("unknown", "账号名"),
+    ]
+    rows = [
+        {"source_platform": site, "author_name": author, "feedback_type": "dislike"}
+        for site, author in examples
+    ]
+    cards = [
+        DiscoveredContent(
+            content_id=str(index), source_platform=site, author_name=author, relevance_score=0.85
+        )
+        for index, (site, author) in enumerate(examples)
+    ]
+    clean = curator.score_candidates(cards, curator.build_context_from_rows([], []))
+    after = curator.score_candidates(cards, curator.build_context_from_rows([], rows))
+    assert after == clean
 
 
 def test_feedback_target_does_not_follow_newer_unrelated_card(shared_id_pool: Database) -> None:
