@@ -173,6 +173,11 @@ can omit already processed history. A remaining oversized batch splits
 in ledger order. Each part keeps its own citation scope and checkpoint.
 A single failed event stays pending. Output limits and throttling stop the pass.
 
+For free awareness with confusions, `compact-v1` uses the same event
+projection for read-only history and current evidence. It strips historical
+event IDs before rendering and preserves interaction dates and retractions.
+Plain awareness and the legacy view retain their previous history encoding.
+
 Jev 完整评估先按候选选择不依赖同行的视图，再由具名
 `build_shared_evaluation_profiles()` 将相同负偏好/风格/场景因子化到共享 `profile`；
 多候选时，每条候选都已选中且完全相同的整字段也可共享一次。

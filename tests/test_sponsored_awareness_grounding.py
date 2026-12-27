@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from types import SimpleNamespace
@@ -70,6 +71,76 @@ async def test_new_evidence_and_read_only_lookback_are_not_mixed_in_recent_event
     assert [row["id"] for row in recent] == [101]
     assert "read_only_lookback" in prompt and "历史音乐浏览" in prompt
     assert "101" not in service.calls[0]["system_instruction"]
+
+
+async def test_compact_awareness_preserves_history_feedback_without_browser_fields() -> None:
+    events = [
+        {
+            "id": 7,
+            "event_type": "feedback",
+            "title": "花园实录",
+            "url": "https://example.invalid/tracking",
+            "inferred_satisfaction": "negative",
+            "metadata": {
+                "feedback_type": "dislike",
+                "feedback_note": "讲解失真",
+                "timestamp": "2026-03-05T15:00:00Z",
+                "browser_state": "debug only",
+                "extra": {"finished": False, "progress": 0},
+            },
+        },
+        {
+            "id": 8,
+            "event_type": "favorite",
+            "title": "水彩速写",
+            "metadata": {"retracted": True},
+        },
+        {"id": 9, "event_type": "view", "url": "https://example.invalid/only-context"},
+        _events()[-1],
+    ]
+    original = copy.deepcopy(events)
+    service = RecordingService()
+    notes, _ = await AwarenessAnalyzer(
+        service, confusions_prompt_view="compact-v1"
+    ).analyze_with_confusions(events=events, preference={}, soul_profile={}, source_event_ids=[101])
+    prompt = service.calls[0]["user_input"]
+    history = prompt.partition("<read_only_lookback>\n")[2].partition("\n</read_only_lookback>")[0]
+    assert len(history.splitlines()) == 3
+    vote, undone, link = json.loads(history)
+    assert all("id" not in item for item in [vote, undone, link])
+    assert vote["inferred_satisfaction"] == "negative"
+    assert vote["metadata"]["feedback_type"] == "dislike"
+    assert vote["metadata"]["feedback_note"] == "讲解失真"
+    assert vote["metadata"]["extra"] == {"finished": False, "progress": 0}
+    assert vote["metadata"]["timestamp"] == "2026-03-05T15:00:00+00:00"
+    assert "browser_state" not in vote["metadata"] and "url" not in vote
+    assert undone["metadata"]["retracted"] and "已撤销" in undone["context"]
+    assert link["url"] == "https://example.invalid/only-context"
+    assert "<current_evidence_ids>\n[101]\n" in prompt
+    assert notes[0].source_event_ids == [101]
+    assert events == original
+
+
+@pytest.mark.parametrize("with_confusions", [False, True])
+async def test_legacy_and_plain_lookback_keep_the_original_rendering(
+    with_confusions: bool,
+) -> None:
+    service = RecordingService()
+    analyzer = AwarenessAnalyzer(
+        service, plain_prompt_view="compact-v1", confusions_prompt_view="legacy"
+    )
+    call = analyzer.analyze_with_confusions if with_confusions else analyzer.analyze
+    await call(events=_events(), preference={}, soul_profile={}, source_event_ids=[101])
+    prompt = service.calls[0]["user_input"]
+    history = prompt.partition("<read_only_lookback>\n")[2].partition("\n</read_only_lookback>")[0]
+    expected = [
+        {
+            "event_type": "view",
+            "context": "历史音乐浏览，仅供上下文",
+            "metadata": {"time_quality": "ingest"},
+        }
+    ]
+    assert history == json.dumps(expected, ensure_ascii=False, sort_keys=True, indent=2)
 
 
 async def test_citation_index_keeps_order_and_only_one_copy_of_each_current_id() -> None:

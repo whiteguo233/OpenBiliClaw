@@ -23,6 +23,7 @@ from openbiliclaw.llm.json_utils import (
 from openbiliclaw.llm.prompts import (
     build_awareness_prompt,
     build_awareness_with_confusions_prompt,
+    render_awareness_lookback,
 )
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
@@ -201,7 +202,13 @@ class AwarenessAnalyzer:
             existing_confusions=existing_confusions,
             input_view=self.confusions_prompt_view,
         )
-        self._add_sponsored_citation_boundary(messages, evidence_ids, lookback, validation_feedback)
+        self._add_sponsored_citation_boundary(
+            messages,
+            evidence_ids,
+            lookback,
+            validation_feedback,
+            input_view=self.confusions_prompt_view,
+        )
         try:
             complete_structured = self.registry.complete_structured_task
             response = await complete_structured(
@@ -246,22 +253,15 @@ class AwarenessAnalyzer:
         evidence_ids: list[int],
         historical: list[dict[str, object]] | None,
         validation_feedback: str = "",
+        *,
+        input_view: str = "legacy",
     ) -> None:
         if historical is None:
             return
-        from openbiliclaw.soul.event_provenance import prepare_cognition_events
-        from openbiliclaw.sources.event_format import render_retraction_marked_events
-
-        # Keep history's dates/content for trends, but never offer its IDs
-        # in the list from which this batch's provenance is selected.
-        lookback = [
-            {key: value for key, value in event.items() if key != "id"}
-            for event in prepare_cognition_events(render_retraction_marked_events(historical))
-        ]
         messages[0]["content"] += _SPONSORED_CITATION_INSTRUCTIONS
         messages[1]["content"] += (
             "\n<read_only_lookback>\n"
-            + json.dumps(lookback, ensure_ascii=False, indent=2, sort_keys=True)
+            + render_awareness_lookback(historical, input_view=input_view)
             + "\n</read_only_lookback>\n<current_evidence_ids>\n"
             + json.dumps(evidence_ids, separators=(",", ":"))
             + "\n</current_evidence_ids>"

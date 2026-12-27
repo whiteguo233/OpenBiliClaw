@@ -111,6 +111,8 @@ MBTI 和现实身份仍需相应自述，不能仅靠观看/收藏补造。免�
 
 公开API与调用约定：`AwarenessAnalyzer.analyze_with_confusions(..., validation_feedback="")` 新增可选参数。`AwarenessGroundingError` 继承原生成错误并提供 `code`，认知周期把白名单错误码送到下一次调用。system说明始终静态，当前id/历史/反馈均进入user消息。
 
+`AwarenessAnalyzer.analyze_with_confusions()` 把历史交给 `render_awareness_lookback`，使用 `confusions_prompt_view`。`analyze()` 与带疑惑觉察的 `legacy` 模式保留原缩进，回看仍限免费路线。
+
 
 > `SoulEngine` 接受 runtime-owned gate，内部服务与主服务共享同一对象；`SocraticDialogue` 优先复用 Soul 服务。Prompt、token 与成本语义未变。
 
@@ -246,6 +248,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | CognitionCycle 游标增量取数 | ✅ | 觉察/洞察改**内容游标 + 大批量**取数，取代旧固定窗口（觉察曾 `query_events(limit=50)`、洞察曾全量读觉察）。觉察按 `last_awareness_event_id`（写进 `cognition_cycle_state.json`）只读 `id > 水位` 的事件，无新事件即跳过不调 LLM；单批容量 `_AWARENESS_EVENT_BATCH_SIZE=300`（面向 256k+ 长上下文，记录较长时输入可超过 100k token），有效行为超过上限才分批；每批成功后**逐批推进水位**（中途失败不丢已处理批），首批从最近 10 条中选已处理的有效行为作趋势上下文；积压超 `_AWARENESS_BACKLOG_CAP=900` 时水位跳到最新窗口并记 WARNING（不静默丢）。洞察按 `last_insight_awareness_index`（觉察 append-only 的位置游标）只读新觉察、单批 `_INSIGHT_NOTE_BATCH_SIZE=150`（cap 450），并把当前活跃假设作 `existing_hypotheses` 上下文透传（`build_insight_prompt` 新增形参，system 仍静态、缓存不破）。批量 LLM 调用用更大的 `_COGNITION_MAX_TOKENS=32768`，两个 analyzer 的 `analyze()` 新增 `max_tokens` 形参。issue #169 起，`_AWARENESS_EVENT_BATCH_SIZE` / `_INSIGHT_NOTE_BATCH_SIZE` / `_COGNITION_MAX_TOKENS` 三处常量可通过 `[soul] awareness_event_batch_size` / `insight_note_batch_size` / `cognition_max_tokens` 配置覆盖（默认值仍为 300 / 150 / 32768），适配 80-100K 上下文的本地模型（如 qwen3.8-27B） |
 | 觉察的行为依据 | ✅ | `CognitionCycle` 提前触发先读 30 条，满窗夹有无关事件且暂不满足条件时再查到 900 条。使用 `eligible_for_profile_history`，排除界面操作、画像判断结果和未指定内容的抖音搜索按钮。直接点踩和带正文的评论、弹幕可提前触发，原有去抖和次数限制继续生效。 |
 | 觉察输入超限 | ✅ | 免费模型明确报告输入过大时，先略过首批只读历史，仍超限时仅对当前批按编号对半拆分。两半分别提取、引用、落盘。单条失败留待下轮。 |
+| 觉察的历史回看 | ✅ | 免费路线的带疑惑觉察按当前视图渲染只读历史。紧凑模式沿用新行为的字段过滤。历史事件编号不会进入可引用范围。 |
 | SoulEngine.generate_awareness_note() | ✅ | 有事件时生成并持久化 `awareness.json`，空事件窗口跳过模型。 |
 | SoulEngine.generate_insight() | ✅ | 只用含有效文字观察的笔记生成并持久化 `insight.json`，无可用观察时跳过模型。 |
 | SoulEngine.update_from_feedback() | ✅ | compatibility facade 仍按 feedback event → 假设对象 → rebuild marker 的历史顺序工作；三段分别提取为 `apply_feedback_object()`（confirm→validated+置信度≥0.75，reject→未验证+≤0.35）、`mark_feedback_rebuild()` 与只读 `feedback_result()`。对话结算公开 admission façade `submit_hypothesis_settlement()` / `submit_confusion_answer_settlement()` / `submit_confusion_settlement()` 只构造 immutable payload 并等待唯一 queue worker；仅实际 worker Task 可调用 `_apply_*`。内部层先校验受理时冻结的 `AnchorAdmissionSnapshot`，再读取/创建 immutable ref winner。旧 `settle_*` direct executor、执行期 current-anchor 补抓、claim/lease/segment CAS 与恢复 scanner 均已删除；`applied=1` 才发布对象与全端投影。卡片四动作、legacy、锚建立/释放/恢复、普通 chat settles、探针与疑惑归属重放均已接入同一队列。 |

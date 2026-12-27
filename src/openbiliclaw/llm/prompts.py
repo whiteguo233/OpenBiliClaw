@@ -1087,6 +1087,21 @@ _AWARENESS_WITH_CONFUSIONS_SYSTEM_PROMPT = """
 """.strip()
 
 
+def render_awareness_lookback(
+    historical: list[dict[str, object]], *, input_view: str = "legacy"
+) -> str:
+    """Render trend context without making past event IDs available for citation."""
+    from openbiliclaw.sources.event_format import render_retraction_marked_events
+
+    lookback = [
+        {key: value for key, value in event.items() if key != "id"}
+        for event in prepare_cognition_events(render_retraction_marked_events(historical))
+    ]
+    if normalize_cognition_input_view(input_view) == "compact-v1":
+        return _compact_task_rows(build_cognition_event_view_v1(lookback).events)
+    return json.dumps(lookback, ensure_ascii=False, indent=2, sort_keys=True)
+
+
 def build_awareness_with_confusions_prompt(
     *,
     events: list[dict[str, object]],

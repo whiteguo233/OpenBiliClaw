@@ -197,6 +197,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 候选向量输入回放 | 已实现 | `--content-embeddings` 在三种初始缓存上跟踪两次预热与只读选卡。以虚构线索校验每张卡的向量，不连接模型。 |
 | 检索词格式占位 | 已实现 | 搜索、独立取词和合并取词共用同一检查，分配名额前跳过仅含省略号的词条。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
+| 只读历史的输入格式 | ✅ | `render_awareness_lookback` 先应用行为时间与撤销规则，去掉历史事件编号。`compact-v1` 按本轮事件的同一视图逐行渲染。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
 | v0.3.182+ 对话结算在线内所有权 | ✅ | API runtime 的 `SocraticDialogue(mode=queued)` 在唯一 `DialogueSettlementQueue` worker 内 await 回复后的完整 `learn_from_dialogue`，普通 chat settles 与锚 relation 在同一 worker 直接 apply；不 detached、不进 task registry，也不为整项套 300 秒队列 timeout，provider 自身有限 timeout 与 total gate 不变。探针对话的 sentiment classifier 也只在 `probe.reply.apply` job 内调用一次；弱正向只把 typed `ExplorationIntent` 交回 dispatcher，真实 exploration 写入在 permit 外沿用既有路径。CLI/OpenClaw 两处 `legacy_direct` 继续既有 detached learning，不进入此所有权域。 |
@@ -849,6 +850,8 @@ messages = build_awareness_with_confusions_prompt(
 Insight，plain Awareness 则固定传 `legacy`；replay 显式传入两臂，不读取生产默认值。
 
 `build_awareness_with_confusions_prompt(input_view="compact-v1", ...)` 的画像和偏好使用 `_compact_task_json`，近期觉察、活跃洞察、已有疑惑、本批事件使用 `_compact_task_rows` 分行。各段仍为标准 JSON。`scripts/benchmark_token_inputs.py --awareness` 比对系统指令、六段数据和当前事件引用。见[三种批量的输入回放](../testing/2026-12-27-token-quality.md#带疑惑的觉察输入)。此前的真实服务测试覆盖视图选择，本次排版仅做离线验证。
+
+`render_awareness_lookback(historical, *, input_view="legacy")` 仅返回只读历史的 JSON 数组。紧凑视图使用 `build_cognition_event_view_v1` 和 `_compact_task_rows`，保留可读反馈、时间与撤销标记。`current_evidence_ids` 由调用者单独投影。
 
 Phase 3 在 builder 之外收紧**请求集合**，不新增模型专用格式：Preference 自动预算回退从
 每个剩余 offset 对实际独立 chunk prompt 做精确最大前缀搜索，避免把只存在于完整请求的旧
