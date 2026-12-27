@@ -188,6 +188,7 @@ HTTPS URL。
 | 批量文案错位与重复防护 | 已实现 | 多条结果要有可匹配的编号。位置匹配仅用于单条请求与单条回答。重复文案对应的条目均留待修复，其他合格条目照常写入。 |
 | v0.3.x 负反馈表达避让 | ✅ | `_recommendation_profile_summary()` 会把 `preferences.disliked_topics` 带入推荐画像摘要；单条和批量推荐表达 prompt 都要求避开这些主题 / 话术模式，候选明显命中时只能保守说明差异化理由，不得热情背书或把避雷项包装成用户偏好 |
 | 排除后补位 | ✅ | 经典推荐首页、追加与换一批的候选被本次排除项或避雷项挡住时，在原读事务内先排除再取每类前三。没有替代项才沿用短语全命中时的兜底。 |
+| 日期与补写 | ✅ | B 站严格日期范围内的可用卡优先获得文案。超出范围或没有日期的卡片暂缓，软偏好与其他站点沿用既有策略。 |
 | v0.3.x 推荐出口避雷兜底 | ✅ | `serve()` 从 discovery pool 读出候选后，会按当前 `profile.preferences.disliked_topics` 再做一次过滤：`topic_key/topic_group/pool_topic_label` 精确命中始终硬丢弃，标题、标签、简介、作者名和短正文包含 dislike term 时用于覆盖异步清池尚未完成或清池失败的窗口。若自然语言子串过滤把整个 serve 窗口杀空，则只对该窗口降级为精确 topic 硬禁用并记录 WARNING，避免“视频/内容”等泛化画像项让推荐永久为空；只要模糊过滤仍留下任一候选，原硬过滤行为完全不变。**2026-11-04 起加粒度闸**：子串匹配只对「短语级」避雷词生效（≥4 字符或带「的/类/内容/教程/标题…」等限定词），2–3 字的裸类别词（科普 / 崩坏 / 综艺）只按结构化 topic 字段精确匹配——此前一条标题就叫《科普》的视频被点踩一次，就删掉了 198 条缓存行，其中包括同一画像仍标为兴趣的天文科普。 |
 | v0.3.x dislike 即时输出一致性 | ✅ | 单卡 dislike 继续同步标记 processed；已确认主题写入后，历史推荐、1 秒 API snapshot、reshuffle/append、OpenClaw fallback/新生成结果和主动通知都会在最终边界读取最新 effective dislikes。snapshot 命中同时要求 dislike digest 一致；多卡模糊全灭沿用 exact-safe 恢复，单条 push 禁止恢复。普通 dislike 不阻断 discovery 搜索，异步语义清池只优化库存。 |
 | v0.3.x 画像输入上限放宽 | ✅ | `_recommendation_profile_summary()` 兴趣 tag 上限 10 → 30 → 64 → 256 且按 weight 降序排序后截断；`disliked_topics` 5 → 16 → 64 → 128（与存储上限对齐，避雷项不再截断）；`_select_relevant_interests()` 的 embedding 候选池按 weight 排序取前 256（与画像兴趣上限对齐，让头部之外的小众兴趣在语义最匹配时也能被选中；`top_k=5` 不变，故注入 prompt 的数量不变；fallback「top-K by weight」语义与实现一致） |
@@ -390,6 +391,7 @@ zhihu_only = await engine.reshuffle_recommendations(
 - 快路径现在不会现场调用 LLM，也不会再给整批卡片写同一个 fallback topic；只消费 pool 里已经预生成好的 `expression/topic_label`
 - 真实引擎路径不再由 API 单独预查库存；`PoolServeSnapshot` 在同一读事务内判断空池并返回 `items=[]`，随后按 30 秒 debounce 触发后台补货。没有 `*_with_result()` 的兼容 adapter 仍使用旧 API 前置短路
 - `serve()` 参数不变。支持 `backfill` 的存储适配器收到 `PoolServeBackfill(target, excluded_bvids, disliked_topics)`，按本页所需条数判断缺口。补位时只选尚未出现在窗口中的安全候选，与原候选一起排序。最终仍按最新画像复核。旧签名适配器继续使用原窗口。
+- `drain_pending_expression_copy()` 签名不变。给定写作预算时，按日期筛选后的实际待写项占用名额。取消限制即可重新选出此前跳过的卡片。
 - 若引擎内部发现可用池为 0，或候选被持久化已看账本过滤到 0，会直接返回空数组，跳过 curator scoring、MMR embedding 和推荐历史写入
 - 候选读取必须满足统一 admission 分数门：`content_cache.relevance_score >= [discovery].admission_min_score`。API 读取历史推荐时也会过滤 `recommendations.confidence` 低于同一阈值的旧行
 - 如果某条候选暂时还没预生成好推荐文案，这两个字段会保持为空，交给前端直接隐藏

@@ -9031,9 +9031,9 @@ class Database:
         )
         temporal_now = datetime.now(UTC)
         rows = [
-            dict(row)
-            for row in cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
+            item
+            for item in map(dict, cursor)
+            if self._pool_time_is_eligible(item, now=temporal_now)
         ]
         rows = self._exclude_viewed_rows(
             rows,
@@ -9723,9 +9723,10 @@ class Database:
 
     def _filter_available_pool_candidate_rows(
         self,
-        rows: Sequence[Mapping[str, Any]],
+        rows: Iterable[Mapping[str, Any]],
         *,
         viewed_content_keys: set[str],
+        limit: int | None = None,
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Apply the Python half of the canonical availability gate.
@@ -9735,15 +9736,15 @@ class Database:
         cannot disagree about rows sitting on a temporal boundary.
         """
 
+        if limit is not None and limit <= 0:
+            return []
         filtered: list[dict[str, Any]] = []
         effective_now = now or datetime.now(UTC)
         for row in rows:
             row_dict = dict(row)
             if not str(row_dict.get("bvid", "")).strip():
                 continue
-            if not Database._temporal_eligibility_for_row(row_dict, now=effective_now):
-                continue
-            if not self._publication_date_row_is_eligible(row_dict, now=effective_now):
+            if not self._pool_time_is_eligible(row_dict, now=effective_now):
                 continue
             if Database._is_viewed_row(row_dict, viewed_content_keys):
                 continue
@@ -9754,7 +9755,15 @@ class Database:
             ):
                 continue
             filtered.append(row_dict)
+            if limit is not None and len(filtered) >= limit:
+                break
         return filtered
+
+    def _pool_time_is_eligible(self, row: Mapping[str, Any], *, now: datetime) -> bool:
+        """Check both clocks for serving or preparing copy, never for retiring rows."""
+        return self._temporal_eligibility_for_row(
+            row, now=now
+        ) and self._publication_date_row_is_eligible(row, now=now)
 
     @staticmethod
     def _temporal_eligibility_for_row(
@@ -10098,8 +10107,7 @@ class Database:
         raw_count = sum(
             1
             for row in raw_cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-            and self._publication_date_row_is_eligible(dict(row))
+            if self._pool_time_is_eligible(dict(row), now=temporal_now)
         )
         pending_cursor = self.conn.execute(
             f"""
@@ -10146,9 +10154,7 @@ class Database:
         pending_count = 0
         for row in pending_cursor.fetchall():
             item = dict(row)
-            if not self._temporal_eligibility_for_row(item, now=temporal_now):
-                continue
-            if not self._publication_date_row_is_eligible(item):
+            if not self._pool_time_is_eligible(item, now=temporal_now):
                 continue
             if self._is_viewed_row(item, viewed_content_keys):
                 continue
@@ -10212,7 +10218,7 @@ class Database:
         limit: int | None = None,
         _viewed_content_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Load admitted, classified rows whose recommendation copy is incomplete."""
+        """Load classified rows that can enter the pool after copy generation."""
 
         admission_sql, admission_params = self._pool_admission_sql()
         guard_sql = _xhs_self_author_guard_sql()
@@ -10260,26 +10266,10 @@ class Database:
             if _viewed_content_keys is None
             else _viewed_content_keys
         )
-        rows: list[dict[str, Any]] = []
-        temporal_now = datetime.now(UTC)
-        for row in cursor.fetchall():
-            item = dict(row)
-            if not str(item.get("bvid", "")).strip():
-                continue
-            if not self._temporal_eligibility_for_row(item, now=temporal_now):
-                continue
-            if self._is_viewed_row(item, viewed_content_keys):
-                continue
-            if not _is_linkable_pool_source(
-                item.get("source"),
-                item.get("source_platform"),
-                item.get("content_url"),
-            ):
-                continue
-            rows.append(item)
-            if max_rows is not None and len(rows) >= max_rows:
-                break
-        return rows
+        with closing(cursor):
+            return self._filter_available_pool_candidate_rows(
+                cursor, viewed_content_keys=viewed_content_keys, limit=max_rows
+            )
 
     @staticmethod
     def _select_admitted_pending_available_rows(
@@ -12761,11 +12751,19 @@ class Database:
                             (now_text, *guard_params),
                         ).fetchall()
                     ]
-                    selected = self._exclude_viewed_rows(
-                        rows,
-                        self._recent_viewed_content_keys_on(connection),
-                        limit=max_rows,
-                    )[:max_rows]
+                    # Apply both checks before taking slots or advancing
+                    # review leases. A date change can make a hold usable
+                    # again without waiting for an unearned backoff.
+                    viewed = self._recent_viewed_content_keys_on(connection)
+                    selected = []
+                    for row in rows:
+                        if self._is_viewed_row(row, viewed):
+                            continue
+                        if not self._publication_date_row_is_eligible(row, now=effective_now):
+                            continue
+                        selected.append(row)
+                        if len(selected) >= max_rows:
+                            break
                     leases: list[tuple[str, str]] = []
                     for row in selected:
                         if str(row.get("pool_status") or "fresh") != "temporal_review_hold":
@@ -23252,9 +23250,7 @@ class Database:
                 continue
             if not (math.isfinite(relevance) and 0.0 <= relevance <= 1.0):
                 continue
-            if not self._temporal_eligibility_for_row(row, now=now):
-                continue
-            if not self._publication_date_row_is_eligible(row, now=now):
+            if not self._pool_time_is_eligible(row, now=now):
                 continue
             if not _is_linkable_pool_source(
                 row["source"], row["source_platform"], row["content_url"]
@@ -23698,9 +23694,9 @@ class Database:
             )
         temporal_now = datetime.now(UTC)
         rows = [
-            dict(row)
-            for row in cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
+            item
+            for item in map(dict, cursor)
+            if self._pool_time_is_eligible(item, now=temporal_now)
         ]
         return self._filter_delight_dislikes(rows)[:max_rows]
 

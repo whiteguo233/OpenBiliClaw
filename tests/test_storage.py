@@ -563,6 +563,39 @@ class TestDatabase:
             "temporal_review_retry_at": "",
         }
 
+    def test_strict_date_skips_old_recovery_work_without_leasing_it(self, tmp_path: Path) -> None:
+        from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
+
+        db = Database(tmp_path / "date-lease.db")
+        db.initialize()
+        try:
+            db.cache_content(
+                "BVhold",
+                title="待复审",
+                source="search",
+                published_at="2024-08-12T08:00:00Z",
+                **_v2_temporal(
+                    temporal_next_review_at="2000-01-01T00:00:00Z",
+                    temporal_evaluated_at="1999-01-01T00:00:00Z",
+                ),
+            )
+            db.cache_content("BVmissing", title="无日期", source="search")
+            db.cache_content(
+                "BVrecent", title="合适的日期", source="search", published_at="2026-08-12T08:00:00Z"
+            )
+            db.set_publication_date_preference(
+                PublicationDatePreference(preset="last_7_days", weight=1.0)
+            )
+            clock = datetime.fromisoformat("2026-08-13T00:00:00+00:00")
+            rows = db.get_pool_candidates_needing_evaluation(limit=1, now=clock)
+            assert [row["bvid"] for row in rows] == ["BVrecent"]
+            db.set_publication_date_preference(None)
+            rows = db.get_pool_candidates_needing_evaluation(limit=3, now=clock)
+            assert rows[0]["bvid"] == "BVhold"
+            assert {row["bvid"] for row in rows} == {"BVhold", "BVmissing", "BVrecent"}
+        finally:
+            db.close()
+
     def test_review_hold_claim_uses_backoff_and_does_not_starve_next_row(
         self,
         tmp_path: Path,
@@ -7187,10 +7220,10 @@ def test_serve_snapshot_reuses_sql_but_rechecks_filters_and_topic_windows(tmp_pa
         conn.set_trace_callback(queries.append)
         return conn
 
-    def counted_filter(database, rows, *, viewed_content_keys, now=None):
+    def counted_filter(database, rows, **kwargs):
         nonlocal filter_calls
         filter_calls += 1
-        return original_filter(database, rows, viewed_content_keys=viewed_content_keys, now=now)
+        return original_filter(database, rows, **kwargs)
 
     def available_queries() -> int:
         return sum(
@@ -7208,7 +7241,7 @@ def test_serve_snapshot_reuses_sql_but_rechecks_filters_and_topic_windows(tmp_pa
             assert first.readiness["copy_ready"] == 4
             assert len(first.candidate_rows) == 3
             assert available_queries() == 1
-            assert filter_calls == 4, "time/seen/linkability checks still run for each caller"
+            assert filter_calls == 5, "all four reads and pending copy must check visibility"
             # A returned row cannot mutate a later request's cached SQL inputs.
             first.candidate_rows[0]["title"] = "modified by caller"
             db.mark_pool_items_shown(["BVQUERY0", "BVQUERY1"])
@@ -7217,7 +7250,7 @@ def test_serve_snapshot_reuses_sql_but_rechecks_filters_and_topic_windows(tmp_pa
             assert second.readiness["available"] == 2
             assert all(row["title"] == "query reuse" for row in second.candidate_rows)
             assert available_queries() == 1, "new transaction must read committed changes"
-            assert filter_calls == 8
+            assert filter_calls == 10
     finally:
         db.close()
 

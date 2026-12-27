@@ -462,7 +462,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
 │  Item key → strategy and expiry checks → top up a thin home feed only         │
-│  Classic feed · refill short pages in the same read before topic limits       │
+│  Classic feed · check dates before scoring and copy → backfill by topic       │
 │  Active interests → search, related seeds, exploration, rank and copy         │
 │  Platform and merged queries · prefer alternatives before dedup and caps      │
 │  Scoring and live copy · check dislikes before matching interests per card    │
