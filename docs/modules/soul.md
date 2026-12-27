@@ -166,7 +166,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 
 ## 已实现功能
 
-`soul/interest_matching.py` 让内容评分和实时文案共用原文匹配、相同方向去重和相似度校正。模块只读入标签与向量，不请求模型，不读取存储。
+`soul/interest_matching.py` 让内容评分和实时文案共用原文匹配、相同方向去重和相似度校正。可单独限制通过语义联想补齐的总数。模块只读入标签与向量，不请求模型，不读取存储。
 
 免费方案归并可靠性（2026-11-05）：单请求最多8簇，保留全部候选和顺序；接受模型将多个保留项写成 `keep.members` 的等价格式，但每个引用仍必须存在且全簇恰好覆盖一次。未知成员、重复引用、缺失项和违反已确认不合并关系的merge仍整簇拒绝，保留原数据等待重试。
 
@@ -1050,6 +1050,8 @@ system prompt 的核心约束是：
 `profile_views.content_interest_candidates(profile, *, skip_visible=False)` 从前 256 个有效标签中排除空名和同名项。按权重从高到低保留原始分类与权重。评分传 `skip_visible=True` 时还会跳过摘要中的前 48 个名称。每项都是有 `name`、`category` 和 `weight` 的 `ContentInterest`。
 
 `interest_matching.unit_embedding()` 把向量归一化。`prepare_interest_labels()` 按不同方向计算各标签的背景相似度。`interest_mentions()` 查找短语，`rank_related_interests()` 对一个候选优先取原文直接提及，再按相似度超出背景的幅度和少量权重选取。输入缺失时是否降级及是否缓存由调用方控制。
+
+`rank_related_interests(..., top_k, evidence, fill_to=None)` 默认在 `top_k` 内填充。实时文案传 `fill_to=3`，只有直接提及不足三项时才按语义补到三项。`top_k` 仍限制全部结果的条数。发现评分沿用默认值。
 
 `profile_views.compact_content_prompt_profile_summary(summary, *, preserve_interest_order=False)` 默认先按权重选前 48 个兴趣。实时文案已经完成逐条匹配时，传 `True` 直接取输入的前 48 个兴趣，保留每个原始权重。两种方式均复制列表，兴趣域和其他字段仍用原规则。
 

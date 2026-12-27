@@ -90,6 +90,10 @@ _DEFAULT_EXPRESSION_BATCH_SIZE = 30
 # Preserve the five live-copy slots. The 2026-12-28 pool replay includes
 # a card mentioning five distinct tags. Recheck with new models or providers.
 _LIVE_COPY_INTEREST_CAP = 5
+# The 2026-12-28 two-model calibration retained 28/29 implicit hits and
+# cut unrelated control hints from 35 to 23 at three slots. Recheck both
+# measures when changing models. Direct mentions still get all five slots.
+_LIVE_COPY_FILL_TO = 3
 _DEFAULT_EXPRESSION_BATCH_CONCURRENCY = 2
 
 # Keep the semantic penalty in the same units as relevance. In the 64-window
@@ -1612,6 +1616,7 @@ class RecommendationEngine:
                 labels,
                 top_k=top_k,
                 evidence=(item.title, item.description, item.body_text),
+                fill_to=_LIVE_COPY_FILL_TO,
             )
             results.append([by_name[name] for name in ranked])
         return results

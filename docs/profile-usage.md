@@ -53,6 +53,9 @@ within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid
 repeating the first 48 names in its compact view. Live copy considers the
 full window. Both use `soul.interest_matching`. Only the current copy batch
 shares successful vectors. A missed lookup can be tried again on the next batch.
+Live copy retains up to five explicit interests per card. When fewer than
+three are explicit, semantic evidence can fill the list to three. Discovery
+keeps the original recall limit.
 
 When single-card or shared batch copy supplies a list ranked for that content,
 `compact_content_prompt_profile_summary(..., preserve_interest_order=True)`

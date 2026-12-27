@@ -103,8 +103,9 @@ def rank_related_interests(
     *,
     top_k: int,
     evidence: tuple[str, ...],
+    fill_to: int | None = None,
 ) -> list[str]:
-    """Prefer visible interest mentions, then select distinctive semantic matches."""
+    """Keep up to top_k direct mentions and fill remaining slots up to fill_to."""
     mentions = interest_mentions([label.name for label in labels], evidence)
     scored: list[tuple[str, bool, float]] = []
     for label in labels:
@@ -125,5 +126,7 @@ def rank_related_interests(
     # window. Reserve room for it before filling with semantic matches.
     scored.sort(key=lambda item: (not item[1], -item[2]))
     limit = max(0, int(top_k))
+    if fill_to is not None:
+        limit = min(limit, max(len(mentions), fill_to))
     # Reuse the spelling from the profile. These hints only carry names.
     return [name for name, _, _ in scored[:limit]]

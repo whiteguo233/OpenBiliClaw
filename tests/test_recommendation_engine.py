@@ -7315,6 +7315,40 @@ async def test_live_copy_keeps_healthy_evidence_after_a_failed_interest_lookup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mentioned", [0, 1, 4, 5, 6])
+async def test_live_copy_limits_indirect_hints_without_cutting_explicit_interests(
+    mentioned: int,
+) -> None:
+    names = ["观鸟", "摄影", "登山", "攀岩", "露营", "滑雪"]
+
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            if text in names:
+                return [0.8, *(0.6 if name == text else 0.0 for name in names)]
+            return [1.0, *([0.0] * len(names))]
+
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name=name, category="户外", weight=0.1 * (i + 1))
+        for i, name in enumerate(names)
+    ]
+    item = DiscoveredContent(
+        bvid="BVoutdoor", title="周末去山里", description="、".join(names[:mentioned])
+    )
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm, database=_LegacyCompatDB([]), embedding_service=Embedding()
+    )
+    await engine.generate_expression(item, profile)
+
+    prompt = str(llm.calls[0]["user_input"])
+    block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+    hints = [entry["name"] for entry in json.loads(block)["interests"]]
+    expected = list(reversed(names[:mentioned])) + list(reversed(names[mentioned:]))
+    assert hints == expected[: min(5, max(3, mentioned))]
+
+
+@pytest.mark.asyncio
 async def test_live_batch_looks_up_each_interest_once_and_tries_again_next_batch() -> None:
     calls: list[str] = []
     available = False
