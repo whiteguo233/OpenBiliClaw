@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -1047,6 +1048,31 @@ async def test_related_interests_returns_empty_when_embedding_fails() -> None:
     )
 
     assert await engine._related_interests_for_content(content, profile) == []
+
+
+@pytest.mark.asyncio
+async def test_single_tail_interest_keeps_the_inclusive_cosine_floor() -> None:
+    profile = _profile_with_tail_interest()
+    match = DiscoveredContent(bvid="BVboundary", title="按比例还原旧站台")
+    below = DiscoveredContent(bvid="BVbelow", title="郊区沿线散步")
+    # Norm 20 gives a cosine of exactly 9/20 with the first axis.
+    embeddings = _CountingEmbeddingService(
+        {
+            "稀有铁路模型": [9.0, 0.1, math.sqrt(318.99)],
+            match.title: [1.0, 0.0, 0.0],
+            below.title: [1.0, 0.0, -0.001],
+        }
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch([match, below], profile)
+
+    hit, miss = _batch_prompt_items(llm.user_inputs[0])
+    assert hit.get("related_interests") == ["稀有铁路模型"]
+    assert "related_interests" not in miss
 
 
 @pytest.mark.asyncio

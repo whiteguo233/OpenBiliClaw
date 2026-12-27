@@ -199,8 +199,9 @@ _EMBEDDING_PREFILTER_REASON = "embedding 预过滤: 与所有兴趣相似度极�
 _NEGATIVE_EXAMPLES_UNSET = object()
 _EVAL_RECALL_POOL_CAP = 256
 _EVAL_RECALL_MIN_SIMILARITY = 0.45
-# On the 2026-12-28 recall replay a 0.05 weight bonus retained the same
-# implicit matches as zero and improved sibling ranking. Recheck per model.
+# On the 2026-12-28 calibration split, applying the gate before top-k,
+# 0.05 vs zero gave 4 vs 3 implicit hits out of 24 and tied on sibling
+# hits (55/107). Recheck when changing embedding providers or models.
 _EVAL_RECALL_WEIGHT_BONUS = 0.05
 _BATCH_DESCRIPTION_LIMIT = 400
 compact_evaluation_profile_summary = compact_content_prompt_profile_summary
@@ -276,14 +277,19 @@ def _recall_labels(
     # one direction must not give that direction extra weight.
     center = tuple(sum(column) / len(counts) for column in zip(*counts, strict=True))
     # A label's cosine with itself is always 1. Replace that single vote
-    # with the existing recall floor. A lone interest keeps its old gate.
+    # with the existing recall floor. For a lone direction use that floor
+    # exactly: even a unit vector can have a self-dot slightly above 1.
     self_bias = (1.0 - _EVAL_RECALL_MIN_SIMILARITY) / len(counts)
     return [
         _RecallLabel(
             name=str(interest["name"]),
             weight=_coerce_recall_weight(interest.get("weight")),
             unit=unit,
-            background=sum(map(operator.mul, unit, center)) - self_bias,
+            background=(
+                _EVAL_RECALL_MIN_SIMILARITY
+                if len(counts) == 1
+                else sum(map(operator.mul, unit, center)) - self_bias
+            ),
             ambiguous=counts[unit] > 1,
         )
         for interest, unit in zip(interests, units, strict=True)
@@ -3552,7 +3558,7 @@ class ContentDiscoveryEngine:
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
             "recall_pool_cap": _EVAL_RECALL_POOL_CAP,
             "recall_min_similarity": _EVAL_RECALL_MIN_SIMILARITY,
-            "recall_policy": "centered-v3",
+            "recall_policy": "centered-v4",
             "recall_weight_bonus": _EVAL_RECALL_WEIGHT_BONUS,
         }
         for attribute in (
