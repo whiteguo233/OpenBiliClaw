@@ -1120,6 +1120,23 @@ _RECOMMENDATION_ITEM_KEY_SQL = """
     )
 """
 
+# Only expose the existing public card fields, not internal feed ordering.
+_RECOMMENDATION_DETAIL_SQL = f"""
+    SELECT
+        r.id, r.bvid, r.item_key, r.expression, r.topic, r.confidence, r.presented,
+        r.feedback, r.feedback_type, r.feedback_note, r.created_at, r.presented_at, r.feedback_at,
+        r.topic AS topic_label,
+        c.title AS title,
+        c.up_name AS up_name,
+        COALESCE(c.content_id, r.bvid) AS content_id,
+        COALESCE(c.content_url, '') AS content_url,
+        COALESCE(c.source_platform, '') AS source_platform,
+        COALESCE(c.source_id, '') AS source_id,
+        COALESCE(c.source_name, '') AS source_name
+    FROM recommendations AS r
+    LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+"""
+
 # Keep individual card actions in history, but learn only once per content
 # identity. For second-resolution ties use the last action projected onto
 # the cache under the writer lock. A user can revisit an older card last.
@@ -1373,6 +1390,7 @@ CREATE TABLE IF NOT EXISTS recommendations (
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     presented_at TIMESTAMP,
     feedback_at TIMESTAMP,
+    serve_batch_start_id INTEGER,    -- First ranked row, NULL on the first row or legacy writes
     FOREIGN KEY (bvid) REFERENCES content_cache(bvid)
 );
 
@@ -12813,6 +12831,9 @@ class Database:
         temporal metadata under the same ``BEGIN IMMEDIATE`` that inserts
         history and marks rows shown, closing the snapshot-to-commit race in
         which an item could expire or be consumed by another process.
+
+        Link later rows to the first committed ID. Only the actionable
+        feed needs this order. History and feedback keep insertion order.
         """
 
         if not items:
@@ -12840,6 +12861,10 @@ class Database:
                     temporally_stale_bvids: list[str] = []
                     skipped_bvids: list[str] = []
                     processed_bvids: set[str] = set()
+                    # One SQLite timestamp keeps the batch together across
+                    # a second boundary. The first accepted ID separates
+                    # different batches committed during the same second.
+                    batch_time = cursor.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
                     for item in items:
                         bvid = str(item.get("bvid", "")).strip()
                         if not bvid or bvid in processed_bvids:
@@ -12899,7 +12924,8 @@ class Database:
                         cursor.execute(
                             """
                             INSERT INTO recommendations
-                                (bvid, item_key, expression, topic, confidence, presented)
+                                (bvid, item_key, expression, topic, confidence, presented,
+                                 created_at, serve_batch_start_id)
                             VALUES (
                                 ?,
                                 COALESCE(
@@ -12907,7 +12933,7 @@ class Database:
                                     (SELECT item_key FROM content_cache WHERE bvid = ?),
                                     ?
                                 ),
-                                ?, ?, ?, ?
+                                ?, ?, ?, ?, ?, ?
                             )
                             """,
                             (
@@ -12919,6 +12945,8 @@ class Database:
                                 str(item.get("topic", "")),
                                 float(item.get("confidence", 0.0) or 0.0),
                                 int(item.get("presented", 0) or 0),
+                                batch_time,
+                                ids[0] if ids else None,
                             ),
                         )
                         ids.append(cursor.lastrowid or 0)
@@ -13114,7 +13142,8 @@ class Database:
 
         When *exclude_processed* is True, rows that have already been
         acted upon (liked / disliked / dismissed / commented) are
-        omitted so the API only returns actionable items.
+        omitted. Show newest batches first while preserving the order
+        within each ranked serve. Unmarked history stays newest-first.
 
         ``franchise_key`` (v0.3.18) is exposed so /api/recommendations
         can apply a final per-IP cap before returning to the client —
@@ -13127,6 +13156,13 @@ class Database:
         )
         processed_clause = (
             "AND (r.feedback_type IS NULL OR r.feedback_type = '')" if exclude_processed else ""
+        )
+        # The batch anchor remains valid when its first row is filtered out.
+        # Do not infer batches from timestamps: unrelated writes can tie.
+        order_by = (
+            "r.created_at DESC, COALESCE(r.serve_batch_start_id, r.id) DESC, r.id ASC"
+            if exclude_processed
+            else "r.created_at DESC, r.id DESC"
         )
         # Actionable rows can age out after their recommendation history row
         # was created. Fetch the complete actionable set so temporal filtering
@@ -13202,7 +13238,7 @@ class Database:
             )
             AND {admission_sql}
             {processed_clause}
-            ORDER BY r.created_at DESC, r.id DESC
+            ORDER BY {order_by}
             {limit_clause}
             """,
             query_params,
@@ -13362,18 +13398,7 @@ class Database:
         self._ensure_fresh_read()
         cursor = self.conn.execute(
             f"""
-            SELECT
-                r.*,
-                r.topic AS topic_label,
-                c.title AS title,
-                c.up_name AS up_name,
-                COALESCE(c.content_id, r.bvid) AS content_id,
-                COALESCE(c.content_url, '') AS content_url,
-                COALESCE(c.source_platform, '') AS source_platform,
-                COALESCE(c.source_id, '') AS source_id,
-                COALESCE(c.source_name, '') AS source_name
-            FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+            {_RECOMMENDATION_DETAIL_SQL}
             WHERE r.id = ?
             """,
             (recommendation_id,),
@@ -13413,18 +13438,7 @@ class Database:
         self._ensure_fresh_read()
         cursor = self.conn.execute(
             f"""
-            SELECT
-                r.*,
-                r.topic AS topic_label,
-                c.title AS title,
-                c.up_name AS up_name,
-                COALESCE(c.content_id, r.bvid) AS content_id,
-                COALESCE(c.content_url, '') AS content_url,
-                COALESCE(c.source_platform, '') AS source_platform,
-                COALESCE(c.source_id, '') AS source_id,
-                COALESCE(c.source_name, '') AS source_name
-            FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+            {_RECOMMENDATION_DETAIL_SQL}
             WHERE {predicate}
             ORDER BY r.created_at DESC, r.id DESC
             LIMIT 1
@@ -14678,7 +14692,7 @@ class Database:
         )
 
     def _ensure_recommendation_feedback_columns(self) -> None:
-        """Backfill recommendation feedback columns for existing databases."""
+        """Ensure feedback and actionable-feed columns on existing databases."""
         existing_columns = {
             str(row["name"])
             for row in self.conn.execute("PRAGMA table_info(recommendations)").fetchall()
@@ -14687,6 +14701,7 @@ class Database:
             "feedback_type": "TEXT",
             "feedback_note": "TEXT",
             "feedback_at": "TIMESTAMP",
+            "serve_batch_start_id": "INTEGER",
         }
         for column_name, column_type in required_columns.items():
             if column_name in existing_columns:

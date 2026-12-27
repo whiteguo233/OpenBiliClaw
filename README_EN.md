@@ -457,7 +457,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
 │  Negative examples · check later likes per platform and item → evaluation     │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
-│  Classic CLI & API · date preferences + feedback → rank cards → write copy    │
+│  Classic CLI & API · dates + feedback → ranked copy → keep order on home      │
 │  Interests · active tags → direct mentions and semantic matches → live copy   │
 │  Vectors · shared input for filtering, diversity & interests → cache on serve │
 │  Live copy · shared profile → check IDs & source text → expiry → history      │
