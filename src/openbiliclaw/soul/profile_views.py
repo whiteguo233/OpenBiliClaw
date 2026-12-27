@@ -40,7 +40,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,6 +68,9 @@ _QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP = 128
 _QUERY_SPECULATIVE_INTEREST_CAP = 8
 _CONTENT_PROMPT_CORE_CAP = 20
 _CONTENT_PROMPT_INTEREST_CAP = 48
+# Same 256-tag candidate window used by discovery and live copy before
+# the shared matcher. Recheck recall cost when changing embedding models.
+CONTENT_INTEREST_POOL_CAP = 256
 _CONTENT_PROMPT_DOMAIN_CAP = 32
 _CONTENT_PROMPT_SPECIFICS_PER_DOMAIN_CAP = 16
 _CONTENT_PROMPT_RECENT_CAP = 12
@@ -611,6 +614,38 @@ def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[Intere
     if exclude_archived:
         interests = [tag for tag in interests if not _is_archived_state(tag.state)]
     return sorted(interests, key=lambda tag: _coerce_profile_float(tag.weight), reverse=True)
+
+
+class ContentInterest(TypedDict):
+    """A prompt-ready interest with its original category and weight."""
+
+    name: str
+    category: str
+    weight: float
+
+
+def content_interest_candidates(
+    profile: SoulProfile | OnionProfile, *, skip_visible: bool = False
+) -> list[ContentInterest]:
+    """Deduplicate ranked tags, optionally excluding names shown in the compact block."""
+    offset = _CONTENT_PROMPT_INTEREST_CAP if skip_visible else 0
+    interests: list[ContentInterest] = []
+    ranked = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
+    seen = {(tag.name or "").strip().casefold() for tag in ranked[:offset]}
+    for interest in ranked[offset:]:
+        name = (interest.name or "").strip()
+        if not name or name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        category = (interest.category or "").strip()
+        interests.append(
+            {
+                "name": name,
+                "category": category,
+                "weight": _coerce_profile_float(interest.weight),
+            }
+        )
+    return interests
 
 
 def _likes_by_weight(

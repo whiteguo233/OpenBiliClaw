@@ -29,7 +29,8 @@ latest explicit preferences → platform and author from the same item → curat
 classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
 batch copy → match IDs → check quotes against original cards → save valid pairs or use existing copy
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
-live copy → interests in card order → shared or per-item prompt with original weights
+eligible tags → interest_matching (mentions + semantic evidence) → discovery hints / live copy
+live copy → one vector lookup per distinct text in the batch → shared or per-card interests
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
   → GET /api/qr-info → shared mobile-connection.js → Web / extension QR
@@ -580,6 +581,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - `SourceRecipe` — 源任务持久化与分发
 
 ### Recommendation Engine (`recommendation/`)
+- 实时文案与发现评分共享 `soul/interest_matching.py`。`soul/profile_views.py` 提供去重的候选词，实时文案在本批内按向量维度分别匹配。发现评分沿用完整向量校验与原有缓存策略。
 - 推荐排序与朋友式推荐表达生成；统一从候选池读取
 - 经典 CLI 的 `recommend` 独立装配 `PoolCurator`，与 API 一样先应用日期偏好和反馈排序。CLI 的发现与推荐共用日期和兴趣归档设置，启动任一入口都能按本次配置筛选。
 - `recommendation/copy_validation.py` 在本地检查批量文案是否明显串用了另一卡的原文。后台重试仅发送未完成项，原批次仍参与本地校验。实时请求遇到错配复用该卡已有文案或标题。

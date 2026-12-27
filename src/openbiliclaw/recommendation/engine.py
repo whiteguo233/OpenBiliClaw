@@ -56,7 +56,13 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.copy_validation import mismatched_copy_indices
 from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
 from openbiliclaw.saved_sync.identity import content_storage_key
+from openbiliclaw.soul.interest_matching import (
+    prepare_interest_labels,
+    rank_related_interests,
+    unit_embedding,
+)
 from openbiliclaw.soul.profile_views import (
+    content_interest_candidates,
     omit_empty_content_profile_fields,
     ranked_content_interests,
 )
@@ -81,6 +87,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _DEFAULT_EXPRESSION_BATCH_SIZE = 30
+# Preserve the five live-copy slots. The 2026-12-28 pool replay includes
+# a card mentioning five distinct tags. Recheck with new models or providers.
+_LIVE_COPY_INTEREST_CAP = 5
 _DEFAULT_EXPRESSION_BATCH_CONCURRENCY = 2
 
 # Keep the semantic penalty in the same units as relevance. In the 64-window
@@ -1533,61 +1542,79 @@ class RecommendationEngine:
                 ", ".join(f"{src}→{dst}" for src, dst in unique_merges),
             )
 
+    async def _copy_embedding(self, text: str) -> tuple[float, ...]:
+        """Keep a failed optional embedding from cancelling otherwise usable copy."""
+        if self._embedding_service is None or not text:
+            return ()
+        try:
+            return unit_embedding(await self._embedding_service.embed(text))
+        except Exception:
+            logger.debug("Optional live copy embedding failed", exc_info=True)
+            return ()
+
     async def _select_relevant_interests(
         self,
         content: DiscoveredContent,
         profile: SoulProfile,
         *,
-        top_k: int = 5,
-        interest_vectors: dict[str, list[float]] | None = None,
+        top_k: int = _LIVE_COPY_INTEREST_CAP,
     ) -> list[dict[str, object]]:
-        """Select interests most relevant to this content via embedding similarity.
+        """Match visible phrases first, then add distinctive semantic evidence."""
+        return (await self._select_copy_interests([content], profile, top_k=top_k))[0]
 
-        Falls back to top-K by weight when embedding service is unavailable.
-        """
-        # Candidate pool aligned with the profile summary's interest cap
-        # (256): a niche interest outside the head ranks should still be
-        # selectable when it's the best semantic match for this content.
-        # top_k (5) still bounds how many actually reach the prompt, so the
-        # wider pool improves coverage without growing prompt size.
-        all_interests = [
-            {"name": item.name, "category": item.category, "weight": item.weight}
-            for item in ranked_content_interests(profile)[:256]
-        ]
-        if top_k <= 0 or not all_interests:
-            return []
-        if self._embedding_service is None or len(all_interests) == 1:
-            return all_interests[:top_k]
+    async def _select_copy_interests(
+        self,
+        batch: list[DiscoveredContent],
+        profile: SoulProfile,
+        *,
+        top_k: int = _LIVE_COPY_INTEREST_CAP,
+    ) -> list[list[dict[str, object]]]:
+        """Prepare the profile's interest vectors once for these cards only."""
+        if not batch or top_k <= 0:
+            return [[] for _ in batch]
+        interests = content_interest_candidates(profile)
+        by_name: dict[str, dict[str, object]] = {tag["name"]: dict(tag) for tag in interests}
+        fallback = list(by_name.values())[:top_k]
+        if self._embedding_service is None or len(interests) <= 1:
+            return [fallback for _ in batch]
 
-        from openbiliclaw.llm.embedding import cosine_similarity
+        texts = [item.embedding_text() for item in batch]
+        vectors: dict[str, tuple[float, ...]] = {}
+        requested = dict.fromkeys(texts)
+        for text in requested:
+            if unit := await self._copy_embedding(text):
+                vectors[text] = unit
+        if not vectors:
+            return [fallback for _ in batch]
 
-        content_text = content.embedding_text()
-        if not content_text:
-            return all_interests[:top_k]
-        content_vec = await self._embedding_service.embed(content_text)
-        if not content_vec:
-            return all_interests[:top_k]
+        # Avoid re-requesting a missing interest for every card. Only
+        # successful results live in this batch; the next batch can retry.
+        dimensions = {len(vector) for vector in vectors.values()}
+        for name in by_name:
+            if name not in requested and (unit := await self._copy_embedding(name)):
+                vectors[name] = unit
+        units = [vectors.get(name, ()) for name in by_name]
+        labels_by_dimension = {}
+        for dim in dimensions:
+            aligned = [vector if len(vector) == dim else () for vector in units]
+            if any(aligned):
+                labels_by_dimension[dim] = prepare_interest_labels(interests, aligned)
 
-        scored: list[tuple[dict[str, object], float]] = []
-        for interest in all_interests:
-            raw_weight = interest.get("weight", 0.0)
-            weight = float(raw_weight) if isinstance(raw_weight, int | float | str) else 0.0
-            name = str(interest["name"])
-            interest_vec = interest_vectors.get(name) if interest_vectors is not None else None
-            if not interest_vec:
-                interest_vec = await self._embedding_service.embed(name)
-                if interest_vec and interest_vectors is not None:
-                    interest_vectors[name] = interest_vec
-            if not interest_vec:
-                scored.append((interest, weight))
+        results = []
+        for item, text in zip(batch, texts, strict=True):
+            unit = vectors.get(text, ())
+            labels = labels_by_dimension.get(len(unit))
+            if labels is None:
+                results.append(fallback)
                 continue
-            sim = cosine_similarity(content_vec, interest_vec)
-            # Blend embedding similarity with weight for ranking
-            blended = sim * 0.7 + weight * 0.3
-            scored.append((interest, blended))
-
-        scored.sort(key=lambda x: -x[1])
-        return [item for item, _ in scored[:top_k]]
+            ranked = rank_related_interests(
+                unit,
+                labels,
+                top_k=top_k,
+                evidence=(item.title, item.description, item.body_text),
+            )
+            results.append([by_name[name] for name in ranked])
+        return results
 
     async def prewarm_supergroup_embeddings(self) -> int:
         """Compute the supergroup canonical map for use by the popup hot path.
@@ -4241,14 +4268,8 @@ class RecommendationEngine:
         interests = None
         if realtime:
             tone_profile = self._expression_tone_profile(profile, batch[0])
-            # Preserve the single-card interest ranking. Only identical lists
-            # belong in the shared prefix. Reuse successful vectors within
-            # this request, never across profiles or embedding models.
-            vectors: dict[str, list[float]] = {}
-            selections = [
-                await self._select_relevant_interests(item, profile, interest_vectors=vectors)
-                for item in batch
-            ]
+            # Only identical selections belong in the shared prefix.
+            selections = await self._select_copy_interests(batch, profile)
             interests = selections[0]
             if any(selection != interests for selection in selections[1:]):
                 interests = []

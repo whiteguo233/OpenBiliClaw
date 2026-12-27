@@ -14,7 +14,6 @@ import inspect
 import json
 import logging
 import math
-import operator
 import re
 import time
 from abc import ABC, abstractmethod
@@ -59,7 +58,6 @@ from openbiliclaw.discovery.prefilter_audit import (
 from openbiliclaw.discovery.semantic_filter import JevSemanticFilter, SemanticFilterBatch
 from openbiliclaw.discovery.strategies._utils import (
     _CONTENT_PROMPT_DOMAIN_CAP,
-    _CONTENT_PROMPT_INTEREST_CAP,
     build_profile_summary,
     compact_content_prompt_profile_summary,
 )
@@ -96,9 +94,18 @@ from openbiliclaw.saved_sync.identity import (
     content_storage_key,
     make_item_key,
 )
+from openbiliclaw.soul.interest_matching import (
+    INTEREST_MIN_SIMILARITY,
+    INTEREST_WEIGHT_BONUS,
+    prepare_interest_labels,
+    rank_related_interests,
+    unit_embedding,
+)
 from openbiliclaw.soul.profile_views import (
+    CONTENT_INTEREST_POOL_CAP,
     PROFILE_CONTEXT_VERSION,
     build_profile_catalog,
+    content_interest_candidates,
     omit_empty_content_profile_fields,
     ranked_content_interests,
 )
@@ -110,6 +117,7 @@ if TYPE_CHECKING:
     from openbiliclaw.discovery.jev_evaluator import JevContentEvaluator
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
     from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.soul.profile_views import ContentInterest
     from openbiliclaw.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -197,12 +205,6 @@ _EVALUATION_CANDIDATE_TRANSPORTS = frozenset({"production", "row-wire-v1", "spar
 _EMBEDDING_PREFILTER_MIN_SIMILARITY = 0.2
 _EMBEDDING_PREFILTER_REASON = "embedding 预过滤: 与所有兴趣相似度极低"
 _NEGATIVE_EXAMPLES_UNSET = object()
-_EVAL_RECALL_POOL_CAP = 256
-_EVAL_RECALL_MIN_SIMILARITY = 0.45
-# On the 2026-12-28 calibration split, applying the gate before top-k,
-# 0.05 vs zero gave 4 vs 3 implicit hits out of 24 and tied on sibling
-# hits (55/107). Recheck when changing embedding providers or models.
-_EVAL_RECALL_WEIGHT_BONUS = 0.05
 _BATCH_DESCRIPTION_LIMIT = 400
 compact_evaluation_profile_summary = compact_content_prompt_profile_summary
 
@@ -232,128 +234,19 @@ def evaluation_profile_prompt_layers(
     return profile_prompt_layers(profile_summary)
 
 
-def _profile_interest_weight(interest: object) -> float:
-    return _coerce_recall_weight(getattr(interest, "weight", 0.0))
-
-
-def _coerce_recall_weight(value: object) -> float:
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, int | float | str):
-        try:
-            return float(value or 0.0)
-        except ValueError:
-            return 0.0
-    return 0.0
-
-
-@dataclass(frozen=True)
-class _RecallLabel:
-    """One distinct label and its typical similarity to this profile's interests."""
-
-    name: str
-    weight: float
-    unit: tuple[float, ...]
-    background: float
-    ambiguous: bool
-
-
-def _unit_embedding(vector: list[float]) -> tuple[float, ...]:
-    norm = math.hypot(*vector)
-    if not norm or not math.isfinite(norm):
-        return ()
-    return tuple(value / norm for value in vector)
-
-
-def _recall_labels(
-    interests: list[dict[str, object]], vectors: list[list[float]]
-) -> list[_RecallLabel]:
-    units = [_unit_embedding(v) for v in vectors]
-    if not all(units):
-        return []
-    counts = Counter(units)
-    # Dotting a unit vector with this mean equals its mean cosine against
-    # all distinct directions. A model collapsing many short labels to
-    # one direction must not give that direction extra weight.
-    center = tuple(sum(column) / len(counts) for column in zip(*counts, strict=True))
-    # A label's cosine with itself is always 1. Replace that single vote
-    # with the existing recall floor. For a lone direction use that floor
-    # exactly: even a unit vector can have a self-dot slightly above 1.
-    self_bias = (1.0 - _EVAL_RECALL_MIN_SIMILARITY) / len(counts)
-    return [
-        _RecallLabel(
-            name=str(interest["name"]),
-            weight=_coerce_recall_weight(interest.get("weight")),
-            unit=unit,
-            background=(
-                _EVAL_RECALL_MIN_SIMILARITY
-                if len(counts) == 1
-                else sum(map(operator.mul, unit, center)) - self_bias
-            ),
-            ambiguous=counts[unit] > 1,
-        )
-        for interest, unit in zip(interests, units, strict=True)
-    ]
-
-
-def _interest_mentions(names: Sequence[str], fields: tuple[str, ...]) -> set[str]:
-    """Find non-overlapping interest phrases, preferring the most specific match."""
-    texts = tuple((field or "").casefold().strip() for field in fields)
-    found: set[str] = set()
-    alternatives: list[str] = []
-    for name in sorted(names, key=len, reverse=True):
-        term = name.casefold()
-        if not term or not any(term in field for field in texts):
-            continue
-        if len(term) < 2 or not any(ch.isalpha() for ch in term):
-            if term in texts:
-                found.add(term)
-            continue
-        left = r"(?<![a-z0-9])" if term[0].isascii() and term[0].isalnum() else ""
-        right = r"(?![a-z0-9])" if term[-1].isascii() and term[-1].isalnum() else ""
-        alternatives.append(left + re.escape(term) + right)
-    if alternatives:
-        # A single occurrence of 国际象棋 cannot also support 象棋. A
-        # second occurrence of the shorter term elsewhere still counts.
-        pattern = re.compile("|".join(alternatives))
-        for text in texts:
-            found.update(pattern.findall(text))
-    return found
-
-
-def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]]:
+def _evaluation_recall_interests(profile: SoulProfile) -> list[ContentInterest]:
     """Tail interests only: ranks beyond the compact block's top-48.
 
     Interests inside the compact profile block are already visible to the
     model; recalling them per item would duplicate tokens for nothing. On a
     young profile (<= 48 interests) this list is empty and recall costs zero.
     """
-    interests: list[dict[str, object]] = []
-    ranked = ranked_content_interests(profile)[:_EVAL_RECALL_POOL_CAP]
-    seen = {(tag.name or "").strip().casefold() for tag in ranked[:_CONTENT_PROMPT_INTEREST_CAP]}
-    for interest in ranked[_CONTENT_PROMPT_INTEREST_CAP:]:
-        name = str(getattr(interest, "name", "") or "").strip()
-        if not name or name.casefold() in seen:
-            continue
-        seen.add(name.casefold())
-        category = str(getattr(interest, "category", "") or "").strip()
-        interests.append(
-            {
-                "name": name,
-                "category": category,
-                "weight": _profile_interest_weight(interest),
-            }
-        )
-    return interests
+    return content_interest_candidates(profile, skip_visible=True)
 
 
 def _evaluation_recall_pool_digest_payload(profile: SoulProfile) -> list[tuple[str, str, float]]:
     return [
-        (
-            str(interest["name"]),
-            str(interest["category"]),
-            _coerce_recall_weight(interest["weight"]),
-        )
+        (interest["name"], interest["category"], interest["weight"])
         for interest in _evaluation_recall_interests(profile)
     ]
 
@@ -1596,7 +1489,7 @@ class ContentDiscoveryEngine:
         try:
             # Include the full eligible recall pool, even tags below the
             # prompt's top 48. Archived domains must not re-enter via children.
-            interests = ranked_content_interests(profile)[:_EVAL_RECALL_POOL_CAP]
+            interests = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
             if not interests:
                 return record_batch_failure(PREFILTER_NO_INTERESTS_STATUS)
             required = [tag.name.strip() for tag in interests if tag.name.strip()]
@@ -3410,9 +3303,10 @@ class ContentDiscoveryEngine:
         if interest_dimension == 0:
             return _BatchRelatedInterestRecall({}, frozenset())
 
-        labels = _recall_labels(interests, interest_vectors)
-        if not labels:
+        units = [unit_embedding(vector) for vector in interest_vectors]
+        if not all(units):
             return _BatchRelatedInterestRecall({}, frozenset())
+        labels = prepare_interest_labels(interests, units)
 
         related_by_index: dict[int, list[str]] = {}
         complete_indices: set[int] = set()
@@ -3431,10 +3325,10 @@ class ContentDiscoveryEngine:
             if self._embedding_vector_dimension(content_vec) != interest_dimension:
                 continue
             try:
-                unit = _unit_embedding(content_vec)
+                unit = unit_embedding(content_vec)
                 if not unit:
                     continue
-                related = self._score_related_interests(
+                related = rank_related_interests(
                     unit,
                     labels,
                     top_k=top_k,
@@ -3488,40 +3382,13 @@ class ContentDiscoveryEngine:
     @staticmethod
     async def _embed_related_interest_vectors(
         embedding_service: SupportsEmbeddingService,
-        interests: list[dict[str, object]],
+        interests: list[ContentInterest],
     ) -> list[list[float]]:
         vectors: list[list[float]] = []
         for interest in interests:
             vector = await embedding_service.embed(str(interest["name"]))
             vectors.append(vector)
         return vectors
-
-    @staticmethod
-    def _score_related_interests(
-        unit: tuple[float, ...],
-        labels: list[_RecallLabel],
-        *,
-        top_k: int,
-        evidence: tuple[str, ...],
-    ) -> list[str]:
-        mentions = _interest_mentions([label.name for label in labels], evidence)
-        scored: list[tuple[str, bool, float]] = []
-        for label in labels:
-            direct = label.name.casefold() in mentions
-            if label.ambiguous and not direct:
-                continue
-            similarity = sum(map(operator.mul, unit, label.unit))
-            if not direct and similarity < max(_EVAL_RECALL_MIN_SIMILARITY, label.background):
-                continue
-            score = similarity - label.background + label.weight * _EVAL_RECALL_WEIGHT_BONUS
-            scored.append((label.name, direct, score))
-
-        # A visible mention may fall outside the embedding's 200-character
-        # window. Reserve room for it before filling with semantic matches.
-        scored.sort(key=lambda item: (not item[1], -item[2]))
-        limit = max(0, int(top_k))
-        # Reuse the spelling from the profile. These hints only carry names.
-        return [name for name, _, _ in scored[:limit]]
 
     def _evaluation_profile_prompt_cache_obj(self) -> PromptLayerRenderCache:
         """Return eval profile prompt cache, creating it for lightweight tests."""
@@ -3556,10 +3423,10 @@ class ContentDiscoveryEngine:
         service_type = type(embedding_service)
         identity: dict[str, object] = {
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
-            "recall_pool_cap": _EVAL_RECALL_POOL_CAP,
-            "recall_min_similarity": _EVAL_RECALL_MIN_SIMILARITY,
+            "recall_pool_cap": CONTENT_INTEREST_POOL_CAP,
+            "recall_min_similarity": INTEREST_MIN_SIMILARITY,
             "recall_policy": "centered-v4",
-            "recall_weight_bonus": _EVAL_RECALL_WEIGHT_BONUS,
+            "recall_weight_bonus": INTEREST_WEIGHT_BONUS,
         }
         for attribute in (
             "embedding_fingerprint",

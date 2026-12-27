@@ -7249,6 +7249,104 @@ async def test_realtime_profile_preserves_card_relevance_order_for_shared_intere
 
 
 @pytest.mark.asyncio
+async def test_live_copy_keeps_visible_niche_interest_ahead_of_collapsed_vectors() -> None:
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            return [0.0, 1.0] if text == "国际象棋" else [1.0, 0.0]
+
+    profile = _build_profile()
+    profile.preferences.interests.extend(
+        InterestTag(name=f"旅行记录{i}", category="旅行", weight=0.95) for i in range(6)
+    )
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="象棋", category="运动", weight=0.9),
+            InterestTag(name="国际象棋", category="益智", weight=0.2),
+            InterestTag(name="国际象棋", category="运动", weight=0.1),
+        ]
+    )
+    item = DiscoveredContent(
+        bvid="BVchess",
+        title="周末游记",
+        body_text="踏过石板路。" * 40 + "在公园和朋友复盘了一盘国际象棋。",
+    )
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm, database=_LegacyCompatDB([]), embedding_service=Embedding()
+    )
+    await engine.generate_expression(item, profile)
+
+    prompt = str(llm.calls[0]["user_input"])
+    block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+    assert json.loads(block)["interests"] == [
+        {"name": "国际象棋", "category": "益智", "weight": 0.2}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["empty", "raised", "zero", "nan", "wrong-dimension"])
+async def test_live_copy_keeps_healthy_evidence_after_a_failed_interest_lookup(
+    failure: str,
+) -> None:
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            if text == "纪录片":
+                if failure == "raised":
+                    raise TimeoutError("unavailable")
+                return {
+                    "empty": [],
+                    "zero": [0.0, 0.0],
+                    "nan": [float("nan"), 0.0],
+                    "wrong-dimension": [0.0, 0.0, 1.0],
+                }[failure]
+            return [1.0, 0.0]
+
+    profile = _build_profile()
+    profile.preferences.interests.append(InterestTag(name="观鸟", category="自然", weight=0.2))
+    item = DiscoveredContent(bvid="BVbird", title="从脚趾颜色辨认几种白鹭")
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm, database=_LegacyCompatDB([]), embedding_service=Embedding()
+    )
+    await engine.generate_expression(item, profile)
+    prompt = str(llm.calls[0]["user_input"])
+    block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
+    assert [i["name"] for i in json.loads(block)["interests"]] == ["观鸟"]
+
+
+@pytest.mark.asyncio
+async def test_live_batch_looks_up_each_interest_once_and_tries_again_next_batch() -> None:
+    calls: list[str] = []
+    available = False
+
+    class Embedding:
+        async def embed(self, text: str) -> list[float]:
+            calls.append(text)
+            if text == "纪录片":
+                return [0.0, 1.0] if available else []
+            return [1.0, 0.0] if text == "观鸟" or "白鹭" in text else [0.0, 1.0]
+
+    profile = _build_profile()
+    profile.preferences.interests.append(InterestTag(name="观鸟", category="自然", weight=0.2))
+    rows = [_pool_row("BVbird", "bilibili"), _pool_row("BVfilm", "bilibili")]
+    rows[0]["title"] = "海滩的白鹭"
+    rows[1]["title"] = "拍摄过程幕后"
+    llm = _DummyLLM()
+    engine = RecommendationEngine(
+        llm=llm, database=_LegacyCompatDB(rows), embedding_service=Embedding()
+    )
+    for available in (False, True):
+        calls.clear()
+        assert len(await engine.serve(profile, limit=2, expression_mode="realtime")) == 2
+        assert calls.count("纪录片") == calls.count("观鸟") == 1
+        items = _content_batch_from_prompt(str(llm.calls[-1]["user_input"]))
+        selected = {item["bvid"]: item.get("related_interests", []) for item in items}
+        assert selected["BVbird"] == [{"name": "观鸟", "category": "自然", "weight": 0.2}]
+        expected = [{"name": "纪录片", "category": "知识", "weight": 0.9}] if available else []
+        assert selected["BVfilm"] == expected
+
+
+@pytest.mark.asyncio
 async def test_realtime_interest_matching_respects_the_profile_archive_toggle() -> None:
     from openbiliclaw.soul.profile_views import (
         set_topic_lifecycle_serialization,
