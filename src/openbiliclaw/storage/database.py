@@ -13155,6 +13155,30 @@ class Database:
         )
         return [dict(row) for row in cursor.fetchall()]
 
+    def get_recommendation_feed_version(self, pending_ids: Sequence[int] = ()) -> int | None:
+        """Return the newest serve ID if the entire history window is still pending.
+
+        Feedback intake and projection can commit separately. Check the
+        projected cards themselves, including rows hidden by a display cap.
+        """
+        self._ensure_fresh_read()
+        ids = tuple(dict.fromkeys(pending_ids))
+        check = ""
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            check = f"""
+                WHERE (SELECT COUNT(*) FROM recommendations
+                       WHERE id IN ({placeholders}) AND COALESCE(feedback_type, '') = '') = ?
+            """
+        row = self.conn.execute(
+            f"""
+            SELECT COALESCE((SELECT MAX(id) FROM recommendations), 0)
+            {check}
+            """,
+            (*ids, len(ids)) if ids else (),
+        ).fetchone()
+        return None if row is None else int(row[0])
+
     def get_batch_dislike_signals(self, recommendation_ids: Sequence[int]) -> list[dict[str, Any]]:
         """Match visible cards to current dislikes from the same serving transaction.
 
@@ -13194,6 +13218,7 @@ class Database:
                   ORDER BY {_LATEST_VOTE_ORDER}
                   LIMIT 1
               )
+            ORDER BY t.id, d.id
             """,
             ids,
         )

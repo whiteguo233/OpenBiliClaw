@@ -591,6 +591,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 
 ### Recommendation Engine (`recommendation/`)
 - 经典推荐的显示顺序为 `serve()` 选卡和交错 → SQLite 事务逐项复核并记录首条 ID → 首页及预览按新批优先、同批按排名读取 → 依据当前批次有效负反馈调整分数接近的卡片。反馈仍以推荐 ID 定位。普通历史和导演模式沿用原有顺序。
+- API 复用经典首页快照 → 存储层核对最新推荐 ID 和原窗口中仍待展示的记录 → 比对同批有效负反馈。其他服务写入的新批次和改票都可以让快照失效。补位中的窗口变化只追加一次只读刷新。
 - 经典首页与预览按 `item_key` 关联的发现策略复核分数。`Database.get_recommendations(exclude_processed=True)` 附带内部 `source_strategy`，API 用 `discovery.admission.effective_admission_threshold()` 区分精确的 `explore` 策略和普通来源。HTTP 卡片不增加字段。
 - 经典首页先检查避雷、时效和同系列限额，再按可见卡片数决定是否调用 `serve()`。库存检查后再复核一次可见卡，避免展示刚过期的内容。只读预览跳过库存检查与补位。
 - 实时文案与发现评分共享 `soul/interest_matching.py`。`soul/profile_views.py` 提供去重的候选词，实时文案在本批内按向量维度分别匹配。发现评分沿用完整向量校验与原有缓存策略。

@@ -627,10 +627,12 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 
 经典首页在确定可见卡片后调用 `get_batch_dislike_signals` 和 `prioritize_batch_alternatives`。只在同批内调整顺序，不增加模型调用或写推荐历史。调整在下一次读取时可见，已经显示的列表仍由客户端控制。导演模式继续恢复持久化的原屏。
 
+经典首页复用快照前确认最新推荐 ID、上次取回的至多 40 条待展示记录，以及当前可见卡片对应的同批负反馈。这样另一服务处理了卡片或用户改了主意，下次读取就能更新列表。普通浏览事件不触发重读。如果补位期间窗口被另一服务改写，至多追加一次只读刷新。预览仍绕过缓存。见[跨服务回放](../testing/2026-12-28-recommendation-quality.md#跨服务首页快照)。
+
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
 | `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。与首页使用同一策略门槛，先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
-| `GET /api/recommendations` | ✅ | 按过滤与系列限额后的可见数量决定是否补位。经典模式先读新批次，同批默认保留引擎排序。当前批的有效负反馈可使分数接近的其他内容提前，预览共用该顺序。1 秒快照仅在时效和避雷摘要均有效时复用。 |
+| `GET /api/recommendations` | ✅ | 按过滤与系列限额后的可见数量决定是否补位。经典模式先读新批次，同批默认保留引擎排序。当前批的有效负反馈可使分数接近的其他内容提前，预览共用该顺序。1 秒快照同时核对时效、避雷摘要、待展示窗口和同批负反馈。 |
 | `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
 | `GET /api/notifications/pending` | ✅ | 单条候选在返回前按最新 dislike 复核；模糊命中时不使用多卡窗口的“全灭恢复”保护。 |
 | profile edit / `POST /api/feedback` | ✅ | durable edit 或单卡反馈 projection 完成后立即失效 recommendation snapshot；单卡反馈仍由 `exclude_processed` 同步隐藏。 |

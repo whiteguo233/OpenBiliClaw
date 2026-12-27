@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -110,6 +111,136 @@ def test_home_reacts_to_dislike_without_reordering_other_batches_or_history(tmp_
             )
             assert changed.status_code == 200
             assert ids() == new[1:] + old
+
+
+def test_home_worker_refreshes_a_cached_page_on_feedback_from_another_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+
+    class Reader(Database):
+        reads = 0
+
+        def get_recommendations(
+            self, limit: int = 100, *, exclude_processed: bool = False
+        ) -> list[dict[str, Any]]:
+            self.reads += 1
+            return super().get_recommendations(limit=limit, exclude_processed=exclude_processed)
+
+    # A slow machine must not hide stale results by outliving the normal TTL.
+    monkeypatch.setattr("openbiliclaw.api.app._RECOMMENDATION_SNAPSHOT_TTL_SECONDS", 60.0)
+    path = tmp_path / "shared.db"
+    with closing(Database(path)) as writer, closing(Reader(path)) as reader:
+        memory = MemoryManager(tmp_path, database=writer)
+        memory.initialize()
+        reader.initialize()
+        _stock(writer, "BVshared")
+        ids = [writer.insert_recommendation(f"BVshared{i}", confidence=0.9) for i in range(5)]
+        api = create_app(database=writer, memory_manager=memory, soul_engine=_Soul())
+        worker = create_app(database=reader, soul_engine=_Soul())
+        with closing(TestClient(api)) as ingress, closing(TestClient(worker)) as home:
+
+            def page() -> list[int]:
+                return [row["id"] for row in home.get("/api/recommendations").json()["items"]]
+
+            assert page() == ids[::-1]
+            writer.insert_event("view", title="无关的浏览事件")
+            assert page() == ids[::-1]
+            assert reader.reads == 1
+            response = ingress.post(
+                "/api/feedback",
+                json={
+                    "recommendation_id": ids[-1],
+                    "feedback_type": "dislike",
+                    "request_id": "cross-process-feedback",
+                },
+            )
+            assert response.status_code == 200
+            assert page() == ids[-2::-1]
+            assert page() == ids[-2::-1]
+            assert reader.reads == 2
+
+            # Intake and projection are separate writes. A cached page made
+            # between the two must not keep the newly processed card.
+            delayed = writer.insert_event(
+                "feedback",
+                metadata={
+                    "event_namespace": "recommendation",
+                    "recommendation_id": ids[-2],
+                    "feedback_type": "dislike",
+                },
+            )
+            assert page() == ids[-2::-1]
+            assert reader.reads == 2
+            writer.update_recommendation_feedback(
+                ids[-2], feedback_type="dislike", event_id=delayed
+            )
+            assert page() == ids[-3::-1]
+            latest = writer.insert_recommendation("BVshared5", confidence=0.9)
+            assert page() == [latest, *ids[-3::-1]]
+            assert page() == [latest, *ids[-3::-1]]
+
+
+def test_worker_sees_a_delayed_correction_to_a_card_that_already_left_the_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openbiliclaw.api.app._RECOMMENDATION_SNAPSHOT_TTL_SECONDS", 60.0)
+    path = tmp_path / "correction.db"
+    with closing(Database(path)) as writer, closing(Database(path)) as reader:
+        writer.initialize()
+        reader.initialize()
+        keys = ["BVold", "BVrepeat", "BVother"]
+        for key, label in zip(keys, ["养猫", "养猫", "摄影"], strict=True):
+            writer.cache_content(key, title=label, topic_key=label, relevance_score=0.9)
+        saved = writer.persist_pool_serve([{"bvid": k, "confidence": 0.9} for k in keys], keys)
+        first, repeat, other = saved.recommendation_ids
+        writer.update_recommendation_feedback(first, feedback_type="dislike")
+        correction = writer.insert_event(
+            "feedback",
+            metadata={
+                "event_namespace": "recommendation",
+                "recommendation_id": first,
+                "feedback_type": "like",
+            },
+        )
+        worker = create_app(database=reader, soul_engine=_Soul())
+        with closing(TestClient(worker)) as client:
+
+            def page() -> list[int]:
+                return [row["id"] for row in client.get("/api/recommendations").json()["items"]]
+
+            assert page() == [other, repeat]
+            assert page() == [other, repeat]
+            writer.update_recommendation_feedback(first, feedback_type="like", event_id=correction)
+            assert page() == [repeat, other]
+
+
+def test_feedback_during_failed_top_up_refreshes_the_page_without_retrying_serve(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "interrupted.db"
+    with closing(Database(path)) as writer, closing(Database(path)) as reader:
+        writer.initialize()
+        reader.initialize()
+        writer.cache_content("BVpast", title="旧推荐", pool_status="shown", relevance_score=0.9)
+        past = writer.insert_recommendation("BVpast", confidence=0.9)
+        _stock(writer, "BVfresh")
+
+        class InterruptedSoul(_Soul):
+            reads = 0
+
+            async def get_profile(self) -> SoulProfile:
+                self.reads += 1
+                writer.update_recommendation_feedback(past, feedback_type="dislike")
+                raise RuntimeError("profile temporarily unavailable")
+
+        soul = InterruptedSoul()
+        engine = RecommendationEngine(llm=None, database=reader, curator=PoolCurator(reader))
+        worker = create_app(database=reader, soul_engine=soul, recommendation_engine=engine)
+        with closing(TestClient(worker)) as home:
+            assert home.get("/api/recommendations").json()["items"] == []
+            assert soul.reads == 1
+            assert writer.count_recommendations() == 1
 
 
 @pytest.mark.parametrize(

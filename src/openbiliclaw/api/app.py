@@ -798,6 +798,15 @@ _RUNTIME_STATUS_TTL_SECONDS = 1.0
 _ACTIVITY_FEED_TTL_SECONDS = 1.0
 
 
+@dataclass(frozen=True)
+class _FeedState:
+    """Database inputs that can change a cached home page between requests."""
+
+    newest_id: int | None
+    pending_ids: tuple[int, ...]
+    batch_dislikes: list[dict[str, Any]]
+
+
 def _recommendation_snapshot_rows_and_expiry(
     rows: list[dict[str, Any]],
     *,
@@ -2776,6 +2785,7 @@ def create_app(
     auto_replenishment_started_at = 0.0
     first_page_topup_attempted_at = 0.0
     recommendation_snapshot_cache: RecommendationListResponse | None = None
+    recommendation_snapshot_state: _FeedState | None = None
     recommendation_snapshot_cached_at = 0.0
     recommendation_snapshot_expires_at = 0.0
     recommendation_snapshot_dislike_digest = ""
@@ -2793,8 +2803,9 @@ def create_app(
     def _invalidate_recommendation_snapshot() -> None:
         nonlocal recommendation_snapshot_cache, recommendation_snapshot_cached_at
         nonlocal recommendation_snapshot_expires_at
-        nonlocal recommendation_snapshot_dislike_digest
+        nonlocal recommendation_snapshot_dislike_digest, recommendation_snapshot_state
         recommendation_snapshot_cache = None
+        recommendation_snapshot_state = None
         recommendation_snapshot_cached_at = 0.0
         recommendation_snapshot_expires_at = 0.0
         recommendation_snapshot_dislike_digest = ""
@@ -10697,11 +10708,42 @@ def create_app(
             ],
         )
 
+    def _feed_version(pending_ids: tuple[int, ...] = ()) -> int | None:
+        read_version = getattr(ctx.database, "get_recommendation_feed_version", None)
+        if not callable(read_version):
+            return 0
+        return cast("int | None", read_version(pending_ids))
+
+    def _batch_dislikes(ids: list[int]) -> list[dict[str, Any]]:
+        read = getattr(ctx.database, "get_batch_dislike_signals", None)
+        if len(ids) < 2 or not callable(read):
+            return []
+        return cast("list[dict[str, Any]]", read(ids))
+
+    def _cached_recommendations(digest: str) -> RecommendationListResponse | None:
+        page = recommendation_snapshot_cache
+        state = recommendation_snapshot_state
+        now = time.monotonic()
+        if (
+            page is not None
+            and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
+            and now < recommendation_snapshot_expires_at
+            and recommendation_snapshot_dislike_digest == digest
+            and state is not None
+            and state.newest_id is not None
+            and _feed_version(state.pending_ids) == state.newest_id
+            # A vote correction to an already processed sibling can change
+            # the order without changing the pending set.
+            and _batch_dislikes([item.id for item in page.items]) == state.batch_dislikes
+        ):
+            return page.model_copy(deep=True)
+        return None
+
     async def _load_recommendations(
         disliked_topics: list[str] | None = None,
         *,
         allow_top_up: bool = True,
-    ) -> tuple[RecommendationListResponse, float]:
+    ) -> tuple[RecommendationListResponse, float, _FeedState]:
         nonlocal first_page_topup_attempted_at
 
         def _filter_low_confidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -10735,6 +10777,9 @@ def create_app(
         # Without the wider pool, capping 原神 at 2 in a 20-row request
         # would leave gaps that other items further back in time would
         # have filled.
+        # Capture before each history read so a concurrent write cannot
+        # make an old page appear to belong to a newer version.
+        version = _feed_version()
         history = ctx.database.get_recommendations(limit=40, exclude_processed=True)
         rows, snapshot_expires_at = _visible_page(history)
 
@@ -10781,6 +10826,7 @@ def create_app(
                     row_count_before = len(history)
                     profile = await ctx.soul_engine.get_profile()
                     await ctx.recommendation_engine.serve(profile, limit=10)
+                    version = _feed_version()
                     history = ctx.database.get_recommendations(limit=40, exclude_processed=True)
                     await _publish_pool_status_snapshot()
                     logger.info(
@@ -10794,15 +10840,14 @@ def create_app(
             # boundary even if the pool was empty or serving failed.
             rows, snapshot_expires_at = _visible_page(history)
 
-        load_dislikes = getattr(ctx.database, "get_batch_dislike_signals", None)
-        if len(rows) > 1 and callable(load_dislikes):
+        signals = _batch_dislikes([int(row["id"]) for row in rows])
+        state = _FeedState(version, tuple(int(row["id"]) for row in history), signals)
+        if signals:
             from openbiliclaw.recommendation.curator import prioritize_batch_alternatives
 
-            rows = prioritize_batch_alternatives(
-                rows, load_dislikes([int(row["id"]) for row in rows])
-            )
+            rows = prioritize_batch_alternatives(rows, signals)
 
-        return RecommendationListResponse(
+        page = RecommendationListResponse(
             items=[
                 RecommendationOut(
                     id=int(row["id"]),
@@ -10841,7 +10886,8 @@ def create_app(
                 )
                 for row in rows
             ]
-        ), snapshot_expires_at
+        )
+        return page, snapshot_expires_at, state
 
     @app.get("/api/recommendations/preview", response_model=RecommendationListResponse)
     async def preview_recommendations(
@@ -10857,10 +10903,10 @@ def create_app(
         else:
             # Populating the ordinary cache here would suppress the next interactive top-up.
             topics, digest = _effective_recommendation_dislikes()
-            snapshot, _ = await _load_recommendations(topics, allow_top_up=False)
+            snapshot, _, _ = await _load_recommendations(topics, allow_top_up=False)
             latest, current = _effective_recommendation_dislikes()
             if current != digest:
-                snapshot, _ = await _load_recommendations(latest, allow_top_up=False)
+                snapshot, _, _ = await _load_recommendations(latest, allow_top_up=False)
         platform = source_platform.strip().lower()
         items = [
             item for item in snapshot.items if not platform or item.source_platform == platform
@@ -10876,44 +10922,41 @@ def create_app(
         Restored browser sessions can contain dozens of stale dashboard tabs.
         When the backend comes back, those tabs all issue the same expensive
         history/content join at once. A one-second cache plus single-flight
-        lock turns that burst into one database read while keeping interactive
-        mutations immediately visible through explicit invalidation.
+        lock share the history join. A lightweight version check also sees
+        feedback committed by a separate API process.
         """
         nonlocal recommendation_snapshot_cache, recommendation_snapshot_cached_at
         nonlocal recommendation_snapshot_expires_at
-        nonlocal recommendation_snapshot_dislike_digest
+        nonlocal recommendation_snapshot_dislike_digest, recommendation_snapshot_state
 
         if ctx.director_runtime is not None and ctx.director_runtime.enabled:
             from openbiliclaw.api.director import restore_screen
 
             return await restore_screen(ctx, stream_ref)
 
-        now = time.monotonic()
-        disliked_topics, dislike_digest = _effective_recommendation_dislikes()
-        if (
-            recommendation_snapshot_cache is not None
-            and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
-            and now < recommendation_snapshot_expires_at
-            and recommendation_snapshot_dislike_digest == dislike_digest
-        ):
-            return recommendation_snapshot_cache.model_copy(deep=True)
+        _, dislike_digest = _effective_recommendation_dislikes()
+        cached = _cached_recommendations(dislike_digest)
+        if cached is not None:
+            return cached
 
         async with recommendation_snapshot_lock:
-            now = time.monotonic()
             disliked_topics, dislike_digest = _effective_recommendation_dislikes()
-            if (
-                recommendation_snapshot_cache is not None
-                and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
-                and now < recommendation_snapshot_expires_at
-                and recommendation_snapshot_dislike_digest == dislike_digest
-            ):
-                return recommendation_snapshot_cache.model_copy(deep=True)
-            snapshot, snapshot_expires_at = await _load_recommendations(disliked_topics)
+            cached = _cached_recommendations(dislike_digest)
+            if cached is not None:
+                return cached
+            snapshot, snapshot_expires_at, state = await _load_recommendations(disliked_topics)
             latest_topics, latest_digest = _effective_recommendation_dislikes()
             if latest_digest != dislike_digest:
-                snapshot, snapshot_expires_at = await _load_recommendations(latest_topics)
+                snapshot, snapshot_expires_at, state = await _load_recommendations(latest_topics)
                 dislike_digest = latest_digest
+            if _feed_version(state.pending_ids) != state.newest_id:
+                # A concurrent feedback/serve committed during a top-up. Read
+                # once without consuming another batch or generating more copy.
+                snapshot, snapshot_expires_at, state = await _load_recommendations(
+                    latest_topics, allow_top_up=False
+                )
             recommendation_snapshot_cache = snapshot.model_copy(deep=True)
+            recommendation_snapshot_state = state
             recommendation_snapshot_cached_at = time.monotonic()
             recommendation_snapshot_expires_at = snapshot_expires_at
             recommendation_snapshot_dislike_digest = dislike_digest
