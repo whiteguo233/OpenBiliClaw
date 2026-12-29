@@ -1416,6 +1416,97 @@ async def test_pipeline_target_zero_keeps_admission_unbounded(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_admission_preserves_raw_seen_keys_from_legacy_adapters(tmp_path: Path) -> None:
+    class LegacyEngine(_BatchRecordingEvalEngine):
+        @staticmethod
+        def _candidate_view_keys(item: DiscoveredContent) -> set[str]:
+            return {item.bvid}
+
+    db = Database(tmp_path / "legacy-ledger.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bilibili", ["BVlegacy"])
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key="bilibili:BVlegacy",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    content_id="BVlegacy",
+                    title="旧记录",
+                )
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=LegacyEngine(), pool_target_count=0
+        )
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=1, flush=True)
+        assert result == {"evaluated": 1, "cached": 0, "rejected": 1}
+        assert db.count_discovery_candidates_by_status()["rejected_recently_viewed"] == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_queue_scoped_history_only_for_active_admission_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "admission-ledger.db")
+    db.initialize()
+    try:
+        engine = _BatchRecordingEvalEngine()
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=engine, pool_target_count=0
+        )
+        lookups: list[set[str]] = []
+        full_reads: list[bool] = []
+        find = db.find_seen_item_keys
+        read_all = db.get_seen_content_keys
+
+        def scope(keys: list[str]) -> set[str]:
+            lookups.append(set(keys))
+            return find(keys)
+
+        def full() -> set[str]:
+            full_reads.append(True)
+            return read_all()
+
+        monkeypatch.setattr(db, "find_seen_item_keys", scope)
+        monkeypatch.setattr(db, "get_seen_content_keys", full)
+        assert pipeline.admit_evaluated(limit=3) == {"cached": 0, "rejected": 0}
+        await pipeline.drain_pending(profile=_build_profile(), batch_size=3, flush=True)
+        assert lookups == [] and full_reads == []
+
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"youtube:{n}",
+                    source_platform="youtube",
+                    source_strategy="search",
+                    content_id=str(n),
+                    title=f"镜头 {n}",
+                )
+                for n in range(3)
+            ]
+        )
+        claim = pipeline.claim_batch(limit=3)
+        assert claim is not None
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        db.mark_items_seen("yt", ["0"])
+        result = await pipeline.complete_claim(outcome, admission_limit=1)
+        assert result["cached"] == result["rejected"] == 1
+        assert lookups == [{"youtube:0", "youtube:1", "youtube:2"}]
+        remaining = {"1", "2"} - {pipeline.last_admitted_items[0].content_id}
+        db.mark_items_seen("youtube", remaining)
+        assert pipeline.admit_evaluated(limit=3) == {"cached": 0, "rejected": 1}
+        assert lookups[-1] == {f"youtube:{n}" for n in remaining}
+        assert not full_reads
+        assert engine.batch_lengths == [3]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_pipeline_retries_evaluated_rows_left_when_pool_fills_mid_admission(
     tmp_path: Path,
 ) -> None:

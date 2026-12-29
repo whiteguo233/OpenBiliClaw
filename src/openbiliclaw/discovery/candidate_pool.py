@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from openbiliclaw.discovery.engine import DiscoveredContent
@@ -20,6 +21,11 @@ from openbiliclaw.discovery.temporal import (
 )
 from openbiliclaw.saved_sync.identity import make_item_key
 from openbiliclaw.sources.platforms import normalize_source_platform
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+logger = logging.getLogger(__name__)
 
 PENDING_EVAL = "pending_eval"
 EVALUATING = "evaluating"
@@ -138,6 +144,48 @@ def candidate_key_for(item: DiscoveredContent) -> str:
     digest_source = f"{platform}:{item.title}:{item.author_name or item.up_name}"
     digest = hashlib.sha256(digest_source.encode("utf-8")).hexdigest()[:24]
     return f"{platform}:fallback:{digest}"
+
+
+def seen_keys_for_candidates(
+    database: object,
+    contents: Sequence[DiscoveredContent],
+    keys_for: Callable[[DiscoveredContent], set[str]],
+) -> set[str]:
+    """Fetch seen keys for a scoring or admission batch, with a legacy ledger fallback."""
+    if not contents:
+        return set()
+    lookup = getattr(database, "find_seen_item_keys", None)
+    if callable(lookup):
+        keys: set[str] = set()
+        for item in contents:
+            aliases = keys_for(item)
+            canonical = {key for key in aliases if ":" in key}
+            if aliases and not canonical:
+                # A legacy adapter may expose only bare BVIDs.
+                break
+            keys.update(canonical)
+        else:
+            if not keys:
+                return set()
+            try:
+                return set(lookup(sorted(keys)))
+            except Exception:
+                logger.debug("Scoped seen lookup failed, reading the ledger", exc_info=True)
+
+    for name in (
+        "get_seen_content_keys",
+        "get_recent_viewed_content_keys",
+        "get_seen_bvids",
+        "get_recent_viewed_bvids",
+    ):
+        get_recent = getattr(database, name, None)
+        if callable(get_recent):
+            try:
+                return {str(item).strip() for item in get_recent() if str(item).strip()}
+            except Exception:
+                logger.debug("%s failed", name, exc_info=True)
+                return set()
+    return set()
 
 
 def resolve_content_type(item_content_type: object, platform: str) -> str:

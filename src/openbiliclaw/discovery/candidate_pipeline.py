@@ -24,6 +24,7 @@ from openbiliclaw.discovery.candidate_pool import (
     discovered_content_to_candidate_write,
     discovery_candidate_pending_cap,
     row_to_discovered_content,
+    seen_keys_for_candidates,
 )
 from openbiliclaw.discovery.temporal import evaluate_temporal_eligibility
 from openbiliclaw.llm.base import classify_llm_unavailability
@@ -622,7 +623,7 @@ class DiscoveryCandidatePipeline:
         await self._normalize_evaluated_items(
             [item for item in items if item.evaluation_failure is None]
         )
-        recently_viewed = self._recent_viewed_content_keys()
+        recently_viewed = seen_keys_for_candidates(self.database, items, self._candidate_view_keys)
         updated_ids, deferred_count, blocked_count = self._persist_evaluations(
             rows,
             items,
@@ -842,11 +843,9 @@ class DiscoveryCandidatePipeline:
         if self._pool_full():
             return {"evaluated": 0, "cached": 0, "rejected": 0}
 
-        recently_viewed = self._recent_viewed_content_keys()
         admitted_items: list[DiscoveredContent] = []
         retry_cached, retry_rejected = self._admit_evaluated_candidates(
             limit=claim_limit,
-            recently_viewed=recently_viewed,
             admitted_items=admitted_items,
         )
         if self._pool_full():
@@ -972,7 +971,6 @@ class DiscoveryCandidatePipeline:
         admitted_items: list[DiscoveredContent] = []
         cached, rejected = self._admit_evaluated_candidates(
             limit=max(0, int(limit)),
-            recently_viewed=self._recent_viewed_content_keys(),
             admitted_items=admitted_items,
         )
         self.last_admitted_items = admitted_items
@@ -982,7 +980,6 @@ class DiscoveryCandidatePipeline:
         self,
         *,
         limit: int,
-        recently_viewed: set[str],
         admitted_items: list[DiscoveredContent],
     ) -> tuple[int, int]:
         get_rows = getattr(self.database, "get_evaluated_discovery_candidates_for_admission", None)
@@ -1002,7 +999,9 @@ class DiscoveryCandidatePipeline:
         accepted = [(dict(row), row_to_discovered_content(dict(row))) for row in rows]
         return self._admit_until_full(
             accepted,
-            recently_viewed=recently_viewed,
+            recently_viewed=seen_keys_for_candidates(
+                self.database, [item for _, item in accepted], self._candidate_view_keys
+            ),
             admitted_items=admitted_items,
             limit=limit,
         )
@@ -1805,22 +1804,6 @@ class DiscoveryCandidatePipeline:
             except Exception:
                 logger.debug("xhs_self_nickname_provider failed", exc_info=True)
         return str(self.xhs_self_nickname or "").strip()
-
-    def _recent_viewed_content_keys(self) -> set[str]:
-        get_recent = getattr(self.database, "get_seen_content_keys", None)
-        if not callable(get_recent):
-            get_recent = getattr(self.database, "get_recent_viewed_content_keys", None)
-        if not callable(get_recent):
-            get_recent = getattr(self.database, "get_seen_bvids", None)
-        if not callable(get_recent):
-            get_recent = getattr(self.database, "get_recent_viewed_bvids", None)
-        if not callable(get_recent):
-            return set()
-        try:
-            return {str(item).strip() for item in get_recent() if str(item).strip()}
-        except Exception:
-            logger.debug("recent viewed content keys unavailable", exc_info=True)
-            return set()
 
     def _candidate_view_keys(self, item: DiscoveredContent) -> set[str]:
         view_key_fn = getattr(self.discovery_engine, "_candidate_view_keys", None)

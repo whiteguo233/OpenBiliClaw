@@ -3187,40 +3187,11 @@ class ContentDiscoveryEngine:
         return final_scores
 
     def _recent_viewed_content_keys(self, contents: Sequence[DiscoveredContent]) -> set[str]:
-        """Look up only the current candidates, keeping legacy ledger adapters usable."""
-        database = getattr(self, "_database", None)
-        lookup = getattr(database, "find_seen_item_keys", None)
-        if callable(lookup):
-            # The durable ledger stores canonical keys. Bare BVIDs only
-            # exist in the compatibility sets below.
-            keys = sorted(
-                {k for item in contents for k in self._candidate_view_keys(item) if ":" in k}
-            )
-            if not keys:
-                return set()
-            try:
-                return set(lookup(keys))
-            except Exception:
-                logger.debug("Scoped seen lookup failed, reading the ledger", exc_info=True)
-        get_recent = getattr(database, "get_seen_content_keys", None)
-        log_name = "get_seen_content_keys"
-        if not callable(get_recent):
-            get_recent = getattr(database, "get_recent_viewed_content_keys", None)
-            log_name = "get_recent_viewed_content_keys"
-        if not callable(get_recent):
-            get_recent = getattr(database, "get_seen_bvids", None)
-            log_name = "get_seen_bvids"
-        if not callable(get_recent):
-            get_recent = getattr(database, "get_recent_viewed_bvids", None)
-            log_name = "get_recent_viewed_bvids"
-        if not callable(get_recent):
-            return set()
-        try:
-            raw = get_recent()
-        except Exception:
-            logger.debug("%s failed", log_name, exc_info=True)
-            return set()
-        return {str(item).strip() for item in raw if str(item).strip()}
+        from openbiliclaw.discovery.candidate_pool import seen_keys_for_candidates
+
+        return seen_keys_for_candidates(
+            getattr(self, "_database", None), contents, self._candidate_view_keys
+        )
 
     @staticmethod
     def _candidate_view_keys(content: DiscoveredContent) -> set[str]:

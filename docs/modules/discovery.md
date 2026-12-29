@@ -124,6 +124,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
 | `evaluate_content_batch()`、`cache_admission_block_reason()` 和 `cache_evaluated_results_detailed()` | 三处按同一内容键检查已看。B 站兼容裸编号，带冒号的完整键不会被当成另一个平台的裸编号。 |
+| `candidate_pool.seen_keys_for_candidates(database, contents, keys_for)` | 供评分、`complete_claim()` 和 `admit_evaluated()` 共用。按本次候选的规范键批量查已看记录。适配器仅提供裸编号或批查不可用时沿用旧接口。 |
 | `ContentDiscoveryEngine(compact_evaluation_json=True)` | 仅回放使用的紧凑格式有独立的批量 LLM 评分缓存。同一引擎切换格式后重新评分，切回时仍能命中原版。默认提示、回退提示和 Jev 不变。 |
 | `build_canonical_evaluation_batch()` 探索模式 | 混合队列只为原策略精确等于 `explore` 的单项附加 `mode=explore`。其余项沿用默认 `normal`，平台浏览入口的名称包含 explore 时也不能自动获得例外。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 风格限额 | 先按原顺序保留每种风格得分最高的 8 条。边界同分时，从同分尾部寻找能增加话题或作者的替换。话题先看 `topic_group`，缺失时看 `topic_key`。保留唯一话题，只有同时增加话题且引入整批未见的作者时，才能用新作者换掉唯一作者。应用于新评分和命中缓存的批次，缓存仍保留原始评分。 |
@@ -999,6 +1000,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 已看按站点核对 | ✅ | 外站的原生编号即使以 BV 开头也只按站点身份核对。已看的同站内容继续跳过模型评分。 |
 | 网页与嵌套编号去重 | ✅ | 评分与写入前按 `item_key` 检查已看记录。只有网址的网页沿用网址生成的键，外站的存储键不会被再次加上平台前缀。 |
 | 只查当前候选的已看状态 | ✅ | 评分和写入前只向 SQLite 请求当前候选的去重内容键。兼容读取全量或近期已看集合的旧存储适配器。 |
+| 已评待入库按需查已看 | ✅ | 队列取到待处理内容后才批量查已看状态。空队列不读历史。只提供裸编号的旧接口仍走兼容读取。 |
 | 保留同分候选的不同话题和作者 | ✅ | 系列限额后，风格名额只在边界同分时调整。统计达到该分数的整批保留项，保护每个已有话题和不同作者总数。无话题的候选不能替掉有话题的卡。 |
 | 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
 | 免费日期字段有界纠错 | ✅ | 时间契约无效或遗漏原文明示的完整截止时刻时，以本次局部ID单独重评一次；不改相关性分数，仍验证逐字证据/时区/日期/分类与范围；失败保留未验证状态 |
