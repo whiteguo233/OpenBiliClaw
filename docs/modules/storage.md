@@ -189,6 +189,7 @@
 | 排除后补位 | 已实现 | SQLite 推荐快照用本次排除表和避雷表判断缺口。仅在排除影响本页供给时读取未截断的库存，在同一事务重新应用主题上限，平台保底项仍排在末尾。 |
 | 严格日期与待办 | 已实现 | 经典池备货、缓存补评和惊喜候选先核对 B 站严格发布日期，再截断结果或领取复审。不会按用户日期偏好清理库存。 |
 | 备货时的主题筛选 | 已实现 | 补写计数与领取先排除精确避雷项，移除偏好时原行仍可使用。 |
+| 补写库存与顺序 | 已实现 | 单次隔离读取复用已看集合、日期和避雷表，先排除明确避开的已有文案，再算每组剩余名额。 |
 | 待展示日期 | 已实现 | 读取已推荐但未处理的卡片，先检查 B 站严格日期和内容时效，再取所需条数。缺平台的旧行按保存的来源策略判断。 |
 | 日期计算 | 已实现 | 每次扫描按同一时刻解析严格范围，软偏好跳过这一计算。下次扫描重新取值。 |
 | 提交与未读 | 已实现 | 经典推荐写入前复核严格发布日期。统计未读和挑选通知时先排除已经反馈的记录，然后核对时效与严格日期。 |
@@ -930,6 +931,7 @@ backlog = db.get_pool_candidates_needing_delight_score(
 - `get_ranked_delight_candidates()` 是生产相对精选 API；送达不等于已读，`include_delivered=True` 重灌仍可展示未读卡，`include_liked=True` 保留未消费点赞卡。点赞保留项优先占用名额；保留数超过池缩小后的名额时不删除已有点赞。普通推荐历史不作为新的惊喜供给；用户明确点赞且尚未消费的旧惊喜仍按点赞保留合同处理。
 - `set_delight_dislikes_provider()` 由 RuntimeContext 注入，回调解析当前 SoulEngine，热重载不持旧引用；隔离库存读继承该回调。CLI/独立引擎通过 `set_delight_disliked_topics()` 提供画像快照。避雷语义复用推荐出口：类别词只精确匹配结构化 topic，限定短语才匹配正文；惊喜不执行全灭恢复。
 - `get_pool_candidates_needing_copy()` 和 `count_pool_readiness()` 中的 `admitted_pending_copy`、`admitted_pending_available` 在名额和主题上限之前排除结构化主题完全命中的待写项。使用相同的当前偏好回调或独立画像快照。原始库存与待分类数量保留。
+- `load_pool_copy_snapshot(xhs_self_nickname=...)` 返回 `PoolCopySnapshot`。`readiness` 包含补写专用的可展示数、已有文案数、待写数与可增加展示名额的待写数，`candidate_rows` 先列出能增加展示名额的候选，再按原顺序列出其余候选。事务在调用模型之前关闭。`count_pool_readiness()` 的已有文案数保留库存口径。
 - `dynamic_delight_threshold(default_threshold=...)` 是尾分诊断，非空时可低于默认分；默认仅为空池兼容值。`get_delight_candidates(min_delight_score=...)` / `count_delight_candidates(...)` 保留旧显式分数查询；生产入口不得再以该分数查询代替精确名额。
 - backlog 只领取正式文案就绪、分数或快照仍需同步的行，排除已读及普通推荐历史（未消费点赞例外），优先 fresh 后 shown / suppressed，避雷过滤在 batch limit 前完成，避免旧历史或被禁主题挤占首轮准备名额；`min_relevance_score=None` 只使用来源准入线（包括 exact `explore` 的 0.58），默认 0.55 shortlist 仍不能绕过来源准入。全部合格行准备好正式快照，后续相对晋级不再异步补 reason/hook。`min_delight_score_for_reason` 保留旧调用形状，不再清空低于动态尾分的正式快照。
 - `mark_delight_viewed()` 将 fresh 行原子改为 shown，释放 raw headroom；原始素材计数也排除旧库遗留的 fresh + delight_seen 行，避免已消费内容占住来源补货空间。

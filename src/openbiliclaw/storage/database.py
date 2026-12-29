@@ -310,6 +310,14 @@ class PoolMaintenanceDeferredError(PoolMaintenanceSnapshotUnavailableError):
 
 
 @dataclass(frozen=True)
+class PoolCopySnapshot:
+    """Copy-specific readiness and prioritized rows from one pool read."""
+
+    readiness: dict[str, int]
+    candidate_rows: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
 class PoolServeSnapshot:
     """One consistent, connection-isolated read for the recommendation hot path."""
 
@@ -3099,15 +3107,20 @@ class Database:
         xhs_self_nickname: str = "",
     ) -> dict[str, int]:
         """Read exact inventory using a short-lived connection."""
+        with self._inventory_read() as isolated:
+            return isolated.count_pool_readiness(xhs_self_nickname=xhs_self_nickname)
+
+    @contextmanager
+    def _inventory_read(self) -> Iterator[Database]:
+        """Share read-only caches within one short transaction, including on failure."""
         isolated = self._isolated_database(busy_timeout_ms=_INTERACTIVE_DB_BUSY_TIMEOUT_MS)
         isolated._preserve_read_transaction = True
         try:
             isolated.conn.execute("BEGIN")
             isolated._snapshot_delight_thresholds = {}
             isolated._snapshot_available_query_rows = {}
-            counts = isolated.count_pool_readiness(xhs_self_nickname=xhs_self_nickname)
+            yield isolated
             isolated.conn.commit()
-            return counts
         except Exception:
             isolated.conn.rollback()
             raise
@@ -3132,12 +3145,7 @@ class Database:
         could observe different WAL states. Runs on a short-lived connection
         so a tab-count refresh never contends with the process-shared one.
         """
-        isolated = self._isolated_database(busy_timeout_ms=_INTERACTIVE_DB_BUSY_TIMEOUT_MS)
-        isolated._preserve_read_transaction = True
-        try:
-            isolated.conn.execute("BEGIN")
-            isolated._snapshot_delight_thresholds = {}
-            isolated._snapshot_available_query_rows = {}
+        with self._inventory_read() as isolated:
             viewed_content_keys, _ = isolated._seen_state_on(isolated.conn)
             rows = isolated._load_available_pool_candidate_rows_on(
                 isolated.conn,
@@ -3145,16 +3153,6 @@ class Database:
                 xhs_self_nickname=xhs_self_nickname,
                 _viewed_content_keys=viewed_content_keys,
             )
-            isolated.conn.commit()
-        except Exception:
-            isolated.conn.rollback()
-            raise
-        finally:
-            isolated._snapshot_delight_thresholds = None
-            isolated._snapshot_delight_rows = None
-            isolated._snapshot_available_query_rows = None
-            isolated._preserve_read_transaction = False
-            isolated.close()
         counts: dict[str, int] = defaultdict(int)
         for row in rows:
             counts[_pool_row_content_family(row)] += 1
@@ -9667,6 +9665,7 @@ class Database:
         _now: datetime | None = None,
         _delight_threshold: float | _DelightReservation | None = None,
         full_rows: bool = False,
+        _exclude_topics: frozenset[str] = frozenset(),
     ) -> list[dict[str, Any]]:
         """Load rows counted by the frontend-visible pool availability gate.
 
@@ -9704,6 +9703,8 @@ class Database:
                 "temporal_evidence_complete"
             )
         )
+        if _exclude_topics and not full_rows:
+            projection += ", topic_key, pool_topic_label"
         sql = f"""
             SELECT {projection}
             FROM content_cache
@@ -9753,7 +9754,10 @@ class Database:
             rows,
             viewed_content_keys=viewed_content_keys,
             now=_now,
+            exclude_topics=_exclude_topics,
         )
+        if max_per_topic_group <= 0:
+            return filtered
         return self._apply_pool_topic_window(
             filtered,
             max_per_topic_group=max_per_topic_group,
@@ -10250,6 +10254,7 @@ class Database:
         xhs_self_nickname: str = "",
         limit: int | None = None,
         _viewed_content_keys: set[str] | None = None,
+        _now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Load classified rows that can enter the pool after copy generation."""
 
@@ -10308,6 +10313,7 @@ class Database:
                 viewed_content_keys=viewed_content_keys,
                 limit=max_rows,
                 exclude_topics=frozenset(terms),
+                now=_now,
             )
 
     @staticmethod
@@ -12867,22 +12873,40 @@ class Database:
         max_rows = max(0, int(limit))
         if max_rows == 0:
             return []
-        viewed_content_keys = self.get_recent_viewed_content_keys()
-        pending_rows = self._load_admitted_pending_copy_rows_on(
+        if eligible_available_first:
+            snapshot = self.load_pool_copy_snapshot(xhs_self_nickname=xhs_self_nickname)
+            return list(snapshot.candidate_rows[:max_rows])
+        return self._load_admitted_pending_copy_rows_on(
             self.conn,
             xhs_self_nickname=xhs_self_nickname,
-            limit=None if eligible_available_first else max_rows,
-            _viewed_content_keys=viewed_content_keys,
+            limit=max_rows,
         )
-        if not eligible_available_first:
-            return pending_rows
 
-        copy_ready_rows = self._load_available_pool_candidate_rows_on(
-            self.conn,
-            max_per_topic_group=0,
-            xhs_self_nickname=xhs_self_nickname,
-            _viewed_content_keys=viewed_content_keys,
-        )
+    def load_pool_copy_snapshot(self, *, xhs_self_nickname: str = "") -> PoolCopySnapshot:
+        """Measure the copy deficit and its replacements with the same live policy."""
+        from openbiliclaw.recommendation.exclusion import normalize_disliked_topics
+
+        topics = tuple(self._effective_pool_dislikes())
+        excluded = frozenset(normalize_disliked_topics(topics))
+        with self._inventory_read() as isolated:
+            isolated._delight_dislikes_provider = None
+            isolated.set_delight_disliked_topics(topics)
+            viewed = isolated.get_recent_viewed_content_keys()
+            now = datetime.now(UTC)
+            pending_rows = isolated._load_admitted_pending_copy_rows_on(
+                isolated.conn,
+                xhs_self_nickname=xhs_self_nickname,
+                _viewed_content_keys=viewed,
+                _now=now,
+            )
+            copy_ready_rows = isolated._load_available_pool_candidate_rows_on(
+                isolated.conn,
+                max_per_topic_group=0,
+                xhs_self_nickname=xhs_self_nickname,
+                _viewed_content_keys=viewed,
+                _now=now,
+                _exclude_topics=excluded,
+            )
         eligible_rows = self._select_admitted_pending_available_rows(
             pending_rows,
             copy_ready_rows=copy_ready_rows,
@@ -12892,7 +12916,15 @@ class Database:
             *eligible_rows,
             *(row for row in pending_rows if str(row.get("bvid") or "") not in eligible_ids),
         ]
-        return ordered[:max_rows]
+        return PoolCopySnapshot(
+            readiness={
+                "available": len(self._apply_pool_topic_window(copy_ready_rows)),
+                "copy_ready": len(copy_ready_rows),
+                "admitted_pending_copy": len(pending_rows),
+                "admitted_pending_available": len(eligible_rows),
+            },
+            candidate_rows=tuple(ordered),
+        )
 
     def update_pool_copy(
         self,

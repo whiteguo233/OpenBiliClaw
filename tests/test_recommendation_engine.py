@@ -4427,6 +4427,90 @@ async def test_copy_skips_exact_bans_before_limit_and_recovers_after_removal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("copy_target", "display_target"), [(3, 0), (1, 3)])
+async def test_hidden_ready_copy_does_not_crowd_out_an_eligible_replacement(
+    tmp_path: Path, copy_target: int, display_target: int
+) -> None:
+    db = Database(tmp_path / "copy-replacement.db")
+    db.initialize()
+    try:
+        for i in range(3):
+            _seed_visible(
+                db,
+                f"BVblocked{i}",
+                title="已经写好",
+                topic_key="营销直播",
+                topic_group="摄影",
+                source="search",
+            )
+        for i in range(4):
+            db.cache_content(
+                f"BVallowed{i}",
+                title=f"风景摄影 {i}",
+                topic_group="摄影",
+                topic_key=f"摄影手记{i}",
+                style_key="tutorial",
+                source="search",
+                relevance_score=0.9,
+            )
+        topics = ["营销直播"]
+        db.set_delight_dislikes_provider(lambda: topics)
+        profile = _build_profile()
+        profile.preferences.disliked_topics = topics
+        llm = _CopyReadyExpressionLLM()
+        engine = RecommendationEngine(
+            llm=llm,
+            database=db,
+            copy_ready_target_count=copy_target,
+            pool_available_target_count=display_target,
+        )
+        assert engine.count_pending_expression_copy_demand() == 3
+        assert await engine.drain_pending_expression_copy(profile=profile) == 3
+        assert llm.batch_sizes == [3]
+        assert engine.count_pending_expression_copy_demand() == 0
+        topics.clear()
+        assert db.count_pool_readiness()["copy_ready"] == 6
+        assert len(db.get_pool_candidates_needing_copy(limit=10)) == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_copy_snapshot_reads_empty_live_override_once_per_drain(tmp_path: Path) -> None:
+    db = Database(tmp_path / "live-copy.db")
+    db.initialize()
+    try:
+        db.cache_content(
+            "BVmemory",
+            title="旧式相机",
+            topic_group="摄影",
+            source="search",
+            style_key="tutorial",
+            relevance_score=0.91,
+        )
+        reads = 0
+
+        def current_dislikes() -> list[str]:
+            nonlocal reads
+            reads += 1
+            return []
+
+        db.set_delight_dislikes_provider(current_dislikes)
+        profile = _build_profile()
+        profile.preferences.disliked_topics = ["摄影"]
+        engine = RecommendationEngine(
+            llm=_CopyReadyExpressionLLM(), database=db, copy_ready_target_count=1
+        )
+        assert await engine.drain_pending_expression_copy(profile=profile) == 1
+        assert reads == 1
+        assert not db.conn.in_transaction
+        assert engine.count_pending_expression_copy_demand() == 0
+        assert reads == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_copy_ready_target_fills_only_deficit_and_leaves_deep_backlog() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         db = Database(Path(tmpdir) / "test.db")

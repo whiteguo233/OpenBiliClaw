@@ -91,7 +91,7 @@ if TYPE_CHECKING:
     from openbiliclaw.runtime.serve_snapshot import ServeSnapshotStore
     from openbiliclaw.runtime.task_registry import BackgroundTaskRegistry
     from openbiliclaw.soul.profile import SoulProfile
-    from openbiliclaw.storage.database import Database
+    from openbiliclaw.storage.database import Database, PoolCopySnapshot
 
 logger = logging.getLogger(__name__)
 _DEFAULT_EXPRESSION_BATCH_SIZE = 30
@@ -729,18 +729,17 @@ class RecommendationEngine:
         the legacy drain-to-backlog behavior.
         """
 
-        readiness = self._pool_readiness_counts()
+        snapshot = self._load_copy_snapshot()
+        readiness = snapshot.readiness if snapshot is not None else self._pool_readiness_counts()
         return self._pending_expression_copy_demand(readiness)
 
-    def _expression_copy_drain_limit(self, requested_limit: int) -> int:
-        """Bound one lock-owned drain without weakening legacy behavior."""
-
-        requested = max(0, int(requested_limit))
-        target = self.copy_ready_target_count
-        if requested <= 0 or target <= 0:
-            return requested
-        readiness = self._pool_readiness_counts()
-        return min(requested, self._pending_expression_copy_demand(readiness))
+    def _load_copy_snapshot(self) -> PoolCopySnapshot | None:
+        """Keep the legacy drain when no watermark or isolated reader is configured."""
+        if self.copy_ready_target_count <= 0:
+            return None
+        if not callable(getattr(self._database, "load_pool_copy_snapshot", None)):
+            return None
+        return self._database.load_pool_copy_snapshot(xhs_self_nickname=self._xhs_self_nickname())
 
     async def serve(
         self,
@@ -1928,11 +1927,7 @@ class RecommendationEngine:
             # Re-read canonical ready inventory *inside* the expression lock.
             # This is what prevents two queued drains from both observing the
             # same deficit and overfilling the high watermark.
-            effective_limit = self._expression_copy_drain_limit(limit)
-            candidates = self._load_pool_candidates_needing_copy(
-                limit=effective_limit,
-                eligible_available_first=self.copy_ready_target_count > 0,
-            )
+            candidates = self._load_pool_candidates_needing_copy(limit=limit)
             if not candidates:
                 return 0
 
@@ -5903,12 +5898,21 @@ class RecommendationEngine:
         self,
         *,
         limit: int,
-        eligible_available_first: bool = False,
     ) -> list[DiscoveredContent]:
+        if limit <= 0:
+            return []
+        snapshot = self._load_copy_snapshot()
+        if snapshot is not None:
+            limit = min(limit, self._pending_expression_copy_demand(snapshot.readiness))
+            return self._rows_to_discovered(list(snapshot.candidate_rows[:limit]))
+
+        prioritize_available = self.copy_ready_target_count > 0
+        if prioritize_available:
+            limit = min(limit, self._pending_expression_copy_demand(self._pool_readiness_counts()))
         rows = self._database.get_pool_candidates_needing_copy(
             limit=limit,
             xhs_self_nickname=self._xhs_self_nickname(),
-            eligible_available_first=eligible_available_first,
+            eligible_available_first=prioritize_available,
         )
         return self._rows_to_discovered(rows)
 
