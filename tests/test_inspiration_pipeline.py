@@ -19,6 +19,14 @@ import pytest
 
 from openbiliclaw.config import DiscoveryConfig, derive_inspiration_breadth_params
 from openbiliclaw.discovery.inspiration import AxisRow, ExaPreviewItem, SecondaryInterest
+from openbiliclaw.llm.base import (
+    LLMAuthError,
+    LLMBudgetExhaustedError,
+    LLMInvalidRequestError,
+    LLMRateLimitError,
+    LLMResponseError,
+    LLMTimeoutError,
+)
 from openbiliclaw.runtime.inspiration_pipeline import InspirationKeywordPipeline
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
@@ -816,6 +824,93 @@ async def test_axis_keyword_retry_only_once_then_deterministic_fallback(db: Data
     assert len(llm.calls) == 2
     assert telemetry["llm_call_failed"] is True
     assert axes == [] and candidates == []
+
+
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        LLMAuthError("invalid api key"),
+        LLMBudgetExhaustedError("daily allowance reached"),
+        LLMRateLimitError("too many tokens per minute"),
+        LLMTimeoutError("deadline exceeded"),
+        ConnectionError("connection reset"),
+        RuntimeError("HTTP 503 service unavailable"),
+        LLMResponseError("returned reasoning but no final content (finish_reason=length)"),
+        RuntimeError("content_filter"),
+    ],
+)
+async def test_axis_keyword_does_not_retry_terminal_causes_with_token_hints(
+    db: Database, rejection: Exception
+) -> None:
+    wrapper = RuntimeError("upstream failed for max_tokens=16384")
+    wrapper.__cause__ = rejection
+    llm = _MaxTokensLLM(payload=_valid_axis_payload(), errors=[wrapper])
+
+    axes, _, telemetry = await _run_axis_call(
+        _axis_call_pipeline(db, llm), interests=8, platforms=6
+    )
+
+    assert llm.max_tokens_seen == [16384]
+    assert not axes
+    assert telemetry["llm_call_failed"] and not telemetry["max_tokens_retry"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "max_tokens is an unsupported parameter",
+        "invalid JSON schema (max_tokens=16384)",
+        "max_completion_tokens must be positive",
+        "max_tokens must be greater than 0",
+        "max_tokens=16384; image count exceeds the maximum allowed",
+        "too many tokens per minute for max_tokens=16384",
+        "max_tokens=16384, too many image attachments",
+        "max_tokens expired: finish_reason=length, increase max_tokens",
+        "image count exceeds the maximum",
+        "reduce the length of the tool name",
+        "too many tokens per minute",
+        "invalid choice for context length mode",
+        "invalid_request: input tokens exceed the maximum input length",
+    ],
+)
+async def test_axis_keyword_ignores_incidental_length_references(
+    db: Database, message: str
+) -> None:
+    llm = _MaxTokensLLM(errors=[LLMInvalidRequestError(message)])
+
+    _, _, telemetry = await _run_axis_call(_axis_call_pipeline(db, llm), interests=8, platforms=6)
+
+    assert llm.max_tokens_seen == [16384]
+    assert telemetry["llm_call_failed"] and not telemetry["max_tokens_retry"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "HTTP 400: context_length_exceeded",
+        "Requested 19000 tokens, maximum context length is 16384 tokens",
+        "Your request exceeds the context window",
+        "Error code: 400 - max_tokens: too large for this model",
+        "max_completion_tokens must be less than or equal to 8192",
+        "max_tokens must be in [1,8192]",
+        "max_tokens 超出模型上限",
+        "max_tokens不能超过8192",
+        "max_tokens cannot be greater than 8192",
+        "context budget exceeded; split the task or shorten history",
+        "too many tokens requested",
+    ],
+)
+async def test_axis_keyword_recovers_a_wrapped_size_rejection(db: Database, message: str) -> None:
+    wrapper = RuntimeError("request rejected")
+    wrapper.__cause__ = LLMInvalidRequestError(message)
+    llm = _MaxTokensLLM(payload=_valid_axis_payload(), errors=[wrapper])
+
+    axes, _, telemetry = await _run_axis_call(
+        _axis_call_pipeline(db, llm), interests=8, platforms=6
+    )
+
+    assert llm.max_tokens_seen == [16384, 8192]
+    assert axes and telemetry["max_tokens_retry"] and not telemetry["llm_call_failed"]
 
 
 async def test_non_max_tokens_error_does_not_retry(db: Database) -> None:

@@ -967,6 +967,7 @@ PyInstaller + Ollama/Tailnet/可选模型资源
 ```text
 profile-based seeds → check archive setting and dislikes → balance domains → clear blocked parents → skip empty selections
 platform → regular or exploration pool → recent terms for prompt → await model and axis comparison → refresh active families → rank and allocate → recheck pool at enqueue
+inspiration generation → inspect rejection and causes → lower output cap once for recoverable size errors → parse or use the lane’s fallback
 proposed axes → same-interest match or vector merge → write evidence → accepted keywords by pool → credit each surviving axis once → separate search consumption and admission backfill
 query inspiration → configured provider chain
                   ├ optional Parallel Search MCP ← title / URL / excerpts  ← https://search.parallel.ai/mcp

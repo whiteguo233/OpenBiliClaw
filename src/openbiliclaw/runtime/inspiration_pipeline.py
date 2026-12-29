@@ -40,11 +40,17 @@ from openbiliclaw.discovery.inspiration import (
     materialize_platform_keywords,
 )
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
+from openbiliclaw.llm.base import (
+    classify_llm_failure_kind,
+    is_llm_moderation_error,
+    is_reasoning_budget_exhausted,
+)
 from openbiliclaw.llm.embedding import cosine_similarity
 from openbiliclaw.llm.prompts import (
     build_inspiration_axis_keyword_prompt,
     platform_supply_advantage,
 )
+from openbiliclaw.llm.sponsored_errors import blocks_sponsored_repair
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.runtime.keyword_planner import (
     _AXIS_BACKFILL_MIN_INTERVAL_HOURS,
@@ -80,28 +86,43 @@ logger = logging.getLogger(__name__)
 _AXIS_EMBEDDING_MERGE_THRESHOLD = 0.92
 _AXIS_EMBEDDING_TIMEOUT_SECONDS = 4.0
 
-# Substrings that identify a max_tokens / context-length rejection surfaced by
-# the provider as a generic API error (there is no dedicated exception type —
-# openai_compatible passes max_tokens verbatim and the gateway returns a 400).
-# Only these errors trigger the bounded floor-retry (F2, Codex R1 S2); every
-# other exception falls straight through to the deterministic fallback.
-_MAX_TOKENS_ERROR_MARKERS: tuple[str, ...] = (
-    "max_tokens",
-    "max tokens",
-    "maximum tokens",
-    "max_completion_tokens",
-    "maximum context length",
-    "context length",
-    "context_length_exceeded",
-    "too many tokens",
-    "reduce the length",
-    "exceeds the maximum",
+# Some gateways echo the entire request, including max_tokens, in unrelated
+# errors. Require an upper-bound violation, not just the parameter name.
+_OUTPUT_TOO_LARGE = re.compile(
+    r"\bmax(?:imum)?(?:[_ ]completion)?[_ ]tokens?\b"
+    r"(?:\s*[:=]\s*\d+)?[: ]*(?:value )?"
+    r"(?:(?:is |was )?(?:too (?:large|high|long)|greater than)|"
+    r"(?:must not |cannot )?(?:be greater than|exceed)|"
+    r"(?:must|should) be (?:less than|at most|between|in \[|<=)|"
+    r"(?:不能|不得)?(?:超出|超过|过大|过长))",
+    flags=re.ASCII,
+)
+_CONTEXT_OVERFLOW = re.compile(
+    r"context_length_exceeded|maximum context length|"
+    r"exceed(?:s|ed)? (?:the )?context (?:length|window|budget)|"
+    r"context (?:length|window|budget) (?:is )?(?:exceed|too (?:large|long))|"
+    r"too many tokens requested"
 )
 
 
 def _is_max_tokens_error(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return any(marker in text for marker in _MAX_TOKENS_ERROR_MARKERS)
+    """Can a smaller output allowance recover this request?"""
+    if (
+        classify_llm_failure_kind(exc) is not None
+        or blocks_sponsored_repair(exc)
+        or is_llm_moderation_error(exc)
+        or is_reasoning_budget_exhausted(exc)
+    ):
+        return False
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current).lower()
+        if _CONTEXT_OVERFLOW.search(text) or _OUTPUT_TOO_LARGE.search(text):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def _evidence_source(url: str) -> str:
