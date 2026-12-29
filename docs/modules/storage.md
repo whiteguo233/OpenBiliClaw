@@ -199,6 +199,7 @@
 | 来源主题保留 | 已实现 | 领取、评估、入池及推荐历史信号可沿用首次写入的主题键，与评分大类分列。无需变更表结构。 |
 | 旧搜索主题核对 | 已实现 | 只对当前窗口内缺键的 B 站搜索记录查找。队列已入池，缓存与原队列的平台、策略、内容身份及关键词编号完全匹配，关键词的创建和使用时间与入池顺序一致才复用。已有主题或证据冲突时保留原值。 |
 | 首页快照核对 | 已实现 | 按最新推荐 ID 和窗口中各记录当前的反馈判断能否沿用原页。事件先到时，以实际落到推荐记录的处理结果为准。 |
+| 待展示记录分段读取 | 已实现 | 同一查询按顺序分段返回符合日期和时效的记录，各段补齐旧搜索主题。读满后提前关闭游标。 |
 | 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
 | 发现策略透传 | 已实现 | 仅为待展示行附带 `source_strategy`，供首页和只读预览复核同一准入规则。 |
 | 重启时的分数复核 | 已实现 | 只在分数落入两道门槛之间时按完整内容键查来源，跨平台同号记录各自适用所属策略的门槛。[边界与耗时](../testing/2026-12-28-recommendation-quality.md#重启时按需查策略) |
@@ -934,6 +935,7 @@ backlog = db.get_pool_candidates_needing_delight_score(
 - `get_pool_candidates_needing_copy()` 和 `count_pool_readiness()` 中的 `admitted_pending_copy`、`admitted_pending_available` 在名额和主题上限之前排除结构化主题完全命中的待写项。使用相同的当前偏好回调或独立画像快照。原始库存与待分类数量保留。
 - `load_pool_copy_snapshot(xhs_self_nickname=...)` 返回 `PoolCopySnapshot`。`readiness` 包含补写专用的可展示数、已有文案数、待写数与可增加展示名额的待写数，`candidate_rows` 先列出能增加展示名额的候选，再按原顺序列出其余候选。事务在调用模型之前关闭。`count_pool_readiness()` 的已有文案数保留库存口径。
 - `get_notification_candidate(min_confidence=0.82)` 读取当前避雷表一次。`get_eligible_notification_candidate(disliked_topics=..., min_confidence=0.82)` 使用调用者的快照。按置信度、时间及 ID 降序检查，均不写回，确认送达仍由 `mark_notification_sent()` 负责。
+- `iter_pending_recommendation_windows(window_size=40)` 按新批次优先、同批按原排序逐段返回尚未处理的记录。迭代与关闭在同一线程完成。`get_recommendations(limit=..., exclude_processed=True)` 仍只取一段。普通历史查询保留原来的倒序。
 - 有限定短语时，`load_pool_copy_snapshot()` 只在已有和待写两组都没有更合适的内容时保留短语命中。精确命中始终排除。普通库存计数和不启用目标的批量领取继续使用原口径。
 - `dynamic_delight_threshold(default_threshold=...)` 是尾分诊断，非空时可低于默认分；默认仅为空池兼容值。`get_delight_candidates(min_delight_score=...)` / `count_delight_candidates(...)` 保留旧显式分数查询；生产入口不得再以该分数查询代替精确名额。
 - backlog 只领取正式文案就绪、分数或快照仍需同步的行，排除已读及普通推荐历史（未消费点赞例外），优先 fresh 后 shown / suppressed，避雷过滤在 batch limit 前完成，避免旧历史或被禁主题挤占首轮准备名额；`min_relevance_score=None` 只使用来源准入线（包括 exact `explore` 的 0.58），默认 0.55 shortlist 仍不能绕过来源准入。全部合格行准备好正式快照，后续相对晋级不再异步补 reason/hook。`min_delight_score_for_reason` 保留旧调用形状，不再清空低于动态尾分的正式快照。

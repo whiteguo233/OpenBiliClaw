@@ -461,7 +461,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Discovery + backfill check text before vectors → keep source terms           │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
-│  Home & preview · recheck dates → alerts honor cooldown, votes and dislikes   │
+│  Home & preview · fill from eligible history → honor alert cooldown and votes │
 │  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
 │  Active interests → search, related seeds, exploration, rank and copy         │
 │  Platform and merged queries · prefer alternatives before dedup and caps      │

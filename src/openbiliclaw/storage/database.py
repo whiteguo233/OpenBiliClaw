@@ -25,7 +25,7 @@ import time
 import unicodedata
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -13498,11 +13498,38 @@ class Database:
         can apply a final per-IP cap before returning to the client —
         otherwise five 原神 / 提瓦特 items can land in one popup view.
         """
-        self._ensure_fresh_read()
         if exclude_processed:
-            limit = int(limit)
-            if limit <= 0:
-                return []
+            with closing(self.iter_pending_recommendation_windows(window_size=limit)) as windows:
+                return next(windows, [])
+        with closing(self._recommendation_history_cursor(limit, exclude_processed=False)) as cursor:
+            return [dict(row) for row in cursor]
+
+    def iter_pending_recommendation_windows(
+        self, *, window_size: int = 40
+    ) -> Generator[list[dict[str, Any]], None, None]:
+        """Stream newest pending batches in order. Close before awaiting other work."""
+        size = int(window_size)
+        if size <= 0:
+            return
+        with closing(self._recommendation_history_cursor(size, exclude_processed=True)) as cursor:
+            time_filter = self._pool_time_filter()
+            eligible = []
+            for stored in cursor:
+                row = dict(stored)
+                if not time_filter.allows(row):
+                    continue
+                eligible.append(row)
+                if len(eligible) == size:
+                    yield self._with_search_topics_on(self.conn, eligible)
+                    eligible = []
+            if eligible:
+                yield self._with_search_topics_on(self.conn, eligible)
+
+    def _recommendation_history_cursor(
+        self, limit: int, *, exclude_processed: bool
+    ) -> sqlite3.Cursor:
+        """Stream actionable rows for filtering, or limit the ordinary history query in SQL."""
+        self._ensure_fresh_read()
         admission_sql, admission_params = self._pool_admission_sql(
             score_expr="COALESCE(r.confidence, 0.0)",
             source_expr="c.source",
@@ -13529,7 +13556,7 @@ class Database:
         query_params: tuple[Any, ...] = (
             (*admission_params,) if exclude_processed else (*admission_params, limit)
         )
-        cursor = self.conn.execute(
+        return self.conn.execute(
             f"""
             SELECT
                 r.id,
@@ -13601,18 +13628,6 @@ class Database:
             """,
             query_params,
         )
-        with closing(cursor):
-            if not exclude_processed:
-                return [dict(row) for row in cursor]
-            time_filter = self._pool_time_filter()
-            eligible = []
-            for stored in cursor:
-                row = dict(stored)
-                if time_filter.allows(row):
-                    eligible.append(row)
-                    if len(eligible) == limit:
-                        break
-            return self._with_search_topics_on(self.conn, eligible)
 
     def count_recommendations(self) -> int:
         """Return the total number of stored recommendations."""

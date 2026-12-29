@@ -1,6 +1,8 @@
 """Keep the serving order across a database round trip to the home feed."""
 
+import asyncio
 import sqlite3
+from collections.abc import Generator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -121,11 +123,11 @@ def test_home_worker_refreshes_a_cached_page_on_feedback_from_another_connection
     class Reader(Database):
         reads = 0
 
-        def get_recommendations(
-            self, limit: int = 100, *, exclude_processed: bool = False
-        ) -> list[dict[str, Any]]:
+        def iter_pending_recommendation_windows(
+            self, *, window_size: int = 40
+        ) -> Generator[list[dict[str, Any]], None, None]:
             self.reads += 1
-            return super().get_recommendations(limit=limit, exclude_processed=exclude_processed)
+            return super().iter_pending_recommendation_windows(window_size=window_size)
 
     # A slow machine must not hide stale results by outliving the normal TTL.
     monkeypatch.setattr("openbiliclaw.api.app._RECOMMENDATION_SNAPSHOT_TTL_SECONDS", 60.0)
@@ -342,6 +344,85 @@ def test_home_tops_up_based_on_visible_cards_after_dislikes_and_series_cap(
             assert all(card["topic_label"] != "广告" for card in cards)
             assert [c["bvid"] for c in cards[new:]] == [c["bvid"] for c in preview.json()["items"]]
             assert db.count_recommendations() == 12 + new
+
+
+def test_home_history_scan_keeps_the_api_loop_free_and_stops_on_a_full_page(
+    tmp_path: Path,
+) -> None:
+    class Reader(Database):
+        on_event_loop = False
+        windows_read = 0
+        closed = False
+
+        def iter_pending_recommendation_windows(
+            self, *, window_size: int = 40
+        ) -> Generator[list[dict[str, Any]], None, None]:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self.on_event_loop = True
+            try:
+                for rows in super().iter_pending_recommendation_windows(window_size=window_size):
+                    self.windows_read += 1
+                    yield rows
+            finally:
+                self.closed = True
+
+    with closing(Reader(tmp_path / "stream.db")) as db:
+        db.initialize()
+        for i in range(85):
+            db.insert_recommendation(f"BV{i}", confidence=0.92)
+        with closing(TestClient(create_app(database=db, soul_engine=_Soul()))) as client:
+            response = client.get("/api/recommendations")
+            assert len(response.json()["items"]) == 20
+        assert db.windows_read == 1 and db.closed
+        assert not db.on_event_loop
+
+
+@pytest.mark.parametrize("reason", ["topic", "phrase", "series"])
+def test_home_and_preview_reach_usable_history_beyond_the_first_window(
+    tmp_path: Path, reason: str
+) -> None:
+    class Soul(_Soul):
+        profile_reads = 0
+
+        def get_effective_disliked_topics(self) -> list[str]:
+            return ["剧透", "带货广告"]
+
+        async def get_profile(self) -> SoulProfile:
+            self.profile_reads += 1
+            return await super().get_profile()
+
+    with closing(Database(tmp_path / "long-history.db")) as db:
+        db.initialize()
+        for i in range(66):
+            head = i >= 22
+            key = f"BVpast{i}"
+            db.cache_content(
+                key,
+                title=key,
+                description="带货广告片段" if head and reason == "phrase" else "",
+                pool_status="shown",
+                topic_group="剧透" if head and reason == "topic" else "天文",
+                franchise_key="同一系列" if head and reason == "series" else "",
+                relevance_score=0.9,
+            )
+            db.insert_recommendation(key, confidence=0.9)
+        _stock(db, "BVunused")
+        soul = Soul()
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        app = create_app(database=db, soul_engine=soul, recommendation_engine=engine)
+        prefix = ["BVpast65", "BVpast64"] if reason == "series" else []
+        expected = (prefix + [f"BVpast{i}" for i in reversed(range(22))])[:20]
+        with closing(TestClient(app)) as client:
+            for path in ["/api/recommendations/preview", "/api/recommendations"]:
+                page = client.get(path, params={"limit": 20})
+                assert [card["bvid"] for card in page.json()["items"]] == expected
+        assert soul.profile_reads == 0
+        assert db.count_recommendations() == 66
+        assert len(db.get_recommendations(limit=40, exclude_processed=True)) == 40
 
 
 def test_hidden_history_cannot_bypass_top_up_debounce_when_a_snapshot_changes(

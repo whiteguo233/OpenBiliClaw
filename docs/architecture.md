@@ -661,6 +661,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - `prewarm_supergroup_embeddings` — refresh tick 后台预热所有池中 topic_group embedding，让 reshuffle 跑全 cache hit
 - `PoolServeSnapshot` — 专属 serve DB worker 先清退已超过 temporal eligibility 的 fresh 行，再在一个只读事务内统一读取 readiness、候选窗口、平台补位、持久化 `seen_items` 和 curator 信号；最终 persist 的同一写事务再次复核，Engine 只返回实际提交条目。MMR/多样性纯函数与排序规则不变；同一只读事务仅复用相同 SQL 原始行与动态阈值，仍逐次执行时间资格过滤。MMR 仅在单批复用精确余弦值，条目/顺序与既有算法一致。
 - 推荐历史快路径 — 默认历史查询保留已过期记录；仅面向“尚待展示”的 API/OpenClaw actionable 读取、未读计数与主动通知复用 temporal eligibility，并在 limit 前过滤。legacy pool 补分类写回 temporal 元数据后立即退役过期行，cached-backfill 只读取 fresh/eligible 行且不得丢 temporal 字段
+- 经典首页与预览 → 工作线程按先后顺序分段读取未处理记录 → 复核准入、避雷和全页系列名额 → 可用 20 张即停 → 首页仍不足时才考虑取新库存，预览只读。
 - 经典推荐提交事务 → 复核时效与严格日期 → 仅合格项写入历史。未读计数与通知 → 先剔除已处理记录 → 复核上述两个时间条件。日期偏好不使卡片永久退役。
 - 普通通知轮询 → 控制器先检查冷却 → 存储按置信度跳过过期、已处理和避雷项 → 返回首条合适卡片。收到空决定后结束本轮，仅未配置通知控制器时走直接查询。
 - `serve_with_result()` — 返回 items、提交后扣减库存与分阶段耗时；推荐历史和 shown 在独立短事务中原子提交，API 先广播结果库存，再 detached 精确收敛

@@ -30,7 +30,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -783,6 +783,9 @@ _FEEDBACK_BATCH_DEBOUNCE_SECONDS = 5.0
 # window is thinner than this — a first page of 2-3 cards reads as "broken"
 # even though the pool has stock (issue #81 挤牙膏首载).
 _FIRST_PAGE_TOPUP_FLOOR = 10
+# Retain the original 2x window for adapter compatibility and batch reads.
+_HOME_PAGE_SIZE = 20
+_HOME_HISTORY_WINDOW = 2 * _HOME_PAGE_SIZE
 # The thin-history top-up is a side-effecting write on a GET, so debounce it:
 # if serve() cannot actually raise the row count (all pool items filtered),
 # polling clients must not re-run it every few seconds. An empty history
@@ -2180,7 +2183,7 @@ def _cap_by_franchise(
     Why not in SQL: the recommendation pipeline orders by
     ``created_at DESC`` and we want a stable preserve-newest-N filter
     that's clearly testable. SQL window functions could do it, but the
-    in-Python pass is cheap (≤ 40 rows) and easy to audit.
+    in-Python pass is cheap (up to one window and a partial page).
     """
     if max_per_franchise <= 0:
         return list(rows)
@@ -10777,17 +10780,46 @@ def create_app(
 
                 eligible = filter_recommendation_rows(eligible, disliked_topics)
             eligible, expires_at = _recommendation_snapshot_rows_and_expiry(eligible)
-            return _cap_by_franchise(eligible, max_per_franchise=2)[:20], expires_at
+            return _cap_by_franchise(eligible)[:_HOME_PAGE_SIZE], expires_at
 
-        # Pull a 2x window so the per-franchise cap still has 20
-        # survivors to return after dropping over-represented IPs.
-        # Without the wider pool, capping 原神 at 2 in a 20-row request
-        # would leave gaps that other items further back in time would
-        # have filled.
+        def _scan_history(stream: Callable[..., Any]) -> list[dict[str, Any]]:
+            """Look beyond the first window only if filtering leaves a gap."""
+            from openbiliclaw.recommendation.exclusion import DislikeMatcher
+
+            with closing(stream(window_size=_HOME_HISTORY_WINDOW)) as windows:
+                first: list[dict[str, Any]] = next(windows, [])
+                if len(first) < _HOME_HISTORY_WINDOW:
+                    return first
+                matcher = DislikeMatcher(disliked_topics or [])
+                selected: list[dict[str, Any]] = []
+                batch = first
+                while batch:
+                    clean = [r for r in _filter_low_confidence(batch) if not matcher.match(r)]
+                    selected = _cap_by_franchise([*selected, *clean])[:_HOME_PAGE_SIZE]
+                    if len(selected) == _HOME_PAGE_SIZE:
+                        break
+                    batch = next(windows, [])
+                # Preserve hidden head IDs for feedback invalidation and the
+                # original phrase fallback if the entire scan found no alternative.
+                existing = {r["id"] for r in first}
+                return first + [r for r in selected if r["id"] not in existing]
+
+        async def _read_history() -> list[dict[str, Any]]:
+            stream = getattr(ctx.database, "iter_pending_recommendation_windows", None)
+            if callable(stream):
+                # The entire cursor lifetime stays on one SQLite worker connection.
+                return await asyncio.to_thread(_scan_history, stream)
+            return cast(
+                "list[dict[str, Any]]",
+                ctx.database.get_recommendations(
+                    limit=_HOME_HISTORY_WINDOW, exclude_processed=True
+                ),
+            )
+
         # Capture before each history read so a concurrent write cannot
         # make an old page appear to belong to a newer version.
         version = _feed_version()
-        history = ctx.database.get_recommendations(limit=40, exclude_processed=True)
+        history = await _read_history()
         rows, snapshot_expires_at = _visible_page(history)
 
         # Fresh-install bootstrap + thin-first-page top-up (issue #81):
@@ -10834,7 +10866,7 @@ def create_app(
                     profile = await ctx.soul_engine.get_profile()
                     await ctx.recommendation_engine.serve(profile, limit=10)
                     version = _feed_version()
-                    history = ctx.database.get_recommendations(limit=40, exclude_processed=True)
+                    history = await _read_history()
                     await _publish_pool_status_snapshot()
                     logger.info(
                         "GET /api/recommendations top-up: history had %d "

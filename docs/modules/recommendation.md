@@ -94,6 +94,7 @@ HTTPS URL。
 | 6.1 推荐排序 | ✅ | 从 `content_cache` 选未推荐内容、按分数排序、以 canonical `item_key` 写入推荐历史 |
 | 首页排序 | ✅ | 内置 SQLite 的经典推荐新批次在首页与预览中保留引擎顺序。点踩、时效或系列上限过滤后，留下的卡片相对顺序不变。 |
 | 首页日期 | ✅ | 已推荐但未处理的 B 站卡片在日期调整后重新筛选，包含按本地日历变化的滚动范围。预览和首页一致，历史保留。 |
+| 首页候补 | ✅ | 已推荐但未处理的记录优先补位。近期记录均命中避雷短语时，先向后找可用项，再判断是否需要兜底。 |
 | 发布日期解析 | ✅ | 对同一遍历中的 B 站候选只计算一次严格日期边界。按同一规范解析秒、毫秒、ISO 时间与无效值。 |
 | 提交前日期复核 | ✅ | 快照与保存之间调整了日期时，按新范围跳过暂不可见的卡片。用户放宽范围后可继续选择。未读和通知排除已有反馈的推荐。 |
 | 6.2 朋友式推荐表达 | ✅ | 用 LLM 生成朋友式推荐理由和个性化 topic，并在 CLI 中真实展示；`recommendation.*` 的分类和短文案调用在未显式指定时统一用 `reasoning_effort=""`，避免 DeepSeek thinking 拉长文案回填 |
@@ -401,6 +402,7 @@ zhihu_only = await engine.reshuffle_recommendations(
 - `drain_pending_expression_copy()` 签名不变。给定写作预算时，按日期筛选后的实际待写项占用名额。取消限制即可重新选出此前跳过的卡片。
 - `drain_pending_expression_copy()` 在写作锁内同步独立引擎的画像快照，后台优先使用实时偏好。`recommendation_row_matches_exact()` 接受已规范化的词集合，可在遍历时复用。
 - `DislikeMatcher(disliked_topics).match(row)` 以本次遍历的偏好快照判断一条内容，返回 `exact`、`phrase` 或 `None`。精确主题优先于短语。整批分组与逐条读取共用判定。
+- 首页和只读预览的分段扫描共用 `DislikeMatcher`。同系列上限按整页累计，继续读取不会另开名额。合适的历史足够时不再触发额外的取画像与推荐流程。
 - `select_pending_notification(database, *, disliked_topics, min_confidence=0.82)` 以当前偏好请求一条可用通知。旧适配器只返回一条时对原行做检查，命中即返回空。输出仅包含推荐 ID、内容 ID、标题和推荐理由。
 - `count_pending_expression_copy_demand()` 和 `drain_pending_expression_copy()` 分别读取最新的 `PoolCopySnapshot`。持锁补写时根据同一份库存计算差额并选出候选。无补写目标时保留原有按批领取方式，旧适配器仍可沿用独立计数和读取。
 - 有其他合适卡片时，短语命中项不产生待办。若库存只剩短语命中，可按原规则补写。短类别词仍只比较结构化主题，临时跳过不改变原记录。
