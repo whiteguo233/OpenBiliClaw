@@ -173,6 +173,11 @@ JSON metadata the same way as a live event. They retain explicit dislikes,
 retraction flags, signal strength and authored comments. Unknown page data
 stays outside the compact request.
 
+For dialogue, those retries also keep the question title, reply target,
+anchor and a bounded excerpt of the user's own words. Long excerpts show
+both ends with an ellipsis. An omitted passage can still contain relevant
+information. The original message remains available in the event ledger.
+
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A
 verdict-only rejection therefore changes the evaluation digest when the

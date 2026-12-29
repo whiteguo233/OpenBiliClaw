@@ -120,6 +120,16 @@ _COMPACT_METADATA_KEYS = frozenset(
     }
 )
 
+# Keep the target of a short answer together with the user's own words.
+_COMPACT_DIALOGUE_KEYS = _COMPACT_METADATA_KEYS | {
+    "user_message",
+    "context_title",
+    "reply_to_turn_id",
+    "anchor_kind",
+    "anchor_ref",
+    "anchor_generation",
+}
+
 # Legal enum values for style fields. LLMs sometimes dump placeholders like
 # "unknown" that schema-defy these; those get coerced to "" so UIs fall back
 # to their "still observing" copy instead of rendering the garbage verbatim.
@@ -996,7 +1006,11 @@ class PreferenceAnalyzer:
         metadata = event_metadata(event)
         if metadata:
             compact_metadata: dict[str, object] = {}
-            for key in sorted(_COMPACT_METADATA_KEYS):
+            message = metadata.get("user_message")
+            keys = _COMPACT_METADATA_KEYS
+            if event_type_of(event) == "dialogue" and isinstance(message, str) and message.strip():
+                keys = _COMPACT_DIALOGUE_KEYS
+            for key in sorted(keys):
                 value = metadata.get(key)
                 if value in (None, ""):
                     continue
@@ -1004,9 +1018,20 @@ class PreferenceAnalyzer:
                     compact_metadata[key] = self._truncate_for_prompt(
                         value,
                         self.compact_metadata_value_chars,
+                        preserve_end=key == "user_message",
                     )
                 elif isinstance(value, bool | int | float):
                     compact_metadata[key] = value
+            statement = compact_metadata.get("user_message")
+            if (
+                isinstance(statement, str)
+                and isinstance(message, str)
+                and title == message[:60]
+                and statement.startswith(message[:60])
+            ):
+                # The generated dialogue title is the first 60 characters.
+                # Retain any independent title or part absent from the excerpt.
+                compact.pop("title", None)
             if compact_metadata:
                 compact["metadata"] = compact_metadata
         return compact
@@ -1018,15 +1043,15 @@ class PreferenceAnalyzer:
         """Build a lower-risk prompt event for retrying model refusals.
 
         Long natural-language page context can trigger provider safety refusals
-        even though preference extraction is benign. A title/URL/source retry
-        keeps useful preference signal while removing the likely offending body.
+        even though preference extraction is benign. Keep the bounded user
+        statement and source fields, excluding the page body.
         """
         compact = self._compact_event_for_prompt(event)
         compact.pop("context", None)
         return compact
 
     @staticmethod
-    def _truncate_for_prompt(value: object, max_chars: int) -> str:
+    def _truncate_for_prompt(value: object, max_chars: int, *, preserve_end: bool = False) -> str:
         if max_chars <= 0:
             return ""
         text = str(value or "").strip()
@@ -1034,6 +1059,12 @@ class PreferenceAnalyzer:
             return text
         if max_chars <= 3:
             return text[:max_chars]
+        if preserve_end and max_chars >= 5:
+            # Corrections can arrive after the initial description. Share the
+            # existing space between the two ends, leaving a visible omission.
+            head = (max_chars - 3) // 2
+            tail = max_chars - 3 - head
+            return text[:head].rstrip() + "..." + text[-tail:].lstrip()
         return text[: max_chars - 3].rstrip() + "..."
 
     async def _analyze_events_chunked(

@@ -1547,6 +1547,76 @@ async def test_automatic_budget_repacks_after_skewed_oversized_event() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["over_budget", "invalid_json"])
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("padding", [0, 30, 160])
+async def test_compact_preference_keeps_the_question_and_a_late_correction(
+    reason: str, raw: bool, padding: int
+) -> None:
+    service = RejectingContextStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    start = "过去常去滑雪。"
+    correction = "现在不喜欢滑雪，只想观鸟。"
+    message = start + "这是过去的事。" * padding + correction
+    metadata = {
+        "user_message": message,
+        "context_title": "冬季运动怎么选？",
+        "anchor_ref": "subject",
+        "anchor_generation": 3,
+        "assistant_reply": "要不要看看冲浪？",
+    }
+    if raw:
+        del metadata["assistant_reply"]  # Old ledger entry has no answer.
+    event = {
+        "event_type": "dialogue",
+        "title": message[:60],
+        "context": "页面" * 13000 if reason == "over_budget" else "FORBIDDEN_CONTEXT",
+        "metadata": json.dumps(metadata) if raw else metadata,
+    }
+    original = json.dumps(event)
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+    assert json.dumps(event) == original
+    assert len(service.calls) == (1 if reason == "over_budget" else 2)
+    prompt = service.calls[-1]
+    assert "冲浪" not in prompt and "FORBIDDEN_CONTEXT" not in prompt
+    row = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])[0]
+    evidence = row["metadata"]
+    for field in ("context_title", "anchor_ref", "anchor_generation"):
+        assert evidence[field] == metadata[field]
+    statement = evidence["user_message"]
+    assert len(statement) <= analyzer.compact_metadata_value_chars
+    assert statement.startswith(start) and statement.endswith(correction)
+    if len(message) <= analyzer.compact_metadata_value_chars:
+        assert statement == message
+    else:
+        assert "..." in statement
+    assert prompt.count(start) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["dialogue", "feedback"])
+async def test_compact_preference_keeps_distinct_title_and_scopes_dialogue_fields(
+    kind: str,
+) -> None:
+    service = RejectingContextStructuredService()
+    analyzer = PreferenceAnalyzer(service, compact_metadata_value_chars=9)
+    event = {
+        "event_type": kind,
+        "title": "滑雪场",
+        "context": "FORBIDDEN_CONTEXT",
+        "metadata": {"user_message": "滑雪场开放时我更喜欢看鸟", "context_title": "主题"},
+    }
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+    prompt = service.calls[-1]
+    row = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])[0]
+    assert row["title"] == "滑雪场"
+    if kind == "dialogue":
+        assert row["metadata"]["user_message"] == "滑雪场...欢看鸟"
+    else:
+        assert "user_message" not in row["metadata"] and "context_title" not in row["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["over_budget", "invalid_json"])
 @pytest.mark.parametrize(
     ("kind", "metadata"),
     [
