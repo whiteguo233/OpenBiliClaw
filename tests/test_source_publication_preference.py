@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 from openbiliclaw.config import Config, load_config, save_config
 
@@ -249,6 +250,125 @@ def test_database_enqueue_filters_raw_candidates_by_source_date_preference(tmp_p
     )
 
     assert inserted == 1
+
+
+def test_date_change_rechecks_claims_before_the_source_fairness_window(tmp_path: Path) -> None:
+    db = Database(tmp_path / "changed-date.db")
+    db.initialize()
+    try:
+        old = "2000-01-01T00:00:00Z"
+        recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+
+        def raw(key: str, platform: str, published: str) -> DiscoveredContent:
+            return DiscoveredContent(
+                bvid=key, content_id=key, source_platform=platform, published_at=published
+            )
+
+        items = [raw(f"old{i}", "youtube", old if i % 2 else "") for i in range(12)]
+        items.extend([raw("soft", "bilibili", old), raw("fresh", "youtube", recent)])
+        assert (
+            db.enqueue_discovery_candidates(
+                [discovered_content_to_candidate_write(i, source_context="search") for i in items]
+            )
+            == 14
+        )
+        db.set_source_publication_date_preferences(
+            {
+                "youtube": PublicationDatePreference(preset=PRESET_LAST_7_DAYS, weight=1.0),
+                "bilibili": PublicationDatePreference(preset=PRESET_LAST_7_DAYS, weight=0.75),
+            }
+        )
+        rows = db.claim_discovery_candidates_for_eval(
+            limit=2, claim_token="first", preferred_source_platforms=["youtube"]
+        )
+        assert [r["content_id"] for r in rows] == ["fresh", "soft"]
+        counts = db.count_discovery_candidates_by_status()
+        assert counts["pending_eval"] == 12
+        assert counts["pending_eval_ready"] == 0
+        assert db.claim_discovery_candidates_for_eval(limit=12) == []
+        db.set_source_publication_date_preferences(None)
+        assert db.count_discovery_candidates_by_status()["pending_eval_ready"] == 12
+        restored = db.claim_discovery_candidates_for_eval(limit=12, claim_token="restored")
+        assert {r["content_id"] for r in restored} == {f"old{i}" for i in range(12)}
+    finally:
+        db.close()
+
+
+def test_date_change_reserves_admission_for_usable_scores_without_deleting_old_scores(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "changed-admission.db")
+    db.initialize()
+    try:
+        recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        items = [
+            DiscoveredContent(bvid=key, content_id=key, source_platform="youtube", published_at=ts)
+            for key, ts in [
+                ("older", "2000-01-01T00:00:00Z"),
+                ("valid", recent),
+                ("no-date", ""),
+            ]
+        ]
+        db.enqueue_discovery_candidates(
+            [discovered_content_to_candidate_write(i, source_context="search") for i in items]
+        )
+        rows = db.claim_discovery_candidates_for_eval(limit=2, claim_token="round")
+        scores = [{"id": row["id"], "status": "evaluated", "relevance_score": 0.94} for row in rows]
+        assert db.persist_claimed_discovery_candidate_evaluations(scores, claim_token="round") == {
+            row["id"] for row in rows
+        }
+        db.set_source_publication_date_preferences(
+            {"youtube": PublicationDatePreference(preset=PRESET_LAST_7_DAYS, weight=1.0)}
+        )
+        eligible = db.get_evaluated_discovery_candidates_for_admission(limit=1)
+        assert [r["content_id"] for r in eligible] == ["valid"]
+        assert db.count_pool_raw_material_candidates() == 1
+        assert db.count_evaluated_discovery_candidates_by_source() == {"youtube": 1}
+        assert db.count_admission_waiting_discovery_candidates_by_source() == {"youtube": 1}
+        assert db.count_pool_readiness()["pending_eval"] == 0
+        assert db.count_pool_readiness()["evaluated_pending"] == 1
+        db.set_source_publication_date_preferences({})
+        assert db.count_pool_raw_material_candidates() == 3
+        restored = db.get_evaluated_discovery_candidates_for_admission(limit=2)
+        assert [r["content_id"] for r in restored] == ["older", "valid"]
+        assert restored[0]["relevance_score"] == 0.94
+    finally:
+        db.close()
+
+
+def test_strict_queue_dates_use_one_calendar_boundary_per_scan(tmp_path: Path) -> None:
+    from openbiliclaw.recommendation import publication_preference as dates
+
+    db = Database(tmp_path / "one-boundary.db")
+    db.initialize()
+    try:
+        db.set_source_publication_date_preferences(
+            {"youtube": PublicationDatePreference(preset=PRESET_LAST_7_DAYS, weight=1.0)}
+        )
+        recent = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        writes = [
+            discovered_content_to_candidate_write(
+                DiscoveredContent(
+                    bvid=f"video{i}",
+                    content_id=f"video{i}",
+                    source_platform="youtube",
+                    published_at=recent,
+                ),
+                source_context="search",
+            )
+            for i in range(10)
+        ]
+        with patch.object(
+            dates, "resolve_publication_window", wraps=dates.resolve_publication_window
+        ) as resolve:
+            assert db.enqueue_discovery_candidates(writes) == 10
+            assert resolve.call_count == 1
+            assert db.count_discovery_candidates_by_status()["pending_eval_ready"] == 10
+            assert resolve.call_count == 2
+            assert len(db.claim_discovery_candidates_for_eval(limit=5)) == 5
+            assert resolve.call_count == 3
+    finally:
+        db.close()
 
 
 def test_database_enqueue_keeps_soft_mode_out_of_window_candidates(tmp_path: Path) -> None:

@@ -455,7 +455,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Awareness · compact history → cite current events → save each batch          │
 │  Portrait · check votes and citations → skip empty free requests              │
-│  Scoring & copy · skip blanks, keep dates and text → check evidence and IDs   │
+│  Discovery · check dates before scoring and admission → verify copy           │
 │  Negative examples · check later likes per platform and item → evaluation     │
 │  Evaluation cancelled → requeue. Provider error → reuse valid results         │
 │  Discovery + backfill check text before vectors → keep source terms           │

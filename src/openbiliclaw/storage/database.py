@@ -346,6 +346,18 @@ class PoolPlatformAvailability:
 
 
 @dataclass(frozen=True)
+class _DiscoveryDates:
+    """Current strict publication ranges for one pass over the discovery queue."""
+
+    now: datetime
+    windows: dict[str, PublicationDateWindow]
+
+    def allows(self, source_platform: str, published_at: object) -> bool:
+        window = self.windows.get(source_platform)
+        return window is None or window.contains_value(published_at, now=self.now)
+
+
+@dataclass(frozen=True)
 class _PoolTimeFilter:
     """One calendar snapshot per scan. Keep review eligibility separate."""
 
@@ -2410,7 +2422,7 @@ class Database:
         self,
         preferences: dict[str, Any] | None,
     ) -> None:
-        """Set the per-source publication policy used by raw candidate enqueue."""
+        """Set per-source publication policy for new and queued discovery rows."""
         if preferences is None:
             self._source_publication_date_preferences = None
         elif isinstance(preferences, dict):
@@ -2422,42 +2434,26 @@ class Database:
         with self._publication_date_filter_stats_lock:
             self._publication_date_filter_warned_at.clear()
 
-    def _source_publication_date_candidate_is_eligible(
-        self,
-        source_platform: str,
-        published_at: object,
-    ) -> bool:
-        """Apply a source date preference before a raw candidate is enqueued.
+    def _discovery_dates(self, now: datetime | None = None) -> _DiscoveryDates:
+        """Resolve each strict source once, including rolling local calendar boundaries."""
+        from openbiliclaw.recommendation.publication_preference import (
+            PublicationDatePreference,
+            resolve_publication_window,
+        )
 
-        ``PublicationDateDecision.eligible`` is the admission contract: strict
-        mode (``weight == 1``) excludes out-of-window and unparseable
-        timestamps here, while soft mode keeps them (the ``1 - weight``
-        multiplier is a Bilibili pool-scoring behavior and is not applied to
-        other sources).  Missing timestamps therefore do not block enqueue for
-        a soft preference (multi-platform publication metadata contract); only
-        an explicit strict preference excludes them.
-        """
-        preferences = self._source_publication_date_preferences
-        if not preferences:
-            return True
-        preference = preferences.get(source_platform)
-        if preference is None:
-            return True
-        try:
-            from openbiliclaw.recommendation.publication_preference import (
-                evaluate_source_publication_preference,
-            )
-
-            return evaluate_source_publication_preference(
-                published_at=published_at,
-                preference=preference,
-            ).eligible
-        except (TypeError, ValueError):
-            logger.warning(
-                "Ignoring invalid publication preference during candidate enqueue",
-                exc_info=True,
-            )
-            return True
+        current = now or datetime.now(UTC)
+        windows: dict[str, PublicationDateWindow] = {}
+        for source, pref in (self._source_publication_date_preferences or {}).items():
+            if not isinstance(pref, PublicationDatePreference) or pref.weight < 1.0:
+                continue
+            try:
+                window = resolve_publication_window(pref, now=current)
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid discovery date preference", exc_info=True)
+                continue
+            if window is not None:
+                windows[source] = window
+        return _DiscoveryDates(current, windows)
 
     def _record_publication_date_filter_batch(
         self,
@@ -7337,10 +7333,11 @@ class Database:
         This uses the same date gate as ``enqueue_discovery_candidates`` and
         never treats queue pressure or a missing row as a policy exclusion.
         """
-        source_platform = str(self._candidate_value(candidate, "source_platform", "") or "")
-        if not self._source_publication_date_candidate_is_eligible(
-            source_platform, self._candidate_value(candidate, "published_at", "")
-        ):
+        return self._discovery_exclusion_reason(candidate, self._discovery_dates())
+
+    def _discovery_exclusion_reason(self, candidate: object, dates: _DiscoveryDates) -> str:
+        source = str(self._candidate_value(candidate, "source_platform", "") or "")
+        if not dates.allows(source, self._candidate_value(candidate, "published_at", "")):
             return "publication_date"
         return ""
 
@@ -7357,6 +7354,7 @@ class Database:
         sources do not look stale.
         """
 
+        dates = self._discovery_dates()
         inserted = 0
         filtered_by_date = 0
         touched_sources: set[str] = set()
@@ -7373,7 +7371,7 @@ class Database:
             )
             stats_source = source_platform or "unknown"
             input_by_source[stats_source] += 1
-            if self.discovery_candidate_policy_exclusion_reason(candidate):
+            if self._discovery_exclusion_reason(candidate, dates):
                 filtered_by_date += 1
                 filtered_by_source[stats_source] += 1
                 continue
@@ -7763,13 +7761,14 @@ class Database:
                 f"CASE WHEN COALESCE(NULLIF(source_id, ''), source_platform) "
                 f"IN ({placeholders}) THEN 0 ELSE 1 END, "
             )
-            window_params: tuple[Any, ...] = (*platforms, window_limit)
         else:
             order_prefix = ""
-            window_params = (window_limit,)
+        dates = self._discovery_dates()
+        # The fairness window counts claimable rows. Keep skipped rows untouched
+        # and fetch their potentially large payloads only if actually claimed.
         cursor = self.conn.execute(
             f"""
-            SELECT *
+            SELECT id, source_id, source_platform, published_at
             FROM discovery_candidates
             WHERE status = 'pending_eval'
               AND (
@@ -7779,9 +7778,15 @@ class Database:
             ORDER BY {order_prefix}last_seen_at ASC, id ASC
             LIMIT ?
             """,
-            window_params,
+            (*platforms, -1 if dates.windows else window_limit),
         )
-        pending = [dict(row) for row in cursor.fetchall()]
+        pending = []
+        with closing(cursor):
+            for row in cursor:
+                if dates.allows(row["source_platform"], row["published_at"]):
+                    pending.append(dict(row))
+                    if len(pending) == window_limit:
+                        break
         if not pending:
             return []
 
@@ -7922,15 +7927,18 @@ class Database:
             """,
             params,
         )
-        temporal_now = datetime.now(UTC)
+        dates = self._discovery_dates()
         eligible: list[dict[str, Any]] = []
-        for row in cursor:
-            item = dict(row)
-            if not self._temporal_eligibility_for_row(item, now=temporal_now):
-                continue
-            eligible.append(item)
-            if len(eligible) >= admission_limit:
-                break
+        with closing(cursor):
+            for row in cursor:
+                if not dates.allows(row["source_platform"], row["published_at"]):
+                    continue
+                item = dict(row)
+                if not self._temporal_eligibility_for_row(item, now=dates.now):
+                    continue
+                eligible.append(item)
+                if len(eligible) >= admission_limit:
+                    break
         return eligible
 
     def get_discovery_candidates_by_ids(
@@ -8723,9 +8731,11 @@ class Database:
             """
         )
         counts = {str(row["status"]): int(row["count"]) for row in cursor.fetchall()}
-        ready_row = self.conn.execute(
-            """
-            SELECT COUNT(*) AS count
+        dates = self._discovery_dates()
+        projection = "source_platform, published_at" if dates.windows else "COUNT(*) AS count"
+        ready = self.conn.execute(
+            f"""
+            SELECT {projection}
             FROM discovery_candidates
             WHERE status = 'pending_eval'
               AND (
@@ -8733,8 +8743,14 @@ class Database:
                     OR julianday(temporal_review_retry_at) <= julianday('now')
               )
             """
-        ).fetchone()
-        counts["pending_eval_ready"] = int(ready_row["count"] if ready_row is not None else 0)
+        )
+        with closing(ready):
+            if dates.windows:
+                counts["pending_eval_ready"] = sum(
+                    dates.allows(row["source_platform"], row["published_at"]) for row in ready
+                )
+            else:
+                counts["pending_eval_ready"] = int(ready.fetchone()["count"])
         return counts
 
     def get_existing_discovery_candidate_keys(self, candidate_keys: Sequence[str]) -> set[str]:
@@ -8831,8 +8847,9 @@ class Database:
     ) -> list[dict[str, Any]]:
         """Return non-terminal discovery rows that still count as supply.
 
-        ``pending_eval`` and ``evaluating`` have not received an Agent class,
-        so they remain fail-open. ``evaluated`` rows can cross a temporal TTL
+        Strict source dates apply to every stage. ``pending_eval`` and
+        ``evaluating`` have no temporal class yet, so skip the TTL check
+        for them. ``evaluated`` rows can cross a temporal TTL
         while waiting for pool headroom and are rechecked here before they
         influence readiness, raw ceilings, or source-share rebalancing.
 
@@ -8865,12 +8882,14 @@ class Database:
             """,
             (source,) if source else (),
         )
-        temporal_now = _now or datetime.now(UTC)
+        dates = self._discovery_dates(_now)
         rows: list[dict[str, Any]] = []
-        for row in cursor.fetchall():
+        for row in cursor:
+            if not dates.allows(row["source_platform"], row["published_at"]):
+                continue
             item = dict(row)
             if str(item.get("status", "")) == "evaluated" and not (
-                self._temporal_eligibility_for_row(item, now=temporal_now)
+                self._temporal_eligibility_for_row(item, now=dates.now)
             ):
                 continue
             rows.append(item)
