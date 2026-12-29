@@ -128,6 +128,7 @@
 | `api.jev_probe.probe_jev_config(config, update)` | ✅ | 固定合成画像与内容，不读取真实画像、不落候选、不写配置、不热重载；有效完整结果才返回 `ok=true` |
 | 三端草稿状态 | ✅ | 复用配置写鉴权；请求中禁止重复点击，编辑后旧成功状态失效；错误只返回安全原因码，不返回 Token 或远端正文 |
 | `GET /api/runtime-status` → `candidate_eval_invalid_evidence_blocked` | ✅ | 默认 0；统计时效矛盾及 native INVALID 的停放候选，不混入输入超限数；同上下文不重复付费，修正端点或有效上下文后有界恢复 |
+| 后台评估调度快照 | ✅ | `RuntimeContext` 以日期范围内的评分数触发时效复审。接口仍可显示物理库存，不新增响应字段。 |
 
 本地装不下返回 `input_budget_exhausted` 且不发送请求。测试使用固定模型及双预算，
 不会切换到 LLM；按钮提示可能计费。合成测试成功不代表真实大画像或模型质量均通过。
@@ -882,6 +883,8 @@ popup、移动 Web 与桌面 Web 只有 durable 对话中的假设卡片保留 c
 `dy_task_available` 等 task-available 帧用于唤醒浏览器扩展 dispatcher，不是用户活动。桌面 Web 会在运行时状态投影之前丢弃 `dy_task_available`，避免把原始 wire type 显示成首页“现在在忙”；扩展仍照常消费该事件并立即轮询任务。
 
 ## 推荐库存响应与多进程同步（2026-09-07）
+
+调度快照中的 `evaluated_waiting_total` 优先使用 `evaluated_in_date_range`。旧存储未报告时才读取 `evaluated`，避免因暂不合格的评分反复调度写请求。
 
 | 已实现能力 | 接口 |
 | --- | --- |

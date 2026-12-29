@@ -587,6 +587,17 @@ def test_api_candidate_snapshot_uses_exact_durable_readiness_and_available_gate(
     assert ctx.recommendation_engine.pool_available_target_count == 10
     assert ctx.llm_concurrency_gate.inventory_priority_state is InventoryPriorityState.EMPTY
 
+    # A fourth in-range waiter requires cleanup. The other 23 are merely
+    # outside the current date policy and should not trigger a cleanup tick.
+    monkeypatch.setattr(
+        ctx.database,
+        "count_discovery_candidates_by_status",
+        lambda: {"evaluated": 27, "evaluated_in_date_range": 4},
+    )
+    updated = ctx.runtime_controller.candidate_eval_coordinator._snapshot()
+    assert updated.evaluated_pending_admission == 3
+    assert updated.evaluated_waiting_total == 4
+
 
 def test_api_candidate_supply_callback_uses_quota_aware_supply_wave(monkeypatch, tmp_path) -> None:
     from openbiliclaw.api.runtime_context import build_runtime_context

@@ -8730,7 +8730,7 @@ class Database:
         return int(cursor.rowcount)
 
     def count_discovery_candidates_by_status(self) -> dict[str, int]:
-        """Return lifecycle totals plus the currently claimable pending count."""
+        """Return raw totals, claimable work and in-range scores including expired ones."""
 
         self._ensure_fresh_read()
         cursor = self.conn.execute(
@@ -8743,25 +8743,35 @@ class Database:
         )
         counts = {str(row["status"]): int(row["count"]) for row in cursor.fetchall()}
         dates = self._discovery_dates()
-        projection = "source_platform, published_at" if dates.windows else "COUNT(*) AS count"
+        projection = (
+            "status, source_platform, published_at" if dates.windows else "COUNT(*) AS count"
+        )
+        include_evaluated = "OR status = 'evaluated'" if dates.windows else ""
         ready = self.conn.execute(
             f"""
             SELECT {projection}
             FROM discovery_candidates
-            WHERE status = 'pending_eval'
-              AND (
+            WHERE (status = 'pending_eval' AND (
                     COALESCE(temporal_review_retry_at, '') = ''
                     OR julianday(temporal_review_retry_at) <= julianday('now')
-              )
+                  ))
+              {include_evaluated}
             """
         )
         with closing(ready):
             if dates.windows:
-                counts["pending_eval_ready"] = sum(
-                    dates.allows(row["source_platform"], row["published_at"]) for row in ready
-                )
+                counts["pending_eval_ready"] = counts["evaluated_in_date_range"] = 0
+                for row in ready:
+                    if dates.allows(row["source_platform"], row["published_at"]):
+                        key = (
+                            "pending_eval_ready"
+                            if row["status"] == "pending_eval"
+                            else "evaluated_in_date_range"
+                        )
+                        counts[key] += 1
             else:
                 counts["pending_eval_ready"] = int(ready.fetchone()["count"])
+                counts["evaluated_in_date_range"] = counts.get("evaluated", 0)
         return counts
 
     def get_existing_discovery_candidate_keys(self, candidate_keys: Sequence[str]) -> set[str]:
@@ -8912,7 +8922,7 @@ class Database:
         limit: int = 500,
         now: datetime | None = None,
     ) -> int:
-        """Terminalize candidates that expired while waiting for admission.
+        """Expire or requeue in-range candidates that are waiting for admission.
 
         Acquire the writer lock before the read so rediscovery cannot refresh
         a candidate between its temporal decision and terminal status update.
@@ -8934,8 +8944,8 @@ class Database:
                 try:
                     rows = cursor.execute(
                         """
-                        SELECT id, published_at, temporal_class, temporal_confidence,
-                               temporal_policy_version, temporal_validity_mode,
+                        SELECT id, source_platform, published_at, temporal_class,
+                               temporal_confidence, temporal_policy_version, temporal_validity_mode,
                                temporal_valid_until, temporal_scope, temporal_state,
                                temporal_evidence,
                                temporal_next_review_at, temporal_evaluated_at,
@@ -8947,9 +8957,12 @@ class Database:
                         """
                     )
                     effective_now = explicit_now or datetime.now(UTC)
+                    dates = self._discovery_dates(effective_now)
                     stale: list[tuple[str, int]] = []
                     review_due: list[tuple[str, int]] = []
                     for row in rows:
+                        if not dates.allows(row["source_platform"], row["published_at"]):
+                            continue
                         decision = self._temporal_decision_for_row(
                             dict(row),
                             now=effective_now,

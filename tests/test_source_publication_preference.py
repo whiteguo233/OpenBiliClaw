@@ -327,11 +327,47 @@ def test_date_change_reserves_admission_for_usable_scores_without_deleting_old_s
         assert db.count_admission_waiting_discovery_candidates_by_source() == {"youtube": 1}
         assert db.count_pool_readiness()["pending_eval"] == 0
         assert db.count_pool_readiness()["evaluated_pending"] == 1
+        counts = db.count_discovery_candidates_by_status()
+        assert counts["evaluated"] == 2
+        assert counts["evaluated_in_date_range"] == 1
         db.set_source_publication_date_preferences({})
         assert db.count_pool_raw_material_candidates() == 3
+        assert db.count_discovery_candidates_by_status()["evaluated_in_date_range"] == 2
         restored = db.get_evaluated_discovery_candidates_for_admission(limit=2)
         assert [r["content_id"] for r in restored] == ["older", "valid"]
         assert restored[0]["relevance_score"] == 0.94
+    finally:
+        db.close()
+
+
+def test_in_range_reviews_use_cleanup_budget_before_hidden_scores(tmp_path: Path) -> None:
+    db = Database(tmp_path / "cleanup.db")
+    db.initialize()
+    try:
+        db.conn.executemany(
+            """
+            INSERT INTO discovery_candidates (
+                candidate_key, status, source_platform, source_strategy,
+                content_id, title, published_at, temporal_class, temporal_confidence
+            ) VALUES (?, 'evaluated', ?, 'search', ?, ?, '2000-01-01T00:00:00Z', 'breaking', 0.95)
+            """,
+            [(f"{p}:story", p, f"{p}-story", p) for p in ("youtube", "bilibili")],
+        )
+        db.conn.commit()
+        db.set_source_publication_date_preferences(
+            {"youtube": PublicationDatePreference(preset=PRESET_LAST_7_DAYS, weight=1.0)}
+        )
+        counts = db.count_discovery_candidates_by_status()
+        assert counts["evaluated_in_date_range"] == 1
+        assert db.count_pool_readiness()["evaluated_pending"] == 0
+        db.reject_temporally_stale_evaluated_candidates(limit=1)
+        assert db.count_discovery_candidates_by_status()["pending_eval_ready"] == 1
+        assert db.count_discovery_candidates_by_status()["evaluated_in_date_range"] == 0
+        assert db.reject_temporally_stale_evaluated_candidates() == 0
+        assert db.count_discovery_candidates_by_status()["evaluated"] == 1
+        db.set_source_publication_date_preferences({})
+        db.reject_temporally_stale_evaluated_candidates()
+        assert db.count_discovery_candidates_by_status()["pending_eval_ready"] == 2
     finally:
         db.close()
 
