@@ -605,10 +605,105 @@ async def test_openai_compatible_retries_explicit_no_reasoning_with_disabled_thi
     )
 
     assert response.content == '{"keywords":["并发控制"]}'
-    assert calls[0]["response_format"] == {"type": "json_object"}
-    assert "response_format" not in calls[1]
-    assert calls[2]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert len(calls) == 3
+    assert calls[0]["response_format"] == calls[1]["response_format"] == {"type": "json_object"}
+    assert "extra_body" not in calls[0]
+    assert "response_format" not in calls[2]
+    assert calls[1]["extra_body"] == calls[2]["extra_body"] == {"thinking": {"type": "disabled"}}
     assert "reasoning_effort" not in calls[2]
+
+
+@pytest.mark.asyncio
+async def test_compatible_explicit_no_reasoning_keeps_json_after_thoughts_hit_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", provider_name="openai_compatible")
+    calls: list[dict[str, object]] = []
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        calls.append(kwargs)
+        if kwargs.get("extra_body") != {"thinking": {"type": "disabled"}}:
+            return _length_exhausted_response()
+        if "response_format" not in kwargs:
+            return _openai_response("Here are your scores.")
+        return _openai_response('{"results":[{"id":"0","score":0.84}]}')
+
+    monkeypatch.setattr(provider, "_request_with_retry", request)
+    for _ in range(2):
+        response = await provider.complete(
+            [{"role": "user", "content": "return json"}],
+            json_mode=True,
+            reasoning_effort="",
+            max_tokens=8192,
+        )
+        assert response.content == '{"results":[{"id":"0","score":0.84}]}'
+    assert len(calls) == 3
+    assert all(call["response_format"] == {"type": "json_object"} for call in calls)
+    assert all(call["max_tokens"] == 8192 for call in calls)
+    assert "extra_body" not in calls[0]
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_compatible_rejected_thinking_option_allows_format_only_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", provider_name="openai_compatible")
+    calls: list[dict[str, object]] = []
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        calls.append(kwargs)
+        if "extra_body" in kwargs:
+            raise LLMInvalidRequestError("Unsupported parameter: 'thinking'")
+        if "response_format" in kwargs:
+            return _length_exhausted_response()
+        return _openai_response('{"score":0.71}')
+
+    monkeypatch.setattr(provider, "_request_with_retry", request)
+    for _ in range(2):
+        response = await provider.complete(
+            [{"role": "user", "content": "return json"}],
+            json_mode=True,
+            reasoning_effort="",
+        )
+        assert response.content == '{"score":0.71}'
+    assert len(calls) == 4
+    assert sum("extra_body" in call for call in calls) == 1
+    assert all("response_format" not in call for call in calls[-2:])
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMInvalidRequestError("Unknown parameter: 'tools'. Model: thinking"),
+        LLMInvalidRequestError("HTTP 403: thinking not allowed for this account"),
+        LLMRateLimitError("thinking not supported: daily limit"),
+        LLMProviderError("thinking not supported: no route"),
+    ],
+)
+async def test_compatible_thinking_probe_stops_on_unrelated_errors(
+    monkeypatch: pytest.MonkeyPatch, error: LLMProviderError
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", provider_name="openai_compatible")
+    attempts = 0
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _length_exhausted_response()
+        raise error
+
+    monkeypatch.setattr(provider, "_request_with_retry", request)
+    with pytest.raises(LLMProviderError) as raised:
+        await provider.complete(
+            [{"role": "user", "content": "return json"}], json_mode=True, reasoning_effort=""
+        )
+    assert raised.value is error
+    assert attempts == 2
+    await provider.aclose()
 
 
 def _length_exhausted_response() -> SimpleNamespace:

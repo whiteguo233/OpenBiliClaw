@@ -339,51 +339,16 @@ class OpenAIProvider(LLMProvider):
                     choice = self._first_choice(response)
                     content = choice.message.content or ""
         if not content.strip():
-            # Some OpenAI-compatible backends return HTTP 200 and report
-            # completion_tokens > 0, yet ``message.content`` is empty when
-            # ``response_format`` is set. Retry once without the constraint;
-            # the prompt itself already asks for JSON.
-            if json_mode and "response_format" in kwargs:
-                logger.warning(
-                    "%s returned empty content with response_format=%s; "
-                    "retrying without response_format constraint",
-                    self._provider_name,
-                    kwargs["response_format"].get("type", "?"),
-                )
-                self._record_discarded(response)
-                kwargs.pop("response_format")
-                learned_omit_format = True
-                response = await self._chat_request_with_temperature_compat(**kwargs)
-                choice = self._first_choice(response)
-                content = choice.message.content or ""
-            if (
-                not content.strip()
-                and self._provider_name == "openai_compatible"
-                and not self._requires_minimax_adaptive_reasoning(effective_model)
-                and reasoning_effort is not None
-                and not effective_reasoning_effort
-                and self._reasoning_like_content(getattr(choice, "message", None))
-                and kwargs.get("extra_body", {}).get("thinking") != {"type": "disabled"}
-            ):
-                # Generic OpenAI-compatible gateways do not share one
-                # portable switch for disabling thinking. Omitting
-                # ``reasoning_effort`` is wire-compatible, but some DeepSeek
-                # relays interpret omission as "use the model default" and
-                # can spend the whole output budget on reasoning. Only after
-                # observing that exact failure for an explicit no-reasoning
-                # call, retry once with DeepSeek's disable body.
-                logger.warning(
-                    "%s ignored explicit no-reasoning request; retrying with thinking disabled",
-                    self._provider_name,
-                )
-                retry_extra_body = dict(kwargs.get("extra_body") or {})
-                retry_extra_body["thinking"] = {"type": "disabled"}
-                self._record_discarded(response)
-                kwargs["extra_body"] = retry_extra_body
-                learned_disable_thinking = True
-                response = await self._chat_request_with_temperature_compat(**kwargs)
-                choice = self._first_choice(response)
-                content = choice.message.content or ""
+            original = kwargs
+            response, kwargs = await self._retry_empty_chat(
+                response,
+                kwargs,
+                explicit_opt_out=reasoning_effort is not None and not effective_reasoning_effort,
+            )
+            learned_omit_format = "response_format" in original and "response_format" not in kwargs
+            learned_disable_thinking = original.get("extra_body") != kwargs.get("extra_body")
+            choice = self._first_choice(response)
+            content = choice.message.content or ""
             if not content.strip() and self._length_truncated(choice):
                 # A reasoning-first endpoint spent the whole budget on thinking
                 # and returned reasoning-only output; only a larger budget lets
@@ -1023,6 +988,67 @@ class OpenAIProvider(LLMProvider):
                 return await self._responses_request_with_retry(**kwargs)
             raise
 
+    async def _retry_empty_chat(
+        self, response: Any, params: dict[str, Any], *, explicit_opt_out: bool
+    ) -> tuple[Any, dict[str, Any]]:
+        """Try each empty-response workaround once, returning the parameters that ran."""
+        choice = self._first_choice(response)
+        can_disable = (
+            self._provider_name == "openai_compatible"
+            and explicit_opt_out
+            and not self._requires_minimax_adaptive_reasoning(params["model"])
+            and params.get("extra_body", {}).get("thinking") != {"type": "disabled"}
+        )
+        # An exhausted budget with reasoning but no answer is stronger evidence
+        # than an empty message. Preserve structured output while testing it.
+        disable_first = (
+            can_disable
+            and self._length_truncated(choice)
+            and bool(self._reasoning_like_content(choice.message))
+        )
+        order = ("disable", "omit") if disable_first else ("omit", "disable")
+        for step in order:
+            retry = params.copy()
+            if step == "omit":
+                if "response_format" not in retry:
+                    continue
+                logger.warning(
+                    "%s retrying empty reply without response_format", self._provider_name
+                )
+                retry.pop("response_format")
+            else:
+                if not can_disable or not self._reasoning_like_content(choice.message):
+                    continue
+                logger.warning(
+                    "%s ignored explicit no-reasoning request; retrying with thinking disabled",
+                    self._provider_name,
+                )
+                retry["extra_body"] = {
+                    **(params.get("extra_body") or {}),
+                    "thinking": {"type": "disabled"},
+                }
+
+            self._record_discarded(response)
+            try:
+                response = await self._chat_request_with_temperature_compat(**retry)
+            except LLMInvalidRequestError as exc:
+                if (
+                    step != "disable"
+                    or "response_format" not in params
+                    or not self._thinking_rejected(exc)
+                ):
+                    raise
+                # Preserve the format-only fallback on a standard-only relay.
+                # Neither reissue the rejected option nor bill the same response twice.
+                fallback = params.copy()
+                fallback.pop("response_format")
+                return await self._chat_request_with_temperature_compat(**fallback), fallback
+            params = retry
+            choice = self._first_choice(response)
+            if (choice.message.content or "").strip():
+                break
+        return response, params
+
     async def _chat_request_with_temperature_compat(self, **kwargs: Any) -> Any:
         """Send a chat request, adapting temperature when the backend rejects it.
 
@@ -1045,6 +1071,23 @@ class OpenAIProvider(LLMProvider):
                 )
                 return await self._request_with_retry(**kwargs)
             raise
+
+    @staticmethod
+    def _thinking_rejected(exc: LLMInvalidRequestError) -> bool:
+        """Only change the request for an explicit rejection of the new field."""
+        message = str(exc).lower()
+        status = re.search(r"\bhttp (\d{3})\b", message)
+        if status and status[1] not in {"400", "422"}:
+            return False
+        return bool(
+            re.search(
+                r"\b(?:unknown|unrecognized|unexpected|unsupported) "
+                r"(?:parameter|argument|field|property)\s*:?\s*['\"]?thinking\b"
+                r"|\bthinking\b['\"]?\s+(?:is\s+)?"
+                r"(?:unsupported|not (?:allowed|supported|permitted))\b",
+                message,
+            )
+        )
 
     @staticmethod
     def _temperature_rejected(exc: LLMProviderError) -> bool:
