@@ -823,6 +823,73 @@ async def test_recommend_without_refresh_generates_new_recommendations() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["recommend", "reshuffle", "append_recommendations"])
+async def test_live_bridge_rechecks_unabridged_cards_after_serving(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, soul, *_, engine = _build_adapter()
+    dislikes: list[str] = []
+    monkeypatch.setattr(
+        soul, "get_effective_disliked_topics", lambda: list(dislikes), raising=False
+    )
+    items = [
+        Recommendation(content=DiscoveredContent(bvid="BVgroup", topic_group="综艺")),
+        Recommendation(content=DiscoveredContent(bvid="BVkey", topic_key="综艺")),
+        Recommendation(content=DiscoveredContent(bvid="BVpool", pool_topic_label="综艺")),
+        Recommendation(content=DiscoveredContent(bvid="BVdesc", description="低价速成课程预告")),
+        Recommendation(content=DiscoveredContent(bvid="BVtag", tags=["预售", "低价速成课程"])),
+        Recommendation(content=DiscoveredContent(bvid="BVlabel"), topic_label="综艺"),
+        Recommendation(content=DiscoveredContent(bvid="BVhost", author_name="低价速成课程组")),
+        Recommendation(content=DiscoveredContent(bvid="BVsafe", title="舞台综艺灯光设计")),
+    ]
+
+    async def serve(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        dislikes.extend(["综艺", "低价速成课程"])
+        return SimpleNamespace(items=items)
+
+    for name in (
+        "serve",
+        "reshuffle_recommendations_with_result",
+        "append_recommendations_with_result",
+    ):
+        monkeypatch.setattr(engine, name, serve, raising=False)
+    page = await getattr(adapter, method)(limit=10)
+    assert [card.bvid for card in page.items] == ["BVsafe"]
+    assert "tags" not in asdict(page.items[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["reshuffle", "append_recommendations"])
+@pytest.mark.parametrize("read", ["missing", "fails", "cleared"])
+async def test_legacy_bridge_keeps_profile_dislikes_until_a_newer_read_succeeds(
+    method: str, read: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, soul, *_, engine = _build_adapter()
+    soul.profile.preferences.disliked_topics = ["综艺", "低价速成课程"]
+
+    def current() -> list[str]:
+        if read == "fails":
+            raise OSError("preference store unavailable")
+        return []
+
+    if read != "missing":
+        monkeypatch.setattr(soul, "get_effective_disliked_topics", current, raising=False)
+
+    async def generate(**_kwargs: object) -> list[Recommendation]:
+        soul.profile.preferences.disliked_topics.clear()
+        return [
+            Recommendation(content=DiscoveredContent(bvid="BVexact", topic_key="综艺")),
+            Recommendation(content=DiscoveredContent(bvid="BVsoft", title="低价速成课程预告")),
+        ]
+
+    legacy = "reshuffle_recommendations" if method == "reshuffle" else method
+    monkeypatch.setattr(engine, legacy, generate, raising=False)
+    page = await getattr(adapter, method)(limit=3)
+    expected = ["BVexact", "BVsoft"] if read == "cleared" else ["BVsoft"]
+    assert [card.bvid for card in page.items] == expected
+
+
+@pytest.mark.asyncio
 async def test_recommend_falls_back_to_cached_rows_when_refresh_times_out() -> None:
     adapter, _, _, database, runtime_controller, _, recommendation_engine = _build_adapter()
     adapter = OpenClawAdapter(

@@ -461,7 +461,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Discovery + backfill check text before vectors → keep source terms           │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
-│  Home, preview & alerts skip seen or disliked cards · OpenClaw by source      │
+│  Skip seen & disliked cards · Refresh and OpenClaw check full items           │
 │  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
 │  Active interests → chat with manual dislikes, search, explore, rank, copy    │
 │  Search · check dislikes, history & active jobs → reuse terms within caps     │

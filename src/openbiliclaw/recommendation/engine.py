@@ -59,6 +59,7 @@ from openbiliclaw.recommendation.copy_validation import (
 from openbiliclaw.recommendation.exclusion import (
     PoolServeBackfill,
     partition_disliked_items,
+    recommendation_dislike_fields,
     recommendation_row_matches,
 )
 from openbiliclaw.saved_sync.identity import content_storage_key
@@ -5989,38 +5990,24 @@ class RecommendationEngine:
         return [item for item in candidates if item.bvid not in viewed_bvids]
 
     @staticmethod
-    def _dislike_fields(item: DiscoveredContent) -> Mapping[str, object]:
-        """Use the same evidence names as the cached recommendation rows."""
-        return {
-            "title": item.title,
-            "pool_topic_label": item.pool_topic_label,
-            "topic_key": item.topic_key,
-            "topic_group": item.topic_group,
-            "description": item.description,
-            "up_name": item.up_name,
-            "body_text": item.body_text,
-            "tags": item.tags,
-        }
-
-    @classmethod
     def _exclude_disliked_topic_candidates(
-        cls,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
     ) -> list[DiscoveredContent]:
         topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
-        safe, _ = partition_disliked_items(candidates, topics, fields=cls._dislike_fields)
+        safe, _ = partition_disliked_items(candidates, topics, fields=recommendation_dislike_fields)
         return safe
 
-    @classmethod
+    @staticmethod
     def _exclude_disliked_topic_candidates_for_serve(
-        cls,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
     ) -> list[DiscoveredContent]:
         """Allow phrase-only matches if the entire serve window would be empty."""
         topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
-        safe, fuzzy = partition_disliked_items(candidates, topics, fields=cls._dislike_fields)
+        safe, fuzzy = partition_disliked_items(
+            candidates, topics, fields=recommendation_dislike_fields
+        )
         if safe or not fuzzy:
             return safe
 
@@ -6032,13 +6019,12 @@ class RecommendationEngine:
         )
         return fuzzy
 
-    @classmethod
+    @staticmethod
     def _matches_disliked_topic(
-        cls,
         item: DiscoveredContent,
         disliked_terms: list[str],
     ) -> bool:
-        return recommendation_row_matches(cls._dislike_fields(item), disliked_terms)
+        return recommendation_row_matches(recommendation_dislike_fields(item), disliked_terms)
 
     @staticmethod
     def _parse_tags(value: object) -> list[str]:

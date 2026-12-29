@@ -642,7 +642,7 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 |---|---|---|
 | `GET /api/recommendations/preview` | ✅ | 只读预览，读库期间出现新批次或待展示项已被处理时重读一次。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。与首页使用同一策略门槛，先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
 | `GET /api/recommendations` | ✅ | 按过滤与系列限额后的可见数量决定是否补位。经典模式先读新批次，同批默认保留引擎排序。当前批的有效负反馈可使分数接近的其他内容提前，预览共用该顺序。1 秒快照同时核对时效、B 站严格发布日期范围、避雷摘要、待展示窗口和同批负反馈。 |
-| `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
+| `POST /api/recommendations/reshuffle` / `append` | ✅ | 经典推荐在取卡后、返回前再次读取避雷表，与 OpenClaw 共用原卡片检查。两种作者名分别参与短语匹配，简介与标签参与检查但无需新增响应字段。 |
 | `GET /api/notifications/pending` | ✅ | 控制器返回空值时本轮直接返回 `{"item": null}`，尊重冷却与偏好。缺少控制器时仍可直接查询。内置存储按置信度逐条检查日期、时效和避雷规则，精确命中和短语命中均不推送。 |
 | profile edit / `POST /api/feedback` | ✅ | durable edit 或单卡反馈 projection 完成后立即失效 recommendation snapshot；单卡反馈仍由 `exclude_processed` 同步隐藏。 |
 

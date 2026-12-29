@@ -86,6 +86,38 @@ def disliked_topics_digest(topics: Sequence[str]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def recommendation_dislike_fields(
+    content: object, *, topic_label: object = ""
+) -> Mapping[str, object]:
+    """Keep the original card's topic and prose evidence until the final policy check."""
+    return {
+        "topic_label": topic_label,
+        "topic_key": getattr(content, "topic_key", ""),
+        "topic_group": getattr(content, "topic_group", ""),
+        "pool_topic_label": getattr(content, "pool_topic_label", ""),
+        "title": getattr(content, "title", ""),
+        "description": getattr(content, "description", ""),
+        "body_text": getattr(content, "body_text", ""),
+        "up_name": getattr(content, "up_name", ""),
+        "author_name": getattr(content, "author_name", ""),
+        "tags": getattr(content, "tags", ()),
+    }
+
+
+def filter_recommendation_objects(
+    items: Sequence[_Item], disliked_topics: Sequence[str]
+) -> list[_Item]:
+    """Recheck served recommendations before trimming them for HTTP or the agent bridge."""
+
+    def fields(item: _Item) -> Mapping[str, object]:
+        return recommendation_dislike_fields(
+            getattr(item, "content", None), topic_label=getattr(item, "topic_label", "")
+        )
+
+    safe, fuzzy = partition_disliked_items(items, disliked_topics, fields=fields)
+    return safe or fuzzy
+
+
 def filter_recommendation_rows(
     rows: Sequence[_Row],
     disliked_topics: Sequence[str],
@@ -269,6 +301,9 @@ def _matches_phrase(row: Mapping[str, object], prose_terms: Sequence[str]) -> bo
         normalize_dislike_match_text(row.get("up_name")),
         *(normalize_dislike_match_text(tag) for tag in _tag_fields(row.get("tags"))),
     ]
+    author = row.get("author_name")
+    if author and author != row.get("up_name"):
+        fields.append(normalize_dislike_match_text(author))
     # One substring search per term. NUL separates fields without letting a
     # phrase span a title and tag. A literal NUL in the term needs a recheck.
     text = "\0".join(fields)

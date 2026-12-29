@@ -648,6 +648,7 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - 经典首页与预览按 `item_key` 关联的发现策略复核分数。`Database.get_recommendations(exclude_processed=True)` 附带内部 `source_strategy`，API 用 `discovery.admission.effective_admission_threshold()` 区分精确的 `explore` 策略和普通来源。HTTP 卡片不增加字段。
 - 经典首页先检查避雷、时效和同系列限额，再按可见卡片数决定是否调用 `serve()`。库存检查后再复核一次可见卡，避免展示刚过期的内容。只读预览跳过库存检查与补位。
 - OpenClaw 在经典非实时刷新后复用待展示历史。工作线程从 SQLite 按请求来源分段取卡，复核来源、排除项与避雷，满页即关闭游标。短语兜底只使用全平台原始首段。避雷表变化最多再读一次。历史仍空才走新卡流程。导演模式和普通历史查询保持原样。
+- 经典推荐引擎输出 → HTTP 换批、追加及 OpenClaw 新卡入口重读偏好 → 以原卡片及展示主题匹配 → 生成客户端所需的精简字段。
 - 实时文案与发现评分共享 `soul/interest_matching.py`。`soul/profile_views.py` 提供去重的候选词，实时文案在本批内按向量维度分别匹配。发现评分沿用完整向量校验与原有缓存策略。
 - 推荐排序与朋友式推荐表达生成；统一从候选池读取
 - 经典 CLI 的 `recommend` 独立装配 `PoolCurator`，与 API 一样先应用日期偏好和反馈排序。CLI 的发现与推荐共用日期和兴趣归档设置，启动任一入口都能按本次配置筛选。

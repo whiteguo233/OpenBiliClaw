@@ -213,6 +213,18 @@ def test_filter_still_drops_phrase_matches() -> None:
     assert [row["id"] for row in result] == [1]
 
 
+def test_author_names_match_separately_across_cached_and_live_cards() -> None:
+    from openbiliclaw.discovery.engine import DiscoveredContent
+    from openbiliclaw.recommendation.engine import RecommendationEngine
+
+    content = DiscoveredContent(up_name="低价速成", author_name="课程预告站")
+    row = {"up_name": content.up_name, "author_name": content.author_name}
+    for term, hit in (("低价速成", True), ("课程预告", True), ("速成课程", False), ("课程", False)):
+        assert recommendation_row_matches(row, [term]) is hit
+        assert DislikeMatcher([term]).match(row) == ("phrase" if hit else None)
+        assert RecommendationEngine._matches_disliked_topic(content, [term]) is hit
+
+
 def test_engine_serve_filter_uses_the_same_scope_rule() -> None:
     """Live content and stored rows must apply the same scope rule."""
 

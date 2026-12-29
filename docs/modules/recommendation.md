@@ -79,6 +79,7 @@ HTTPS URL。
 | 推荐全流程用量 | 已实现 | `python -m scripts.benchmark_token_inputs --recommendation-workload` 从排队到换批，同时核对两页张数、避雷、重复、文案归属和模型文本量。[四组对照](../testing/2026-12-29-recommendation-value.md) |
 | 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
 | 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
+| 换批前后的避雷词 | 已实现 | 经典推荐在返回给 HTTP 或 OpenClaw 前，按原卡片复查最新偏好。保留最终主题与原始标签、简介，以及不同的站内和通用作者名供匹配。 |
 | 搜索顺序共用避雷规则 | 已实现 | 兴趣名和分站自动搜索词走单主题检查，识别井号别名、整词与限定短语。搜索检查只改变顺序，最终推荐仍按整张卡片核对。 |
 | 推荐向量复用 | 已实现 | 预热、实时兴趣排序和多样性共用发现预筛的文本。重复标题可命中旧向量，缺失时只计算单份标题。单一兴趣无需请求向量，短简介可以用正文补充主题。 |
 | 封面与弹幕按需取向量 | 已实现 | 换批先读取候选素材缓存。封面命中不足 60% 或弹幕没有可比较的向量时，对应加分路径不发起兴趣向量请求。惊喜备货只在遇到可加分的正式卡片后解析兴趣。 |
@@ -239,6 +240,8 @@ cover bonus 仍由前者单独控制。
 批首保留，已经达到配额的方向不能再增加。此规则仅约束选满后的补位。
 
 `recommendation.exclusion.partition_disliked_items(items, disliked_topics, fields=...)` 按输入顺序返回未命中项与仅命中短语的项。完全命中结构化主题的记录从两个列表中移除。每批只规范化一次避雷词，结构化主题包括 `topic`、`topic_label`、`topic_key`、`topic_group` 和 `pool_topic_label`。短语还可命中原始及改写后的展示标签、标题、作者、简介、正文和各个标签。JSON 数组按单个标签解码，互不拼接。
+
+`recommendation_dislike_fields(content, topic_label=...)` 提取原卡片的结构化主题和文本。`filter_recommendation_objects(items, disliked_topics)` 对生成后的推荐按原顺序检查，再交给界面转换。两个作者名分别匹配，避免跨字段拼成短语。没有合适候选时允许恢复仅命中短语的卡，精确主题禁用始终生效。
 
 `profile_views.prioritize_automatic_search_terms` 复用第一组结果安排优先级，其余词在后面保持原次序。推荐出口的过滤及空窗回退策略独立生效。
 

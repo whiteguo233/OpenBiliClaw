@@ -9748,30 +9748,10 @@ def create_app(
 
         if not items:
             return []
-        from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+        from openbiliclaw.recommendation.exclusion import filter_recommendation_objects
 
         disliked_topics, _digest = _effective_recommendation_dislikes()
-        if not disliked_topics:
-            return items
-        projected = [
-            {
-                "_item_index": index,
-                "title": str(getattr(getattr(item, "content", None), "title", "")),
-                "topic_label": str(getattr(item, "topic_label", "")),
-                "topic_key": str(getattr(getattr(item, "content", None), "topic_key", "")),
-                "topic_group": str(getattr(getattr(item, "content", None), "topic_group", "")),
-                "pool_topic_label": str(
-                    getattr(getattr(item, "content", None), "pool_topic_label", "")
-                ),
-                "description": str(getattr(getattr(item, "content", None), "description", "")),
-                "body_text": str(getattr(getattr(item, "content", None), "body_text", "")),
-                "up_name": str(getattr(getattr(item, "content", None), "up_name", "")),
-                "tags": getattr(getattr(item, "content", None), "tags", []),
-            }
-            for index, item in enumerate(items)
-        ]
-        allowed = filter_recommendation_rows(projected, disliked_topics)
-        return [items[cast("int", row["_item_index"])] for row in allowed]
+        return filter_recommendation_objects(items, disliked_topics)
 
     @app.websocket("/api/runtime-stream")
     async def runtime_stream(websocket: WebSocket) -> None:
