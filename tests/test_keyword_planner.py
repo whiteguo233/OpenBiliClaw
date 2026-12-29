@@ -686,6 +686,70 @@ async def test_inspiration_uses_only_text_terms_and_valid_enums(db: Database) ->
     assert candidates[0].decoration == ""
 
 
+@pytest.mark.parametrize("by_platform", [True, False])
+async def test_inspiration_guides_only_trim_redundant_hints(
+    db: Database, by_platform: bool
+) -> None:
+    llm = _RawLLM('{"axes":[],"keywords":[]}')
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    bili = {
+        "platform": _BILI,
+        "recent_keywords": ["移轴 实拍", "移轴", "移轴 实拍"],
+        "avoid_styles": ["实测"],
+        "avoid_topics": [],
+        "avoid_franchises": [],
+        "prefer_axes": ["夜景"],
+        "supply_hint": [],
+        "cold_start": True,
+        "source_intent": "",
+        "custom_flags": [],
+    }
+    xhs = {
+        "platform": "custom" if by_platform else _XHS,
+        "recent_keywords": [],
+        "avoid_styles": [],
+        "avoid_topics": ["长焦"],
+        "avoid_franchises": ["单反专栏"],
+        "prefer_axes": [],
+        "supply_hint": ["夜景构图"],
+        "cold_start": False,
+    }
+    guides = {_BILI: bili, _XHS: xhs} if by_platform else [bili, xhs]
+    original = json.dumps(guides)
+    _, _, telemetry = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides=guides,
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=[],
+        allocation_targets={"镜头": {"platforms": [_BILI, _XHS]}},
+    )
+
+    user = llm.calls[0]["user"]
+    rendered = json.loads(user.split("<platform_guides>")[1].split("</platform_guides>")[0])
+    assert rendered == {
+        _BILI: {
+            "recent_keywords": ["移轴 实拍", "移轴"],
+            "avoid_styles": ["实测"],
+            "prefer_axes": ["夜景"],
+            "cold_start": True,
+            "source_intent": "",
+            "custom_flags": [],
+        },
+        _XHS: {
+            **({"platform": "custom"} if by_platform else {}),
+            "avoid_topics": ["长焦"],
+            "avoid_franchises": ["单反专栏"],
+            "supply_hint": ["夜景构图"],
+            "cold_start": False,
+        },
+    }
+    assert telemetry["platform_guides_dropped"] == 0
+    assert json.dumps(guides) == original
+
+
 async def test_plan_inspiration_axis_keywords_parses_valid_payload_once(db: Database) -> None:
     payload = {
         "axes": [

@@ -202,16 +202,19 @@ def search_pool_prompt_hints(pool_hints: dict[str, object] | None) -> dict[str, 
     return {key: value for key, value in normalized.items() if value not in (None, "", [], {}, ())}
 
 
+def _deduplicate_recent_keywords(block: dict[str, object]) -> None:
+    # Work on a prompt copy. Preserve the newest occurrence and every spelling.
+    recent = block.get("recent_keywords")
+    if isinstance(recent, list) and all(isinstance(item, str) for item in recent):
+        block["recent_keywords"] = list(dict.fromkeys(recent))
+
+
 def keyword_platform_blocks(platform_blocks: list[dict[str, object]]) -> list[dict[str, object]]:
     """Build the same per-platform context for generation and cache identity."""
     normalized_blocks: list[dict[str, object]] = []
     for block in platform_blocks:
         normalized = search_pool_prompt_hints(block)
-        # The window can contain several searches for the same term. Keep
-        # the newest occurrence and preserve every distinct spelling.
-        recent = normalized.get("recent_keywords")
-        if isinstance(recent, list) and all(isinstance(item, str) for item in recent):
-            normalized["recent_keywords"] = list(dict.fromkeys(recent))
+        _deduplicate_recent_keywords(normalized)
         normalized_blocks.append(normalized)
     return normalized_blocks
 
@@ -2676,6 +2679,32 @@ Rules:
 """.strip()
 
 
+def _inspiration_guide_payload(guides: object) -> object:
+    """Trim known empty lists in platform-keyed guides. Leave custom hints intact."""
+    if not isinstance(guides, dict):
+        return guides
+    result = guides.copy()
+    for platform, raw in guides.items():
+        if not isinstance(raw, dict):
+            continue
+        guide = raw.copy()
+        if guide.get("platform") == platform:
+            guide.pop("platform", None)
+        for field in (
+            "recent_keywords",
+            "avoid_topics",
+            "avoid_styles",
+            "avoid_franchises",
+            "prefer_axes",
+            "supply_hint",
+        ):
+            if guide.get(field) == []:
+                del guide[field]
+        _deduplicate_recent_keywords(guide)
+        result[platform] = guide
+    return result
+
+
 def build_inspiration_axis_keyword_prompt(
     *,
     profile_digest: object,
@@ -2706,7 +2735,7 @@ def build_inspiration_axis_keyword_prompt(
         _query_json(profile_digest),
         "</profile_digest>",
         "<platform_guides>",
-        _query_json(platform_guides),
+        _query_json(_inspiration_guide_payload(platform_guides)),
         "</platform_guides>",
         "<selected_interests>",
         _query_json(selected_interests),
