@@ -1283,6 +1283,38 @@ async def test_search_fallback_and_scoring_follow_active_interests(filter_archiv
 
 
 @pytest.mark.asyncio
+async def test_search_only_boosts_compatible_interests_and_their_aliases() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name=name, category="创作", weight=0.9)
+        for name in ("桥梁", "摄影/广告", "历史", "天文", "地理", "木作")
+    ]
+    profile.preferences.disliked_topics = ["桥梁", "广告"]
+    llm = FakeLLMService("{}")
+    client = FakeBilibiliClient(
+        {
+            "设计": [
+                {"bvid": name, "title": name} for name in ("桥梁", "广告", "摄影", "木作", "花艺")
+            ]
+        }
+    )
+    strategy = SearchStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+
+    hits = await strategy.discover(profile, queries=["设计"])
+    scores = {hit.bvid: hit.relevance_score for hit in hits}
+    assert scores["桥梁"] == scores["广告"] == scores["花艺"]
+    assert scores["摄影"] == scores["木作"] > scores["花艺"]
+    profile.preferences.disliked_topics = []
+    hits = await strategy.discover(profile, queries=["设计"])
+    scores = {hit.bvid: hit.relevance_score for hit in hits}
+    assert scores["桥梁"] == scores["广告"] > scores["花艺"] == scores["木作"]
+    assert client.calls == ["设计", "设计"]
+    assert not llm.calls
+
+
+@pytest.mark.asyncio
 async def test_search_retries_after_ambiguous_plans_then_caches_a_valid_reply() -> None:
     from openbiliclaw.discovery.strategies.strategies import SearchStrategy
 

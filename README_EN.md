@@ -465,7 +465,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
 │  Active interests → chat with manual dislikes, search, explore, rank, copy    │
 │  Platform and merged queries · prefer alternatives before dedup and caps      │
-│  Prefilter, score & copy · check dislikes → fill interests → match items      │
+│  Prefilter, score & copy · check dislikes → fill interests → verify aliases   │
 │  Explore → check names and cached vector collisions before search             │
 │  Vectors · dedupe → check finite nonzero vectors → verify Bili frames         │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │

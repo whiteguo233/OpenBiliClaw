@@ -611,7 +611,7 @@ def _core_top_interests(
 ) -> list[dict[str, object]]:
     # Check the full effective list, even when the negative summary can only
     # display five labels. Preserve narrower interests under a broad label.
-    exclusions = _InterestExclusions(dislikes)
+    exclusions = InterestExclusions(dislikes)
     selected: list[dict[str, object]] = []
     seen: set[str] = set()
     ranked = sorted(
@@ -718,7 +718,7 @@ def eligible_content_interests(
     if exclude_archived:
         interests = [tag for tag in interests if not _is_archived_state(tag.state)]
     if exclude_disliked and preference.disliked_topics:
-        exclusions = _InterestExclusions(preference.disliked_topics)
+        exclusions = InterestExclusions(preference.disliked_topics)
         return [tag for tag in interests if not exclusions.blocks(tag.name)]
     return list(interests)
 
@@ -734,7 +734,7 @@ def ranked_content_interests(
     )
 
 
-class _InterestExclusions:
+class InterestExclusions:
     """Check named positive evidence against one effective dislike snapshot."""
 
     def __init__(self, topics: Sequence[str]) -> None:
@@ -745,6 +745,7 @@ class _InterestExclusions:
         self._matches: dict[str, bool] = {}
 
     def blocks(self, name: object) -> bool:
+        """Check an interest or derived alias before it can add positive weight."""
         if not self._names or not isinstance(name, str):
             return False
         if name not in self._matches:
@@ -826,7 +827,7 @@ def content_interest_candidates(
     """Return distinct positive hints, optionally skipping names in the compact block."""
     interests: list[ContentInterest] = []
     ranked = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
-    exclusions = _InterestExclusions(profile.preferences.disliked_topics)
+    exclusions = InterestExclusions(profile.preferences.disliked_topics)
     seen: set[str] = set()
     if skip_visible:
         # A removed tag can move a tail item into the shared block. Skip
@@ -1329,7 +1330,7 @@ def _cap_weighted_profile_dicts(value: object, cap: int) -> list[object]:
     return sorted(list(value), key=_profile_weight, reverse=True)[:cap]
 
 
-def _compact_interest_domains(value: object, exclusions: _InterestExclusions) -> list[object]:
+def _compact_interest_domains(value: object, exclusions: InterestExclusions) -> list[object]:
     domains = exclusions.select(value, _CONTENT_PROMPT_DOMAIN_CAP, field="domain")
     compacted: list[object] = []
     for domain in domains:
@@ -1393,7 +1394,7 @@ def compact_content_prompt_profile_summary(
         effective_dislikes = (
             [term for term in topics if isinstance(term, str)] if isinstance(topics, list) else []
         )
-    exclusions = _InterestExclusions(effective_dislikes)
+    exclusions = InterestExclusions(effective_dislikes)
     compacted["interests"] = exclusions.select(
         profile_summary.get("interests"),
         _CONTENT_PROMPT_INTEREST_CAP,

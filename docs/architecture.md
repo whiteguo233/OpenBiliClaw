@@ -36,6 +36,7 @@ active profile names + recent signals → two new leaders → limited category p
 batch copy → short IDs stable across retries → reject echoed settings → match IDs and quotes → save to original cards or use existing copy
 pool copy retries → check against duplicate and accepted reasons from the same original batch
 profile → apply archive setting before flattening → top 256 → exclude disliked names → prefilter / scoring / copy
+Bilibili search + exploration → check interests and aliases against dislikes → boost matching items and flag connections
 explore → match names → check repeated embedding coordinates in cache → apply search budget
 scoring and copy → check positive labels against all dislikes → fill shared interests → match remaining names
 eligible tags → interest_matching → discovery hints / live copy / platform query checks

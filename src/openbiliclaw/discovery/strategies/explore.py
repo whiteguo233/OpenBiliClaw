@@ -27,7 +27,6 @@ from openbiliclaw.discovery.strategies._utils import (
     SupportsSearchClient,
     build_query_generation_profile_summary,
     cached_embedding_lookup,
-    interest_aliases,
     interest_anchors,
     interleave_buckets,
     search_cooldown_remaining,
@@ -182,11 +181,13 @@ class ExploreStrategy(DiscoveryStrategy):
             }
             if not claimed_queries:
                 return []
+            anchor_list = interest_anchors(profile)
             request_plan: list[_ExploreRequest] = [
                 (item.keyword, 0.85, False, "", item) for item in claimed_queries
             ]
         else:
-            domains = await self._generate_domains(profile)
+            anchor_list = interest_anchors(profile)
+            domains = await self._generate_domains(profile, anchor_list=anchor_list)
             self.last_intermediates = {"domains": list(domains)}
             if not domains:
                 return []
@@ -224,7 +225,6 @@ class ExploreStrategy(DiscoveryStrategy):
             bilibili_client=self.bilibili_client,
             concurrency=self.concurrency,
         )
-        anchor_list = interest_anchors(profile)
         # Use a dedicated cookie-free client and execute sequentially with
         # delay to avoid triggering IP-level v_voucher rate-limiting.
         search_client = self._create_search_client()
@@ -438,7 +438,9 @@ class ExploreStrategy(DiscoveryStrategy):
                     self._rollback_claimed_query(claimed)
         return results
 
-    async def _generate_domains(self, profile: SoulProfile) -> list[dict[str, object]]:
+    async def _generate_domains(
+        self, profile: SoulProfile, *, anchor_list: list[tuple[str, float]] | None = None
+    ) -> list[dict[str, object]]:
         if self.max_domains <= 0 or self.queries_per_domain <= 0:
             return []
         # v0.3.31+: feed already-saturated topic_groups to the LLM as
@@ -516,7 +518,11 @@ class ExploreStrategy(DiscoveryStrategy):
                 current_interests.setdefault(
                     self._normalize_domain_key(interest_name), interest_name
                 )
-        anchor_set = {alias for item in interests[:5] for alias in interest_aliases(item.name)}
+        # A known direction can still be familiar after negative feedback.
+        # Only compatible interests may explain a positive connection.
+        if anchor_list is None:
+            anchor_list = interest_anchors(profile)
+        anchor_set = {name for name, _ in anchor_list}
         domains: list[dict[str, object]] = []
         deferred: list[dict[str, object]] = []
         seen_domains: set[str] = set()

@@ -441,6 +441,43 @@ async def test_explore_checks_current_topics_and_anchors_after_excluding_archive
 
 
 @pytest.mark.asyncio
+async def test_explore_distinguishes_known_topics_from_positive_connections() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name="历史", category="知识"),
+        InterestTag(name="摄影/广告", category="创作"),
+    ]
+    profile.preferences.disliked_topics = ["历史", "广告"]
+    reply = (
+        '{"domains":['
+        '{"domain":"历史","queries":["史料"]},'
+        '{"domain":"版式","queries":["印刷"],"why_it_might_resonate":"广告"},'
+        '{"domain":"航海","queries":["远洋"],"why_it_might_resonate":"历史"},'
+        '{"domain":"光学","queries":["透镜"],"why_it_might_resonate":"摄影"}]}'
+    )
+    client = FakeBilibiliClient({})
+    llm = FakeLLMService([reply, reply])
+    strategy = ExploreStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+
+    async def connections() -> dict[str, bool]:
+        await strategy.discover(profile)
+        domains = strategy.last_intermediates["domains"]
+        assert isinstance(domains, list)
+        return {d["domain"]: d["interest_anchored"] for d in domains}
+
+    expected = {"版式": False, "航海": False, "光学": True}
+    assert await connections() == expected
+    assert await connections() == expected
+    assert len(llm.calls) == 1
+    assert client.calls == ["印刷", "远洋", "透镜"] * 2
+    profile.preferences.disliked_topics = []
+    assert await connections() == dict.fromkeys(expected, True)
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_prioritizes_interest_anchored_domains() -> None:
     from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
 

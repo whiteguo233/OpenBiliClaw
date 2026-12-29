@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from itertools import islice
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
 
 import httpx
@@ -25,6 +26,7 @@ from openbiliclaw.soul.profile_views import (
 from openbiliclaw.soul.profile_views import (
     _CONTENT_PROMPT_INTEREST_CAP as _CONTENT_PROMPT_INTEREST_CAP,
 )
+from openbiliclaw.soul.profile_views import InterestExclusions, eligible_content_interests
 from openbiliclaw.soul.profile_views import (
     _coerce_query_embedding_vector as _coerce_query_embedding_vector,
 )
@@ -37,7 +39,6 @@ from openbiliclaw.soul.profile_views import (
 from openbiliclaw.soul.profile_views import (
     compact_content_prompt_profile_summary as compact_content_prompt_profile_summary,
 )
-from openbiliclaw.soul.profile_views import eligible_content_interests
 from openbiliclaw.soul.profile_views import (
     normalize_match_text as normalize_match_text,
 )
@@ -243,13 +244,19 @@ def interest_aliases(name: str) -> set[str]:
 
 
 def interest_anchors(profile: SoulProfile) -> list[tuple[str, float]]:
-    """Build weighted interest anchor pairs from the top profile interests."""
+    """Keep the first five compatible interests and only their compatible aliases."""
     anchors: dict[str, float] = {}
-    for interest_item in eligible_content_interests(profile)[:5]:
+    exclusions = InterestExclusions(profile.preferences.disliked_topics)
+    interests = (
+        tag for tag in eligible_content_interests(profile) if not exclusions.blocks(tag.name)
+    )
+    for interest_item in islice(interests, 5):
         raw_name = str(interest_item.name).strip()
         if not raw_name:
             continue
         weight = max(0.0, min(1.0, float(interest_item.weight)))
         for alias in interest_aliases(raw_name):
+            if exclusions.blocks(alias):
+                continue
             anchors[alias] = max(anchors.get(alias, 0.0), weight)
     return list(anchors.items())

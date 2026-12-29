@@ -57,7 +57,10 @@ before limiting. Standalone generation skips a request with no usable names.
 
 `eligible_content_interests(profile)` preserves the source order for Bilibili,
 Douyin, YouTube and TikTok fallbacks. Bilibili also uses this view for related
-seeds, interest bonuses and identifying topics already covered in exploration.
+seeds and identifying topics already covered in exploration. Search bonuses
+and exploration connections use `InterestExclusions(topics).blocks(name)`
+before taking the first five compatible tags and again on each derived alias.
+The first ten known topics remain available for novelty checks.
 YouTube and TikTok also accept broader signals
 from `has_query_generation_context(summary)`, including deep needs. Style
 defaults and exclusions alone provide no positive direction.
