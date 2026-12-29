@@ -1009,6 +1009,7 @@ local Desktop Web / extension Settings → write-only /api/config → private bo
 │  Local embedding: auto GPU → runner failure → CPU → validated vector      │
 │  Desktop bundle: official Ollama.app runtime (ollama + runner dylibs/assets) │
 │  LLMService caller bucket → inherit global chain / custom chain │
+│    └→ OpenAI retries + final usage → ledger → daily spend     │
 │  cognition named views → task gate: awareness_confusions compact; others legacy │
 │    └→ token diet: preference packing + weighted recent/judged/relevant/important insight≤40 → full merge │
 │  discovery evaluator: text + metrics + optional compressed cover image input │

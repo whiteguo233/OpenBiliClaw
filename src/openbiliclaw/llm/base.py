@@ -690,6 +690,14 @@ class LLMResponse:
     reasoning_details: list[dict[str, Any]] | None = None  # Opaque OpenRouter tool history.
 
 
+# A provider may have issued several billable requests before it returns
+# one response. Keep the observer scoped to the service call, even if
+# concurrent calls share a provider or a chain falls back to another one.
+_DISCARDED_USAGE: ContextVar[Callable[[LLMResponse], None] | None] = ContextVar(
+    "discarded_llm_usage", default=None
+)
+
+
 @dataclass
 class HealthCheckResult:
     """Availability result for one provider."""

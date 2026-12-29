@@ -766,6 +766,144 @@ async def test_output_cap_accepts_one_complete_fenced_json_value(
     assert response.usage and response.usage["total_tokens"] == 15
 
 
+@pytest.mark.parametrize("flavor", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("first_content", "reported"), [('{"items":[', True), ("", True), ("", False)]
+)
+@pytest.mark.asyncio
+async def test_structured_retry_records_only_reported_receipts_separately(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flavor: str, first_content: str, reported: bool
+) -> None:
+    from contextlib import closing
+
+    from openbiliclaw.llm.base import LLMRegistry
+    from openbiliclaw.llm.service import LLMService
+    from openbiliclaw.llm.usage_recorder import UsageRecorder
+    from openbiliclaw.storage.database import Database
+
+    provider = OpenAIProvider(api_key="test-key", api_flavor=flavor)
+    registry = LLMRegistry()
+    registry.register(provider, default=True)
+    count = 0
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        nonlocal count
+        count += 1
+        first = count == 1
+        content = first_content if first else '{"items":[1]}'
+        if flavor == "responses":
+            response = _responses_response(content, truncated=first)
+        else:
+            response = _openai_response(content)
+            response.choices[0].finish_reason = "length" if first else "stop"
+        if first:
+            response.model = "initial-model"
+            response.usage = SimpleNamespace(
+                prompt_tokens=103,
+                completion_tokens=28,
+                prompt_cache_hit_tokens=77,
+                input_tokens=103,
+                output_tokens=28,
+                input_tokens_details=SimpleNamespace(cached_tokens=77),
+                total_tokens=131,
+            )
+            if not reported:
+                response.usage = None
+        else:
+            response.model = "final-model"
+        return response
+
+    monkeypatch.setattr(provider._client.responses, "create", request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", request)
+    with closing(Database(tmp_path / "retry.db")) as db:
+        db.initialize()
+        service = LLMService(
+            registry=registry, memory=object(), usage_recorder=UsageRecorder(sink=db)
+        )
+        response = await service.complete_structured_task(
+            system_instruction="Return JSON",
+            user_input="sample",
+            caller="discovery.evaluate_batch",
+            inject_core_memory=False,
+        )
+        assert response.content == '{"items":[1]}'
+        assert response.usage and response.usage["total_tokens"] == 15
+        assert count == 2
+        rows = db.conn.execute(
+            "SELECT caller, model, prompt_tokens, completion_tokens, cached_input_tokens, success "
+            "FROM llm_usage ORDER BY id"
+        )
+        expected = [
+            ("discovery.evaluate_batch", "initial-model", 103, 28, 77, 0),
+            (
+                "discovery.evaluate_batch",
+                "final-model",
+                10,
+                5,
+                4 if flavor == "responses" else 0,
+                1,
+            ),
+        ]
+        assert [tuple(row) for row in rows] == (expected if reported else expected[1:])
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["chat_completions", "responses", "no_choices", "tools"])
+async def test_unusable_provider_response_reports_counts_inside_the_service_call_only(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from openbiliclaw.llm.base import LLMRegistry, LLMResponse
+    from openbiliclaw.llm.service import LLMProviderExecutionError, LLMService
+
+    records: list[tuple[str, int]] = []
+
+    class Observer:
+        def record_discarded(self, response: LLMResponse, *, caller: str) -> None:
+            if response.usage and response.raw is None and not response.content:
+                records.append((caller, response.usage["total_tokens"]))
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        if case == "responses":
+            return _responses_response("")
+        answer = _openai_response("")
+        if case == "no_choices":
+            answer.choices = []
+        return answer
+
+    provider = OpenAIProvider(
+        api_key="test-key", api_flavor="responses" if case == "responses" else "chat_completions"
+    )
+    monkeypatch.setattr(provider._client.responses, "create", request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", request)
+    registry = LLMRegistry()
+    registry.register(provider, default=True)
+    service = LLMService(registry=registry, memory=object(), usage_recorder=Observer())
+    with pytest.raises(LLMProviderExecutionError):
+        if case == "tools":
+            await service.complete_with_native_tools(
+                messages=[{"role": "user", "content": "hello"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {"name": "count", "parameters": {"type": "object"}},
+                    }
+                ],
+                caller="test.empty",
+            )
+        else:
+            await service.complete_with_core_memory(
+                system_instruction="test",
+                user_input="hello",
+                caller="test.empty",
+                inject_core_memory=False,
+            )
+    with pytest.raises(LLMResponseError):
+        await provider.complete([{"role": "user", "content": "hello"}])
+    assert records == [("test.empty", 15)]
+    await provider.aclose()
+
+
 @pytest.mark.asyncio
 async def test_openai_provider_retries_length_truncated_json_with_larger_budget(
     monkeypatch: pytest.MonkeyPatch,

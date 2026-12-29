@@ -450,7 +450,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Zhihu / Reddit: browser slot → read-only lease / ACK → pending evaluation   │
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
-│  LLM costs · price routing → daily cap & peak reserve → check retries         │
+│  LLM costs · pricing → daily cap & reserve → retries → usage per attempt      │
 │  Profile & chat · skip greetings → check refs → count repeats → verify writes │
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Awareness · compact history → cite current events → save each batch          │

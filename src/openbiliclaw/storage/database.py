@@ -1588,9 +1588,8 @@ CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY
 );
 
--- Per-call LLM usage ledger. Populated by ``UsageRecorder`` after every
--- successful provider response. Used by ``openbiliclaw cost`` to print
--- daily spend summaries and by future per-module attribution work.
+-- Per-call usage ledger for successful responses and reported tokens from
+-- discarded provider attempts. Both contribute to cost and daily spend.
 CREATE TABLE IF NOT EXISTS llm_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -5636,6 +5635,9 @@ class Database:
         cost_confidence: str = "",
     ) -> int:
         """Append one LLM-call usage record.
+
+        A discarded response with reported tokens uses ``success=False``.
+        Its cost and token counts still contribute to usage summaries.
 
         ``cached_input_tokens`` (v0.3.28+) is the portion of
         ``prompt_tokens`` served from provider-side prompt cache —

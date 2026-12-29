@@ -8,6 +8,7 @@ import uuid
 from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 from openbiliclaw.diagnostics_alerts import record_diagnostics_alert
@@ -404,8 +405,8 @@ class LLMService:
     registry: SupportsComplete
     memory: MemoryManager
     # v0.3.26+: optional usage ledger sink. When supplied, every
-    # successful LLM response is written to the ``llm_usage`` table so
-    # ``openbiliclaw cost`` can report daily spend. Default None
+    # successful response and reported usage of discarded OpenAI-compatible
+    # attempts contribute to ``openbiliclaw cost``. Default None
     # preserves prior behaviour for tests / standalone callers that
     # don't care about cost tracking.
     usage_recorder: object | None = None
@@ -455,8 +456,14 @@ class LLMService:
                 if override is not None:
                     chain = [override[0]]
             guaranteed_free = bool(check(chain))
-        from .base import _FREE_ONLY_BUDGET_ROUTE
+        from .base import _DISCARDED_USAGE, _FREE_ONLY_BUDGET_ROUTE
 
+        # Scope unused receipts to this caller, including failures before a
+        # fallback provider succeeds. Legacy recorders only see final answers.
+        discarded = getattr(self.usage_recorder, "record_discarded", None)
+        observer = _DISCARDED_USAGE.set(
+            partial(discarded, caller=caller) if callable(discarded) else None
+        )
         # Routes can be switched live during semaphore waits or when a free
         # provider becomes unavailable. An exempt admission must never reach
         # a possibly paid adapter, even after that routing change.
@@ -472,6 +479,7 @@ class LLMService:
                 yield
         finally:
             _FREE_ONLY_BUDGET_ROUTE.reset(budget_fence)
+            _DISCARDED_USAGE.reset(observer)
 
     @classmethod
     def _resolve_priority(cls, caller: str) -> int:

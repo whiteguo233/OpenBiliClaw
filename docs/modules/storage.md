@@ -210,6 +210,7 @@
 | 重启时的分数复核 | 已实现 | 只在分数落入两道门槛之间时按完整内容键查来源，跨平台同号记录各自适用所属策略的门槛。[边界与耗时](../testing/2026-12-28-recommendation-quality.md#重启时按需查策略) |
 | 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答或多项内部语气设置时跳过本次写入，保留原配对。 |
 | 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
+| 重试用量 | ✅ | `llm_usage` 按响应保存已知 token。被替换或放弃的响应带 `success=0`，与成功响应一同参与按日、模型、模块及任务阶段的用量和金额汇总。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
 | 相对惊喜与精确占位 | ✅ | `get_ranked_delight_candidates()` 先过滤后取前 10%，与普通推荐、库存和整理共享具体身份；支持单条冷启动、同分、已读后补位和旧快照回填。 |
 | 推荐库存局部索引 | ✅ | 把 `NULL` 和 `fresh` 作为同一种新鲜状态收录。惊喜索引仅覆盖状态、反馈、已读、分数与文案同步等固定条件，策略、时效、已看、投票和配额在读取时继续核验。直接取候选只读一次实时惊喜偏好，隔离快照仍保留本事务的诊断阈值。 |
@@ -715,7 +716,7 @@ rows = db.query_temporal_ranking_shadow_audit(limit=100)
 
 ### LLM 用量与每日花费
 
-`llm_usage` 每行是一次成功 LLM 响应的 token / cache / `estimated_cost_cny` 记录，`UsageRecorder` 在 provider 返回后写入（失败调用不写，因此它是最小偏低的账单下界）。
+`insert_llm_usage(..., success=True)` 逐次保存输入、输出、缓存命中和估算金额。通过 `LLMService` 使用 OpenAI 兼容非流式接口时，服务商报告用量的重试前响应和最终空响应会单独写入 `llm_usage`，标记 `success=0`。上层正常收到的最终响应按旧规则标记 `success=1`，字段不表示业务内容校验结果。没有回传用量的失败、未经过该服务的调用和未接入的其他适配器可能仍有遗漏。旧行不变。
 
 ```python
 db.insert_llm_usage(provider="deepseek", model="deepseek-v4-flash",

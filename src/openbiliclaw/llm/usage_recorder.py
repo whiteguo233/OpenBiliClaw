@@ -1,10 +1,9 @@
 """Records per-call LLM usage to the database for cost tracking.
 
-Hooks into ``LLMService`` after every successful provider response. The
-service hands us the ``LLMResponse`` (which carries provider-reported
-``usage`` fields), we look up the price tier in
-``openbiliclaw.llm.pricing`` and append a row to the ``llm_usage``
-table. ``openbiliclaw cost`` reads back the table for daily summaries.
+Records terminal successes and explicit receipts from discarded attempts.
+Price each response separately, since requests can differ in model,
+cache hits and input tiers. ``openbiliclaw cost`` reads back the
+``llm_usage`` table for daily summaries.
 
 Failures are deliberately swallowed inside ``record()`` — billing
 should never block a successful LLM response from reaching the
@@ -12,7 +11,7 @@ caller.
 
 Two side-channels for real-time observability:
 
-- INFO log on every successful call:
+- INFO log on every recorded call:
   ``[llm-cost] caller=discovery.evaluate model=deepseek-v4-flash 850→230 tok ≈ ¥0.0010``
   Lets you ``tail -f`` daemon logs and see cost flowing in live.
 - WARN log when a *single* call exceeds ``EXPENSIVE_CALL_CNY_THRESHOLD``
@@ -118,9 +117,14 @@ class UsageRecorder:
         ``response`` may be None (degenerate path) — we silently no-op
         rather than raising, since the caller is in a hot path.
         """
-        if response is None:
-            return
+        if response is not None:
+            self._record(response, caller=caller, success=True)
 
+    def record_discarded(self, response: LLMResponse, *, caller: str = "") -> None:
+        """Account for an unused provider response only when it reported tokens."""
+        self._record(response, caller=caller, success=False)
+
+    def _record(self, response: LLMResponse, *, caller: str, success: bool) -> None:
         usage = getattr(response, "usage", None) or {}
         provider = str(getattr(response, "provider", "") or "").strip().lower()
         model = str(getattr(response, "model", "") or "").strip()
@@ -128,6 +132,9 @@ class UsageRecorder:
         prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
         completion_tokens = int(usage.get("completion_tokens", 0) or 0)
         missing_usage = prompt_tokens <= 0 and completion_tokens <= 0
+        if missing_usage and not success:
+            # An internal retry without a receipt is not evidence of a charge.
+            return
         if missing_usage:
             # A compatible gateway can reject stream_options and then return a
             # stream with no usage object. Recording ¥0 would let such calls
@@ -240,7 +247,7 @@ class UsageRecorder:
                 cached_input_tokens=cached_tokens,
                 estimated_cost_cny=cost,
                 caller=caller,
-                success=True,
+                success=success,
                 cost_confidence=cost_confidence,
             )
         except Exception:

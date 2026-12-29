@@ -6657,10 +6657,9 @@ def cost(
 ) -> None:
     """显示本机 LLM 调用花费(按天 + 按 provider/model + 按 caller 模块)。
 
-    数据来源:每次成功的 LLM 调用都会写一条到 ``llm_usage`` 表(v0.3.26+)。
-    费用按 ``llm.pricing`` 的静态单价估算;若实测账单与估算有稳定偏差,可用
-    ``llm.cost_multiplier`` 校准(issue #353)。本地 Ollama 调用单价 0,只统计
-    调用次数。
+    ``llm_usage`` 统计成功响应和 OpenAI 兼容接口已报告用量的重试前响应、空响应。
+    一次任务可能计为多次调用。按价格目录或静态单价估算花费，可用
+    ``llm.cost_multiplier`` 校准。本地 Ollama 调用单价为 0。
 
     ``--by caller`` 显示按模块(discovery / recommendation / soul / api 等)
     拆分的占比,这是排查"钱花在哪一层"最有用的视图。

@@ -858,6 +858,7 @@ flowchart LR
 详见[模块文档](modules/decision.md)和[评估合同](modules/discovery.md)。
 
 ### LLM Providers (`llm/`)
+- `LLMService` 绑定本次调用来源 → OpenAI 兼容接口丢弃已报告用量的响应 → `UsageRecorder.record_discarded` 逐次计价 → `llm_usage` → 调用成本及每日预算。观测仅在服务调用期生效，响应原文和工具参数不进入账本。
 - 服务失败 → 遍历异常链，区分状态码、请求编号和 token 数量 → 限流退避，付款要求停止重试，真实长度超限交由调用方缩小请求。偏好提取拆批与灵感生成重试共用这项判断。
 - 统一的多模型接口（OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go）
 - `[llm.instances.<id>]` 为每个端点保存独立 `provider_type` / Base URL / token / model；registry 以实例 ID 注册，同一个 adapter 可实例化多次。`default_chain` 可包含任意数量实例，失败与限流 cooldown 都只影响当前实例

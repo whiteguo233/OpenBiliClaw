@@ -170,6 +170,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 偏好分析输入格式 | 已实现 | 两种视图的已有偏好用排序稳定的紧凑 JSON，觉察、洞察和事件一条一行。按实际发送长度计划分批。 |
 | 事件回放校验 | 已实现 | 偏好消息和标准觉察消息分别核对固定输入的字节摘要及完整事件列表。偏好事件还核对每条一行，缺少事件时间时保留时间来源标记。 |
 | 空库存时的反馈分析 | 已实现 | 补货等待者优先。统一兴趣线达到反馈阈值后，偏好分析可以使用一个空闲后台名额，仍计入后台请求次数、每日预算和总并发。 |
+| 已报告的重试用量 | 已实现 | OpenAI 兼容非流式请求在替换或放弃响应前按调用来源独立记账。只传模型、供应商与 token 计数。并发任务和回退链各自归属，最终成功响应仍由服务记录一次。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
 | 免费凭据与独立向量 | 已实现 | IPC授权失败写入无凭据状态供设置/消息中心读取；本地Ollama向量不经过Rust免费凭据，云端仍默认BGE-M3。 |
 | 免费输出证据边界 | 已实现 | 被动画像限定来源支持的信息偏好；日期只纠错一次且继续严格验证；觉察拒绝批次外引用并从源事件确定日期，详见[补测](../testing/2026-11-05-sponsored-followup.md) |
@@ -944,6 +945,8 @@ fixed A1/A2/A、weighted B，并用同一 input digest 的完整历史 F 作为 
 - `warn`：全部放行，只记日志与事件。
 
 执行点仍是 `LLMConcurrencyGate.slot()`：后台分支在 `_admit_background_call()` **之前**调用 `_reserve_daily_budget()`，因此被金额拒绝的请求不会顺带烧掉一次次数额度；交互分支只在 `stop` 模式下检查。预留写入共享 SQLite `background_llm_budget_reservations`（30 分钟 TTL），跨进程/热重载可见；`0` 或负数关闭 cap，`daily_budget_reserve_cny=0` 关闭预留但仍按已花金额拦截。
+
+`UsageRecorder.record_discarded(response, *, caller="")` 接收本次请求中没有交付的响应，沿用模型、缓存计价、费率档位和校准系数。调用方用 `LLMService` 时，OpenAI 兼容适配器在非流式加大输出额度、去掉格式限制、补发禁用推理参数、候选为空或最终无有效输出时传入服务商返回的用量。没有输入和输出计数时跳过。普通 `record()` 对成功但没有用量的响应仍按原规则估算。旧记录器没有新方法时只接收最终响应。
 
 `DailySpendLedger`（`llm/budget.py`）用 `local_day_window()`（`local_day.py`）把本地零点换算成 UTC 文本区间，查询落在 `idx_llm_usage_timestamp` 上，而不是无法走索引的 `date(timestamp,'localtime')`。读失败时仅展示未知估算；准入执行严格读与原子共享预留，pause/stop 所约束的可能收费/未知成本调用 fail-closed，不回退独立进程计数。明确全链仅内置签名免费实例或直接 sponsored 执行可在账本故障时继续（正常账本仍遵守预算策略）；含 BYOK fallback 的链视作可能收费；免费豁免在实际 registry dispatch 上再次 fence，避免在途请求遇到热切换后进入付费 adapter。warn 仅提醒。在途预留保持原 ledger 句柄，关闭预算/切换配置后仍能释放原预留。超限事件 `event_type='budget_exceeded'` 每天最多一条，`BEGIN IMMEDIATE` 内先查后插，跨进程不会重复。`ContinuousRefreshController._llm_budget_allowed()` 同时叠加 `_call_budget_allowed()` 与 `_daily_budget_allowed()`，在环路入口友好暂停并打 WARNING。
 

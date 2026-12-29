@@ -20,6 +20,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from .base import (
+    _DISCARDED_USAGE,
     DEFAULT_REASONING_EFFORT,
     LLMAuthError,
     LLMInvalidRequestError,
@@ -242,6 +243,7 @@ class OpenAIProvider(LLMProvider):
     def _first_choice(self, response: Any) -> Any:
         choices = getattr(response, "choices", None)
         if not choices:
+            self._record_discarded(response)
             raise LLMResponseError(f"{self._provider_name} returned empty choices")
         return choices[0]
 
@@ -328,6 +330,7 @@ class OpenAIProvider(LLMProvider):
             else:
                 retried = await self._retry_with_larger_budget(
                     kwargs,
+                    previous=response,
                     max_tokens=max_tokens,
                     send=lambda kw: self._chat_request_with_temperature_compat(**kw),
                 )
@@ -347,6 +350,7 @@ class OpenAIProvider(LLMProvider):
                     self._provider_name,
                     kwargs["response_format"].get("type", "?"),
                 )
+                self._record_discarded(response)
                 kwargs.pop("response_format")
                 learned_omit_format = True
                 response = await self._chat_request_with_temperature_compat(**kwargs)
@@ -374,6 +378,7 @@ class OpenAIProvider(LLMProvider):
                 )
                 retry_extra_body = dict(kwargs.get("extra_body") or {})
                 retry_extra_body["thinking"] = {"type": "disabled"}
+                self._record_discarded(response)
                 kwargs["extra_body"] = retry_extra_body
                 learned_disable_thinking = True
                 response = await self._chat_request_with_temperature_compat(**kwargs)
@@ -387,6 +392,7 @@ class OpenAIProvider(LLMProvider):
                 # keyword planner's merged generation).
                 retried = await self._retry_with_larger_budget(
                     kwargs,
+                    previous=response,
                     max_tokens=max_tokens,
                     send=lambda kw: self._chat_request_with_temperature_compat(**kw),
                 )
@@ -396,6 +402,7 @@ class OpenAIProvider(LLMProvider):
                     content = choice.message.content or ""
             if not content.strip():
                 self._compatibility_hints.pop(hint_key, None)
+                self._record_discarded(response)
                 raise self._empty_content_error(choice)
 
         if self._provider_name == "openai_compatible" and (
@@ -490,6 +497,7 @@ class OpenAIProvider(LLMProvider):
             # payload intact; a response with tool calls never enters here.
             retried = await self._retry_with_larger_budget(
                 kwargs,
+                previous=response,
                 max_tokens=max_tokens,
                 send=lambda kw: self._chat_request_with_temperature_compat(**kw),
             )
@@ -500,6 +508,7 @@ class OpenAIProvider(LLMProvider):
                 content = message.content or ""
                 tool_calls = self._parse_native_tool_calls(message)
         if not content.strip() and not tool_calls:
+            self._record_discarded(response)
             raise self._empty_content_error(choice)
 
         reasoning, details = self._minimax_tool_history(effective_model, message)
@@ -818,6 +827,48 @@ class OpenAIProvider(LLMProvider):
             usage["cached_input_tokens"] = cached
         return usage
 
+    @staticmethod
+    def _responses_usage(response: Any) -> dict[str, int] | None:
+        usage = None
+        raw_usage = getattr(response, "usage", None)
+        if raw_usage is not None:
+            input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
+            output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
+            total_tokens = int(
+                getattr(raw_usage, "total_tokens", 0) or (input_tokens + output_tokens)
+            )
+            usage = {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            }
+            # Responses API nests the cache counter under
+            # ``input_tokens_details.cached_tokens``; normalize to the
+            # universal ``cached_input_tokens`` key (see chat path above).
+            details = getattr(raw_usage, "input_tokens_details", None)
+            cached = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
+            if cached:
+                usage["cached_input_tokens"] = cached
+        return usage
+
+    def _record_discarded(self, response: Any, *, responses_api: bool = False) -> None:
+        """Report counts before replacing an answer, without forwarding its contents."""
+        record = _DISCARDED_USAGE.get()
+        if record is None:
+            return
+        try:
+            usage = self._responses_usage(response) if responses_api else self._chat_usage(response)
+            if usage:
+                record(
+                    LLMResponse(
+                        provider=self._provider_name,
+                        model=str(getattr(response, "model", "") or self._model),
+                        usage=usage,
+                    )
+                )
+        except Exception:
+            logger.debug("Discarded response usage could not be recorded")
+
     async def _complete_via_responses(
         self,
         messages: list[dict[str, str]],
@@ -899,6 +950,7 @@ class OpenAIProvider(LLMProvider):
             else:
                 retried = await self._retry_with_larger_budget(
                     kwargs,
+                    previous=response,
                     max_tokens=max_tokens,
                     send=self._responses_request_dropping_rejected_temperature,
                     budget_key="max_output_tokens",
@@ -918,6 +970,7 @@ class OpenAIProvider(LLMProvider):
                     "retrying without the format constraint",
                     self._provider_name,
                 )
+                self._record_discarded(response, responses_api=True)
                 kwargs.pop("text")
                 response = await self._responses_request_dropping_rejected_temperature(kwargs)
                 content = self._responses_output_text(response)
@@ -927,6 +980,7 @@ class OpenAIProvider(LLMProvider):
                 # budget lets the final answer through.
                 retried = await self._retry_with_larger_budget(
                     kwargs,
+                    previous=response,
                     max_tokens=max_tokens,
                     send=self._responses_request_dropping_rejected_temperature,
                     budget_key="max_output_tokens",
@@ -936,29 +990,10 @@ class OpenAIProvider(LLMProvider):
                     response, max_tokens = retried
                     content = self._responses_output_text(response)
         if not content.strip():
+            self._record_discarded(response, responses_api=True)
             raise self._responses_empty_content_error(response)
 
-        usage = None
-        raw_usage = getattr(response, "usage", None)
-        if raw_usage is not None:
-            input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
-            output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
-            total_tokens = int(
-                getattr(raw_usage, "total_tokens", 0) or (input_tokens + output_tokens)
-            )
-            usage = {
-                "prompt_tokens": input_tokens,
-                "completion_tokens": output_tokens,
-                "total_tokens": total_tokens,
-            }
-            # Responses API nests the cache counter under
-            # ``input_tokens_details.cached_tokens``; normalize to the
-            # universal ``cached_input_tokens`` key (see chat path above).
-            details = getattr(raw_usage, "input_tokens_details", None)
-            cached = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
-            if cached:
-                usage["cached_input_tokens"] = cached
-
+        usage = self._responses_usage(response)
         return LLMResponse(
             content=content,
             model=str(getattr(response, "model", "") or effective_model),
@@ -1476,6 +1511,7 @@ class OpenAIProvider(LLMProvider):
         self,
         kwargs: dict[str, Any],
         *,
+        previous: Any,
         max_tokens: int,
         send: Callable[[dict[str, Any]], Awaitable[Any]],
         budget_key: str = "max_tokens",
@@ -1503,6 +1539,7 @@ class OpenAIProvider(LLMProvider):
             budget_key,
             new_budget,
         )
+        self._record_discarded(previous, responses_api=budget_key == "max_output_tokens")
         kwargs[budget_key] = new_budget
         return await send(kwargs), new_budget
 
