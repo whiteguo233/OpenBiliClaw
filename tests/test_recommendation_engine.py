@@ -6842,6 +6842,48 @@ async def test_delight_resolves_cover_anchors_only_for_candidates_that_can_use_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["boolean", "error"])
+async def test_delight_skips_broken_covers_without_refetching_or_losing_other_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
+) -> None:
+    from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
+
+    damaged = "https://images.example.org/broken.jpg"
+    valid = "https://images.example.org/valid.jpg"
+    downloads = []
+
+    async def record_download(url: str, **_kwargs: object) -> None:
+        downloads.append(url)
+
+    class _MixedCache(_CoverVisualEmb):
+        def lookup_cached_image(self, cache_key: str) -> list[float]:
+            if cache_key == image_embedding_cache_key_for_url(valid):
+                return [1.0, 0.0, 0.0]
+            if bad == "error":
+                raise OSError("unavailable")
+            return [True, 0.0, 0.0]
+
+    monkeypatch.setattr(
+        "openbiliclaw.discovery.multimodal.prepare_cover_bytes_for_embedding", record_download
+    )
+    db = Database(tmp_path / "delight.db")
+    db.initialize()
+    try:
+        monkeypatch.setattr(db, "dynamic_delight_threshold", lambda **_: 0.75)
+        _seed_visible(db, "BVbroken", title="卡片一", relevance_score=0.82, cover_url=damaged)
+        _seed_visible(db, "BVgood", title="卡片二", relevance_score=0.80, cover_url=valid)
+        engine = RecommendationEngine(
+            llm=_DummyLLM(), database=db, embedding_service=_MixedCache({})
+        )
+        assert await engine.precompute_delight_scores(profile=_build_profile()) == 2
+        scores = dict(db.conn.execute("SELECT bvid, delight_score FROM content_cache"))
+        assert scores == pytest.approx({"BVbroken": 0.82, "BVgood": 0.85})
+        assert not downloads
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("warm", [0, 2, 3, 5])
 async def test_serve_fetches_cover_anchors_only_at_sufficient_coverage(
     tmp_path: Path, warm: int
@@ -6872,6 +6914,68 @@ async def test_serve_fetches_cover_anchors_only_at_sufficient_coverage(
         page = await engine.serve(_build_profile(), limit=1)
         assert [r.content.bvid for r in page] == ["BVwarm0" if warm >= 3 else "BVwarm1"]
         assert emb.requests == (["纪录片"] if warm >= 3 else [])
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["zero", "nan", "boolean", "mismatch", "error"])
+async def test_invalid_cover_cache_does_not_count_toward_page_coverage(
+    tmp_path: Path, bad: str
+) -> None:
+    from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
+
+    first = "https://images.example.org/first.jpg"
+    other = "https://images.example.org/other.jpg"
+
+    class _MixedCache(_CoverVisualEmb):
+        def lookup_cached_image(self, cache_key: str) -> list[float]:
+            if cache_key == image_embedding_cache_key_for_url(first):
+                return [1.0, 0.0, 0.0]
+            if bad == "error":
+                raise OSError("image cache unavailable")
+            if bad == "mismatch":
+                return [0.0, 1.0]
+            value = {"zero": 0.0, "nan": float("nan"), "boolean": True}[bad]
+            return [0.0, value, 0.0]
+
+    emb = _MixedCache({})
+    db = Database(tmp_path / "partial.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVcached", relevance_score=0.80, cover_url=first)
+        _seed_visible(db, "BVother", relevance_score=0.83, cover_url=other)
+        engine = RecommendationEngine(llm=_DummyLLM(), database=db, embedding_service=emb)
+        page = await engine.serve(_build_profile(), limit=1)
+        assert [r.content.bvid for r in page] == ["BVother"]
+        assert not emb.requests
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["zero", "nan", "boolean", "error"])
+async def test_bad_danmaku_cache_does_not_trigger_text_embedding(tmp_path: Path, bad: str) -> None:
+    class _BadDocument(_CoverVisualEmb):
+        def lookup_cached_document(self, text: str) -> list[float]:
+            if bad == "error":
+                raise OSError("document cache unavailable")
+            value = {"zero": 0.0, "nan": float("nan"), "boolean": True}[bad]
+            return [value, 0.0, 0.0]
+
+    emb = _BadDocument({}, active=False)
+    db = Database(tmp_path / "comments.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVcomment", relevance_score=0.80)
+        _seed_visible(db, "BValternative", relevance_score=0.83)
+        db.update_danmaku_text("BVcomment", danmaku_text="观众讨论")
+        engine = RecommendationEngine(
+            llm=_DummyLLM(), database=db, embedding_service=emb, danmaku_enabled=True
+        )
+        page = await engine.serve(_build_profile(), limit=1)
+        assert [r.content.bvid for r in page] == ["BValternative"]
+        assert not emb.requests
     finally:
         db.close()
 

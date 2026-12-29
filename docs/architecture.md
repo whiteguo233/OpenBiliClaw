@@ -41,7 +41,7 @@ scoring and copy → check positive labels against all dislikes → fill shared 
 eligible tags → interest_matching → discovery hints / live copy / platform query checks
 title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
 live copy → one vector request per distinct text in the batch → shared or per-card interests
-optional ranking bonuses → exclude conflicting interests → check cover or comment cache → reuse valid interest vectors per page
+optional ranking bonuses → validate cached media and compatible dimensions → skip conflicting interests → share anchors per page
 background delight → eligible cover and score below ceiling → resolve interest vectors once
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener

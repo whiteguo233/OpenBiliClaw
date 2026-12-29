@@ -319,6 +319,31 @@ class ExpressionCopyTransientError(Exception):
     retry_after: float = 0.0
 
 
+def _usable_ranking_vector(vector: list[float]) -> bool:
+    """Require a real, positive norm using the same arithmetic as cosine similarity."""
+    squared = 0.0
+    for value in vector:
+        if isinstance(value, bool) or not isinstance(value, (float, int)):
+            return False
+        squared += value * value
+    return 0.0 < squared < math.inf
+
+
+def _cached_ranking_vector(
+    lookup: Callable[[str], list[float] | None], key: str
+) -> list[float] | None:
+    """Return [] on a miss. A broken entry returns None to avoid a paid retry."""
+    try:
+        vector = lookup(key)
+        if not vector:
+            return []
+        if isinstance(vector, list) and _usable_ranking_vector(vector):
+            return vector
+    except Exception as exc:
+        logger.debug("Optional ranking vector unavailable (%s)", type(exc).__name__)
+    return None
+
+
 def _profile_style_summary(profile: SoulProfile) -> dict[str, object]:
     style = profile.preferences.style
     return {
@@ -2736,7 +2761,7 @@ class RecommendationEngine:
                     vector = lookup(name) if callable(lookup) else None
                     if not vector:
                         vector = await embedding.embed(name)
-                    if not vector or not 0.0 < math.hypot(*vector) < math.inf:
+                    if not vector or not _usable_ranking_vector(vector):
                         continue
                 except Exception:
                     logger.debug("Interest anchor lookup failed", exc_info=True)
@@ -2781,7 +2806,10 @@ class RecommendationEngine:
         cover_vec: list[float] = []
         lookup = getattr(embedding, "lookup_cached_image", None)
         if callable(lookup):
-            cover_vec = lookup(cache_key) or []
+            cached = _cached_ranking_vector(lookup, cache_key)
+            if cached is None:
+                return 0.0
+            cover_vec = cached
         if not cover_vec and allow_fetch:
             # Cold miss (warmer hasn't run / cache evicted): fetch + embed once.
             # Only the background path allows this — never on the serve() hot path.
@@ -2797,6 +2825,8 @@ class RecommendationEngine:
                     return 0.0
                 image_bytes, mime_type = prepared
                 cover_vec = await embed_image(image_bytes, mime_type=mime_type, cache_key=cache_key)
+                if not _usable_ranking_vector(cover_vec):
+                    return 0.0
             except Exception:
                 logger.debug("visual cover embed failed for %s", candidate.bvid, exc_info=True)
                 return 0.0
@@ -2849,17 +2879,20 @@ class RecommendationEngine:
         from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
 
         with_cover = 0
-        warmed: list[tuple[str, list[float]]] = []
+        by_dimension: dict[int, list[tuple[str, list[float]]]] = defaultdict(list)
         for candidate in candidates:
             bvid = str(getattr(candidate, "bvid", "") or "")
             cover_url = str(getattr(candidate, "cover_url", "") or "").strip()
             if not bvid or not cover_url:
                 continue
             with_cover += 1
-            cover_vec = lookup(image_embedding_cache_key_for_url(cover_url)) or []
+            cover_vec = _cached_ranking_vector(lookup, image_embedding_cache_key_for_url(cover_url))
             if not cover_vec:
                 continue
-            warmed.append((candidate.scoring_key, cover_vec))
+            by_dimension[len(cover_vec)].append((candidate.scoring_key, cover_vec))
+        # After a provider switch incompatible dimensions cannot jointly
+        # meet the coverage guard. At most one group can cover 60% of cards.
+        warmed = max(by_dimension.values(), key=len, default=[])
         # Fairness guard: withhold the bonus for the whole batch until enough
         # cover-bearing candidates are warmed, so a half-backfilled pool doesn't
         # tilt the ranking toward freshly-discovered items over older ones.
@@ -3343,44 +3376,41 @@ class RecommendationEngine:
             contested_pairs,
         )
 
-        cache = self._load_visual_profile_cache()
-        if not cache:
-            return {}
-        pos_rows = [r for r in cache if r.get("polarity") == "pos"]
-        neg_rows = [r for r in cache if r.get("polarity") == "neg"]
-        if not pos_rows and not neg_rows:
+        # A legacy centroid may lack dimension metadata. Its actual length
+        # still determines which covers it can score.
+        compatible: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for row in self._load_visual_profile_cache():
+            centroid = row.get("centroid")
+            if row.get("polarity") not in ("pos", "neg") or not isinstance(centroid, list):
+                continue
+            if int(row.get("embedding_dimension") or len(centroid)) != len(centroid):
+                continue
+            if _usable_ranking_vector(centroid):
+                compatible[len(centroid)].append(row)
+        if not compatible:
             return {}
 
         with_cover = 0
-        warmed = 0
-        bonuses: dict[str, float] = {}
+        by_dimension: dict[int, list[tuple[str, list[float]]]] = defaultdict(list)
         for candidate in candidates:
             bvid = str(getattr(candidate, "bvid", "") or "")
             cover_url = str(getattr(candidate, "cover_url", "") or "").strip()
             if not bvid or not cover_url:
                 continue
             with_cover += 1
-            cover_vec = lookup(image_embedding_cache_key_for_url(cover_url)) or []
-            if not cover_vec:
-                continue
-            warmed += 1
-            dimension = len(cover_vec)
-            matching_pos_rows = [
-                row
-                for row in pos_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            matching_neg_rows = [
-                row
-                for row in neg_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
+            cover_vec = _cached_ranking_vector(lookup, image_embedding_cache_key_for_url(cover_url))
+            if cover_vec and len(cover_vec) in compatible:
+                by_dimension[len(cover_vec)].append((candidate.scoring_key, cover_vec))
+        warmed = sum(len(group) for group in by_dimension.values())
+        if with_cover == 0 or warmed / with_cover < _VISUAL_COVER_MIN_COVERAGE:
+            return {}
+
+        bonuses: dict[str, float] = {}
+        for dimension, covers in by_dimension.items():
+            matching_pos_rows = [r for r in compatible[dimension] if r["polarity"] == "pos"]
+            matching_neg_rows = [r for r in compatible[dimension] if r["polarity"] == "neg"]
             pos_centroids = [row["centroid"] for row in matching_pos_rows]
             neg_centroids = [row["centroid"] for row in matching_neg_rows]
-            if not pos_centroids and not neg_centroids:
-                continue
             contested = contested_pairs(
                 [
                     VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
@@ -3392,18 +3422,12 @@ class RecommendationEngine:
                 ],
                 threshold=_VISUAL_PROFILE_CONTESTED,
             )
-            bonus = self._visual_profile_bonus_from_vec(
-                cover_vec, pos_centroids, neg_centroids, contested
-            )
-            # Signed: keep both boosts (>0) and suppressions (<0). A zero means
-            # the candidate is in the contested/gray band — no entry, no nudge.
-            if abs(bonus) > 0.0:
-                bonuses[candidate.scoring_key] = bonus
-        # Fairness guard (same rationale as _visual_bonus_map): withhold the
-        # bonus for the whole batch until enough cover-bearing candidates are
-        # warmed, so a half-backfilled pool doesn't tilt toward fresh items.
-        if with_cover == 0 or warmed / with_cover < _VISUAL_COVER_MIN_COVERAGE:
-            return {}
+            for key, cover_vec in covers:
+                bonus = self._visual_profile_bonus_from_vec(
+                    cover_vec, pos_centroids, neg_centroids, contested
+                )
+                if abs(bonus) > 0.0:  # Keep both boosts and suppressions.
+                    bonuses[key] = bonus
         return bonuses
 
     def _keyframe_active(self) -> bool:
@@ -3908,7 +3932,7 @@ class RecommendationEngine:
             text = stored.get(bvid, "")
             if not bvid or not text:
                 continue
-            vec = lookup(text) or []
+            vec = _cached_ranking_vector(lookup, text)
             if vec:
                 warmed.append((candidate.scoring_key, vec))
         if not warmed:
