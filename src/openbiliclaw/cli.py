@@ -1897,13 +1897,12 @@ def _x_tweet_to_event(tweet: dict[str, Any], *, event_type: str) -> dict[str, An
 
 
 @app.callback()
-def main(log_level: str | None = typer.Option(None, "--log-level")) -> None:
+def main(ctx: typer.Context, log_level: str | None = typer.Option(None, "--log-level")) -> None:
     """Global CLI options."""
     _APP_CONTEXT["log_level"] = log_level
     # Bootstrapping can seed config.toml. A targeted rollback export must
     # inspect the original file before any template creation or env overlay.
-    ctx = click.get_current_context(silent=True)
-    if ctx is None or ctx.invoked_subcommand != "config-export-legacy":
+    if ctx.invoked_subcommand != "config-export-legacy":
         _prepare_cli_runtime(log_level)
 
 
