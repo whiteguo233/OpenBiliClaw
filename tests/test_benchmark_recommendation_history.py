@@ -120,6 +120,65 @@ def test_later_actions_on_cards_omitted_by_topic_caps_stay_in_the_denominator(
     assert report.model_requests == 0
 
 
+def test_replay_recovers_search_topics_only_with_matching_earlier_admission_evidence(
+    tmp_path: Path,
+) -> None:
+    from openbiliclaw.discovery.candidate_pool import DiscoveryCandidateWrite
+
+    path = tmp_path / "keywords.db"
+    _stock(path, 5)
+    with closing(Database(path)) as db:
+        db.initialize()
+        db.insert_pending_keywords("bilibili", ["风景摄影"], "dig")
+        kid = db.conn.execute("SELECT id FROM discovery_keywords").fetchone()[0]
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"bilibili:BVsensitive{i}",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    bvid=f"BVsensitive{i}",
+                    content_id=f"BVsensitive{i}",
+                    source_keyword_id=kid,
+                    title="旧记录",
+                )
+                for i in (1, 5)
+            ]
+        )
+        db.conn.execute(
+            """UPDATE discovery_keywords SET created_at='2025-11-20',used_at='2025-11-21'"""
+        )
+        db.conn.execute(
+            """UPDATE discovery_candidates SET status='cached',created_at='2025-11-22'"""
+        )
+        db.conn.execute(
+            """UPDATE content_cache SET topic_key='',source_keyword_id=?
+               WHERE bvid IN ('BVsensitive1','BVsensitive5')""",
+            (kid,),
+        )
+        db.conn.execute(
+            """UPDATE recommendations SET created_at='2025-12-04',feedback_type='dislike',
+               feedback_at='2025-12-05' WHERE id=5"""
+        )
+        db.conn.commit()
+
+    before = path.read_bytes()
+    report = replay_history(path)
+    assert report.similar_to_disliked.total == 1
+    assert "风景摄影" not in json.dumps(asdict(report), ensure_ascii=False)
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE discovery_keywords SET used_at='2026-03-01'")
+        conn.commit()
+    assert replay_history(path).similar_to_disliked.total == 0
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("ALTER TABLE discovery_keywords RENAME TO old_keywords")
+        conn.commit()
+    old = replay_history(path)
+    assert old.windows == 1
+    assert old.similar_to_disliked.total == 0
+
+
 def test_creator_feedback_only_changes_lists_after_the_action(tmp_path: Path) -> None:
     path = tmp_path / "time.db"
     _stock(path, 5)

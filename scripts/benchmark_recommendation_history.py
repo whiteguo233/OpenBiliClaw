@@ -72,6 +72,8 @@ def _read(path: Path) -> list[dict[str, Any]]:
         conn.execute("BEGIN")
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(recommendations)")}
         batch_column = "r.serve_batch_start_id" if "serve_batch_start_id" in columns else "NULL"
+        cache_columns = {r["name"] for r in conn.execute("PRAGMA table_info(content_cache)")}
+        keyword_column = "c.source_keyword_id" if "source_keyword_id" in cache_columns else "NULL"
         rows = [
             dict(r)
             for r in conn.execute(f"""
@@ -83,6 +85,7 @@ def _read(path: Path) -> list[dict[str, Any]]:
                     AND COALESCE(r.feedback_type, '') != 'suppressed_low_score') AS valid,
                    unixepoch(r.created_at) AS ts, c.bvid, c.title, c.up_mid, c.up_name,
                    c.source, c.source_platform, c.content_id, c.content_type, c.author_name,
+                   {keyword_column} AS source_keyword_id,
                    c.topic_key, c.topic_group, c.franchise_key, c.style_key, c.candidate_tier,
                    c.published_at, c.discovered_at, c.last_scored_at, c.relevance_score,
                    c.tags, c.temporal_class, c.temporal_confidence,
@@ -92,6 +95,14 @@ def _read(path: Path) -> list[dict[str, Any]]:
             ORDER BY ts, r.id
         """)
         ]
+        # Match the serving reader's source/lease/timestamp checks. Older
+        # snapshots can lack the keyword ledger. Never migrate them or
+        # infer missing subjects from the current profile or a later search.
+        try:
+            rows = Database._with_search_topics_on(conn, rows.copy())
+        except sqlite3.OperationalError as exc:
+            if not str(exc).startswith(("no such table:", "no such column:")):
+                raise
         events = conn.execute("""
             WITH clicks AS (
               SELECT unixepoch(created_at) AS ts,
