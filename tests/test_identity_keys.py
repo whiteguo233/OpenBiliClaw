@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 from openbiliclaw.sources.identity_keys import (
+    author_key,
     bvid_from_url,
     dedup_key,
     mid_from_url,
     note_id_from_url,
     tweet_id_from_url,
 )
+
+
+def test_author_key_uses_platform_local_creator_identity_only() -> None:
+    assert author_key("bili", 7, "旧名", None) == ("bilibili", 7)
+    assert author_key("yt", 0, "  My   Channel ", "") == ("youtube", "my channel")
+    assert author_key("yt", 0, "", "同名") != author_key("bili", 0, "同名", "")
+    assert author_key("web", 0, "编辑", None) is None
+    assert author_key("bangumi", 0, "制作组", None) is None
+    assert author_key("reddit", 0, "u/[deleted]", "") is None
+    assert author_key("youtube", 0, "匿名", "") is None
 
 
 def test_tweet_id_from_url_both_forms() -> None:

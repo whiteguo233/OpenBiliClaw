@@ -278,6 +278,7 @@
 | 持久化已看去重 | ✅ | `seen_items(item_key)` 保存所有已知 `view / favorite / like / coin` 的 canonical `source_platform:content_id`，B 站同时向旧调用方暴露 raw BVID。单条 `insert_event()` 与批量 `insert_events_batch()` 都通过各自独立短连接在事件事务内同步 upsert 账本；初始化会按 `seen_items_backfill_state` 增量回填旧事件。可换、raw、评估、平台库存与 delight 打分/计数/出队路径读取这份无界账本，`get_recent_viewed_*` 仅作为兼容别名，不再代表“最近 N 条”。`mark_delight_seen()` 供三端“× / 看过了”先写 canonical ledger、再消费惊喜状态。 |
 | 已看记录读取 | 已实现 | 未命中缓存时使用单个游标，逐行生成跨平台内容键和兼容 BVID 集合。保留全量历史，读取顺序不影响结果。 |
 | 同号内容保留 | ✅ | 库存读取按来源和原生编号核对已看记录，外站内容与裸 BV 别名隔离。没有来源的旧行仍兼容 BV。 |
+| 作者身份复用 | ✅ | 发现评分和库存选卡共用站内作者键。只用于比较作者覆盖范围，不写入已看记录。 |
 | 入队前查已看 | ✅ | 按新候选的站点身份分批查 `seen_items` 主键，查询不生成全量账本副本。已看查询与内容缓存查询仍分别返回。 |
 | 统一 admission 分数门 | ✅ | 推荐池读取、raw/headroom 统计、topic/franchise 分布、suppressed 复活、delight 候选和历史推荐读取都会应用统一最低分；初始化会清理旧低分 `content_cache` / `recommendations` 脏数据。 |
 | 惊喜文案就绪门与通道占位排除 | ✅ | `get_pool_candidates_needing_delight_score()` 只领取 `pool_expression / pool_topic_label` 已同时生成且未命中 `seen_items` 的行；`update_delight_score()` 再以条件写入拒绝未就绪或非正式文案快照，因此推荐词生成前不会形成任何 delight 状态。`get_delight_candidates()` / `count_delight_candidates()` 继续只返回精确同步快照并硬排除已看身份；`include_delivered=True` 的重灌路径会额外把“已推送但用户尚未看过（`delight_seen=0`）”的候选保留在队列里，而默认主动推送/CLI 路径仍只取 `delight_notified=0`。evaluator 的内部 `relevance_reason` 不能进入惊喜状态或展示出口。`get_pool_candidates()` / `count_pool_candidates()` 统一排除已送达惊喜，或 delight 分数达动态阈值且正式文案快照已同步的行。动态阈值自身也不再把已看历史算进样本；默认底线为 `0.75`，copy-ready 样本不少于 150 条时按 Top 10% 边界抬高，样本不足或边界未超过底线时回退底线——高分同质池仍使用 Top 10% 边界，避免普通推荐池被惊喜占位清空（issue #220）；backfill 会修复旧版 reason/hook 快照。 |
@@ -439,6 +440,8 @@ seen_bvids = db.get_seen_bvids()        # B 站兼容集合
 因此第 2001 条以前的已看内容也不会重新进入候选。
 
 `get_seen_content_keys()` 包含账本中的非空身份键及 B 站兼容 BVID，`get_seen_bvids()` 只返回 B 站及旧别名下以 `BV` 开头的标识。两者返回各自可修改的集合。读取时不排序，游标的元组格式只作用于本次扫描。
+
+`sources.identity_keys.author_key(platform, up_mid, author_name, up_name)` 优先返回平台和正整数作者 ID。缺少 ID 时，仅在支持的平台内比较去空白、折叠大小写后的有效署名。网页、番剧目录和匿名占位名不凭署名生成作者键。
 
 `find_seen_item_keys(item_keys) -> set[str]` 返回请求中已有的规范身份键。去空和去重后按现有缓存查询每组至多 900 个参数的限制分批。匹配完整键，不把裸编号当作平台别名。
 

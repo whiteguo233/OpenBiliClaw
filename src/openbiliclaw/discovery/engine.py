@@ -110,6 +110,7 @@ from openbiliclaw.soul.profile_views import (
     content_interest_candidates,
     omit_empty_content_profile_fields,
 )
+from openbiliclaw.sources.identity_keys import author_key
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
 if TYPE_CHECKING:
@@ -1204,6 +1205,81 @@ async def _call_strategy_discover(
     if keyword_ids and _strategy_accepts_keyword_ids(discover_fn):
         kwargs["keyword_ids"] = keyword_ids
     return cast("list[DiscoveredContent]", await discover_fn(profile, **kwargs))
+
+
+def _style_cap_exclusions(
+    batch: Sequence[DiscoveredContent],
+    scores: Sequence[float | None],
+    buckets: dict[str, list[int]],
+    cap: int,
+) -> set[int]:
+    """Break style ties without losing topics, reducing creator variety or lowering scores."""
+    excluded: set[int] = set()
+    ties: list[list[int]] = []
+    for indices in buckets.values():
+        if len(indices) <= cap:
+            continue
+        indices.sort(key=lambda i: scores[i] or 0.0, reverse=True)
+        excluded.update(indices[cap:])
+        if scores[indices[cap]] == scores[indices[cap - 1]]:
+            ties.append(indices)
+    if not ties:
+        return excluded
+
+    # Count the whole retained batch, including uncapped styles. Topics are
+    # plain strings and creators are platform-qualified tuples, so they never collide.
+    fields = {
+        i: (
+            "".join((item.topic_group or item.topic_key).casefold().split()),
+            author_key(item.source_platform, item.up_mid, item.author_name, item.up_name),
+        )
+        for i, (item, score) in enumerate(zip(batch, scores, strict=False))
+        if score is not None and score >= 0.5
+    }
+    all_counts = Counter(key for i, keys in fields.items() if i not in excluded for key in keys)
+    for ranked in ties:
+        cutoff = scores[ranked[cap - 1]] or 0.0
+        # Lower-scoring rows might not pass admission. They cannot be the
+        # only remaining evidence for a topic or creator at this score.
+        counts = Counter(
+            key
+            for i, keys in fields.items()
+            if i not in excluded and (scores[i] or 0.0) >= cutoff
+            for key in keys
+        )
+        for i in range(cap, len(ranked)):
+            new = ranked[i]
+            if scores[new] != cutoff:
+                break
+            if not any(key and not counts[key] for key in fields[new]):
+                continue
+            topic, author = fields[new]
+            # A new topic may replace a unique author with another new author.
+            # Repeated or anonymous authors do not preserve that coverage.
+            adds_both = bool(topic and not counts[topic] and author and not all_counts[author])
+            for j in range(cap - 1, -1, -1):
+                old = ranked[j]
+                if scores[old] != cutoff:
+                    break
+                old_topic, old_author = fields[old]
+                if old_topic and (not topic or (counts[old_topic] == 1 and old_topic != topic)):
+                    continue
+                if (
+                    old_author
+                    and counts[old_author] == 1
+                    and old_author != author
+                    and not adds_both
+                ):
+                    continue
+                all_counts.subtract(fields[old])
+                all_counts.update(fields[new])
+                counts.subtract(fields[old])
+                counts.update(fields[new])
+                excluded.remove(new)
+                excluded.add(old)
+                ranked[j], ranked[i] = new, old
+                break
+    return excluded
 
 
 class ContentDiscoveryEngine:
@@ -4255,20 +4331,15 @@ class ContentDiscoveryEngine:
                 if not style_key:
                     continue
                 style_buckets.setdefault(style_key, []).append(i)
-            style_dropped = 0
-            for _style_key, indices in style_buckets.items():
-                if len(indices) <= style_cap:
-                    continue
-                indices.sort(key=lambda idx: results[idx] or 0.0, reverse=True)
-                for idx in indices[style_cap:]:
-                    results[idx] = 0.0
-                    batch[idx].relevance_score = 0.0
-                    batch[idx].relevance_reason = ""
-                    style_dropped += 1
-            if style_dropped:
+            excluded = _style_cap_exclusions(batch, results, style_buckets, style_cap)
+            for idx in excluded:
+                results[idx] = 0.0
+                batch[idx].relevance_score = 0.0
+                batch[idx].relevance_reason = ""
+            if excluded:
                 logger.info(
                     "eval_batch style cap: dropped %d item(s) (cap=%d/style; offenders=%s)",
-                    style_dropped,
+                    len(excluded),
                     style_cap,
                     ", ".join(
                         f"{k}×{len(v)}" for k, v in style_buckets.items() if len(v) > style_cap

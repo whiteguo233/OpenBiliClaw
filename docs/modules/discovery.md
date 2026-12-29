@@ -123,6 +123,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluation_context_fingerprint(profile)` | 对完整有效画像目录、负例、精确模型/容量/打包策略及 scorer 做 SHA-256，不含凭据或时钟 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
+| `ContentDiscoveryEngine.evaluate_content_batch()` 风格限额 | 先按原顺序保留每种风格得分最高的 8 条。边界同分时，从同分尾部寻找能增加话题或作者的替换。话题先看 `topic_group`，缺失时看 `topic_key`。保留唯一话题，只有同时增加话题且引入整批未见的作者时，才能用新作者换掉唯一作者。应用于新评分和命中缓存的批次，缓存仍保留原始评分。 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` 召回文本 | 向量服务启用时，评分缓存额外核对标题、完整简介与正文。即使简介因和正文前缀重合而未传入提示，召回证据不同也分别评分。无向量服务和 Jev 沿用各自的输入标识。 |
 | `DiscoveryCandidateWrite.topic_key` / `discovered_content_to_candidate_write()` | 透传发现策略的主题键，未提供时为空。保留首个来源，不把查询字段追加到模型的评分输入。 |
 | `SearchStrategy` 的 B 站查询主题 | 新结果与存储层读取旧结果时共用 `normalize_match_text`，去掉空白并转小写。入队与评分接口不变。 |
@@ -991,6 +992,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 候选队列日期复核 | ✅ | 调整某来源的严格范围后，待评、领取窗口和已评待入库按当前配置核对。暂缓的记录不消耗名额，日期合适后可继续。 |
 | 评分前后日期复核 | ✅ | 等待画像期间被排除的候选按原租约归队，剩余条目与评分顺序保持一致。评分期间被排除的行保留结果，推迟入库。 |
 | 已看按站点核对 | ✅ | 外站的原生编号即使以 BV 开头也只按站点身份核对。已看的同站内容继续跳过模型评分。 |
+| 保留同分候选的不同话题和作者 | ✅ | 系列限额后，风格名额只在边界同分时调整。统计达到该分数的整批保留项，保护每个已有话题和不同作者总数。无话题的候选不能替掉有话题的卡。 |
 | 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
 | 免费日期字段有界纠错 | ✅ | 时间契约无效或遗漏原文明示的完整截止时刻时，以本次局部ID单独重评一次；不改相关性分数，仍验证逐字证据/时区/日期/分类与范围；失败保留未验证状态 |
 | Evaluation Agent 证据驱动时效三态 | ✅ | evaluator 在同一请求中原子输出 `class/confidence/reason + validity_mode/valid_until/scope/evidence/state`，相关性分数保持时间中性；代码补齐评估/复审时钟、policy version 与 completeness。策略只在 `confidence>=0.80`、完整、`scope=core` 且 evidence 逐字 grounded 时，按已过明确 deadline 或 `expired/superseded` 状态 hard expire；其它内容 fail-neutral。1 / 14 / 60 天只是三类内容的复审节奏，`versioned` 另有 120 天准入 TTL（v1 legacy 行按年龄触发复审），旧 3 / 60 天行也只触发复审。`review_due` 回到待评估队列或进入可逆 `temporal_review_hold`，复审可恢复；`expired` 才进入 `rejected_temporal_stale` / `stale`。 |

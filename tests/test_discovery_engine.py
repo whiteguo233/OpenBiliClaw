@@ -5473,6 +5473,145 @@ async def test_evaluate_batch_intra_batch_franchise_cap() -> None:
 
 
 @pytest.mark.asyncio
+async def test_style_ties_keep_new_topics_and_creators_without_displacing_stronger_cards() -> None:
+    topics = ["摄影"] * 7 + ["暗房", "灯光", "摄影", "打印"]
+    authors = ["甲"] * 7 + ["乙", "甲", "丙", "丁"]
+    scores = [0.92, *([0.81] * 9), 0.80]
+
+    class Scorer:
+        calls = 0
+
+        async def complete_structured_task(self, **_kwargs: object) -> object:
+            self.calls += 1
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {
+                            "id": str(i),
+                            "score": scores[i],
+                            "reason": f"细节{i}",
+                            "topic_group": topic,
+                            "style_key": "hands_on",
+                        }
+                        for i, topic in enumerate(topics)
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+
+    llm = Scorer()
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    for _ in range(2):
+        cards = [
+            DiscoveredContent(
+                bvid=f"BVaerial{i}", title=f"练习{i}", author_name=author, source_strategy="search"
+            )
+            for i, author in enumerate(authors)
+        ]
+        actual = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=len(cards))
+        assert actual == [0.92, *([0.81] * 4), 0.0, 0.0, 0.81, 0.81, 0.81, 0.0]
+        assert cards[9].relevance_reason == "细节9"
+        assert not cards[6].relevance_reason
+    assert llm.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("distinct_topics", "last_author", "swap"),
+    [
+        (True, "新作者", False),
+        (False, "新作者", True),
+        (False, " 匿名 ", False),
+        (False, " 作者0 ", False),
+    ],
+)
+async def test_style_tie_preserves_topic_and_creator_coverage(
+    distinct_topics: bool, last_author: str, swap: bool
+) -> None:
+    cards = [
+        DiscoveredContent(
+            bvid=f"BVstyle{i}",
+            title=f"练习{i}",
+            author_name=last_author if i == 8 else f"作者{i}",
+            source_strategy="search",
+        )
+        for i in range(9)
+    ]
+    llm = FakeLLMService(
+        json.dumps(
+            [
+                {
+                    "id": str(i),
+                    "score": 0.9 if i == 0 else 0.81,
+                    "reason": "同分",
+                    "topic_group": f"主题{i}" if i == 8 or distinct_topics else "摄影",
+                    "style_key": "hands_on",
+                }
+                for i in range(9)
+            ],
+            ensure_ascii=False,
+        )
+    )
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=9)
+    assert scores[:7] == [0.9, *([0.81] * 6)]
+    assert scores[7:] == ([0.0, 0.81] if swap else [0.81, 0.0])
+
+
+@pytest.mark.asyncio
+async def test_style_tie_does_not_discard_a_tagged_card_only_for_an_untagged_creator() -> None:
+    cards = [
+        DiscoveredContent(bvid=f"BVneutral{i}", title=f"练习{i}", up_mid=1 if i < 8 else 2)
+        for i in range(9)
+    ]
+    llm = FakeLLMService(
+        json.dumps(
+            [
+                {
+                    "id": str(i),
+                    "score": 0.81,
+                    "reason": "细节",
+                    "topic_group": "摄影" if i < 8 else "",
+                    "style_key": "hands_on",
+                }
+                for i in range(9)
+            ],
+            ensure_ascii=False,
+        )
+    )
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=9)
+    assert scores == [*([0.81] * 8), 0.0]
+
+
+@pytest.mark.asyncio
+async def test_lower_scored_duplicate_cannot_displace_the_only_strong_card_on_a_topic() -> None:
+    topics = ["摄影"] * 7 + ["暗房", "灯光", "暗房"]
+    cards = [DiscoveredContent(bvid=f"BVkeeper{i}", title=f"练习{i}") for i in range(10)]
+    llm = FakeLLMService(
+        json.dumps(
+            [
+                {
+                    "id": str(i),
+                    "score": 0.81 if i < 9 else 0.55,
+                    "reason": "细节",
+                    "topic_group": topic,
+                    "style_key": "hands_on" if i < 9 else "story_immersion",
+                }
+                for i, topic in enumerate(topics)
+            ],
+            ensure_ascii=False,
+        )
+    )
+
+    scores = await ContentDiscoveryEngine(llm_service=llm).evaluate_content_batch(
+        cards, _build_profile(), batch_size=10
+    )
+
+    assert scores == [*([0.81] * 6), 0.0, 0.81, 0.81, 0.55]
+
+
+@pytest.mark.asyncio
 async def test_evaluate_batch_reapplies_style_cap_on_full_cache_hit() -> None:
     class _StyleClumpLLMService:
         def __init__(self) -> None:

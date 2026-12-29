@@ -27,14 +27,8 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     evaluate_publication_preference,
 )
-from openbiliclaw.sources.platforms import (
-    CANONICAL_SOURCE_FAMILIES,
-    PLATFORM_BANGUMI,
-    PLATFORM_BILIBILI,
-    PLATFORM_WEB,
-    normalize_source_platform,
-    source_family,
-)
+from openbiliclaw.sources.identity_keys import author_key
+from openbiliclaw.sources.platforms import PLATFORM_BILIBILI, source_family
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -243,25 +237,6 @@ _FEEDBACK_DISLIKE_UP_PENALTY: float = 0.20
 # A display name is weak evidence. Only reverse ties within the same
 # 5-point relevance margin as #385 (0.30 × 0.05 at the default weights).
 _FEEDBACK_DISLIKE_NAME_PENALTY: float = 0.015
-_ANONYMOUS_AUTHORS = frozenset(
-    {
-        "anonymous",
-        "unknown",
-        "none",
-        "null",
-        "n/a",
-        "deleted",
-        "removed",
-        "[deleted]",
-        "[removed]",
-        "匿名",
-        "匿名用户",
-        "未知",
-        "未知作者",
-        "佚名",
-        "已注销",
-    }
-)
 _FEEDBACK_DISLIKE_TOPIC_PENALTY: float = 0.10
 # Softer than topic penalty — franchise propagation is a heuristic
 # (substring match on title), so we don't want a single 原神 dislike
@@ -303,29 +278,6 @@ def normalize_amplification_key(value: str) -> str:
     return " ".join(value.strip().lower().split())
 
 
-def _author_key(
-    platform: object, up_mid: object, author_name: object, up_name: object
-) -> tuple[str, int | str] | None:
-    """Use a numeric creator ID when present, otherwise a platform-local display name."""
-    if isinstance(up_mid, int) and not isinstance(up_mid, bool) and up_mid > 0:
-        return normalize_source_platform(platform, default=PLATFORM_BILIBILI), up_mid
-    family = normalize_source_platform(platform)
-    # Web bylines span unrelated sites. Catalogue credits may name a
-    # publisher or a whole production team instead of an account.
-    if family not in CANONICAL_SOURCE_FAMILIES or family in {PLATFORM_WEB, PLATFORM_BANGUMI}:
-        return None
-    name = str(author_name or "").strip() or str(up_name or "").strip()
-    normalized = " ".join(name.casefold().split())
-    if (
-        not normalized
-        or normalized.removeprefix("u/").removeprefix("@") in _ANONYMOUS_AUTHORS
-        or normalize_source_platform(normalized) == family
-        or not any(char.isalpha() for char in normalized)
-    ):
-        return None
-    return family, normalized
-
-
 def candidate_amplification_keys(item: DiscoveredContent) -> set[str]:
     """Return v1 amplification keys for a recommendation candidate."""
     keys = {
@@ -351,7 +303,7 @@ def _sibling_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
         label = normalize_amplification_key(str(row.get(field_name) or ""))
         if label:
             keys.add((field_name, label))
-    author = _author_key(row.get("source_platform"), row.get("up_mid"), None, None)
+    author = author_key(row.get("source_platform"), row.get("up_mid"), None, None)
     if author:
         keys.add(("author", author))
     return keys
@@ -411,7 +363,7 @@ def prioritize_ranked_alternatives(
         for field in ("topic_key", "topic_group")
     }
     avoided_authors = {
-        _author_key(
+        author_key(
             row.get("source_platform"),
             row.get("up_mid"),
             row.get("author_name"),
@@ -443,7 +395,7 @@ def prioritize_ranked_alternatives(
             break
         index = order[j]
         item = selected[index]
-        author = _author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
+        author = author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
         if (
             keys[index] & avoid
             or author in avoided_authors
@@ -473,7 +425,7 @@ def _spacing_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
     }
     if series := normalize_amplification_key(str(row.get("franchise_key") or "")):
         keys.add(("series", series))
-    if author := _author_key(
+    if author := author_key(
         row.get("source_platform"), row.get("up_mid"), row.get("author_name"), row.get("up_name")
     ):
         keys.add(("author", author))
@@ -743,7 +695,7 @@ class PoolCurator:
             primary_topics.add(fine or group)
             topics = {fine, group} - {""}
             if ftype == "dislike":
-                author = _author_key(
+                author = author_key(
                     row.get("source_platform"),
                     row.get("up_mid"),
                     row.get("author_name"),
@@ -1299,7 +1251,7 @@ class PoolCurator:
         """
         adj = 0.0
         if feedback.disliked_up_mids or feedback.disliked_authors:
-            author = _author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
+            author = author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
             if author and author in feedback.disliked_authors:
                 adj -= (
                     _FEEDBACK_DISLIKE_UP_PENALTY

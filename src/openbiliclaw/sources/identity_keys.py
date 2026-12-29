@@ -1,4 +1,6 @@
-"""Shared cross-source identity-key normalization.
+"""Shared identity keys for content and creators.
+
+Discovery and curation share platform-local author keys when comparing creators.
 
 Maps an event URL to a stable identity key so the same content is
 recognized across sources (extension vs account_sync vs server-built
@@ -20,6 +22,58 @@ from __future__ import annotations
 
 import re
 from urllib.parse import urlparse
+
+from openbiliclaw.sources.platforms import (
+    CANONICAL_SOURCE_FAMILIES,
+    PLATFORM_BANGUMI,
+    PLATFORM_BILIBILI,
+    PLATFORM_WEB,
+    normalize_source_platform,
+)
+
+_ANONYMOUS_AUTHORS = frozenset(
+    {
+        "anonymous",
+        "unknown",
+        "none",
+        "null",
+        "n/a",
+        "deleted",
+        "removed",
+        "[deleted]",
+        "[removed]",
+        "匿名",
+        "匿名用户",
+        "未知",
+        "未知作者",
+        "佚名",
+        "已注销",
+    }
+)
+
+
+def author_key(
+    platform: object, up_mid: object, author_name: object, up_name: object
+) -> tuple[str, int | str] | None:
+    """Use a numeric creator ID when present, otherwise a platform-local display name."""
+    if isinstance(up_mid, int) and not isinstance(up_mid, bool) and up_mid > 0:
+        return normalize_source_platform(platform, default=PLATFORM_BILIBILI), up_mid
+    family = normalize_source_platform(platform)
+    # Web bylines span unrelated sites. Catalogue credits may name a
+    # publisher or a whole production team instead of an account.
+    if family not in CANONICAL_SOURCE_FAMILIES or family in {PLATFORM_WEB, PLATFORM_BANGUMI}:
+        return None
+    name = str(author_name or "").strip() or str(up_name or "").strip()
+    normalized = " ".join(name.casefold().split())
+    if (
+        not normalized
+        or normalized.removeprefix("u/").removeprefix("@") in _ANONYMOUS_AUTHORS
+        or normalize_source_platform(normalized) == family
+        or not any(char.isalpha() for char in normalized)
+    ):
+        return None
+    return family, normalized
+
 
 # xhs note ids are 24 hex chars. All three canonical note URL shapes carry
 # the id as the trailing path segment before any query string.
