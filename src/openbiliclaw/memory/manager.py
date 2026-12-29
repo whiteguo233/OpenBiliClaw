@@ -5,7 +5,7 @@ cross-layer updates, bidirectional corrections, and self-editing.
 """
 
 # [INPUT]: 行为事件 payload 与 Database durable writer
-# [OUTPUT]: 事件落库、记忆层与画像状态管理、带并发校验的聊天笔记及有界上下文
+# [OUTPUT]: 事件落库、记忆层与画像状态管理、带并发校验的聊天笔记及按生效兴趣裁剪的上下文
 # [POS]: 记忆层入口；只负责落事实，不隐式触发画像重建
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -985,6 +985,8 @@ class MemoryManager:
         edits (``profile_overrides.json``) are honoured, matching every other
         profile consumer.
         """
+        from openbiliclaw.soul.profile_views import core_preference_summary
+
         soul = self._effective_soul_data()
         preference = self._layers["preference"].data
         awareness = self._layers["awareness"].data.get("notes", [])
@@ -996,7 +998,6 @@ class MemoryManager:
             core_data = soul.get("core", {})
             values_data = soul.get("values_layer", {})
             role_data = soul.get("role", {})
-            interest_data = soul.get("interest", {})
             mbti_data = core_data.get("mbti", {})
             soul_summary: dict[str, Any] = {
                 "personality_portrait": soul.get("personality_portrait", ""),
@@ -1009,37 +1010,6 @@ class MemoryManager:
                     values_data.get("motivational_drivers", [])
                 ),
             }
-            # Flatten interest tree for preference summary
-            flat_interests: list[dict[str, object]] = []
-            for dom in self._as_dict_list(interest_data.get("likes", [])):
-                for spec in self._as_dict_list(dom.get("specifics", [])):
-                    flat_interests.append(
-                        {
-                            "name": spec.get("name", ""),
-                            "category": dom.get("domain", ""),
-                            "weight": self._to_float(spec.get("weight", 0.0)),
-                        }
-                    )
-                if not dom.get("specifics"):
-                    flat_interests.append(
-                        {
-                            "name": dom.get("domain", ""),
-                            "category": dom.get("domain", ""),
-                            "weight": self._to_float(dom.get("weight", 0.0)),
-                        }
-                    )
-            flat_disliked: list[str] = []
-            for dom in self._as_dict_list(interest_data.get("dislikes", [])):
-                flat_disliked.append(str(dom.get("domain", "")))
-            preference_summary: dict[str, Any] = {
-                "top_interests": self._top_interests(flat_interests),
-                "style": preference.get("style", {}),
-                "exploration_openness": preference.get("exploration_openness", 0.5),
-                "disliked_topics": flat_disliked[:5],
-                "favorite_up_users": self._as_str_list(interest_data.get("favorite_up_users", []))[
-                    :5
-                ],
-            }
         else:
             soul_summary = {
                 "personality_portrait": soul.get("personality_portrait", ""),
@@ -1048,17 +1018,12 @@ class MemoryManager:
                 "life_stage": str(soul.get("life_stage", "")),
                 "deep_needs": self._as_str_list(soul.get("deep_needs", [])),
             }
-            preference_summary = {
-                "top_interests": self._top_interests(preference.get("interests", [])),
-                "style": preference.get("style", {}),
-                "exploration_openness": preference.get("exploration_openness", 0.5),
-                "disliked_topics": self._as_str_list(preference.get("disliked_topics", []))[:5],
-                "favorite_up_users": self._as_str_list(preference.get("favorite_up_users", []))[:5],
-            }
 
         return {
             "soul_summary": soul_summary,
-            "preference_summary": preference_summary,
+            "preference_summary": core_preference_summary(
+                preference, onion_interest=soul.get("interest", {}) if is_onion else None
+            ),
             "recent_awareness": self._recent_awareness(awareness),
             "active_insights": self._active_insights(insights),
         }
@@ -1240,16 +1205,6 @@ class MemoryManager:
             except ValueError:
                 return 0
         return 0
-
-    def _top_interests(self, raw_value: object) -> list[dict[str, object]]:
-        if not isinstance(raw_value, list):
-            return []
-        interests = [item for item in raw_value if isinstance(item, dict)]
-        return sorted(
-            interests,
-            key=lambda item: self._to_float(item.get("weight", 0.0)),
-            reverse=True,
-        )[:5]
 
     @staticmethod
     def _recent_awareness(raw_value: object) -> list[dict[str, object]]:

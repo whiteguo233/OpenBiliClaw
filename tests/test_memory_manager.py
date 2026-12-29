@@ -355,6 +355,77 @@ def test_get_core_memory_returns_trimmed_summary(tmp_path: Path) -> None:
     assert core["active_insights"][0]["hypothesis"] == "可能在寻找掌控感。"
 
 
+@pytest.mark.parametrize("onion", [False, True])
+def test_core_memory_checks_archived_parents_before_taking_five(
+    tmp_path: Path, onion: bool
+) -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    live = [{"name": f"新方向{i}", "weight": 0.8} for i in range(5)]
+    if onion:
+        layer = memory.get_layer("soul").data
+        layer.update(
+            core={},
+            interest={
+                "likes": [
+                    {
+                        "domain": "旧领域",
+                        "state": " Archived ",
+                        "specifics": [{"name": "旧兴趣", "weight": 1.0}],
+                    },
+                    {"domain": "新领域", "specifics": live},
+                ],
+            },
+        )
+    else:
+        layer = memory.get_layer("preference").data
+        layer["interests"] = [
+            {"name": "旧兴趣", "weight": 1.0, "state": " Archived "},
+            *live,
+        ]
+    before = json.dumps(layer, ensure_ascii=False)
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(False)
+        assert "旧兴趣" in memory.render_core_memory_prompt()
+        set_topic_lifecycle_serialization(True)
+        summary = memory.get_core_memory()["preference_summary"]
+        assert [item["name"] for item in summary["top_interests"]] == [x["name"] for x in live]
+        assert "旧兴趣" not in memory.render_core_memory_prompt()
+    finally:
+        set_topic_lifecycle_serialization(previous)
+    assert json.dumps(layer, ensure_ascii=False) == before
+
+
+def test_core_memory_omits_decay_cursor_but_preserves_real_evidence(tmp_path: Path) -> None:
+    from openbiliclaw.llm.prompts import build_posture_gate_prompt
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    evidence = {
+        "name": "自然观察",
+        "weight": 0.9,
+        "state": "decaying",
+        "last_seen": "2026-10-29",
+        "last_evidence_at": "2026-10-28",
+        "evidence_count": 3,
+        "source": "manual",
+    }
+    row = {**evidence, "last_decay_at": "2026-11-05T10:12:00+08:00"}
+    memory.get_layer("preference").data["interests"] = [row]
+    core = memory.get_core_memory()
+    assert core["preference_summary"]["top_interests"] == [evidence]
+    assert (
+        "last_decay_at" not in build_posture_gate_prompt(change={}, core_memory=core)[1]["content"]
+    )
+    assert row["last_decay_at"] == "2026-11-05T10:12:00+08:00"
+
+
 def test_core_memory_uses_recent_evidence_and_omits_rejected_claims(tmp_path: Path) -> None:
     memory = MemoryManager(tmp_path)
     memory.initialize()

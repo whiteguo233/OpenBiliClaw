@@ -463,7 +463,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
 │  Home & preview · fill from history, recheck votes and batches → alerts       │
 │  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
-│  Active interests → search, related seeds, exploration, rank and copy         │
+│  Active interests → core memory, search, related seeds, explore, rank, copy   │
 │  Platform and merged queries · prefer alternatives before dedup and caps      │
 │  Scoring and live copy · check dislikes before matching interests per card    │
 │  Explore → check names and cached vector collisions before search             │

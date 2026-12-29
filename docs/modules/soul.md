@@ -179,6 +179,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 觉察与洞察偏好去重 | 已实现 | `legacy` 输入只省略同一请求中另一份偏好已经完整覆盖的副本，保留当前觉察、假设、用户裁决和独立来源。 |
 | 评分与文案画像 | 已实现 | 去掉空日期、可选字段的空容器与空字符串。保留有效日期、零值、兴趣和避雷列表。 |
 | 推荐兴趣排序 | 已实现 | `ranked_content_interests()` 在打开展示过滤时先排除已归档的领域与子兴趣，再按权重稳定排序，供预筛、评分和推荐读取。 |
+| 核心记忆兴趣 | 已实现 | 对话、对话学习和姿态判断共用生效偏好摘要，先按归档开关筛选再取五条兴趣。 |
 | 逐条正向提示 | 已实现 | `content_interest_candidates` 保持原排名窗口，按现有类别和短语规则排除冲突兴趣，再交给评分及实时文案匹配。 |
 | 搜索备用词 | 已实现 | 统一规划器、X 和小红书按有效兴趣的权重顺序保留不同的非空名称。在完整画像上检查避雷范围，将未命中词放在前面，再取数量限制。 |
 | 常规词排序 | 已实现 | 合并规划与分站自动生成使用相同的避雷匹配。保留相邻探索机会，候选不足时仍能补足名额。 |
@@ -318,6 +319,8 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 持有进程级开关；`build_profile_summary(exclude_archived_topics=None)` 默认读取它，并在开启时
 同时排除 Onion domain 与 flat tag 的 `archived` 项。API、CLI 与 replay 都应直接设置这一
 canonical owner；`discovery.strategies._utils` 的同名符号仅用于旧调用方兼容。
+
+`core_preference_summary(preference, *, onion_interest=None)` 为 `MemoryManager.get_core_memory()` 投影生效的兴趣、避雷、常看作者、观看风格和探索开放度。分层画像沿用具体兴趣优先的取法。归档开关开启时，先过滤整个归档领域再展开具体兴趣。旧格式兴趣不再携带内部衰减游标，排序同分时保留原顺序。
 
 四个结构化 view：
 

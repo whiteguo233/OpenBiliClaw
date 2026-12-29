@@ -195,6 +195,12 @@ _COGNITION_INTERNAL_RECORD_FIELDS = frozenset({"last_decay_at"})
 _PROMPT_EXCLUDED_PREFERENCE_FIELDS = frozenset({"archived_interests"})
 
 
+def _prompt_interest(item: Mapping[str, object]) -> dict[str, object]:
+    return {
+        key: value for key, value in item.items() if key not in _COGNITION_INTERNAL_RECORD_FIELDS
+    }
+
+
 def preference_prompt_payload(preference: Mapping[str, object]) -> dict[str, object]:
     """Return the LLM-facing projection of a persisted preference payload.
 
@@ -229,11 +235,7 @@ def preference_prompt_payload(preference: Mapping[str, object]) -> dict[str, obj
                 changed = True
                 continue
             if any(key in item for key in _COGNITION_INTERNAL_RECORD_FIELDS):
-                item = {
-                    key: value
-                    for key, value in item.items()
-                    if key not in _COGNITION_INTERNAL_RECORD_FIELDS
-                }
+                item = _prompt_interest(item)
                 changed = True
         cleaned.append(item)
     if not changed:
@@ -602,6 +604,54 @@ def topic_lifecycle_serialization_enabled() -> bool:
 
 def _is_archived_state(value: object) -> bool:
     return str(value or "").strip().lower() == "archived"
+
+
+def core_preference_summary(
+    preference: Mapping[str, object], *, onion_interest: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    """Project the effective preference layer for chat and dialogue learning."""
+    exclude_archived = topic_lifecycle_serialization_enabled()
+
+    def eligible(row: Mapping[str, object]) -> bool:
+        return not (exclude_archived and _is_archived_state(row.get("state")))
+
+    if onion_interest is None:
+        interests = [
+            item for item in _chat_dict_list(preference.get("interests")) if eligible(item)
+        ]
+        dislikes = _chat_str_list(preference.get("disliked_topics"))
+        authors = preference.get("favorite_up_users")
+    else:
+        interests = []
+        for domain in _chat_dict_list(onion_interest.get("likes")):
+            # Keep the chat convention of preferring specifics over a parent
+            # label, but never flatten an excluded domain into live specifics.
+            if not eligible(domain):
+                continue
+            name = domain.get("domain", "")
+            specifics = _chat_dict_list(domain.get("specifics"))
+            for item in specifics or [domain]:
+                if eligible(item):
+                    interests.append(
+                        {
+                            "name": item.get("name", "") if specifics else name,
+                            "category": name,
+                            "weight": _coerce_profile_float(item.get("weight")),
+                        }
+                    )
+        dislikes = [
+            str(row.get("domain", "")) for row in _chat_dict_list(onion_interest.get("dislikes"))
+        ]
+        authors = onion_interest.get("favorite_up_users")
+
+    interests.sort(key=lambda item: _coerce_profile_float(item.get("weight")), reverse=True)
+    return {
+        "top_interests": [_prompt_interest(item) for item in interests[:5]],
+        "style": preference.get("style", {}),
+        "exploration_openness": preference.get("exploration_openness", 0.5),
+        "disliked_topics": dislikes[:5],
+        "favorite_up_users": _chat_str_list(authors)[:5],
+    }
 
 
 def eligible_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
