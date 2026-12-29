@@ -2128,6 +2128,142 @@ async def test_preview_report_surfaces_axis_pipeline_telemetry(db: Database) -> 
     )
 
 
+async def test_inspiration_shortens_storage_ids_only_inside_the_request(db: Database) -> None:
+    photo = AxisRow("城市摄影", "夜景构图", "method", "external_search")
+    manual = AxisRow("城市摄影", "器材调试", "method", "external_search", axis_id="axis:1")
+    clay = AxisRow("陶艺制作", "釉料配比", "method", "external_search")
+    existing = [photo, manual, clay]
+    sent: list[list[dict[str, str]]] = []
+
+    class Echo:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> Any:
+            from openbiliclaw.llm.base import LLMResponse
+
+            rows = json.loads(user_input.split("<existing_axes>")[1].split("</existing_axes>")[0])
+            sent.append(rows)
+            payload = {
+                "axes": [],
+                "keywords": [
+                    {
+                        "interest": name,
+                        "axis_id_or_label": ref,
+                        "platform": _BILI,
+                        "core_concept": concept,
+                    }
+                    for name, ref, concept in [
+                        (photo.interest_label, rows[0]["axis_id"], "倒影拍法"),
+                        (manual.interest_label, rows[1]["axis_id"], "变焦环检修"),
+                        (clay.interest_label, rows[2]["axis_id"], "孔雀釉上色"),
+                        (photo.interest_label, rows[2]["axis_id"], "错误引用"),
+                    ]
+                ],
+            }
+            return LLMResponse(content=json.dumps(payload, ensure_ascii=False), provider="test")
+
+    planner = _make_planner(db, llm=Echo(), profile=_profile(), deficit=_FakeDeficitSource())
+    _, terms, stats = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": a.interest_label} for a in (photo, clay)],
+        existing_axes=existing,
+        fresh_evidence=[
+            {"interest": photo.interest_label, "title": "样片", "evidence_id": "axis:2"}
+        ],
+        allocation_targets={a.interest_label: {"platforms": [_BILI]} for a in existing},
+    )
+
+    [rows] = sent
+    ids = [r["axis_id"] for r in rows]
+    assert len(set(ids)) == 3 and all(len(key) < 10 for key in ids)
+    assert ids[1] == manual.axis_id and "axis:2" not in ids
+    assert [(item.axis_label, item.axis_id) for item in terms] == [
+        (axis.axis_label, axis.axis_id) for axis in existing
+    ]
+    assert stats["unresolved_axis_refs_dropped"] == 1
+    assert stats["shortened_axis_ids"] == 2
+
+
+async def test_inspiration_preserves_id_shaped_labels_already_in_the_library(db: Database) -> None:
+    axis = AxisRow("镜头", "axis:1", "method", "external_search")
+    llm = _FakeLLM(
+        payload={
+            "keywords": [
+                {
+                    "interest": "镜头",
+                    "axis_id_or_label": "axis:1",
+                    "platform": _BILI,
+                    "core_concept": "旋转镜头测试",
+                }
+            ],
+        }
+    )
+    planner = _make_planner(db, llm=llm, profile=_profile(), deficit=_FakeDeficitSource())
+    _, terms, _ = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[axis],
+        fresh_evidence=[],
+        allocation_targets={"镜头": {"platforms": [_BILI]}},
+    )
+
+    [row] = json.loads(
+        llm.calls[0]["user"].split("<existing_axes>")[1].split("</existing_axes>")[0]
+    )
+    assert row["axis_id"] != row["axis_label"]
+    assert [(term.axis_label, term.axis_id) for term in terms] == [("axis:1", axis.axis_id)]
+
+
+async def test_temporary_axis_ids_cannot_become_search_terms_or_persistent_evidence(
+    db: Database,
+) -> None:
+    photo = AxisRow("城市摄影", "夜景构图", "method", "external_search")
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {"interest": "城市摄影", "axis_label": "axis:1"},
+                {
+                    "interest": "城市摄影",
+                    "axis_label": "照片显影",
+                    "example_terms": ["暗房 axis:1", "黑白相纸"],
+                    "evidence_refs": ["axis:1", "e1"],
+                },
+            ],
+            "keywords": [
+                {
+                    "interest": "城市摄影",
+                    "axis_id_or_label": "axis:1",
+                    "platform": _BILI,
+                    "core_concept": concept,
+                    "decoration": decoration,
+                }
+                for concept, decoration in [
+                    ("axis:1 夜景拍摄", ""),
+                    ("霓虹招牌", "axis:1"),
+                    ("真实倒影", ""),
+                ]
+            ],
+        }
+    )
+    planner = _make_planner(db, llm=llm, profile=_profile(), deficit=_FakeDeficitSource())
+    axes, terms, _ = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": photo.interest_label}],
+        existing_axes=[photo],
+        fresh_evidence=[{"interest": "城市摄影", "title": "相纸", "evidence_id": "e1"}],
+        allocation_targets={photo.interest_label: {"platforms": [_BILI]}},
+    )
+
+    assert [a.axis_label for a in axes] == ["照片显影"]
+    assert axes[0].example_terms == ("黑白相纸",)
+    assert axes[0].evidence_refs == ("e1",)
+    assert [(k.core_concept, k.decoration, k.axis_id) for k in terms] == [
+        ("霓虹招牌", "", photo.axis_id),
+        ("真实倒影", "", photo.axis_id),
+    ]
+
+
 async def test_inspiration_only_resolves_references_for_their_own_interest(db: Database) -> None:
     camera = AxisRow("城市摄影", "夜景构图", "method", "external_search")
     clay = AxisRow("陶艺制作", "釉料配比", "method", "external_search", axis_id="library-14")

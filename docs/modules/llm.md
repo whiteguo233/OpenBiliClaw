@@ -150,6 +150,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。输出结构只说明字段和类型，不预填可被照搬的示例词。 |
 | B 站自动搜索词 | 已实现 | 已生成的词先去重再核对偏好。模型输入、词数和搜索额度保持不变。 |
 | 灵感检索提示 | 已实现 | 灵感规划的用户区块也采用稳定排序的紧凑 JSON。材料不足时只可使用同兴趣已有方向的具体例子，不能把提示里的专名当成证据。 |
+| 已有搜索方向编号 | 已实现 | 运行时将长存储摘要替换为请求内的短编号。静态提示、关键词的引用格式及持久化编号保持原样。 |
 | 损坏的批量 JSON | 已实现 | 评分、文案等逐项校验的任务先尝试完整解析，再按字符串和括号边界隔离坏项。保留前后完整记录，未结束的对象不补全。 |
 | 批量评分故障回放 | 已实现 | 离线检查数组和编号映射的各个位置，核对每次补发范围与最终写回。 |
 | 整组输入与模拟回复 | 已实现 | 统计逐次请求和原始回复，覆盖解析失败、截断、重试与向量输入。分词器仍为可选。 |
@@ -839,6 +840,8 @@ keywords, present, explore_domains = parse_merged_keywords_with_presence_and_exp
 ### Inspiration axis-keyword prompt
 
 `build_inspiration_axis_keyword_prompt()` 是 regular / shared inspiration stage 唯一的 LLM 调用（caller `discovery.keyword_inspiration`），一次返回 `{axes[], keywords[]}`。system prompt 是模块级静态常量 `_INSPIRATION_AXIS_KEYWORD_SYSTEM_PROMPT`，其平台枚举包含 `weibo` 与 `github`；所有 per-call 数据（platform guides、已选兴趣、既有轴、fresh evidence、allocation targets）都在 user message 里按稳定→易变排序、`ensure_ascii=False, indent=2, sort_keys=True` 序列化。微博 / GitHub 的 guide 与 evidence 只帮助生成各自 search 关键词，不把 inspiration preview 直接写入候选池；GitHub 的最终查询还必须经过服务端 public-only sanitizer。
+
+`existing_axes[].axis_id` 可为运行时分配的短编号。模型仍在 `axis_id_or_label` 中回传编号或方向名。提示生成函数不修改输入对象，编号和还原由 `InspirationKeywordPipeline` 在单次生成内负责。
 
 Phase 2.1（多平台丰富度修复 F1）在该静态 Rules 里新增一条**产出具体性规则**：`core_concept` 必须锚定 `fresh_evidence` 里的具体实体 / 事件 / 作品 / 人物 / 机制（专名、作品名、具名争议、具体机制），**不得直接复述 interest 或 axis_label**；prompt 内置正反例（反：`新游推荐` 只是话题名 → 不合格；正：`士官长 登陆PS5` / `腾讯网易 新游发布`），并保留出口——某槽位 evidence 确实没有具体锚点时**允许**退回话题级、不硬造专名。该规则是纯静态文本（无 f-string、无 per-call 变量），因此仍满足 byte-identical prompt-cache 契约，`test_prompt_builder_system_messages_are_call_invariant` 覆盖 `build_inspiration_axis_keyword_prompt` 并逐字校验跨两次不同输入的 system message 相同。装配端还有确定性 `is_specific` 排序把"产出具体候选"真正落到"选中具体候选"（见 [discovery.md](./discovery.md) 的 `materialize_platform_keywords`）。
 

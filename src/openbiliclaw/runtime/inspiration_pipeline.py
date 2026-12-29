@@ -186,10 +186,55 @@ def _compact_evidence_links(
     return references if assigned else {}
 
 
+_SHORT_AXIS_ID = re.compile(r"axis:[0-9]+(?![a-z0-9])", re.IGNORECASE | re.ASCII)
+
+
+def _contains_axis_alias(value: str, aliases: dict[str, str]) -> bool:
+    return bool(aliases) and any(ref.lower() in aliases for ref in _SHORT_AXIS_ID.findall(value))
+
+
+def _compact_axis_ids(
+    axes: list[dict[str, object]],
+    evidence: list[dict[str, object]],
+    library: Sequence[object],
+) -> dict[str, str]:
+    """Shorten opaque IDs in the capped prompt copies, reserving existing references."""
+    if not axes:
+        return {}
+    reserved: set[str] = set()
+    for row in (*library, *evidence):
+        for key in (
+            "axis_id",
+            "axis_label",
+            "example_terms",
+            "evidence_refs",
+            "evidence_id",
+            "id",
+            "url",
+        ):
+            for value in _as_str_list(_mapping_get(row, key)):
+                reserved.update(ref.lower() for ref in _SHORT_AXIS_ID.findall(value))
+
+    assigned: dict[str, str] = {}
+    numbers = count(1)
+    for row in axes:
+        real = _as_text(row.get("axis_id"))
+        if not re.fullmatch(r"axis:[0-9a-f]{20}", real):
+            continue
+        if real not in assigned:
+            alias = f"axis:{next(numbers)}"
+            while alias in reserved:
+                alias = f"axis:{next(numbers)}"
+            assigned[real] = alias
+        row["axis_id"] = assigned[real]
+    return {alias: real for real, alias in assigned.items()}
+
+
 def _resolve_keyword_axes(
     existing: Sequence[object],
     proposed: Sequence[AxisRow],
     candidates: list[MaterializeCandidate],
+    aliases: dict[str, str],
 ) -> list[MaterializeCandidate]:
     """Count a library direction once, whether the reply echoes its ID or label."""
     labels: dict[str, tuple[str, str]] = {}
@@ -200,26 +245,50 @@ def _resolve_keyword_axes(
                 _interest_match_key(_axis_interest_label(row)),
                 _as_text(_mapping_get(row, "axis_label")),
             )
+    # A legacy library can have a literal label such as "axis:1". Preserve
+    # it without allowing a new, unresolved ID to create a direction.
+    by_name: dict[tuple[str, str], str] = {}
+    for real, key in labels.items():
+        by_name.setdefault(key, real)
     for axis in proposed:
         labels.setdefault(axis.axis_id, (_interest_match_key(axis.interest_label), axis.axis_label))
 
     result: list[MaterializeCandidate] = []
     for item in candidates:
-        ref = item.axis_label
+        if _contains_axis_alias(item.core_concept, aliases):
+            continue
+        if _contains_axis_alias(item.decoration, aliases):
+            item = replace(item, decoration="")
+        ref = aliases.get(item.axis_label, item.axis_label)
+        interest = _interest_match_key(item.interest)
+        if ref not in labels:
+            ref = by_name.get((interest, ref), ref)
         if ref in labels:
             owner, label = labels[ref]
-            if not label or owner != _interest_match_key(item.interest):
+            if not label or owner != interest:
                 continue
             item = replace(item, axis_id=ref, axis_label=label)
-        elif ref.casefold().startswith("axis:"):
+        elif ref.casefold().startswith("axis:") or _contains_axis_alias(ref, aliases):
             # A missing library reference is not a new human-readable direction.
             continue
         result.append(item)
     return result
 
 
-def _restore_evidence_links(axis: AxisRow, references: dict[str, dict[str, str]]) -> AxisRow:
+def _restore_evidence_links(
+    axis: AxisRow, references: dict[str, dict[str, str]], aliases: dict[str, str]
+) -> AxisRow:
     """Resolve exact IDs before merge and storage, never across interests."""
+    if aliases:
+        axis = replace(
+            axis,
+            example_terms=tuple(
+                t for t in axis.example_terms if not _contains_axis_alias(t, aliases)
+            ),
+            evidence_refs=tuple(
+                r for r in axis.evidence_refs if not _contains_axis_alias(r, aliases)
+            ),
+        )
     if not references or not axis.evidence_refs:
         return axis
     known = references.get(_interest_match_key(axis.interest_label), {})
@@ -314,6 +383,8 @@ class InspirationKeywordPipeline:
         if not target_platforms:
             return [], [], telemetry
         references = _compact_evidence_links(capped_axes, capped_evidence)
+        aliases = _compact_axis_ids(capped_axes, capped_evidence, existing_axes)
+        telemetry["shortened_axis_ids"] = len(aliases)
         messages = build_inspiration_axis_keyword_prompt(
             profile_digest=profile_digest,
             platform_guides=capped_guides,
@@ -369,14 +440,15 @@ class InspirationKeywordPipeline:
         # The candidate drift gate runs later. Apply the same scope to
         # axes here, before materialization, embedding or persistent upsert.
         selected_keys = {self._match_text(row["label"]) for row in capped_interests}
-        scoped_axes = [
-            _restore_evidence_links(axis, references)
-            for axis in axes
-            if self._match_text(axis.interest_label) in selected_keys
-        ]
+        scoped_axes = [a for a in axes if self._match_text(a.interest_label) in selected_keys]
         telemetry["unselected_axes_dropped"] = len(axes) - len(scoped_axes)
-        axes = scoped_axes
-        resolved = _resolve_keyword_axes(existing_axes, axes, candidates)
+        axes = [
+            _restore_evidence_links(axis, references, aliases)
+            for axis in scoped_axes
+            if not _contains_axis_alias(axis.axis_label, aliases)
+        ]
+        telemetry["misplaced_axis_ids_dropped"] = len(scoped_axes) - len(axes)
+        resolved = _resolve_keyword_axes(existing_axes, axes, candidates, aliases)
         telemetry["unresolved_axis_refs_dropped"] = len(candidates) - len(resolved)
         candidates = resolved
         if not axes and not candidates:
