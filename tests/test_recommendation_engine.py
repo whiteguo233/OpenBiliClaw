@@ -8092,6 +8092,37 @@ async def test_serve_scoped_to_empty_platform_returns_empty_without_leaking() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_storage", [False, True])
+async def test_unseen_foreign_bv_id_can_be_ranked_and_served(
+    tmp_path: Path, legacy_storage: bool
+) -> None:
+    with closing(Database(tmp_path / "same-id.db")) as db:
+        db.initialize()
+        for native in ("BVshared", "BVwatched"):
+            _seed_visible(
+                db,
+                native if legacy_storage else f"youtube:{native}",
+                title=native,
+                content_id=native,
+                source_platform="youtube",
+                source="youtube_search",
+                topic_group=native,
+            )
+        db.mark_items_seen("bili", ["BVshared"])
+        db.mark_items_seen("yt", ["BVwatched"])
+        assert db.count_pool_readiness()["available"] == 1
+        llm = _DummyLLM()
+        engine = RecommendationEngine(llm=llm, database=db)
+        menu = await engine.load_director_candidates(_build_profile(), limit=2)
+        assert [card.item_key for card in menu.items] == ["youtube:BVshared"]
+
+        recs = await engine.serve(_build_profile(), limit=2, source_platform="youtube")
+        assert [rec.content.item_key for rec in recs] == ["youtube:BVshared"]
+        assert db.count_recommendations() == 1
+        assert not llm.calls
+
+
+@pytest.mark.asyncio
 async def test_serve_omits_late_seen_and_disliked_cards_before_committing_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

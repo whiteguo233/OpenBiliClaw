@@ -61,6 +61,7 @@ from openbiliclaw.recommendation.exclusion import (
     partition_disliked_items,
     recommendation_dislike_fields,
     recommendation_row_matches,
+    seen_bvid_matches,
 )
 from openbiliclaw.saved_sync.identity import content_storage_key
 from openbiliclaw.soul.interest_matching import (
@@ -846,7 +847,7 @@ class RecommendationEngine:
             for card in scoped_items
             if card.item_key not in excluded_keys
             and card.bvid not in excluded_keys
-            and card.bvid not in snapshot.seen_bvids
+            and not seen_bvid_matches(card.bvid, card.source_platform, snapshot.seen_bvids)
         ]
         # Unlike the legacy fuzzy fallback, Director admission never re-adds a
         # candidate excluded by the supplied dislike view just to fill a screen.
@@ -1027,7 +1028,11 @@ class RecommendationEngine:
             candidates = self._exclude_disliked_topic_candidates_for_serve(candidates, profile)
             after_disliked_count = len(candidates)
             if snapshot.seen_bvids:
-                candidates = [item for item in candidates if item.bvid not in snapshot.seen_bvids]
+                candidates = [
+                    item
+                    for item in candidates
+                    if not seen_bvid_matches(item.bvid, item.source_platform, snapshot.seen_bvids)
+                ]
             after_viewed_count = len(candidates)
             candidates = self._filter_candidates_for_publication_serving(candidates)
             curator_snapshot = (
@@ -6036,7 +6041,11 @@ class RecommendationEngine:
         viewed_bvids = get_seen()
         if not viewed_bvids:
             return candidates
-        return [item for item in candidates if item.bvid not in viewed_bvids]
+        return [
+            item
+            for item in candidates
+            if not seen_bvid_matches(item.bvid, item.source_platform, viewed_bvids)
+        ]
 
     @staticmethod
     def _exclude_disliked_topic_candidates(

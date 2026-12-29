@@ -1575,6 +1575,32 @@ async def test_evaluate_content_batch_skips_recently_viewed_non_bilibili_before_
     assert "已经看过的 YouTube" not in user_input
 
 
+@pytest.mark.asyncio
+async def test_evaluation_keeps_unseen_foreign_content_with_a_seen_bv_id() -> None:
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        database=_RecentViewedDatabase(
+            {"BVshared"},
+            viewed_content_keys={"BVshared", "bilibili:BVshared", "youtube:BVwatched"},
+        ),  # type: ignore[arg-type]
+    )
+    cards = [
+        DiscoveredContent(bvid="BVshared", title="已看视频"),
+        DiscoveredContent(
+            bvid="youtube:BVshared",
+            content_id="BVshared",
+            source_platform="youtube",
+            title="未看摄影课",
+        ),
+        DiscoveredContent(content_id="BVwatched", source_platform="youtube", title="已看摄影课"),
+    ]
+
+    assert await engine.evaluate_content_batch(cards, _build_profile()) == [0.0, 0.8, 0.0]
+    assert len(llm.user_inputs) == 1
+    assert [r["title"] for r in _batch_prompt_items(llm.user_inputs[0])] == ["未看摄影课"]
+
+
 def test_candidate_view_keys_normalize_zhihu_alias() -> None:
     keys = ContentDiscoveryEngine._candidate_view_keys(
         DiscoveredContent(

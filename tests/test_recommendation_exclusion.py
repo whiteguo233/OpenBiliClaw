@@ -2,6 +2,7 @@
 
 from openbiliclaw.recommendation.exclusion import (
     DislikeMatcher,
+    PoolServeBackfill,
     dislike_term_scope,
     disliked_topics_digest,
     filter_recommendation_rows,
@@ -10,6 +11,19 @@ from openbiliclaw.recommendation.exclusion import (
     recommendation_row_matches,
     recommendation_row_matches_exact,
 )
+
+
+def test_backfill_treats_a_raw_seen_bvid_as_bilibili_only() -> None:
+    rows = [
+        {"source_platform": "yt", "bvid": "BVshared"},
+        {"source_platform": "bili", "bvid": "BVwatched"},
+        {"bvid": "BVlegacy"},
+    ]
+    seen = {"BVshared", "BVwatched", "BVlegacy"}
+    batch = PoolServeBackfill(2, frozenset(), ())
+    assert batch.eligible(rows, seen) == [rows[0]]
+    assert batch.shortfall(rows, seen) == 1
+    assert not PoolServeBackfill(2, frozenset({"BVshared"}), ()).eligible(rows, seen)
 
 
 def test_dislike_matcher_keeps_one_policy_while_streaming_individual_rows() -> None:

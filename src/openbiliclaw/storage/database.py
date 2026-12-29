@@ -24140,7 +24140,7 @@ class Database:
         for value in {raw_bvid, content_id}:
             if not value:
                 continue
-            if value.startswith("BV"):
+            if value.startswith("BV") and (not platform or platform == _BILIBILI_SOURCE_FAMILY):
                 keys.add(value)
             if platform:
                 keys.add(f"{platform}:{value}")

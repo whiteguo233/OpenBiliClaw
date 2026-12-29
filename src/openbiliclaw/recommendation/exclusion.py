@@ -23,6 +23,8 @@ from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Literal, TypeVar
 
+from openbiliclaw.sources.platforms import normalize_source_platform
+
 _Item = TypeVar("_Item")
 _Row = TypeVar("_Row", bound=Mapping[str, object])
 
@@ -144,6 +146,16 @@ def filter_recommendation_rows(
     return fuzzy
 
 
+def seen_bvid_matches(bvid: str, source_platform: object, seen_bvids: Set[str]) -> bool:
+    """Only a Bilibili card may match a bare BV alias in the seen ledger."""
+    if bvid not in seen_bvids:
+        return False
+    return (
+        not bvid.startswith("BV")
+        or normalize_source_platform(source_platform, default="bilibili") == "bilibili"
+    )
+
+
 @dataclass(frozen=True)
 class PoolServeBackfill:
     """Request-local exclusions for finding alternatives in the same pool snapshot."""
@@ -170,7 +182,10 @@ class PoolServeBackfill:
         candidates = [
             row
             for row in rows
-            if row.get("bvid") not in self.excluded_bvids and row.get("bvid") not in seen_bvids
+            if row.get("bvid") not in self.excluded_bvids
+            and not seen_bvid_matches(
+                str(row.get("bvid") or ""), row.get("source_platform"), seen_bvids
+            )
         ]
         return filter_recommendation_rows(
             candidates, self.disliked_topics, restore_on_total_fuzzy_match=False

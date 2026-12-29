@@ -3143,7 +3143,10 @@ class ContentDiscoveryEngine:
             content_id = str(value or "").strip()
             if not content_id:
                 continue
-            keys.add(content_id)
+            # Only Bilibili exposes bare IDs in the compatibility ledger.
+            # Other sites can have native IDs like BV123 or even "site:42".
+            if not platform or platform == "bilibili":
+                keys.add(content_id)
             if platform:
                 keys.add(f"{platform}:{content_id}")
         return keys
