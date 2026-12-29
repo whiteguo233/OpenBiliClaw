@@ -6581,6 +6581,42 @@ class TestDatabase:
             assert fake_conn.calls == 3
             assert fake_conn.commits == 2
 
+    def test_notification_reads_one_policy_snapshot_and_keeps_skipped_rows(
+        self, tmp_path: Path
+    ) -> None:
+        db = Database(tmp_path / "notification-policy.db")
+        db.initialize()
+        try:
+            for i in range(48):
+                db.cache_content(
+                    f"BV{i}",
+                    title="城市摄影",
+                    source="search",
+                    topic_group="夜拍" if i < 47 else "街拍",
+                )
+                db.insert_recommendation(f"BV{i}", confidence=0.98 - 0.002 * i, presented=0)
+            reads = 0
+            topics = ["夜拍"]
+
+            def current_policy() -> list[str]:
+                nonlocal reads
+                reads += 1
+                return topics
+
+            db.set_delight_dislikes_provider(current_policy)
+            candidate = db.get_notification_candidate()
+            assert candidate is not None and candidate["bvid"] == "BV47"
+            assert reads == 1
+            topics.append("街拍")
+            assert db.get_notification_candidate() is None
+            topics.clear()
+            candidate = db.get_notification_candidate()
+            assert candidate is not None and candidate["bvid"] == "BV0"
+            assert reads == 3
+            assert db.count_unread_recommendations() == 48
+        finally:
+            db.close()
+
     def test_notification_candidate_prefers_unpresented_unnotified_high_confidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db = Database(Path(tmpdir) / "test.db")

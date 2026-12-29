@@ -195,6 +195,7 @@ HTTPS URL。
 | 主题与补写 | ✅ | 可用主题优先取得文案预算。按当前避雷表完全匹配结构化主题，普通短类别词不会屏蔽仅在标题中提及它的内容。 |
 | 用户避雷后补位 | ✅ | 设有补写目标时，先排除精确避雷项。如有替代内容，暂缓标题、正文、作者、标签等命中避雷短语的卡片，按差额补写。 |
 | 避雷短语匹配 | ✅ | 遍历候选时复用规范化词表，逐字段区分主题和正文。短语不会跨标题、正文或多个标签拼接命中。 |
+| 推荐通知 | ✅ | `notifications.select_pending_notification()` 统一读取和转换单张候选，始终排除精确主题和短语命中。 |
 | v0.3.x 推荐出口避雷兜底 | ✅ | `serve()` 从 discovery pool 读出候选后，会按当前 `profile.preferences.disliked_topics` 再做一次过滤：`topic_key/topic_group/pool_topic_label` 精确命中始终硬丢弃，标题、标签、简介、作者名和短正文包含 dislike term 时用于覆盖异步清池尚未完成或清池失败的窗口。若自然语言子串过滤把整个 serve 窗口杀空，则只对该窗口降级为精确 topic 硬禁用并记录 WARNING，避免“视频/内容”等泛化画像项让推荐永久为空；只要模糊过滤仍留下任一候选，原硬过滤行为完全不变。**2026-11-04 起加粒度闸**：子串匹配只对「短语级」避雷词生效（≥4 字符或带「的/类/内容/教程/标题…」等限定词），2–3 字的裸类别词（科普 / 崩坏 / 综艺）只按结构化 topic 字段精确匹配——此前一条标题就叫《科普》的视频被点踩一次，就删掉了 198 条缓存行，其中包括同一画像仍标为兴趣的天文科普。 |
 | v0.3.x dislike 即时输出一致性 | ✅ | 单卡 dislike 继续同步标记 processed；已确认主题写入后，历史推荐、1 秒 API snapshot、reshuffle/append、OpenClaw fallback/新生成结果和主动通知都会在最终边界读取最新 effective dislikes。snapshot 命中同时要求 dislike digest 一致；多卡模糊全灭沿用 exact-safe 恢复，单条 push 禁止恢复。普通 dislike 不阻断 discovery 搜索，异步语义清池只优化库存。 |
 | v0.3.x 画像输入上限放宽 | ✅ | `_recommendation_profile_summary()` 兴趣 tag 上限 10 → 30 → 64 → 256 且按 weight 降序排序后截断；`disliked_topics` 5 → 16 → 64 → 128（与存储上限对齐，避雷项不再截断）；`_select_relevant_interests()` 的 embedding 候选池按 weight 排序取前 256（与画像兴趣上限对齐，让头部之外的小众兴趣在语义最匹配时也能被选中；`top_k=5` 不变，故注入 prompt 的数量不变；fallback「top-K by weight」语义与实现一致） |
@@ -400,6 +401,7 @@ zhihu_only = await engine.reshuffle_recommendations(
 - `drain_pending_expression_copy()` 签名不变。给定写作预算时，按日期筛选后的实际待写项占用名额。取消限制即可重新选出此前跳过的卡片。
 - `drain_pending_expression_copy()` 在写作锁内同步独立引擎的画像快照，后台优先使用实时偏好。`recommendation_row_matches_exact()` 接受已规范化的词集合，可在遍历时复用。
 - `DislikeMatcher(disliked_topics).match(row)` 以本次遍历的偏好快照判断一条内容，返回 `exact`、`phrase` 或 `None`。精确主题优先于短语。整批分组与逐条读取共用判定。
+- `select_pending_notification(database, *, disliked_topics, min_confidence=0.82)` 以当前偏好请求一条可用通知。旧适配器只返回一条时对原行做检查，命中即返回空。输出仅包含推荐 ID、内容 ID、标题和推荐理由。
 - `count_pending_expression_copy_demand()` 和 `drain_pending_expression_copy()` 分别读取最新的 `PoolCopySnapshot`。持锁补写时根据同一份库存计算差额并选出候选。无补写目标时保留原有按批领取方式，旧适配器仍可沿用独立计数和读取。
 - 有其他合适卡片时，短语命中项不产生待办。若库存只剩短语命中，可按原规则补写。短类别词仍只比较结构化主题，临时跳过不改变原记录。
 - 若引擎内部发现可用池为 0，或候选被持久化已看账本过滤到 0，会直接返回空数组，跳过 curator scoring、MMR embedding 和推荐历史写入

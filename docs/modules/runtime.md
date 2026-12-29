@@ -226,6 +226,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | Copy-ready 高水位补货 | ✅ | API runtime 的 `ExpressionCopyCoordinator.pending_count_provider` 读取推荐引擎的持久化双缺口：正数 `copy_ready_target_count` 补 `max(copy_ready 水位缺口, min(pool available 缺口, admitted_pending_available))`，并优先领取能进入每 topic 三条展示窗口的 pending；公开目标达到后仍只维持 copy 水位，不排空同 topic 深层 backlog。`0` 保留 legacy drain-all。serve 消费或暂无 ready 卡、feedback、delight 消费与 maintenance mutation 只同步发送唤醒，provider 工作继续由后台 coordinator 执行；引擎在 `_expression_lock` 内再读缺口，避免并发通知过量回填。**退避可观测（fix/expression-copy-backoff-observability）**：transient 失败进入 15/30/60/120/300s 退避、no_provider/auth_failed 暂停、零进展重试、退避后恢复、config/manual 唤醒恢复各打一条 WARNING/INFO（含退避时长、pending 数、失败摘要）——此前这些分支完全静默，provider 429 后出现「十分钟无文案进展且零日志」的排查盲区；干净 drain 不刷日志。 |
 | 补写与即时偏好 | ✅ | `ExpressionCopyCoordinator` 读取待办与实际补写时，按当前偏好跳过精确命中的避雷主题。热重载和用户移除避雷词后重新计算。 |
 | 补写目标 | ✅ | 排除精确避雷项，已有或待写库存中有未命中短语的卡片时只为这些卡片补写。持锁后重算差额，避免排队期间已补齐仍重复领取。 |
+| 普通推荐通知 | ✅ | `get_pending_notification()` 先检查上次送达时间。冷却期间跳过候选查询，结束后按当前偏好选择第一条合适内容。 |
 | 推荐语中断后的进度 | 已实现 | `ExpressionCopyCoordinator` 收到临时故障、鉴权失败或无可用服务时，`expression_last_completed` 包括同轮其他批次成功写入的文案数量。待办仍按持久化缺口重读。 |
 | 候选池真实可换计数 | ✅ | `pool_available_count` 现在只表示后端当前可立即 `serve()` 的候选，并按默认每 `topic_group` 最多 3 条的候选窗口计数；runtime status / runtime stream 另带 `pool_raw_count`、`pool_pending_count`、`pool_pending_eval_count`、`pool_evaluated_pending_count` 区分素材库存、待评估和已评估待入池内容。换批先广播 `ServeResult.pool_counts_after`，精确 canonical 状态再由独立 serve worker 后台读取并收敛；runtime status 查询和 pool-status 发布同样不触碰维护连接，成熟库扫描不会同步阻塞事件循环。维护 INFO 日志只保留批次汇总，阶段明细与候选摘要下沉到 DEBUG，避免大对象格式化和终端日志锁放大尾延迟。 |
 | embedding 后台预热 | ✅ | refresh 完成前只保证候选入池与文案可用；`prewarm_supergroup_embeddings()` / `prewarm_pool_mmr_embeddings()` 作为后台 task 运行，慢本地 embedding 后端不会占住 refresh lock 或让界面长时间停在“正在补货”。v0.3.124+（lever 4）：`prewarm_pool_mmr_embeddings()` 返回值区分良性冷启动与真故障——`-1`（无 embedding service / 空池，没东西可暖）让启动重试包装器 `_safe_prewarm_pool_mmr_embeddings` 平静跳过(不再每次装机刷 5 行 `warmed=0 — retry`)，`0`（有候选但全嵌入失败＝后端不可达）才重试到底并在放弃时打 WARNING 点名 embedding 后端不可达、MMR 降级。v0.3.148+ search / trending / explore / `KeywordPlanner` 的 query profile summary 也只通过 `EmbeddingService.lookup_cached()` 读取已缓存向量来保持 interest / dislike 多样性；缺缓存时按权重顺序降级，绝不在查询生成热路径新发 embedding 请求。 |
@@ -307,6 +308,8 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 后新 embedding provenance 会重新筛选待处理池。
 
 ## 公开 API
+
+`ContinuousRefreshController.get_pending_notification()` 仍返回单条通知或空值。冷却中、没有合适候选、候选触发避雷均可返回空值。API 不再绕过本轮决定查库。
 
 `KeywordPlanner.run_once()` 在模型不可用或漏掉平台时，依据 `ranked_query_interest_names(profile, limit)` 选取备用词，与 X 和小红书独立生成共用名称去重和排名规则。
 

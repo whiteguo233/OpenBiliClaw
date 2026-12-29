@@ -1099,6 +1099,44 @@ def test_load_disliked_topic_phrases_reads_effective_dislikes() -> None:
     assert controller._load_disliked_topic_phrases() == ["营销号", "标题党"]
 
 
+def test_notification_skips_higher_confidence_dislikes_without_consuming_them(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "notifications.db")
+    db.initialize()
+    try:
+        for bvid, score, fields in [
+            ("BVexact", 0.98, {"topic_key": "带货"}),
+            ("BVphrase", 0.96, {"body_text": "本期包含直播抽奖活动"}),
+            ("BVtag", 0.94, {"tags": ["直播 抽奖"]}),
+            ("BVsafe", 0.85, {}),
+            ("BVlow", 0.78, {}),
+        ]:
+            db.cache_content(bvid, title="木雕工艺", source="search", **fields)
+            db.insert_recommendation(bvid, expression="木雕", confidence=score, presented=0)
+        soul = _FakeSoulEngine(disliked=["带货", "直播抽奖"])
+        memory = _FakeMemoryManager()
+        controller = ContinuousRefreshController(
+            memory_manager=memory,
+            database=db,
+            soul_engine=soul,
+            discovery_engine=_FakeDiscoveryEngine(),
+            recommendation_engine=_FakeRecommendationEngine(),
+        )
+        candidate = controller.get_pending_notification()
+        assert candidate is not None and candidate["bvid"] == "BVsafe"
+        assert set(candidate) == {"recommendation_id", "bvid", "title", "reason"}
+        db.mark_notification_sent("BVsafe")
+        assert controller.get_pending_notification() is None
+        soul._disliked.clear()
+        restored = controller.get_pending_notification()
+        assert restored is not None and restored["bvid"] == "BVexact"
+        controller.mark_notification_sent("BVexact")
+        assert controller.get_pending_notification() is None
+    finally:
+        db.close()
+
+
 def test_get_pending_notification_blocks_structured_disliked_topic() -> None:
     class _NotificationDatabase(_FakeDatabase):
         def get_notification_candidate(

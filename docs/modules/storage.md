@@ -193,6 +193,7 @@
 | 待展示日期 | 已实现 | 读取已推荐但未处理的卡片，先检查 B 站严格日期和内容时效，再取所需条数。缺平台的旧行按保存的来源策略判断。 |
 | 日期计算 | 已实现 | 每次扫描按同一时刻解析严格范围，软偏好跳过这一计算。下次扫描重新取值。 |
 | 提交与未读 | 已实现 | 经典推荐写入前复核严格发布日期。统计未读和挑选通知时先排除已经反馈的记录，然后核对时效与严格日期。 |
+| 待通知推荐 | 已实现 | 在同一次查询中跳过不合时效、日期和当前偏好的记录，再选首条。全量命中短语时不发送。 |
 | 同批负反馈 | 已实现 | 可见推荐 ID 通过 `idx_recommendations_batch_dislikes` 定位同次写入的负反馈，再按内容身份核对最新偏好。批次标记不上送。 |
 | 候选评估取消 | 已实现 | 租约匹配才归还原队列，重复取消和过期租约不改后续任务。时效复审已设置的下次可评估时间继续生效。 |
 | 来源主题保留 | 已实现 | 领取、评估、入池及推荐历史信号可沿用首次写入的主题键，与评分大类分列。无需变更表结构。 |
@@ -932,6 +933,7 @@ backlog = db.get_pool_candidates_needing_delight_score(
 - `set_delight_dislikes_provider()` 由 RuntimeContext 注入，回调解析当前 SoulEngine，热重载不持旧引用；隔离库存读继承该回调。CLI/独立引擎通过 `set_delight_disliked_topics()` 提供画像快照。避雷语义复用推荐出口：类别词只精确匹配结构化 topic，限定短语才匹配正文；惊喜不执行全灭恢复。
 - `get_pool_candidates_needing_copy()` 和 `count_pool_readiness()` 中的 `admitted_pending_copy`、`admitted_pending_available` 在名额和主题上限之前排除结构化主题完全命中的待写项。使用相同的当前偏好回调或独立画像快照。原始库存与待分类数量保留。
 - `load_pool_copy_snapshot(xhs_self_nickname=...)` 返回 `PoolCopySnapshot`。`readiness` 包含补写专用的可展示数、已有文案数、待写数与可增加展示名额的待写数，`candidate_rows` 先列出能增加展示名额的候选，再按原顺序列出其余候选。事务在调用模型之前关闭。`count_pool_readiness()` 的已有文案数保留库存口径。
+- `get_notification_candidate(min_confidence=0.82)` 读取当前避雷表一次。`get_eligible_notification_candidate(disliked_topics=..., min_confidence=0.82)` 使用调用者的快照。按置信度、时间及 ID 降序检查，均不写回，确认送达仍由 `mark_notification_sent()` 负责。
 - 有限定短语时，`load_pool_copy_snapshot()` 只在已有和待写两组都没有更合适的内容时保留短语命中。精确命中始终排除。普通库存计数和不启用目标的批量领取继续使用原口径。
 - `dynamic_delight_threshold(default_threshold=...)` 是尾分诊断，非空时可低于默认分；默认仅为空池兼容值。`get_delight_candidates(min_delight_score=...)` / `count_delight_candidates(...)` 保留旧显式分数查询；生产入口不得再以该分数查询代替精确名额。
 - backlog 只领取正式文案就绪、分数或快照仍需同步的行，排除已读及普通推荐历史（未消费点赞例外），优先 fresh 后 shown / suppressed，避雷过滤在 batch limit 前完成，避免旧历史或被禁主题挤占首轮准备名额；`min_relevance_score=None` 只使用来源准入线（包括 exact `explore` 的 0.58），默认 0.55 shortlist 仍不能绕过来源准入。全部合格行准备好正式快照，后续相对晋级不再异步补 reason/hook。`min_delight_score_for_reason` 保留旧调用形状，不再清空低于动态尾分的正式快照。

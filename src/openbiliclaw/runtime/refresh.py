@@ -1823,24 +1823,11 @@ class ContinuousRefreshController:
             hours=self.notification_cooldown_hours
         ):
             return None
-        candidate = self.database.get_notification_candidate(min_confidence=0.82)
-        if candidate is None:
-            return None
-        from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+        from openbiliclaw.recommendation.notifications import select_pending_notification
 
-        disliked_phrases = self._load_disliked_topic_phrases()
-        if not filter_recommendation_rows(
-            [candidate],
-            disliked_phrases,
-            restore_on_total_fuzzy_match=False,
-        ):
-            return None
-        return {
-            "recommendation_id": int(candidate["id"]),
-            "bvid": str(candidate.get("bvid", "")),
-            "title": str(candidate.get("title", "")),
-            "reason": str(candidate.get("expression", "")),
-        }
+        return select_pending_notification(
+            self.database, disliked_topics=self._load_disliked_topic_phrases()
+        )
 
     def mark_notification_sent(self, bvid: str) -> None:
         """Persist notification delivery markers."""

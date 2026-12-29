@@ -12424,38 +12424,20 @@ def create_app(
     @app.get("/api/notifications/pending", response_model=PendingNotificationResponse)
     async def pending_notification() -> PendingNotificationResponse:
         get_pending_notification = getattr(ctx.runtime_controller, "get_pending_notification", None)
-        item = get_pending_notification() if callable(get_pending_notification) else None
-        if item is None:
-            get_notification_candidate = getattr(ctx.database, "get_notification_candidate", None)
-            if callable(get_notification_candidate):
-                candidate = get_notification_candidate(min_confidence=0.82)
-                if candidate is not None:
-                    from openbiliclaw.recommendation.exclusion import (
-                        filter_recommendation_rows,
-                    )
+        if callable(get_pending_notification):
+            # An empty controller result also represents cooldown or a policy veto.
+            item = get_pending_notification()
+            if item is not None:
+                from openbiliclaw.recommendation.exclusion import DislikeMatcher
 
-                    disliked_topics, _digest = _effective_recommendation_dislikes()
-                    if filter_recommendation_rows(
-                        [candidate],
-                        disliked_topics,
-                        restore_on_total_fuzzy_match=False,
-                    ):
-                        item = {
-                            "recommendation_id": int(candidate["id"]),
-                            "bvid": str(candidate.get("bvid", "")),
-                            "title": str(candidate.get("title", "")),
-                            "reason": str(candidate.get("expression", "")),
-                        }
-        if item is not None:
-            from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+                disliked_topics, _digest = _effective_recommendation_dislikes()
+                if DislikeMatcher(disliked_topics).match(item):
+                    item = None
+        else:
+            from openbiliclaw.recommendation.notifications import select_pending_notification
 
             disliked_topics, _digest = _effective_recommendation_dislikes()
-            if not filter_recommendation_rows(
-                [item],
-                disliked_topics,
-                restore_on_total_fuzzy_match=False,
-            ):
-                item = None
+            item = select_pending_notification(ctx.database, disliked_topics=disliked_topics)
         if item is None:
             return PendingNotificationResponse(item=None)
         return PendingNotificationResponse(item=PendingNotificationOut(**item))

@@ -8008,6 +8008,58 @@ class TestBackendAPI:
         assert rec.calls == 0
         assert runtime.requests == [("pool_empty", True)]
 
+    def test_pending_notification_obeys_controller_cooldown_without_a_second_read(self) -> None:
+        from fastapi.testclient import TestClient
+
+        class CoolingDown:
+            def get_pending_notification(self) -> None:
+                return None
+
+        class DatabaseSpy:
+            def get_notification_candidate(self, **_: object) -> dict[str, object]:
+                raise AssertionError("A controller decision must end the poll")
+
+        app = create_app(
+            memory_manager=object(),
+            database=DatabaseSpy(),
+            soul_engine=object(),
+            runtime_controller=CoolingDown(),
+        )
+        response = TestClient(app).get("/api/notifications/pending")
+        assert response.status_code == 200
+        assert response.json() == {"item": None}
+
+    def test_pending_notification_without_controller_uses_effective_topics_before_limit(
+        self, tmp_path: Path
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from openbiliclaw.storage.database import Database
+
+        class Soul:
+            topics = ["开箱测评"]
+
+            def get_effective_disliked_topics(self) -> list[str]:
+                return self.topics
+
+        db = Database(tmp_path / "pending-alerts.db")
+        db.initialize()
+        try:
+            for key, score, note in [
+                ("BVavoid", 0.98, "本期含开箱测评片段"),
+                ("BVsecond", 0.91, "山地风光"),
+            ]:
+                db.cache_content(key, title="旅行", description=note, source="search")
+                db.insert_recommendation(key, expression="远足", confidence=score, presented=0)
+            soul = Soul()
+            app = create_app(memory_manager=object(), database=db, soul_engine=soul)
+            client = TestClient(app)
+            assert client.get("/api/notifications/pending").json()["item"]["bvid"] == "BVsecond"
+            soul.topics.clear()
+            assert client.get("/api/notifications/pending").json()["item"]["bvid"] == "BVavoid"
+        finally:
+            db.close()
+
     def test_pending_notification_endpoint_returns_single_candidate(self) -> None:
         from fastapi.testclient import TestClient
 

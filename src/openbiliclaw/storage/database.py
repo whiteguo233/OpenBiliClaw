@@ -13663,6 +13663,21 @@ class Database:
         min_confidence: float = 0.82,
     ) -> dict[str, Any] | None:
         """Return one recommendation worth notifying the user about."""
+        return self.get_eligible_notification_candidate(
+            disliked_topics=self._effective_pool_dislikes(),
+            min_confidence=min_confidence,
+        )
+
+    def get_eligible_notification_candidate(
+        self,
+        *,
+        disliked_topics: Sequence[str],
+        min_confidence: float = 0.82,
+    ) -> dict[str, Any] | None:
+        """Select the first date-eligible, non-disliked alert without consuming skipped rows."""
+        from openbiliclaw.recommendation.exclusion import DislikeMatcher
+
+        matcher = DislikeMatcher(disliked_topics)
         self._ensure_fresh_read()
         cursor = self.conn.execute(
             f"""
@@ -13697,7 +13712,7 @@ class Database:
         with closing(cursor):
             for row in cursor:
                 item = dict(row)
-                if time_filter.allows(item):
+                if time_filter.allows(item) and not matcher.match(item):
                     for field in ("source", "source_platform", "source_id"):
                         del item[field]
                     return item
