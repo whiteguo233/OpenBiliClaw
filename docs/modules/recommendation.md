@@ -76,6 +76,7 @@ HTTPS URL。
 | 同分卡片错开风格 | 已实现 | 仅在第二与第三条、第四与第五条之间尝试。保留首条、前三条名单和每个位置的相关分及综合分，保护近期反馈和已有的主题间隔。[回放](../testing/2026-12-29-recommendation-value.md#128-只交换完全同分的相邻卡片) |
 | 离线推荐回放 | 已实现 | `python -m scripts.benchmark_recommendation_quality` 在临时库轮换四种来源，分别报告首页、换批、负反馈和相邻兴趣的结果。[样本与口径](../testing/2026-12-28-recommendation-quality.md#可复用的离线推荐回放) |
 | 历史推荐回放 | 已实现 | `python -m scripts.benchmark_recommendation_history path/to/openbiliclaw.db` 只读已返回的列表，单独统计首位、前三、相似负反馈与新题材。只输出汇总数字。[历史样本、局限和对照](../testing/2026-12-29-recommendation-value.md#155-按后续操作检查历史排序) |
+| 主题上限后的历史回放 | 已实现 | 回放允许新排序少选卡片。原列表中这次未选的卡片仍计后续反馈和打开总数，不能贡献首位或前三命中。 |
 | 推荐全流程用量 | 已实现 | `python -m scripts.benchmark_token_inputs --recommendation-workload` 从排队到换批，同时核对两页张数、避雷、重复、文案归属和模型文本量。[四组对照](../testing/2026-12-29-recommendation-value.md) |
 | 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
 | 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
@@ -705,6 +706,8 @@ Content-Type: application/json
 `scripts.benchmark_recommendation_quality.run_quality_benchmark()` 异步返回 `QualityReport`。它调用正式的 `serve()`、`reshuffle_recommendations()` 和待展示历史读取接口。样本手工标注与虚构画像的关系，不读取本机用户数据。模型计数器只记录尝试，不发送请求。该工具用于版本间回归检查。
 
 `scripts.benchmark_recommendation_history.replay_history(path)` 同步返回 `HistoryReport`。给定已存在的 SQLite 文件，按 `serve_batch_start_id` 分组。缺少编号时按同秒近似分组，`inferred_windows` 标出近似批数。仅把 3 至 10 条、分数与原记录一致、生成前完成评分且无隐藏项的完整列表用于排名对照。最近 30 条推荐信号和最近 30 个有明确反馈的内容只取生成前可用的记录。未读取当前画像或向量，未调用模型。`opened` 为 24 小时内按推荐编号和 BVID 同时匹配的点击，同一条只计一次。`fresh_strong_top3` 用标签、分差和过去反馈近似，无法判断用户实际兴趣。
+
+`HistoryReport.slots` 计原始合格候选数，`unranked` 单列本次重排未选中的数量。`Positions.total` 包括未选中的卡片上发生的后续操作。首位、前三与新题材指标只计真正有名次的卡。
 
 `scripts.benchmark_token_inputs.run_recommendation_workload()` 在队列准备完毕后应用日期设置，在评分完成后改变避雷词。`usable` 是已写文案中符合预先标记条件的卡数。`blocked_shown` 是两页中命中预标记日期或避雷限制的卡数。`restored` 计放宽日期后待评的数量。两页合计十张，回放不联系 B 站或模型供应商。
 

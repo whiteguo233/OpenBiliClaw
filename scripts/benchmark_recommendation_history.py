@@ -38,9 +38,11 @@ class Positions:
     first: int = 0
     top3: int = 0
 
-    def record(self, rank: int) -> None:
-        """Count one action, using one-based rank."""
+    def record(self, rank: int | None) -> None:
+        """Count one action even when the new policy omitted that card."""
         self.total += 1
+        if rank is None:
+            return
         self.first += rank == 1
         self.top3 += rank <= 3
 
@@ -59,6 +61,7 @@ class HistoryReport:
     similar_to_disliked: Positions = field(default_factory=Positions)
     fresh_strong_top3: int = 0
     model_requests: int = 0
+    unranked: int = 0
 
 
 def _read(path: Path) -> list[dict[str, Any]]:
@@ -211,11 +214,14 @@ def replay_history(path: Path) -> HistoryReport:
         # Hold #385's five-point margin fixed across ranker revisions.
         best = max(x.relevance_score for x in items)
         for row, item in zip(batch, items, strict=True):
-            rank = positions[item.scoring_key]
+            # A hard topic cap can leave an observed card out of the replay.
+            # Keep its later actions in the denominator without inventing a rank.
+            rank = positions.get(item.scoring_key)
+            report.unranked += rank is None
             if _sibling_keys(row) & dislikes:
                 report.similar_to_disliked.record(rank)
             topics = candidate_feedback_topics(item)
-            if rank <= 3 and topics and topics.isdisjoint(seen):
+            if rank is not None and rank <= 3 and topics and topics.isdisjoint(seen):
                 adjustment = curator._feedback_adjustment(item, ctx.feedback)
                 if adjustment > 0 or (
                     adjustment == 0 and best - item.relevance_score <= 0.05 + 1e-9

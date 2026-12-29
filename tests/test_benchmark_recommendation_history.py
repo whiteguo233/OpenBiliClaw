@@ -99,6 +99,27 @@ def test_separate_same_second_batches_and_exclude_partial_lists(tmp_path: Path) 
         assert replay_history(path).windows == 0
 
 
+def test_later_actions_on_cards_omitted_by_topic_caps_stay_in_the_denominator(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "omitted.db"
+    _stock(path, 5)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("UPDATE content_cache SET topic_group='same topic'")
+        conn.execute(
+            """UPDATE recommendations SET feedback_type='save',feedback_at='2026-01-02'
+               WHERE id=5"""
+        )
+        conn.commit()
+    report = replay_history(path)
+    assert (report.windows, report.slots) == (1, 5)
+    assert report.unranked == 1
+    assert report.positive.total == 1
+    assert report.positive.first == report.positive.top3 == 0
+    assert report.distinct_groups == 1
+    assert report.model_requests == 0
+
+
 def test_creator_feedback_only_changes_lists_after_the_action(tmp_path: Path) -> None:
     path = tmp_path / "time.db"
     _stock(path, 5)
