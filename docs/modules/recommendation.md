@@ -113,6 +113,7 @@ HTTPS URL。
 | 首页候补 | ✅ | 已推荐但未处理的记录优先补位。近期记录均命中避雷短语时，先向后找可用项，再判断是否需要兜底。 |
 | 跨入口不喜欢 | ✅ | 经典待展示推荐、未读数和通知都跳过在惊喜或同内容另一张卡上点过不喜欢的内容。外站同编号独立判断。 |
 | 跨入口已看去重 | ✅ | 经典待展示历史也排除已看账本中的内容。账号同步、明确消费事件和惊喜的永久叉掉都可触发。单独给惊喜点喜欢仍可稍后打开。 |
+| 经典出卡前复核 | ✅ | 推荐历史写入前，按库存里的站内身份排除刚看过的卡，跳过刚被点不感兴趣的内容。其余卡保留原相对顺序。 |
 | 发布日期解析 | ✅ | 对同一遍历中的 B 站候选只计算一次严格日期边界。按同一规范解析秒、毫秒、ISO 时间与无效值。 |
 | 提交前日期复核 | ✅ | 快照与保存之间调整了日期时，按新范围跳过暂不可见的卡片。用户放宽范围后可继续选择。未读和通知排除已有反馈的推荐。 |
 | 6.2 朋友式推荐表达 | ✅ | 用 LLM 生成朋友式推荐理由和个性化 topic，并在 CLI 中真实展示；`recommendation.*` 的分类和短文案调用在未显式指定时统一用 `reasoning_effort=""`，避免 DeepSeek thinking 拉长文案回填 |
@@ -439,6 +440,7 @@ zhihu_only = await engine.reshuffle_recommendations(
 - 快路径现在不会现场调用 LLM，也不会再给整批卡片写同一个 fallback topic；只消费 pool 里已经预生成好的 `expression/topic_label`
 - 真实引擎路径不再由 API 单独预查库存；`PoolServeSnapshot` 在同一读事务内判断空池并返回 `items=[]`，随后按 30 秒 debounce 触发后台补货。没有 `*_with_result()` 的兼容 adapter 仍使用旧 API 前置短路
 - `serve()` 参数不变。支持 `backfill` 的存储适配器收到 `PoolServeBackfill(target, excluded_bvids, disliked_topics)`，按本页所需条数判断缺口。补位时只选尚未出现在窗口中的安全候选，与原候选一起排序。最终仍按最新画像复核。旧签名适配器继续使用原窗口。
+- 经典 `serve()` 只返回 SQLite 实际提交的卡。若等待过程中内容被看过或收到直接差评，本次可能少于请求条数，已发出的实时文案请求仍产生用量。
 - `drain_pending_expression_copy()` 签名不变。给定写作预算时，按日期筛选后的实际待写项占用名额。取消限制即可重新选出此前跳过的卡片。
 - `drain_pending_expression_copy()` 在写作锁内同步独立引擎的画像快照，后台优先使用实时偏好。`recommendation_row_matches_exact()` 接受已规范化的词集合，可在遍历时复用。
 - `DislikeMatcher(disliked_topics).match(row)` 以本次遍历的偏好快照判断一条内容，返回 `exact`、`phrase` 或 `None`。精确主题优先于短语。整批分组与逐条读取共用判定。

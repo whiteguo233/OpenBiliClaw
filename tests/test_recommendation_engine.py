@@ -8091,6 +8091,43 @@ async def test_serve_scoped_to_empty_platform_returns_empty_without_leaking() ->
             db.close()
 
 
+@pytest.mark.asyncio
+async def test_serve_omits_late_seen_and_disliked_cards_before_committing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with closing(Database(tmp_path / "late-seen.db")) as db:
+        db.initialize()
+        for key in ("BVviewed", "BVrejected", "BVstill"):
+            _seed_visible(db, key, title=key, source="search", topic_group=key)
+        persist = db.persist_pool_serve_async
+
+        async def after_selection(items: list[dict[str, Any]], shown_bvids: list[str]) -> Any:
+            assert set(shown_bvids) == {"BVviewed", "BVrejected", "BVstill"}
+            db.mark_items_seen("bilibili", ["BVviewed"])
+            db.mark_items_seen("youtube", ["BVstill"])
+            db._execute_write(
+                "UPDATE content_cache SET feedback_type='dislike' WHERE bvid='BVrejected'"
+            )
+            result = await persist(items, shown_bvids)
+            assert set(result.skipped_bvids) == {"BVviewed", "BVrejected"}
+            assert not result.temporally_stale_bvids
+            return result
+
+        monkeypatch.setattr(db, "persist_pool_serve_async", after_selection)
+        llm = _DummyLLM()
+        engine = RecommendationEngine(llm=llm, database=db)
+        recs = await engine.serve(_build_profile(), limit=3)
+
+        assert [rec.content.bvid for rec in recs] == ["BVstill"]
+        assert [row["bvid"] for row in db.get_recommendations()] == ["BVstill"]
+        assert {row["bvid"]: row["pool_status"] for row in db.get_cached_content()} == {
+            "BVviewed": "fresh",
+            "BVrejected": "fresh",
+            "BVstill": "shown",
+        }
+        assert not llm.calls
+
+
 class _SnapshotSpyDB:
     """Database double recording how the serve snapshot is requested."""
 

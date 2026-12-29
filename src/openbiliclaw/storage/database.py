@@ -13216,12 +13216,12 @@ class Database:
         *,
         now: datetime | None = None,
     ) -> PoolServePersistResult:
-        """Commit only candidates still fresh and temporally eligible.
+        """Commit only eligible cards still fresh, unseen and not rejected.
 
         This is the final recommendation eligibility boundary.  It re-reads
-        temporal metadata under the same ``BEGIN IMMEDIATE`` that inserts
-        history and marks rows shown, closing the snapshot-to-commit race in
-        which an item could expire or be consumed by another process.
+        temporal metadata, direct feedback, and the seen ledger under the
+        same ``BEGIN IMMEDIATE`` that inserts history and marks rows shown.
+        A card can expire or be consumed while the response is prepared.
 
         Link later rows to the first committed ID. Only the actionable
         feed needs this order. History and feedback keep insertion order.
@@ -13273,9 +13273,15 @@ class Database:
                                    temporal_state, temporal_evidence,
                                    temporal_next_review_at,
                                    temporal_evaluated_at,
-                                   temporal_evidence_complete
-                            FROM content_cache
-                            WHERE bvid = ?
+                                   temporal_evidence_complete, feedback_type,
+                                   EXISTS (
+                                       SELECT 1 FROM seen_items WHERE item_key = c.item_key
+                                   ) AS already_seen,
+                                   EXISTS (
+                                       SELECT 1 FROM recommendations WHERE bvid = c.bvid
+                                   ) AS already_recommended
+                            FROM content_cache AS c
+                            WHERE c.bvid = ?
                             LIMIT 1
                             """,
                             (bvid,),
@@ -13309,11 +13315,11 @@ class Database:
                         if not time_filter.allows_publication(stored):
                             skipped_bvids.append(bvid)
                             continue
-                        already_recommended = cursor.execute(
-                            "SELECT 1 FROM recommendations WHERE bvid = ? LIMIT 1",
-                            (bvid,),
-                        ).fetchone()
-                        if already_recommended is not None:
+                        if (
+                            stored["already_seen"]
+                            or stored["already_recommended"]
+                            or stored["feedback_type"] == "dislike"
+                        ):
                             skipped_bvids.append(bvid)
                             continue
                         cursor.execute(
