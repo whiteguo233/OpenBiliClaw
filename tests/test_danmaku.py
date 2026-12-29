@@ -369,6 +369,30 @@ async def test_danmaku_bonus_positive_for_on_topic() -> None:
 
 
 @pytest.mark.asyncio
+async def test_danmaku_cannot_promote_another_platform_or_nonvideo_with_the_same_id(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "identity.db")
+    db.initialize()
+    try:
+        _seed(db, "BVshared")
+        db.update_danmaku_text("BVshared", danmaku_text="电池寿命")
+        emb = _TextEmb()
+        await emb.embed_document("电池寿命")
+        engine = RecommendationEngine(
+            llm=_DummyLLM(), database=db, embedding_service=emb, danmaku_enabled=True
+        )
+        video = DiscoveredContent(bvid="BVshared")
+        other = DiscoveredContent(bvid="BVshared", source_platform="youtube")
+        note = DiscoveredContent(bvid="BVshared", content_type="note", content_id="note-1")
+        bonus = await engine._danmaku_bonus_map([other, note, video], _profile())
+        assert set(bonus) == {video.scoring_key}
+        assert await engine._danmaku_bonus_map([other, note], _profile()) == {}
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_danmaku_bonus_empty_when_disabled() -> None:
     with tempfile.TemporaryDirectory() as d:
         db = Database(Path(d) / "t.db")

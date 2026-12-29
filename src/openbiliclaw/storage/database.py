@@ -476,6 +476,12 @@ _POOL_MAINTENANCE_BATCH_SIZE = 50
 # Same cap for inventory, serving and replacement slots. Inherited from
 # get_pool_candidates' 600-row / 270-group calibration; see its docstring.
 _POOL_TOPIC_LIMIT = 3
+# Recheck this predicate at completion as well as selection. A fetch can
+# outlive the Bilibili video that previously occupied a legacy cache key.
+_BILIBILI_VIDEO_SQL = (
+    "COALESCE(NULLIF(source_platform, ''), 'bilibili') = 'bilibili' "
+    "AND COALESCE(NULLIF(content_type, ''), 'video') = 'video'"
+)
 # failed_eval dead-letter revival: one resume event re-queues at most this
 # many rows, and each row can be resurrected at most this many times ever
 # (persisted in ``eval_revive_count``) so a process restarting against a
@@ -15349,8 +15355,7 @@ class Database:
             WHERE {clause}
               AND {provenance_sql}
               AND COALESCE(bvid, '') != ''
-              AND COALESCE(NULLIF(source_platform, ''), 'bilibili') = 'bilibili'
-              AND COALESCE(NULLIF(content_type, ''), 'video') = 'video'
+              AND {_BILIBILI_VIDEO_SQL}
             ORDER BY COALESCE(relevance_score, 0) DESC
             """,
             params,
@@ -15378,14 +15383,14 @@ class Database:
             return
         with self.write_tx() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE content_cache
                 SET keyframes_fetched_at = CURRENT_TIMESTAMP,
                     keyframe_count = ?,
                     keyframe_embedding_fingerprint = ?,
                     keyframe_embedding_dimension = ?,
                     keyframe_sampling_signature = ?
-                WHERE bvid = ?
+                WHERE bvid = ? AND {_BILIBILI_VIDEO_SQL}
                 """,
                 (
                     max(0, int(keyframe_count)),
@@ -15477,8 +15482,7 @@ class Database:
             WHERE {clause}
               AND {provenance_sql}
               AND COALESCE(bvid, '') != ''
-              AND COALESCE(NULLIF(source_platform, ''), 'bilibili') = 'bilibili'
-              AND COALESCE(NULLIF(content_type, ''), 'video') = 'video'
+              AND {_BILIBILI_VIDEO_SQL}
             ORDER BY COALESCE(relevance_score, 0) DESC
             """,
             params,
@@ -15505,13 +15509,13 @@ class Database:
             return
         with self.write_tx() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE content_cache
                 SET danmaku_text = ?,
                     danmaku_fetched_at = CURRENT_TIMESTAMP,
                     danmaku_embedding_fingerprint = ?,
                     danmaku_embedding_dimension = ?
-                WHERE bvid = ?
+                WHERE bvid = ? AND {_BILIBILI_VIDEO_SQL}
                 """,
                 (
                     danmaku_text or "",
@@ -15534,11 +15538,12 @@ class Database:
             return
         with self.write_tx() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE content_cache
                 SET danmaku_embedding_fingerprint = ?,
                     danmaku_embedding_dimension = ?
                 WHERE bvid = ? AND COALESCE(danmaku_text, '') != ''
+                  AND {_BILIBILI_VIDEO_SQL}
                 """,
                 (
                     str(embedding_fingerprint or "").strip(),
@@ -15562,6 +15567,7 @@ class Database:
                 SELECT bvid, COALESCE(danmaku_text, '') AS danmaku_text
                 FROM content_cache
                 WHERE bvid IN ({placeholders})
+                  AND {_BILIBILI_VIDEO_SQL}
                 """,
                 tuple(chunk),
             )

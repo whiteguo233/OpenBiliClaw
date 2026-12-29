@@ -397,6 +397,34 @@ async def test_keyframe_bonus_positive_for_on_taste_frames() -> None:
 
 
 @pytest.mark.asyncio
+async def test_keyframes_only_apply_to_bilibili_videos_even_with_reused_ids(tmp_path: Path) -> None:
+    class _Reads(_KeyframeEmb):
+        reads = 0
+
+        def lookup_cached_image(self, cache_key: str) -> list[float]:
+            self.reads += 1
+            return super().lookup_cached_image(cache_key)
+
+    db = Database(tmp_path / "frames.db")
+    db.initialize()
+    try:
+        db.replace_user_visual_clusters(
+            [{"polarity": "pos", "centroid": [1.0, 0.0, 0.0], "member_count": 3}]
+        )
+        emb = _Reads({keyframe_embedding_cache_key("BVX", 0): [1.0, 0.0, 0.0]})
+        engine = _engine(db, emb)
+        video = DiscoveredContent(bvid="BVX")
+        other = DiscoveredContent(bvid="BVX", source_platform="douyin")
+        article = DiscoveredContent(bvid="BVX", content_id="entry", content_type="article")
+        assert await engine._keyframe_bonus_map([other, article]) == {}
+        assert emb.reads == 0
+        assert set(await engine._keyframe_bonus_map([video, other, article])) == {video.scoring_key}
+        assert emb.reads == engine._keyframe_max_frames
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_keyframe_bonus_max_pools_across_frames() -> None:
     """One strongly-matching frame should lift the video even if others miss."""
     key_map = {

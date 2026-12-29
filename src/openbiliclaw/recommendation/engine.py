@@ -319,6 +319,15 @@ class ExpressionCopyTransientError(Exception):
     retry_after: float = 0.0
 
 
+def _bilibili_video_id(candidate: DiscoveredContent) -> str:
+    """Only video rows eligible for Bilibili prewarming may use its cached signals."""
+    if normalize_source_platform(candidate.source_platform, default="bilibili") != "bilibili":
+        return ""
+    if (candidate.content_type or "video").strip().lower() != "video":
+        return ""
+    return (candidate.bvid or "").strip()
+
+
 def _usable_ranking_vector(vector: list[float]) -> bool:
     """Require a real, positive norm using the same arithmetic as cosine similarity."""
     squared = 0.0
@@ -3631,6 +3640,9 @@ class RecommendationEngine:
         """
         if not self._keyframe_active():
             return {}
+        videos = [(c, bvid) for c in candidates if (bvid := _bilibili_video_id(c))]
+        if not videos:
+            return {}
         embedding = self._embedding_service
         lookup = getattr(embedding, "lookup_cached_image", None)
         if not callable(lookup):
@@ -3653,10 +3665,7 @@ class RecommendationEngine:
         embedding_fingerprint = self._embedding_fingerprint()
 
         bonuses: dict[str, float] = {}
-        for candidate in candidates:
-            bvid = str(getattr(candidate, "bvid", "") or "")
-            if not bvid:
-                continue
+        for candidate, bvid in videos:
             frame_vecs: list[list[float]] = []
             for frame_index in range(self._keyframe_max_frames):
                 vec = (
@@ -3918,9 +3927,11 @@ class RecommendationEngine:
         fetch = getattr(self._database, "get_danmaku_texts_for", None)
         if not callable(fetch):
             return {}
-        bvids = [str(getattr(c, "bvid", "") or "") for c in candidates]
+        videos = [(c, bvid) for c in candidates if (bvid := _bilibili_video_id(c))]
+        if not videos:
+            return {}
         try:
-            stored = fetch([b for b in bvids if b])
+            stored = fetch(list(dict.fromkeys(bvid for _, bvid in videos)))
         except Exception:
             logger.debug("danmaku text lookup failed", exc_info=True)
             return {}
@@ -3928,9 +3939,9 @@ class RecommendationEngine:
             return {}
 
         warmed: list[tuple[str, list[float]]] = []
-        for candidate, bvid in zip(candidates, bvids, strict=True):
+        for candidate, bvid in videos:
             text = stored.get(bvid, "")
-            if not bvid or not text:
+            if not text:
                 continue
             vec = _cached_ranking_vector(lookup, text)
             if vec:
