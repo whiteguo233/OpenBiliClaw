@@ -4476,6 +4476,80 @@ async def test_hidden_ready_copy_does_not_crowd_out_an_eligible_replacement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previously_written", [False, True])
+async def test_copy_target_prioritizes_clean_topics_over_phrase_matches(
+    tmp_path: Path, previously_written: bool
+) -> None:
+    db = Database(tmp_path / "avoid-phrases.db")
+    db.initialize()
+    try:
+        profile = _build_profile()
+        topics = ["手柄开箱攻略", "科普"]
+        profile.preferences.disliked_topics = topics
+        db.set_delight_dislikes_provider(lambda: topics)
+        _seed_visible(
+            db,
+            "BVavoid",
+            title="一次手柄 开箱攻略实测",
+            pool_expression="库存文案" if previously_written else "",
+            pool_topic_label="实测" if previously_written else "",
+            relevance_score=0.98,
+        )
+        _seed_visible(
+            db,
+            "BVsafe",
+            title="夜空科普与星野摄影",
+            pool_expression="",
+            pool_topic_label="",
+        )
+        llm = _CopyReadyExpressionLLM()
+        engine = RecommendationEngine(
+            llm=llm, database=db, copy_ready_target_count=1 if previously_written else 2
+        )
+        assert engine.count_pending_expression_copy_demand() == 1
+        assert await engine.drain_pending_expression_copy(profile=profile) == 1
+        assert llm.batch_sizes == [1]
+        assert engine.count_pending_expression_copy_demand() == 0
+        assert {r["bvid"] for r in db.get_pool_candidates()} == (
+            {"BVsafe", "BVavoid"} if previously_written else {"BVsafe"}
+        )
+        topics.clear()
+        assert engine.count_pending_expression_copy_demand() == int(not previously_written)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_copy_target_preserves_phrase_fallback_but_never_revives_hard_bans(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "phrase-fallback.db")
+    db.initialize()
+    try:
+        _seed_visible(
+            db,
+            "BVhard",
+            title="实拍",
+            topic_key="直播带货",
+            pool_expression="",
+            relevance_score=0.99,
+        )
+        _seed_visible(db, "BVsoft", title="背包评测", tags=["现场开箱测评"], pool_expression="")
+        profile = _build_profile()
+        profile.preferences.disliked_topics = ["直播带货", "开箱测评"]
+        db.set_delight_dislikes_provider(lambda: profile.preferences.disliked_topics)
+        engine = RecommendationEngine(
+            llm=_CopyReadyExpressionLLM(), database=db, copy_ready_target_count=3
+        )
+        assert engine.count_pending_expression_copy_demand() == 1
+        assert await engine.drain_pending_expression_copy(profile=profile) == 1
+        assert [r["bvid"] for r in db.get_pool_candidates()] == ["BVsoft"]
+        assert engine.count_pending_expression_copy_demand() == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_copy_snapshot_reads_empty_live_override_once_per_drain(tmp_path: Path) -> None:
     db = Database(tmp_path / "live-copy.db")
     db.initialize()

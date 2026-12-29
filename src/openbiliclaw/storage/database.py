@@ -9666,6 +9666,7 @@ class Database:
         _delight_threshold: float | _DelightReservation | None = None,
         full_rows: bool = False,
         _exclude_topics: frozenset[str] = frozenset(),
+        _include_prose: bool = False,
     ) -> list[dict[str, Any]]:
         """Load rows counted by the frontend-visible pool availability gate.
 
@@ -9705,6 +9706,8 @@ class Database:
         )
         if _exclude_topics and not full_rows:
             projection += ", topic_key, pool_topic_label"
+        if _include_prose and not full_rows:
+            projection += ", title, description, body_text, up_name, tags"
         sql = f"""
             SELECT {projection}
             FROM content_cache
@@ -12884,10 +12887,14 @@ class Database:
 
     def load_pool_copy_snapshot(self, *, xhs_self_nickname: str = "") -> PoolCopySnapshot:
         """Measure the copy deficit and its replacements with the same live policy."""
-        from openbiliclaw.recommendation.exclusion import normalize_disliked_topics
+        from openbiliclaw.recommendation.exclusion import (
+            filter_recommendation_rows,
+            normalize_disliked_topics,
+            phrase_dislike_terms,
+        )
 
-        topics = tuple(self._effective_pool_dislikes())
-        excluded = frozenset(normalize_disliked_topics(topics))
+        topics = normalize_disliked_topics(self._effective_pool_dislikes())
+        phrases = phrase_dislike_terms(topics)
         with self._inventory_read() as isolated:
             isolated._delight_dislikes_provider = None
             isolated.set_delight_disliked_topics(topics)
@@ -12905,8 +12912,20 @@ class Database:
                 xhs_self_nickname=xhs_self_nickname,
                 _viewed_content_keys=viewed,
                 _now=now,
-                _exclude_topics=excluded,
+                _exclude_topics=frozenset(topics),
+                _include_prose=bool(phrases),
             )
+        if phrases:
+            # Ready and pending are one display window. Both queries already
+            # removed hard exclusions. Only a wholly fuzzy window can fall back.
+            safe_ready = filter_recommendation_rows(
+                copy_ready_rows, phrases, restore_on_total_fuzzy_match=False
+            )
+            safe_pending = filter_recommendation_rows(
+                pending_rows, phrases, restore_on_total_fuzzy_match=False
+            )
+            if safe_ready or safe_pending:
+                copy_ready_rows, pending_rows = safe_ready, safe_pending
         eligible_rows = self._select_admitted_pending_available_rows(
             pending_rows,
             copy_ready_rows=copy_ready_rows,
