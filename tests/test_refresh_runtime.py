@@ -2834,6 +2834,14 @@ async def test_refresh_controller_backfills_bilibili_when_only_small_sources_und
     ]
 
 
+async def _wait_for_manual_refresh(controller: ContinuousRefreshController) -> None:
+    # A running task may still be waiting for its worker on a busy machine.
+    # Stop on failure as well as success so the assertion reports the state.
+    async with asyncio.timeout(2):
+        while controller.get_runtime_status()["manual_refresh_state"] == "running":
+            await asyncio.sleep(0.005)
+
+
 async def test_trigger_manual_refresh_sets_running_state() -> None:
     class SlowDiscovery(_FakeDiscoveryEngine):
         async def discover(
@@ -2863,7 +2871,7 @@ async def test_trigger_manual_refresh_sets_running_state() -> None:
     status = controller.get_runtime_status()
     assert status["manual_refresh_state"] == "running"
 
-    await asyncio.sleep(0.05)
+    await _wait_for_manual_refresh(controller)
     status = controller.get_runtime_status()
     assert status["manual_refresh_state"] == "success"
 
@@ -5628,7 +5636,7 @@ async def test_refresh_after_init_triggers_replenishment_now() -> None:
 
     assert result["accepted"] is True
     assert result["state"] == "running"
-    await asyncio.sleep(0.05)
+    await _wait_for_manual_refresh(controller)
     assert controller.get_runtime_status()["manual_refresh_state"] == "success"
 
 
