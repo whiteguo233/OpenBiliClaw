@@ -293,6 +293,50 @@ def test_cached_home_respects_the_scope_of_surprise_feedback(
         assert db.count_recommendations() == 2
 
 
+def test_home_and_preview_space_tied_creators_without_changing_the_served_order(
+    tmp_path: Path,
+) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+
+    with closing(Database(tmp_path / "tied-creators.db")) as db:
+        memory = MemoryManager(tmp_path, database=db)
+        memory.initialize()
+        rows = []
+        for i, (topic, author) in enumerate(
+            [("器材测评", 1), ("候鸟", 2), ("器材测评", 3), ("旅行", 2), ("暗房", 4)]
+        ):
+            key = f"BVtied{i}"
+            db.cache_content(
+                key,
+                title=topic,
+                topic_key=topic,
+                up_mid=author,
+                source="search",
+                relevance_score=0.9,
+                pool_expression="看看" + topic,
+                pool_topic_label=topic,
+            )
+            rows.append({"bvid": key, "expression": "看看" + topic, "confidence": 0.9})
+        persisted = db.persist_pool_serve(rows, [str(r["bvid"]) for r in rows])
+        ids = list(persisted.recommendation_ids)
+        app = create_app(database=db, memory_manager=memory, soul_engine=_Soul())
+        with closing(TestClient(app)) as client:
+
+            def visible(path: str) -> list[int]:
+                response = client.get(path)
+                assert response.status_code == 200
+                return [r["id"] for r in response.json()["items"]]
+
+            home = "/api/recommendations"
+            assert visible(home) == ids
+            db.update_recommendation_feedback(ids[0], feedback_type="dislike")
+            expected = [ids[1], ids[4], ids[3], ids[2]]
+            assert visible(home) == visible(home + "/preview") == expected
+            assert [r["id"] for r in db.get_recommendations()] == list(reversed(ids))
+            db.update_recommendation_feedback(ids[0], feedback_type="like")
+            assert visible(home) == ids[1:]
+
+
 def test_home_reacts_to_dislike_without_reordering_other_batches_or_history(tmp_path: Path) -> None:
     from openbiliclaw.memory.manager import MemoryManager
 
@@ -630,6 +674,63 @@ def test_batch_dislike_never_clusters_topics_or_adds_repeats_to_the_first_three(
     signals = [dict(recommendation_id=row["id"], batch_id=1, topic_key="主题1") for row in rows]
     result = prioritize_batch_alternatives(rows, signals)
     assert [r["id"] for r in result] == expected
+
+
+@pytest.mark.parametrize(
+    ("link", "swap"),
+    [
+        ("author", True),
+        ("series", True),
+        ("platform", False),
+        ("not_tied", False),
+        ("same_topic", False),
+        ("unknown", False),
+    ],
+)
+def test_batch_dislike_can_separate_two_tied_alternatives_without_moving_the_peer(
+    link: str, swap: bool
+) -> None:
+    rows = [
+        dict(id=i, source_platform="bilibili", topic_key=f"方向{i}", confidence=0.9)
+        for i in range(1, 5)
+    ]
+    if link == "series":
+        rows[0]["franchise_key"] = "系列 A"
+        rows[2]["franchise_key"] = "  系列   a  "
+    else:
+        rows[0]["up_mid"] = rows[2]["up_mid"] = 0 if link == "unknown" else 123
+    if link == "platform":
+        rows[2]["source_platform"] = "douyin"
+    if link == "not_tied":
+        rows[3]["confidence"] = 0.89
+    if link == "same_topic":
+        rows[1]["topic_group"] = rows[2]["topic_group"] = "旅行"
+    signals = [dict(recommendation_id=r["id"], batch_id=1, topic_key="方向2") for r in rows]
+    original = [dict(row) for row in rows]
+
+    shown = prioritize_batch_alternatives(rows, signals)
+
+    assert [r["id"] for r in shown] == ([1, 4, 3, 2] if swap else [1, 3, 4, 2])
+    assert rows == original
+
+
+@pytest.mark.parametrize("axis", ["up_mid", "franchise_key", "topic_key", "topic_group"])
+def test_batch_dislike_tie_does_not_add_a_repeat_to_the_visible_first_three(axis: str) -> None:
+    rows: list[dict[str, Any]] = [
+        dict(id=i, source_platform="bilibili", topic_key=f"方向{i}", confidence=0.9)
+        for i in range(5)
+    ]
+    # The first visible row belongs to another batch. Switching 3 and 4
+    # would separate a repeat but duplicate row 0 in the first three. Use
+    # a different axis for the local pair so the visible count really grows.
+    if axis == "up_mid":
+        rows[1]["franchise_key"] = rows[3]["franchise_key"] = "同一系列"
+    else:
+        rows[1]["up_mid"] = rows[3]["up_mid"] = 100
+    rows[0][axis] = rows[4][axis] = 200 if axis == "up_mid" else "同一方向"
+    signals = [dict(recommendation_id=r["id"], batch_id=1, topic_key="方向2") for r in rows[1:]]
+    shown = prioritize_batch_alternatives(rows, signals)
+    assert [r["id"] for r in shown] == [0, 1, 3, 4, 2]
 
 
 @pytest.mark.parametrize("start", [1, 2])

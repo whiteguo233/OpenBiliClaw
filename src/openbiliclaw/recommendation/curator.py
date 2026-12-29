@@ -31,7 +31,7 @@ from openbiliclaw.sources.identity_keys import author_key
 from openbiliclaw.sources.platforms import PLATFORM_BILIBILI, source_family
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
     from typing import Any
 
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -309,14 +309,17 @@ def _sibling_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
     return keys
 
 
+def _axis_repeats(tags: Sequence[object]) -> tuple[int, int]:
+    """Count adjacent matches and extra copies in the first three on one axis."""
+    head = [tag for tag in tags[:3] if tag]
+    return sum(1 for a, b in pairwise(tags) if a and a == b), len(head) - len(set(head))
+
+
 def _batch_repeats(rows: list[dict[str, Any]]) -> tuple[int, ...]:
-    """Count adjacent matches and extra copies in the first three on each topic axis."""
     counts: list[int] = []
     for key in ("topic_key", "topic_group"):
         tags = [normalize_amplification_key(str(row.get(key) or "")) for row in rows]
-        counts.append(sum(1 for a, b in pairwise(tags) if a and a == b))
-        head = [tag for tag in tags[:3] if tag]
-        counts.append(len(head) - len(set(head)))
+        counts.extend(_axis_repeats(tags))
     return tuple(counts)
 
 
@@ -538,12 +541,15 @@ def _move_batch_alternatives(
     if not peers or len(peers) == len(original):
         return original
 
-    def repeats(candidate: list[dict[str, Any]]) -> tuple[int, ...]:
-        # The first or last card can land next to a matching topic from a
-        # different batch. Protect both the group and the visible screen.
-        counts = _batch_repeats(candidate)
+    def repeats(
+        candidate: list[dict[str, Any]],
+        measure: Callable[[list[dict[str, Any]]], tuple[int, ...]] = _batch_repeats,
+    ) -> tuple[int, ...]:
+        # A nearby batch can share a topic, author or series. Protect both
+        # the local order and the visible screen, including its first three.
+        counts = measure(candidate)
         if before or after:
-            counts += _batch_repeats(before + candidate + after)
+            counts += measure(before + candidate + after)
         return counts
 
     baseline = repeats(original)
@@ -572,8 +578,62 @@ def _move_batch_alternatives(
                     result = trial
                     break
         if check_each or preserves_spacing(result):
-            return result
-    return original
+            break
+
+    # A peer can be the separator between two cards from the same creator
+    # or series. Never undo the demotion to fix that. Keep the new lead and
+    # each peer's exact position, and try just one adjacent tie instead.
+    if result is original or len(result) < 3:
+        return result
+
+    # Normalize each visible identity once, including across batch boundaries.
+    visible = before + original + after
+    authors = {
+        row["id"]: author_key(
+            row.get("source_platform"),
+            row.get("up_mid"),
+            row.get("author_name"),
+            row.get("up_name"),
+        )
+        for row in visible
+    }
+    series = {
+        row["id"]: normalize_amplification_key(str(row.get("franchise_key") or ""))
+        for row in visible
+    }
+
+    def identities(batch: list[dict[str, Any]]) -> tuple[int, ...]:
+        return (
+            *_axis_repeats([authors[r["id"]] for r in batch]),
+            *_axis_repeats([series[r["id"]] for r in batch]),
+        )
+
+    prior = repeats(original, identities)
+    current = repeats(result, identities)
+    worse = [i for i, n in enumerate(current) if n > prior[i]]
+    if not worse:
+        return result
+    topics = repeats(result)
+    for i in range(1, len(result) - 1):
+        left, right = result[i : i + 2]
+        if left["id"] in peers or right["id"] in peers:
+            continue
+        score = left.get("confidence")
+        if (
+            not isinstance(score, int | float)
+            or not math.isfinite(score)
+            or score != right.get("confidence")
+        ):
+            continue
+        trial = result[:i] + [right, left] + result[i + 2 :]
+        counts = repeats(trial, identities)
+        if (
+            any(counts[j] < current[j] for j in worse)
+            and all(x <= y for x, y in zip(counts, current, strict=True))
+            and all(x <= y for x, y in zip(repeats(trial), topics, strict=True))
+        ):
+            return trial
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -461,7 +461,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Evaluation cancelled → requeue. Provider error → reuse valid results         │
 │  Discovery + backfill check text before vectors → keep source terms           │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
-│  Classic CLI & API · rank → copy → check new batches and votes → adjust order │
+│  Classic CLI & API · rank → copy → check batches & votes → demote, space ties │
 │  Feed + surprise cards → site + read state → ranking and refill checks        │
 │  Scope seen IDs by site · Check dislikes on read & commit · Filter authors    │
 │  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
