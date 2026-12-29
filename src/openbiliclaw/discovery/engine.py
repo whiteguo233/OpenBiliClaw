@@ -3248,7 +3248,9 @@ class ContentDiscoveryEngine:
 
     @staticmethod
     def _evaluation_profile_summary(profile: SoulProfile) -> dict[str, object]:
-        return compact_evaluation_profile_summary(build_profile_summary(profile))
+        return compact_evaluation_profile_summary(
+            build_profile_summary(profile), effective_dislikes=profile.preferences.disliked_topics
+        )
 
     async def _related_interests_for_content(
         self,

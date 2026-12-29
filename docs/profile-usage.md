@@ -86,18 +86,19 @@ work retain their original handling. Serving checks the latest preferences.
 
 `content_interest_candidates(profile, skip_visible=False)` deduplicates names
 within the first 256 eligible tags. Scoring uses `skip_visible=True` to avoid
-repeating the first 48 names in its compact view. Live copy considers the
+repeating the names selected for its compact view (up to 48). Live copy considers the
 full window. Both use `soul.interest_matching`. Only the current copy batch
 shares successful vectors. A missed lookup can be tried again on the next batch.
 Live copy retains up to five explicit interests per card. When fewer than
 three are explicit, semantic evidence can fill the list to three. Discovery
 keeps the original recall limit.
 
-Both paths check hint names against effective disliked topics after fixing
-the visible window and before any embedding lookup. Match whole category
-names and qualified phrases with the serving rules. Even the no-vector
-fallback may return no positive hints. Search can still supply neighboring
-content. The original profile and its shared domain view stay intact.
+Scoring, semantic filtering, copy and Director provide `effective_dislikes`
+when compacting the profile. This also checks exclusions outside the serialized
+window. Match whole categories and qualified phrases before capping positive
+names, domains, specifics and candidate directions. Clear a blocked category
+on a compatible subtopic. Embedding hints follow the same label checks and
+can be empty. The original profile and search view stay intact.
 
 If vectors are disabled or unavailable, live copy can still match phrases
 in the card's title, description or body. Only a batch with no usable vector

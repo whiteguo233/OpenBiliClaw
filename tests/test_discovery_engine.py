@@ -564,6 +564,28 @@ def test_evaluation_profile_summary_uses_compactor_and_preserves_dislikes() -> N
     assert len(summary["disliked_topics"]) == len(full_summary["disliked_topics"])
 
 
+@pytest.mark.asyncio
+async def test_scoring_checks_overflow_dislikes_before_choosing_positive_interests() -> None:
+    profile = _profile_with_ranked_interests(49)
+    profile.preferences.disliked_topics = [f"避雷{i}" for i in range(128)] + ["头部兴趣00"]
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, eval_prefilter_mode="off")
+    card = DiscoveredContent(bvid="BVsample", title="同一条内容")
+    await engine.evaluate_content_batch([card], profile)
+    before = _profile_block_prefix(llm.user_inputs[0])
+    assert "头部兴趣00" not in before
+    assert "头部兴趣48" in before
+    assert "避雷127" in before
+
+    profile.preferences.disliked_topics.pop()
+    await engine.evaluate_content_batch([card], profile)
+    await engine.evaluate_content_batch([card], profile)
+    assert len(llm.user_inputs) == 2
+    after = _profile_block_prefix(llm.user_inputs[1])
+    assert "头部兴趣00" in after
+    assert "头部兴趣48" not in after
+
+
 def test_evaluation_profile_digest_covers_tail_recall_pool() -> None:
     engine = ContentDiscoveryEngine(llm_service=None)
     base = _profile_with_ranked_interests()

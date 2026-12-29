@@ -37,6 +37,7 @@ batch copy → reject echoed settings → match IDs → check quotes → save va
 pool copy retries → check against duplicate and accepted reasons from the same original batch
 profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
 explore → match names → check repeated embedding coordinates in cache → apply search budget
+scoring and copy → check positive labels against all dislikes → fill shared interests → match remaining names
 eligible tags → interest_matching → discovery hints / live copy / platform query checks
 title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
 live copy → one vector request per distinct text in the batch → shared or per-card interests
@@ -524,7 +525,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - `negative_exemplars` 从活跃账号的事件中提取近期负例。SQLite 先按平台和内容核对后续点赞，发现评分和推荐池补分类共用筛选后的标题。
 - `profile_views.ranked_content_interests` 在分层画像转为标签前应用已有的归档开关。关键词缓存摘要、规划器备用词、语义预筛、发现评分和推荐文案共用这份排序。
 - `MemoryManager.get_core_memory` 将生效兴趣与仍生效的手动避雷标记交给 `profile_views.core_preference_summary`，不重复读取用户修改。按归档开关过滤，正向兴趣与全部避雷项核对，分别去重取最多 5 条，手动避雷优先。对话学习和姿态判断保留行为证据、去掉衰减游标。
-- `content_interest_candidates` 按原窗口取词 → `recommendation.exclusion` 核对兴趣名和避雷项 → 未冲突的正向提示进入长尾评分和实时推荐语。
+- 评分、语义预筛、Director 和推荐文案 → 先按完整避雷表筛选正向标签 → 分层截取。`content_interest_candidates` 对评分跳过共享列表中实际入选的名称，对实时文案保留逐条匹配的顺序。
 - `ranked_query_interest_names` 为统一规划器、小红书和 X 提供同一份去重备用词。独立生成会先检查可用兴趣与数量。
 - 统一规划器常规词 → `prioritize_automatic_search_terms` 分平台核对完整避雷表 → 按同族冷却、容量选择 → 生成缓存和待搜索队列。独立探索域保留原覆盖顺序。
 - `eligible_content_interests` 让抖音、YouTube 和 TikTok 在按原序取词前应用同一归档过滤。YouTube 和 TikTok 另从查询摘要判断是否还有正向兴趣线索。

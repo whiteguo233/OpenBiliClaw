@@ -524,6 +524,70 @@ def _module_defines(path: Path, names: set[str]) -> set[str]:
     return found
 
 
+def test_compact_content_backfills_after_current_dislikes_without_changing_search() -> None:
+    from openbiliclaw.soul import profile_views as views
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name=name, category="节目", weight=1 - i / 100)
+                for i, name in enumerate(
+                    ["科 普", "#AI#", "购物抽奖直播剪辑", "X", "天文科普"]
+                    + [f"记录片{i}" for i in range(48)]
+                )
+            ],
+            disliked_topics=["科普", "ai", "抽奖直播", "x"],
+        )
+    )
+    full = views.build_profile_summary(profile)
+    original = copy.deepcopy(full)
+    compact = views.compact_content_prompt_profile_summary(full)
+    assert full == original
+    assert compact["disliked_topics"] == ["科普", "ai", "抽奖直播", "x"]
+    assert [r["name"] for r in compact["interests"]] == [
+        "天文科普",
+        *(f"记录片{i}" for i in range(47)),
+    ]
+    assert [r["name"] for r in views.content_interest_candidates(profile, skip_visible=True)] == [
+        "记录片47"
+    ]
+
+
+def test_compact_domains_keep_compatible_specifics_without_advertising_a_disliked_parent() -> None:
+    from openbiliclaw.soul import profile_views as views
+
+    summary: dict[str, object] = {
+        "interests": [
+            {"name": "科普", "weight": 1.0},
+            {"name": "天文科普", "category": "科普", "weight": 0.5},
+            {"name": "现场录音", "category": "音乐", "weight": 0.9},
+        ],
+        "interest_domains": [
+            {"domain": "科普", "specifics": ["天文科普"]},
+            {
+                "domain": "音乐",
+                "specifics": [
+                    {"name": "现场录音", "weight": 0.5},
+                    {"name": "琴行抽奖直播", "weight": 0.7},
+                    "#AI#",
+                    "唱片",
+                ],
+            },
+        ],
+        "disliked_topics": ["科普", "ai", "抽奖直播"],
+    }
+    before = copy.deepcopy(summary)
+    compact = views.compact_content_prompt_profile_summary(summary, preserve_interest_order=True)
+    assert compact["interest_domains"] == [
+        {"domain": "音乐", "specifics": [{"name": "现场录音", "weight": 0.5}, "唱片"]},
+    ]
+    assert compact["interests"] == [
+        {"name": "天文科普", "category": "", "weight": 0.5},
+        {"name": "现场录音", "category": "音乐", "weight": 0.9},
+    ]
+    assert summary == before
+
+
 def test_presorted_copy_interests_keep_the_same_cap_without_reordering_other_views() -> None:
     from openbiliclaw.soul.profile_views import compact_content_prompt_profile_summary
 
@@ -536,6 +600,35 @@ def test_presorted_copy_interests_keep_the_same_cap_without_reordering_other_vie
     assert for_eval["interests"] == list(reversed(ranked))[:48]
     assert for_copy["disliked_topics"] == for_eval["disliked_topics"] == ["跳过这些"]
     assert ranked[0]["name"] == "0"
+
+
+def test_compact_speculations_skip_a_new_dislike_but_keep_adjacent_probes_in_order() -> None:
+    from openbiliclaw.soul import profile_views as views
+
+    profile = OnionProfile(
+        interest=InterestLayer(
+            likes=[
+                InterestDomain(
+                    domain="科普",
+                    weight=0.9,
+                    specifics=[InterestSpecific(name="天文科普", weight=0.8)],
+                )
+            ],
+            dislikes=[InterestDomain(domain="科普", weight=0.9)],
+        )
+    )
+    probes = [
+        {"domain": "科普", "reason": "来自旧兴趣"},
+        *[{"domain": f"观星{i}", "reason": "相邻兴趣"} for i in range(12)],
+    ]
+    profile._active_speculations = probes  # type: ignore[attr-defined]
+    full = views.build_profile_summary(profile)
+    compact = views.compact_content_prompt_profile_summary(full)
+    assert compact["speculative_interests"] == probes[1:]
+    assert full["speculative_interests"] == probes
+    assert views.content_interest_candidates(profile) == [
+        {"name": "天文科普", "category": "", "weight": 0.8}
+    ]
 
 
 def test_serializers_defined_only_in_profile_views() -> None:

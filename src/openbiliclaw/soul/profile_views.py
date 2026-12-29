@@ -611,11 +611,9 @@ def _core_top_interests(
 ) -> list[dict[str, object]]:
     # Check the full effective list, even when the negative summary can only
     # display five labels. Preserve narrower interests under a broad label.
-    matcher = DislikeMatcher(dislikes)
+    exclusions = _InterestExclusions(dislikes)
     selected: list[dict[str, object]] = []
-    # Also avoid listing the very same one-letter label as both liked and
-    # disliked. Such labels are too broad for substring matching at serve time.
-    seen = {topic.strip().casefold() for topic in dislikes}
+    seen: set[str] = set()
     ranked = sorted(
         interests, key=lambda item: _coerce_profile_float(item.get("weight")), reverse=True
     )
@@ -625,7 +623,7 @@ def _core_top_interests(
             continue
         name = raw.strip()
         key = name.casefold()
-        if not key or key in seen or matcher.match(_topic_fields(name)):
+        if not key or key in seen or exclusions.blocks(name):
             continue
         seen.add(key)
         selected.append(_prompt_interest({**item, "name": name}))
@@ -737,6 +735,51 @@ def _topic_fields(term: str) -> dict[str, str]:
     return {"topic": topic}
 
 
+class _InterestExclusions:
+    """Check named positive evidence against one effective dislike snapshot."""
+
+    def __init__(self, topics: Sequence[str]) -> None:
+        self._matcher = DislikeMatcher(topics)
+        # Single letters are too broad for serving but an identical positive
+        # and negative label should not coexist in the same prompt.
+        self._names = {topic.strip().casefold() for topic in topics if topic.strip()}
+        self._matches: dict[str, bool] = {}
+
+    def blocks(self, name: object) -> bool:
+        if not self._names or not isinstance(name, str):
+            return False
+        if name not in self._matches:
+            self._matches[name] = (
+                name.strip().casefold() in self._names
+                or self._matcher.match(_topic_fields(name)) is not None
+            )
+        return self._matches[name]
+
+    def select(
+        self,
+        value: object,
+        cap: int,
+        *,
+        field: str = "name",
+        preserve_order: bool = False,
+    ) -> list[object]:
+        """Filter each level before its cap, preserving compatible subtopics."""
+        if not isinstance(value, list):
+            return []
+        ranked = value if preserve_order else sorted(value, key=_profile_weight, reverse=True)
+        selected: list[object] = []
+        for entry in ranked:
+            name = entry.get(field) if isinstance(entry, dict) else entry
+            if self.blocks(name):
+                continue
+            if isinstance(entry, dict) and self.blocks(entry.get("category")):
+                entry = {**entry, "category": ""}
+            selected.append(entry)
+            if len(selected) == cap:
+                break
+        return selected
+
+
 def prioritize_automatic_search_terms(
     profile: SoulProfile | OnionProfile, terms: Sequence[str]
 ) -> list[str]:
@@ -780,32 +823,33 @@ def content_interest_candidates(
     profile: SoulProfile | OnionProfile, *, skip_visible: bool = False
 ) -> list[ContentInterest]:
     """Return distinct positive hints, optionally skipping names in the compact block."""
-    offset = _CONTENT_PROMPT_INTEREST_CAP if skip_visible else 0
     interests: list[ContentInterest] = []
     ranked = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
-    seen = {(tag.name or "").strip().casefold() for tag in ranked[:offset]}
-    for interest in ranked[offset:]:
+    exclusions = _InterestExclusions(profile.preferences.disliked_topics)
+    seen: set[str] = set()
+    if skip_visible:
+        # A removed tag can move a tail item into the shared block. Skip
+        # actual names, including the domain-first ordering for tied weights.
+        tags = _extract_interest_tags(
+            profile, exclude_archived=topic_lifecycle_serialization_enabled()
+        )
+        for item in exclusions.select(tags, _CONTENT_PROMPT_INTEREST_CAP):
+            if isinstance(item, dict) and isinstance(name := item.get("name"), str):
+                seen.add(name.strip().casefold())
+    for interest in ranked:
         name = (interest.name or "").strip()
-        if not name or name.casefold() in seen:
+        if not name or name.casefold() in seen or exclusions.blocks(name):
             continue
         seen.add(name.casefold())
         category = (interest.category or "").strip()
         interests.append(
             {
                 "name": name,
-                "category": category,
+                "category": "" if exclusions.blocks(category) else category,
                 "weight": _coerce_profile_float(interest.weight),
             }
         )
-    # These tags are positive evidence for a specific card. Unlike broad
-    # search seeds, they can be omitted even when no other interest remains.
-    # Filter after the visible offset so the compact block stays aligned.
-    safe, _ = partition_disliked_items(
-        interests,
-        profile.preferences.disliked_topics,
-        fields=lambda item: _topic_fields(item["name"]),
-    )
-    return safe
+    return interests
 
 
 def _likes_by_weight(
@@ -899,7 +943,7 @@ def _extract_interest_domains(
 
 
 def _extract_interest_tags(
-    profile: SoulProfile, *, exclude_archived: bool = False
+    profile: SoulProfile | OnionProfile, *, exclude_archived: bool = False
 ) -> list[dict[str, object]]:
     """Extract flat interest tags with provenance metadata."""
     from openbiliclaw.soul.profile import OnionProfile
@@ -1285,10 +1329,8 @@ def _cap_weighted_profile_dicts(value: object, cap: int) -> list[object]:
     return sorted(list(value), key=_profile_weight, reverse=True)[:cap]
 
 
-def _compact_interest_domains(value: object) -> list[object]:
-    if not isinstance(value, list):
-        return []
-    domains = _cap_weighted_profile_dicts(value, _CONTENT_PROMPT_DOMAIN_CAP)
+def _compact_interest_domains(value: object, exclusions: _InterestExclusions) -> list[object]:
+    domains = exclusions.select(value, _CONTENT_PROMPT_DOMAIN_CAP, field="domain")
     compacted: list[object] = []
     for domain in domains:
         if not isinstance(domain, dict):
@@ -1296,7 +1338,7 @@ def _compact_interest_domains(value: object) -> list[object]:
             continue
         item = dict(domain)
         specifics = item.get("specifics")
-        item["specifics"] = _cap_weighted_profile_dicts(
+        item["specifics"] = exclusions.select(
             specifics,
             _CONTENT_PROMPT_SPECIFICS_PER_DOMAIN_CAP,
         )
@@ -1327,6 +1369,7 @@ def compact_content_prompt_profile_summary(
     profile_summary: dict[str, object],
     *,
     preserve_interest_order: bool = False,
+    effective_dislikes: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Return a smaller profile summary for high-volume content prompts.
 
@@ -1335,6 +1378,8 @@ def compact_content_prompt_profile_summary(
     the newest awareness/insight windows, while preserving hard negatives such
     as ``disliked_topics`` unchanged. When live copy has already ranked the
     interests for a specific card, keep that order while applying the same cap.
+    Pass effective_dislikes to check positive labels against the full list,
+    including any exclusions beyond the serialized window.
     """
 
     compacted = dict(profile_summary)
@@ -1343,14 +1388,19 @@ def compact_content_prompt_profile_summary(
             profile_summary.get(key),
             _CONTENT_PROMPT_CORE_CAP,
         )
-    interests = profile_summary.get("interests")
-    compacted["interests"] = (
-        interests[:_CONTENT_PROMPT_INTEREST_CAP]
-        if preserve_interest_order and isinstance(interests, list)
-        else _cap_weighted_profile_dicts(interests, _CONTENT_PROMPT_INTEREST_CAP)
+    topics = profile_summary.get("disliked_topics")
+    if effective_dislikes is None:
+        effective_dislikes = (
+            [term for term in topics if isinstance(term, str)] if isinstance(topics, list) else []
+        )
+    exclusions = _InterestExclusions(effective_dislikes)
+    compacted["interests"] = exclusions.select(
+        profile_summary.get("interests"),
+        _CONTENT_PROMPT_INTEREST_CAP,
+        preserve_order=preserve_interest_order,
     )
     compacted["interest_domains"] = _compact_interest_domains(
-        profile_summary.get("interest_domains"),
+        profile_summary.get("interest_domains"), exclusions
     )
     compacted["recent_awareness"] = _strip_volatile_profile_entry_fields(
         _cap_profile_sequence(
@@ -1362,9 +1412,11 @@ def compact_content_prompt_profile_summary(
     compacted["active_insights"] = _compact_active_insights(
         profile_summary.get("active_insights"),
     )
-    compacted["speculative_interests"] = _cap_profile_sequence(
+    compacted["speculative_interests"] = exclusions.select(
         profile_summary.get("speculative_interests"),
         _CONTENT_PROMPT_SPECULATION_CAP,
+        field="domain",
+        preserve_order=True,
     )
     return compacted
 
@@ -1424,7 +1476,8 @@ def build_director_profile_view(profile: SoulProfile, *, fast: bool = False) -> 
     truncated. Caller payload limits must reject oversize inputs, not erase bans.
     """
     summary = compact_content_prompt_profile_summary(
-        build_profile_summary(profile, exclude_archived_topics=True)
+        build_profile_summary(profile, exclude_archived_topics=True),
+        effective_dislikes=profile.preferences.disliked_topics,
     )
     stable = {
         key: summary[key]

@@ -181,7 +181,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 推荐兴趣排序 | 已实现 | `ranked_content_interests()` 在打开展示过滤时先排除已归档的领域与子兴趣，再按权重稳定排序，供预筛、评分和推荐读取。 |
 | 核心记忆兴趣 | 已实现 | 对话、对话学习和姿态判断共用生效偏好摘要，先按归档开关筛选再取五条兴趣。 |
 | 核心记忆避雷 | 已实现 | 手动加入且仍有效的领域和子项优先进入避雷摘要。正向兴趣先与全部避雷项比较，再去重取五条。 |
-| 逐条正向提示 | 已实现 | `content_interest_candidates` 保持原排名窗口，按现有类别和短语规则排除冲突兴趣，再交给评分及实时文案匹配。 |
+| 评分和文案的正向兴趣 | 已实现 | 按完整生效避雷表核对兴趣、分类、分层标签和探索方向，再按各自上限补齐。`content_interest_candidates` 读取实际可见的兴趣名，避免重复补充。 |
 | 搜索备用词 | 已实现 | 统一规划器、X 和小红书按有效兴趣的权重顺序保留不同的非空名称。在完整画像上检查避雷范围，将未命中词放在前面，再取数量限制。 |
 | 常规词排序 | 已实现 | 合并规划与分站自动生成使用相同的避雷匹配。保留相邻探索机会，候选不足时仍能补足名额。 |
 | 搜索兴趣顺序 | 已实现 | 支持先排除归档领域及其子兴趣再按原顺序读取。独立搜索可按已生成的查询视图判断是否有方向依据。 |
@@ -1104,15 +1104,15 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 
 统一规划器在生成缓存截断前应用同一排序。比如用户排斥“摄影盘点”时，“水下摄影”优先于同族的“水下摄影 盘点”，仍可探索这个摄影方向。
 
-`profile_views.content_interest_candidates(profile, *, skip_visible=False)` 从前 256 个有效标签中排除空名和同名项。按权重从高到低保留原始分类与权重。评分传 `skip_visible=True` 时还会跳过摘要中的前 48 个名称。每项都是有 `name`、`category` 和 `weight` 的 `ContentInterest`。
+`profile_views.content_interest_candidates(profile, *, skip_visible=False)` 从前 256 个有效标签中排除空名、同名和冲突项。评分传 `skip_visible=True` 时再跳过共享列表中实际入选的至多 48 个名称。每项都是有 `name`、`category` 和 `weight` 的 `ContentInterest`。
 
-跳过可见项、去重后，用名称核对生效的 `disliked_topics`。短类别须整词相等，有限定的短语可命中较长标签，平台井号标签同时核对去掉外部井号的名称。没有其他选择时可返回空列表。这个步骤只影响单条内容的正向提示，不改写原画像或统一搜索的候选顺序。
+核对生效的 `disliked_topics` 时，短类别须整词相等，有限定的短语可命中较长标签，井号标签也核对去掉外部井号的名称。同一单字不能同时作为正负证据。可以保留更细的兴趣，若上级分类本身命中，仅清空该项的 `category`。没有其他选择时可返回空列表。原画像和搜索候选顺序不变。
 
 `interest_matching.unit_embedding()` 把向量归一化。`prepare_interest_labels()` 按不同方向计算各标签的背景相似度。`interest_mentions()` 查找短语，`rank_related_interests()` 对一个候选优先取原文直接提及，再按相似度超出背景的幅度和少量权重选取。输入缺失时是否降级及是否缓存由调用方控制。
 
 `rank_related_interests(..., top_k, evidence, fill_to=None)` 默认在 `top_k` 内填充。实时文案传 `fill_to=3`，只有直接提及不足三项时才按语义补到三项。`top_k` 仍限制全部结果的条数。发现评分沿用默认值。
 
-`profile_views.compact_content_prompt_profile_summary(summary, *, preserve_interest_order=False)` 默认先按权重选前 48 个兴趣。实时文案已经完成逐条匹配时，传 `True` 直接取输入的前 48 个兴趣，保留每个原始权重。两种方式均复制列表，兴趣域和其他字段仍用原规则。
+`profile_views.compact_content_prompt_profile_summary(summary, *, preserve_interest_order=False, effective_dislikes=None)` 默认按摘要内的避雷表判断。评分、语义预筛、文案和 Director 传入完整列表，以核对序列化窗口外的词。模型仍收到原摘要的避雷表。正向列表先去掉冲突再取最多 48 项。实时文案传 `True` 保持输入顺序，其他调用按权重排列。领域、领域下的细分词及待探索领域也分别在截取前排除冲突。
 
 `profile_views.ranked_content_interests(profile)` 接受扁平画像或分层画像，返回按权重从高到低排列的兴趣标签。先遵循 `topic_lifecycle_serialization` 开关，再由调用方按各自需要截取。函数不改写原始画像，也不把生命周期字段带到模型输入。
 
