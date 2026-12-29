@@ -31,7 +31,10 @@ from openbiliclaw.soul.event_filters import (
     eligible_for_profile_history,
     filter_events_by_satisfaction,
 )
-from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
+from openbiliclaw.soul.event_prompt_views import (
+    normalize_cognition_input_view,
+    project_dialogue_evidence,
+)
 from openbiliclaw.soul.event_provenance import (
     CREATOR_SNAPSHOT_EVENT_TYPES,
     IMPORT_SOURCE_METADATA_KEY,
@@ -611,7 +614,7 @@ class PreferenceAnalyzer:
             if estimate_seed:
                 seed_budget.append(event)
             if eligible:
-                evidence.append(event)
+                evidence.append(project_dialogue_evidence(event))
         if dropped:
             logger.info(
                 "satisfaction_filter dropped %d/%d events before preference analysis",

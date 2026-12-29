@@ -163,6 +163,11 @@ Shorter dialogue cannot bring the full preference back into an independent
 batch. Actual batches use eligible evidence and merge with stored preferences
 locally.
 
+For preference extraction, the analyzer retains the user's statement, reply
+target, anchor and any retraction. It omits the current assistant answer and
+its exact copy at the end of a generated reply context. Quoted text within
+the user's message stays intact.
+
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A
 verdict-only rejection therefore changes the evaluation digest when the

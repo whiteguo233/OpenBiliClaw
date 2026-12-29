@@ -1819,6 +1819,96 @@ async def test_analyze_events_passes_unfiltered_when_satisfaction_flag_off() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("step", [0, 1])
+async def test_preference_evidence_separates_a_bound_answer_from_the_assistant_reply(
+    view: str, raw: bool, step: int
+) -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service, cognition_prompt_view=view)
+    message = "谢谢，我不喜欢速降滑雪。\n阿B 回复：这也是我引用的话"
+    reply = "你一定很喜欢冲浪吧？"
+    prefix = f"用户在回复卡片「冬季运动」时说：{message}"
+    meta = {
+        "user_message": message,
+        "assistant_reply": reply,
+        "context_title": "冬季运动",
+        "reply_to_turn_id": "previous",
+        "anchor_ref": "question-1",
+        "anchor_generation": 8,
+        "retracted": True,
+    }
+    event = {
+        "id": 117,
+        "type": "dialogue",
+        "metadata": json.dumps(meta) if raw else meta,
+        "context": f"{prefix}\n阿B 回复：{reply}",
+    }
+    original = json.dumps(event)
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=step)
+    assert json.dumps(event) == original
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "冲浪" not in prompt
+    assert "assistant_reply" not in prompt
+    rows = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert len(rows) == 1 and rows[0]["id"] == 117
+    assert rows[0]["context"] == prefix + "(已撤销)"
+    for key in meta.keys() - {"assistant_reply"}:
+        assert rows[0]["metadata"][key] == meta[key]
+
+
+@pytest.mark.asyncio
+async def test_preference_dialogue_keeps_unrelated_context_and_unattributed_legacy_text() -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    answer = "只保留在其他来源"
+    context = f"用户上传的引文\n阿B 回复：{answer}"
+    events = [
+        {
+            "type": "dialogue",
+            "context": context,
+            "metadata": {"user_message": "我在看木工", "assistant_reply": answer},
+        },
+        {"type": "dialogue", "metadata": {"assistant_reply": answer}},
+        {"type": "dialogue", "metadata": {"user_message": " ", "assistant_reply": answer}},
+        {"type": "feedback", "metadata": {"user_message": "内容", "assistant_reply": answer}},
+    ]
+    await analyzer.analyze_events(events=events, existing_preference={})
+    prompt = str(service.calls[0]["user_input"])
+    rows = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert rows[0]["context"] == context
+    assert "assistant_reply" not in rows[0]["metadata"]
+    assert [row["metadata"]["assistant_reply"] for row in rows[1:]] == [answer] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seeded", [False, True])
+async def test_preference_sizes_batches_after_removing_generated_answers(seeded: bool) -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    events = [
+        {
+            "event_type": "dialogue",
+            "title": "如何安排周末",
+            "metadata": {
+                "user_message": f"第{i}个想法，去观察候鸟。",
+                "assistant_reply": "为了旅行购买帐篷" * 4000,
+            },
+        }
+        for i in range(3)
+    ]
+    prior = {"favorite_up_users": ["既有作者"]} if seeded else {}
+    assert analyzer.planned_batch_count(events, event_chunk_size=10) == 1
+    await analyzer.analyze_events(events=events, existing_preference=prior)
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert prompt.count("去观察候鸟") == 3
+    assert "帐篷" not in prompt and "既有作者" not in prompt
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("count", [4, 7])
 @pytest.mark.parametrize("boundary", ["count", "chars", "fits"])
 @pytest.mark.parametrize("view", ["legacy", "compact-v1"])
