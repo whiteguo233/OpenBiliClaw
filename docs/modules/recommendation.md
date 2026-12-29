@@ -78,7 +78,7 @@ HTTPS URL。
 | 推荐全流程用量 | 已实现 | `python -m scripts.benchmark_token_inputs --recommendation-workload` 从排队到换批，同时核对两页张数、避雷、重复、文案归属和模型文本量。[四组对照](../testing/2026-12-29-recommendation-value.md) |
 | 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
 | 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
-| 搜索顺序共用避雷规则 | 已实现 | 分站自动搜索把查询词当作一个主题交给同一个分类与短语匹配器。结果仅用于顺序，最终推荐仍检查有效画像。 |
+| 搜索顺序共用避雷规则 | 已实现 | 兴趣名和分站自动搜索词走单主题检查，识别井号别名、整词与限定短语。搜索检查只改变顺序，最终推荐仍按整张卡片核对。 |
 | 推荐向量复用 | 已实现 | 预热、实时兴趣排序和多样性共用发现预筛的文本。重复标题可命中旧向量，缺失时只计算单份标题。单一兴趣无需请求向量，短简介可以用正文补充主题。 |
 | 文案画像 | 已实现 | 单卡和批量生成保留原有画像层顺序、真实日期、来源与权重，跳过未填写的可选字段。 |
 | 实时推荐合并请求 | 已实现 | 默认预计算模式不变。实时多卡每批最多 30 条，复用画像前缀，逐条保留兴趣排序与完整简介，缺项不触发前台逐卡重发。免费组件明确拒绝时跳过本轮剩余请求。 |
@@ -410,6 +410,7 @@ zhihu_only = await engine.reshuffle_recommendations(
 - `drain_pending_expression_copy()` 签名不变。给定写作预算时，按日期筛选后的实际待写项占用名额。取消限制即可重新选出此前跳过的卡片。
 - `drain_pending_expression_copy()` 在写作锁内同步独立引擎的画像快照，后台优先使用实时偏好。`recommendation_row_matches_exact()` 接受已规范化的词集合，可在遍历时复用。
 - `DislikeMatcher(disliked_topics).match(row)` 以本次遍历的偏好快照判断一条内容，返回 `exact`、`phrase` 或 `None`。精确主题优先于短语。整批分组与逐条读取共用判定。
+- `DislikeMatcher.match_topic(label)` 针对一条纯文本主题，核对原词及开头带井号时的别名。限定短语按原词判断，`C#` 末尾的符号保留。省去空卡片字段的规范化。
 - 首页和只读预览的分段扫描共用 `DislikeMatcher`。同系列上限按整页累计，继续读取不会另开名额。合适的历史足够时不再触发额外的取画像与推荐流程。
 - `select_pending_notification(database, *, disliked_topics, min_confidence=0.82)` 以当前偏好请求一条可用通知。旧适配器只返回一条时对原行做检查，命中即返回空。输出仅包含推荐 ID、内容 ID、标题和推荐理由。
 - `count_pending_expression_copy_demand()` 和 `drain_pending_expression_copy()` 分别读取最新的 `PoolCopySnapshot`。持锁补写时根据同一份库存计算差额并选出候选。无补写目标时保留原有按批领取方式，旧适配器仍可沿用独立计数和读取。

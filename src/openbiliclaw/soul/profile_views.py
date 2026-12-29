@@ -42,7 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
-from openbiliclaw.recommendation.exclusion import DislikeMatcher, partition_disliked_items
+from openbiliclaw.recommendation.exclusion import DislikeMatcher
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -726,15 +726,6 @@ def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[Intere
     )
 
 
-def _topic_fields(term: str) -> dict[str, str]:
-    """Match whole topics, including platform hashtags, with the serving rules."""
-    # A trailing sharp can be part of an ordinary name such as C#.
-    topic = term.strip()
-    if topic.startswith(("#", "＃")):
-        return {"topic": topic, "topic_key": topic.strip("#＃")}
-    return {"topic": topic}
-
-
 class _InterestExclusions:
     """Check named positive evidence against one effective dislike snapshot."""
 
@@ -751,7 +742,7 @@ class _InterestExclusions:
         if name not in self._matches:
             self._matches[name] = (
                 name.strip().casefold() in self._names
-                or self._matcher.match(_topic_fields(name)) is not None
+                or self._matcher.match_topic(name) is not None
             )
         return self._matches[name]
 
@@ -790,15 +781,17 @@ def prioritize_automatic_search_terms(
     # A query is a complete topic. The serving matcher keeps broad labels
     # exact and also checks qualified phrases inside a more specific query.
     # The prompt view can omit exclusions, so use the full effective profile.
-    preferred, _ = partition_disliked_items(
-        terms, profile.preferences.disliked_topics, fields=_topic_fields
-    )
-    if not preferred or len(preferred) == len(terms):
-        return list(terms)
+    matcher = DislikeMatcher(profile.preferences.disliked_topics)
+    preferred: list[str] = []
+    deferred: list[str] = []
+    for term in terms:
+        if matcher.match_topic(term) is None:
+            preferred.append(term)
+        else:
+            deferred.append(term)
     # Matching queries can still supply adjacent content. Keep all terms,
     # preserving the original order inside each group.
-    leading = set(preferred)
-    return [*preferred, *(term for term in terms if term not in leading)]
+    return preferred + deferred
 
 
 def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
@@ -1186,12 +1179,6 @@ def _is_manual_dislike(profile: SoulProfile, topic: str) -> bool:
     return topic.strip().lower() in getattr(profile, "_manual_dislikes", ())
 
 
-def _manual_dislikes_first(profile: SoulProfile) -> list[str]:
-    return _prioritize_manual_dislikes(
-        profile.preferences.disliked_topics, getattr(profile, "_manual_dislikes", frozenset())
-    )
-
-
 def _prioritize_manual_dislikes(topics: list[str], manual_keys: frozenset[str]) -> list[str]:
     manual: list[str] = []
     seen_manual: set[str] = set()
@@ -1236,6 +1223,9 @@ def build_profile_summary(
         profile,
         exclude_archived=exclude_archived_topics,
     )
+    # OnionProfile synthesizes a new flat preference layer on every read.
+    # Reuse it for this request only so later edits always take effect.
+    preference = profile.preferences
     summary: dict[str, object] = {
         "core_traits": profile.core_traits[:30],
         "cognitive_style": profile.cognitive_style[:30],
@@ -1252,23 +1242,25 @@ def build_profile_summary(
         # only invited the model to back-derive interests from creator names.
         # The user's UP list still lives in /api/profile-summary (their own
         # view) and seeds related_chain directly — just not here.
-        "disliked_topics": _manual_dislikes_first(profile)[:_DISLIKED_TOPICS_CAP],
+        "disliked_topics": _prioritize_manual_dislikes(
+            preference.disliked_topics, getattr(profile, "_manual_dislikes", frozenset())
+        )[:_DISLIKED_TOPICS_CAP],
         "deep_needs": profile.deep_needs[:30],
         "style": {
-            "preferred_duration": profile.preferences.style.preferred_duration,
-            "preferred_pace": profile.preferences.style.preferred_pace,
-            "quality_sensitivity": profile.preferences.style.quality_sensitivity,
-            "humor_preference": profile.preferences.style.humor_preference,
-            "depth_preference": profile.preferences.style.depth_preference,
+            "preferred_duration": preference.style.preferred_duration,
+            "preferred_pace": preference.style.preferred_pace,
+            "quality_sensitivity": preference.style.quality_sensitivity,
+            "humor_preference": preference.style.humor_preference,
+            "depth_preference": preference.style.depth_preference,
         },
         "context": {
-            "weekday_patterns": profile.preferences.context.weekday_patterns,
-            "weekend_patterns": profile.preferences.context.weekend_patterns,
-            "time_of_day_patterns": profile.preferences.context.time_of_day_patterns,
-            "session_type": profile.preferences.context.session_type,
+            "weekday_patterns": preference.context.weekday_patterns,
+            "weekend_patterns": preference.context.weekend_patterns,
+            "time_of_day_patterns": preference.context.time_of_day_patterns,
+            "session_type": preference.context.session_type,
         },
-        "exploration_openness": profile.preferences.exploration_openness,
-        "source_platform_mix": dict(profile.preferences.source_platform_mix),
+        "exploration_openness": preference.exploration_openness,
+        "source_platform_mix": dict(preference.source_platform_mix),
         "recent_awareness": _summarize_recent_awareness(profile),
         "active_insights": _summarize_active_insights(profile),
     }

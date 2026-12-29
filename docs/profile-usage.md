@@ -77,6 +77,10 @@ manual queries stay intact.
 The check rejects replacements that match disliked phrases and requires no
 additional profile, model or embedding lookup.
 
+`build_profile_summary` flattens the onion profile once per call. It keeps no
+cross-request preference cache. Interest labels and automatic queries share
+`DislikeMatcher.match_topic`, including the exact alias for a hashtag.
+
 `prioritize_automatic_search_terms(profile, terms)` checks the full effective
 exclusions locally before standalone searches and fallback lists are capped.
 A category matches a whole topic. A qualified phrase can match a longer

@@ -163,6 +163,25 @@ class DislikeMatcher:
             return "phrase"
         return None
 
+    def match_topic(self, label: str) -> Literal["exact", "phrase"] | None:
+        """Check one interest or query without constructing an empty card."""
+        if not self._terms:
+            return None
+        topic = label.strip()
+        normalized = normalize_dislike_match_text(topic)
+        if normalized in self._terms:
+            return "exact"
+        # A leading hash marks an alias for the exact topic key. A trailing
+        # sharp alone can be part of the topic itself (C#).
+        if topic.startswith(("#", "＃")) and (
+            normalize_dislike_match_text(topic.strip("#＃")) in self._terms
+        ):
+            return "exact"
+        for term in self._phrases:
+            if term in normalized:
+                return "phrase"
+        return None
+
 
 def partition_disliked_items(
     items: Sequence[_Item],

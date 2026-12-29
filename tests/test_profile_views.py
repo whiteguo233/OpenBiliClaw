@@ -524,6 +524,29 @@ def _module_defines(path: Path, names: set[str]) -> set[str]:
     return found
 
 
+def test_profile_summary_flattens_once_and_reads_edits_on_the_next_call() -> None:
+    from openbiliclaw.soul.profile_views import build_profile_summary
+
+    class _CountedOnion(OnionProfile):
+        reads = 0
+
+        @property
+        def preferences(self) -> PreferenceLayer:
+            self.reads += 1
+            return super().preferences
+
+    profile = _CountedOnion()
+    first = build_profile_summary(profile)
+    assert profile.reads == 1
+    profile.interest.dislikes.append(InterestDomain(domain="抽奖直播", weight=1))
+    profile.surface.exploration_openness = 0.75
+    second = build_profile_summary(profile)
+    assert profile.reads == 2
+    assert first["disliked_topics"] == []
+    assert second["disliked_topics"] == ["抽奖直播"]
+    assert second["exploration_openness"] == 0.75
+
+
 def test_compact_content_backfills_after_current_dislikes_without_changing_search() -> None:
     from openbiliclaw.soul import profile_views as views
 

@@ -27,6 +27,33 @@ def test_dislike_matcher_keeps_one_policy_while_streaming_individual_rows() -> N
     assert DislikeMatcher(topics).match({"topic": "科普"}) is None
 
 
+def test_interest_name_matches_like_a_structured_topic_including_hashtags() -> None:
+    matcher = DislikeMatcher(["科普", "抽奖直播", "AI", "C#", "独有\x00标签", "#短词"])
+    for label, expected in (
+        ("科 普", "exact"),
+        ("天文科普", None),
+        (" # A I # ", "exact"),
+        ("＃ai＃", "exact"),
+        ("C#", "exact"),
+        ("C", None),
+        ("短词", None),
+        ("#短词", "exact"),
+        ("# #短词# #", None),
+        ("# #短词 #", "exact"),
+        ("抽奖 直播预告", "phrase"),
+        ("#抽奖直播#", "exact"),
+        ("我的独有\x00标签", "phrase"),
+        ("", None),
+    ):
+        assert matcher.match_topic(label) == expected
+        topic = label.strip()
+        fields = {"topic": topic}
+        if topic.startswith(("#", "＃")):
+            fields["topic_key"] = topic.strip("#＃")
+        assert matcher.match(fields) == expected
+    assert DislikeMatcher([]).match_topic("AI") is None
+
+
 def test_filters_exact_structured_topic_and_keeps_unrelated_rows() -> None:
     rows = [
         {"id": 1, "title": "办公室拉伸", "topic_group": "运动康复"},
