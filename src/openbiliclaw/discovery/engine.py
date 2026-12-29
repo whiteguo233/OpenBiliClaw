@@ -4386,9 +4386,9 @@ class ContentDiscoveryEngine:
         for indices, depth in attempts:
             if stop_requests is not None and stop_requests.is_set():
                 break
-            if recheck_seen and depth:
-                # A retry may sit behind a slow or split request. Preserve
-                # original positions without claiming a zero model score.
+            if recheck_seen:
+                # Even the first worker may wait behind an async prefilter.
+                # Preserve positions without claiming a zero model score.
                 seen = self._recent_viewed_content_keys([batch[i] for i in indices])
                 if seen:
                     viewed.update(

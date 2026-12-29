@@ -122,6 +122,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `JevContentEvaluator.evaluate()` | 按输入对齐返回有效结果、`InputBudgetFailure`、`InvalidEvaluationEvidence` 或暂态 `None`；两类 typed 失败不伪造评分、不调用 LLM |
 | `ContentDiscoveryEngine.evaluation_context_fingerprint(profile)` | 对完整有效画像目录、负例、精确模型/容量/打包策略及 scorer 做 SHA-256，不含凭据或时钟 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
+| `ContentDiscoveryEngine.evaluate_content_batch()` 排队 | 每批进入模型评估前单独更新已看判断。跳过的项不写评分缓存，已发出的请求仍由入库检查兜底。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 补评 | 重试时的已看项保留原位置，理由为 `recently_viewed`，不当作模型零分、响应缺失或可复用评分。主动重评已入库内容仍可覆盖已看项。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
 | `evaluate_content_batch()`、`cache_admission_block_reason()` 和 `cache_evaluated_results_detailed()` | 三处按同一内容键检查已看。B 站兼容裸编号，带冒号的完整键不会被当成另一个平台的裸编号。 |
@@ -1003,6 +1004,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 只查当前候选的已看状态 | ✅ | 评分和写入前只向 SQLite 请求当前候选的去重内容键。兼容读取全量或近期已看集合的旧存储适配器。 |
 | 已评待入库按需查已看 | ✅ | 队列取到待处理内容后才批量查已看状态。空队列不读历史。只提供裸编号的旧接口仍走兼容读取。 |
 | 评分重试跳过新近已看 | ✅ | 缺项补评和拆批前按原位置过滤这期间看过的候选。没有剩余项时省去该次模型请求。 |
+| 评分排队期间的已看变化 | ✅ | 首批等待异步预筛、后续批次等待并发槽位时都可能发生新浏览。真正准备请求时再次按键检查，只发送仍需评分的内容。 |
 | 保留同分候选的不同话题和作者 | ✅ | 系列限额后，风格名额只在边界同分时调整。统计达到该分数的整批保留项，保护每个已有话题和不同作者总数。无话题的候选不能替掉有话题的卡。 |
 | 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
 | 免费日期字段有界纠错 | ✅ | 时间契约无效或遗漏原文明示的完整截止时刻时，以本次局部ID单独重评一次；不改相关性分数，仍验证逐字证据/时区/日期/分类与范围；失败保留未验证状态 |

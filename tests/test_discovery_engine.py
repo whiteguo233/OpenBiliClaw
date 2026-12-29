@@ -2144,6 +2144,30 @@ async def test_embedding_prefilter_required_set_matches_weight_ranked_top_256() 
 
 
 @pytest.mark.asyncio
+async def test_view_during_embedding_skips_the_first_model_request() -> None:
+    database = _RecentViewedDatabase(set())
+    card = DiscoveredContent(bvid="BVwait", title="厨房技巧", source_strategy="trending")
+
+    class DuringEmbedding(_CountingEmbeddingService):
+        async def embed(self, text: str) -> list[float]:
+            database.viewed_content_keys.add(card.item_key)
+            return await super().embed(text)
+
+    embedding = DuringEmbedding(_prefilter_vectors(low_texts=[card.title]))
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        embedding_service=embedding,
+        database=database,
+        eval_prefilter_mode="shadow",
+    )
+    assert await engine.evaluate_content_batch([card], _build_profile()) == [0.0]
+    assert embedding.calls
+    assert not llm.user_inputs
+    assert card.relevance_reason == "recently_viewed"
+
+
+@pytest.mark.asyncio
 async def test_evaluate_content_batch_prefilter_shadow_logs_but_sends_all(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -4694,6 +4718,46 @@ async def test_batch_retry_omits_candidates_viewed_while_waiting_for_scores(
     assert cards[0].relevance_reason == "已答"
     if not all_seen:
         assert cards[2].relevance_reason == "同号课程"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_second", [True, False])
+async def test_waiting_batch_rechecks_seen_keys_and_preserves_original_positions(
+    skip_second: bool,
+) -> None:
+    database = _RecentViewedDatabase(set())
+    cards = _split_retry_contents(9, prefix="WAIT")
+    seen = {3, 4, 5} if skip_second else {3, 5}
+
+    class Delayed(_DynamicBatchLLMService):
+        async def complete_structured_task(
+            self, *, inject_core_memory: bool, **kwargs: Any
+        ) -> object:
+            assert not inject_core_memory
+            response = await super().complete_structured_task(**kwargs)
+            if len(self.user_inputs) == 1:
+                database.viewed_content_keys.update(cards[i].item_key for i in seen)
+            return response
+
+    llm = Delayed()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        database=database,
+        eval_prefilter_mode="off",
+        eval_batch_concurrency=1,
+    )
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=3)
+    assert [len(_batch_prompt_items(prompt)) for prompt in llm.user_inputs] == (
+        [3, 3] if skip_second else [3, 1, 3]
+    )
+    assert scores == [0.0 if i in seen else 0.8 for i in range(9)]
+    assert all(cards[i].relevance_reason != "evaluation_response_missing" for i in seen)
+
+    database.viewed_content_keys.clear()
+    assert await engine.evaluate_content_batch(cards, _build_profile(), batch_size=3) == [0.8] * 9
+    assert [row["title"] for row in _batch_prompt_items(llm.user_inputs[-1])] == [
+        cards[i].title for i in sorted(seen)
+    ]
 
 
 @pytest.mark.asyncio
