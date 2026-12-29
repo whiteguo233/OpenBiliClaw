@@ -2788,7 +2788,7 @@ def create_app(
     recommendation_snapshot_state: _FeedState | None = None
     recommendation_snapshot_cached_at = 0.0
     recommendation_snapshot_expires_at = 0.0
-    recommendation_snapshot_dislike_digest = ""
+    recommendation_snapshot_policy: tuple[str, object] | None = None
     recommendation_snapshot_lock = asyncio.Lock()
     runtime_status_cache: RuntimeStatusResponse | None = None
     runtime_status_cached_at = 0.0
@@ -2803,12 +2803,12 @@ def create_app(
     def _invalidate_recommendation_snapshot() -> None:
         nonlocal recommendation_snapshot_cache, recommendation_snapshot_cached_at
         nonlocal recommendation_snapshot_expires_at
-        nonlocal recommendation_snapshot_dislike_digest, recommendation_snapshot_state
+        nonlocal recommendation_snapshot_policy, recommendation_snapshot_state
         recommendation_snapshot_cache = None
         recommendation_snapshot_state = None
         recommendation_snapshot_cached_at = 0.0
         recommendation_snapshot_expires_at = 0.0
-        recommendation_snapshot_dislike_digest = ""
+        recommendation_snapshot_policy = None
 
     def _effective_recommendation_dislikes() -> tuple[list[str], str]:
         """Read the latest output-policy snapshot without waiting for rebuild."""
@@ -10720,7 +10720,14 @@ def create_app(
             return []
         return cast("list[dict[str, Any]]", read(ids))
 
-    def _cached_recommendations(digest: str) -> RecommendationListResponse | None:
+    def _feed_policy() -> tuple[list[str], tuple[str, object]]:
+        """A rolling strict window can change without a settings write."""
+        topics, digest = _effective_recommendation_dislikes()
+        get_window = getattr(ctx.database, "get_recommendation_publication_window", None)
+        window = get_window() if callable(get_window) else None
+        return topics, (digest, window)
+
+    def _cached_recommendations(policy: tuple[str, object]) -> RecommendationListResponse | None:
         page = recommendation_snapshot_cache
         state = recommendation_snapshot_state
         now = time.monotonic()
@@ -10728,7 +10735,7 @@ def create_app(
             page is not None
             and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
             and now < recommendation_snapshot_expires_at
-            and recommendation_snapshot_dislike_digest == digest
+            and recommendation_snapshot_policy == policy
             and state is not None
             and state.newest_id is not None
             and _feed_version(state.pending_ids) == state.newest_id
@@ -10902,10 +10909,10 @@ def create_app(
             snapshot = await restore_screen(ctx, stream_ref)
         else:
             # Populating the ordinary cache here would suppress the next interactive top-up.
-            topics, digest = _effective_recommendation_dislikes()
+            topics, policy = _feed_policy()
             snapshot, _, _ = await _load_recommendations(topics, allow_top_up=False)
-            latest, current = _effective_recommendation_dislikes()
-            if current != digest:
+            latest, current = _feed_policy()
+            if current != policy:
                 snapshot, _, _ = await _load_recommendations(latest, allow_top_up=False)
         platform = source_platform.strip().lower()
         items = [
@@ -10927,28 +10934,28 @@ def create_app(
         """
         nonlocal recommendation_snapshot_cache, recommendation_snapshot_cached_at
         nonlocal recommendation_snapshot_expires_at
-        nonlocal recommendation_snapshot_dislike_digest, recommendation_snapshot_state
+        nonlocal recommendation_snapshot_policy, recommendation_snapshot_state
 
         if ctx.director_runtime is not None and ctx.director_runtime.enabled:
             from openbiliclaw.api.director import restore_screen
 
             return await restore_screen(ctx, stream_ref)
 
-        _, dislike_digest = _effective_recommendation_dislikes()
-        cached = _cached_recommendations(dislike_digest)
+        _, policy = _feed_policy()
+        cached = _cached_recommendations(policy)
         if cached is not None:
             return cached
 
         async with recommendation_snapshot_lock:
-            disliked_topics, dislike_digest = _effective_recommendation_dislikes()
-            cached = _cached_recommendations(dislike_digest)
+            disliked_topics, policy = _feed_policy()
+            cached = _cached_recommendations(policy)
             if cached is not None:
                 return cached
             snapshot, snapshot_expires_at, state = await _load_recommendations(disliked_topics)
-            latest_topics, latest_digest = _effective_recommendation_dislikes()
-            if latest_digest != dislike_digest:
+            latest_topics, latest_policy = _feed_policy()
+            if latest_policy != policy:
                 snapshot, snapshot_expires_at, state = await _load_recommendations(latest_topics)
-                dislike_digest = latest_digest
+                policy = latest_policy
             if _feed_version(state.pending_ids) != state.newest_id:
                 # A concurrent feedback/serve committed during a top-up. Read
                 # once without consuming another batch or generating more copy.
@@ -10959,7 +10966,7 @@ def create_app(
             recommendation_snapshot_state = state
             recommendation_snapshot_cached_at = time.monotonic()
             recommendation_snapshot_expires_at = snapshot_expires_at
-            recommendation_snapshot_dislike_digest = dislike_digest
+            recommendation_snapshot_policy = policy
             return snapshot
 
     def _content_history_item(row: dict[str, Any]) -> ContentHistoryItemOut:

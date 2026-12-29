@@ -121,7 +121,10 @@ from openbiliclaw.sources.platforms import (
 
 if TYPE_CHECKING:
     from openbiliclaw.recommendation.exclusion import PoolServeBackfill
-    from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
+    from openbiliclaw.recommendation.publication_preference import (
+        PublicationDatePreference,
+        PublicationDateWindow,
+    )
     from openbiliclaw.saved_sync.extension_broker import ExtensionNativeSaveJob
 
 logger = logging.getLogger(__name__)
@@ -2328,6 +2331,20 @@ class Database:
         """Set the current Bilibili publication policy used by pool reads."""
         self._publication_date_preference = preference
 
+    def get_recommendation_publication_window(self) -> PublicationDateWindow | None:
+        """Return the current strict window for validating cached pending cards."""
+        preference = self._publication_date_preference
+        if preference is None:
+            return None
+        from openbiliclaw.recommendation.publication_preference import (
+            PublicationDatePreference,
+            resolve_publication_window,
+        )
+
+        if not isinstance(preference, PublicationDatePreference) or preference.weight < 1.0:
+            return None
+        return resolve_publication_window(preference, now=datetime.now(UTC))
+
     def set_source_publication_date_preferences(
         self,
         preferences: dict[str, Any] | None,
@@ -2472,9 +2489,14 @@ class Database:
             )
 
             decision = evaluate_publication_preference(
-                # Older pool rows may have an empty platform column; derive
-                # their canonical family from the persisted source strategy.
-                source_platform=(row.get("source_platform") or _pool_row_source_family(row)),
+                # Pending cards expose the strategy under a private alias.
+                # Legacy rows can have an empty platform in both projections.
+                source_platform=(
+                    row.get("source_platform")
+                    or _pool_row_source_family(
+                        row, strategy_key="source" if "source" in row else "source_strategy"
+                    )
+                ),
                 published_at=row.get("published_at", ""),
                 preference=cast("PublicationDatePreference", preference),
                 now=now,
@@ -13427,8 +13449,8 @@ class Database:
             if exclude_processed
             else "r.created_at DESC, r.id DESC"
         )
-        # Apply the actionable limit after checking expiry. An SQL LIMIT
-        # could leave holes when a new row expires ahead of an eligible one.
+        # A fixed SQL LIMIT could leave holes after a publication window
+        # change or when a new row expires ahead of an eligible one.
         limit_clause = "" if exclude_processed else "LIMIT ?"
         query_params: tuple[Any, ...] = (
             (*admission_params,) if exclude_processed else (*admission_params, limit)
@@ -13512,7 +13534,7 @@ class Database:
             eligible = []
             for stored in cursor:
                 row = dict(stored)
-                if self._temporal_eligibility_for_row(row, now=temporal_now):
+                if self._pool_time_is_eligible(row, now=temporal_now):
                     eligible.append(row)
                     if len(eligible) == limit:
                         break
