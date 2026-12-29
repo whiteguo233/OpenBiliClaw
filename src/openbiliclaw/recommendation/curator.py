@@ -37,10 +37,11 @@ from openbiliclaw.sources.platforms import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Any
 
     from openbiliclaw.discovery.engine import DiscoveredContent
-    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
     from openbiliclaw.soul.profile import SoulProfile
     from openbiliclaw.storage.database import Database
 
@@ -461,6 +462,94 @@ def prioritize_ranked_alternatives(
         if all(new <= old for new, old in zip(repeats(trial), repeats(order), strict=True)):
             order = trial
     return [selected[i] for i in order]
+
+
+def _spacing_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
+    """Protect both topic levels, series and platform-local creator identity."""
+    keys: set[tuple[str, object]] = {
+        ("topic", label)
+        for field in ("topic_key", "topic_group")
+        if (label := normalize_amplification_key(str(row.get(field) or "")))
+    }
+    if series := normalize_amplification_key(str(row.get("franchise_key") or "")):
+        keys.add(("series", series))
+    if author := _author_key(
+        row.get("source_platform"), row.get("up_mid"), row.get("author_name"), row.get("up_name")
+    ):
+        keys.add(("author", author))
+    return keys
+
+
+def space_tied_styles(
+    selected: list[DiscoveredContent],
+    *,
+    score: Callable[[DiscoveredContent], float],
+    broad_topic: Callable[[DiscoveredContent], str],
+    feedback: list[dict[str, object]],
+    embeddings: dict[str, PreparedEmbedding],
+    similarities: dict[tuple[str, str], float],
+) -> list[DiscoveredContent]:
+    """Break style runs within the front three or next two, only on exact ties."""
+    from openbiliclaw.discovery.style_keys import normalize_style_key
+
+    def no_closer(left: DiscoveredContent, old: DiscoveredContent, new: DiscoveredContent) -> bool:
+        topic = broad_topic(left)
+        if topic and topic == broad_topic(new):
+            return False
+        if not embeddings:
+            return True
+        anchor = embeddings.get(left.scoring_key)
+        if anchor is None or not anchor.usable:
+            return False
+
+        def similarity(item: DiscoveredContent) -> float:
+            other = embeddings.get(item.scoring_key)
+            if not other or not other.usable or len(other.coordinates) != len(anchor.coordinates):
+                return math.nan
+            pair = (left.scoring_key, item.scoring_key)
+            if pair[::-1] in similarities:
+                return similarities[pair[::-1]]
+            if pair not in similarities:
+                similarities[pair] = anchor.similarity(other)
+            return similarities[pair]
+
+        return similarity(new) <= similarity(old)
+
+    result = selected.copy()
+    for i in (1, 3):
+        if i + 1 >= len(result):
+            break
+        a, b = result[i : i + 2]
+        if (
+            a.candidate_tier != b.candidate_tier
+            or a.source_platform != b.source_platform
+            or a.source_strategy == "explore"
+            or a.relevance_score != b.relevance_score
+            or score(a) != score(b)
+        ):
+            continue
+        first, second = normalize_style_key(a.style_key), normalize_style_key(b.style_key)
+        if not first or not second or first == second:
+            continue
+        left = result[i - 1]
+        right = result[i + 2] if i + 2 < len(result) else None
+        before = normalize_style_key(left.style_key)
+        after = normalize_style_key(right.style_key) if right else ""
+        if before == second or after == first or (before != first and after != second):
+            continue
+        # The middle edge is unchanged. Neither new outer edge may
+        # introduce a related neighbor or increase semantic similarity.
+        a_keys, b_keys = _spacing_keys(vars(a)), _spacing_keys(vars(b))
+        if (
+            b_keys & _spacing_keys(vars(left))
+            or (right and a_keys & _spacing_keys(vars(right)))
+            or any(_spacing_keys(row) & (a_keys | b_keys) for row in feedback)
+            or not no_closer(left, a, b)
+            or (right and not no_closer(right, b, a))
+        ):
+            continue
+        result[i], result[i + 1] = b, a
+    return result
 
 
 def prioritize_batch_alternatives(

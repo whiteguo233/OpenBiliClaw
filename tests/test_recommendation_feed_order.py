@@ -14,10 +14,12 @@ from fastapi.testclient import TestClient
 from openbiliclaw.api.app import create_app
 from openbiliclaw.config import Config
 from openbiliclaw.discovery.engine import DiscoveredContent
+from openbiliclaw.llm.embedding import PreparedEmbedding
 from openbiliclaw.recommendation.curator import (
     PoolCurator,
     prioritize_batch_alternatives,
     prioritize_ranked_alternatives,
+    space_tied_styles,
 )
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import SoulProfile
@@ -46,6 +48,118 @@ def _stock(db: Database, prefix: str) -> None:
             relevance_score=0.96 - 0.04 * i,
             source="search",
         )
+
+
+@pytest.mark.parametrize(
+    ("third_score", "related", "expect_swap"),
+    [(0.92, False, True), (0.919, False, False), (0.92, True, False)],
+)
+async def test_serve_spaces_tied_styles_without_moving_a_weaker_or_related_card_forward(
+    tmp_path: Path, third_score: float, related: bool, expect_swap: bool
+) -> None:
+    with closing(Database(tmp_path / "tied.db")) as db:
+        db.initialize()
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        styles = ["deep_focus", "deep_focus", "hands_on", "daily_wander", "story_immersion"]
+        for i, score in enumerate([0.97, 0.92, third_score, 0.87, 0.86]):
+            db.cache_content(
+                f"BVtie{i}",
+                title=f"作品{i}",
+                up_mid=1 if related and i == 2 else i + 1,
+                topic_key=f"具体题目{i}",
+                topic_group=f"分类{i}",
+                style_key=styles[i],
+                relevance_score=score,
+                source="search",
+                pool_expression=f"作品{i}的看点",
+                pool_topic_label=f"分类{i}",
+            )
+        # Stabilize the candidate order on both sides of a timestamp rollover.
+        db._execute_write("UPDATE content_cache SET discovered_at = '2026-01-01 00:00:00'")
+        result = await engine.serve(SoulProfile(), limit=5)
+        expected = [0, 2, 1, 3, 4] if expect_swap else list(range(5))
+        ids = [f"BVtie{i}" for i in expected]
+        assert [rec.content.bvid for rec in result] == ids
+        assert [
+            row["bvid"] for row in db.get_recommendations(limit=5, exclude_processed=True)
+        ] == ids
+
+
+@pytest.mark.parametrize(
+    "guard",
+    [
+        "none",
+        "legacy",
+        "series",
+        "vote",
+        "author",
+        "platform",
+        "score",
+        "explore",
+        "tier",
+        "missing",
+        "closer",
+        "mismatched",
+        "unknown",
+        "next",
+    ],
+)
+def test_tied_style_spacing_protects_existing_neighbors_and_feedback(guard: str) -> None:
+    cards = [
+        DiscoveredContent(
+            bvid=f"BVspacing{i}",
+            source_platform="bilibili",
+            up_mid=i + 1,
+            relevance_score=0.91,
+            topic_group=f"领域{i}",
+            source_strategy="search",
+            style_key=style,
+        )
+        for i, style in enumerate(("story_immersion", "story_immersion", "hands_on", "deep_focus"))
+    ]
+    first, second, third, last = cards
+    feedback: list[dict[str, object]] = []
+    if guard == "legacy":
+        first.topic_group = third.topic_group = ""
+        first.topic_key, third.topic_key = "古代建筑斗拱", "古代建筑屋顶"
+    elif guard == "series":
+        second.franchise_key = last.franchise_key = "同一系列"
+    elif guard == "vote":
+        feedback = [{"feedback_type": "like", "topic_key": second.topic_group}]
+    elif guard == "author":
+        feedback = [{"feedback_type": "dislike", "up_mid": third.up_mid}]
+    elif guard == "platform":
+        third.source_platform = "youtube"
+    elif guard == "explore":
+        second.source_strategy = "explore"
+    elif guard == "tier":
+        second.candidate_tier = "backfill"
+    elif guard == "unknown":
+        third.style_key = "unknown"
+    elif guard == "next":
+        last.style_key = second.style_key
+
+    vectors = {
+        item.scoring_key: PreparedEmbedding(v)
+        for item, v in zip(cards, ([1, 0], [1, 0], [0, 1], [0, 1]), strict=True)
+    }
+    if guard == "missing":
+        del vectors[third.scoring_key]
+    elif guard == "closer":
+        vectors[first.scoring_key] = vectors[third.scoring_key]
+    elif guard == "mismatched":
+        vectors[last.scoring_key] = PreparedEmbedding([0.0, 0.0, 1.0])
+
+    ordered = space_tied_styles(
+        cards,
+        score=lambda item: 0.29 if item is second and guard == "score" else 0.28,
+        broad_topic=RecommendationEngine._broad_topic_token,
+        feedback=feedback,
+        embeddings=vectors,
+        similarities={},
+    )
+    assert ordered == ([first, third, second, last] if guard == "none" else cards)
+    assert cards == [first, second, third, last]
 
 
 @pytest.mark.parametrize(

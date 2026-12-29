@@ -642,7 +642,7 @@ degraded registry → provider-free ping(degraded) → static /web | /setup | /m
                   └─ skip hydration; recommendation / discovery / profile APIs stay 503
 
 reshuffle HTTP → temporal review-hold / expiry retirement → PoolServeSnapshot → isolated serve DB worker/read transaction
-               → greedy / incremental MMR → feedback check → optional near-tie platform swaps and spacing
+               → greedy / incremental MMR → feedback check → style tie-break → optional near-tie platform swaps and spacing
                  (prepared embeddings and similarities stay within the batch)
                → final temporal recheck + short atomic recommendation+shown write
                → current-card exclusions + durable seen_items are mandatory guards

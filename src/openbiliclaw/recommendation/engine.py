@@ -4959,16 +4959,17 @@ class RecommendationEngine:
         effective_bonus_scale = (
             float(bonus_scale) if bonus_scale is not None else (0.30 if score_override else 1.0)
         )
-        if score_override:
-            ranked = sorted(
-                candidates,
-                key=lambda item: (
-                    -(
-                        score_override.get(item.scoring_key, 0.0)
-                        + effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
-                    )
-                ),
+
+        def combined_score(item: DiscoveredContent) -> float:
+            base = (
+                score_override.get(item.scoring_key, 0.0)
+                if score_override
+                else item.relevance_score
             )
+            return base + effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
+
+        if score_override:
+            ranked = sorted(candidates, key=combined_score, reverse=True)
         else:
             ranked = sorted(candidates, key=lambda item: cls._ranking_key(item, bonus))
         if limit <= 1 or len(ranked) <= 1:
@@ -5004,17 +5005,11 @@ class RecommendationEngine:
             )
 
             def describe(item: DiscoveredContent) -> SpreadCandidate:
-                score = (
-                    score_override.get(item.scoring_key, 0.0)
-                    if score_override
-                    else item.relevance_score
-                )
-                score += effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
                 return SpreadCandidate(
                     item=item,
                     platform=normalize_source_platform(item.source_platform),
                     topic=cls._broad_topic_token(item),
-                    score=score,
+                    score=combined_score(item),
                     accessible=cls._accessible_style_priority(item) > 0,
                     buckets=cls._exchange_buckets(item, limit, guard),
                 )
@@ -5042,6 +5037,17 @@ class RecommendationEngine:
                 from openbiliclaw.recommendation.curator import prioritize_ranked_alternatives
 
                 items = prioritize_ranked_alternatives(items, ranked, recent_feedback)
+            if score_override and len(items) >= 3:
+                from openbiliclaw.recommendation.curator import space_tied_styles
+
+                items = space_tied_styles(
+                    items,
+                    score=combined_score,
+                    broad_topic=cls._broad_topic_token,
+                    feedback=recent_feedback or [],
+                    embeddings=prepared,
+                    similarities=pair_cache,
+                )
             return spread(items)
 
         # MMR path (v0.3.44+): when embeddings are available, replace the
