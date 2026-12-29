@@ -5025,6 +5025,36 @@ async def test_evaluate_content_normalizes_reason_before_caching_it() -> None:
 
 
 @pytest.mark.asyncio
+async def test_evaluation_ignores_nested_scores_and_retries_only_the_cut_row() -> None:
+    class _Partial(_DynamicBatchLLMService):
+        async def complete_structured_task(self, *, user_input: str, **kwargs: Any) -> object:
+            self.user_inputs.append(user_input)
+            if len(self.user_inputs) == 1:
+                return _SlowResponse(
+                    '结果如下\n{"examples":[{"id":"0","score":0.99}],"results":['
+                    '{"id":"2","score":0.18,"reason":"第三条"},'
+                    '{"id":"0","score":0.57,"reason":"第一条"},'
+                    '{"id":"1","score":0.6'
+                )
+            return _SlowResponse('[{"id":"0","score":0.74,"reason":"第二条"}]')
+
+    service = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=service)
+    batch = _split_retry_contents(3, prefix="CUT")
+
+    scores = await engine.evaluate_content_batch(batch, _build_profile())
+
+    assert scores == [0.57, 0.74, 0.18]
+    assert [c.relevance_reason for c in batch] == ["第一条", "第二条", ""]
+    assert [
+        [item["title"] for item in _batch_prompt_items(user)] for user in service.user_inputs
+    ] == [
+        [item.title for item in batch],
+        [batch[1].title],
+    ]
+
+
+@pytest.mark.asyncio
 async def test_evaluate_batch_retries_only_missing_keyed_members() -> None:
     class _PartialLLM:
         def __init__(self) -> None:

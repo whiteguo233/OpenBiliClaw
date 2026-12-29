@@ -239,6 +239,67 @@ def test_batch_keeps_exactly_finished_records_at_each_cut(head: str, tail: str) 
         assert [row for row in recovered or [] if row] == rows[: sum(end <= cut for end in ends)]
 
 
+@pytest.mark.parametrize(
+    ("head", "tail"),
+    [
+        ("结果如下\n[", "]"),
+        ('Answer: {"results":[', "]}"),
+        ('答复\n```json\n{"data":{"scores":[', "]}}"),
+    ],
+)
+def test_batch_after_prose_keeps_only_closed_rows_at_every_cut(head: str, tail: str) -> None:
+    rows = [
+        {"id": "2", "score": 0.82, "reason": '括号 },] 与引号 "'},
+        {"id": "0", "score": 0.41, "examples": [{"id": "2", "score": 0.99}]},
+        {"id": "1", "score": 0.17},
+    ]
+    text = head
+    ends = []
+    for row in rows:
+        text += json.dumps(row, ensure_ascii=False)
+        ends.append(len(text))
+        text += ","
+    text = text[:-1] + tail
+    for cut in range(len(head), len(text) + 1):
+        result = extract_llm_json_list(
+            text[:cut],
+            wrapper_keys=("scores",),
+            item_predicate=_has_score,
+            preserve_invalid_slots=True,
+            allow_singleton=True,
+        )
+        assert [r for r in result or [] if r] == rows[: sum(end <= cut for end in ends)]
+
+
+@pytest.mark.parametrize("tail", ["", "\n说明完毕。", "\n```"])
+def test_prose_does_not_promote_nested_examples_to_batch_results(tail: str) -> None:
+    nested = {"examples": [{"id": "2", "score": 0.99}]}
+    for root in (nested, {**nested, "id": "0", "score": 0.25}):
+        text = "结果如下\n" + json.dumps(root) + tail
+        result = extract_llm_json_list(
+            text,
+            item_predicate=_has_score,
+            preserve_invalid_slots=True,
+            allow_singleton=True,
+        )
+        assert result == ([root] if "score" in root else None)
+
+
+@pytest.mark.parametrize("scalar", ["false", "null", '"text"', "4.7"])
+def test_batch_prose_handling_keeps_scalar_jsonl_positions(scalar: str) -> None:
+    row = {"id": "1", "score": 0.5}
+    for text, expected in (
+        (scalar + "\n" + json.dumps(row), [{}, row]),
+        (json.dumps(row) + "\n" + scalar, [row, {}]),
+    ):
+        assert (
+            extract_llm_json_list(
+                text, item_predicate=_has_score, preserve_invalid_slots=True, allow_singleton=True
+            )
+            == expected
+        )
+
+
 def test_extract_llm_json_list_accepts_singleton_when_enabled() -> None:
     assert extract_llm_json_list(
         '{\n  "score": 0.8\n}',

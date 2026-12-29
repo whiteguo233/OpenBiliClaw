@@ -21,7 +21,16 @@ def _batch_scores(raw: str) -> dict[str, object]:
     return {item["id"]: item["score"] for item in payload or [] if "score" in item}
 
 
-@pytest.mark.parametrize("prefix", ["", '{"results":', '{"meta":true,"data":{"scores":'])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        '{"results":',
+        '{"meta":true,"data":{"scores":',
+        'Here are the results:\n{"data":{"scores":',
+        "以下是评分。\n",
+    ],
+)
 def test_evaluation_map_keeps_exactly_closed_members_at_every_cut(prefix: str) -> None:
     rows = {
         "0": {"reason": '引号里的 },] 和 "', "score": 0.85},
@@ -57,6 +66,11 @@ def test_evaluation_map_keeps_exactly_closed_members_at_every_cut(prefix: str) -
 def test_evaluation_map_discards_conflicting_members_without_losing_neighbors(broken: str) -> None:
     raw = '{"2":{"score":0.67},' + broken + ',"3":{"score":0.32}}'
     assert _batch_scores(raw) == {"2": 0.67, "3": 0.32}
+
+
+@pytest.mark.parametrize("tail", ["", "]", "] Done."])
+def test_evaluation_map_cannot_use_a_nested_map_from_an_outer_array(tail: str) -> None:
+    assert _batch_scores('Answer: [{"0":{"score":0.99}}' + tail) == {}
 
 
 def test_evaluation_map_allows_only_an_unambiguous_prose_wrapped_answer() -> None:

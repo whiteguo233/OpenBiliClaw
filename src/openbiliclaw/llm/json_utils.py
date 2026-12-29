@@ -173,6 +173,36 @@ def parse_complete_llm_json_object(content: str) -> JSONObject | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+def _is_batch_prose(text: str) -> bool:
+    # A scalar JSONL record still takes up one slot. Do not skip quoted
+    # examples, a second answer or a previous record in search of a score.
+    if any(char in text for char in '"{}[]'):
+        return False
+    for line in text.splitlines():
+        stripped = line.strip().rstrip(",")
+        if stripped == "null" or (stripped and _complete_batch_member(stripped) is not None):
+            return False
+    return True
+
+
+def _batch_root(text: str) -> str:
+    """Keep the first container intact, including when its last row is cut."""
+    start = next((i for i, ch in enumerate(text) if ch in "[{"), None)
+    if start is None or (start and not _is_batch_prose(text[:start])):
+        return text
+    root = text[start:]
+    if root.endswith(("}", "]")):
+        return root
+    # A trailing explanation must not make a nested example look like
+    # an answer. Only use raw_decode for the boundary. The batch parser
+    # still checks the original bytes for duplicate fields and invalid rows.
+    try:
+        _, end = json.JSONDecoder().raw_decode(root)
+    except (ValueError, RecursionError):
+        return root
+    return root[:end] if _is_batch_prose(root[end:]) else root
+
+
 def _batch_parts(text: str) -> list[str] | None:
     """Split one array or object at unquoted top-level commas.
 
@@ -382,7 +412,10 @@ def extract_llm_json_keyed_objects(
     content: str, *, wrapper_keys: tuple[str, ...] = ()
 ) -> dict[str, JSONObject]:
     """Read an ID-keyed batch, keeping only unique keys and complete object values."""
-    cleaned = strip_json_fences(content)
+    cleaned = _batch_root(strip_json_fences(content))
+    if cleaned.startswith("["):
+        # A lone object inside an array is one row, never a map of rows.
+        return {}
     fields = _batch_object_fields(cleaned)
     if not fields:
         snippets = _extract_json_object_snippets(cleaned)
@@ -436,6 +469,7 @@ def extract_llm_json_list(
         )
     except (ValueError, RecursionError):
         if preserve_invalid_slots:
+            cleaned = _batch_root(cleaned)
             rows = _recover_batch_members(cleaned, keys)
             if rows is not None:
                 return coerce(rows)
