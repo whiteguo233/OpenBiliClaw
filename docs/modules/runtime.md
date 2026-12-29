@@ -31,12 +31,16 @@ B 站队列使用领取 fence 和 canonical receipt，候选键保证重放不�
 
 ## 免费 SDK 按契约复用
 
+本次直连凭据封装升至 v3，IPC 仍为 v2。构建依据是 `sponsored_sdk_lock.json` 和 `packaging/sponsored-sdk/Cargo.lock`。已发布的五个归档只能用于安装。切换时须完整替换目录，见[打包门禁](packaging.md#免费模型组件发版门禁)。
+
 本地私库构建也能交付：`PYTHONPATH=src python scripts/handoff_local_sdk.py --archives DIR --catalog DIR/catalog.json --core-sha SHA --runtime-sha SHA --output new-catalog.json`。默认仅离线预览；加 `--push` 才推送到主仓 `sdk-input/<commit>`。输入分支是无父提交，只包含五个已签 tar.gz，不包含构建脚本、私库源码或密钥文件。将生成的目录审查后更新至 `src/openbiliclaw/runtime/sponsored_release.json`，主仓现有五平台及 Docker CI 进行原生验收，随后按正常流程打应用包。下载地址固定 40 位提交 SHA，不使用浮动分支；必须保留该输入分支使资产可下载。
 
 | 公开入口 | 规则 |
 | --- | --- |
+| `sponsored_bundle.require_release_catalog(catalog)` | 目录含 `install_only_sdk_lock` 即抛出 `BundleError`。桌面和 Docker 暂存、上传检查和发版核验都拒绝这类目录。 |
+| `sponsored_bundle.stage_runtime_bundle(destination)` | 直连打包要求清单有格式 2 的签名构建声明，拒绝只声明应用版本的历史组件。 |
 | `scripts/verify_release_sdk.py [--archives DIR]` | 直接核验本 Core 固定的五个已签归档；新格式额外对比赞助 IPC 客户端源码摘要。全过可直接发应用，无需编 Rust、重签或重新上传 SDK。 |
-| `sponsored_bundle.verify_bundle() / install_archive()` | 新签名格式 2 不含 Core 版本字段，安装时不比较应用版本号。若策略另有限定版本，则拒作跨版本包。校验本平台清单指纹、SDK 构建输入锁、ABI、任务（含 limits）与有效赞助授权；原有验签、文件哈希及安装时的原生自检保持不变。旧清单只认原来签署的版本范围。 |
+| `sponsored_bundle.verify_bundle() / install_archive()` | 新签名格式 2 不含 Core 版本字段，安装时不比较应用版本号。若策略另有限定版本，则拒作跨版本包。校验本平台清单指纹、SDK 构建输入锁、ABI、任务（含 limits）与有效赞助授权；原有验签、文件哈希及安装时的原生自检保持不变。旧清单只认原来签署的版本范围。仅当目录与 Core 内置目录完全相同时，安装可按该目录的 `install_only_sdk_lock` 验证原包。替换目录后原锁随之失效。 |
 
 更新 Rust 依赖、工具链或生产构建脚本时，审查私库 `tools/release_bundle.py --print-runtime-inputs` 输出并更新 `sponsored_sdk_lock.json`，走五平台正式发行流程。更新 IPC、变更模型策略或轮换凭据也须重新签发匹配包并更新目录；不能修改旧标签或跳过检查。0.3.241 首次固定格式 2 的五平台组件；此前历史组件仍按原签名限定应用版本。
 

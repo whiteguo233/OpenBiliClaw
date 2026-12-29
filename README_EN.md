@@ -426,7 +426,7 @@ See [Docker Deployment Guide](docs/docker-deployment.md) and [HTTPS Deployment G
 
 Bilibili extension search fallback: claim a lease → persist a receipt → idempotent candidate projection → atomically settle task and keyword. A durable receipt is replayable after failure.
 
-Free-model releases: the local private build seals the SDK → the public repo receives five signed archives → Core verifies them → app-only releases can ship the identical archive, regardless of version number. [Reuse requirements](docs/modules/runtime.md#免费-sdk-按契约复用)
+Free-model release lock → private build → five signed archives → Core verification → desktop and Docker. An install-only catalog cannot be used for a new release. [Reuse requirements](docs/modules/runtime.md#免费-sdk-按契约复用)
 
 ```text
 ┌───────────────────────────────────────────────────────────────────────────────┐

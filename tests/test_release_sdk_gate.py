@@ -50,6 +50,7 @@ def test_release_gate_rejects_partial_catalog() -> None:
     "change",
     [
         "version-only",
+        "install-only",
         "retired-patch-claim",
         "bounded-policy",
         "wrong-abi",
@@ -100,6 +101,10 @@ def test_reuse_of_exact_archive_across_app_releases(
         "format": 2,
         "client_sha256": gate.client_digest(),
     }
+    if change == "install-only":
+        previous = dict(lock, rust_inputs_sha256="1" * 64, cargo_lock_sha256="2" * 64)
+        manifest["core_compatibility"].update(previous)
+        catalog["install_only_sdk_lock"] = previous
     if change == "private-inputs":
         manifest["core_compatibility"]["rust_inputs_sha256"] = "0" * 64
     if change == "wrong-abi":
@@ -129,7 +134,20 @@ def test_reuse_of_exact_archive_across_app_releases(
     catalog["releases"][platform] = {**entry}
     if change == "retired-pin":
         catalog["releases"][platform]["manifest_sha256"] = "0" * 64
-    if change == "version-only":
+    if change == "install-only":
+        active = tmp_path / "active.json"
+        active.write_text(json.dumps(catalog))
+        monkeypatch.setattr(bundle, "CATALOG", active)
+        assert bundle.verify_bundle(folder, expected_platform=platform) == manifest
+        with pytest.raises(bundle.BundleError, match="install-only"):
+            gate.check_archive(artifact, entry, catalog, platform, require_reusable=True)
+        # Replacing the shipped catalog also retires its runtime-only exception.
+        promoted = {k: v for k, v in catalog.items() if k != "install_only_sdk_lock"}
+        active.write_text(json.dumps(promoted))
+        for supplied in (None, catalog):
+            with pytest.raises(bundle.BundleError, match="SDK 契约或目录指纹不匹配"):
+                bundle.verify_bundle(folder, catalog=supplied, expected_platform=platform)
+    elif change == "version-only":
         for version in ("0.3.241", "0.3.242", "0.4.0", "1.0.0", "0.3.240", "2.0.0rc1"):
             monkeypatch.setattr(bundle, "__version__", version)
             gate.check_archive(artifact, entry, catalog, platform, require_reusable=True)
@@ -209,3 +227,36 @@ def test_release_channels_verify_before_promotion(channel: str, before: str) -> 
     gate_step = "uses: ./.github/actions/verify-free-runtime"
     assert workflow.index(gate_step) < workflow.index(f"- name: {before}")
     assert ("extension-tag:" in workflow[workflow.index(gate_step) :]) == (channel == "extension")
+
+
+def test_packaging_requires_signed_build_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An old version-only signature must not bypass the build lock in local packages."""
+    folder = tmp_path / "legacy"
+    catalog, _ = signed_bundle(folder, platform="linux-x86_64")
+    pin = hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()
+    catalog["releases"]["linux-x86_64"] = {"manifest_sha256": pin}
+    monkeypatch.setattr(bundle, "platform_id", lambda: "linux-x86_64")
+    monkeypatch.setattr(bundle, "_catalog", lambda: catalog)
+    monkeypatch.setattr(bundle, "ensure_runtime", lambda: str(folder / "obc-sponsored-runtime"))
+    with pytest.raises(bundle.BundleError, match="legacy SDK"):
+        bundle.stage_runtime_bundle(tmp_path / "desktop")
+    assert not (tmp_path / "desktop").exists()
+
+
+def test_install_only_catalog_cannot_ship_or_trigger_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The current SDK can serve users while its replacement awaits production signing."""
+    catalog = json.loads(bundle.CATALOG.read_bytes())
+    catalog["install_only_sdk_lock"] = json.loads(
+        bundle.CATALOG.with_name("sponsored_sdk_lock.json").read_bytes()
+    )
+    monkeypatch.setattr(bundle, "_catalog", lambda: catalog)
+    monkeypatch.setattr(bundle, "ensure_runtime", lambda: pytest.fail("unexpected download"))
+    with pytest.raises(bundle.BundleError, match="install-only"):
+        bundle.stage_runtime_bundle(tmp_path / "desktop")
+    assert not (tmp_path / "desktop").exists()
+    with pytest.raises(bundle.BundleError, match="install-only"):
+        gate.verify_catalog(catalog, tmp_path, require_reusable=True)

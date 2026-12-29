@@ -75,6 +75,14 @@ def _catalog() -> dict[str, Any]:
         raise BundleError("免费模型发行目录不可用，请更新 OpenBiliClaw") from exc
 
 
+def require_release_catalog(catalog: dict[str, Any]) -> None:
+    """Keep a transitional installation catalog out of new builds and SDK uploads."""
+    if "install_only_sdk_lock" in catalog:
+        raise BundleError(
+            "install-only SDK catalog: rebuild and sign all five SDKs for the release lock"
+        )
+
+
 def _version(value: object) -> tuple[int, int, int]:
     if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
         raise BundleError("invalid Core compatibility version")
@@ -97,7 +105,16 @@ def _compatible_manifest(
         or "core_max" in manifest
     ):
         return False
-    lock = json.loads(Path(__file__).with_name("sponsored_sdk_lock.json").read_bytes())
+    if "install_only_sdk_lock" in catalog:
+        # Only the exact catalog shipped by Core may retain the previous installation.
+        # A candidate catalog passed by an uploader cannot supply its own build lock.
+        if catalog != _catalog():
+            return False
+        lock = catalog["install_only_sdk_lock"]
+    else:
+        lock = json.loads(Path(__file__).with_name("sponsored_sdk_lock.json").read_bytes())
+    if not isinstance(lock, dict) or type(lock.get("abi")) is not int or lock["abi"] != 1:
+        return False
     return (
         type(claim["format"]) is int
         and claim["format"] == 2
@@ -482,6 +499,7 @@ def stage_runtime_bundle(destination: Path) -> bool:
             raise BundleError("relay-only package must not contain an old key-bearing SDK")
         return True
     catalog = _catalog()
+    require_release_catalog(catalog)
     release = catalog.get("releases", {}).get(platform_id())
     if not release:
         raise BundleUnavailableError("此平台缺少正式免费模型组件，已停止打包")
@@ -490,16 +508,18 @@ def stage_runtime_bundle(destination: Path) -> bool:
         raise BundleError("missing pinned runtime manifest digest")
     command = ensure_runtime()
     source = Path(shlex.split(command)[0]).parent
-    verify_bundle(source)
+    manifest = verify_bundle(source, catalog=catalog)
     if hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest() != pinned:
         raise BundleError("runtime does not match the Core-pinned manifest")
+    if "core_compatibility" not in manifest:
+        raise BundleError("legacy SDK has no signed build and dependency audit identity")
     if destination.exists():
         raise BundleError("refusing to overwrite a staged runtime bundle")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sponsored-stage-", dir=destination.parent) as scratch:
         staged = Path(scratch) / "bundle"
         shutil.copytree(source, staged)
-        verify_bundle(staged)
+        verify_bundle(staged, catalog=catalog)
         if hashlib.sha256((staged / "manifest.json").read_bytes()).hexdigest() != pinned:
             raise BundleError("staged runtime does not match the Core-pinned manifest")
         staged.rename(destination)

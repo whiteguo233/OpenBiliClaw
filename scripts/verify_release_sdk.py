@@ -29,6 +29,7 @@ def check_archive(
     require_reusable: bool = False,
 ) -> None:
     """Validate both pins and run the production signature, version, policy and task checks."""
+    sdk.require_release_catalog(catalog)
     if archive.stat().st_size > sdk.MAX_ARCHIVE_BYTES:
         raise sdk.BundleError("runtime archive too large")
     with archive.open("rb") as stream:
@@ -69,6 +70,7 @@ def verify_catalog(
     catalog: dict[str, Any], archives: Path | None, *, require_reusable: bool = False
 ) -> None:
     """Check the five exact public artifacts, or the corresponding local staging archives."""
+    sdk.require_release_catalog(catalog)
     releases = catalog["releases"]
     if set(releases) != set(PLATFORMS):
         raise sdk.BundleError("expected the five supported SDK platforms")

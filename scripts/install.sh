@@ -496,7 +496,8 @@ PY
     echo "Status:      $status"
     echo "Checkout:    $INSTALL_DIR"
     echo "Free AI:     Choose the preconfigured SiliconFlow instance in LLM settings."
-    echo "             Select Qwen3-8B or Qwen3.5-4B; choose BGE-M3 separately under Embedding Provider."
+    echo "             Select Qwen3-8B or Qwen3.5-4B and choose BGE-M3 separately under Embedding Provider."
+    echo "             The signed free-model component requires no API key from you."
     if [ -n "$REUSE_FROM" ]; then
         echo "Reused from: $REUSE_FROM"
         case "$missing" in

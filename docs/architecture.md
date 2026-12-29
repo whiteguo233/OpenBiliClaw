@@ -7,7 +7,8 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 ## 系统概览
 
 ```text
-SDK release: local private build → signed public SDK input commit → Core release checks (ABI, pins, policy, Cargo audit) → same archive in every app release with the same SDK contract
+SDK release lock → private v3 build → five signed archives → Core verification + Cargo audit → desktop / Docker
+Existing install-only catalog → signed runtime installation only → retired on catalog replacement
 
 admitted copy-ready content → unread / current dislikes / temporal / history filters
                            → exact Top 10% identities (ceil; nonempty min 1) → delight queue

@@ -1,5 +1,5 @@
 {
   "abi": 1,
-  "rust_inputs_sha256": "ca2a2c87d92d8ad3609c6790f5db738e6f73847de6fe1633da061e6ea3c602cd",
-  "cargo_lock_sha256": "3383d2b12849eb63f13a2640e7bdcef1cc300eff6888a101406b8fb9a93cf8ee"
+  "rust_inputs_sha256": "4c3edbc48f8dc66e17a6e51aab1632be973a6c8b19531d58dbe835b77454b96b",
+  "cargo_lock_sha256": "7b9cd76d8eb3010a83d74abfe49756b567b716f1f6eea2d49beaa8fb73de70e2"
 }

@@ -12,7 +12,7 @@
 
 | 已实现能力 | 合同 |
 | --- | --- |
-| 自动纳入Rust组件 | PyInstaller完成后必须stage当前平台的固定签名SDK；缺失、摘要不符或验证失败直接终止。Docker也移除可选跳过。 |
+| 自动纳入 Rust 组件 | 桌面与 Docker 的 `stage_runtime_bundle()` 只接收匹配发行锁的签名 SDK。仅安装目录、版本签名旧包或摘要不符均停止打包。 |
 | 真实冻结自检 | Mac签名后和Windows安装后，`OPENBILICLAW_SELFTEST=1` 校验随包组件并运行原生 `--check-policy`；全新配置必须自动启用免费Provider。 |
 
 公开API与调用约定：构建接口仍为 `packaging/build.py`，无需另装Rust或人工复制SDK。`_verify_packaged_sponsored_runtime(resources)` 是冻结入口内部自检；不请求上游模型、不输出凭据。打包及签名后的文件保持SDK manifest字节一致。手动 `build-installers.yml` 只生成Actions附件，正式发布仍走独立release流程。
@@ -135,6 +135,14 @@ Mac构建依赖必须使用静态链接的cryptography。2026-11-04的Intel runn
 `publish-intel-installer.yml` 手动接收版本、成功的 `build-installers.yml` run ID 和已复核 DMG SHA-256。先确认构建提交等于对应 desktop tag，再下载该次 Intel 产物、校验版本／架构／提交后缀与字节摘要，将同一包附到 desktop 和 aggregate release。不会重新构建，不替换已有不同摘要的资产；仅移除文件名的构建 SHA 后缀，包内签名、公证和字节保持。脚本接口是 `.github/scripts/promote-intel-installer.py verify-source|publish`，仅供发布 CI 使用，不新增用户 CLI／配置。
 
 ## 免费模型组件发版门禁
+
+**下一次直连发版须重新构建五个平台。** Core 已固定 v3 的 Rust 构建输入与依赖审计锁。旧目录中的 `install_only_sdk_lock` 仅供安装。桌面、Docker、SDK 交接和发版检查会拒绝该目录。单独删除这个字段不能让旧包符合新锁。
+
+1. 用目标 Core 提交和匹配两份锁的私库提交，按私库发行手册使用新的专用短期凭据重新封装。构建和签名五个包，完成两个 Mac 包的公证。公仓只接收签名成品。
+2. 先在干净安装中关闭回退，验证真实硅基流动请求。按[交付命令](runtime.md#免费-sdk-按契约复用)验签并上传，用输出完整替换 `sponsored_release.json`。新目录不含旧安装锁。
+3. 用最终 Core 复核 `PYTHONPATH=src python scripts/verify_release_sdk.py`、依赖审计以及五平台和镜像验收。全部通过后才能打产品标签。此后契约不变时恢复下述复用流程。
+
+2026-12-29 的离线演练直接使用提交中的两份锁，没有在临时目录改写摘要。旧目录固定的五个平台签名包均能按安装规则验签。移除仅安装标记后，五个旧包均因构建输入不匹配被拒。Intel Mac 还验证了旧包原生自检、激活与离线复用，以及打包失败后原安装仍可用。新构建使用合成凭据，覆盖 10 个任务、离线安装、桌面暂存和关闭回退的本地流式请求。正式签名、公证和真实模型验收留在发行阶段。
 
 每次提升 Core 版本，先推送含目标版本的已审查提交，不先打产品标签。默认免费方案使用独立签名 SDK；仅更新 Python 版本、通过插件打包或发起私有 CI，都不能证明 SDK 可用。
 
