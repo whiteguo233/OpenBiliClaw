@@ -4554,7 +4554,7 @@ async def test_copy_target_preserves_phrase_fallback_but_never_revives_hard_bans
 
 
 @pytest.mark.asyncio
-async def test_copy_snapshot_reads_empty_live_override_once_per_drain(tmp_path: Path) -> None:
+async def test_copy_reads_empty_live_override_once_per_snapshot_and_write(tmp_path: Path) -> None:
     db = Database(tmp_path / "live-copy.db")
     db.initialize()
     try:
@@ -4570,20 +4570,24 @@ async def test_copy_snapshot_reads_empty_live_override_once_per_drain(tmp_path: 
 
         def current_dislikes() -> list[str]:
             nonlocal reads
+            assert not db.conn.in_transaction
             reads += 1
             return []
 
         db.set_delight_dislikes_provider(current_dislikes)
         profile = _build_profile()
         profile.preferences.disliked_topics = ["摄影"]
-        engine = RecommendationEngine(
-            llm=_CopyReadyExpressionLLM(), database=db, copy_ready_target_count=1
-        )
-        assert await engine.drain_pending_expression_copy(profile=profile) == 1
+        llm = _CopyReadyExpressionLLM(block_first=True)
+        engine = RecommendationEngine(llm=llm, database=db, copy_ready_target_count=1)
+        work = asyncio.create_task(engine.drain_pending_expression_copy(profile=profile))
+        await asyncio.wait_for(llm.entered.wait(), timeout=10)
         assert reads == 1
+        llm.release.set()
+        assert await work == 1
+        assert reads == 2
         assert not db.conn.in_transaction
         assert engine.count_pending_expression_copy_demand() == 0
-        assert reads == 2
+        assert reads == 3
     finally:
         db.close()
 
@@ -5589,6 +5593,38 @@ async def test_copy_retry_does_not_reuse_stale_evidence_or_fill_a_closed_deficit
             assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 4
             assert llm.batch_sizes == [4, 4]
             assert all("更正" in r["pool_expression"] for r in db.get_cached_content(limit=4))
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [0, 2])
+async def test_delayed_copy_respects_new_topic_ban_and_allows_later_reset(
+    tmp_path: Path, target: int
+) -> None:
+    db = _pending_copy_pool(tmp_path, 2)
+    blocked = "BVBacklog000"
+    db._execute_write("UPDATE content_cache SET topic_key='微缩' WHERE bvid=?", (blocked,))
+    dislikes: list[str] = []
+    db.set_delight_dislikes_provider(lambda: dislikes)
+    try:
+        llm = _CopyReadyExpressionLLM(block_first=True)
+        engine = RecommendationEngine(llm=llm, database=db, copy_ready_target_count=target)
+        work = asyncio.create_task(engine.drain_pending_expression_copy(profile=_build_profile()))
+        await asyncio.wait_for(llm.entered.wait(), timeout=10)
+        dislikes.append("微 缩")
+        llm.release.set()
+
+        assert await work == 1
+        rows = {r["bvid"]: r for r in db.get_cached_content(limit=10)}
+        assert not rows[blocked]["pool_expression"]
+        assert "主题001" in rows["BVBacklog001"]["pool_expression"]
+        assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 0
+        assert llm.batch_sizes == [2]
+
+        dislikes.clear()
+        assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 1
+        assert llm.batch_sizes == [2, 1]
     finally:
         db.close()
 

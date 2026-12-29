@@ -13025,6 +13025,14 @@ class Database:
         }
         if not valid:
             return set()
+        from openbiliclaw.recommendation.exclusion import (
+            normalize_disliked_topics,
+            recommendation_row_matches_exact,
+        )
+
+        # Resolve the live policy once per response, outside the SQLite write
+        # lock. Phrase exclusions depend on the entire display window.
+        excluded = frozenset(normalize_disliked_topics(self._effective_pool_dislikes()))
         written: set[str] = set()
         # A private in-memory database cannot use a second connection.
         transaction = self.conn if str(self._db_path) == ":memory:" else self.write_tx()
@@ -13048,6 +13056,8 @@ class Database:
             ).fetchall()
             for row in rows:
                 current = dict(row)
+                if excluded and recommendation_row_matches_exact(current, excluded):
+                    continue
                 if time_filter.allows(current) and matches(current):
                     written.add(str(current["bvid"]))
             conn.executemany(
