@@ -4653,6 +4653,66 @@ async def test_evaluation_retry_budget_reaches_the_other_half_before_descending(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("all_seen", [False, True])
+async def test_batch_retry_omits_candidates_viewed_while_waiting_for_scores(
+    all_seen: bool,
+) -> None:
+    database = _RecentViewedDatabase(set())
+    sent: list[list[str]] = []
+
+    class PartialResponse:
+        async def complete_structured_task(self, *, user_input: str, **kwargs: object) -> object:
+            rows = _batch_prompt_items(user_input)
+            sent.append([row["title"] for row in rows])
+            if len(sent) == 1:
+                database.viewed_content_keys.add("bilibili:BVrecent")
+                if all_seen:
+                    database.viewed_content_keys.add("youtube:BVrecent")
+                rows = rows[:1]
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": row["id"], "score": 0.81, "reason": row["title"]}
+                        for row in reversed(rows)
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=PartialResponse(), database=database, eval_prefilter_mode="off"
+    )
+    cards = [
+        DiscoveredContent(bvid="BVdone", title="已答"),
+        DiscoveredContent(bvid="BVrecent", title="刚看过", relevance_score=0.92),
+        DiscoveredContent(source_platform="yt", content_id="BVrecent", title="同号课程"),
+    ]
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), source_context="mixed")
+    assert sent == [["已答", "刚看过", "同号课程"]] + ([] if all_seen else [["同号课程"]])
+    assert scores == [0.81, 0.0, 0.0 if all_seen else 0.81]
+    assert cards[1].relevance_score == 0
+    assert cards[1].relevance_reason != "evaluation_response_missing"
+    assert cards[0].relevance_reason == "已答"
+    if not all_seen:
+        assert cards[2].relevance_reason == "同号课程"
+
+
+@pytest.mark.asyncio
+async def test_seen_retry_filter_does_not_block_explicit_pool_reevaluation() -> None:
+    items = _split_retry_contents(2, prefix="ARCHIVE")
+    database = _RecentViewedDatabase({item.bvid for item in items})
+    llm = _SplitRetryBatchLLMService(invalid_batch_calls={1})
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, database=database, evaluation_candidate_transport="production"
+    )
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.0, 0.0]
+    assert not llm.batch_call_sizes
+
+    await engine.evaluate_cached_content_batch(items, _build_profile())
+    assert llm.batch_call_sizes == [2, 1, 1]
+    assert [item.relevance_score for item in items] == [0.73, 0.73]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reasoning", [False, True])
 @pytest.mark.parametrize("size", [1, 2])
 async def test_evaluation_never_repeats_an_exhausted_singleton(size: int, reasoning: bool) -> None:

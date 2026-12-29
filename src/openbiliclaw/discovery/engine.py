@@ -3015,6 +3015,7 @@ class ContentDiscoveryEngine:
                 evaluation_bucket=evaluation_bucket,
                 normal_cache_enabled=normal_cache_enabled,
                 apply_batch_caps=False,
+                recheck_seen=True,
                 valid_score_indices=valid_batch_score_indices,
                 stop_requests=stop_requests,
             )
@@ -4348,6 +4349,7 @@ class ContentDiscoveryEngine:
         evaluation_bucket: str = "",
         normal_cache_enabled: bool = True,
         apply_batch_caps: bool = True,
+        recheck_seen: bool = False,
         max_split_depth: int = 3,
         max_extra_requests: int = 6,
         valid_score_indices: set[int] | None = None,
@@ -4380,9 +4382,23 @@ class ContentDiscoveryEngine:
             max_depth=max_split_depth,
             max_extra_requests=max_extra_requests,
         )
+        viewed: set[int] = set()
         for indices, depth in attempts:
             if stop_requests is not None and stop_requests.is_set():
                 break
+            if recheck_seen and depth:
+                # A retry may sit behind a slow or split request. Preserve
+                # original positions without claiming a zero model score.
+                seen = self._recent_viewed_content_keys([batch[i] for i in indices])
+                if seen:
+                    viewed.update(
+                        i
+                        for i in indices
+                        if not self._candidate_view_keys(batch[i]).isdisjoint(seen)
+                    )
+                    indices = [i for i in indices if i not in viewed]
+                    if not indices:
+                        continue
             subset = [batch[index] for index in indices]
             try:
                 subset_results = await self._evaluate_batch_once(
@@ -4423,7 +4439,11 @@ class ContentDiscoveryEngine:
 
         final: list[float] = []
         for index, (content, score) in enumerate(zip(batch, results, strict=True)):
-            if score is None:
+            if index in viewed:
+                content.relevance_reason = "recently_viewed"
+                content.relevance_score = 0.0
+                final.append(0.0)
+            elif score is None:
                 content.relevance_reason = (
                     content.evaluation_failure.storage_reason.split(":", 1)[0]
                     if content.evaluation_failure
