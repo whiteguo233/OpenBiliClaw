@@ -194,7 +194,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | OpenAI-compatible 成功兼容参数复用 | ✅ | `complete()` 首次仍走既有标准请求和有界空响应回退；只有回退成功（JSON 模式还须返回合法 object/list）才在当前 provider 实例内记忆去除 `response_format` / 显式关闭 thinking。按模型、effort、是否显式传 effort、JSON 模式隔离，最多 32 组、不落盘；provider 重建即清空，已记忆参数的请求失败/仍为空时清除。默认链、模型、token 上限、429 cooldown 和业务准入不变，不保证解决上游额度或所有空响应。 |
 | Agent 聊天按需深度 | ✅ | `build_socratic_dialogue_prompt(..., socratic=False)` 让简单问题简答、复杂任务充分展开，新旧入口共享对话收敛规则，角色与语气不能要求无限追问；不新增分类调用，不覆盖实例 reasoning 或压低输出预算。默认 `True` 仅在用户主动探索时使用苏格拉底风格 |
 | 画像整理裁决 prompt | ✅ | `build_profile_consolidation_prompt()` 保持静态 system + 确定性 user JSON；likes 从“仅严格同义”调整为“是否重复占用同一推荐意图”，允许合并“搞笑 / 娱乐搞笑”这类无新增选择价值的同粒度标签，同时明确保留“篮球 / NBA”“AI技术 / AI视频技术”等会改变召回范围的父子兴趣。每个簇携带 `known_distinct_pairs`，模型不得重判或合并用户回滚 / 当前策略已确认分开的 pair；代码侧仍作相同约束的强校验。dislikes 继续只合并近乎同义项并严禁向上泛化 |
-| 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账和角色证据逐条分行。 |
+| 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账按连续重复次数合并摘要，角色证据逐条分行。 |
 | 洞察输入与回答格式 | ✅ | 只给字段结构和空结果，移除可以直接照抄的判断和证据。 `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
 | 多平台取词输入回放 | 已实现 | `--platform-queries` 以同一组 60 个虚构兴趣，测试独立生成 1 个和 4 个词的输入长度、画像摘要和最终搜索词。 |
 | 分站搜索效果回放 | 已实现 | `--search-quality` 以 7 种固定回复覆盖 6 路自动取词。记录请求规模、最终搜索词顺序、不同兴趣数、避雷冲突与新方向数。 |
@@ -361,7 +361,9 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 
 `build_insight_prompt()` 的两种视图沿用原签名，用户段按画像、偏好、已有假设、本批笔记的顺序组织。`build_awareness_prompt()` 和 `build_awareness_with_confusions_prompt()` 保留签名、分块顺序和静态系统提示。使用 `legacy` 时在发送前调用 `legacy_cognition_soul_view()`，归档记录不再经旧画像的嵌套偏好重新进入上下文。
 
-`llm.json_utils.parse_complete_llm_json_object(content)` 读取一项不可拆分的模型决定。允许 Markdown 代码围栏和末尾大括号前的逗号，拒绝相互拼接的对象、数组、未闭合字段与重复键。读取失败返回 `None`。`build_posture_gate_prompt()` 保留所有台账行，`build_role_delta_prompt()` 仍按原顺序取前 20 条证据。
+`llm.json_utils.parse_complete_llm_json_object(content)` 读取一项不可拆分的模型决定。允许 Markdown 代码围栏和末尾大括号前的逗号，拒绝相互拼接的对象、数组、未闭合字段与重复键。读取失败返回 `None`。`build_role_delta_prompt()` 仍按原顺序取前 20 条证据。
+
+`build_posture_gate_prompt()` 只在每条摘要都恰有 `write_point / source / outcome / gate_verdict` 四个字符串且合并能省去至少两行时，给连续相同的行标上 `consecutive_rows`。用户消息说明次数的含义，防止将相同摘要误读成同一事实的反复确认。单条记录、间隔重复、扩展字段和其他类型保持原样。系统提示与调用参数不变。改动字段或说明时按[两种分词器的回放](../testing/2026-12-29-recommendation-value.md#129-合并连续相同的台账摘要)重测。
 
 `llm.json_utils.is_serialized_llm_payload(value)` 检查整段文本是否为含模型结果字段的对象或数组，支持常用的包装对象。JSON 使用完整输入，旧版 Python 字面量沿用原 512 字符上限。此处不修补截断片段，避免误删带说明的示例。
 

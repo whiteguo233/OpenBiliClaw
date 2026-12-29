@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime
+from itertools import groupby
 from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.discovery.style_keys import STYLE_KEY_PROMPT_TEXT, normalize_style_key
@@ -1485,6 +1486,28 @@ _POSTURE_GATE_SYSTEM_PROMPT = """
 """.strip()
 
 
+def _posture_digest_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Keep the ordering and multiplicity of consecutive ledger summaries."""
+    fields = {"write_point", "source", "outcome", "gate_verdict"}
+    # Only the four-string projection from SoulEngine is a digest. Keep
+    # extended records intact, including unknown fields and typed evidence.
+    if any(
+        not isinstance(row, dict)
+        or row.keys() != fields
+        or not all(isinstance(value, str) for value in row.values())
+        for row in rows
+    ):
+        return rows
+    grouped: list[dict[str, object]] = []
+    for row, run in groupby(rows):
+        count = sum(1 for _ in run)
+        grouped.append({**row, "consecutive_rows": count} if count > 1 else row)
+    # With just one omitted row, the count plus the reading note can
+    # cost more than the row. Recheck both tokenizers on prompt changes.
+    # See docs/testing/2026-12-29-recommendation-value.md, section 129.
+    return grouped if len(rows) - len(grouped) >= 2 else rows
+
+
 def build_posture_gate_prompt(
     *,
     change: dict[str, object],
@@ -1498,6 +1521,9 @@ def build_posture_gate_prompt(
     (persona/core memory → this change → the recent ledger digest), each
     serialized with deterministic ``sort_keys=True`` JSON.
     """
+    rows = ledger_digest or []
+    digest = _posture_digest_rows(rows)
+    note = "consecutive_rows 表示连续相同的摘要行数，不表示同一事实被重复确认。"
     user_prompt = "\n\n".join(
         [
             "<core_memory>",
@@ -1506,8 +1532,9 @@ def build_posture_gate_prompt(
             "<proposed_change>",
             _compact_task_json(change),
             "</proposed_change>",
+            *([note] if len(digest) < len(rows) else []),
             "<ledger_digest>",
-            _compact_task_rows(ledger_digest or []),
+            _compact_task_rows(digest),
             "</ledger_digest>",
         ]
     )

@@ -1635,6 +1635,8 @@ loaded = await engine.get_profile()
 assert loaded.core.core_traits == profile.core.core_traits
 ```
 
+`PostureGate.evaluate()` 接收的台账摘要仍按时间倒序排列。构造用户消息时可以按连续相同的四字段摘要计数。合并只作用于发给模型的副本，原始台账和判定日志逐条保留。
+
 `PostureGate.evaluate()` 对不完整、重复字段和多份拼接的判断沿用解析错误处理。执行模式保守降级并标记 `is_error=True`，观察模式记录 `shadow_error`，关闭时仍不调用模型。`update_layer(layer=OnionLayer.ROLE, ...)` 优先使用有效标题，缺失时用正文。模型同时提出改动时优先更新 `current_phase`，没有有效新状态才考虑 `life_stage`。解析失败向上抛出，供原流程恢复信号。见[写入判断回放](../testing/2026-12-27-token-quality.md#画像写入判断)。
 
 ### AwarenessAnalyzer / InsightAnalyzer

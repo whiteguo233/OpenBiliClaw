@@ -13,6 +13,7 @@ Local evidence → skip UI telemetry and profile verdicts
                │  └ title-only grounding → omit negative and withdrawn evidence → verify visible source indices
                └ user statements and explicit confirmations → personal evidence
 Profile / awareness / insight → validate text, evidence & finite scores → store usable rows
+Profile ledger → count consecutive identical summaries → posture decision
 Role / posture decisions → one complete object with unique keys → check typed fields
                              → repair format only when the route is available
 Effective profile + surviving edits → archive and dislike checks → top five interests and dislikes → core memory
