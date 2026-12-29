@@ -3215,17 +3215,17 @@ class ContentDiscoveryEngine:
             default="bilibili" if content.bvid else "",
         )
 
-        keys: set[str] = set()
+        # item_key also covers URL-only pages. A namespaced storage BVID
+        # is not another native ID: prefixing it twice can hide an unrelated post.
+        keys = {content.item_key} if content.item_key else set()
+        if platform and platform != "bilibili":
+            return keys
+        # Legacy Bilibili ledgers also expose raw video IDs. Neither a
+        # storage key nor a colon-bearing native ID is a bare BVID.
         for value in {content.bvid, content.content_id}:
-            content_id = str(value or "").strip()
-            if not content_id:
-                continue
-            # Only Bilibili exposes bare IDs in the compatibility ledger.
-            # Other sites can have native IDs like BV123 or even "site:42".
-            if not platform or platform == "bilibili":
-                keys.add(content_id)
-            if platform:
-                keys.add(f"{platform}:{content_id}")
+            raw_id = str(value or "").strip()
+            if raw_id and ":" not in raw_id:
+                keys.update((raw_id, f"bilibili:{raw_id}"))
         return keys
 
     def _negative_exemplar_revision(self) -> int | None:

@@ -1601,6 +1601,61 @@ async def test_evaluation_keeps_unseen_foreign_content_with_a_seen_bv_id() -> No
     assert [r["title"] for r in _batch_prompt_items(llm.user_inputs[0])] == ["未看摄影课"]
 
 
+@pytest.mark.asyncio
+async def test_seen_keys_match_the_canonical_url_without_doubling_platform_prefixes() -> None:
+    article = DiscoveredContent(
+        source_platform="web",
+        content_url="https://example.org/articles/42#part",
+        title="已读文章",
+    )
+    short = DiscoveredContent(
+        bvid="youtube:42", content_id="42", source_platform="yt", title="短号"
+    )
+    long = DiscoveredContent(
+        bvid="youtube:youtube:42",
+        content_id="youtube:42",
+        source_platform="youtube",
+        title="长号",
+    )
+    twin = DiscoveredContent(
+        source_platform="v2ex", content_id="42", bvid="v2ex:42", title="异站短号"
+    )
+    database = _RecentViewedDatabase(set(), viewed_content_keys={article.item_key, long.item_key})
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, database=database, eval_prefilter_mode="off")
+
+    assert await engine.evaluate_content_batch(
+        [article, short, long, twin], _build_profile(), source_context="mixed"
+    ) == [0.0, 0.8, 0.0, 0.8]
+    assert [row["title"] for row in _batch_prompt_items(llm.user_inputs[0])] == [
+        "短号",
+        "异站短号",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_seen_keys_do_not_confuse_storage_keys_with_bilibili_aliases() -> None:
+    items = [
+        DiscoveredContent(
+            bvid="bilibili:BVfresh",
+            source_platform="bilibili",
+            content_id="BVfresh",
+            title="本地键",
+        ),
+        DiscoveredContent(
+            bvid="youtube:42", source_platform="bilibili", content_id="youtube:42", title="同号"
+        ),
+        DiscoveredContent(bvid="BVseen", content_id="legacy", title="原站已看"),
+    ]
+    database = _RecentViewedDatabase(
+        set(), viewed_content_keys={"bilibili:bilibili:BVfresh", "youtube:42", "bilibili:BVseen"}
+    )
+    engine = ContentDiscoveryEngine(
+        llm_service=_DynamicBatchLLMService(), database=database, eval_prefilter_mode="off"
+    )
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.8, 0.8, 0.0]
+
+
 def test_candidate_view_keys_normalize_zhihu_alias() -> None:
     keys = ContentDiscoveryEngine._candidate_view_keys(
         DiscoveredContent(
