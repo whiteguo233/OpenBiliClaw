@@ -5496,6 +5496,76 @@ def _pending_copy_pool(tmp_path: Path, size: int) -> Database:
 
 
 @pytest.mark.asyncio
+async def test_split_copy_rejects_a_known_duplicate_and_keeps_the_repaired_peer(
+    tmp_path: Path,
+) -> None:
+    class _RepeatingLLM:
+        async def complete_structured_task(self, *, user_input: str, **_: Any) -> LLMResponse:
+            batch = _content_batch_from_prompt(user_input)
+            rows = [
+                {
+                    "bvid": item["bvid"],
+                    "expression": "只属于第二期的理由"
+                    if len(batch) == 1 and item["bvid"] == "BVBacklog001"
+                    else "看看这条就知道了。",
+                    "topic_label": "节目",
+                }
+                for item in batch
+            ]
+            return LLMResponse(content=json.dumps(rows), provider="test")
+
+    db = _pending_copy_pool(tmp_path, 2)
+    try:
+        engine = RecommendationEngine(llm=_RepeatingLLM(), database=db)
+        assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 1
+        assert {r["bvid"]: r["pool_expression"] for r in db.get_cached_content(limit=2)} == {
+            "BVBacklog000": "",
+            "BVBacklog001": "只属于第二期的理由",
+        }
+        assert engine.count_pending_expression_copy_demand() == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_split_copy_does_not_reuse_copy_accepted_for_another_card(tmp_path: Path) -> None:
+    class _PartialLLM:
+        sizes: list[int] = []
+
+        async def complete_structured_task(self, *, user_input: str, **_: Any) -> LLMResponse:
+            batch = _content_batch_from_prompt(user_input)
+            self.sizes.append(len(batch))
+            if len(batch) == 3:
+                batch = batch[:1]
+            return LLMResponse(
+                provider="test",
+                content=json.dumps(
+                    [
+                        {
+                            "bvid": item["bvid"],
+                            "expression": f"按顺序复盘第{i}期",
+                            "topic_label": "复盘",
+                        }
+                        for i, item in enumerate(batch)
+                    ]
+                ),
+            )
+
+    db = _pending_copy_pool(tmp_path, 3)
+    try:
+        llm = _PartialLLM()
+        engine = RecommendationEngine(llm=llm, database=db)
+        assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 2
+        assert sorted(r["pool_expression"] for r in db.get_pool_candidates()) == [
+            "按顺序复盘第0期",
+            "按顺序复盘第1期",
+        ]
+        assert llm.sizes == [3, 2]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_keeps_inflight_copy_but_skips_its_missing_subset(tmp_path: Path) -> None:
     class _LimitedLLM:
         def __init__(self) -> None:

@@ -4256,10 +4256,11 @@ class RecommendationEngine:
         *,
         fallback_to_single: bool = True,
         omitted_peers: tuple[DiscoveredContent, ...] = (),
+        reserved_expressions: set[str] | None = None,
     ) -> int:
         """Write validated rows to the pool and leave missing rows pending."""
         generated = await self._generate_batch_expressions(
-            batch, profile, omitted_peers=omitted_peers
+            batch, profile, omitted_peers=omitted_peers, reserved_expressions=reserved_expressions
         )
         for index, (expression, topic_label) in generated.items():
             item = batch[index]
@@ -4282,6 +4283,7 @@ class RecommendationEngine:
         *,
         realtime: bool = False,
         omitted_peers: tuple[DiscoveredContent, ...] = (),
+        reserved_expressions: set[str] | None = None,
     ) -> dict[int, tuple[str, str]]:
         """Return only unambiguous copy indexed by input position, without writing the pool."""
         from openbiliclaw.llm.prompts import build_batch_expression_prompt
@@ -4386,6 +4388,9 @@ class RecommendationEngine:
         # can share an empty bvid while carrying distinct content IDs.
         counts = Counter(expression for expression, _ in gathered.values())
         duplicated = {expression for expression, count in counts.items() if count > 1}
+        if reserved_expressions is not None:
+            duplicated.update(reserved_expressions.intersection(counts))
+            reserved_expressions.update(duplicated)
         if duplicated:
             logger.warning(
                 "Batch expression produced %d expression(s) shared across "
@@ -4404,6 +4409,8 @@ class RecommendationEngine:
             logger.warning("Discarding %d batch expressions quoting another card", len(mismatched))
             for i in mismatched:
                 del distinct[i]
+        if reserved_expressions is not None:
+            reserved_expressions.update(expression for expression, _ in distinct.values())
         return distinct
 
     async def _precompute_batch_with_split_retry(
@@ -4419,6 +4426,9 @@ class RecommendationEngine:
         attempts = BatchRetryQueue(
             batch, max_depth=max_split_depth, max_extra_requests=max_extra_requests
         )
+        # A split never resends completed rows. Keep their copy and known
+        # duplicates unavailable to sibling requests, even singleton retries.
+        reserved_expressions: set[str] = set()
         completed = 0
         exhausted: Exception | None = None
         for items, depth in attempts:
@@ -4427,7 +4437,11 @@ class RecommendationEngine:
             omitted = tuple(item for item in batch if item not in items) if depth else ()
             try:
                 completed += await self._precompute_batch(
-                    items, profile, fallback_to_single=False, omitted_peers=omitted
+                    items,
+                    profile,
+                    fallback_to_single=False,
+                    omitted_peers=omitted,
+                    reserved_expressions=reserved_expressions,
                 )
             except ExpressionBatchMalformed as exc:
                 completed += exc.completed
