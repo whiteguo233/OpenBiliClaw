@@ -1151,7 +1151,8 @@ class RecommendationEngine:
         # ranking toward on-style covers, consistent with the delight surface.
         # Hot-path-safe — lookup-only (never fetches a cover on serve()); empty
         # map when multimodal is off, so the default feed ranking is unchanged.
-        visual_bonus = await self._visual_bonus_map(candidates, profile)
+        page_anchors: dict[str, list[float]] = {}
+        visual_bonus = await self._visual_bonus_map(candidates, profile, page_anchors=page_anchors)
         # User visual-profile bonus (P1, opt-in): cover vs the user's own
         # liked/disliked cover centroids. Independent of the cover↔text bonus
         # above and added on top; empty map when the feature is off or no
@@ -1164,7 +1165,9 @@ class RecommendationEngine:
         # Danmaku bonus (P2, opt-in): the only non-visual signal here — what
         # the audience discusses, which title+description miss entirely on the
         # Bilibili path. Empty map when off.
-        danmaku_bonus = await self._danmaku_bonus_map(candidates, profile)
+        danmaku_bonus = await self._danmaku_bonus_map(
+            candidates, profile, page_anchors=page_anchors
+        )
         combined_bonus: dict[str, float] = dict(visual_bonus)
         for extra in (visual_profile_bonus, keyframe_bonus, danmaku_bonus):
             for scoring_key, bonus in extra.items():
@@ -2570,7 +2573,11 @@ class RecommendationEngine:
             visual_bonus = 0.0
             if effective_threshold <= persisted_score < 1.0 and (candidate.cover_url or "").strip():
                 if visual_anchor_vecs is None:
-                    visual_anchor_vecs = await self._visual_anchor_vectors(profile)
+                    visual_anchor_vecs = (
+                        await self._interest_anchor_vectors(profile)
+                        if self._cover_embedding_active()
+                        else []
+                    )
                 if visual_anchor_vecs:
                     visual_bonus = await self._visual_cover_bonus(candidate, visual_anchor_vecs)
             final_score = min(1.0, persisted_score + visual_bonus)
@@ -2702,59 +2709,39 @@ class RecommendationEngine:
             lambda _task: setattr(self, "_visual_profile_rebuild_inflight", False)
         )
 
-    async def _visual_anchor_vectors(self, profile: SoulProfile) -> list[list[float]]:
-        """Embed the profile's top interest names once for cover alignment.
+    async def _interest_anchor_vectors(
+        self,
+        profile: SoulProfile,
+        *,
+        page_anchors: dict[str, list[float]] | None = None,
+    ) -> list[list[float]]:
+        """Reuse successful text vectors across ranking signals on one page.
 
-        Returns ``[]`` (disabling the visual bonus) when image embedding is
-        inactive, there's no embedding service, or the profile has no usable
-        interest anchors — so callers can stay on the zero-cost text-only path.
-
-        Hot-path contract: anchor vectors are resolved cache-first via
-        ``lookup_cached`` (L1 in-memory → L2 SQLite, never a provider API
-        call). Only on a genuine cold miss — a brand-new interest name never
-        embedded in this deployment, or its L2 key evicted — does it fall
-        back to one ``embed()`` per anchor. That cold-start cost is paid at
-        most once per anchor name: ``embed()`` writes L1+L2, and every
-        subsequent ``serve()`` hits L1 (the anchor is re-touched each call,
-        so it stays hot). There is no prewarm hook for interest-anchor names
-        because the engine does not hold the soul profile; the lookup-first
-        path plus L1 stickiness keeps the steady-state hot path network-free
-        without one.
+        Cover and danmaku bonuses use the same text anchors. Keep image
+        capability checks with the caller, since danmaku can be text-only.
         """
         embedding = self._embedding_service
         if embedding is None:
             return []
-        active = getattr(embedding, "image_embedding_active", None)
-        if not (callable(active) and active()):
-            return []
-
-        anchors: list[str] = []
-        seen: set[str] = set()
-        for interest in ranked_content_interests(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
-            name = str(getattr(interest, "name", "") or "").strip()
-            if name and name not in seen:
-                seen.add(name)
-                anchors.append(name)
-        if not anchors:
-            return []
-
+        interests = ranked_content_interests(profile)[:_VISUAL_COVER_MAX_ANCHORS]
+        names = dict.fromkeys(name for tag in interests if (name := (tag.name or "").strip()))
         lookup = getattr(embedding, "lookup_cached", None)
         vectors: list[list[float]] = []
-        for anchor in anchors:
-            # Cache-first: L1 → L2, no provider call. Steady state is pure L1.
-            vec: list[float] = []
-            if callable(lookup):
-                vec = lookup(anchor) or []
-            if not vec:
-                # Cold miss only — embed once, then L1/L2 caches it for every
-                # future serve(). Best-effort: a failure just skips this anchor.
+        for name in names:
+            vector = page_anchors.get(name) if page_anchors is not None else None
+            if vector is None:
                 try:
-                    vec = await embedding.embed(anchor)
+                    vector = lookup(name) if callable(lookup) else None
+                    if not vector:
+                        vector = await embedding.embed(name)
+                    if not vector or not 0.0 < math.hypot(*vector) < math.inf:
+                        continue
                 except Exception:
-                    logger.debug("visual anchor embed failed for %r", anchor, exc_info=True)
+                    logger.debug("Interest anchor lookup failed", exc_info=True)
                     continue
-            if vec:
-                vectors.append(vec)
+                if page_anchors is not None:
+                    page_anchors[name] = vector
+            vectors.append(vector)
         return vectors
 
     async def _visual_cover_bonus(
@@ -2839,6 +2826,8 @@ class RecommendationEngine:
         self,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
+        *,
+        page_anchors: dict[str, list[float]] | None = None,
     ) -> dict[str, float]:
         """Per-candidate cover-visual bonus for the serve() ranking (lookup-only).
 
@@ -2876,7 +2865,7 @@ class RecommendationEngine:
             return {}
         # A cold interest lookup can call a provider. Only resolve anchors
         # once the candidate vectors can actually affect this page.
-        anchor_vecs = await self._visual_anchor_vectors(profile)
+        anchor_vecs = await self._interest_anchor_vectors(profile, page_anchors=page_anchors)
         if not anchor_vecs:
             return {}
         return {
@@ -3876,6 +3865,8 @@ class RecommendationEngine:
         self,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
+        *,
+        page_anchors: dict[str, list[float]] | None = None,
     ) -> dict[str, float]:
         """Per-candidate danmaku bonus for serve() (candidate vectors lookup-only).
 
@@ -3884,9 +3875,8 @@ class RecommendationEngine:
         Returns ``{}`` — leaving the ranking byte-identical — when the feature
         is off or nothing is stored yet. Candidate danmaku vectors are
         lookup-only (a cache miss contributes no bonus; the prewarm fills it).
-        Anchor vectors are resolved cache-first too — see
-        ``_danmaku_anchor_vectors`` for the cold-miss fallback (one embed per
-        anchor, paid once then L1-cached).
+        Reuse successful text anchors from this page's cover ranking. No
+        image embedding service is required for the text-only path.
         """
         if not self._danmaku_active():
             return {}
@@ -3921,7 +3911,7 @@ class RecommendationEngine:
                 warmed.append((candidate.scoring_key, vec))
         if not warmed:
             return {}
-        anchor_vecs = await self._danmaku_anchor_vectors(profile)
+        anchor_vecs = await self._interest_anchor_vectors(profile, page_anchors=page_anchors)
         if not anchor_vecs:
             return {}
 
@@ -3942,43 +3932,6 @@ class RecommendationEngine:
             if bonus > 0.0:
                 bonuses[key] = bonus
         return bonuses
-
-    async def _danmaku_anchor_vectors(self, profile: SoulProfile) -> list[list[float]]:
-        """Embed the profile's top interest names once for danmaku alignment.
-
-        Same anchors as ``_visual_anchor_vectors`` but without the
-        image-embedding gate — danmaku matching is text↔text, so it works on
-        any embedding provider. Same cache-first hot-path contract: L1→L2
-        lookup, cold-miss fallback to one ``embed()`` per anchor (paid once,
-        then L1-cached for every future serve()).
-        """
-        embedding = self._embedding_service
-        if embedding is None:
-            return []
-        anchors: list[str] = []
-        seen: set[str] = set()
-        for interest in ranked_content_interests(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
-            name = str(getattr(interest, "name", "") or "").strip()
-            if name and name not in seen:
-                seen.add(name)
-                anchors.append(name)
-        if not anchors:
-            return []
-        lookup = getattr(embedding, "lookup_cached", None)
-        vectors: list[list[float]] = []
-        for anchor in anchors:
-            vec: list[float] = []
-            if callable(lookup):
-                vec = lookup(anchor) or []
-            if not vec:
-                try:
-                    vec = await embedding.embed(anchor)
-                except Exception:
-                    logger.debug("danmaku anchor embed failed for %r", anchor, exc_info=True)
-                    continue
-            if vec:
-                vectors.append(vec)
-        return vectors
 
     async def prewarm_pool_danmaku(self, *, limit: int = 50) -> int:
         """Fetch, condense, store and embed danmaku for pool rows lacking them.

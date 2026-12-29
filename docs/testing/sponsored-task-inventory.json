@@ -407,13 +407,6 @@
   },
   {
     "file": "src/openbiliclaw/recommendation/engine.py",
-    "function": "_danmaku_anchor_vectors",
-    "call": "embedding.embed",
-    "family": "embedding_text",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/engine.py",
     "function": "_embed_with_titles",
     "call": "embedding_service.embed",
     "family": "embedding_text",
@@ -425,6 +418,13 @@
     "call": "complete_structured",
     "family": "structured",
     "route": "LLMService -> configured instance chain; free adapter -> SDK"
+  },
+  {
+    "file": "src/openbiliclaw/recommendation/engine.py",
+    "function": "_interest_anchor_vectors",
+    "call": "embedding.embed",
+    "family": "embedding_text",
+    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {
     "file": "src/openbiliclaw/recommendation/engine.py",
@@ -445,13 +445,6 @@
     "function": "_vecs_for",
     "call": "embed_image",
     "family": "embedding_image",
-    "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
-  },
-  {
-    "file": "src/openbiliclaw/recommendation/engine.py",
-    "function": "_visual_anchor_vectors",
-    "call": "embedding.embed",
-    "family": "embedding_text",
     "route": "EmbeddingService -> independent configured embedding; free BGE adapter preserves cache"
   },
   {

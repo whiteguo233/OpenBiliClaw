@@ -6877,6 +6877,60 @@ async def test_serve_fetches_cover_anchors_only_at_sufficient_coverage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["", "timeout", "empty", "zero", "invalid", "cache"])
+async def test_serve_shares_successful_interest_vectors_between_covers_and_danmaku(
+    tmp_path: Path, failure: str
+) -> None:
+    from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
+
+    class _Uncached(_CoverVisualEmb):
+        cache_reads = 0
+
+        def lookup_cached(self, text: str) -> list[float]:
+            if text == "纪录片":
+                self.cache_reads += 1
+                if self.cache_reads == 1 and failure == "cache":
+                    raise OSError("unavailable interest cache")
+            return []
+
+        async def embed(self, text: str) -> list[float]:
+            vec = await super().embed(text)
+            if len(self.requests) == 1:
+                if failure == "timeout":
+                    raise TimeoutError("cold lookup")
+                if failure == "empty":
+                    return []
+                if failure == "zero":
+                    return [0.0] * 3
+                if failure == "invalid":
+                    return [float("nan"), 0.0, 0.0]
+            return vec
+
+        def lookup_cached_document(self, text: str) -> list[float]:
+            return [1.0, 0.0, 0.0] if text == "纪录片幕后" else []
+
+    url = "https://images.example.org/film.jpg"
+    emb = _Uncached({image_embedding_cache_key_for_url(url): [1.0, 0.0, 0.0]})
+    db = Database(tmp_path / "shared.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVfilm", title="电影纪实", relevance_score=0.80, cover_url=url)
+        _seed_visible(db, "BVplain", title="城市街景", relevance_score=0.83 if failure else 0.87)
+        db.update_danmaku_text("BVfilm", danmaku_text="纪录片幕后")
+        engine = RecommendationEngine(
+            llm=_DummyLLM(), database=db, embedding_service=emb, danmaku_enabled=True
+        )
+        page = await engine.serve(_build_profile(), limit=1)
+        # Normally both bonuses are needed. After a bad first lookup, the
+        # smaller gap checks that danmaku can still use a recovered vector.
+        assert [r.content.bvid for r in page] == ["BVfilm"]
+        assert emb.cache_reads == (2 if failure else 1)
+        assert emb.requests == ["纪录片"] * (1 if failure in ("", "cache") else 2)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_serve_cover_visual_bonus_reorders_when_active() -> None:
     """When multimodal embedding is on, an on-style cover's bounded bonus can
     overtake a slightly-higher-relevance candidate — consistent with delight.
