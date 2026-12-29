@@ -51,7 +51,7 @@
 | 无绝对日期时的时间标签 | 保留 `published_label`，不虚构绝对时间。有 published_at 时省略重复标签。 |
 | 长正文批次 | 免费模型的 typed 输入超限错误（含 service cause）沿用最多3层、6个额外请求的拆分预算，不裁切正文；单条仍超限或预算耗尽保留明确错误，不放大认证、限流或网络失败。 |
 
-公开调用签名不变：single/batch 内容投影同时服务 LLM 与 Jev；规范字段在候选池和缓存中保持原样，只清洗发给评估器的副本。LLM 缓存命名空间为 `content-eval-v9`，静态 sparse 系统提示有固定 golden。row-wire-v1 列不变，不能承载的新字段明确报错。审计范围与回归证据见[记录](../testing/2026-11-06-security-metadata.md)。
+公开调用签名不变：single/batch 内容投影同时服务 LLM 与 Jev；规范字段在候选池和缓存中保持原样，只清洗发给评估器的副本。稀疏批量评分和行表回放使用 `content-eval-v10`，单条和显式回退沿用 `content-eval-v9`，静态 sparse 系统提示有固定 golden。row-wire-v1 列不变，不能承载的新字段明确报错。审计范围与回归证据见[记录](../testing/2026-11-06-security-metadata.md)。
 
 2026-10-03：普通手动“换一批”也接入 Instagram 正式 producer → `drain_pending(..., flush=True)` → 有界推荐表达，与初始化/后台任务共用锁、预算与准入。callback 已拥有的 post-admission copy 不再重复执行；评估或文案失败映射为明确失败态，不把仅触发任务当作供给成功。
 
@@ -123,6 +123,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluation_context_fingerprint(profile)` | 对完整有效画像目录、负例、精确模型/容量/打包策略及 scorer 做 SHA-256，不含凭据或时钟 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` | 同一次调用的缓存查找、预筛、召回、模型输入和重试使用同一版画像。全命中时无需复制画像，下次调用会重新核对有效偏好。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
+| `build_canonical_evaluation_batch()` 探索模式 | 混合队列只为原策略精确等于 `explore` 的单项附加 `mode=explore`。其余项沿用默认 `normal`，平台浏览入口的名称包含 explore 时也不能自动获得例外。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 风格限额 | 先按原顺序保留每种风格得分最高的 8 条。边界同分时，从同分尾部寻找能增加话题或作者的替换。话题先看 `topic_group`，缺失时看 `topic_key`。保留唯一话题，只有同时增加话题且引入整批未见的作者时，才能用新作者换掉唯一作者。应用于新评分和命中缓存的批次，缓存仍保留原始评分。 |
 | `ContentDiscoveryEngine.evaluate_content()` / `evaluate_content_batch()` 召回文本 | 向量服务启用时，评分缓存额外核对标题、完整简介与正文。即使简介因和正文前缀重合而未传入提示，召回证据不同也分别评分。无向量服务和 Jev 沿用各自的输入标识。 |
 | `DiscoveryCandidateWrite.topic_key` / `discovered_content_to_candidate_write()` | 透传发现策略的主题键，未提供时为空。保留首个来源，不把查询字段追加到模型的评分输入。 |
@@ -405,7 +406,7 @@ typed Web API 与正式 `WebDiscoveryProducer` 不会调用这条 browser + LLM 
 
    **Reason 契约（v0.3.171 减肥）**：批量 / 单条评估 prompt 明确 reason 仅供内部诊断，不是用户文案；`score < 0.5` 写空串，`score >= 0.5` 写不超过 30 个 Unicode code points 的精炼中文。`normalize_evaluation_reason()` 在 runtime 再执行同一契约：缺失 / `None` 归一为空串，其它非字符串按 malformed member 重试，高分先 strip 再截 30 code points，低分和被 franchise / style cap 淘汰的条目强制清空。对象、eval cache 与候选持久化只接收归一化后的值。0.5 是 baked 进静态 system prompt 的常量；所有 admission 路径仍高于它，所以减掉低分诊断不会改变准入。推荐表达与 delight 文案由独立生成链产生，不展示 `relevance_reason`。
 
-   **候选 sparse JSON 已上线，row-wire 继续拒绝**：batch evaluator 默认使用 `sparse-json` canonical envelope，每次请求分配 `0..N-1` local ID，只保留 title / author 与非空正文、简介、权威 `published_at`、时长、互动、标签、目录指标、tail recall 和真实图片引用；URL、全局内容 ID、重复作者/来源字段、零值不进入模型 wire；原生回复、转发、书签指标在 v7 中保留。同平台/类型提到 batch defaults，mixed batch 才逐项携带；只有 effective context 精确等于 `explore` 才标 `mode=explore`。顶层 `evaluation_context` 另携带精确 UTC `evaluated_at`；二者只用于 `temporal_*` 判断，不改写 relevance。输出仍为严格 JSON，并要求每个成员完整携带模型拥有的八个 temporal v2 字段；多成员必须按 local ID 绑定，缺失/重复/未知成员走 bounded repair，禁止按位置误绑。真实 100×3 中 sparse 相对历史 production 的 prompt/total 中位分别节省 `27.99% / 24.05%` 并通过全部门，因此继续作为默认；sparse landing 曾把 cache namespace 从 v3 升至 v4，temporal v2 原子证据契约升至 v5，无条件 state 证据契约升至 v6，元信息补齐升至 v7。显式 `evaluation_candidate_transport="production"` 保留 pretty JSON/global-ID 回滚；`row-wire-v1` 因冻结列协议不能承载 `published_at`，编码时会明确拒绝，而且相对 sparse 的 prompt 中位只省 `2.20%`、未达锁定 `5%`，故仍严格限制为 replay-only。**入 wire 的文本统一过 `_sanitize_wire_text()` 清洗（#284）**：来源数据夹带的 C0 控制字符（`\t \r \n` 之外）与 DEL 在 `build_canonical_evaluation_batch` 边界被剥除、孤立代理项被替换，清洗后为空串的 tag 条目被丢弃，正文、简介、`published_at` 清洗后为空则整字段省略；此前单条脏候选会让 `_validate_text` 抛错、整批 burn 完 `batch_eval_attempts` 进 `failed_eval`。清洗只作用于发给 LLM 的副本，存储行保留原文；wire 校验器本身保持严格，继续拦截 LLM 响应侧的非法文本。已死信的历史行由 coordinator 启动时的 `revive_failed_eval_candidates` 自动复活重评。
+   **候选 sparse JSON 已上线，row-wire 继续拒绝**：batch evaluator 默认使用 `sparse-json` canonical envelope，每次请求分配 `0..N-1` local ID，只保留 title / author 与非空正文、简介、权威 `published_at`、时长、互动、标签、目录指标、tail recall 和真实图片引用；URL、全局内容 ID、重复作者/来源字段、零值不进入模型 wire；原生回复、转发、书签指标在 v7 中保留。同平台/类型提到 batch defaults，mixed batch 才逐项携带；当 `source_context` 为空或 `mixed` 时逐项检查 `source_strategy`，其他上下文优先。去首尾空白与统一大小写后，只有精确的 `explore` 才标 `mode=explore`。顶层 `evaluation_context` 另携带精确 UTC `evaluated_at`；二者只用于 `temporal_*` 判断，不改写 relevance。输出仍为严格 JSON，并要求每个成员完整携带模型拥有的八个 temporal v2 字段；多成员必须按 local ID 绑定，缺失/重复/未知成员走 bounded repair，禁止按位置误绑。真实 100×3 中 sparse 相对历史 production 的 prompt/total 中位分别节省 `27.99% / 24.05%` 并通过全部门，因此继续作为默认；sparse landing 曾把 cache namespace 从 v3 升至 v4，temporal v2 原子证据契约升至 v5，无条件 state 证据契约升至 v6，元信息补齐升至 v7。显式 `evaluation_candidate_transport="production"` 保留 pretty JSON/global-ID 回滚；`row-wire-v1` 因冻结列协议不能承载 `published_at`，编码时会明确拒绝，而且相对 sparse 的 prompt 中位只省 `2.20%`、未达锁定 `5%`，故仍严格限制为 replay-only。**入 wire 的文本统一过 `_sanitize_wire_text()` 清洗（#284）**：来源数据夹带的 C0 控制字符（`\t \r \n` 之外）与 DEL 在 `build_canonical_evaluation_batch` 边界被剥除、孤立代理项被替换，清洗后为空串的 tag 条目被丢弃，正文、简介、`published_at` 清洗后为空则整字段省略；此前单条脏候选会让 `_validate_text` 抛错、整批 burn 完 `batch_eval_attempts` 进 `failed_eval`。清洗只作用于发给 LLM 的副本，存储行保留原文；wire 校验器本身保持严格，继续拦截 LLM 响应侧的非法文本。已死信的历史行由 coordinator 启动时的 `revive_failed_eval_candidates` 自动复活重评。
 
 5. **按相关性、时效三态、供给层级和池子上限入推荐池**
    通过相关性阈值且 temporal disposition 为 `eligible` 的候选会先调用 `ContentDiscoveryEngine.normalize_evaluated_results()` 保留来源主题和已有大类，缺失大类只与同批已有标签做全名匹配，再交给 `cache_evaluated_results()` 复用既有 `_cache_results()` 入库逻辑，写入正式推荐池 `content_cache`。`_cache_results()` 在真正写库前会再次调用同一 admission + temporal policy，任何兼容 / 手动调用即使绕过候选队列，也不能把未评估、缺分、低分、待复审或明确过期内容写入可服务池；`review_due` 使用可逆 hold/requeue，只有 `expired` 才终态拒绝。`Database.cache_content()` 的缺省分数为 `0.0`，不再凭空赋予 `0.60`。数据库的普通取池、缓存回填、平台补位、文案预计算、池配额统计、历史推荐和 delight 出口同样使用来源感知的准入条件，所以 `explore=0.58` 能真实展示，而任意非 `explore=0.58` 仍被拒绝。写入前会检查 `count_pool_candidates()`；如果 `pool_available_count >= pool_target_count`，pipeline 直接停止 drain，runtime 也不会继续 discovery。因此“推荐池到了上限就不 discovery”的边界仍以正式可换池为准。成功 admission 的 item 会保存在 pipeline 的 `last_admitted_items` 中，供 runtime 更新 `recent_pool_topics`。
@@ -991,6 +992,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 多平台发布时间元数据 | ✅ | 十四个平台来源都只从语义明确的上游字段提取发布时间；GitHub repository 使用 `created_at`，不用发现、Star 或 `updated_at` 冒充发布日期。`published_at` 统一规范为 UTC RFC 3339，只有相对时间时写 `published_label`。两字段贯穿 `DiscoveredContent` → `discovery_candidates` → `content_cache`，重新发现时空值分别保留已有非空值；缺失/异常值默认不影响候选入队，仅显式严格发布日期偏好（`recommendation_date_weight=1`）按范围外排除（issue #257）。YouTube 配置非 `all` 日期偏好时按 channel id 抓取公开 Atom feed 补精确 `published_at`（只写 feed 的 `<published>`；RSS 未覆盖的旧视频保持 label-only）。小红书配置非 `all` 日期偏好时从 `user_posted.time` 和笔记详情 state `noteDetailMap[noteId].note.time`（epoch ms）补精确时间；搜索 / 收藏卡片本身没有时间字段，隐藏 iframe 补全单任务最多 5 条。旧缓存不联网回填，也不以发现时间、任务时间、互动时间或推荐生成时间代替发布时间。 |
 | 候选队列日期复核 | ✅ | 调整某来源的严格范围后，待评、领取窗口和已评待入库按当前配置核对。暂缓的记录不消耗名额，日期合适后可继续。 |
 | 评分前后日期复核 | ✅ | 等待画像期间被排除的候选按原租约归队，剩余条目与评分顺序保持一致。评分期间被排除的行保留结果，推迟入库。 |
+| 混合批次保留探索来源 | ✅ | 逐条区分探索与普通内容。相同内容切换模式后单独重新评分，其他缓存命中仍可复用。 |
 | 已看按站点核对 | ✅ | 外站的原生编号即使以 BV 开头也只按站点身份核对。已看的同站内容继续跳过模型评分。 |
 | 保留同分候选的不同话题和作者 | ✅ | 系列限额后，风格名额只在边界同分时调整。统计达到该分数的整批保留项，保护每个已有话题和不同作者总数。无话题的候选不能替掉有话题的卡。 |
 | 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
@@ -1094,7 +1096,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 `scripts/run_profile_diet_ab.py` 的回放引擎在候选传输审计中对对照组应用相同的空字段省略规则。`_evaluation_profile_summary()` 接受 `SoulProfile`，返回字典。该处理限于比较候选传输格式的实验，保留旧画像实验与应用回退路径原有行为。见[评分对照说明](../testing/2026-12-27-token-quality.md#批量评分分项复核)。
 
-`ContentDiscoveryEngine.evaluate_content_batch()` 的默认稀疏输入和回放用行表共用一套固定评分规则。提示显式列出全部 14 个结果字段，不提供可被复制的分数、作品或证据。兴趣与时效独立判断。缓存进入 v9，显式 `production` 回退的系统和用户消息原样保留。只有候选传输对照脚本会对两组使用相同的画像省略规则，详见[分项复核](../testing/2026-12-27-token-quality.md#批量评分分项复核)。
+`ContentDiscoveryEngine.evaluate_content_batch()` 的默认稀疏输入和回放用行表共用一套固定评分规则。提示显式列出全部 14 个结果字段，不提供可被复制的分数、作品或证据。兴趣与时效独立判断。这两种输入的缓存进入 v10，显式 `production` 回退的系统和用户消息原样保留。只有候选传输对照脚本会对两组使用相同的画像省略规则，详见[分项复核](../testing/2026-12-27-token-quality.md#批量评分分项复核)。
 
 `build_canonical_evaluation_batch()` 比较清洗后的字段，仅当简介与标题完全相同或正文以完整简介开头时省略简介。内部空格有意义。长标题被来源原样用作简介时，在 400 字上限前去重。正文完整保留。可见绝对发布时间与备用时间标签仍互斥，隐藏的备用标签不能触发免费模型补判或作为证据。默认批量评分的用户消息由 `test_sparse_json_landing_e2e.py` 的固定样本校验。
 

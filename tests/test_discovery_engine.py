@@ -6085,7 +6085,7 @@ async def test_sparse_evaluation_repairs_multi_member_results_without_ids() -> N
     assert llm.ids_by_call == [["0", "1"], ["0"], ["0"]]
 
 
-def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams() -> None:
+def test_sparse_evaluation_is_the_v10_cache_default_with_explicit_rollback_seams() -> None:
     default_engine = ContentDiscoveryEngine()
     explicit_production_engine = ContentDiscoveryEngine(evaluation_candidate_transport="production")
     sparse_engine = ContentDiscoveryEngine(evaluation_candidate_transport="sparse-json")
@@ -6130,7 +6130,7 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
     assert _DEFAULT_EVALUATION_CANDIDATE_TRANSPORT == "sparse-json"
     assert default_engine.evaluation_candidate_transport == "sparse-json"
     assert default_key == sparse_key
-    assert default_key.startswith("content-eval-v9:batch:")
+    assert default_key.startswith("content-eval-v10:batch:")
     assert default_key.endswith(":transport:sparse-json")
     assert explicit_production_key.startswith("content-eval-v9:batch:")
     assert ":transport:" not in explicit_production_key
@@ -6149,7 +6149,7 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
         profile_digest="profile",
     )
     assert single_key.startswith("content-eval-v9:single:")
-    old_batch_key = default_key.replace("content-eval-v9:", "content-eval-v8:", 1)
+    old_batch_key = default_key.replace("content-eval-v10:", "content-eval-v9:", 1)
     default_engine._set_eval_cache_entry(
         old_batch_key,
         (0.9, "old", "old", "deep_focus", ""),

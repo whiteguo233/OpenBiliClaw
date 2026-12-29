@@ -206,8 +206,39 @@ async def test_default_engine_uses_sparse_local_ids_on_cold_and_warm_prompt_path
 
     cache_keys = list(engine._eval_cache_store())  # noqa: SLF001
     assert cache_keys
-    assert all(key.startswith("content-eval-v9:batch:") for key in cache_keys)
+    assert all(key.startswith("content-eval-v10:batch:") for key in cache_keys)
     assert all(key.endswith(":transport:sparse-json") for key in cache_keys)
+
+
+@pytest.mark.asyncio
+async def test_mixed_context_keeps_explore_separate_on_cold_and_warm_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "openbiliclaw.llm.prompts.content_evaluation_clock",
+        lambda: ("2026-08-05T12:34:56Z", "2026-08-05T12:00:00Z"),
+    )
+    llm = _SparseColdWarmService()
+    engine = ContentDiscoveryEngine(llm_service=llm, eval_prefilter_mode="off")
+    profile = _profile(private=True)
+    for strategy, expected in (("explore", 0.72), ("feed", 0.71), ("explore", 0.72)):
+        cards = _landing_contents()
+        cards[1].source_strategy = strategy
+        scores = await engine.evaluate_content_batch(cards, profile, source_context="mixed")
+        assert scores == pytest.approx([0.71, expected])
+    assert len(llm.calls) == 2
+    first, second = [str(call["user_input"]) for call in llm.calls]
+    assert hashlib.sha256(first.encode()).hexdigest() == (
+        "3c7e2214a856e301a52987e637cd3b9a01326bd27bf63b0629c10ae1a1b4f993"
+    )
+    assert hashlib.sha256(first.replace(',"mode":"explore"', "").encode()).hexdigest() == (
+        _V9_SPARSE_USER_SHA256
+    )
+    # Only the changed card needs rescoring. It receives a fresh request-local ID.
+    changed = decode_sparse_evaluation_json(_candidate_block(second))
+    assert changed.local_ids == ("0",)
+    assert changed.items[0]["title"] == cards[1].title
+    assert "mode" not in changed.items[0]
 
 
 @pytest.mark.asyncio
@@ -562,7 +593,7 @@ async def test_default_sparse_candidate_pipeline_claims_evaluates_admits_and_reu
             DiscoveryCandidateWrite(
                 candidate_key=f"bilibili:BVLAND{index}",
                 source_platform="bilibili",
-                source_strategy="search",
+                source_strategy="explore" if index == 1 else "search",
                 bvid=f"BVLAND{index}",
                 content_id=f"BVLAND{index}",
                 title=f"Landing candidate {index}",
@@ -595,6 +626,9 @@ async def test_default_sparse_candidate_pipeline_claims_evaluates_admits_and_reu
     batch = decode_sparse_evaluation_json(candidate_block)
     assert batch.local_ids == ("0", "1", "2")
     assert "BVLAND" not in candidate_block
+    assert {item["title"] for item in batch.items if item.get("mode") == "explore"} == {
+        "Landing candidate 1"
+    }
     statuses = database.conn.execute(
         "SELECT status FROM discovery_candidates ORDER BY content_id"
     ).fetchall()
@@ -611,7 +645,7 @@ async def test_default_sparse_candidate_pipeline_claims_evaluates_admits_and_reu
             content_id=f"BVLAND{index}",
             title=f"Landing candidate {index}",
             source_platform="bilibili",
-            source_strategy="search",
+            source_strategy="explore" if index == 1 else "search",
         )
         for index in range(3)
     ]

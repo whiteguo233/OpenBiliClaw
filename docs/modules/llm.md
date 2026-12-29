@@ -103,11 +103,12 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 已实现能力 | 契约 |
 | --- | --- |
 | 批量评分提示 | 稀疏输入使用独立的静态规则，保留 13 类观看方式、批内系列归一、低分空理由、封面与负反馈判断、8 项时效校验。 |
+| `build_batch_content_evaluation_prompt()` | 默认稀疏评估保留固定的 `mode=normal` 与 `mode=explore` 指令。混合批次的例外只写在对应候选上。 |
 | sparse 评估元信息 | 保留原生回复/转发/书签数、缺少绝对日期时的原始时间标签、GitHub 有界语义元信息。静态提示说明同义计数不能相加、缺失不等于零、仓库推送不等于发布时间。 |
 | 免费评估上下文保护 | `SponsoredRequestTooLargeError` 保留类型和 cause；Discovery 对多条候选有界拆分，未修改模型窗口、签名合同或正文。单条超限仍报错。 |
 | 免费觉察上下文保护 | 觉察检查上游返回的超限类型及既有结构化输出约束。移除可选回看后按需拆批，使用原路由、预算和证据校验。 |
 
-公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。v9 的用户消息有独立摘要校验，系统提示固定样本为 `tests/golden/evaluation/sparse-system-v9.txt`。
+公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。常规批次沿用 v9 用户消息摘要，混合来源下的探索项有 v10 独立摘要校验。系统提示固定样本为 `tests/golden/evaluation/sparse-system-v9.txt`。
 
 ## 免费结构化输出约束（2026-11-06）
 
@@ -220,6 +221,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | v0.3.164 LLM 失败安全边界 | ✅ | `describe_llm_failure()` 识别 moderation、鉴权、额度/限流、provider/service 超时与空响应；`safe_llm_failure_message()` 为 API / CLI / OpenClaw 的公共边界提供固定安全兜底，未知异常不回传上游文本 |
 | 异常报警钩子（未发布） | ✅ | `LLMRegistry` 的 fallback 链与精确路由在每个 provider 失败点调用 `record_diagnostics_alert()`：429 → `rate_limited`、鉴权 → `auth_failed`、超时 → `timeout`、空/坏响应 → `bad_response`、其它 provider 异常 → `provider_error`，全部实例失败追加 error 级 `all_providers_failed`；告警进入进程内环形缓冲并由 `/api/diagnostics/alerts` 与 runtime-stream `diagnostics.alert` 事件暴露（见 [api 模块](api.md)），记录本身永不抛错、不影响 fallback 行为 |
 | v0.3.160+ Discovery 统一评估契约 | ✅ | 单条与 batch 内容评估 prompt 仅允许 `explore` 保留主题距离例外；`search` / `trending` / `hot` / `feed` / `related_chain` / `channel` / `creator` 及所有平台不得获得基础分、自动加分、较低门槛或事后画像关联，明显不匹配内容允许低于 admission 门槛 |
+| 混合来源的探索标记 | ✅ | 原策略为 `explore` 的候选在混合队列也能按探索标准评分，不额外加分，不影响同批普通项。 |
 | 时间中性相关性 + 语义时效分型 | ✅ | `content_evaluation_clock()` 同时生成精确 UTC 评估时间和独立小时缓存桶；单条 / batch prompt 只把精确值放在 user message 的 `<evaluation_context>.evaluated_at`。`score` 不因内容新旧或缺时间变化，模型另行输出 `breaking/current/versioned/evergreen/historical/unknown`、置信度和简短理由；缺失或非法三元组整体降级为 `unknown/0/''`，不会废弃有效 relevance。system prompt 仍是模块级静态常量，推荐池补分类复用相同契约，eval cache namespace 升至 v4 隔离旧评分语义。 |
 | 4.5 核心记忆加载 | ✅ | 统一 core memory 注入入口，覆盖 Soul 全链路 |
 | 多平台补词输入 | ✅ | 固定的供给表说明各平台的检索语言和内容形式，不提供可照抄的示例词。相同平台内只发送一次完全相同的历史词，保留首次出现顺序与所有不同写法。 |

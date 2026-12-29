@@ -197,6 +197,7 @@ _RAW_CANDIDATE_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     default=False,
 )
 _EVAL_BATCH_CACHE_VERSION = "content-eval-v9"
+_SPARSE_EVAL_CACHE_VERSION = "content-eval-v10"
 _EMBEDDING_PREFILTER_DEFAULT_MODE = "shadow"
 _EMBEDDING_PREFILTER_MODES = {"off", "shadow", "enforce"}
 _EVAL_SCORER_DEFAULT = "llm"
@@ -3716,8 +3717,9 @@ class ContentDiscoveryEngine:
             evaluator = self._jev_evaluator
             assert evaluator is not None
             transport_suffix += f":evaluator:{evaluator.cache_namespace}"
+        version = _SPARSE_EVAL_CACHE_VERSION if sparse else _EVAL_BATCH_CACHE_VERSION
         return (
-            f"{_EVAL_BATCH_CACHE_VERSION}:batch:"
+            f"{version}:batch:"
             f"{cache_content_identity}:content:{prompt_digest}:"
             f"evaluation_bucket:{evaluation_bucket}:"
             f"profile:{profile_digest}:neg:{negative_digest}:"

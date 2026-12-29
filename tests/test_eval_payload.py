@@ -234,6 +234,39 @@ def test_canonical_sparse_batch_only_grants_exact_explore_strategy_mode() -> Non
     assert batch.items[1]["mode"] == "explore"
 
 
+@pytest.mark.parametrize(
+    ("context", "strategy", "explore"),
+    [
+        (" MiXeD ", " Explore ", True),
+        ("mixed", "xhs-extension-explore", False),
+        ("mixed", "explore:topic", False),
+        ("mixed", "feed", False),
+        ("", "explore", True),
+        ("search", "explore", False),
+        ("explore", "search", True),
+    ],
+)
+def test_only_exact_explore_is_eligible_for_exploration_scoring(
+    context: str, strategy: str, explore: bool
+) -> None:
+    batch = build_canonical_evaluation_batch(
+        [
+            {
+                "source_platform": "bilibili",
+                "content_type": "video",
+                "title": "样本",
+                "source_context": context,
+                "source_strategy": strategy,
+            }
+        ]
+    )
+    assert batch.defaults["mode"] == "normal"
+    if explore:
+        assert batch.items[0]["mode"] == "explore"
+    else:
+        assert "mode" not in batch.items[0]
+
+
 def test_canonical_sparse_batch_only_emits_valid_positive_numeric_shapes() -> None:
     batch = build_canonical_evaluation_batch(
         [

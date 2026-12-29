@@ -165,8 +165,11 @@ def _is_positive_number(value: object) -> bool:
 
 
 def _is_explore(item: Mapping[str, object]) -> bool:
-    effective_context = item.get("source_context") or item.get("source_strategy")
-    return _text(effective_context).strip().lower() == "explore"
+    context = _text(item.get("source_context")).strip().lower()
+    # "mixed" describes the queue, not the admission policy of each row.
+    if not context or context == "mixed":
+        context = _text(item.get("source_strategy")).strip().lower()
+    return context == "explore"
 
 
 def _homogeneous_default(values: Sequence[str]) -> str | None:
