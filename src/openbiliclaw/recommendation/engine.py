@@ -4248,6 +4248,7 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         fallback_to_single: bool = True,
+        pending_only: bool = False,
         original_batch: tuple[DiscoveredContent, ...] = (),
         reserved_expressions: set[str] | None = None,
     ) -> int:
@@ -4255,19 +4256,35 @@ class RecommendationEngine:
         generated = await self._generate_batch_expressions(
             batch, profile, original_batch=original_batch, reserved_expressions=reserved_expressions
         )
+        persist = getattr(self._database, "persist_pending_pool_copies", None)
+        written: set[str] | None = None
+        if pending_only and callable(persist):
+            originals = {item.bvid: item for item in batch}
+
+            def matches(row: dict[str, Any]) -> bool:
+                current = self._rows_to_discovered([row])[0]
+                return self._same_copy_inputs(originals[current.bvid], current)
+
+            written = persist(
+                {batch[i].bvid: pair for i, pair in generated.items()}, matches=matches
+            )
+        completed = 0
         for index, (expression, topic_label) in generated.items():
             item = batch[index]
-            self._database.update_pool_copy(
-                item.bvid,
-                expression=expression,
-                topic_label=topic_label,
-            )
+            if written is None:
+                self._database.update_pool_copy(
+                    item.bvid, expression=expression, topic_label=topic_label
+                )
+            elif item.bvid not in written:
+                continue
             item.pool_expression = expression
             item.pool_topic_label = topic_label
+            completed += 1
+        # A valid response for a superseded card is not a malformed answer.
         missing = tuple(item for i, item in enumerate(batch) if i not in generated)
         if missing:
-            raise ExpressionBatchMalformed(missing, len(generated))
-        return len(generated)
+            raise ExpressionBatchMalformed(missing, completed)
+        return completed
 
     async def _generate_batch_expressions(
         self,
@@ -4424,6 +4441,12 @@ class RecommendationEngine:
             reserved_expressions.update(expression for expression, _ in distinct.values())
         return distinct
 
+    @staticmethod
+    def _same_copy_inputs(original: DiscoveredContent, current: DiscoveredContent) -> bool:
+        return current.item_key == original.item_key and _expression_content_summary(
+            current, batched=True
+        ) == _expression_content_summary(original, batched=True)
+
     def _still_pending_copy(
         self, items: list[DiscoveredContent], *, limit: int
     ) -> list[DiscoveredContent]:
@@ -4435,9 +4458,7 @@ class RecommendationEngine:
             item
             for item in items
             if (current := pending.get(item.bvid)) is not None
-            and current.item_key == item.item_key
-            and _expression_content_summary(current, batched=True)
-            == _expression_content_summary(item, batched=True)
+            and self._same_copy_inputs(item, current)
         ]
 
     async def _precompute_batch_with_split_retry(
@@ -4472,6 +4493,7 @@ class RecommendationEngine:
                     items,
                     profile,
                     fallback_to_single=False,
+                    pending_only=pending_limit > 0,
                     original_batch=original if depth else (),
                     reserved_expressions=reserved_expressions,
                 )

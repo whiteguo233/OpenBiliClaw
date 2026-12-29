@@ -13007,6 +13007,55 @@ class Database:
             candidate_rows=tuple(ordered),
         )
 
+    def persist_pending_pool_copies(
+        self,
+        copies: Mapping[str, tuple[str, str]],
+        *,
+        matches: Callable[[dict[str, Any]], bool],
+    ) -> set[str]:
+        """Write only unfinished, unchanged cards under one writer lock.
+
+        Keys are storage BVIDs and values are (expression, topic label).
+        The caller checks the prompt evidence synchronously against each row.
+        """
+        valid = {
+            key: pair
+            for key, pair in copies.items()
+            if key and all(value.strip() and not is_model_copy_artifact(value) for value in pair)
+        }
+        if not valid:
+            return set()
+        written: set[str] = set()
+        # A private in-memory database cannot use a second connection.
+        transaction = self.conn if str(self._db_path) == ":memory:" else self.write_tx()
+        with transaction as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            time_filter = self._pool_time_filter()
+            placeholders = ",".join("?" for _ in valid)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM content_cache AS c
+                WHERE c.bvid IN ({placeholders})
+                  AND COALESCE(c.pool_status, 'fresh') = 'fresh'
+                  AND COALESCE(c.feedback_type, '') != 'dislike'
+                  AND (COALESCE(c.pool_expression, '') = ''
+                       OR COALESCE(c.pool_topic_label, '') = '')
+                  AND NOT EXISTS (SELECT 1 FROM seen_items WHERE item_key = c.item_key)
+                  AND NOT EXISTS (SELECT 1 FROM recommendations WHERE bvid = c.bvid)
+                """,
+                tuple(valid),
+            ).fetchall()
+            for row in rows:
+                current = dict(row)
+                if time_filter.allows(current) and matches(current):
+                    written.add(str(current["bvid"]))
+            conn.executemany(
+                "UPDATE content_cache SET pool_expression = ?, pool_topic_label = ? WHERE bvid = ?",
+                [(*pair, key) for key, pair in valid.items() if key in written],
+            )
+        return written
+
     def update_pool_copy(
         self,
         bvid: str,

@@ -8,6 +8,7 @@ import logging
 import tempfile
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -5588,6 +5589,45 @@ async def test_copy_retry_does_not_reuse_stale_evidence_or_fill_a_closed_deficit
             assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 4
             assert llm.batch_sizes == [4, 4]
             assert all("更正" in r["pool_expression"] for r in db.get_cached_content(limit=4))
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [0, 6])
+async def test_delayed_copy_commits_only_current_rows_without_retrying_stale_answers(
+    tmp_path: Path, target: int
+) -> None:
+    db = _pending_copy_pool(tmp_path, 6)
+    keys = [f"BVBacklog{i:03}" for i in range(6)]
+    try:
+        llm = _CopyReadyExpressionLLM(block_first=True)
+        engine = RecommendationEngine(llm=llm, database=db, copy_ready_target_count=target)
+        work = asyncio.create_task(engine.drain_pending_expression_copy(profile=_build_profile()))
+        await asyncio.wait_for(llm.entered.wait(), timeout=10)
+        with closing(Database(tmp_path / "copy.db")) as other:
+            other.initialize()
+            other.update_pool_copy(keys[0], expression="刚确认的推荐", topic_label="胶片")
+            other._execute_write(
+                "UPDATE content_cache SET title='修订后的标题' WHERE bvid=?", (keys[1],)
+            )
+            other.mark_items_seen("bilibili", [keys[2]])
+            rid = other.insert_recommendation(keys[3], confidence=0.9)
+            other.update_recommendation_feedback(rid, feedback_type="dislike")
+            other._execute_write(
+                "UPDATE content_cache SET body_text='补充说明' WHERE bvid=?", (keys[4],)
+            )
+        llm.release.set()
+
+        assert await work == 1
+        assert llm.batch_sizes == [6]
+        rows = {r["bvid"]: r for r in db.get_cached_content(limit=10)}
+        assert rows[keys[0]]["pool_expression"] == "刚确认的推荐"
+        assert rows[keys[0]]["pool_topic_label"] == "胶片"
+        assert all(not rows[k]["pool_expression"] for k in keys[1:5])
+        assert "主题005" in rows[keys[5]]["pool_expression"]
+        assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 2
+        assert llm.batch_sizes == [6, 2]
     finally:
         db.close()
 

@@ -779,6 +779,7 @@ async def test_real_provider_openclaw_one_shot_refill_uses_single_copy_owner(
             callback_profile: Any,
             *,
             fallback_to_single: bool = True,
+            pending_only: bool = False,
             original_batch: tuple[DiscoveredContent, ...] = (),
             reserved_expressions: set[str] | None = None,
         ) -> int:
@@ -790,6 +791,7 @@ async def test_real_provider_openclaw_one_shot_refill_uses_single_copy_owner(
                     batch,
                     callback_profile,
                     fallback_to_single=fallback_to_single,
+                    pending_only=pending_only,
                     original_batch=original_batch,
                     reserved_expressions=reserved_expressions,
                 )

@@ -7080,6 +7080,52 @@ def test_serve_feedback_window_counts_only_preference_signals(tmp_path: Path) ->
         db.close()
 
 
+@pytest.mark.parametrize("private", [False, True])
+def test_pending_copy_batch_rolls_back_on_a_late_write_failure(
+    tmp_path: Path, private: bool
+) -> None:
+    db = Database(tmp_path / "batch-copy.db")
+    db.initialize()
+    if private:
+        # Initialization runs migrations on additional connections. Copy
+        # the resulting schema into one private SQLite handle for this case.
+        memory = Database(":memory:")
+        memory._conn = memory._new_connection(enforce_foreign_keys=True)
+        db.conn.backup(memory.conn)
+        db.close()
+        db = memory
+    try:
+        for key in ("BVfirst", "BVsecond", "BVinvalid", "BVother"):
+            db.cache_content(key, title=key, relevance_score=0.9)
+        db.conn.execute(
+            """
+            CREATE TRIGGER reject_next_copy BEFORE UPDATE OF pool_expression ON content_cache
+            WHEN EXISTS (SELECT 1 FROM content_cache WHERE COALESCE(pool_expression, '') <> '')
+            BEGIN SELECT RAISE(ABORT, 'second copy'); END
+            """
+        )
+        db.conn.commit()
+        copies = {
+            "BVfirst": ("夜空观察", "星图"),
+            "BVsecond": ("长曝光实测", "摄影"),
+            "BVinvalid": ("梗感强度：low。情绪温度: WARM。", "提示"),
+            "BVother": ("已经换了素材", "书画"),
+        }
+
+        def eligible(row: dict[str, Any]) -> bool:
+            return row["bvid"] != "BVother"
+
+        with pytest.raises(sqlite3.IntegrityError, match="second copy"):
+            db.persist_pending_pool_copies(copies, matches=eligible)
+        assert not any(row["pool_expression"] for row in db.get_cached_content())
+        db.conn.execute("DROP TRIGGER reject_next_copy")
+        db.conn.commit()
+        assert db.persist_pending_pool_copies(copies, matches=eligible) == {"BVfirst", "BVsecond"}
+        assert db.persist_pending_pool_copies(copies, matches=eligible) == set()
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("field", ["expression", "topic_label"])
 def test_pool_copy_preserves_valid_text_when_the_writer_echoes_tone_settings(
     tmp_path: Path, field: str
