@@ -1101,13 +1101,24 @@ class OpenClawAdapter:
                 metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
                 stored_id = _as_text(metadata.get("bvid"), _as_text(metadata.get("content_id")))
                 stored_type = _as_text(metadata.get("feedback_type")).lower()
-                if stored_id != identifier or stored_type != request.response:
+                stored_platform = normalize_source_platform(metadata.get("source_platform"))
+                requested_platform = normalize_source_platform(request.source_platform or "web")
+                if (
+                    stored_id != identifier
+                    or stored_type != request.response
+                    or stored_platform != requested_platform
+                    or metadata.get("source") != "delight_response"
+                ):
                     raise AdapterValidationError(
                         "request_id was already used for a different delight reaction."
                     )
 
+            project = getattr(self.services.database, "project_delight_feedback", None)
             execute_write = getattr(self.services.database, "_execute_write", None)
-            if callable(execute_write):
+            projected_bvid = identifier
+            if callable(project):
+                projected_bvid = project(item_receipt.event_id, duplicate=item_receipt.duplicate)
+            elif callable(execute_write):
                 clauses: list[str] = []
                 params: list[object] = []
                 bvid = str(request.bvid or "").strip()
@@ -1153,16 +1164,16 @@ class OpenClawAdapter:
                             f"WHERE {where_sql}",
                             tuple(params),
                         )
-            if request.response == "dislike":
+            if projected_bvid and request.response == "dislike":
                 marker = getattr(self.services.runtime_controller, "mark_delight_sent", None)
                 if not callable(marker):
                     marker = getattr(self.services.database, "mark_delight_notified", None)
                 if callable(marker):
-                    marker(identifier)
+                    marker(projected_bvid)
             immediate = getattr(
                 self.services.soul_engine, "record_immediate_feedback_cognition", None
             )
-            if item_receipt.inserted and callable(immediate):
+            if projected_bvid is not None and item_receipt.inserted and callable(immediate):
                 with _suppress_exceptions("delight feedback cognition follow-up"):
                     immediate(
                         feedback_type=request.response,

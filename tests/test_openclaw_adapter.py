@@ -2615,6 +2615,47 @@ async def test_delight_feedback_is_durable_and_idempotent() -> None:
     assert first.event_id == second.event_id
 
 
+@pytest.mark.asyncio
+async def test_surprise_retry_uses_the_committed_platform_and_latest_vote(tmp_path: Path) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.event_ingress import EventIngressService
+
+    with closing(Database(tmp_path / "surprise.db")) as db:
+        memory = MemoryManager(tmp_path / "data", database=db)
+        memory.initialize()
+        for platform in ("zhihu", "v2ex"):
+            db.cache_content(
+                f"{platform}:123", source_platform=platform, content_id="123", title="主题"
+            )
+        sent: list[str] = []
+        adapter = OpenClawAdapter(
+            services=SimpleNamespace(
+                database=db,
+                event_ingress=EventIngressService(memory),
+                runtime_controller=SimpleNamespace(mark_delight_sent=sent.append),
+                soul_engine=object(),
+            )
+        )
+
+        def vote(platform: str, kind: str) -> DelightFeedbackRequest:
+            return DelightFeedbackRequest(
+                source_platform=platform, content_id="123", response=kind, request_id=f"vote-{kind}"
+            )
+
+        first = await adapter.respond_delight(vote("zhihu", "dislike"))
+        await adapter.respond_delight(vote("zhihu", "like"))
+        delayed = await adapter.respond_delight(vote("zhihu", "dislike"))
+        assert delayed.duplicate and delayed.event_id == first.event_id
+        assert dict(db.conn.execute("SELECT item_key, feedback_type FROM content_cache")) == {
+            "zhihu:123": "like",
+            "v2ex:123": None,
+        }
+        assert sent == ["zhihu:123"]
+        with pytest.raises(AdapterValidationError):
+            await adapter.respond_delight(vote("v2ex", "dislike"))
+        assert len(memory.query_events(event_types=["feedback"], limit=5)) == 2
+
+
 class _DurableChatDatabase(_FakeDatabase):
     def __init__(self) -> None:
         super().__init__()

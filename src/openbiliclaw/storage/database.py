@@ -14013,6 +14013,147 @@ class Database:
             (feedback_type, recommendation_id),
         )
 
+    @staticmethod
+    def _delight_feedback_target_on(
+        conn: sqlite3.Connection, metadata: dict[str, Any]
+    ) -> sqlite3.Row | None:
+        """Resolve a surprise event to one cached item, never by a bare cross-site ID."""
+        if (
+            metadata.get("event_namespace") != "recommendation"
+            or metadata.get("source") != "delight_response"
+            or metadata.get("feedback_type") not in ("like", "dislike")
+        ):
+            return None
+        bvid = str(metadata.get("bvid") or "").strip()
+        content_id = str(metadata.get("content_id") or "").strip()
+        platform = normalize_source_platform(metadata.get("source_platform"))
+        # The web endpoint uses 'web' for the producer and the storage BVID
+        # (which is unique across sites) as its target.
+        fields = """
+            SELECT item_key, bvid, source_platform, feedback_type, feedback_at, delight_notified
+            FROM content_cache
+        """
+        if bvid:
+            row: sqlite3.Row | None = conn.execute(fields + " WHERE bvid = ?", (bvid,)).fetchone()
+            if row is not None:
+                if platform not in ("", "web", normalize_source_platform(row["source_platform"])):
+                    return None
+                return row
+        identifier = bvid or content_id
+        if not identifier:
+            return None
+        if ":" in identifier:
+            item_key = _normalize_content_history_item_key(identifier)
+            if platform not in ("", "web", item_key.partition(":")[0]):
+                return None
+        else:
+            family = "bilibili" if platform in ("", "web") else platform
+            item_key = f"{family}:{identifier}"
+        if not item_key:
+            return None
+        row = conn.execute(
+            fields + " WHERE item_key != '' AND item_key = ?", (item_key,)
+        ).fetchone()
+        return row
+
+    @classmethod
+    def _newer_feedback_on(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        event_id: int,
+        item_key: str | None,
+        recommendation_id: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Check the individual card and the shared content within the same writer lock."""
+        # idx_events_type_id bounds both checks to actions after this event.
+        newer = conn.execute(
+            f"""
+            WITH later AS (
+                SELECT CASE WHEN json_valid(metadata) THEN metadata END AS meta
+                FROM events WHERE event_type = 'feedback' AND id > ?
+            )
+            SELECT count(*) AS for_content, max(r.id = ?) AS for_card
+            FROM later CROSS JOIN recommendations r
+            WHERE r.id = json_extract(meta, '$.recommendation_id')
+              AND (r.id = ? OR {_RECOMMENDATION_ITEM_KEY_SQL} = ?)
+              AND json_extract(meta, '$.feedback_type')
+                  IN ('like', 'dislike', 'comment', 'dismiss', 'skip', 'explicit_request')
+              AND (
+                  json_extract(meta, '$.event_namespace') = 'recommendation'
+                  OR (json_extract(meta, '$.event_namespace') IS NULL AND (
+                      json_extract(meta, '$.bvid') = r.bvid
+                      OR json_extract(meta, '$.batch_ref') IS NOT NULL
+                  ))
+              )
+            """,
+            (event_id, recommendation_id, recommendation_id, item_key),
+        ).fetchone()
+        if newer["for_content"] or not item_key:
+            return bool(newer["for_card"]), bool(newer["for_content"])
+        rows = conn.execute(
+            """
+            SELECT metadata FROM events
+            WHERE event_type = 'feedback' AND id > ?
+              AND json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.source')
+                  = 'delight_response'
+            ORDER BY id DESC
+            """,
+            (event_id,),
+        )
+        for row in rows:
+            target = cls._delight_feedback_target_on(conn, cls._decode_event_metadata(dict(row)))
+            if target is not None and target["item_key"] == item_key:
+                return False, True
+        return False, False
+
+    def project_delight_feedback(self, event_id: int, *, duplicate: bool = False) -> str | None:
+        """Return the BVID when the committed vote still needs its follow-up actions."""
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT metadata, created_at FROM events WHERE id = ? AND event_type = 'feedback'",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Missing delight feedback event")
+            metadata = self._decode_event_metadata(dict(row))
+            target = self._delight_feedback_target_on(conn, metadata)
+            if target is None or not target["item_key"]:
+                return None
+            if (
+                duplicate
+                and target["feedback_at"] == row["created_at"]
+                and target["feedback_type"] == metadata["feedback_type"]
+                and (metadata["feedback_type"] == "like" or target["delight_notified"])
+            ):
+                # A completed retry must not restart the proactive cooldown
+                # or wake another refill. An interrupted write can still repair.
+                return None
+            _, newer = self._newer_feedback_on(conn, event_id=event_id, item_key=target["item_key"])
+            if newer:
+                return None
+            if metadata["feedback_type"] == "like":
+                # Keep the existing surprise-like floor and leave unopened
+                # items available. A retry must retain the original event time.
+                conn.execute(
+                    """
+                    UPDATE content_cache SET feedback_type = 'like', feedback_at = ?,
+                        relevance_score = MAX(COALESCE(relevance_score, 0.5), 0.65)
+                    WHERE bvid = ?
+                    """,
+                    (row["created_at"], target["bvid"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE content_cache SET pool_status = 'purged_by_dislike',
+                        feedback_type = 'dislike', feedback_at = ?
+                    WHERE bvid = ?
+                    """,
+                    (row["created_at"], target["bvid"]),
+                )
+            return str(target["bvid"] or "")
+
     def _project_feedback_event(
         self, recommendation_id: int, event_id: int, kind: str, note: str
     ) -> None:
@@ -14032,32 +14173,13 @@ class Database:
             if event is None:
                 raise ValueError("Mismatched recommendation feedback event")
 
-            # Resolve both scopes under the same writer lock. The cache is
-            # shared across cards, whereas each recommendation owns its note.
-            # idx_events_type_id bounds the scan to feedback after this event.
-            newer = conn.execute(
-                f"""
-                WITH later AS (
-                    SELECT CASE WHEN json_valid(metadata) THEN metadata END AS meta
-                    FROM events WHERE event_type = 'feedback' AND id > ?
-                )
-                SELECT count(*) AS for_content, max(r.id = ?) AS for_card
-                FROM later CROSS JOIN recommendations r
-                WHERE r.id = json_extract(meta, '$.recommendation_id')
-                  AND (r.id = ? OR {_RECOMMENDATION_ITEM_KEY_SQL} = ?)
-                  AND json_extract(meta, '$.feedback_type')
-                      IN ('like', 'dislike', 'comment', 'dismiss', 'skip', 'explicit_request')
-                  AND (
-                      json_extract(meta, '$.event_namespace') = 'recommendation'
-                      OR (json_extract(meta, '$.event_namespace') IS NULL AND (
-                          json_extract(meta, '$.bvid') = r.bvid
-                          OR json_extract(meta, '$.batch_ref') IS NOT NULL
-                      ))
-                  )
-                """,
-                (event_id, recommendation_id, recommendation_id, event["item_key"]),
-            ).fetchone()
-            if newer["for_card"]:
+            for_card, for_content = self._newer_feedback_on(
+                conn,
+                event_id=event_id,
+                item_key=event["item_key"],
+                recommendation_id=recommendation_id,
+            )
+            if for_card:
                 return
             conn.execute(
                 """
@@ -14067,7 +14189,7 @@ class Database:
                 """,
                 (kind, kind, note, event["created_at"], recommendation_id),
             )
-            if not newer["for_content"]:
+            if not for_content:
                 conn.execute(
                     """
                     UPDATE content_cache

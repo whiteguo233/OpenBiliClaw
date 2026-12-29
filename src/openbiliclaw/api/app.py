@@ -12900,18 +12900,28 @@ def create_app(
             await _refresh_delight_supply()
             return reaction_response("dismissed")
 
+        project = getattr(ctx.database, "project_delight_feedback", None)
+        if (
+            response_type in {"like", "dislike"}
+            and callable(project)
+            and project(reaction_receipt.event_id, duplicate=reaction_receipt.duplicate) is None
+        ):
+            # The receipt is valid even after a newer action took effect.
+            return reaction_response("liked" if response_type == "like" else "disliked")
+
         if response_type == "like":
             # User marks this delight as liked WITHOUT having opened the
             # video. Treat as a strong positive feedback signal: boost
             # the row's relevance score and record a cognition update so
             # downstream scoring + UI both reflect the preference.
-            ctx.database._execute_write(
-                "UPDATE content_cache SET feedback_type='like', "
-                "feedback_at=CURRENT_TIMESTAMP, "
-                "relevance_score=MAX(COALESCE(relevance_score, 0.5), 0.65) "
-                "WHERE bvid = ?",
-                (bvid,),
-            )
+            if not callable(project):
+                ctx.database._execute_write(
+                    "UPDATE content_cache SET feedback_type='like', "
+                    "feedback_at=CURRENT_TIMESTAMP, "
+                    "relevance_score=MAX(COALESCE(relevance_score, 0.5), 0.65) "
+                    "WHERE bvid = ?",
+                    (bvid,),
+                )
             label = title or bvid
             if reaction_receipt.inserted:
                 _record_probe_cognition(
@@ -12932,12 +12942,13 @@ def create_app(
             return reaction_response("liked")
 
         if response_type == "dislike":
-            ctx.database._execute_write(
-                "UPDATE content_cache SET pool_status = 'purged_by_dislike', "
-                "feedback_type='dislike', feedback_at=CURRENT_TIMESTAMP "
-                "WHERE bvid = ?",
-                (bvid,),
-            )
+            if not callable(project):
+                ctx.database._execute_write(
+                    "UPDATE content_cache SET pool_status = 'purged_by_dislike', "
+                    "feedback_type='dislike', feedback_at=CURRENT_TIMESTAMP "
+                    "WHERE bvid = ?",
+                    (bvid,),
+                )
             mark_delight_consumed()
             label = title or bvid
             if reaction_receipt.inserted:
