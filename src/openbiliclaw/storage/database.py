@@ -5,7 +5,7 @@ content cache, and recommendation history.
 """
 
 # [INPUT]: SQLite 数据库、规范化事件与推荐/来源持久化请求
-# [OUTPUT]: 事件读写与迁移、拒绝模型整段回答和语气设置回显、惊喜与普通库存共享精确 Top-K 占位
+# [OUTPUT]: 事件读写与迁移、推荐时效与日期筛选、回显拦截、惊喜与普通库存共享精确 Top-K 占位
 # [POS]: 所有 durable 事件字段的最终存储边界，负责兼容迁移而不推断未知来源
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -121,10 +121,7 @@ from openbiliclaw.sources.platforms import (
 
 if TYPE_CHECKING:
     from openbiliclaw.recommendation.exclusion import PoolServeBackfill
-    from openbiliclaw.recommendation.publication_preference import (
-        PublicationDatePreference,
-        PublicationDateWindow,
-    )
+    from openbiliclaw.recommendation.publication_preference import PublicationDateWindow
     from openbiliclaw.saved_sync.extension_broker import ExtensionNativeSaveJob
 
 logger = logging.getLogger(__name__)
@@ -338,6 +335,33 @@ class PoolPlatformAvailability:
 
     total_available: int
     by_platform: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _PoolTimeFilter:
+    """One calendar snapshot per scan. Keep review eligibility separate."""
+
+    now: datetime
+    window: PublicationDateWindow | None
+
+    def allows_publication(self, row: Mapping[str, Any]) -> bool:
+        """Check the strict date only, even for a row awaiting temporal review."""
+        if self.window is None:
+            return True
+        # Pending cards project source as source_strategy. Legacy rows can
+        # lack a platform in either projection.
+        platform = row.get("source_platform") or _pool_row_source_family(
+            row, strategy_key="source" if "source" in row else "source_strategy"
+        )
+        if normalize_source_platform(platform) != _BILIBILI_SOURCE_FAMILY:
+            return True
+        return self.window.contains_value(row.get("published_at"), now=self.now)
+
+    def allows(self, row: Mapping[str, Any]) -> bool:
+        """Check both gates for serving, never for retiring stored rows."""
+        return self.allows_publication(row) and Database._temporal_eligibility_for_row(
+            row, now=self.now
+        )
 
 
 @dataclass(frozen=True)
@@ -2350,17 +2374,23 @@ class Database:
 
     def get_recommendation_publication_window(self) -> PublicationDateWindow | None:
         """Return the current strict window for validating cached pending cards."""
+        return self._pool_time_filter().window
+
+    def _pool_time_filter(self, now: datetime | None = None) -> _PoolTimeFilter:
+        effective_now = now or datetime.now(UTC)
         preference = self._publication_date_preference
         if preference is None:
-            return None
+            return _PoolTimeFilter(effective_now, None)
         from openbiliclaw.recommendation.publication_preference import (
             PublicationDatePreference,
             resolve_publication_window,
         )
 
         if not isinstance(preference, PublicationDatePreference) or preference.weight < 1.0:
-            return None
-        return resolve_publication_window(preference, now=datetime.now(UTC))
+            return _PoolTimeFilter(effective_now, None)
+        return _PoolTimeFilter(
+            effective_now, resolve_publication_window(preference, now=effective_now)
+        )
 
     def set_source_publication_date_preferences(
         self,
@@ -2489,39 +2519,6 @@ class Database:
             return {
                 source: dict(stats) for source, stats in self._publication_date_filter_stats.items()
             }
-
-    def _publication_date_row_is_eligible(
-        self,
-        row: Mapping[str, Any],
-        *,
-        now: datetime | None = None,
-    ) -> bool:
-        """Apply strict Bilibili date preference without deleting stored rows."""
-        preference = self._publication_date_preference
-        if preference is None:
-            return True
-        try:
-            from openbiliclaw.recommendation.publication_preference import (
-                evaluate_publication_preference,
-            )
-
-            decision = evaluate_publication_preference(
-                # Pending cards expose the strategy under a private alias.
-                # Legacy rows can have an empty platform in both projections.
-                source_platform=(
-                    row.get("source_platform")
-                    or _pool_row_source_family(
-                        row, strategy_key="source" if "source" in row else "source_strategy"
-                    )
-                ),
-                published_at=row.get("published_at", ""),
-                preference=cast("PublicationDatePreference", preference),
-                now=now,
-            )
-        except (TypeError, ValueError):
-            logger.warning("Ignoring invalid publication preference in pool read", exc_info=True)
-            return True
-        return decision.eligible
 
     def _read_schema_version(self) -> int:
         """Return the highest persisted schema_version, or 0 if not yet initialized."""
@@ -9068,12 +9065,8 @@ class Database:
             """,
             (*admission_params, *platform_params),
         )
-        temporal_now = datetime.now(UTC)
-        rows = [
-            item
-            for item in map(dict, cursor)
-            if self._pool_time_is_eligible(item, now=temporal_now)
-        ]
+        time_filter = self._pool_time_filter()
+        rows = [item for item in map(dict, cursor) if time_filter.allows(item)]
         rows = self._exclude_viewed_rows(
             rows,
             self.get_recent_viewed_content_keys(),
@@ -9778,12 +9771,12 @@ class Database:
         if limit is not None and limit <= 0:
             return []
         filtered: list[dict[str, Any]] = []
-        effective_now = now or datetime.now(UTC)
+        time_filter = self._pool_time_filter(now)
         for row in rows:
             row_dict = dict(row)
             if not str(row_dict.get("bvid", "")).strip():
                 continue
-            if not self._pool_time_is_eligible(row_dict, now=effective_now):
+            if not time_filter.allows(row_dict):
                 continue
             if Database._is_viewed_row(row_dict, viewed_content_keys):
                 continue
@@ -9797,12 +9790,6 @@ class Database:
             if limit is not None and len(filtered) >= limit:
                 break
         return filtered
-
-    def _pool_time_is_eligible(self, row: Mapping[str, Any], *, now: datetime) -> bool:
-        """Check both clocks for serving or preparing copy, never for retiring rows."""
-        return self._temporal_eligibility_for_row(
-            row, now=now
-        ) and self._publication_date_row_is_eligible(row, now=now)
 
     @staticmethod
     def _temporal_eligibility_for_row(
@@ -10142,12 +10129,8 @@ class Database:
             """,
             (*admission_params, *guard_params),
         )
-        temporal_now = datetime.now(UTC)
-        raw_count = sum(
-            1
-            for row in raw_cursor.fetchall()
-            if self._pool_time_is_eligible(dict(row), now=temporal_now)
-        )
+        time_filter = self._pool_time_filter()
+        raw_count = sum(1 for row in raw_cursor.fetchall() if time_filter.allows(dict(row)))
         pending_cursor = self.conn.execute(
             f"""
             SELECT
@@ -10193,7 +10176,7 @@ class Database:
         pending_count = 0
         for row in pending_cursor.fetchall():
             item = dict(row)
-            if not self._pool_time_is_eligible(item, now=temporal_now):
+            if not time_filter.allows(item):
                 continue
             if self._is_viewed_row(item, viewed_content_keys):
                 continue
@@ -12746,6 +12729,7 @@ class Database:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     effective_now = explicit_now or datetime.now(UTC)
+                    time_filter = self._pool_time_filter(effective_now)
                     now_text = effective_now.astimezone(UTC).isoformat().replace("+00:00", "Z")
                     rows = [
                         dict(row)
@@ -12798,7 +12782,7 @@ class Database:
                     for row in rows:
                         if self._is_viewed_row(row, viewed):
                             continue
-                        if not self._publication_date_row_is_eligible(row, now=effective_now):
+                        if not time_filter.allows_publication(row):
                             continue
                         selected.append(row)
                         if len(selected) >= max_rows:
@@ -13073,6 +13057,7 @@ class Database:
                     # carry a candidate across its TTL on a stale timestamp.
                     # Tests may inject ``now`` for deterministic boundaries.
                     effective_now = explicit_now or datetime.now(UTC)
+                    time_filter = self._pool_time_filter(effective_now)
                     ids: list[int] = []
                     committed_bvids: list[str] = []
                     temporally_stale_bvids: list[str] = []
@@ -13131,7 +13116,7 @@ class Database:
                             continue
                         # A changed date preference can hide a card between
                         # read and write. Keep it fresh for a later window.
-                        if not self._publication_date_row_is_eligible(stored, now=effective_now):
+                        if not time_filter.allows_publication(stored):
                             skipped_bvids.append(bvid)
                             continue
                         already_recommended = cursor.execute(
@@ -13550,11 +13535,11 @@ class Database:
         with closing(cursor):
             if not exclude_processed:
                 return [dict(row) for row in cursor]
-            temporal_now = datetime.now(UTC)
+            time_filter = self._pool_time_filter()
             eligible = []
             for stored in cursor:
                 row = dict(stored)
-                if self._pool_time_is_eligible(row, now=temporal_now):
+                if time_filter.allows(row):
                     eligible.append(row)
                     if len(eligible) == limit:
                         break
@@ -13600,12 +13585,8 @@ class Database:
               AND COALESCE(r.feedback_type, '') = ''
             """
         )
-        temporal_now = datetime.now(UTC)
-        return sum(
-            1
-            for row in cursor
-            if self._pool_time_is_eligible(dict(row), now=temporal_now)
-        )
+        time_filter = self._pool_time_filter()
+        return sum(1 for row in cursor if time_filter.allows(dict(row)))
 
     def get_notification_candidate(
         self,
@@ -13643,11 +13624,11 @@ class Database:
             """,
             (min_confidence,),
         )
-        temporal_now = datetime.now(UTC)
+        time_filter = self._pool_time_filter()
         with closing(cursor):
             for row in cursor:
                 item = dict(row)
-                if self._pool_time_is_eligible(item, now=temporal_now):
+                if time_filter.allows(item):
                     for field in ("source", "source_platform", "source_id"):
                         del item[field]
                     return item
@@ -23260,7 +23241,7 @@ class Database:
             """,
             admission_params,
         )
-        now = datetime.now(UTC)
+        time_filter = self._pool_time_filter()
         rows: list[dict[str, Any]] = []
         for stored in cursor.fetchall():
             row = dict(stored)
@@ -23273,7 +23254,7 @@ class Database:
                 continue
             if not (math.isfinite(relevance) and 0.0 <= relevance <= 1.0):
                 continue
-            if not self._pool_time_is_eligible(row, now=now):
+            if not time_filter.allows(row):
                 continue
             if not _is_linkable_pool_source(
                 row["source"], row["source_platform"], row["content_url"]
@@ -23715,12 +23696,8 @@ class Database:
                     *guard_params,
                 ),
             )
-        temporal_now = datetime.now(UTC)
-        rows = [
-            item
-            for item in map(dict, cursor)
-            if self._pool_time_is_eligible(item, now=temporal_now)
-        ]
+        time_filter = self._pool_time_filter()
+        rows = [item for item in map(dict, cursor) if time_filter.allows(item)]
         return self._filter_delight_dislikes(rows)[:max_rows]
 
     @staticmethod

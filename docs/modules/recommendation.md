@@ -94,6 +94,7 @@ HTTPS URL。
 | 6.1 推荐排序 | ✅ | 从 `content_cache` 选未推荐内容、按分数排序、以 canonical `item_key` 写入推荐历史 |
 | 首页排序 | ✅ | 内置 SQLite 的经典推荐新批次在首页与预览中保留引擎顺序。点踩、时效或系列上限过滤后，留下的卡片相对顺序不变。 |
 | 首页日期 | ✅ | 已推荐但未处理的 B 站卡片在日期调整后重新筛选，包含按本地日历变化的滚动范围。预览和首页一致，历史保留。 |
+| 发布日期解析 | ✅ | 对同一遍历中的 B 站候选只计算一次严格日期边界。按同一规范解析秒、毫秒、ISO 时间与无效值。 |
 | 提交前日期复核 | ✅ | 快照与保存之间调整了日期时，按新范围跳过暂不可见的卡片。用户放宽范围后可继续选择。未读和通知排除已有反馈的推荐。 |
 | 6.2 朋友式推荐表达 | ✅ | 用 LLM 生成朋友式推荐理由和个性化 topic，并在 CLI 中真实展示；`recommendation.*` 的分类和短文案调用在未显式指定时统一用 `reasoning_effort=""`，避免 DeepSeek thinking 拉长文案回填 |
 | 6.3 推荐持久化 | ✅ | 推荐记录已补齐展示状态、结构化反馈字段和反馈更新时间 |
@@ -399,6 +400,7 @@ zhihu_only = await engine.reshuffle_recommendations(
 - 如果某条候选暂时还没预生成好推荐文案，这两个字段会保持为空，交给前端直接隐藏
 - 命中候选后会在 serve DB worker 的同一独立短事务中写入 `recommendations` 并把对应池子项标为 `shown`；只有原子 commit 成功后才调 inventory callback
 - `serve()` 和 `serve_with_result()` 仅返回最终写入成功的卡片。内置 SQLite 写入会再次检查严格发布日期，日期不符时保留卡片的备货状态。
+- `PublicationDateWindow.contains_value(value, now=...)` 复用发布时间规范化并用闭区间判断，缺失或无效时返回 `False`。`evaluate_publication_preference()` 和存储层使用这一方法。
 - API 仅在返回非空新批次时记录一条 `reshuffle` 事件，metadata 保留有界的排除 ID、返回 ID、批次大小与平台作用域；它是中性的批次导航动作，不触发逐内容 `dismiss` 或批量画像负反馈
 - API 先用 `ServeResult.pool_counts_after` 发布无需扫描的扣减库存，再在响应关键路径外读取精确 runtime pool 字段并发布收敛快照；其它客户端只同步库存提示，不得因此替换当前推荐列表
 - runtime 会把 discovery pool 持续补到 `pool_target_count` 个“真实可换”候选，默认目标现在是 `300`（允许配置到 `600`）；达到目标后停止 discover，等可换数掉回目标以下再补货。raw 素材库存不是 `pool_target_count` 的硬上限：当 topic window、预生成、分类或 XHS token 让 raw 与 available 之间存在折损时，raw 可增长到 `max(pool_target_count * 2, pool_target_count + 120)`，再由 raw ceiling trim 控制成本。补货和 trim 会按 `[scheduler.pool_source_shares]` 做平台级配比：B 站默认为 5，GitHub 等其余十一个 canonical source 默认均为 1，但除 B 站外默认关闭；显式启用某个平台后才会按保存 share 获得配额。少量补货时 discovery 会收缩 LLM 评估窗口，只评估可被当前平台可换缺口和 raw headroom 吸收的过采样候选

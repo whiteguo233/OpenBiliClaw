@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -192,3 +193,41 @@ def test_a_vote_before_the_presentation_receipt_stops_notifications(
     assert candidate is not None and candidate["bvid"] == "BVWITHIN"
     assert db.count_unread_recommendations() == 1
     assert db.count_recommendations() == 4
+
+
+@pytest.mark.parametrize(("weight", "expected", "resolutions"), [(1.0, 2, 1), (0.7, 4, 0)])
+def test_unread_resolves_date_window_at_most_once_per_scan(
+    served_cards: Database, weight: float, expected: int, resolutions: int
+) -> None:
+    from openbiliclaw.recommendation import publication_preference as dates
+
+    db = served_cards
+    db.set_publication_date_preference(_since_2026(weight))
+    with patch.object(
+        dates, "resolve_publication_window", wraps=dates.resolve_publication_window
+    ) as resolve:
+        assert db.count_unread_recommendations() == expected
+        assert resolve.call_count == resolutions
+        db.set_publication_date_preference(None)
+        assert db.count_unread_recommendations() == 4
+        assert resolve.call_count == resolutions
+
+
+def test_pending_and_alert_reuse_a_date_window_only_within_one_read(
+    served_cards: Database,
+) -> None:
+    from openbiliclaw.recommendation import publication_preference as dates
+
+    db = served_cards
+    db.set_publication_date_preference(_since_2026())
+    with patch.object(
+        dates, "resolve_publication_window", wraps=dates.resolve_publication_window
+    ) as resolve:
+        assert len(db.get_recommendations(exclude_processed=True)) == 2
+        assert resolve.call_count == 1
+        db.set_publication_date_preference(
+            PublicationDatePreference(preset="custom", start_date="2027-01-01", weight=1)
+        )
+        candidate = db.get_notification_candidate()
+        assert candidate is not None and candidate["bvid"] == "OTHER"
+        assert resolve.call_count == 2

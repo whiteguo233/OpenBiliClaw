@@ -148,6 +148,11 @@ class PublicationDateWindow:
             return True
         return timestamp <= self.end_utc
 
+    def contains_value(self, value: object, *, now: datetime) -> bool:
+        """Normalize a stored time, treating missing or invalid dates as outside."""
+        published = _parse_published_datetime(value, now=now)
+        return published is not None and self.contains(published)
+
 
 @dataclass(frozen=True, slots=True)
 class PublicationDateDecision:
@@ -256,9 +261,7 @@ def _evaluate_window(
         return PublicationDateDecision(in_range=True, score_multiplier=1.0, eligible=True)
 
     current = (now or datetime.now(UTC)).astimezone(UTC)
-    published = _parse_published_datetime(published_at, now=current)
-    # 缺失或无法解析的发布时间按“范围外”处理，不能用发现/缓存时间冒充。
-    in_range = published is not None and window.contains(published)
+    in_range = window.contains_value(published_at, now=current)
     # 范围内不改分；范围外乘 (1-weight)。weight=1 时还要显式判为不可服务，
     # 不能只依赖零分自然沉底，否则候选不足时仍可能被选中。
     multiplier = 1.0 if in_range else 1.0 - preference.weight
