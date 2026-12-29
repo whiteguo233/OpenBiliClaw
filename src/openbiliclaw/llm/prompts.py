@@ -18,6 +18,7 @@ from openbiliclaw.soul.event_prompt_views import (
     build_cognition_event_view_v1,
     build_portrait_history_view,
     normalize_cognition_input_view,
+    project_dialogue_evidence,
 )
 from openbiliclaw.soul.event_provenance import prepare_cognition_events
 from openbiliclaw.soul.interest_matching import interest_mentions
@@ -1094,6 +1095,12 @@ _AWARENESS_WITH_CONFUSIONS_SYSTEM_PROMPT = """
 """.strip()
 
 
+def _compact_awareness_rows(events: list[dict[str, object]]) -> str:
+    """Share speaker attribution across current and read-only compact evidence."""
+    rows = [project_dialogue_evidence(event) for event in events]
+    return _compact_task_rows(build_cognition_event_view_v1(rows).events)
+
+
 def render_awareness_lookback(
     historical: list[dict[str, object]], *, input_view: str = "legacy"
 ) -> str:
@@ -1105,7 +1112,7 @@ def render_awareness_lookback(
         for event in prepare_cognition_events(render_retraction_marked_events(historical))
     ]
     if normalize_cognition_input_view(input_view) == "compact-v1":
-        return _compact_task_rows(build_cognition_event_view_v1(lookback).events)
+        return _compact_awareness_rows(lookback)
     return json.dumps(lookback, ensure_ascii=False, indent=2, sort_keys=True)
 
 
@@ -1151,9 +1158,8 @@ def build_awareness_with_confusions_prompt(
         ):
             if rows:
                 sections.extend((f"<{tag}>", _compact_task_rows(rows), f"</{tag}>"))
-        events_view = build_cognition_event_view_v1(rendered_events)
         sections.extend(
-            ("<recent_events>", _compact_task_rows(events_view.events), "</recent_events>")
+            ("<recent_events>", _compact_awareness_rows(rendered_events), "</recent_events>")
         )
         return [
             {"role": "system", "content": _AWARENESS_WITH_CONFUSIONS_SYSTEM_PROMPT},

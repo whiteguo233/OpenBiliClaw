@@ -208,6 +208,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 候选向量输入回放 | 已实现 | `--content-embeddings` 在三种初始缓存上跟踪两次预热与只读选卡。以虚构线索校验每张卡的向量，不连接模型。 |
 | 检索词格式占位 | 已实现 | 搜索、独立取词和合并取词共用同一检查，分配名额前跳过仅含省略号的词条。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
+| 觉察引用中的发言人 | 已实现 | `compact-v1` 带疑惑觉察对本批与只读回看统一移除明确归属助手的本轮回答。保留用户原话和问题。普通觉察和 `legacy` 渲染不变。 |
 | 只读历史的输入格式 | ✅ | `render_awareness_lookback` 先应用行为时间与撤销规则，去掉历史事件编号。`compact-v1` 按本轮事件的同一视图逐行渲染。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
@@ -377,6 +378,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_insight_prompt()` 要求模型从本批觉察中摘录依据、给出谨慎假设和置信度，历史判断只用于核对。系统段只展示空字段结构和 `{"hypotheses":[]}`，使用对象形式兼容 JSON 对象模式。解析端继续支持历史数组等返回格式。测试中的任务路由使用 `soul.insight` 或 `soul.awareness`、`soul.awareness_confusions`，不依赖提示词是否提到 `awareness_notes`。
 
 `build_insight_prompt()` 的两种视图沿用原签名，用户段按画像、偏好、已有假设、本批笔记的顺序组织。`build_awareness_prompt()` 和 `build_awareness_with_confusions_prompt()` 保留签名、分块顺序和静态系统提示。使用 `legacy` 时在发送前调用 `legacy_cognition_soul_view()`，归档记录不再经旧画像的嵌套偏好重新进入上下文。
+
+`build_awareness_with_confusions_prompt(input_view="compact-v1", ...)` 和 `render_awareness_lookback(..., input_view="compact-v1")` 对对话证据使用同一发言人规则。按原有顺序保留每条事件，过去的事件在投影之前去掉引用编号，本批事件的编号原样保留。
 
 `llm.json_utils.parse_complete_llm_json_object(content)` 读取一项不可拆分的模型决定。允许 Markdown 代码围栏和末尾大括号前的逗号，拒绝相互拼接的对象、数组、未闭合字段与重复键。读取失败返回 `None`。`build_role_delta_prompt()` 仍按原顺序取前 20 条证据。
 

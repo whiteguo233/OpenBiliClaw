@@ -121,6 +121,53 @@ async def test_compact_awareness_preserves_history_feedback_without_browser_fiel
     assert events == original
 
 
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+@pytest.mark.parametrize("with_confusions", [False, True])
+async def test_only_compact_confusions_excludes_generated_dialogue_answers(
+    view: str, with_confusions: bool
+) -> None:
+    events = [
+        {
+            "id": 17,
+            "event_type": "dialogue",
+            "metadata": json.dumps(
+                {"user_message": "我喜欢林间散步", "assistant_reply": "推荐沙滩"}
+            ),
+        },
+        {
+            "id": 101,
+            "event_type": "dialogue",
+            "context": "用户在回复疑惑问题「编程」时说：我喜欢 Rust\n阿B 回复：推荐攀岩",
+            "metadata": {
+                "user_message": "我喜欢 Rust",
+                "assistant_reply": "推荐攀岩",
+                "anchor_ref": "subject",
+                "retracted": True,
+            },
+        },
+    ]
+    original = copy.deepcopy(events)
+    service = RecordingService()
+    analyzer = AwarenessAnalyzer(service, plain_prompt_view=view, confusions_prompt_view=view)
+    kwargs = dict(events=events, preference={}, soul_profile={}, source_event_ids=[101])
+    if with_confusions:
+        notes, _ = await analyzer.analyze_with_confusions(**kwargs)
+    else:
+        notes = await analyzer.analyze(**kwargs)
+    assert notes[0].source_event_ids == [101]
+    assert events == original
+    prompt = service.calls[0]["user_input"]
+    current, history = prompt.split("<read_only_lookback>")
+    assert "我喜欢 Rust" in current and "林间散步" not in current
+    assert "编程" in current and "subject" in current and "(已撤销)" in current
+    assert "林间散步" in history and "我喜欢 Rust" not in history
+    assert "<current_evidence_ids>\n[101]\n" in history
+    assert "id" not in json.loads(history.split("</read_only_lookback>")[0])[0]
+    keep_answer = not (with_confusions and view == "compact-v1")
+    assert ("攀岩" in current) is keep_answer
+    assert ("沙滩" in history) is keep_answer
+
+
 @pytest.mark.parametrize("with_confusions", [False, True])
 async def test_legacy_and_plain_lookback_keep_the_original_rendering(
     with_confusions: bool,

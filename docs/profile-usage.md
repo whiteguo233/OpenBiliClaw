@@ -168,6 +168,10 @@ target, anchor and any retraction. It omits the current assistant answer and
 its exact copy at the end of a generated reply context. Quoted text within
 the user's message stays intact.
 
+Compact awareness with confusions applies the same speaker rule to current
+and historical dialogue. Only current event IDs are available for citation
+in the sponsored route. Legacy and plain awareness requests stay unchanged.
+
 For an oversized event or an invalid response, compact retries read stored
 JSON metadata the same way as a live event. They retain explicit dislikes,
 retraction flags, signal strength and authored comments. Unknown page data
