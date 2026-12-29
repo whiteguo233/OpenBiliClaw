@@ -221,7 +221,7 @@ API daemon 的候选 admission 成功后只同步调用轻量 expression `notify
 当前模块包含：
 
 - **ContentDiscoveryEngine** — 发现策略编排器，负责注册、运行、去重、批量评估和缓存收口；也提供只拉原始候选的 `produce_candidates()`
-- **批量评估输出预算** — 文本与多模态 evaluator 每个 provider 请求最多声明 4096 个输出 tokens；该值覆盖 30 条结构化评分的生产观测范围，同时避免兼容服务按过大的声明上限预占额度并误触发 `insufficient_quota`
+- **批量评估输出预算** — `ContentDiscoveryEngine` 为文本批量请求设置 `max_tokens=16384`，多模态批量请求设置 `max_tokens=8192`。两者是请求上限，统计用量时读取实际返回的消耗。
 - **证据驱动时效三态** — 单条与批量 evaluator 都把候选已有的 `published_at` 和精确 UTC `evaluated_at` 交给 LLM，但 `relevance_score` 只表达内容与画像的相关性，不再因新旧加减分；同一次调用原子输出 `temporal_class / confidence / reason`，以及 `validity_mode / valid_until / scope / evidence / state`。`evidence` 必须逐字来自 prompt 可见正文；本地 grounding 与策略层只在高置信、完整、`core` 的明确 deadline 或 terminal state 上 hard expire，其余年龄到点仅进入可逆复审。代码生成 `evaluated_at / next_review_at / policy_version / evidence_complete`，无效、缺失、标题钩子和低置信结果 fail-neutral
 - **`none` 是已分类候选的合法 mode** — 解析器对非 `unknown` 类别接受 `temporal_validity_mode=none`（prompt 本就要求“没有具体时效主张时用 none”），只把该组合排除在复审时钟推导之外：`_ALLOWED_VALIDITY_MODES_BY_CLASS` 继续作为复审时钟的严格契约，`_PARSE_VALIDITY_MODES_BY_CLASS` 才用于 LLM 输出解析。此前的严格矩阵会把已正确分类的候选整条降级为 `unknown`，某装机日志累计 2402 次，等于把这些内容的时间类别从排序里丢掉。
 - **B 站近期供给 lane** — 生产 composition 在 `SearchStrategy` 的既有 per-strategy 请求预算内预留 1 个 `order="pubdate"` 请求，最多取 5 条，并与普通相关性搜索按 query/lane 交错进入小候选窗口。它只补近期供给，不改 `source_strategy`、相关性、admission 阈值或来源配额；`discovery_lane="recent"` 只作为可回放 provenance 写入待评估池。发布日期偏好为严格模式时，普通和近期搜索请求都会额外下推包含式 Unix 秒边界 `pubtime_begin/pubtime_end`；软模式不下推，仍保留范围外候选供推荐层降权。
@@ -934,6 +934,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | B 站探索按词结算 | 已实现 | 无需求时不领词。按方向数、各方向词数与搜索预算领取，查询成功后即时记为已用。冷却、超时和取消会归还未完成的词，正常空结果仍计失败。 |
 | 评估中断恢复 | 已实现 | `drain_pending` 被取消时保留原有两类失败计数、排队时间和待复核标记。模型异常和评分条数错误继续走失败流程。 |
 | 同轮评分遇到服务异常 | 已实现 | 同一轮内停止取新批次和补缺，在途请求可以返回。先保存可复用分数，需要补日期证据的条目等修正结束再存。主动取消会关闭同轮并发任务。 |
+| 并发的相同评分请求 | 已实现 | 同一引擎遇到逐条可缓存、顺序和实际提示完全相同的文本批次，只向模型发送一次。每个调用方各自按编号还原、复核时效和执行多样性限额。[并发回放](../testing/2026-12-29-recommendation-value.md#209-同时到达的相同批次只发送一次) |
 | B 站探索方向补位 | 已实现 | 独立生成探索词时，关联已有兴趣的方向较少，允许其余可用的新方向填满名额。复用原模型结果，维持搜索预算。[对照](../testing/2026-12-28-recommendation-quality.md#探索方向补位) |
 | 探索向量复用 | 已实现 | 文字查重忽略空白。语义比较使用原词组，一份回答里按兴趣和维度复用可用的向量及其范数。没有可比兴趣时跳过请求。[成本实测](../testing/2026-12-28-recommendation-quality.md#探索向量请求) |
 | B 站探索入池归因 | 已实现 | `ExploreStrategy` 将最先带回该视频的 `ClaimedKeyword.id` 写入 `source_keyword_id`。词有结果时结算抓取，视频通过准入时才计入关键词产出及后续方向统计。独立生成的探索词不填编号。 |
@@ -1126,6 +1127,8 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 `evaluate_content_batch()` 按输入顺序返回分数，缺失沿用 0 分及明确原因。分批最多三层、六次额外请求，允许从部分成功的批次中单独补一条，已单独请求过的失败项不再原样重试。免费模型输入超限而无法完整拆分时保留原错误，Jev 不增加外层重试。
 
 `evaluate_content_batch()` 在服务报错后等本轮在途请求收尾，再重新抛出最先捕获的异常，调用方仍能区分限流和取消。`DiscoveryConcurrencyController.run_llm(awaitable, *, stop_requests=None)` 支持本轮共享的停止事件。在让出对话时、获取全局并发名额后检查该事件，关闭尚未启动的协程。其他评估轮次继续各自执行。
+
+`evaluate_content_batch()` 在同一引擎、事件循环和模型服务内合并在途文本评分。批次中每项都必须有可复用的缓存标识，还须按顺序核对每个标识和系统、用户消息全文，包括精确到秒的评估时间。已有评分缓存仍按小时分桶。只读回复正文和免费模型标志可复用，解析、候选、时效核实和限额互不共享。等待方取消时不打断发送方。发送失败或取消时，仍需评分的调用可以独立请求。回复返回后移除在途记录。图像尝试、召回不完整、混合来源导致缓存不安全或禁用逐项缓存的评估不合并。Jev 路径不变。
 
 ### 搜索与探索的生成边界
 

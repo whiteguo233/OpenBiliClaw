@@ -458,7 +458,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Discovery · check views → track missed scores → back off on empty batches    │
 │  Scoring · mark exploration per item → series cap → topic and creator ties    │
 │  Negative examples · check later likes per item & platform → UTC age → score  │
-│  Evaluation cancelled → requeue. Provider error → reuse valid results         │
+│  Scoring · share identical calls → bind per batch → requeue if cancelled      │
 │  Discovery + backfill check text before vectors → keep source terms           │
 │  Dislikes · match creator IDs by platform → lower weight for names alone      │
 │  Classic CLI & API · rank → copy → check batches & votes → demote, space ties │

@@ -6925,6 +6925,187 @@ async def test_evaluation_drops_a_corrected_anchor_without_replaying_unrelated_e
         db.close()
 
 
+@pytest.fixture
+def fixed_eval_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "openbiliclaw.llm.prompts.content_evaluation_clock",
+        lambda: ("2026-07-09T10:15:00Z", "2026-07-09T10:00:00Z"),
+    )
+
+
+def _overlapping_items() -> list[DiscoveredContent]:
+    return [
+        DiscoveredContent(bvid=f"BV{index}", title=title, source_strategy="search")
+        for index, title in enumerate(("冰川地貌", "岩石鉴定"))
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sparse-json", "production"])
+async def test_overlapping_evaluations_score_an_identical_batch_once(
+    fixed_eval_time: None, transport: str
+) -> None:
+    llm = _ConcurrentBatchLLMService(delay=0)
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+    copies = [_overlapping_items() for _ in range(4)]
+    scores = await asyncio.gather(
+        *(engine.evaluate_content_batch(items, _build_profile()) for items in copies)
+    )
+    assert len(llm.user_inputs) == 1
+    assert scores == [[0.8, 0.8]] * 4
+    assert all(item.relevance_reason == "ok" for items in copies for item in items)
+    copies[0][0].relevance_reason = "local change"
+    cached = _overlapping_items()
+    assert await engine.evaluate_content_batch(cached, _build_profile()) == [0.8, 0.8]
+    assert copies[1][0].relevance_reason == cached[0].relevance_reason == "ok"
+    assert len(llm.user_inputs) == 1
+
+
+class _HeldBatchLLM(_DynamicBatchLLMService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.attempts = 0
+        self.reject_first = False
+
+    async def complete_structured_task(self, **kwargs: Any) -> object:
+        self.attempts += 1
+        if self.attempts == 1:
+            self.started.set()
+            await self.release.wait()
+            if self.reject_first:
+                raise LLMProviderExecutionError("temporarily unavailable")
+        return await super().complete_structured_task(
+            system_instruction=kwargs["system_instruction"], user_input=kwargs["user_input"]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["order", "topic", "profile", "negative", "second", "mixed"])
+async def test_overlapping_evaluations_keep_separate_evidence_and_uncacheable_batches(
+    fixed_eval_time: None, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    rows: list[dict[str, object]] = []
+    db = _StubNegativeExemplarsDatabase(rows)
+    provider = _HeldBatchLLM()
+    engine = ContentDiscoveryEngine(llm_service=provider, database=db)
+    first, other = _overlapping_items(), _overlapping_items()
+    profile = _build_profile()
+    if change == "mixed":
+        first[0].source_strategy = other[0].source_strategy = "trending"
+    async with asyncio.timeout(15):
+        sender = asyncio.create_task(engine.evaluate_content_batch(first, _build_profile()))
+        try:
+            await provider.started.wait()
+            if change == "order":
+                other.reverse()
+            elif change == "topic":
+                other[0].title = "冰上攀岩"
+            elif change == "profile":
+                profile.preferences.interests[0].name = "地球科学"
+            elif change == "negative":
+                rows.append(_negative_row(1, "地理知识付费课程"))
+                db.bump_latest_event_id()
+            elif change == "second":
+                monkeypatch.setattr(
+                    "openbiliclaw.llm.prompts.content_evaluation_clock",
+                    lambda: ("2026-07-09T10:15:01Z", "2026-07-09T10:00:00Z"),
+                )
+            assert await engine.evaluate_content_batch(other, profile) == [0.8, 0.8]
+        finally:
+            provider.release.set()
+            await sender
+    assert provider.attempts == 2
+    if change == "negative":
+        assert "<negative_examples>" in provider.user_inputs[0]
+        assert "<negative_examples>" not in provider.user_inputs[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel_sender", "cancel_reader", "reject"])
+async def test_overlapping_evaluations_survive_cancellation_or_provider_failure(
+    fixed_eval_time: None, interruption: str
+) -> None:
+    provider = _HeldBatchLLM()
+    provider.reject_first = interruption == "reject"
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def evaluate() -> list[float]:
+        return await engine.evaluate_content_batch(_overlapping_items(), _build_profile())
+
+    async with asyncio.timeout(15):
+        sender = asyncio.create_task(evaluate())
+        await provider.started.wait()
+        reader = asyncio.create_task(evaluate())
+        try:
+            # Queue an independent call after the reader so its worker can
+            # reach the provider while both identical requests are pending.
+            await engine.evaluate_content_batch(
+                _overlapping_items(), _build_profile(), source_context="probe"
+            )
+            assert provider.attempts == 2
+            if interruption == "cancel_reader":
+                reader.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reader
+                assert not sender.done()
+                provider.release.set()
+                assert await sender == [0.8, 0.8]
+            else:
+                if interruption == "cancel_sender":
+                    sender.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await sender
+                else:
+                    provider.release.set()
+                    with pytest.raises(LLMProviderExecutionError):
+                        await sender
+                assert await reader == [0.8, 0.8]
+            assert await evaluate() == [0.8, 0.8]
+            assert provider.attempts == (2 if interruption == "cancel_reader" else 3)
+        finally:
+            provider.release.set()
+            await asyncio.gather(sender, reader, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_keep_local_ids_and_reapply_caps(
+    fixed_eval_time: None,
+) -> None:
+    class _Scores(_ConcurrentBatchLLMService):
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            await super().complete_structured_task(
+                system_instruction=kwargs["system_instruction"], user_input=kwargs["user_input"]
+            )
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {
+                            "id": str(i),
+                            "score": 0.9 - i / 100,
+                            "reason": f"R{i}",
+                            "style_key": "deep_focus",
+                        }
+                        for i in reversed(range(10))
+                    ]
+                )
+            )
+
+    provider = _Scores(delay=0)
+    engine = ContentDiscoveryEngine(llm_service=provider, eval_prefilter_mode="off")
+    batches = [_split_retry_contents(10, prefix=key) for key in ("LEFT", "RIGHT")]
+    scores = await asyncio.gather(
+        *(engine.evaluate_content_batch(batch, _build_profile()) for batch in batches)
+    )
+    assert len(provider.user_inputs) == 1
+    assert scores[0] == scores[1]
+    assert sum(score > 0 for score in scores[0]) == 8
+    for label, batch in zip(("LEFT", "RIGHT"), batches, strict=True):
+        assert all(label in item.bvid for item in batch)
+        assert [item.relevance_reason for item in batch] == [f"R{i}" for i in range(8)] + ["", ""]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit", ["title", "embedding"])
 async def test_batch_cache_binds_to_inputs_sent_before_provider_returns(edit: str) -> None:

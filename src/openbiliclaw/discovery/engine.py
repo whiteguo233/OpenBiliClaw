@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from collections import Counter, OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from openbiliclaw.discovery.admission import effective_admission_threshold
@@ -3743,6 +3744,57 @@ class ContentDiscoveryEngine:
             if indices is None or index in indices
         }
 
+    @cached_property
+    def _pending_batch_replies(
+        self,
+    ) -> dict[
+        tuple[asyncio.AbstractEventLoop, int, tuple[str, ...]],
+        asyncio.Future[tuple[str, bool] | None],
+    ]:
+        """Allocate the registry only when this engine evaluates cacheable text."""
+        return {}
+
+    async def _batch_reply(
+        self,
+        dispatch: Callable[[], Awaitable[object]],
+        *,
+        stop_requests: asyncio.Event | None,
+        identity: tuple[str, ...] = (),
+    ) -> tuple[str, bool]:
+        """Share only the reply text and sponsored flag, never parsed scores or caller state."""
+
+        async def send() -> tuple[str, bool]:
+            if stop_requests is not None and stop_requests.is_set():
+                raise asyncio.CancelledError
+            call = dispatch()
+            if self._concurrency is None:
+                reply = await call
+            else:
+                reply = await self._concurrency.run_llm(call, stop_requests=stop_requests)
+            raw = str(getattr(reply, "content", "")).strip()
+            return raw, getattr(reply, "provider", "") == "sponsored"
+
+        if not identity:
+            return await send()
+        loop = asyncio.get_running_loop()
+        key = loop, id(self._llm_service), identity
+        pending = self._pending_batch_replies.get(key)
+        if pending is not None:
+            # A cancelled reader must not cancel the sender. If that sender
+            # failed, every remaining caller retains its own retry policy.
+            shared = await asyncio.shield(pending)
+            return shared if shared is not None else await send()
+
+        pending = loop.create_future()
+        self._pending_batch_replies[key] = pending
+        result = None
+        try:
+            result = await send()
+            return result
+        finally:
+            del self._pending_batch_replies[key]
+            pending.set_result(result)
+
     async def _evaluate_batch_once(
         self,
         batch: list[DiscoveredContent],
@@ -3928,49 +3980,53 @@ class ContentDiscoveryEngine:
         assert self._llm_service is not None
         if stop_requests is not None and stop_requests.is_set():
             raise asyncio.CancelledError
-        try:
-            multimodal_call = getattr(
-                self._llm_service,
-                "complete_multimodal_structured_task",
-                None,
+        multimodal_call = getattr(
+            self._llm_service,
+            "complete_multimodal_structured_task",
+            None,
+        )
+        if image_inputs and callable(multimodal_call):
+            kwargs: dict[str, Any] = {
+                "system_instruction": messages[0]["content"],
+                "user_input": messages[1]["content"],
+                "image_inputs": image_inputs,
+                "max_tokens": 8192,
+                "reasoning_effort": None,
+                "caller": "discovery.evaluate_batch",
+            }
+            kwargs.update(without_core_memory_kwargs(multimodal_call))
+            raw, sponsored = await self._batch_reply(
+                lambda: multimodal_call(**kwargs), stop_requests=stop_requests
             )
-            if image_inputs and callable(multimodal_call):
-                kwargs: dict[str, Any] = {
-                    "system_instruction": messages[0]["content"],
-                    "user_input": messages[1]["content"],
-                    "image_inputs": image_inputs,
-                    "max_tokens": 8192,
-                    "reasoning_effort": None,
-                    "caller": "discovery.evaluate_batch",
-                }
-                kwargs.update(without_core_memory_kwargs(multimodal_call))
-                llm_call = multimodal_call(**kwargs)
-            else:
-                kwargs = {
-                    "system_instruction": messages[0]["content"],
-                    "user_input": messages[1]["content"],
-                    # Structured scoring is a JSON-returning task, not open-ended
-                    # reasoning. Disable thinking where the adapter supports it and
-                    # give the structured output enough budget to avoid
-                    # "reasoning but no final content (finish_reason=length)".
-                    "max_tokens": 16384,
-                    "caller": "discovery.evaluate_batch",
-                }
-                from openbiliclaw.llm.task_options import call_accepts_keyword
+        else:
+            kwargs = {
+                "system_instruction": messages[0]["content"],
+                "user_input": messages[1]["content"],
+                # Structured scoring is a JSON-returning task, not open-ended
+                # reasoning. Disable thinking where the adapter supports it and
+                # give the structured output enough budget to avoid
+                # "reasoning but no final content (finish_reason=length)".
+                "max_tokens": 16384,
+                "caller": "discovery.evaluate_batch",
+            }
+            from openbiliclaw.llm.task_options import call_accepts_keyword
 
-                complete_structured = self._llm_service.complete_structured_task
-                if call_accepts_keyword(complete_structured, "reasoning_effort"):
-                    kwargs["reasoning_effort"] = ""
-                kwargs.update(without_core_memory_kwargs(complete_structured))
-                llm_call = complete_structured(**kwargs)
-            if self._concurrency is not None:
-                response = await self._concurrency.run_llm(llm_call, stop_requests=stop_requests)
-            else:
-                response = await llm_call
-        except Exception:
-            raise
-
-        raw = str(getattr(response, "content", "")).strip()
+            complete_structured = self._llm_service.complete_structured_task
+            if call_accepts_keyword(complete_structured, "reasoning_effort"):
+                kwargs["reasoning_effort"] = ""
+            kwargs.update(without_core_memory_kwargs(complete_structured))
+            # Per-item keys protect cache namespaces and incomplete recall.
+            # Exact text also binds seconds, related interests and request-local IDs.
+            identity = (
+                (*cache_keys.values(), messages[0]["content"], messages[1]["content"])
+                if batch and len(cache_keys) == len(batch)
+                else ()
+            )
+            raw, sponsored = await self._batch_reply(
+                lambda: complete_structured(**kwargs),
+                stop_requests=stop_requests,
+                identity=identity,
+            )
         payload = _parse_batch_evaluation_payload(raw)
         if payload is None:
             return [None] * len(batch)
@@ -4013,7 +4069,7 @@ class ContentDiscoveryEngine:
             if not isinstance(raw_item, dict):
                 results.append(None)
                 continue
-            if getattr(response, "provider", "") == "sponsored":
+            if sponsored:
                 raw_item = canonicalize_deadline_state(raw_item)
             visible_item = (
                 canonical_batch.items[i] if canonical_batch is not None else content_items[i]
@@ -4028,9 +4084,7 @@ class ContentDiscoveryEngine:
                 results.append(None)
                 continue
 
-            if getattr(
-                response, "provider", ""
-            ) == "sponsored" and _needs_sponsored_temporal_repair(content, visible_item):
+            if sponsored and _needs_sponsored_temporal_repair(content, visible_item):
                 temporal_repairs.append((i, content, visible_item))
 
             results.append(score)
