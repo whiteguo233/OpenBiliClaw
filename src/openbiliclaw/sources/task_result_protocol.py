@@ -45,11 +45,10 @@ def _read_for_update(
     expected_claim_token: str | LegacyDiscoveryClaim | None,
 ) -> sqlite3.Row:
     """Recheck ownership under the same write lock as every receipt mutation."""
-    row: sqlite3.Row | None
     if isinstance(expected_claim_token, LegacyDiscoveryClaim):
         if table not in {"reddit_tasks", "zhihu_tasks"}:
             raise PermissionError("task_claim_conflict")
-        row = conn.execute(
+        legacy_row: sqlite3.Row | None = conn.execute(
             f"""
             SELECT status, result_json FROM {table}
             WHERE id = ? AND type <> 'bootstrap_events' AND status = 'in_progress'
@@ -58,12 +57,12 @@ def _read_for_update(
             """,  # noqa: S608
             (task_id, expected_claim_token.claimed_at),
         ).fetchone()
-        if row is None:
+        if legacy_row is None:
             raise PermissionError("task_claim_conflict")
-        return row
+        return legacy_row
 
     claim_column = ", claim_token" if expected_claim_token is not None else ""
-    row = conn.execute(
+    row: sqlite3.Row | None = conn.execute(
         f"SELECT status, result_json{claim_column} FROM {table} WHERE id = ?",  # noqa: S608
         (task_id,),
     ).fetchone()
