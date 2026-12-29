@@ -382,7 +382,7 @@ typed Web API 与正式 `WebDiscoveryProducer` 不会调用这条 browser + LLM 
 
    当协调器低于目标且已经没有 `pending_eval` 时，API runtime 会调用 `ContinuousRefreshController.supply_candidates_once()`：按每个平台族的真实份额缺口立即并行 tick B 站扩展兜底、小红书、抖音、YouTube、X、知乎、Reddit、Bangumi、Linux.do、V2EX、微博、GitHub producer，再执行既有 B 站 refresh plan，不必等各 producer 的下一次 60 秒周期。周期 loop 与这条需求驱动路径共用 per-source lock，同一平台已有 fetch 在途时返回 `in_flight`，不会重复抓取；不同平台仍可并行。补池生产性只认真实 `inserted/enqueued`（旧 direct producer 才回退 `cached/discovered`），`_run_refresh_plan()` 即使执行了策略，只要全部命中 durable duplicate、`supply_inserted_count=0`，就仍是无产出。连续无产出按 30/60/120/300/600 秒退避；任一 pipeline 真正入队会立即清零阶梯。这个修复只改变供给调度与背压，不降低统一 admission 阈值。
 
-   进入批量 LLM 评估前，`evaluate_content_batch()` 会读取 `Database.get_seen_content_keys()`，并通过 `sources.platforms.normalize_source_platform()` 生成统一的 `source_platform:content_id`，判断所有已知已看过的 B 站 / 小红书 / 抖音 / YouTube / X / 知乎 / Reddit / Bangumi / Linux.do / V2EX / 微博 / GitHub 候选；命中项直接记为 0 分并从 prompt 中剔除，避免为已看内容消耗 discovery token。身份来自持久化 `seen_items`、不再受最近 2000 条事件窗口限制；GitHub 使用 numeric repository ID，不以可改名的 owner/name 作为身份。
+   `evaluate_content_batch()` 在评分前调用 `Database.find_seen_item_keys()` 核对当前候选的内容键。`cache_admission_block_reason()` 和 `cache_evaluated_results_detailed()` 在单条检查和批量写入前重新查询。完整的 `seen_items` 账本仍能排除很早看过的内容，命中时不发送评分请求。旧适配器或按键查询失败时，回退至 `get_seen_content_keys()` 等已看集合接口。
 
    `evaluate_content_batch()` 和缓存前的复核均仅为 B 站保留裸编号别名。跨平台同号、未看过的内容可以正常评分，因此可能增加这部分有效请求。
 
@@ -998,6 +998,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 评分格式回放隔离 | ✅ | 控制组和压缩组分别记录批量评分，避免先跑的一组替另一组作答。默认仍关闭压缩回放。 |
 | 已看按站点核对 | ✅ | 外站的原生编号即使以 BV 开头也只按站点身份核对。已看的同站内容继续跳过模型评分。 |
 | 网页与嵌套编号去重 | ✅ | 评分与写入前按 `item_key` 检查已看记录。只有网址的网页沿用网址生成的键，外站的存储键不会被再次加上平台前缀。 |
+| 只查当前候选的已看状态 | ✅ | 评分和写入前只向 SQLite 请求当前候选的去重内容键。兼容读取全量或近期已看集合的旧存储适配器。 |
 | 保留同分候选的不同话题和作者 | ✅ | 系列限额后，风格名额只在边界同分时调整。统计达到该分数的整批保留项，保护每个已有话题和不同作者总数。无话题的候选不能替掉有话题的卡。 |
 | 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
 | 免费日期字段有界纠错 | ✅ | 时间契约无效或遗漏原文明示的完整截止时刻时，以本次局部ID单独重评一次；不改相关性分数，仍验证逐字证据/时区/日期/分类与范围；失败保留未验证状态 |

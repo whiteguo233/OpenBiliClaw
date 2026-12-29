@@ -2621,7 +2621,7 @@ class ContentDiscoveryEngine:
             contents = contents[: self._EVALUATE_BATCH_HARD_CAP]
 
         scores: list[float] = [0.0] * len(contents)
-        viewed_content_keys = self._recent_viewed_content_keys()
+        viewed_content_keys = self._recent_viewed_content_keys(contents)
         if viewed_content_keys:
             eval_pairs = [
                 (index, content)
@@ -3186,8 +3186,22 @@ class ContentDiscoveryEngine:
             )
         return final_scores
 
-    def _recent_viewed_content_keys(self) -> set[str]:
+    def _recent_viewed_content_keys(self, contents: Sequence[DiscoveredContent]) -> set[str]:
+        """Look up only the current candidates, keeping legacy ledger adapters usable."""
         database = getattr(self, "_database", None)
+        lookup = getattr(database, "find_seen_item_keys", None)
+        if callable(lookup):
+            # The durable ledger stores canonical keys. Bare BVIDs only
+            # exist in the compatibility sets below.
+            keys = sorted(
+                {k for item in contents for k in self._candidate_view_keys(item) if ":" in k}
+            )
+            if not keys:
+                return set()
+            try:
+                return set(lookup(keys))
+            except Exception:
+                logger.debug("Scoped seen lookup failed, reading the ledger", exc_info=True)
         get_recent = getattr(database, "get_seen_content_keys", None)
         log_name = "get_seen_content_keys"
         if not callable(get_recent):
@@ -5352,7 +5366,7 @@ class ContentDiscoveryEngine:
 
         if self._database is None:
             return ""
-        viewed_content_keys = self._recent_viewed_content_keys()
+        viewed_content_keys = self._recent_viewed_content_keys([item])
         if viewed_content_keys and not self._candidate_view_keys(item).isdisjoint(
             viewed_content_keys
         ):
@@ -5413,7 +5427,7 @@ class ContentDiscoveryEngine:
         skipped_temporal_stale = 0
         outcomes: list[CacheEvaluatedItemOutcome] = []
         round_franchise_counts: dict[str, int] = {}
-        viewed_content_keys = self._recent_viewed_content_keys()
+        viewed_content_keys = self._recent_viewed_content_keys(results)
         for item in results:
             if item.semantic_filter_deferred:
                 outcomes.append(

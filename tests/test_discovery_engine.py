@@ -1602,6 +1602,55 @@ async def test_evaluation_keeps_unseen_foreign_content_with_a_seen_bv_id() -> No
 
 
 @pytest.mark.asyncio
+async def test_scoring_and_admission_only_need_seen_keys_for_the_current_candidates() -> None:
+    class ScopedDatabase(_RecordingCacheDatabase):
+        def __init__(self) -> None:
+            super().__init__(set())
+            self.seen = {"bilibili:BVread"}
+            self.lookups: list[set[str]] = []
+
+        def find_seen_item_keys(self, keys: list[str]) -> set[str]:
+            self.lookups.append(set(keys))
+            return self.seen.intersection(keys)
+
+    database = ScopedDatabase()
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, database=database, eval_prefilter_mode="off")
+    cards = [
+        DiscoveredContent(bvid="BVread", title="已经读过"),
+        DiscoveredContent(
+            bvid="yt-storage", source_platform="yt", content_id="BVread", title="未看"
+        ),
+    ]
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), source_context="mixed")
+    assert scores == [0.0, 0.8]
+    assert database.lookups[0] == {"bilibili:BVread", "youtube:BVread"}
+    database.seen.add("youtube:BVread")
+    assert engine.cache_admission_block_reason(cards[1]) == "recently_viewed"
+    assert database.lookups[-1] == {"youtube:BVread"}
+    outcome = engine.cache_evaluated_results_detailed(cards)
+    assert all(not item.admitted for item in outcome.items)
+    assert database.lookups[-1] == {"bilibili:BVread", "youtube:BVread"}
+    assert not database.cached_bvids
+
+
+@pytest.mark.asyncio
+async def test_seen_lookup_error_still_checks_the_full_ledger() -> None:
+    class FallbackDatabase(_RecentViewedDatabase):
+        def find_seen_item_keys(self, _keys: list[str]) -> set[str]:
+            raise RuntimeError("lookup temporarily unavailable")
+
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, database=FallbackDatabase({"BVread"}), eval_prefilter_mode="off"
+    )
+    item = DiscoveredContent(bvid="BVread", title="已看")
+    assert await engine.evaluate_content_batch([item], _build_profile()) == [0.0]
+    assert engine.cache_admission_block_reason(item) == "recently_viewed"
+    assert llm.user_inputs == []
+
+
+@pytest.mark.asyncio
 async def test_seen_keys_match_the_canonical_url_without_doubling_platform_prefixes() -> None:
     article = DiscoveredContent(
         source_platform="web",

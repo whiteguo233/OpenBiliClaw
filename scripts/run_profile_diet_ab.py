@@ -3702,7 +3702,8 @@ def _build_engine(
                 return None
             return [dict(item) for item in examples]
 
-        def _recent_viewed_content_keys(self) -> set[str]:
+        def _recent_viewed_content_keys(self, contents: Sequence[object]) -> set[str]:
+            # Pair both arms on the fixed replay sample, including repair calls.
             return set()
 
         def _evaluation_profile_summary(self, profile: SoulProfile) -> dict[str, object]:
