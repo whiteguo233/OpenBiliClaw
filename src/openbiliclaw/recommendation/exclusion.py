@@ -21,7 +21,7 @@ import hashlib
 import json
 from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 _Item = TypeVar("_Item")
 _Row = TypeVar("_Row", bound=Mapping[str, object])
@@ -145,6 +145,25 @@ class PoolServeBackfill:
         )
 
 
+class DislikeMatcher:
+    """Prepare one dislike snapshot for a stable scan over rows or streamed items."""
+
+    def __init__(self, disliked_topics: Sequence[str]) -> None:
+        terms = normalize_disliked_topics(disliked_topics)
+        self._terms = frozenset(terms)
+        self._phrases = tuple(term for term in terms if _is_phrase(term))
+
+    def match(self, row: Mapping[str, object]) -> Literal["exact", "phrase"] | None:
+        """Give structured exclusions priority over recoverable phrase matches."""
+        if not self._terms:
+            return None
+        if _matches_exact(row, self._terms):
+            return "exact"
+        if _matches_phrase(row, self._phrases):
+            return "phrase"
+        return None
+
+
 def partition_disliked_items(
     items: Sequence[_Item],
     disliked_topics: Sequence[str],
@@ -158,20 +177,16 @@ def partition_disliked_items(
     """
     if not items:
         return [], []
-    normalized = normalize_disliked_topics(disliked_topics)
-    if not normalized:
+    if not disliked_topics:
         return list(items), []
-    terms = frozenset(normalized)
-    phrases = [term for term in normalized if _is_phrase(term)]
+    matcher = DislikeMatcher(disliked_topics)
     safe: list[_Item] = []
     fuzzy: list[_Item] = []
     for item in items:
-        row = fields(item)
-        if _matches_exact(row, terms):
-            continue
-        if _matches_phrase(row, phrases):
+        match = matcher.match(fields(item))
+        if match == "phrase":
             fuzzy.append(item)
-        else:
+        elif match is None:
             safe.append(item)
     return safe, fuzzy
 
@@ -235,7 +250,13 @@ def _matches_phrase(row: Mapping[str, object], prose_terms: Sequence[str]) -> bo
         normalize_dislike_match_text(row.get("up_name")),
         *(normalize_dislike_match_text(tag) for tag in _tag_fields(row.get("tags"))),
     ]
-    return any(term in field for field in fields if field for term in prose_terms)
+    # One substring search per term. NUL separates fields without letting a
+    # phrase span a title and tag. A literal NUL in the term needs a recheck.
+    text = "\0".join(fields)
+    for term in prose_terms:
+        if term in text and ("\0" not in term or any(term in field for field in fields)):
+            return True
+    return False
 
 
 def recommendation_row_matches_exact(

@@ -1,6 +1,7 @@
 """Recommendation-output exclusion policy regressions."""
 
 from openbiliclaw.recommendation.exclusion import (
+    DislikeMatcher,
     dislike_term_scope,
     disliked_topics_digest,
     filter_recommendation_rows,
@@ -9,6 +10,21 @@ from openbiliclaw.recommendation.exclusion import (
     recommendation_row_matches,
     recommendation_row_matches_exact,
 )
+
+
+def test_dislike_matcher_keeps_one_policy_while_streaming_individual_rows() -> None:
+    topics = ["科普", " 手柄 开箱 ", "攻略\x00试读", "A+B?"]
+    matcher = DislikeMatcher(topics)
+    topics.clear()
+    assert matcher.match({"title": "科普短片"}) is None
+    assert matcher.match({"topic_group": "科 普", "title": "手柄开箱"}) == "exact"
+    assert matcher.match({"tags": '["手柄 开箱记录"]'}) == "phrase"
+    assert matcher.match({"title": "手柄", "topic": "开箱"}) is None
+    assert matcher.match({"title": "攻略", "topic": "试读"}) is None
+    assert matcher.match({"title": "攻略\x00试读"}) == "phrase"
+    assert matcher.match({"description": "a+b? 实验"}) == "phrase"
+    assert matcher.match({"description": "aaab"}) is None
+    assert DislikeMatcher(topics).match({"topic": "科普"}) is None
 
 
 def test_filters_exact_structured_topic_and_keeps_unrelated_rows() -> None:
