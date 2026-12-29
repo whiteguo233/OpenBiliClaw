@@ -49,6 +49,8 @@ before ranking. Child interests inherit the parent exclusion. The default
 `recommend`) apply the configured value when building their engines. Callers
 apply their existing size limits.
 
+Pass `exclude_disliked=True` to `eligible_content_interests` for active-topic ranking and to `ranked_content_interests` for cover, danmaku and surprise bonuses. This checks all current topic exclusions before selecting up to eight vector anchors. A matching interest cannot earn a bonus through stale profile weights. Other callers retain the default order and filtering.
+
 `ranked_query_interest_names(profile, limit)` supplies the planner, X and
 Xiaohongshu with weight-ranked fallback terms. It deduplicates trimmed names
 before limiting. Standalone generation skips a request with no usable names.

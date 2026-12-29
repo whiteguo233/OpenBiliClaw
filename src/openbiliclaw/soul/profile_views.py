@@ -702,8 +702,10 @@ def core_preference_summary(
     }
 
 
-def eligible_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
-    """Select eligible tags before limiting while preserving the profile's original order."""
+def eligible_content_interests(
+    profile: SoulProfile | OnionProfile, *, exclude_disliked: bool = False
+) -> list[InterestTag]:
+    """Keep original order, excluding conflicts when selecting positive ranking signals."""
     from openbiliclaw.soul.profile import OnionProfile
 
     exclude_archived = topic_lifecycle_serialization_enabled()
@@ -711,16 +713,22 @@ def eligible_content_interests(profile: SoulProfile | OnionProfile) -> list[Inte
         # Flattening first would discard the parent state of each specific.
         active = [d for d in profile.interest.likes if not _is_archived_state(d.state)]
         profile = replace(profile, interest=replace(profile.interest, likes=active))
-    interests = profile.preferences.interests
+    preference = profile.preferences
+    interests = preference.interests
     if exclude_archived:
-        return [tag for tag in interests if not _is_archived_state(tag.state)]
+        interests = [tag for tag in interests if not _is_archived_state(tag.state)]
+    if exclude_disliked and preference.disliked_topics:
+        exclusions = _InterestExclusions(preference.disliked_topics)
+        return [tag for tag in interests if not exclusions.blocks(tag.name)]
     return list(interests)
 
 
-def ranked_content_interests(profile: SoulProfile | OnionProfile) -> list[InterestTag]:
+def ranked_content_interests(
+    profile: SoulProfile | OnionProfile, *, exclude_disliked: bool = False
+) -> list[InterestTag]:
     """Rank eligible interest tags for content matching before applying any cap."""
     return sorted(
-        eligible_content_interests(profile),
+        eligible_content_interests(profile, exclude_disliked=exclude_disliked),
         key=lambda tag: _coerce_profile_float(tag.weight),
         reverse=True,
     )

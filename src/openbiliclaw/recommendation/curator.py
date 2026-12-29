@@ -141,7 +141,7 @@ class ScoringContext:
 
         active: set[str] = set()
         strong: set[str] = set()
-        for tag in eligible_content_interests(profile):
+        for tag in eligible_content_interests(profile, exclude_disliked=True):
             name = normalize_amplification_key(tag.name)
             if name and tag.state == "active":
                 active.add(name)

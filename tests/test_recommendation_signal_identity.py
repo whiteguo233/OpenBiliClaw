@@ -649,6 +649,29 @@ def _new_subject_cards() -> list[DiscoveredContent]:
     ]
 
 
+def test_profile_dislike_preempts_followup_without_hiding_a_compatible_subtopic(
+    tmp_path: Path,
+) -> None:
+    curator = PoolCurator(Database(tmp_path / "feed.db"))
+    ctx = curator.build_context_from_rows([{"topic_key": "胶片显影", "topic_group": "摄影"}], [])
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag("摄影", "爱好", weight=0.9),
+                InterestTag("天文摄影", "摄影", weight=0.8),
+            ],
+            disliked_topics=[" 摄 影 "],
+        )
+    )
+    cards = _new_subject_cards()
+    base = curator.score_candidates(cards, ctx)
+    current = ctx.with_profile(profile)
+    assert curator.score_candidates(cards, current) == base
+    assert current.active_interests == current.strong_interests == frozenset({"天文摄影"})
+    profile.preferences.disliked_topics.clear()
+    assert curator.score_candidates(cards, ctx.with_profile(profile)) != base
+
+
 async def test_active_interest_recovers_only_one_new_subject_after_two_fresh_leaders(
     tmp_path: Path,
 ) -> None:

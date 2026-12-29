@@ -6931,6 +6931,53 @@ async def test_serve_shares_successful_interest_vectors_between_covers_and_danma
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["cover", "danmaku", "delight"])
+async def test_disliked_interests_cannot_return_as_ranking_anchors(
+    tmp_path: Path, signal: str
+) -> None:
+    from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
+
+    class _Anchors(_CoverVisualEmb):
+        async def embed(self, text: str) -> list[float]:
+            self.requests.append(text)
+            return [0.0, 1.0] if text == "天文摄影" else [1.0, 0.0]
+
+        def lookup_cached_document(self, text: str) -> list[float]:
+            return [1.0, 0.0] if text == "早期讨论" else []
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name, "摄影", weight=1 - i / 100)
+                for i, name in enumerate(["摄影", "#AI#", "器材抽奖直播", "天文摄影"])
+            ],
+            disliked_topics=["摄 影", "ai", "抽奖直播"],
+        )
+    )
+    url = "https://images.example.org/past.jpg"
+    emb = _Anchors({image_embedding_cache_key_for_url(url): [1.0, 0.0]}, active=signal != "danmaku")
+    db = Database(tmp_path / "ranking.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVpast", title="旧素材", relevance_score=0.80, cover_url=url)
+        _seed_visible(db, "BVnew", title="新素材", relevance_score=0.83)
+        db.update_danmaku_text("BVpast", danmaku_text="早期讨论")
+        engine = RecommendationEngine(
+            llm=_DummyLLM(), database=db, embedding_service=emb, danmaku_enabled=signal == "danmaku"
+        )
+        if signal == "delight":
+            assert await engine.precompute_delight_scores(profile=profile) == 2
+            scores = dict(db.conn.execute("SELECT bvid, delight_score FROM content_cache"))
+            assert scores == pytest.approx({"BVpast": 0.80, "BVnew": 0.83})
+        else:
+            page = await engine.serve(profile, limit=1)
+            assert [r.content.bvid for r in page] == ["BVnew"]
+        assert emb.requests == ["天文摄影"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_serve_cover_visual_bonus_reorders_when_active() -> None:
     """When multimodal embedding is on, an on-style cover's bounded bonus can
     overtake a slightly-higher-relevance candidate — consistent with delight.

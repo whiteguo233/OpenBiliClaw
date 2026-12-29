@@ -179,6 +179,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 觉察与洞察偏好去重 | 已实现 | `legacy` 输入只省略同一请求中另一份偏好已经完整覆盖的副本，保留当前觉察、假设、用户裁决和独立来源。 |
 | 评分与文案画像 | 已实现 | 去掉空日期、可选字段的空容器与空字符串。保留有效日期、零值、兴趣和避雷列表。 |
 | 推荐兴趣排序 | 已实现 | `ranked_content_interests()` 在打开展示过滤时先排除已归档的领域与子兴趣，再按权重稳定排序，供预筛、评分和推荐读取。 |
+| 推荐加分的兴趣范围 | 已实现 | 标签视图可在排序和截取前按完整避雷列表过滤，兼容原有画像的顺序与归档设置。 |
 | 核心记忆兴趣 | 已实现 | 对话、对话学习和姿态判断共用生效偏好摘要，先按归档开关筛选再取五条兴趣。 |
 | 核心记忆避雷 | 已实现 | 手动加入且仍有效的领域和子项优先进入避雷摘要。正向兴趣先与全部避雷项比较，再去重取五条。 |
 | 评分和文案的正向兴趣 | 已实现 | 按完整生效避雷表核对兴趣、分类、分层标签和探索方向，再按各自上限补齐。`content_interest_candidates` 读取实际可见的兴趣名，避免重复补充。 |
@@ -1095,7 +1096,7 @@ system prompt 的核心约束是：
 
 `PreferenceAnalyzer.planned_batch_count(...)` 与 `analyze_events(...)` 在时间分组、按字符切分和统计来源前先取可分析行为，之后才按满意度开关过滤快速退出。保留内容点踩，并区分事件类型 `snapshot` 和收藏等事件的 `metadata.snapshot` 标记。若无剩余事件，进度仍有一个本地工作单元，完成时报告 `(1, 1)`。返回已有偏好的独立副本，去掉仅供当轮消费的 `_init_cognition_context`。
 
-`profile_views.eligible_content_interests(profile)` 返回按画像原序排列的有效标签。`has_query_generation_context(summary)` 检查查询摘要里的兴趣、推测兴趣、特质、动机、需求、价值观、认知风格或人生阶段。
+`profile_views.eligible_content_interests(profile, *, exclude_disliked=False)` 保留画像原序。正向打分传入 `True`，跳过与当前避雷同名或命中限定短语的兴趣。`has_query_generation_context(summary)` 检查查询摘要里的兴趣、推测兴趣、特质、动机、需求、价值观、认知风格或人生阶段。
 
 B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也读取 `eligible_content_interests`。开关生效时在取前几项前排除归档父领域及其子兴趣。
 
@@ -1117,7 +1118,7 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 
 `profile_views.compact_content_prompt_profile_summary(summary, *, preserve_interest_order=False, effective_dislikes=None)` 默认按摘要内的避雷表判断。评分、语义预筛、文案和 Director 传入完整列表，以核对序列化窗口外的词。模型仍收到原摘要的避雷表。正向列表先去掉冲突再取最多 48 项。实时文案传 `True` 保持输入顺序，其他调用按权重排列。领域、领域下的细分词及待探索领域也分别在截取前排除冲突。
 
-`profile_views.ranked_content_interests(profile)` 接受扁平画像或分层画像，返回按权重从高到低排列的兴趣标签。先遵循 `topic_lifecycle_serialization` 开关，再由调用方按各自需要截取。函数不改写原始画像，也不把生命周期字段带到模型输入。
+`profile_views.ranked_content_interests(profile, *, exclude_disliked=False)` 接受扁平或分层画像，按权重从高到低返回兴趣标签。先遵循 `topic_lifecycle_serialization` 开关，可选应用上面的避雷检查，再由调用方截取。函数不改写原始画像，也不把生命周期字段带到模型输入。
 
 `recent_negative_exemplars(event_store, *, limit=16, half_life_days=14, now=None)` 返回带 `title`、`reason` 和 `age_days` 的示例。内置 SQLite 按内容核对后续点赞。只实现 `query_events()` 的适配器仍按 `satisfaction_modes={"negative"}` 读取，无法核对后续纠正。存储异常时返回空列表。
 

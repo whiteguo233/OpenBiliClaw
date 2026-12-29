@@ -2723,7 +2723,9 @@ class RecommendationEngine:
         embedding = self._embedding_service
         if embedding is None:
             return []
-        interests = ranked_content_interests(profile)[:_VISUAL_COVER_MAX_ANCHORS]
+        interests = ranked_content_interests(profile, exclude_disliked=True)[
+            :_VISUAL_COVER_MAX_ANCHORS
+        ]
         names = dict.fromkeys(name for tag in interests if (name := (tag.name or "").strip()))
         lookup = getattr(embedding, "lookup_cached", None)
         vectors: list[list[float]] = []
