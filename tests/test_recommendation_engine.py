@@ -6409,6 +6409,28 @@ async def test_classification_keeps_complete_scores_from_a_truncated_object_map(
 
 
 @pytest.mark.asyncio
+async def test_classification_matches_reordered_id_aliases_before_positional_fallback() -> None:
+    class _AliasScores:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {"id": "BV2", "score": 0.25, "reason": "second"},
+                        {"id": "BV1", "score": 0.9, "reason": "first"},
+                    ]
+                )
+            )
+
+    batch = [DiscoveredContent(bvid=key, title=key) for key in ("BV1", "BV2")]
+    engine = RecommendationEngine(llm=_AliasScores(), database=None)  # type: ignore[arg-type]
+    await engine._classify_batch(batch, _build_profile())
+    assert [(item.relevance_score, item.relevance_reason) for item in batch] == [
+        (0.9, "first"),
+        (0.25, "second"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_classify_batch_matches_results_by_bvid_when_response_reorders() -> None:
     class _ReorderedClassificationLLM:
         async def complete_structured_task(

@@ -5125,6 +5125,63 @@ async def test_bad_member_only_retries_its_own_candidate(transport: str, bad_mem
 
 
 @pytest.mark.asyncio
+async def test_sparse_scores_check_secondary_ids_locally_without_sending_them() -> None:
+    class _AliasScores:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> object:
+            assert "BV_hidden" not in user_input
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": "1", "bvid": "BV_hiddenB", "score": 0.84, "reason": "B"},
+                        {"id": "0", "bvid": "BV_hiddenB", "score": 0.99, "reason": "wrong"},
+                        {"id": "2", "content_id": "1", "score": 0.98, "reason": "ambiguous"},
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_AliasScores(), evaluation_candidate_transport="sparse-json"
+    )
+    batch = [
+        DiscoveredContent(bvid="BV_hiddenA", title="A"),
+        DiscoveredContent(bvid="BV_hiddenB", title="B"),
+        DiscoveredContent(bvid="BV_hiddenC", content_id="1", title="C"),
+    ]
+    scores = await engine._evaluate_batch(
+        batch, _build_profile(), max_extra_requests=0, apply_batch_caps=False
+    )
+    assert scores == [0.0, 0.84, 0.0]
+    assert batch[1].relevance_reason == "B"
+
+
+@pytest.mark.asyncio
+async def test_legacy_partial_id_reply_retries_only_the_missing_candidate() -> None:
+    calls: list[list[str]] = []
+
+    class _PartialScores:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> object:
+            ids = [str(item["bvid"]) for item in _batch_prompt_items(user_input)]
+            calls.append(ids)
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": key, "score": 0.8, "reason": key}
+                        for key in reversed(ids)
+                        if len(calls) > 1 or key != "B"
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_PartialScores(), evaluation_candidate_transport="production"
+    )
+    batch = [DiscoveredContent(bvid=key, title=key) for key in "ABC"]
+    await engine._evaluate_batch(batch, _build_profile(), apply_batch_caps=False)
+    assert calls == [["A", "B", "C"], ["B"]]
+    assert [item.relevance_reason for item in batch] == list("ABC")
+
+
+@pytest.mark.asyncio
 async def test_legacy_scores_never_bind_ambiguous_or_conflicting_platform_aliases() -> None:
     class _AliasProvider:
         async def complete_structured_task(self, **_: object) -> object:

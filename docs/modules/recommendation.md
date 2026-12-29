@@ -139,6 +139,7 @@ HTTPS URL。
 | M125 pool 预生成推荐文案 | ✅ | discovery pool 现在会异步批量预生成 `expression/topic_label`，`reshuffle/append` 只消费预生成结果，缺失时返回空而不是写统一兜底 |
 | M126 源无关内容分类 | ✅ | `classify_pool_backlog()` 在 `precompute_pool_copy` 前为 legacy / recovery 未分类内容补上 `style_key` / `topic_group` / `relevance_score`，并在批量评估 prompt 中带上近期 `negative_examples`。正常来源 ingest 已改为先走 `discovery_candidates` 统一评估，推荐层不再承担外站原始候选的首评估。COALESCE 保护已分类字段不被重复入库覆盖。`_diversity_tokens` 不再 fallback `source_strategy`——推荐层只看内容特征，来源完全透明。v0.3.162+：`_rows_to_discovered` 回读全部互动字段与 `author_name`，backlog 重写不再把 favorite/comment 等七个计数清零（往返保真有回归测试）。 |
 | 补分类的近期负例 | ✅ | 事件时间可带不同时区，按实际经过的时间计算负例天数。 |
+| 补分类的编号匹配 | ✅ | 旧式补分类接受唯一且一致的 `id`、`bvid`、`content_id`，倒序回复仍按各自编号写回。 |
 | 推荐评估预算下限与分批自愈（未发布） | ✅ | `recommendation.evaluate_batch` 上限 8192→16384；`classify_pool_backlog` 改走 `_classify_batch_with_split_retry`：推理实例耗尽输出预算（reasoning-only + `finish_reason=length`）时把批减半递归重试（深度 3 / 额外请求 6），限流 / 鉴权 / 超时仍直接上抛；`_precompute_batch_with_split_retry` 的表达式批量同样按该签名拆分，未完成的成员继续走既有单条兜底。`LLMService` 对结构化调用统一 `MIN_STRUCTURED_MAX_TOKENS=4096` 下限 |
 | M127 兴趣探针用户确认 | ✅ | WebSocket 推送 `interest.probe` → Chrome 通知 → popup 卡片（确认喜欢 / 暂时搁置 / 确认不喜欢 / 多聊聊）→ `POST /api/interest-probes/respond` → speculator confirm/defer/reject/chat。4h 去重冷却。推送从 `_run_refresh_plan` 移到 `run_forever` 主循环 |
 | M127b 避雷探针用户确认 | ✅ | WebSocket 推送 `avoidance.probe` → popup / Web / OpenClaw 卡片（确认避雷 / 搁置避雷 / 不是雷点 / 多聊聊）→ `POST /api/avoidance-probes/respond`；确认后写入 `disliked_topics` 并清理候选池，未确认时不参与过滤 |
@@ -300,6 +301,8 @@ cover bonus 仍由前者单独控制。
 `serve(expression_mode="realtime")` 和 `generate_recommendations()` 仍走 `recommendation.expression`。单条请求沿用单条格式，多条按后台已有的 30 条上限分组，复用同批成功的兴趣向量。候选各自保留最相关的五项兴趣和原有顺序。乱序答案按唯一 ID 校验，不能定位、文案重复或服务不可用时复用该条已有的完整文案和标签。缺少完整配对时仅引用标题、作者或主题，不把内部评分理由、推测的用户状态或未见内容当事实。限流、免费组件明确拒绝任务或服务中断后，本轮剩余组沿用各自的已有文案。最终时效检查仍在模型调用之后。实时结果只进入本次推荐历史，后台文案生成仍独立写池。
 
 `classify_pool_backlog()` 按行验证分数，布尔值、非有限值、范围外的数或无法解析的字符串沿用已有的 `classification_failed` 标记与 0.01 占位分。批量文案出现非对象行时仍核对并写入其它候选。
+
+`classify_pool_backlog()` 所用的旧式补分类在回复含 `id` 时也按编号绑定。无法识别的编号以及多个标识无法指向同一条时，相关行沿用分类失败处理。整批都缺少标识且条数吻合时保留原先的顺序兼容。
 
 `generate_expression()` 与批量生成都会在应用后台简介长度上限之前比较完整标题和简介。两者完全相同时只传标题，不改缓存。只要简介和标题不同，就不会基于两者的相似性省略简介。
 

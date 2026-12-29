@@ -391,11 +391,10 @@ def resolve_content_results(
     matched: dict[int, dict[str, Any]] = {}
     seen: set[int] = set()
     saw_identifier = False
-    # Some copy providers shorten "bvid" to "id". A stale or mismatched
-    # key in that field must not enable positional fallback on a retry.
-    fields = ("bvid", "content_id", "id") if request_ids is not None else ("bvid", "content_id")
+    # Providers can shorten "bvid" or "content_id" to "id" in any task.
+    # An explicit unknown key must not trigger a positional match.
     for item in payload:
-        identifiers = tuple(item.get(field) for field in fields)
+        identifiers = (item.get("bvid"), item.get("content_id"), item.get("id"))
         if any(
             value is not None and (isinstance(value, bool) or not isinstance(value, str | int))
             for value in identifiers
@@ -407,6 +406,16 @@ def resolve_content_results(
         if not keys:
             continue
         saw_identifier = True
+        # Some score providers use the sole local index even on the legacy
+        # wire. Keep that singleton convention out of copy retries and maps
+        # carrying a separate site identifier.
+        if (
+            request_ids is None
+            and len(payload) == len(batch) == 1
+            and item.get("id") == "0"
+            and all(value in (None, "") for value in identifiers[:2])
+        ):
+            return {0: item}
         candidates = set.intersection(*(owners.get(key, set()) for key in keys))
         if len(candidates) != 1:
             continue
@@ -423,12 +432,14 @@ def resolve_content_results(
 def resolve_local_evaluation_results(
     payload: Sequence[Mapping[str, Any]],
     expected_ids: Sequence[str],
+    *,
+    local_content_by_id: Mapping[str, DiscoveredContent] | None = None,
 ) -> list[dict[str, Any] | None]:
     """Resolve result members by strict request-local ID.
 
-    Multi-member requests never use positional binding. A singleton retains
-    the existing tolerant fallback only when the sole response has no usable
-    explicit ``id`` at all.
+    Only a single answer for a single input may omit ``id``. Any additional
+    identifiers must agree with the local key or its original content.
+    The optional lookup stays local and never affects the prompt.
     """
 
     ids = tuple(expected_ids)
@@ -439,24 +450,34 @@ def resolve_local_evaluation_results(
 
     expected = set(ids)
     matched: dict[str, dict[str, Any]] = {}
-    duplicates: set[str] = set()
-    saw_explicit_id = False
-    for raw_item in payload:
-        item = dict(raw_item)
+    seen: set[str] = set()
+    singleton = len(ids) == len(payload) == 1
+    for item in payload:
         raw_id = item.get("id")
-        if raw_id is None or raw_id == "":
-            continue
-        saw_explicit_id = True
+        if singleton and (raw_id is None or raw_id == ""):
+            raw_id = ids[0]
         if not isinstance(raw_id, str) or raw_id not in expected:
             continue
-        if raw_id in duplicates:
-            continue
-        if raw_id in matched:
+        if raw_id in seen:
             matched.pop(raw_id, None)
-            duplicates.add(raw_id)
             continue
-        matched[raw_id] = item
+        seen.add(raw_id)
+        # Maps echo their local key in content_id. Also tolerate the actual
+        # site ID, unless it names a different member of this same request.
+        for field in ("bvid", "content_id"):
+            value = item.get(field)
+            if value in (None, "", raw_id):
+                continue
+            content = local_content_by_id.get(raw_id) if local_content_by_id else None
+            if (
+                content is None
+                or isinstance(value, bool)
+                or not isinstance(value, str | int)
+                or str(value) in expected
+                or str(value) not in (content.bvid, content.content_id)
+            ):
+                break
+        else:
+            matched[raw_id] = dict(item)
 
-    if len(ids) == 1 and len(payload) == 1 and not saw_explicit_id:
-        return [dict(payload[0])]
     return [matched.get(local_id) for local_id in ids]

@@ -444,6 +444,26 @@ def test_local_result_resolution_invalidates_duplicate_id_but_keeps_sibling() ->
     assert resolved == [None, {"id": "1", "score": 0.7}]
 
 
+@pytest.mark.parametrize("alias", ["bvid", "content_id"])
+def test_local_scores_reject_conflicting_aliases_without_reordering_siblings(alias: str) -> None:
+    good = {"id": "1", alias: "1", "score": 0.7}
+    conflicting = {"id": "0", alias: "1", "score": 0.1}
+    assert resolve_local_evaluation_results([good, conflicting], ("0", "1")) == [None, good]
+    assert resolve_local_evaluation_results(
+        [good, conflicting, {"id": "0", "score": 0.8}], ("0", "1")
+    ) == [None, good]
+
+
+@pytest.mark.parametrize("alias", ["bvid", "content_id"])
+def test_local_singleton_cannot_fall_back_across_foreign_identifiers(alias: str) -> None:
+    for ambiguous in ("1", "BV_stale", True, ["0"]):
+        assert resolve_local_evaluation_results([{alias: ambiguous, "score": 0.8}], ("0",)) == [
+            None
+        ]
+    same = {alias: "0", "score": 0.8}
+    assert resolve_local_evaluation_results([same], ("0",)) == [same]
+
+
 def test_local_result_resolution_singleton_fallback_requires_no_explicit_id() -> None:
     assert resolve_local_evaluation_results([{"score": 0.8}], ("0",)) == [{"score": 0.8}]
     assert resolve_local_evaluation_results([{"id": "wrong", "score": 0.8}], ("0",)) == [None]

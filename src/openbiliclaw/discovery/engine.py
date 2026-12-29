@@ -3910,6 +3910,7 @@ class ContentDiscoveryEngine:
             local_payload = resolve_local_evaluation_results(
                 payload,
                 canonical_batch.local_ids,
+                local_content_by_id=local_content_by_id,
             )
         else:
             payload_by_index = resolve_content_results(payload, batch)
