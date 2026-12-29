@@ -257,6 +257,36 @@ def test_new_page_only_moves_a_higher_ranked_unrelated_alternative(guard: str) -
     assert result == (ranked if guard == "none" else items)
 
 
+def test_delight_dislike_invalidates_an_already_cached_home_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+
+    monkeypatch.setattr("openbiliclaw.api.app._RECOMMENDATION_SNAPSHOT_TTL_SECONDS", 60.0)
+
+    with closing(Database(tmp_path / "delight-home.db")) as db:
+        memory = MemoryManager(tmp_path, database=db)
+        memory.initialize()
+        for key in ("BVsafe", "BVavoid"):
+            db.cache_content(key, title=key, relevance_score=0.9, pool_status="shown")
+            db.insert_recommendation(key, confidence=0.9, expression=key)
+        app = create_app(database=db, memory_manager=memory, soul_engine=_Soul())
+        with closing(TestClient(app)) as client:
+            home = "/api/recommendations"
+            assert [item["bvid"] for item in client.get(home).json()["items"]] == [
+                "BVavoid",
+                "BVsafe",
+            ]
+            reaction = client.post(
+                "/api/delight/respond",
+                json={"bvid": "BVavoid", "response": "dislike", "request_id": "avoid-on-home"},
+            )
+            assert reaction.status_code == 200
+            for path in (home, home + "/preview"):
+                assert [item["bvid"] for item in client.get(path).json()["items"]] == ["BVsafe"]
+        assert db.count_recommendations() == 2
+
+
 def test_home_reacts_to_dislike_without_reordering_other_batches_or_history(tmp_path: Path) -> None:
     from openbiliclaw.memory.manager import MemoryManager
 

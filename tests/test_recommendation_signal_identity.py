@@ -141,6 +141,44 @@ def test_cleanup_only_reads_a_source_when_it_can_change_the_decision(
         assert set(observed) == lookups
 
 
+def test_pending_history_drops_other_copies_of_a_disliked_item_only(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    older = db.insert_recommendation("123", item_key="douyin:123", confidence=0.95)
+    other = db.insert_recommendation("123", item_key="twitter:123", confidence=0.83)
+    newer = db.insert_recommendation("douyin:123", confidence=0.99)
+
+    db.update_recommendation_feedback(older, feedback_type="dislike")
+    assert [row["id"] for row in db.get_recommendations(exclude_processed=True)] == [other]
+    assert [row["id"] for row in db.get_recommendations()] == [newer, other, older]
+
+    # A corrected vote must not leave the newer, untouched card permanently blocked.
+    db.update_recommendation_feedback(older, feedback_type="like")
+    assert [row["id"] for row in db.get_recommendations(exclude_processed=True)] == [newer, other]
+
+
+@pytest.mark.parametrize("surface", ["unread", "notification", "snapshot"])
+def test_item_dislike_applies_across_recommendation_surfaces(
+    shared_id_pool: Database, surface: str
+) -> None:
+    db = shared_id_pool
+    older = db.insert_recommendation("123", item_key="douyin:123", confidence=0.95)
+    other = db.insert_recommendation("123", item_key="twitter:123", confidence=0.83)
+    newer = db.insert_recommendation("douyin:123", confidence=0.99)
+    assert db.get_recommendation_feed_version([other, newer]) == newer
+
+    db.update_recommendation_feedback(older, feedback_type="dislike")
+    if surface == "unread":
+        assert db.count_unread_recommendations() == 1
+    elif surface == "notification":
+        candidate = db.get_eligible_notification_candidate(disliked_topics=[])
+        assert candidate and candidate["bvid"] == "twitter:123"
+    else:
+        assert db.get_recommendation_feed_version([other, newer]) is None
+        assert db.get_recommendation_feed_version([other]) == newer
+
+
 def test_history_and_feedback_use_the_recommended_platform(shared_id_pool: Database) -> None:
     db = shared_id_pool
     rid = db.insert_recommendation("123", item_key="douyin:123", confidence=0.85)

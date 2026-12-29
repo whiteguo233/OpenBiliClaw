@@ -1202,6 +1202,13 @@ _RECOMMENDATION_ITEM_KEY_SQL = """
     )
 """
 
+# A dislike can arrive on another recommendation or on a delight card.
+# The item-level projection follows later corrections. A positive delight
+# reaction intentionally keeps the unopened card available.
+_PENDING_RECOMMENDATION_SQL = """
+    COALESCE(r.feedback_type, '') = '' AND COALESCE(c.feedback_type, '') != 'dislike'
+"""
+
 _UNREAD_CARD_TIME_SQL = """
     c.source, c.source_platform, c.source_id,
     COALESCE(c.published_at, '') AS published_at,
@@ -13469,8 +13476,9 @@ class Database:
         if ids:
             placeholders = ",".join("?" for _ in ids)
             check = f"""
-                WHERE (SELECT COUNT(*) FROM recommendations
-                       WHERE id IN ({placeholders}) AND COALESCE(feedback_type, '') = '') = ?
+                WHERE (SELECT COUNT(*) FROM recommendations AS r
+                       LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+                       WHERE r.id IN ({placeholders}) AND {_PENDING_RECOMMENDATION_SQL}) = ?
             """
         row = self.conn.execute(
             f"""
@@ -13595,7 +13603,7 @@ class Database:
         # Coalesce legacy NULL and blank actions in one predicate. Splitting
         # them with OR can make SQLite sort both feedback-index scans before
         # returning a single row, even though a newest-first index exists.
-        processed_clause = "AND COALESCE(r.feedback_type, '') = ''" if exclude_processed else ""
+        processed_clause = f"AND {_PENDING_RECOMMENDATION_SQL}" if exclude_processed else ""
         scope = normalize_source_platform(source_platform)
         source_clause = ""
         if scope:
@@ -13735,7 +13743,7 @@ class Database:
             FROM recommendations AS r
             LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
-              AND COALESCE(r.feedback_type, '') = ''
+              AND {_PENDING_RECOMMENDATION_SQL}
             """
         )
         time_filter = self._pool_time_filter()
@@ -13785,7 +13793,7 @@ class Database:
             FROM recommendations AS r
             JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
-              AND COALESCE(r.feedback_type, '') = ''
+              AND {_PENDING_RECOMMENDATION_SQL}
               AND c.notification_sent = 0
               AND r.confidence >= ?
             ORDER BY r.confidence DESC, r.created_at DESC, r.id DESC
