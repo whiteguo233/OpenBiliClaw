@@ -282,6 +282,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 三端「聊聊口味」长列表与证据展示（v0.3.191+） | ✅ | `/web`、`/m/` 与扩展 side panel 的确认卡 / 疑惑提问都按自然高度进入独立滚动区，不会在固定页高中共同缩短后被裁掉；待聊 inbox 自己限高滚动，底部 composer 始终留在视口。三端重绘遵循 stick-to-bottom：只有读者原本贴近底部或主动发送 / 进入页面时才跟随最新消息，向上阅读则保留 `scrollTop`，并按 durable turn id 恢复已展开依据；移动端额外保留草稿与焦点。共享 renderer 会过滤纯数字、UUID、事件 / note 前缀、BVID 与裸哈希等机器 ID，若无可读证据则整块「依据」隐藏；这只是 UI 展示清洗，不修改 durable payload 或内部证据归属。移动 Web、桌面 Web 与扩展 side panel 现按 `session=popup` 读取并对齐 `{chat,hypothesis,confusion,probe,avoidance_probe}` 可见历史；`delight` 仍留在推荐卡的独立内聊中。真实三端请求验证覆盖长卡、待聊独立滚动、探针聊天跨消息 / 主对话恢复、结算状态跨客户端投影与 composer 可见性。 |
 | 对话窗口 + 时间事实（v0.3.182+） | ✅ | `DIALOGUE_WINDOW_TURNS=20`：`_history_to_messages` 截断到最近 20 轮。legacy 历史保留创建时定死的本地绝对前缀 `[MM-DD HH:mm]`；Agent 历史以引用记录分开保存 `role`、`content`、`local_time` 和可选 `reply_context`，避免时间标签成为回答模板。有较早轮次时，将最新用户发言及其后全部记录单列为时间更晚的最近一轮，减少相似编号混淆；两段合起来仍保留完整窗口、后续假设/疑惑卡片和原顺序。SQLite 无时区 `created_at` 仍由公开 `format_dialogue_turn_timestamp(..., local_timezone=...)` 单点转本地；当前时间只追加在当轮 user prompt 尾部。legacy 非 CLI Dialogue 回灌所有 session 的 completed `chat/hypothesis/confusion`（probe 排除），显式 Agent `session_id` 仅恢复本会话；API 可见列表仍按 session 过滤。 |
 | 对话学习证据 | ✅ | `DialogueInsightAnalyzer.extract()` 只采纳完整的记录。同轮同一兴趣只计一次，喜恶矛盾或同一对象同时肯定和否定时均不处理相应项。去重和工具使用过滤后最多留三条候选。 |
+| 纯身份和功能询问 | ✅ | 无待确认话题且整句只问身份、功能或助手对自己的了解时，跳过对话偏好提取。照常回复并保留对话事件。 |
 | 对话结算 settles（v0.3.182+；单队列 executor） | ✅ | `build_dialogue_insight_prompt(..., anchor=None)` 保持模块级静态 system + `sort_keys=True`，记忆与清单等结构段采用紧凑 JSON，非空 anchor 只在 user message 加契约。`learn_from_dialogue` 仅在**无活锚的 scope='chat'** 处理检索式 settles；锚定轮跳过检索式 settles，`support/contradict/revise/answer` 由锚处理器在当前 worker 内调用 `_apply_*`。普通 `speculation/insight/confusion` settles 同样直接调用 worker-only apply，不再 submit 自己，也不直调旧 direct executor。apply 总是先采用 stored winner payload，按 frozen kind/ref/generation 做 exact validation；stale/failed dependency 在 receipt 前终止。故障边界固定为 event → object → derived → rebuild marker → `applied=1` → projection → anchor release，并提供七个精确 checkpoint。object、derived upsert、marker set-union 与 ledger stable key 均可安全重放；`applied=1` 后只走 publication-only，不再调用前三类 mutator。白名单仍等于当轮 `active_list`，台账保留 `turn_id`；hash8=SHA-256(NFC+strip+空白折叠)hex 前 8，碰撞升 hex16。 |
 | 疑惑对象「看不懂」（`soul/confusion.py` + `confusions` 表，v0.3.175+） | ✅ | 当系统无法干净解读某行为时产出**疑惑**（不写画像，只驱动澄清与冻结）。两产生源：①觉察——`analyze_with_confusions()` + 独立 builder `build_awareness_with_confusions_prompt`（静态 system，入 invariance 清单；`analyze()`/`build_awareness_prompt` 一字不动，`cognition_cycle` 切新 API 属有意变更），候选 ≤2/轮、白名单校验落库；②推测僵局——`SpeculatorTickResult.stalemate`=expire 时 `0<confirmation_count<threshold`（现存字段判定），pipeline 转疑惑。状态机 `open→clarifying→resolved\|dismissed`（+TTL `expired`）；`clarifying` 全局 ≤1 由 partial unique index 跨连接原子保证。**（issue #352）** 两个产生源在插入时写 `expires_at = now + CONFUSION_TTL_DAYS`（30 天，校准为 72h ask 冷却 × 10 个待聊可见槽位）；历史 `expires_at IS NULL` 行按 `created_at + 30 天` 回退，因此无需数据迁移即可清空存量。TTL 扫描从「awareness 真正 due 的 12h 分支」移入**每日** `_cleanup_stale_pending`（在 `result.ran` 提前返回之前），并改为读取全部 open/clarifying 行——原先继承 `list_confusions` 的最新 200 行窗口，导致最老、真正到期的行永远扫不到 |
 | 疑惑澄清三路 + 唯一结算所有者 + 冻结（v0.3.182+） | ✅ | **ask**：durable chat `scope="confusion"` 先 claim `clarifying` 并立即建锚，72h 冷却持久化于 `asked_at`；待聊列表的显式用户 open 可传 `ignore_cooldown`，只绕过时间冷却，数据库 partial unique index 的全局 `clarifying <= 1` 仍强制生效。API 完成侧效应不再调用 `resolve/defer`，唯一所有者是串行学习队列中的锚处理器。分类结果先写 `confusions.replay_queue`（FIFO、上限 5、超限逐出最旧并记 dropped 台账），队头失败保留，新轮只能入尾；成功后从队头续跑。四种锚释放都会清队列并记 dropped；12h `CognitionCycle` 先重放**任意状态的非空队列**（覆盖 resolve 已提交、pop 前崩溃的 terminal 行，并续做未 applied 对象收据），再扫描晚于 ask receipt 且 completed、尚无 payload receipt 的 classification gap。三出口仍为 `real_interest` / `proxy_behavior` / `dismissed`；两次 ambiguous 走 defer，恢复 open 行时不重复增加 defer_count。topic 冻结与 held-update 重放状态机保持不变。 |
@@ -875,7 +876,7 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 完整链路如下：
 
 1. 先把这轮对话写成一条 `dialogue` 事件进事件层。
-2. 调用 `DialogueInsightAnalyzer.extract()`。如果整句命中无锚的寒暄、致谢或未表态词表，返回空候选和空结算，已记事件和历史候选继续按原流程处理。
+2. 调用 `DialogueInsightAnalyzer.extract()`。如果没有待确认话题，且整句命中寒暄、致谢、未表态、身份和功能询问词表，返回空候选和空结算。已记事件和历史候选继续按原流程处理。
 3. LLM 从这轮对话里提取候选信号，限定在：
    - `interest`
    - `dislike`
@@ -1693,7 +1694,7 @@ hypotheses = await insight.analyze(
 
 ### DialogueInsightAnalyzer
 
-`extract()` 返回 `candidates` 和 `settles` 两个列表，带锚时另有 `anchor`。只有无锚且整句命中有限表达的回合跳过模型。肯定、否定、疑问、带偏好的感谢以及所有带锚消息仍处理。普通候选和修正产生的 `derived` 均核对文字来源。忽略空白和句首尾标点后，至少六个字符的表述若只逐字出现在助手回复中，须有至少四个字符的 `evidence` 能直接在用户原话中找到。这个检查识别照抄，无法识别所有改写或推断。
+`extract()` 返回 `candidates` 和 `settles` 两个列表，带锚时另有 `anchor`。只有无锚且整句命中有限表达的回合跳过模型。单独询问身份或功能也在词表内。肯定、否定、涉及具体内容的疑问、带偏好的感谢以及所有带锚消息仍处理。普通候选和修正产生的 `derived` 均核对文字来源。忽略空白和句首尾标点后，至少六个字符的表述若只逐字出现在助手回复中，须有至少四个字符的 `evidence` 能直接在用户原话中找到。这个检查识别照抄，无法识别所有改写或推断。
 
 ```python
 from openbiliclaw.soul.dialogue_insight_analyzer import DialogueInsightAnalyzer

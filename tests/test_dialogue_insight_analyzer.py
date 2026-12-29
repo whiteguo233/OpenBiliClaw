@@ -71,6 +71,12 @@ async def test_standalone_social_or_uncertain_message_does_not_extract(text: str
         "不是不确定",
         "我喜欢《晚安》",
         "我在学 hello world",
+        "你是谁？我不喜欢滑雪",
+        "我喜欢看《我是谁》",
+        "你觉得我是个喜欢旅行的人吗？",
+        "你能做什么？我需要无障碍字幕。",
+        "我是个怎样的人并不重要，我喜欢植物。",
+        "What can you do? I like climbing.",
     ],
 )
 async def test_consent_denial_and_substantive_messages_still_extract(text: str) -> None:
@@ -82,10 +88,40 @@ async def test_consent_denial_and_substantive_messages_still_extract(text: str) 
 
 
 @pytest.mark.asyncio
-async def test_anchor_requires_a_decision_even_for_an_uncertain_turn() -> None:
+@pytest.mark.parametrize(
+    "text",
+    [
+        "你是谁？",
+        "你有什么功能",
+        " 你能做什么？ ",
+        "我是谁",
+        "你了解我多少？",
+        "你觉得我是个怎样的人？",
+        "你知道我是谁吗？",
+        "你还记得我吗？",
+        "Who are you?",
+        "What can you do?",
+        "Who am I?",
+    ],
+)
+async def test_identity_and_capability_queries_are_not_personal_signals(text: str) -> None:
+    registry = _Reply({"settles": [{"kind": "speculation", "ref": "滑雪", "verdict": "confirm"}]})
+    result = await DialogueInsightAnalyzer(registry).extract(
+        user_message=text,
+        assistant_reply="你之前聊过滑雪。",
+        core_memory={},
+        active_list={"speculations": [{"domain": "滑雪"}]},
+    )
+    assert registry.calls == 0
+    assert result == {"candidates": [], "settles": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["还不确定。", "你是谁？", "What can you do?"])
+async def test_anchor_requires_a_decision_even_for_a_noncommittal_turn(text: str) -> None:
     registry = _Reply({"anchor": {"relation": "ambiguous"}})
     result = await DialogueInsightAnalyzer(registry).extract(
-        user_message="还不确定。",
+        user_message=text,
         assistant_reply="等你想好了再说。",
         core_memory={},
         anchor={"kind": "hypothesis", "ref": "tag"},

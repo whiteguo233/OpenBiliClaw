@@ -33,6 +33,19 @@ _SOCIAL_OR_UNCERTAIN = re.compile(
 )
 
 
+# A request to describe the assistant or recall the current profile supplies
+# no new preference. A named topic, correction or reply to an open question
+# still needs the full analysis, even when it starts with the same words.
+_IDENTITY_OR_CAPABILITIES = re.compile(
+    r"(?:你是谁|你叫什么名字|你的名字是什么|你能做什么|你会做什么|你有什么功能|"
+    r"我是谁|我是什么样的人|你觉得我是(?:个|一个)?(?:怎么样|什么样|怎样)的人|"
+    r"你怎么看我|你还?记得我吗|你了解我吗|你了解我多少|你知道我是谁吗|"
+    r"who are you|who am i|what can you do)"
+    r"[。！!.～~?？]*",
+    re.IGNORECASE,
+)
+
+
 def _quote_text(text: str) -> str:
     """Match literal quotations across spacing and sentence boundaries."""
     return "".join(text.split()).strip("。.!！?？“”‘’「」\"'")
@@ -94,7 +107,10 @@ class DialogueInsightAnalyzer:
         (speculations / insights / confusions) is injected so the LLM can
         reference active objects by their natural keys in ``settles``.
         """
-        if not anchor and _SOCIAL_OR_UNCERTAIN.fullmatch(user_message.strip()):
+        text = user_message.strip()
+        if not anchor and (
+            _SOCIAL_OR_UNCERTAIN.fullmatch(text) or _IDENTITY_OR_CAPABILITIES.fullmatch(text)
+        ):
             return {"candidates": [], "settles": []}
 
         messages = build_dialogue_insight_prompt(
