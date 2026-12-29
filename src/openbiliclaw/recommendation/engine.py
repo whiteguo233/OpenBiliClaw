@@ -2546,12 +2546,9 @@ class RecommendationEngine:
 
         candidates = self._rows_to_discovered(rows)
 
-        # Cover-visual alignment is opt-in (multimodal embedding). Embed the
-        # profile interest anchors ONCE per run — they're identical across all
-        # candidates — so the per-candidate cost is just a cached image lookup
-        # plus cosines. Empty list => bonus stays 0 for every candidate (the
-        # text-only default path is byte-identical to before).
-        visual_anchor_vecs = await self._visual_anchor_vectors(profile)
+        # Resolve once, on the first eligible cover. An empty result is final
+        # for this run, including when the provider is temporarily unavailable.
+        visual_anchor_vecs: list[list[float]] | None = None
 
         scored_count = 0
         for candidate in candidates:
@@ -2570,11 +2567,12 @@ class RecommendationEngine:
 
             # Keep the existing visual calibration guard; all prepared rows
             # retain formal copy so relative promotions need no model call.
-            visual_bonus = (
-                await self._visual_cover_bonus(candidate, visual_anchor_vecs)
-                if persisted_score >= effective_threshold
-                else 0.0
-            )
+            visual_bonus = 0.0
+            if effective_threshold <= persisted_score < 1.0 and (candidate.cover_url or "").strip():
+                if visual_anchor_vecs is None:
+                    visual_anchor_vecs = await self._visual_anchor_vectors(profile)
+                if visual_anchor_vecs:
+                    visual_bonus = await self._visual_cover_bonus(candidate, visual_anchor_vecs)
             final_score = min(1.0, persisted_score + visual_bonus)
 
             persisted = self._database.update_delight_score(
@@ -2850,8 +2848,7 @@ class RecommendationEngine:
         ``_VISUAL_COVER_MIN_COVERAGE``). Never fetches a cover on this hot path:
         a warm miss contributes no bonus and the pool-cover prewarm backfills it.
         """
-        anchor_vecs = await self._visual_anchor_vectors(profile)
-        if not anchor_vecs:
+        if not candidates or not self._cover_embedding_active():
             return {}
         embedding = self._embedding_service
         lookup = getattr(embedding, "lookup_cached_image", None)
@@ -2861,8 +2858,7 @@ class RecommendationEngine:
         from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
 
         with_cover = 0
-        warmed = 0
-        bonuses: dict[str, float] = {}
+        warmed: list[tuple[str, list[float]]] = []
         for candidate in candidates:
             bvid = str(getattr(candidate, "bvid", "") or "")
             cover_url = str(getattr(candidate, "cover_url", "") or "").strip()
@@ -2872,16 +2868,22 @@ class RecommendationEngine:
             cover_vec = lookup(image_embedding_cache_key_for_url(cover_url)) or []
             if not cover_vec:
                 continue
-            warmed += 1
-            bonus = self._cover_bonus_from_vec(cover_vec, anchor_vecs)
-            if bonus > 0.0:
-                bonuses[candidate.scoring_key] = bonus
+            warmed.append((candidate.scoring_key, cover_vec))
         # Fairness guard: withhold the bonus for the whole batch until enough
         # cover-bearing candidates are warmed, so a half-backfilled pool doesn't
         # tilt the ranking toward freshly-discovered items over older ones.
-        if with_cover == 0 or warmed / with_cover < _VISUAL_COVER_MIN_COVERAGE:
+        if with_cover == 0 or len(warmed) / with_cover < _VISUAL_COVER_MIN_COVERAGE:
             return {}
-        return bonuses
+        # A cold interest lookup can call a provider. Only resolve anchors
+        # once the candidate vectors can actually affect this page.
+        anchor_vecs = await self._visual_anchor_vectors(profile)
+        if not anchor_vecs:
+            return {}
+        return {
+            key: bonus
+            for key, cover_vec in warmed
+            if (bonus := self._cover_bonus_from_vec(cover_vec, anchor_vecs)) > 0.0
+        }
 
     def _cover_embedding_active(self) -> bool:
         active = getattr(self._embedding_service, "image_embedding_active", None)
@@ -3909,6 +3911,16 @@ class RecommendationEngine:
         if not stored:
             return {}
 
+        warmed: list[tuple[str, list[float]]] = []
+        for candidate, bvid in zip(candidates, bvids, strict=True):
+            text = stored.get(bvid, "")
+            if not bvid or not text:
+                continue
+            vec = lookup(text) or []
+            if vec:
+                warmed.append((candidate.scoring_key, vec))
+        if not warmed:
+            return {}
         anchor_vecs = await self._danmaku_anchor_vectors(profile)
         if not anchor_vecs:
             return {}
@@ -3916,14 +3928,7 @@ class RecommendationEngine:
         from openbiliclaw.llm.embedding import cosine_similarity
 
         bonuses: dict[str, float] = {}
-        for candidate in candidates:
-            bvid = str(getattr(candidate, "bvid", "") or "")
-            text = stored.get(bvid, "")
-            if not bvid or not text:
-                continue
-            vec = lookup(text) or []
-            if not vec:
-                continue
+        for key, vec in warmed:
             max_sim = 0.0
             for anchor_vec in anchor_vecs:
                 sim = cosine_similarity(vec, anchor_vec)
@@ -3935,7 +3940,7 @@ class RecommendationEngine:
             norm = max(0.0, min(1.0, (max_sim - _DANMAKU_SIM_FLOOR) / span))
             bonus = _DANMAKU_BONUS_MAX * norm
             if bonus > 0.0:
-                bonuses[candidate.scoring_key] = bonus
+                bonuses[key] = bonus
         return bonuses
 
     async def _danmaku_anchor_vectors(self, profile: SoulProfile) -> list[list[float]]:

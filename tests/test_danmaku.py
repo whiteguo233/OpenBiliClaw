@@ -306,6 +306,47 @@ def test_storage_roundtrip() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_serve_resolves_danmaku_anchors_only_for_cached_documents(
+    tmp_path: Path, warm: bool
+) -> None:
+    class _Counting(_TextEmb):
+        requests: list[str] = []
+
+        async def embed(self, text: str) -> list[float]:
+            self.requests.append(text)
+            return await super().embed(text)
+
+    db = Database(tmp_path / "danmaku.db")
+    db.initialize()
+    try:
+        _seed(db, "BV1")
+        db.cache_content(
+            bvid="BV2",
+            title="基础分略高的选择",
+            relevance_score=0.83,
+            source="search",
+            pool_expression="文案",
+            pool_topic_label="话题",
+            topic_group="另一组",
+            style_key="tutorial",
+        )
+        text = "电池寿命衰减曲线的问题"
+        db.update_danmaku_text("BV1", danmaku_text=text)
+        emb = _Counting()
+        if warm:
+            await emb.embed_document(text)
+        engine = RecommendationEngine(
+            llm=_DummyLLM(), database=db, embedding_service=emb, danmaku_enabled=True
+        )
+        page = await engine.serve(_profile(), limit=1)
+        assert [r.content.bvid for r in page] == ["BV1" if warm else "BV2"]
+        assert emb.requests == (["数码"] if warm else [])
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_danmaku_bonus_positive_for_on_topic() -> None:
     with tempfile.TemporaryDirectory() as d:
         db = Database(Path(d) / "t.db")

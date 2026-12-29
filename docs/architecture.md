@@ -41,6 +41,8 @@ scoring and copy → check positive labels against all dislikes → fill shared 
 eligible tags → interest_matching → discovery hints / live copy / platform query checks
 title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
 live copy → one vector request per distinct text in the batch → shared or per-card interests
+optional ranking bonuses → check cached covers or comments → fetch interest vectors if usable
+background delight → eligible cover and score below ceiling → resolve interest vectors once
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
   → GET /api/qr-info → shared mobile-connection.js → Web / extension QR

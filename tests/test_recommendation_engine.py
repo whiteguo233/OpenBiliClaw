@@ -6793,11 +6793,13 @@ class _CoverVisualEmb:
     def __init__(self, key_to_vec: dict[str, list[float]], *, active: bool = True) -> None:
         self._map = key_to_vec
         self._active = active
+        self.requests: list[str] = []
 
     def image_embedding_active(self) -> bool:
         return self._active
 
     async def embed(self, text: str) -> list[float]:
+        self.requests.append(text)
         return [1.0, 0.0, 0.0]
 
     def lookup_cached(self, text: str) -> list[float]:
@@ -6808,6 +6810,70 @@ class _CoverVisualEmb:
 
     async def embed_image(self, *args: object, **kwargs: object) -> list[float]:
         raise AssertionError("serve() hot path must be lookup-only (no cover fetch)")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_eligible", [False, True])
+async def test_delight_resolves_cover_anchors_only_for_candidates_that_can_use_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_eligible: bool
+) -> None:
+    from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
+
+    url = "https://images.example.org/cover.jpg"
+    emb = _CoverVisualEmb({image_embedding_cache_key_for_url(url): [1.0, 0.0, 0.0]})
+    db = Database(tmp_path / "delight.db")
+    db.initialize()
+    try:
+        monkeypatch.setattr(db, "dynamic_delight_threshold", lambda **_: 0.75)
+        _seed_visible(db, "BVlow", title="低于门槛", relevance_score=0.72, cover_url=url)
+        _seed_visible(db, "BVplain", title="没有封面", relevance_score=0.88)
+        _seed_visible(db, "BVmax", title="已达上限", relevance_score=1, cover_url=url)
+        expected = {"BVlow": 0.72, "BVplain": 0.88, "BVmax": 1.0}
+        if with_eligible:
+            _seed_visible(db, "BVok", title="可加分", relevance_score=0.75, cover_url=url)
+            expected["BVok"] = 0.80
+        engine = RecommendationEngine(llm=_DummyLLM(), database=db, embedding_service=emb)
+        assert await engine.precompute_delight_scores(profile=_build_profile()) == len(expected)
+        scores = dict(db.conn.execute("SELECT bvid, delight_score FROM content_cache"))
+        assert scores == pytest.approx(expected)
+        assert emb.requests == (["纪录片"] if with_eligible else [])
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [0, 2, 3, 5])
+async def test_serve_fetches_cover_anchors_only_at_sufficient_coverage(
+    tmp_path: Path, warm: int
+) -> None:
+    from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
+
+    db = Database(tmp_path / "covers.db")
+    db.initialize()
+    try:
+        vectors = {}
+        for i, score in enumerate([0.8, 0.83, 0.75, 0.72, 0.71]):
+            url = f"https://images.example.org/{i}.jpg"
+            _seed_visible(
+                db,
+                f"BVwarm{i}",
+                title=f"城市风光 {i}",
+                source="search",
+                topic_group=f"城市{i}",
+                relevance_score=score,
+                cover_url=url,
+            )
+            if i < warm:
+                vectors[image_embedding_cache_key_for_url(url)] = (
+                    [1.0, 0.0, 0.0] if i == 0 else [0.0, 1.0, 0.0]
+                )
+        emb = _CoverVisualEmb(vectors)
+        engine = RecommendationEngine(llm=_DummyLLM(), database=db, embedding_service=emb)
+        page = await engine.serve(_build_profile(), limit=1)
+        assert [r.content.bvid for r in page] == ["BVwarm0" if warm >= 3 else "BVwarm1"]
+        assert emb.requests == (["纪录片"] if warm >= 3 else [])
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio
