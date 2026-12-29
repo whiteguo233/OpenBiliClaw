@@ -206,6 +206,25 @@ def classify_llm_unavailability(exc: BaseException) -> str | None:
     return kind if kind in {"rate_limited", "no_provider", "model_not_found"} else None
 
 
+def _provider_code_pattern(code: int) -> re.Pattern[str]:
+    """Match status/code fields and standalone replies, never counts or request IDs."""
+    # A qualified status can introduce a tokens-per-minute error. Bare
+    # numbers at the start of a message or in parentheses can also be sizes.
+    prefix = (
+        r"(?<![a-z0-9_])(?:http(?:/\d(?:\.\d)?)?|status(?:[_ -]?code)?|"
+        r"err(?:or)?[_ -]?code|code|状态码|错误码|错误代码|返回码)"
+        r"""["'\s:=：-]*"""
+    )
+    bare = r"(?:^|[\[(（]|(?<![a-z0-9_])(?:err(?:or)?|returned|failed)[:：]?)\s*"
+    size = r"\s*(?:个\s*)?(?:tokens?(?![a-z])|令牌|字符|字节)"
+    return re.compile(rf"(?:{prefix}{code}|{bare}{code}(?!{size}))(?![a-z0-9_]|[.,]\d)")
+
+
+_LLM_RATE_STATUS = _provider_code_pattern(429)
+_LLM_PAYMENT_STATUS = _provider_code_pattern(402)
+_LLM_MODERATION_CODE = _provider_code_pattern(10013)
+
+
 # Substrings that mark an upstream content-moderation / compliance refusal.
 # Chinese compat gateways (e.g. iFlytek code 10013) return the refusal *as a
 # 500*, so we cannot key off the HTTP status — we sniff the message instead.
@@ -219,8 +238,14 @@ _LLM_MODERATION_MARKERS = (
     "content management",
     "content exists risk",
     "risk_control",
-    "10013",
 )
+
+
+def _is_moderation_message(message: str) -> bool:
+    return bool(_LLM_MODERATION_CODE.search(message)) or any(
+        marker in message for marker in _LLM_MODERATION_MARKERS
+    )
+
 
 _LLM_AUTH_MARKERS = (
     "authentication",
@@ -295,8 +320,16 @@ _LLM_QUOTA_MARKERS = (
     "insufficient quota",
     "quota",
     "exhausted",
-    "429",
 )
+
+
+def _is_throttle_error(exc: BaseException, message: str) -> bool:
+    return (
+        isinstance(exc, LLMRateLimitError)
+        or bool(_LLM_RATE_STATUS.search(message))
+        or any(marker in message for marker in _LLM_QUOTA_MARKERS)
+    )
+
 
 _LLM_TIMEOUT_MARKERS = ("timeout", "timed out", "deadline exceeded")
 # SSL / certificate verification failures. Kept distinct from the generic
@@ -367,9 +400,7 @@ def classify_llm_failure_kind(exc: BaseException) -> str | None:
         message = str(current).lower()
         if isinstance(current, LLMBudgetExhaustedError):
             budget_exhausted = True
-        elif isinstance(current, LLMRateLimitError) or any(
-            marker in message for marker in _LLM_QUOTA_MARKERS
-        ):
+        elif _is_throttle_error(current, message) or _LLM_PAYMENT_STATUS.search(message):
             rate_limited = True
         if isinstance(current, LLMFallbackError | LLMProviderExecutionError) and (
             "no provider was available" in message
@@ -457,7 +488,7 @@ def is_llm_moderation_error(exc: BaseException) -> bool:
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         message = str(current).lower()
-        if any(marker in message for marker in _LLM_MODERATION_MARKERS):
+        if _is_moderation_message(message):
             return True
         current = current.__cause__ or current.__context__
     return False
@@ -519,7 +550,7 @@ def describe_llm_failure(exc: BaseException) -> str | None:
 
     seen: set[int] = set()
     current: BaseException | None = exc
-    moderation = auth_failed = rate_limited = budget_exhausted = False
+    moderation = auth_failed = rate_limited = budget_exhausted = payment_required = False
     timed_out = no_provider = empty_response = False
     ssl_failed = connect_failed = model_not_found = False
     ollama_model_missing = False
@@ -527,8 +558,10 @@ def describe_llm_failure(exc: BaseException) -> str | None:
     while current is not None and id(current) not in seen:
         seen.add(id(current))
         message = str(current).lower()
-        if any(marker.lower() in message for marker in _LLM_MODERATION_MARKERS):
+        if _is_moderation_message(message):
             moderation = True
+        if _LLM_PAYMENT_STATUS.search(message):
+            payment_required = True
         if any(marker in message for marker in _LLM_MODEL_NOT_FOUND_MARKERS) or (
             "model" in message and "not found" in message
         ):
@@ -545,9 +578,7 @@ def describe_llm_failure(exc: BaseException) -> str | None:
                 auth_error = current
         if isinstance(current, LLMBudgetExhaustedError):
             budget_exhausted = True
-        elif isinstance(current, LLMRateLimitError) or any(
-            marker in message for marker in _LLM_QUOTA_MARKERS
-        ):
+        elif _is_throttle_error(current, message):
             rate_limited = True
         if isinstance(current, LLMTimeoutError | TimeoutError) or "timed out" in message:
             timed_out = True
@@ -604,6 +635,8 @@ def describe_llm_failure(exc: BaseException) -> str | None:
             "key 可能填错、已失效，或是有有效期的临时 token（过期后需重新生成）。"
             "请到设置页检查该 provider 的 API key 后重试。"
         )
+    if payment_required:
+        return "AI 服务要求付款（HTTP 402）。请检查该服务的余额或套餐后重试。"
     if rate_limited:
         return (
             "AI 服务额度用尽或被限流（HTTP 429）。请检查 LLM provider 的余额 / 套餐，"

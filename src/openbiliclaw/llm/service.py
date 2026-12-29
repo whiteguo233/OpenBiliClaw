@@ -15,6 +15,8 @@ from openbiliclaw.soul.profile import SoulProfile, preference_layer_from_dict
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
 
 from .base import (
+    _LLM_PAYMENT_STATUS,
+    _LLM_RATE_STATUS,
     LLMBudgetExhaustedError,
     LLMProviderError,
     LLMRateLimitError,
@@ -230,7 +232,6 @@ class LLMProviderExecutionError(LLMServiceError):
 # Legacy providers can surface payment errors as text alone, sometimes
 # beneath an otherwise generic "429" wrapper.
 _BILLING_ERROR_MARKERS = (
-    "402",
     "quota exceeded",
     "payment required",
     "insufficient balance",
@@ -242,7 +243,6 @@ _BILLING_ERROR_MARKERS = (
 )
 _RATE_LIMIT_ERROR_MARKERS = (
     "rate limit",
-    "429",
     "cooling down",
     "too many requests",
     "resource exhausted",
@@ -268,12 +268,19 @@ def is_llm_rate_limit_error(exc: BaseException, *, retryable_only: bool = False)
             if retryable_only and not current.retry_after_backoff:
                 return False
             matched = True
+        payment_required = bool(_LLM_PAYMENT_STATUS.search(message))
         if retryable_only and (
-            "insufficient_quota" in message
+            payment_required
+            or "insufficient_quota" in message
             or any(marker in message for marker in _BILLING_ERROR_MARKERS)
         ):
             return False
-        matched = matched or any(marker in message for marker in _RATE_LIMIT_ERROR_MARKERS)
+        matched = (
+            matched
+            or payment_required
+            or bool(_LLM_RATE_STATUS.search(message))
+            or any(marker in message for marker in _RATE_LIMIT_ERROR_MARKERS)
+        )
         if matched and not retryable_only:
             return True
         current = current.__cause__ or current.__context__

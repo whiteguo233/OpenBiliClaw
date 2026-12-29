@@ -1665,6 +1665,42 @@ async def test_provider_context_overflow_splits_chunk_and_retries() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "requested 14290 tokens",
+        "429 tokens over the limit",
+        "超出 429 个 token",
+        "request_id=req-429f",
+        'request_id="req-429"',
+    ],
+)
+async def test_context_size_does_not_trigger_backoff_before_splitting(monkeypatch, detail) -> None:
+    from openbiliclaw.soul import preference_analyzer as module
+
+    class OverflowService(FakeStructuredService):
+        async def complete_structured_task(self, **kwargs) -> LLMResponse:
+            self.calls.append(kwargs)
+            if kwargs["user_input"].count("PAIR_TOO_LARGE") > 1:
+                raise LLMServiceError(f"maximum context length is 8192 tokens, {detail}")
+            return LLMResponse(
+                content='{"interests": [{"name": "科技", "category": "知识", "weight": 0.8}]}',
+                provider="test",
+            )
+
+    monkeypatch.setattr(module, "PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0)
+    service = OverflowService()
+    result = await PreferenceAnalyzer(service, max_prompt_chars=0).analyze_events(
+        events=[{"event_type": "view", "title": f"PAIR_TOO_LARGE {i}"} for i in range(2)],
+        existing_preference={},
+        event_chunk_size=2,
+    )
+
+    assert result["interests"][0]["name"] == "科技"
+    assert [c["user_input"].count("PAIR_TOO_LARGE") for c in service.calls] == [2, 1, 1]
+
+
+@pytest.mark.asyncio
 async def test_service_context_overflow_splits_chunk_and_retries() -> None:
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
 

@@ -837,6 +837,9 @@ async def test_axis_keyword_retry_only_once_then_deterministic_fallback(db: Data
         RuntimeError("HTTP 503 service unavailable"),
         LLMResponseError("returned reasoning but no final content (finish_reason=length)"),
         RuntimeError("content_filter"),
+        RuntimeError("HTTP 402: context_length_exceeded"),
+        RuntimeError("HTTP 429: too many tokens requested"),
+        RuntimeError("错误码：10013, max_tokens too large"),
     ],
 )
 async def test_axis_keyword_does_not_retry_terminal_causes_with_token_hints(
@@ -888,6 +891,8 @@ async def test_axis_keyword_ignores_incidental_length_references(
     "message",
     [
         "HTTP 400: context_length_exceeded",
+        "Requested 14290 tokens, maximum context length is 12288",
+        "maximum context length exceeded by 10013 tokens",
         "Requested 19000 tokens, maximum context length is 16384 tokens",
         "Your request exceeds the context window",
         "Error code: 400 - max_tokens: too large for this model",

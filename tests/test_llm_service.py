@@ -139,6 +139,80 @@ def _safe_llm_failure_message(exc: BaseException) -> str:
     return str(helper(exc))
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "429",
+        "HTTP/1.1 429",
+        "HTTP 429 tokens per minute",
+        "Provider failed: 429",
+        "429 Too Many Requests",
+        "Error code: 429",
+        '{"status_code": "429"}',
+        "状态码：429",
+    ],
+)
+def test_rate_limit_status_is_retained_inside_provider_wrappers(message: str) -> None:
+    error = LLMProviderExecutionError("Upstream error")
+    error.__cause__ = RuntimeError(message)
+    assert is_llm_rate_limit_error(error, retryable_only=True)
+    assert classify_llm_failure_kind(error) == "rate_limited"
+    assert "429" in (describe_llm_failure(error) or "")
+
+
+@pytest.mark.parametrize("message", ["HTTP 402", "402", "status_code=402", '{"code": 402}'])
+def test_payment_status_still_blocks_a_delayed_retry(message: str) -> None:
+    error = LLMProviderExecutionError(message)
+    assert is_llm_rate_limit_error(error)
+    assert not is_llm_rate_limit_error(error, retryable_only=True)
+    assert classify_llm_failure_kind(error) == "rate_limited"
+    assert "402" in (describe_llm_failure(error) or "")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "HTTP 400 - requested 14290 tokens",
+        "HTTP 400 - 14029 tokens",
+        "429 tokens above context length",
+        "402 个 token",
+        "Provider failed: 429 tokens over limit",
+        "Error: 10013 tokens received",
+        "429,100 tokens requested",
+        "max_tokens rejected (429个token过多)",
+        "maximum context length exceeded by 10013 tokens",
+        "请求超出 10013 个 token",
+        "request_id=req-429f2",
+        "request_id=abc-402-xyz",
+        '{"request_id":"10013"}',
+        "status code 4290",
+        "Error code: 100130",
+    ],
+)
+def test_token_counts_and_ids_do_not_signal_provider_policy(message: str) -> None:
+    error = LLMProviderExecutionError(message)
+    assert not is_llm_rate_limit_error(error)
+    assert not is_llm_moderation_error(error)
+    assert classify_llm_failure_kind(error) is None
+    assert describe_llm_failure(error) is None
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["10013", "错误码：10013", 'HTTP 500 {"code":10013}', "Error code: 10013", "(10013)"],
+)
+def test_gateway_moderation_code_remains_actionable(message: str) -> None:
+    error = LLMProviderExecutionError(message)
+    assert is_llm_moderation_error(error)
+    assert "模型" in (describe_llm_failure(error) or "")
+
+
+def test_request_id_cannot_override_a_real_throttle() -> None:
+    error = LLMRateLimitError("HTTP 429, request_id=r-402c10013")
+    assert is_llm_rate_limit_error(error, retryable_only=True)
+    assert "429" in (describe_llm_failure(error) or "")
+
+
 def test_is_llm_rate_limit_error_detects_wrapped_provider_backoff() -> None:
     try:
         try:
