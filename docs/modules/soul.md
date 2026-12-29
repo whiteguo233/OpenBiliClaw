@@ -189,6 +189,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 常规词排序 | 已实现 | 合并规划与分站自动生成使用相同的避雷匹配。保留相邻探索机会，候选不足时仍能补足名额。 |
 | 搜索兴趣顺序 | 已实现 | 支持先排除归档领域及其子兴趣再按原顺序读取。独立搜索可按已生成的查询视图判断是否有方向依据。 |
 | 备用兴趣取词 | 已实现 | 普通搜索、扩展兜底与相关内容按画像顺序取词，统一规划器、X 和小红书先按权重排序。两种顺序都在数量限制前检查避雷。 |
+| 规划器备用兴趣分组 | 已实现 | 为规划器提供命中与未命中避雷的两组有序名称，各站独立用历史查重。 |
 | 用户否定对正向画像立即生效 | 已实现 | 发现、文案、兴趣推测和聊天在选择上下文前排除用户否定的假设。纠错历史及来源不变。 |
 | 画像重建的证据窗口 | 已实现 | 一般画像请求只读取最近 30 条有效觉察、最新 20 条有效洞察与最近 20 条确认或验证过的洞察的并集。排除已否定的判断，所有明确确认仍单列。存储与展示窗口不随模型输入裁剪。 |
 | 画像历史的事件范围 | 已实现 | `ProfileBuilder` 在抽样、统计作者和计算历史长度前排除 `NON_PROFILE_EVENT_TYPES`，与增量学习一致。搜索仍属意图证据。 |
@@ -1105,11 +1106,13 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 
 `profile_views.query_interest_names(profile, limit, *, rank_by_weight=False)` 从有效兴趣中去掉空名和重复项，再分组优先选用无冲突项。默认保留组内原序。`ranked_query_interest_names` 显式选择按权重排序。
 
+`profile_views.query_interest_name_groups(profile, *, rank_by_weight=False)` 返回两个有序列表，依次为相容项、后备项。名称已经去重，交给调用方按历史与可用名额选择。
+
 `profile_views.InterestExclusions(topics).blocks(name)` 按一份生效避雷表检查兴趣名或拆分后的别名。与评分视图一样，直接同名与限定短语命中都排除。只在一次选择过程中复用匹配结果。
 
 `profile_views.ranked_query_interest_names(profile, limit)` 按有效权重排序，去掉首尾空白与重名，保留首次出现的拼法。没有有效兴趣或数量非正时返回空列表。
 
-`profile_views.prioritize_automatic_search_terms(profile, terms)` 读取完整生效的 `disliked_topics`，用 `partition_disliked_items` 的同一套类别和短语规则。带井号的标签同时核对去掉标签符的主题。组内保序，返回全部输入词，不改变输入对象。`ranked_query_interest_names` 在截断前调用它。
+`profile_views.prioritize_automatic_search_terms(profile, terms)` 读取完整生效的 `disliked_topics`，用 `partition_disliked_items` 的同一套类别和短语规则。带井号的标签同时核对去掉标签符的主题。组内保序，返回全部输入词，不改变输入对象。`ranked_query_interest_names` 在截断前沿用同一分组。
 
 统一规划器在生成缓存截断前应用同一排序。比如用户排斥“摄影盘点”时，“水下摄影”优先于同族的“水下摄影 盘点”，仍可探索这个摄影方向。
 

@@ -3144,6 +3144,88 @@ async def test_declined_platform_does_not_recycle(db: Database) -> None:
     assert ledger[_XHS] == 0
 
 
+async def test_fallback_counts_fresh_interest_families_before_deciding_to_refill(
+    db: Database,
+) -> None:
+    profile = _profile(
+        ("老街 盘点", 0.99),
+        ("木刻", 0.95),
+        ("木刻 复盘", 0.94),
+        ("手帐", 0.8),
+        ("桥梁", 0.75),
+        ("胶片", 0.7),
+    )
+    profile.preferences.disliked_topics = ["手帐"]
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["老街"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=2, gen_batch=2),
+    )
+
+    first = await planner.run_once()
+    second = await planner.run_once()
+
+    assert len(llm.calls) == 1
+    assert first == {_BILI: 2}
+    assert second == {}
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁"]
+
+
+@pytest.mark.parametrize("only_conflict", [True, False])
+async def test_fallback_never_expands_the_disliked_search_budget(
+    db: Database, only_conflict: bool
+) -> None:
+    profile = _profile(("广告", 1.0))
+    if not only_conflict:
+        profile = _profile(("老街", 0.95), ("木刻", 0.90), ("广告", 0.85))
+    profile.preferences.disliked_topics = ["广告"]
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["老街"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    planner = _make_planner(
+        db,
+        llm=_RaisingLLM(),
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=2, gen_batch=2),
+    )
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, digest) == (["广告"] if only_conflict else ["木刻"])
+
+
+async def test_omitted_platforms_fill_from_their_own_history_while_empty_array_declines(
+    db: Database,
+) -> None:
+    profile = _profile(("版画", 0.99), ("木刻", 0.95), ("油画", 0.9), ("水彩", 0.8))
+    digest = profile_kw_digest(profile)
+    for platform, word in [(_BILI, "版画"), (_XHS, "木刻")]:
+        db.insert_pending_keywords(platform, [word], digest)
+        [used] = db.claim_keywords(platform, 1)
+        db.mark_keyword_used(int(used["id"]))
+    llm = _FakeLLM(payload={_DOUYIN: []})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 5, _XHS: 5, _DOUYIN: 5}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=2, gen_batch=2),
+    )
+
+    assert await planner.run_once() == {_BILI: 2, _XHS: 2, _DOUYIN: 0}
+    assert _pending(db, _BILI, digest) == ["木刻", "油画"]
+    assert _pending(db, _XHS, digest) == ["版画", "油画"]
+    assert _pending(db, _DOUYIN, digest) == []
+    assert len(llm.calls) == 1
+
+
 async def test_planner_fallback_filters_archived_parents_before_ranking(db: Database) -> None:
     from openbiliclaw.soul.profile import InterestDomain, InterestSpecific, OnionProfile
     from openbiliclaw.soul.profile_views import (

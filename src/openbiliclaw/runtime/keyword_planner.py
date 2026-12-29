@@ -85,7 +85,7 @@ from openbiliclaw.llm.prompts import (
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.profile_views import (
     prioritize_automatic_search_terms,
-    ranked_query_interest_names,
+    query_interest_name_groups,
 )
 
 if TYPE_CHECKING:
@@ -1493,6 +1493,7 @@ class KeywordPlanner:
         # at high (need == 0) was dropped from ``blocks`` above and must NOT
         # receive a fallback insert.
         inspiration_platforms: list[str] = []
+        fallback_names: list[str] | None = None
         for platform in needs:
             words = generated.get(platform, [])
             declined = False
@@ -1505,10 +1506,16 @@ class KeywordPlanner:
                     # is re-offered next cycle if still due.
                     declined = True
                 else:
-                    # Call failed entirely, or the model omitted this platform →
-                    # deterministic interest-name fallback (P1.3 mirror).
-                    cap = max(0, int(self._discovery.gen_batch))
-                    words = ranked_query_interest_names(profile, cap)
+                    # _insert checks each platform's recent families before
+                    # applying the cap. Only extend the compatible group,
+                    # retaining exactly the original allowance for conflicts.
+                    if fallback_names is None:
+                        preferred, deferred = query_interest_name_groups(
+                            profile, rank_by_weight=True
+                        )
+                        allowance = max(0, gen_batch - len(preferred))
+                        fallback_names = preferred + deferred[:allowance]
+                    words = fallback_names
 
             if declined:
                 ledger[platform] = 0

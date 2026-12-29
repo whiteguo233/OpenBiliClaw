@@ -784,8 +784,17 @@ def prioritize_automatic_search_terms(
     profile: SoulProfile | OnionProfile, terms: Sequence[str]
 ) -> list[str]:
     """Prefer other automatic queries before capping, without vetoing a search."""
+    preferred, deferred = _automatic_search_term_groups(profile, terms)
+    # Matching queries can still supply adjacent content. Keep all terms,
+    # preserving the original order inside each group.
+    return preferred + deferred
+
+
+def _automatic_search_term_groups(
+    profile: SoulProfile | OnionProfile, terms: Sequence[str]
+) -> tuple[list[str], list[str]]:
     if not terms:
-        return []
+        return [], []
 
     # A query is a complete topic. The serving matcher keeps broad labels
     # exact and also checks qualified phrases inside a more specific query.
@@ -798,9 +807,7 @@ def prioritize_automatic_search_terms(
             preferred.append(term)
         else:
             deferred.append(term)
-    # Matching queries can still supply adjacent content. Keep all terms,
-    # preserving the original order inside each group.
-    return preferred + deferred
+    return preferred, deferred
 
 
 def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
@@ -814,11 +821,19 @@ def query_interest_names(
     """Select distinct fallback queries, keeping profile order within each priority by default."""
     if limit <= 0:
         return []
+    preferred, deferred = query_interest_name_groups(profile, rank_by_weight=rank_by_weight)
+    return (preferred + deferred)[:limit]
+
+
+def query_interest_name_groups(
+    profile: SoulProfile | OnionProfile, *, rank_by_weight: bool = False
+) -> tuple[list[str], list[str]]:
+    """Split distinct fallback names before applying each platform's cooldown and cap."""
     tags = (
         ranked_content_interests(profile) if rank_by_weight else eligible_content_interests(profile)
     )
     names = dict.fromkeys(name for tag in tags if (name := str(tag.name or "").strip()))
-    return prioritize_automatic_search_terms(profile, list(names))[:limit]
+    return _automatic_search_term_groups(profile, list(names))
 
 
 class ContentInterest(TypedDict):

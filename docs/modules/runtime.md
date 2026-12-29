@@ -155,6 +155,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 |---|---|
 | 关键词备用词 | 合并调用失败或缺少某个来源的结果时，按有效兴趣权重取词。先取没有命中避雷的词，数量不足再按原顺序补入其余词。模型明确返回空数组时沿用原有弃权逻辑。 |
 | 合并搜索排序 | 逐平台优先选择没有命中完整避雷表的常规词，再执行历史冷却、同族去重及配额限制。缓存与首次写入采用相同顺序。 |
+| 规划器备用词补位 | 模型漏答或调用失败时，同轮只整理一次备用兴趣，各站分别排除冷却词及同族词，再按原上限写入。 |
 | B 站探索待用词 | 直接使用合并回复的探索词时，各方向轮流入队，保留方向内部顺序。成功生成的灵感搜索结果仍使用自身排序，普通搜索与探索队列继续独立。 |
 | B 站探索词归还 | `ExploreStrategy` 在每次请求结束后通知 `KeywordFetchCoordinator`。已完成的请求保留各自结果，未完成的同步查询用 `rollback` 归还，继续遵守平台冷却。 |
 | B 站普通搜索词 | `ContinuousRefreshController` 将同次领取的词放进兼容 `dict[str, int]` 的 `BilibiliSearchBatch`。`use_page_outcomes()` 启用逐词结算，`record()` 记录每次请求，`settle()` 在刷新退出时调用。搜索缺席、实际补货次数为零、派发前取消时归还原词。只提供整批结果的旧适配器保留整批结算。 |
@@ -318,7 +319,7 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 
 `ContinuousRefreshController.get_pending_notification()` 仍返回单条通知或空值。冷却中、没有合适候选、候选触发避雷均可返回空值。API 不再绕过本轮决定查库。
 
-`KeywordPlanner.run_once()` 在模型不可用或漏掉平台时，依据 `ranked_query_interest_names(profile, limit)` 选取备用词，与 X 和小红书独立生成共用名称去重和排名规则。
+`KeywordPlanner.run_once()` 在调用失败或模型漏掉平台时，从 `query_interest_name_groups(profile, rank_by_weight=True)` 获取本轮备用词。与 X 和小红书共用权重、去重和避雷顺序。额外候选只来自相容组，原先因替代项不足才可使用的同主题词名额不增加。各平台根据自己的历史去掉冷却中的词族，只写入缺口和 `gen_batch` 允许的数量。显式 `[]` 仍跳过本轮。
 
 `KeywordPlanner.run_once()` 解析合并回答后，每个平台的常规词先经一次 `prioritize_automatic_search_terms` 排序，再写入生成缓存和本轮队列。`profile_kw_digest` 已纳入全部避雷词。探索领域、用户指定词、旧词回收与主动弃权逻辑维持原有规则。
 

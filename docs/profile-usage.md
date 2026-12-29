@@ -55,7 +55,11 @@ Bilibili search, related items and extension fallback use `query_interest_names(
 This retains profile order within the preferred and deferred groups. The
 extension also checks the archive setting before using fallback interests.
 
-`ranked_query_interest_names(profile, limit)` supplies the planner, X and
+The merged planner uses `query_interest_name_groups(profile, rank_by_weight=True)`
+to apply each platform’s cooldown before filling open slots. Only compatible
+names can supply extra choices. Explicit empty arrays still skip the platform.
+
+`ranked_query_interest_names(profile, limit)` supplies X and
 Xiaohongshu with weight-ranked fallback terms. It deduplicates trimmed names
 before limiting. Standalone generation skips a request with no usable names.
 
