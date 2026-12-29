@@ -69,7 +69,7 @@
 | --- | --- |
 | `GET /api/delight/pending-batch` | 直接取共享存储的精确相对精选集合，先过滤再取名额；`limit` 只是展示上限，返回 `{items}` 结构不变 |
 | `POST /api/delight/trigger` | 复用同一精选集合，手动触发也不能绕过当前避雷、已读和准入 |
-| `POST /api/delight/respond` | 成功 `view/dismiss/dislike` 后发布 `delight.refreshed`、唤醒已有评估协调器，并走既有有界去抖补货；已提交反馈不因补货失败回滚。view 持久化失败返回 500，不假报成功 |
+| `POST /api/delight/respond` | 首次完成或补齐 `view/dismiss/dislike` 后发布 `delight.refreshed`，唤醒评估协调器并检查是否需要补货。已完成的浏览和移除或目标已不存在时只返回响应。浏览写入失败返回 500。 |
 | 惊喜点赞与点踩重试 | 已保存的事件在库存写入中断后可按原时间补写。普通卡与惊喜卡使用同一内容的最新操作，已完成的点赞或点踩重试返回原回执，不重复唤醒补货。 |
 | 三端补位 | 桌面与扩展已有队列刷新监听；移动端补上同一事件与重连恢复，输入期间等 blur 再更新卡片 |
 
@@ -616,6 +616,7 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
 | `POST /api/delight/respond` | ✅ | `response="dismiss"` 是三端“× / 看过了，不再推荐”的永久消费动作：服务端按 `bvid` 解析 `content_cache` 中的 canonical `source_platform/content_id`，先写 `seen_items`，再置 `delight_seen=1`；后续普通推荐与惊喜推荐均硬排除。`view` 只置用户已看（`delight_seen=1`），`dislike` 另记录负偏好，`like/chat` 继续保留当前候选。 |
+| 惊喜卡已读与永久移除重试 | ✅ | 先浏览仍可永久移除。只写入已看账本时重试会补齐已读标记，已完成则不重置冷却、不重复检查补货。 |
 | `GET /api/delight/pending-batch` | ✅ | 动态阈值、候选查询与不喜欢主题过滤在线程池完整执行；返回 liked/delivered 队列成员，避免读取阻塞主 API 的推荐转发。参数与响应不变。 |
 | `POST /api/delight/sent` | ✅ | 仅确认主动通知已送达并维护推送冷却，不代表用户已看，不写 `seen_items`，也不置 `delight_seen`；该候选仍会被 `GET /api/delight/pending-batch` 返回用于 popup 重灌。UI 叉号不得把它作为消费路径。 |
 

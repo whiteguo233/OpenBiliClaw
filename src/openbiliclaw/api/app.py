@@ -12841,64 +12841,49 @@ def create_app(
                 )
             return JSONResponse(content=content)
 
-        def mark_delight_consumed() -> None:
+        def mark_delight_consumed(key: str) -> None:
             mark_sent = getattr(ctx.runtime_controller, "mark_delight_sent", None)
             if callable(mark_sent):
-                mark_sent(bvid)
+                mark_sent(key)
             else:
-                ctx.database.mark_delight_notified(bvid)
+                ctx.database.mark_delight_notified(key)
 
-        def mark_delight_seen() -> None:
-            mark_seen = getattr(ctx.runtime_controller, "mark_delight_seen", None)
-            if callable(mark_seen):
-                mark_seen(bvid)
-                return
-            mark_seen = getattr(ctx.database, "mark_delight_seen", None)
-            if callable(mark_seen):
-                mark_seen(bvid)
-                return
-            mark_delight_consumed()
-
-        if response_type == "view":
-            # Browsing the content marks the candidate read — mirrors the
-            # recommendation pool, where a served item flips to 'shown' and
-            # is never re-served. The card keeps its in-session "viewed"
-            # treatment; it just stops re-hydrating on the next queue load.
-            # Direct DB mark (not mark_delight_consumed): viewing must not
-            # bump the 4h proactive-push cooldown — engaging with one
-            # surprise shouldn't delay discovery of the next.
+        if response_type in {"view", "dismiss"}:
+            permanent = response_type == "dismiss"
+            action = "dismissed" if permanent else "viewed"
             try:
-                mark_viewed = getattr(ctx.database, "mark_delight_viewed", None)
-                if callable(mark_viewed):
-                    mark_viewed(bvid)
+                resolve = getattr(ctx.database, "resolve_pending_delight_bvid", None)
+                target = (
+                    resolve(bvid=bvid, content_id="", source_platform="", permanent=permanent)
+                    if callable(resolve)
+                    else bvid
+                )
+                if not target:
+                    return reaction_response(action)
+                if permanent:
+                    mark_seen = getattr(ctx.runtime_controller, "mark_delight_seen", None)
+                    if not callable(mark_seen):
+                        mark_seen = getattr(ctx.database, "mark_delight_seen", None)
+                    if callable(mark_seen):
+                        mark_seen(target)
+                    else:
+                        mark_delight_consumed(target)
                 else:
-                    # Backward-compatible fallback for fakes/adapters that
-                    # only expose the older delivered-only marker.
-                    ctx.database.mark_delight_notified(bvid)
+                    # A view advances the queue without resetting the proactive
+                    # cooldown. Delivery alone cannot stand in for a view.
+                    mark_viewed = getattr(ctx.database, "mark_delight_viewed", None)
+                    if callable(mark_viewed):
+                        mark_viewed(target)
+                    else:
+                        ctx.database.mark_delight_notified(target)
             except Exception:
-                logger.exception("Failed to mark viewed delight bvid %s", bvid)
-                return JSONResponse(
-                    status_code=500, content={"ok": False, "error": "persist_failed"}
-                )
+                logger.exception("Failed to persist delight %s for %s", response_type, bvid)
+                failure: dict[str, object] = {"ok": False, "error": "persist_failed"}
+                if permanent:
+                    failure.update(action="dismiss", bvid=bvid)
+                return JSONResponse(status_code=500, content=failure)
             await _refresh_delight_supply()
-            return JSONResponse(content={"ok": True, "action": "viewed", "bvid": bvid})
-
-        if response_type == "dismiss":
-            try:
-                mark_delight_seen()
-            except Exception:
-                logger.exception("Failed to permanently dismiss delight bvid %s", bvid)
-                return JSONResponse(
-                    status_code=500,
-                    content={
-                        "ok": False,
-                        "action": "dismiss",
-                        "bvid": bvid,
-                        "error": "persist_failed",
-                    },
-                )
-            await _refresh_delight_supply()
-            return reaction_response("dismissed")
+            return reaction_response(action)
 
         project = getattr(ctx.database, "project_delight_feedback", None)
         if (
@@ -12949,7 +12934,7 @@ def create_app(
                     "WHERE bvid = ?",
                     (bvid,),
                 )
-            mark_delight_consumed()
+            mark_delight_consumed(bvid)
             label = title or bvid
             if reaction_receipt.inserted:
                 _record_probe_cognition(

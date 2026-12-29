@@ -83,6 +83,99 @@ def test_delayed_response_across_surprises_and_regular_cards(
         db.close()
 
 
+def test_repeated_surprise_views_and_dismissals_only_wake_for_pending_work(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    database = Database(tmp_path / "seen.db")
+    memory = MemoryManager(tmp_path / "data", database=database)
+    memory.initialize()
+    database.cache_content("BVread", title="日落")
+    wakeups: list[str] = []
+    consumed: list[str] = []
+
+    def dismiss(key: str) -> None:
+        consumed.append(key)
+        database.mark_delight_seen(key)
+
+    controller = SimpleNamespace(
+        candidate_eval_coordinator=SimpleNamespace(notify=wakeups.append),
+        mark_delight_seen=dismiss,
+    )
+    app = create_app(
+        memory_manager=memory,
+        database=database,
+        soul_engine=object(),
+        runtime_controller=controller,
+    )
+    publish = AsyncMock()
+    app.state.runtime_context.event_hub = SimpleNamespace(publish=publish)
+    client = TestClient(app)
+    try:
+        for action in ("view", "dismiss"):
+            data = {"bvid": "BVread", "response": action, "request_id": f"first-{action}"}
+            for index in range(3):
+                response = client.post("/api/delight/respond", json=data)
+                assert response.status_code == 200
+                assert response.json()["action"] == f"{action}ed"
+                if action == "dismiss":
+                    assert response.json()["duplicate"] is (index > 0)
+                else:
+                    assert database.get_seen_content_keys() == set()
+        assert database.get_seen_content_keys() == {"BVread", "bilibili:BVread"}
+        assert len(memory.query_events(event_types=["feedback"], limit=10)) == 1
+        assert consumed == ["BVread"]
+        assert wakeups.count("delight_consumed") == 2
+        assert (
+            sum(call.args[0]["type"] == "delight.refreshed" for call in publish.call_args_list) == 2
+        )
+    finally:
+        client.close()
+        database.close()
+
+
+def test_surprise_dismiss_retry_finishes_a_partially_recorded_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    database = Database(tmp_path / "interrupted.db")
+    memory = MemoryManager(tmp_path / "data", database=database)
+    memory.initialize()
+    database.cache_content("BVrepair", title="晚霞")
+    wakeups: list[str] = []
+    controller = SimpleNamespace(candidate_eval_coordinator=SimpleNamespace(notify=wakeups.append))
+    client = TestClient(
+        create_app(
+            memory_manager=memory,
+            database=database,
+            soul_engine=object(),
+            runtime_controller=controller,
+        )
+    )
+    payload = {"bvid": "BVrepair", "response": "dismiss", "request_id": "dismiss-repair"}
+
+    def interrupted(_key: str) -> None:
+        raise RuntimeError("interrupted after recording seen item")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "mark_delight_viewed", interrupted)
+            assert client.post("/api/delight/respond", json=payload).status_code == 500
+        assert database.find_seen_item_keys(["bilibili:BVrepair"]) == {"bilibili:BVrepair"}
+        assert "delight_consumed" not in wakeups
+        for _ in range(2):
+            result = client.post("/api/delight/respond", json=payload)
+            assert result.status_code == 200 and result.json()["duplicate"]
+        assert database.conn.execute("SELECT delight_seen FROM content_cache").fetchone()[0]
+        assert wakeups.count("delight_consumed") == 1
+    finally:
+        client.close()
+        database.close()
+
+
 def test_completed_dislike_retry_does_not_restart_delight_cooldown_or_refill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
