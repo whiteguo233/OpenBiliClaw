@@ -721,6 +721,51 @@ async def test_output_cap_reuses_only_a_complete_json_answer(
     assert response.content.strip() == (repaired if retry else first.strip())
 
 
+@pytest.mark.parametrize("flavor", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("payload", "answer"),
+    [
+        ('```json\n{"score":0}\n```', '{"score":0}'),
+        (' ```JSON\r\n[{"ok":false}]\r\n```\n', '[{"ok":false}]'),
+        ('```\n{"reason":"include ``` as text"}\n```', '{"reason":"include ``` as text"}'),
+        ('```json\n{"score":0.8}', None),
+        ('```json\n{"score":0\n```', None),
+        ('```json\n{"score":1,"score":0}\n```', None),
+        ('```json\n{"scores":[]}\n```', None),
+        ('```json\n{"score":0.1}\n```\n```json\n{"score":0.9}\n```', None),
+        ('```python\n{"score":0}\n```', None),
+        ('```json\n{"score":0}\n```\ncomment', None),
+    ],
+)
+async def test_output_cap_accepts_one_complete_fenced_json_value(
+    monkeypatch: pytest.MonkeyPatch, flavor: str, payload: str, answer: str | None
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", api_flavor=flavor)
+    replies: list[SimpleNamespace] = []
+    repaired = '{"score":0.8}'
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        initial = not replies
+        text = payload if initial else repaired
+        if flavor == "responses":
+            response = _responses_response(text, truncated=initial)
+        else:
+            response = _openai_response(text)
+            response.choices[0].finish_reason = "length" if initial else "stop"
+        replies.append(response)
+        return response
+
+    monkeypatch.setattr(provider._client.responses, "create", request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", request)
+    response = await provider.complete(
+        [{"role": "user", "content": "return json"}], json_mode=True, max_tokens=512
+    )
+    assert len(replies) == (2 if answer is None else 1)
+    assert response.content == (answer or repaired)
+    assert response.raw is replies[-1]
+    assert response.usage and response.usage["total_tokens"] == 15
+
+
 @pytest.mark.asyncio
 async def test_openai_provider_retries_length_truncated_json_with_larger_budget(
     monkeypatch: pytest.MonkeyPatch,

@@ -64,13 +64,21 @@ _LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens"})
 _LENGTH_RETRY_MAX_TOKENS_CAP = 32768
 
 
-def _has_complete_json_answer(content: str) -> bool:
+def _complete_json_answer(content: str) -> str | None:
     """Recognize a finished JSON answer at the token limit, without repairing it.
 
     The limit can be reached on the closing delimiter or trailing whitespace.
     Leave schema checks to the caller, but keep the retry for ambiguous output,
     empty shells, and partial answers. A false or zero value is meaningful.
     """
+
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        opening, _, rest = stripped.partition("\n")
+        body, _, closing = rest.rpartition("\n")
+        if opening.strip().lower() not in {"```", "```json"} or closing.strip() != "```":
+            return None
+        content = body.strip()
 
     def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
         obj = dict(pairs)
@@ -81,9 +89,9 @@ def _has_complete_json_answer(content: str) -> bool:
     try:
         root = json.loads(content, object_pairs_hook=unique_object)
     except (ValueError, RecursionError):
-        return False
+        return None
     if not isinstance(root, (dict, list)):
-        return False
+        return None
 
     pending: list[object] = [root]
     has_value = False
@@ -94,10 +102,10 @@ def _has_complete_json_answer(content: str) -> bool:
         elif isinstance(item, list):
             pending.extend(item)
         elif isinstance(item, float) and not math.isfinite(item):
-            return False
+            return None
         elif item is not None and (not isinstance(item, str) or item.strip()):
             has_value = True
-    return has_value
+    return content if has_value else None
 
 
 def _generic_json_schema_response_format() -> dict[str, Any]:
@@ -313,21 +321,20 @@ class OpenAIProvider(LLMProvider):
                 raise
         choice = self._first_choice(response)
         content = choice.message.content or ""
-        if (
-            json_mode
-            and self._length_truncated(choice)
-            and content.strip()
-            and not _has_complete_json_answer(content)
-        ):
-            retried = await self._retry_with_larger_budget(
-                kwargs,
-                max_tokens=max_tokens,
-                send=lambda kw: self._chat_request_with_temperature_compat(**kw),
-            )
-            if retried is not None:
-                response, max_tokens = retried
-                choice = self._first_choice(response)
-                content = choice.message.content or ""
+        if json_mode and self._length_truncated(choice) and content.strip():
+            answer = _complete_json_answer(content)
+            if answer is not None:
+                content = answer
+            else:
+                retried = await self._retry_with_larger_budget(
+                    kwargs,
+                    max_tokens=max_tokens,
+                    send=lambda kw: self._chat_request_with_temperature_compat(**kw),
+                )
+                if retried is not None:
+                    response, max_tokens = retried
+                    choice = self._first_choice(response)
+                    content = choice.message.content or ""
         if not content.strip():
             # Some OpenAI-compatible backends return HTTP 200 and report
             # completion_tokens > 0, yet ``message.content`` is empty when
@@ -885,22 +892,21 @@ class OpenAIProvider(LLMProvider):
 
         response = await self._responses_request_dropping_rejected_temperature(kwargs)
         content = self._responses_output_text(response)
-        if (
-            json_mode
-            and self._responses_output_truncated(response)
-            and content.strip()
-            and not _has_complete_json_answer(content)
-        ):
-            retried = await self._retry_with_larger_budget(
-                kwargs,
-                max_tokens=max_tokens,
-                send=self._responses_request_dropping_rejected_temperature,
-                budget_key="max_output_tokens",
-                truncation="status=incomplete (max_output_tokens)",
-            )
-            if retried is not None:
-                response, max_tokens = retried
-                content = self._responses_output_text(response)
+        if json_mode and self._responses_output_truncated(response) and content.strip():
+            answer = _complete_json_answer(content)
+            if answer is not None:
+                content = answer
+            else:
+                retried = await self._retry_with_larger_budget(
+                    kwargs,
+                    max_tokens=max_tokens,
+                    send=self._responses_request_dropping_rejected_temperature,
+                    budget_key="max_output_tokens",
+                    truncation="status=incomplete (max_output_tokens)",
+                )
+                if retried is not None:
+                    response, max_tokens = retried
+                    content = self._responses_output_text(response)
         if not content.strip():
             if json_mode and "text" in kwargs:
                 # Same backend quirk as the chat-completions path: HTTP 200
