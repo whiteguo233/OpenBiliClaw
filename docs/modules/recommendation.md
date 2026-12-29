@@ -72,6 +72,7 @@ HTTPS URL。
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 同批负反馈 | 已实现 | 已生成卡片按最近一次有效反馈调整，批次边界、数量和历史保持不变。只在置信度接近时减少细主题、系列和同平台作者的重复。[回放与边界](../testing/2026-12-28-recommendation-quality.md#已生成卡片如何响应不感兴趣) |
+| 新批次前三条 | 已实现 | 经典选片后复核第二、三条与近期点踩的直接关系，保护同时命中喜欢或收藏的内容。只恢复原本排在前面的近分替代项，不改首条和入选名单。[对照回放](../testing/2026-12-29-recommendation-value.md#125-混排后复核前三条) |
 | 离线推荐回放 | 已实现 | `python -m scripts.benchmark_recommendation_quality` 在临时库轮换四种来源，分别报告首页、换批、负反馈和相邻兴趣的结果。[样本与口径](../testing/2026-12-28-recommendation-quality.md#可复用的离线推荐回放) |
 | 推荐全流程用量 | 已实现 | `python -m scripts.benchmark_token_inputs --recommendation-workload` 从排队到换批，同时核对两页张数、避雷、重复、文案归属和模型文本量。[四组对照](../testing/2026-12-29-recommendation-value.md) |
 | 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
@@ -656,6 +657,8 @@ Content-Type: application/json
 ### PoolCurator
 
 `prioritize_batch_alternatives(rows, dislikes)` 处理经典首页与预览的可见卡片。用户点「不感兴趣」后，下次读取可让同批其他内容提前。命中信号限规范化后的相同细主题、同一系列或同平台数字作者 ID。大类和显示名不能单独触发。替代项的置信度可以更高或持平，较低时与每张被越过卡片的差值不得超过 0.02。两组各自保留原顺序。先尝试整组调整，若重复增加再尝试逐项移动。批内和全屏都检查细主题和大类的相邻重复与前三重复，不增加任何一项。无反馈、无替代、改票成喜欢都保留原序。
+
+`prioritize_ranked_alternatives(selected, ranked, feedback)` 复用经典选片的近期反馈快照，放在贪心或增量 MMR 的主题交错之后、可选跨平台调整之前。首条固定。第二、三条若命中点踩的具体主题、系列或同平台数字作者 ID，且没有命中喜欢或收藏，才尝试把连续关联项之后的第一张卡提前。替代卡不得关联点踩的主题、系列或作者，混排前须比它越过的每张卡都靠前，原始相关分最多低 0.05。检查前三条和全批相邻的主题、作者与系列重复，允许前三条观看风格更集中。复用预排序与本批名单，在选片线程内执行。
 
 ```python
 from openbiliclaw.recommendation.curator import PoolCurator

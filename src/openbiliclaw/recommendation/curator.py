@@ -272,7 +272,10 @@ _FEEDBACK_LIKE_TOPIC_BONUS: float = 0.05
 # Use the same five-point relevance margin as #385. In the paired and
 # random reshuffle replays it kept every screen with a strong new topic
 # while excluding weak follow-ups. Recheck after a scorer change.
-# See docs/testing/2026-12-28-recommendation-quality.md.
+# See docs/testing/2026-12-28-recommendation-quality.md. Also used to
+# restore a higher-ranked alternative after diversification. The 6,800
+# mixed-inventory replays compare gaps of 0, .02, .05 and .10 in
+# docs/testing/2026-12-29-recommendation-value.md. Recheck on scorer changes.
 _FOLLOWUP_RELEVANCE_MARGIN = 0.05
 # Replayed eight confidence margins for already served cards. 0.02 was
 # the largest that kept every observed positive in the first three in
@@ -364,6 +367,102 @@ def _batch_repeats(rows: list[dict[str, Any]]) -> tuple[int, ...]:
     return tuple(counts)
 
 
+def _within_margin(gap: float, margin: float) -> bool:
+    return math.isfinite(gap) and (gap <= margin or math.isclose(gap, margin))
+
+
+def prioritize_ranked_alternatives(
+    selected: list[DiscoveredContent],
+    ranked: list[DiscoveredContent],
+    feedback: list[dict[str, object]],
+) -> list[DiscoveredContent]:
+    """Keep a direct dislike from winning a front slot solely through diversification."""
+    dislikes = [row for row in feedback if row.get("feedback_type") == "dislike"]
+    if len(selected) < 3 or not dislikes:
+        return selected
+    avoid = {key for row in dislikes for key in _sibling_keys(row)}
+    if not avoid:
+        return selected
+    protect = {
+        key
+        for row in feedback
+        if row.get("feedback_type") in ("like", "save")
+        for key in _sibling_keys(row)
+    }
+    rows = [
+        dict(
+            topic_key=item.topic_key,
+            topic_group=item.topic_group,
+            franchise_key=item.franchise_key,
+            source_platform=item.source_platform,
+            up_mid=item.up_mid,
+        )
+        for item in selected
+    ]
+    keys = [_sibling_keys(row) for row in rows]
+    peers = {i for i, labels in enumerate(keys) if labels & avoid and not labels & protect}
+    if not peers.intersection((1, 2)):
+        return selected
+
+    avoided_topics = {
+        normalize_amplification_key(str(row.get(field) or ""))
+        for row in dislikes
+        for field in ("topic_key", "topic_group")
+    }
+    avoided_authors = {
+        _author_key(
+            row.get("source_platform"),
+            row.get("up_mid"),
+            row.get("author_name"),
+            row.get("up_name"),
+        )
+        for row in dislikes
+    } - {None}
+    # Use the actual pre-diversification order, including any side-signal bonuses.
+    position = {item.scoring_key: index for index, item in enumerate(ranked)}
+
+    def repeats(order: list[int]) -> tuple[int, ...]:
+        seen: set[tuple[str, object]] = set()
+        duplicate = 0
+        for i in order[:3]:
+            duplicate += bool(seen & keys[i])
+            seen.update(keys[i])
+        adjacent = sum(bool(keys[a] & keys[b]) for a, b in pairwise(order))
+        return (*_batch_repeats([rows[i] for i in order]), duplicate, adjacent)
+
+    order = list(range(len(selected)))
+    # Preserve the lead and both internal orders. Only cross consecutive peers.
+    for i in (1, 2):
+        if order[i] not in peers:
+            continue
+        j = i + 1
+        while j < len(order) and order[j] in peers:
+            j += 1
+        if j == len(order):
+            break
+        index = order[j]
+        item = selected[index]
+        author = _author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
+        if (
+            keys[index] & avoid
+            or author in avoided_authors
+            or candidate_feedback_topics(item) & avoided_topics
+        ):
+            continue
+        if any(
+            position[item.scoring_key] >= position[selected[k].scoring_key]
+            or not _within_margin(
+                selected[k].relevance_score - item.relevance_score, _FOLLOWUP_RELEVANCE_MARGIN
+            )
+            for k in order[i:j]
+        ):
+            continue
+        trial = order[:i] + [index] + order[i:j] + order[j + 1 :]
+        if all(new <= old for new, old in zip(repeats(trial), repeats(order), strict=True)):
+            order = trial
+    return [selected[i] for i in order]
+
+
 def prioritize_batch_alternatives(
     rows: list[dict[str, Any]], dislikes: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -423,9 +522,7 @@ def _move_batch_alternatives(
             start = index
             while start and result[start - 1]["id"] in peers:
                 gap = float(result[start - 1]["confidence"]) - float(row["confidence"])
-                if not math.isfinite(gap) or (
-                    gap > _SIBLING_DISLIKE_MARGIN and not math.isclose(gap, _SIBLING_DISLIKE_MARGIN)
-                ):
+                if not _within_margin(gap, _SIBLING_DISLIKE_MARGIN):
                     break
                 start -= 1
             for position in range(start, index):

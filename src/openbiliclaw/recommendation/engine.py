@@ -1200,6 +1200,7 @@ class RecommendationEngine:
             relevance_bonus=combined_bonus,
             batch_platform_cap=self.batch_platform_cap,
             bonus_scale=curator_relevance_weight,
+            recent_feedback=curator_snapshot[1] if curator_snapshot and score_override else None,
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
@@ -4904,6 +4905,7 @@ class RecommendationEngine:
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
         batch_platform_cap: int = 0,
+        recent_feedback: list[dict[str, object]] | None = None,
     ) -> tuple[list[DiscoveredContent], float, float]:
         """Return ranking plus worker CPU/wall and loop-resume delay timings."""
 
@@ -4920,6 +4922,7 @@ class RecommendationEngine:
                 relevance_bonus=relevance_bonus,
                 batch_platform_cap=batch_platform_cap,
                 bonus_scale=bonus_scale,
+                recent_feedback=recent_feedback,
             )
             worker_finished = time.perf_counter()
             return selected, (worker_finished - worker_started) * 1000.0, worker_finished
@@ -4950,6 +4953,7 @@ class RecommendationEngine:
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
         batch_platform_cap: int = 0,
+        recent_feedback: list[dict[str, object]] | None = None,
     ) -> list[DiscoveredContent]:
         bonus = relevance_bonus or {}
         effective_bonus_scale = (
@@ -5033,7 +5037,12 @@ class RecommendationEngine:
                 score_override=score_override,
                 guard=guard,
             )
-            return spread(cls._interleave_by_topic(items))
+            items = cls._interleave_by_topic(items)
+            if recent_feedback:
+                from openbiliclaw.recommendation.curator import prioritize_ranked_alternatives
+
+                items = prioritize_ranked_alternatives(items, ranked, recent_feedback)
+            return spread(items)
 
         # MMR path (v0.3.44+): when embeddings are available, replace the
         # simple relevance-ordered greedy selection with Maximum Marginal

@@ -13,7 +13,12 @@ from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
 from openbiliclaw.config import Config
-from openbiliclaw.recommendation.curator import PoolCurator, prioritize_batch_alternatives
+from openbiliclaw.discovery.engine import DiscoveredContent
+from openbiliclaw.recommendation.curator import (
+    PoolCurator,
+    prioritize_batch_alternatives,
+    prioritize_ranked_alternatives,
+)
 from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import SoulProfile
 from openbiliclaw.storage.database import Database
@@ -41,6 +46,101 @@ def _stock(db: Database, prefix: str) -> None:
             relevance_score=0.96 - 0.04 * i,
             source="search",
         )
+
+
+@pytest.mark.parametrize(
+    ("action", "link", "alternative", "expect_peer"),
+    [
+        ("dislike", "creator", 0.93, False),
+        ("dislike", "series", 0.93, False),
+        ("dislike", "subject", 0.93, False),
+        ("dislike", "series", 0.88, False),
+        ("dislike", "series", 0.879, True),
+        ("like", "creator", 0.93, True),
+        ("dislike", "unrelated", 0.93, True),
+        ("dislike", "creator", 0.83, True),
+    ],
+)
+async def test_reshuffle_does_not_restore_a_disliked_peer_to_third_for_style_alone(
+    tmp_path: Path, action: str, link: str, alternative: float, expect_peer: bool
+) -> None:
+    with closing(Database(tmp_path / "refresh.db")) as db:
+        db.initialize()
+        engine = RecommendationEngine(llm=None, database=db, curator=PoolCurator(db))
+        profile = SoulProfile()
+
+        def stock(i: int, title: str, score: float) -> None:
+            db.cache_content(
+                f"BVnew{i}",
+                title=title,
+                up_mid=151 if i == 0 or (i == 5 and link == "creator") else i,
+                topic_key="器材跑分" if i == 5 and link == "subject" else title,
+                topic_group=title,
+                franchise_key="数码比赛" if i == 0 or (i == 5 and link == "series") else "",
+                style_key="story_immersion" if i == 5 else "hands_on",
+                relevance_score=score,
+                source="search",
+                pool_expression="看看" + title,
+                pool_topic_label=title,
+            )
+
+        stock(0, "器材跑分", 0.98)
+        (target,) = await engine.serve(profile, limit=1)
+        db.update_recommendation_feedback(target.recommendation_id, feedback_type=action)
+        stock(1, "星空实拍", 0.97)
+        stock(2, "候鸟迁徙", 0.94)
+        stock(3, "电影修复", alternative)
+        stock(4, "自然录音", alternative - 0.01)
+        stock(5, "镜头新品", 0.93)
+        refreshed = await engine.reshuffle_recommendations(profile=profile, limit=5)
+        ids = [rec.content.bvid for rec in refreshed]
+        assert ids[:2] == ["BVnew1", "BVnew2"]
+        assert (ids[2] == "BVnew5") is expect_peer
+        assert sorted(ids) == [f"BVnew{i}" for i in range(1, 6)]
+        reopened = db.get_recommendations(limit=5, exclude_processed=True)
+        assert [row["bvid"] for row in reopened] == ids
+
+
+@pytest.mark.parametrize(
+    "guard",
+    ["none", "liked", "platform", "coarse", "score", "repeat", "author", "unknown", "nan"],
+)
+def test_new_page_only_moves_a_higher_ranked_unrelated_alternative(guard: str) -> None:
+    first, second, peer, alternative = [
+        DiscoveredContent(
+            bvid=f"BVrow{i}",
+            source_platform="bilibili",
+            up_mid=i + 1,
+            topic_key=f"主题{i}",
+            topic_group=f"大类{i}",
+            relevance_score=0.9,
+        )
+        for i in range(4)
+    ]
+    votes: list[dict[str, object]] = [
+        dict(feedback_type="dislike", source_platform="bilibili", up_mid=3, topic_group="器材")
+    ]
+    items = [first, second, peer, alternative]
+    ranked = [first, second, alternative, peer]
+    if guard == "liked":
+        votes.append(dict(feedback_type="save", topic_key=peer.topic_key))
+    elif guard == "platform":
+        peer.source_platform = "douyin"
+    elif guard == "coarse":
+        alternative.topic_group = "器材"
+    elif guard == "score":
+        ranked = items.copy()
+    elif guard == "repeat":
+        alternative.topic_group = first.topic_group
+    elif guard == "author":
+        alternative.up_mid = second.up_mid
+    elif guard == "unknown":
+        peer.up_mid = 0
+    elif guard == "nan":
+        peer.relevance_score = float("nan")
+    result = prioritize_ranked_alternatives(items, ranked, votes)
+    assert items == [first, second, peer, alternative]
+    assert result == (ranked if guard == "none" else items)
 
 
 def test_home_reacts_to_dislike_without_reordering_other_batches_or_history(tmp_path: Path) -> None:
