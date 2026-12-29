@@ -319,6 +319,9 @@ class ExpressionCopyTransientError(Exception):
     retry_after: float = 0.0
 
 
+_VisualComparison = tuple[list[list[float]], list[list[float]], set[tuple[int, int]]]
+
+
 def _bilibili_video_id(candidate: DiscoveredContent) -> str:
     """Only video rows eligible for Bilibili prewarming may use its cached signals."""
     if normalize_source_platform(candidate.source_platform, default="bilibili") != "bilibili":
@@ -3360,6 +3363,48 @@ class RecommendationEngine:
             return -_VISUAL_PROFILE_SUPPRESS_MAX * min(1.0, (-net - margin) / span)
         return 0.0
 
+    def _visual_centroids_by_dimension(self) -> dict[int, list[dict[str, Any]]]:
+        """Group only usable centroids before comparing covers or video frames."""
+        # A legacy centroid may lack dimension metadata. Its actual length
+        # still determines which covers it can score.
+        compatible: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        # Freeze the observed dimension before reading any candidate vectors.
+        current_dimension = self._embedding_dimension()
+        for row in self._load_visual_profile_cache():
+            centroid = row.get("centroid")
+            if row.get("polarity") not in ("pos", "neg") or not isinstance(centroid, list):
+                continue
+            if current_dimension and len(centroid) != current_dimension:
+                continue
+            if int(row.get("embedding_dimension") or len(centroid)) != len(centroid):
+                continue
+            if _usable_ranking_vector(centroid):
+                compatible[len(centroid)].append(row)
+        return compatible
+
+    @staticmethod
+    def _visual_comparison(rows: list[dict[str, Any]], *, threshold: float) -> _VisualComparison:
+        """Prepare one dimension without rechecking contested pairs for every card."""
+        from openbiliclaw.recommendation.visual_profile import (
+            VisualCluster,
+            contested_pairs,
+        )
+
+        positive = [r for r in rows if r["polarity"] == "pos"]
+        negative = [r for r in rows if r["polarity"] == "neg"]
+
+        def clusters(group: list[dict[str, Any]]) -> list[VisualCluster]:
+            return [
+                VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
+                for row in group
+            ]
+
+        return (
+            [row["centroid"] for row in positive],
+            [row["centroid"] for row in negative],
+            contested_pairs(clusters(positive), clusters(negative), threshold=threshold),
+        )
+
     async def _visual_profile_bonus_map(
         self,
         candidates: list[DiscoveredContent],
@@ -3380,22 +3425,8 @@ class RecommendationEngine:
             return {}
 
         from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
-        from openbiliclaw.recommendation.visual_profile import (
-            VisualCluster,
-            contested_pairs,
-        )
 
-        # A legacy centroid may lack dimension metadata. Its actual length
-        # still determines which covers it can score.
-        compatible: dict[int, list[dict[str, Any]]] = defaultdict(list)
-        for row in self._load_visual_profile_cache():
-            centroid = row.get("centroid")
-            if row.get("polarity") not in ("pos", "neg") or not isinstance(centroid, list):
-                continue
-            if int(row.get("embedding_dimension") or len(centroid)) != len(centroid):
-                continue
-            if _usable_ranking_vector(centroid):
-                compatible[len(centroid)].append(row)
+        compatible = self._visual_centroids_by_dimension()
         if not compatible:
             return {}
 
@@ -3416,20 +3447,8 @@ class RecommendationEngine:
 
         bonuses: dict[str, float] = {}
         for dimension, covers in by_dimension.items():
-            matching_pos_rows = [r for r in compatible[dimension] if r["polarity"] == "pos"]
-            matching_neg_rows = [r for r in compatible[dimension] if r["polarity"] == "neg"]
-            pos_centroids = [row["centroid"] for row in matching_pos_rows]
-            neg_centroids = [row["centroid"] for row in matching_neg_rows]
-            contested = contested_pairs(
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_pos_rows
-                ],
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_neg_rows
-                ],
-                threshold=_VISUAL_PROFILE_CONTESTED,
+            pos_centroids, neg_centroids, contested = self._visual_comparison(
+                compatible[dimension], threshold=_VISUAL_PROFILE_CONTESTED
             )
             for key, cover_vec in covers:
                 bonus = self._visual_profile_bonus_from_vec(
@@ -3649,18 +3668,11 @@ class RecommendationEngine:
             return {}
 
         from openbiliclaw.llm.embedding import keyframe_embedding_cache_key
-        from openbiliclaw.recommendation.visual_profile import (
-            VisualCluster,
-            contested_pairs,
-        )
 
-        cache = self._load_visual_profile_cache()
-        if not cache:
+        compatible = self._visual_centroids_by_dimension()
+        if not compatible:
             return {}
-        pos_rows = [r for r in cache if r.get("polarity") == "pos"]
-        neg_rows = [r for r in cache if r.get("polarity") == "neg"]
-        if not pos_rows and not neg_rows:
-            return {}
+        comparisons: dict[int, _VisualComparison] = {}
         sampling_signature = self._keyframe_sampling_signature()
         embedding_fingerprint = self._embedding_fingerprint()
 
@@ -3668,52 +3680,21 @@ class RecommendationEngine:
         for candidate, bvid in videos:
             frame_vecs: list[list[float]] = []
             for frame_index in range(self._keyframe_max_frames):
-                vec = (
-                    lookup(
-                        keyframe_embedding_cache_key(
-                            bvid,
-                            frame_index,
-                            sampling_signature,
-                            embedding_fingerprint,
-                        )
-                    )
-                    or []
+                key = keyframe_embedding_cache_key(
+                    bvid, frame_index, sampling_signature, embedding_fingerprint
                 )
-                if vec:
+                vec = _cached_ranking_vector(lookup, key)
+                if vec and len(vec) in compatible:
                     frame_vecs.append(vec)
-            if not frame_vecs:
+            # Do not pool signals from different vector spaces.
+            if len({len(frame) for frame in frame_vecs}) != 1:
                 continue
             dimension = len(frame_vecs[0])
-            matching_pos_rows = [
-                row
-                for row in pos_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            matching_neg_rows = [
-                row
-                for row in neg_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            pos_centroids = [row["centroid"] for row in matching_pos_rows]
-            neg_centroids = [row["centroid"] for row in matching_neg_rows]
-            if not pos_centroids and not neg_centroids:
-                continue
-            contested = contested_pairs(
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_pos_rows
-                ],
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_neg_rows
-                ],
-                threshold=_KEYFRAME_CONTESTED,
-            )
-            bonus = self._keyframe_bonus_from_vecs(
-                frame_vecs, pos_centroids, neg_centroids, contested
-            )
+            if dimension not in comparisons:
+                comparisons[dimension] = self._visual_comparison(
+                    compatible[dimension], threshold=_KEYFRAME_CONTESTED
+                )
+            bonus = self._keyframe_bonus_from_vecs(frame_vecs, *comparisons[dimension])
             if abs(bonus) > 0.0:
                 bonuses[candidate.scoring_key] = bonus
         return bonuses

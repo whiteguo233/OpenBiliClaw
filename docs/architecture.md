@@ -41,7 +41,7 @@ scoring and copy → check positive labels against all dislikes → fill shared 
 eligible tags → interest_matching → discovery hints / live copy / platform query checks
 title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
 live copy → one vector request per distinct text in the batch → shared or per-card interests
-optional ranking bonuses → use Bilibili video IDs for comments and frames → check coverage → share compatible interest vectors
+optional ranking bonuses → Bilibili video comments and frames → validate each frame → reuse compatible visual comparisons and interest vectors
 background delight → eligible cover and score below ceiling → resolve interest vectors once
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
