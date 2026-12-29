@@ -5506,6 +5506,93 @@ def _pending_copy_pool(tmp_path: Path, size: int) -> Database:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("target", [0, 6])
+async def test_copy_retry_skips_consumed_completed_and_newly_disliked_items(
+    tmp_path: Path, target: int
+) -> None:
+    db = _pending_copy_pool(tmp_path, 6)
+    _pin_seed_score_order(db, [f"BVBacklog{i:03}" for i in range(6)])
+    db._execute_write("UPDATE content_cache SET topic_key='微缩' WHERE bvid='BVBacklog004'")
+    dislikes: list[str] = []
+    db.set_delight_dislikes_provider(lambda: dislikes)
+    calls: list[list[str]] = []
+
+    class Partial:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            rows = _content_batch_from_prompt(user_input)
+            calls.append([str(row["bvid"]) for row in rows])
+            if len(calls) == 1:
+                db.mark_items_seen("bilibili", ["BVBacklog002"])
+                db.update_pool_copy("BVBacklog003", expression="已经补好", topic_label="手工")
+                dislikes.append("微缩")
+                rows = rows[:2]
+            return LLMResponse(
+                provider="test",
+                content=json.dumps(
+                    [
+                        {
+                            "bvid": row["bvid"],
+                            "expression": "看看" + str(row["title"]),
+                            "topic_label": "手工",
+                        }
+                        for row in rows
+                    ]
+                ),
+            )
+
+    try:
+        engine = RecommendationEngine(llm=Partial(), database=db, copy_ready_target_count=target)
+        completed = await engine.drain_pending_expression_copy(profile=_build_profile())
+        assert calls == [[f"r{i}" for i in range(6)], ["r5"]]
+        assert completed == 3
+        written = {r["bvid"]: r["pool_expression"] for r in db.get_cached_content(limit=10)}
+        assert not written["BVBacklog002"]
+        assert written["BVBacklog003"] == "已经补好"
+        assert not written["BVBacklog004"]
+        assert written["BVBacklog005"] == "看看主题005"
+        dislikes.clear()
+        assert engine.count_pending_expression_copy_demand() == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["all_seen", "new_title", "target_met"])
+async def test_copy_retry_does_not_reuse_stale_evidence_or_fill_a_closed_deficit(
+    tmp_path: Path, change: str
+) -> None:
+    db = _pending_copy_pool(tmp_path, 4)
+    keys = [f"BVBacklog{i:03}" for i in range(4)]
+    _pin_seed_score_order(db, keys)
+
+    class Stale(_CopyReadyExpressionLLM):
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            if not self.batch_sizes:
+                self.batch_sizes.append(len(_content_batch_from_prompt(user_input)))
+                if change == "all_seen":
+                    db.mark_items_seen("bilibili", keys)
+                elif change == "new_title":
+                    db._execute_write("UPDATE content_cache SET title = title || '更正'")
+                else:
+                    for i in range(4):
+                        _seed_visible(db, f"BVnew{i}", title=f"刚写好{i}")
+                return LLMResponse(provider="test", content="{}")
+            return await super().complete_structured_task(user_input=user_input)
+
+    try:
+        llm = Stale()
+        engine = RecommendationEngine(llm=llm, database=db, copy_ready_target_count=4)
+        assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 0
+        assert llm.batch_sizes == [4]
+        if change == "new_title":
+            assert await engine.drain_pending_expression_copy(profile=_build_profile()) == 4
+            assert llm.batch_sizes == [4, 4]
+            assert all("更正" in r["pool_expression"] for r in db.get_cached_content(limit=4))
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_split_copy_rejects_a_known_duplicate_and_keeps_the_repaired_peer(
     tmp_path: Path,
 ) -> None:

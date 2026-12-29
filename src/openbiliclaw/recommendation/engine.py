@@ -2007,6 +2007,7 @@ class RecommendationEngine:
                             profile,
                             max_extra_requests=max_extra_requests,
                             stop_requests=stop_requests,
+                            pending_limit=len(candidates),
                         )
                     except asyncio.CancelledError:
                         raise
@@ -4418,6 +4419,22 @@ class RecommendationEngine:
             reserved_expressions.update(expression for expression, _ in distinct.values())
         return distinct
 
+    def _still_pending_copy(
+        self, items: list[DiscoveredContent], *, limit: int
+    ) -> list[DiscoveredContent]:
+        """Recheck the original work after waiting for a provider, without claiming replacements."""
+        pending = {row.bvid: row for row in self._load_pool_candidates_needing_copy(limit=limit)}
+        # Keep the original objects. Retries bind their IDs by identity and
+        # validate the answer against the entire first request's evidence.
+        return [
+            item
+            for item in items
+            if (current := pending.get(item.bvid)) is not None
+            and current.item_key == item.item_key
+            and _expression_content_summary(current, batched=True)
+            == _expression_content_summary(item, batched=True)
+        ]
+
     async def _precompute_batch_with_split_retry(
         self,
         batch: list[DiscoveredContent],
@@ -4426,6 +4443,7 @@ class RecommendationEngine:
         max_extra_requests: int = 6,
         *,
         stop_requests: asyncio.Event | None = None,
+        pending_limit: int = 0,
     ) -> int:
         """Retry missing subsets within the same worker and request budget."""
         attempts = BatchRetryQueue(
@@ -4440,6 +4458,10 @@ class RecommendationEngine:
         for items, depth in attempts:
             if depth and stop_requests is not None and stop_requests.is_set():
                 break
+            if depth and pending_limit:
+                items = self._still_pending_copy(items, limit=pending_limit)
+                if not items:
+                    continue
             try:
                 completed += await self._precompute_batch(
                     items,
