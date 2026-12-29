@@ -1259,16 +1259,37 @@ _RECOMMENDATION_DETAIL_SQL = f"""
 # identity. For second-resolution ties use the last action projected onto
 # the cache under the writer lock. A user can revisit an older card last.
 _LATEST_VOTE_ORDER = "r.feedback_at DESC, (r.feedback_type = c.feedback_type) DESC, r.id DESC"
+# Surprise actions can be the only explicit vote on an item. Read just
+# the dated projections, using the partial index rather than scanning the pool.
+_CACHED_PREFERENCE_SQL = """
+    feedback_type IN ('like', 'save', 'dislike') AND feedback_at IS NOT NULL
+    AND feedback_at != '' AND item_key != ''
+"""
 _RANKED_PREFERENCE_SIGNALS_SQL = f"""
-    WITH votes AS (
+    WITH choices AS (
         SELECT r.id, r.feedback_type, r.feedback_at, c.item_key,
-               ROW_NUMBER() OVER (
-                   PARTITION BY c.item_key
-                   ORDER BY {_LATEST_VOTE_ORDER}
-               ) AS vote_rank
+               (r.feedback_type = c.feedback_type) AS current_choice
         FROM recommendations AS r
         JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
         WHERE r.feedback_type IN ('like', 'save', 'dislike')
+        UNION ALL
+        SELECT 0, feedback_type, feedback_at, item_key, 1
+        FROM content_cache AS history WHERE {_CACHED_PREFERENCE_SQL}
+          -- An ordinary card usually owns both rows. Keep its real ID,
+          -- and let legacy aliases fall through to the canonical ranking.
+          AND NOT EXISTS (
+              SELECT 1 FROM recommendations AS prior
+              WHERE prior.item_key = history.item_key
+                AND prior.feedback_type = history.feedback_type
+                AND prior.feedback_at = history.feedback_at
+          )
+    ), votes AS (
+        SELECT id, feedback_type, feedback_at, item_key,
+               ROW_NUMBER() OVER (
+                   PARTITION BY item_key
+                   ORDER BY feedback_at DESC, current_choice DESC, id DESC
+               ) AS vote_rank
+        FROM choices
     )
 """
 
@@ -13534,7 +13555,7 @@ class Database:
                    {_SEARCH_ITEM_KEY_SQL}
             FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
             WHERE r.vote_rank = 1
-            ORDER BY r.feedback_at DESC, r.id DESC
+            ORDER BY r.feedback_at DESC, r.id DESC, r.item_key
             LIMIT ?
             """,
             (limit,),
@@ -13592,6 +13613,11 @@ class Database:
             JOIN content_cache AS item ON item.item_key = {disliked_key}
             WHERE t.id IN ({placeholders}) AND COALESCE(t.feedback_type, '') = ''
               AND d.feedback_type = 'dislike'
+              AND NOT (
+                  COALESCE(item.feedback_type, '') IN ('like', 'save')
+                  AND COALESCE(item.feedback_at, '') != ''
+                  AND item.feedback_at >= COALESCE(d.feedback_at, '')
+              )
               AND d.id = (
                   SELECT r.id FROM recommendations AS r NOT INDEXED
                   JOIN content_cache AS c ON c.item_key = item.item_key
@@ -19581,13 +19607,19 @@ class Database:
         self.conn.commit()
 
     def latest_feedback_at(self) -> str:
-        """Newest ``feedback_at`` across recommendations, or '' if none.
+        """Newest feedback time across cards and projected preferences, or '' if none.
 
         Used to throttle visual-profile rebuilds: only rebuild when feedback
         is newer than the last centroid ``updated_at``.
         """
         row = self.conn.execute(
-            "SELECT MAX(feedback_at) AS latest FROM recommendations WHERE feedback_at IS NOT NULL"
+            f"""
+            SELECT MAX(ts) AS latest FROM (
+                SELECT MAX(feedback_at) AS ts FROM recommendations WHERE feedback_at IS NOT NULL
+                UNION ALL
+                SELECT MAX(feedback_at) FROM content_cache WHERE {_CACHED_PREFERENCE_SQL}
+            )
+            """
         ).fetchone()
         latest = row["latest"] if row is not None else None
         return str(latest) if latest is not None else ""
@@ -19611,7 +19643,7 @@ class Database:
                    COALESCE(c.cover_url, '') AS cover_url
             FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
             WHERE r.vote_rank = 1 AND COALESCE(c.cover_url, '') != ''
-            ORDER BY r.feedback_at DESC, r.id DESC
+            ORDER BY r.feedback_at DESC, r.id DESC, r.item_key
             LIMIT ?
             """,
             (max(1, int(limit)),),
@@ -19649,7 +19681,14 @@ class Database:
                 ON events (event_type, created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_recommendations_feedback_created
                 ON recommendations (feedback_type, feedback_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_recommendations_last_feedback
+                ON recommendations (feedback_at DESC) WHERE feedback_at IS NOT NULL;
         """)
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_content_cache_preferences "
+            "ON content_cache (feedback_at DESC, item_key, feedback_type) "
+            f"WHERE {_CACHED_PREFERENCE_SQL}"
+        )
         self.prune_content_history()
 
     def _ensure_saved_sync_tables(self) -> None:

@@ -457,6 +457,39 @@ def _record_vote(db: Database, rid: int, action: str) -> int:
     )
 
 
+def _surprise_vote(db: Database, key: str, action: str) -> None:
+    event_id = db.insert_event(
+        "feedback",
+        metadata={
+            "source": "delight_response",
+            "event_namespace": "recommendation",
+            "bvid": key,
+            "feedback_type": action,
+        },
+    )
+    assert db.project_delight_feedback(event_id) == key
+
+
+def test_surprise_votes_reach_ranking_and_cover_history_without_a_regular_card(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    _surprise_vote(db, "douyin:123", "dislike")
+    snapshot = db.load_pool_serve_snapshot(limit=10, curator_history_limit=3)
+    assert [(r["feedback_type"], r["title"]) for r in snapshot.feedback_signals] == [
+        ("dislike", "声乐")
+    ]
+    assert db.get_feedback_covers() == [
+        {
+            "bvid": "douyin:123",
+            "cover_url": "https://example.com/douyin.jpg",
+            "feedback_type": "dislike",
+        }
+    ]
+    assert db.latest_feedback_at()
+    assert not db.get_recommendations()
+
+
 def test_correcting_a_repeated_card_replaces_old_ranking_and_cover_signals(
     shared_id_pool: Database,
 ) -> None:
@@ -471,6 +504,70 @@ def test_correcting_a_repeated_card_replaces_old_ranking_and_cover_signals(
     assert [r["feedback_type"] for r in db.get_feedback_signals()] == ["like"]
     assert [r["feedback_type"] for r in db.get_feedback_covers()] == ["like"]
     assert [r["feedback_type"] for r in db.get_recommendations()] == ["dislike", "like"]
+
+
+def test_surprise_dislike_and_change_of_mind_move_related_cards(tmp_path: Path) -> None:
+    with closing(Database(tmp_path / "refresh.db")) as db:
+        db.initialize()
+        db.cache_content("BVphoto", title="镜头对比", topic_key="相机测评", topic_group="摄影")
+        db.cache_content("BVfilm", title="冲卷", topic_key="胶片冲洗", topic_group="摄影")
+        _surprise_vote(db, "BVphoto", "dislike")
+        _surprise_vote(db, "BVfilm", "like")
+        curator = PoolCurator(db)
+        cards = [
+            DiscoveredContent(
+                bvid=f"BVnext{i}", topic_key=topic, topic_group="摄影", relevance_score=0.91
+            )
+            for i, topic in enumerate(("相机测评", "胶片冲洗", "建筑构图"))
+        ]
+        scores = curator.score_candidates(cards, curator.build_context())
+        equipment, film, architecture = [scores[card.scoring_key] for card in cards]
+        assert equipment < architecture < film
+
+        _surprise_vote(db, "BVphoto", "like")
+        corrected = curator.score_candidates(cards, curator.build_context())
+        assert corrected[cards[0].scoring_key] > equipment
+        assert len(db.get_feedback_signals()) == 2
+
+
+def test_delight_correction_stops_batch_penalty_without_rewriting_card_history(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    db.cache_content("BVstart", title="开场", relevance_score=0.9)
+    db.cache_content("BVend", title="结尾", relevance_score=0.9)
+    keys = ["BVstart", "douyin:123", "BVend"]
+    saved = db.persist_pool_serve([{"bvid": key, "confidence": 0.9} for key in keys], keys)
+    start, negative, end = saved.recommendation_ids
+    db.update_recommendation_feedback(negative, feedback_type="dislike")
+    _surprise_vote(db, "twitter:123", "like")
+    assert len(db.get_batch_dislike_signals([start, end])) == 2
+    _surprise_vote(db, "douyin:123", "like")
+    with db.conn:
+        db.conn.execute("UPDATE recommendations SET feedback_at='2026-01-01 12:00:00'")
+        db.conn.execute("UPDATE content_cache SET feedback_at='2026-01-01 12:00:00'")
+    assert db.get_batch_dislike_signals([start, end]) == []
+    assert db.get_recommendation_by_id(negative)["feedback_type"] == "dislike"
+    assert [row["feedback_type"] for row in db.get_feedback_signals()] == ["like", "like"]
+    assert [row["feedback_type"] for row in db.get_feedback_covers()] == ["like", "like"]
+
+
+def test_unstamped_and_older_projections_do_not_displace_newer_card_votes(
+    shared_id_pool: Database,
+) -> None:
+    db = shared_id_pool
+    _surprise_vote(db, "douyin:123", "dislike")
+    _surprise_vote(db, "twitter:123", "dislike")
+    with db.conn:
+        db.conn.execute("UPDATE content_cache SET feedback_at=NULL WHERE item_key='twitter:123'")
+        db.conn.execute(
+            "INSERT INTO recommendations (bvid, item_key, feedback_type, feedback_at) "
+            "VALUES ('123','douyin:123','like',datetime('now', '+1 minute'))"
+        )
+    assert [(row["title"], row["feedback_type"]) for row in db.get_feedback_signals()] == [
+        ("声乐", "like")
+    ]
+    assert [row["feedback_type"] for row in db.get_feedback_covers()] == ["like"]
 
 
 def test_batch_dislikes_respect_canonical_identity_and_same_second_corrections(

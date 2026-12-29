@@ -5,6 +5,7 @@
 | 已实现能力 | 公开接口与行为 |
 | --- | --- |
 | 有效反馈窗口 | `Database.get_feedback_signals(limit=50)` 先筛选 `like`、`save`、`dislike`，每个 `item_key` 只保留最近一次明确选择。时间相同时优先采用已写入内容缓存的选择，再按推荐行 ID 倒序决胜。去重后取前 `limit` 条。`load_pool_serve_snapshot(curator_history_limit=...)` 与 `get_feedback_covers(limit=500)` 使用同一口径，后者要求有封面。历史保留各卡操作。 |
+| 惊喜卡反馈 | `get_feedback_signals()` 和 `get_feedback_covers()` 还读取内容缓存中有时间和内容键的明确选择。同一内容、动作和时间已在推荐行出现时沿用该行。无推荐行的同秒平票按内容键排序。`latest_feedback_at()` 取普通卡反馈与这些选择的最新时间。 |
 | 跨平台归属 | `get_recent_recommendation_signals()`、`get_recent_recommendation_signals_since()`、`get_feedback_signals()`、`get_recommendation_by_id()` 和推荐历史均按 `item_key` 关联。无键旧记录先查存储键，最后只接受唯一的原生 ID 匹配。`get_feedback_covers()` 与 `get_notification_candidate()` 返回匹配缓存的存储键，供封面去重与通知确认使用。 |
 | 失效卡片与延迟反馈 | `get_recommendation_by_identity(bvid=..., item_key=...)` 以调用者提供的完整键为准。仅提供 `bvid` 时，存在多个目标则返回 `None`。`update_recommendation_feedback()` 保留每张卡自己的备注，按完整内容键更新缓存。带事件 ID 的重试遵循事件顺序，同号的其他平台互不覆盖。 |
 | `project_delight_feedback(event_id, *, duplicate=False)` | 在写事务中读取已提交的惊喜点赞或点踩，按站点与内容定位唯一目标。与普通卡共用较新事件检查。返回应继续处理的存储 BVID。事件过时、目标缺失或重复动作已完成时返回 `None`。 |
@@ -231,6 +232,7 @@
 | 实时事件并发写隔离 | ✅ | `insert_event()` 不再让 API、账号同步和后台任务跨线程共享 process-wide SQLite 隐式事务；每条事件使用独立短连接，把 event、`seen_items` 与 backfill cursor 在同一事务提交，锁冲突按既有有界策略重试，退出必关闭连接。这样不会再由其它线程的 commit/rollback 触发 `cannot commit - no transaction is active`。 |
 | 推荐反馈写入顺序 | ✅ | 同一张卡按已提交的反馈事件 ID 判断新旧，同一内容的不同卡片共享缓存。支持 0.3.180 使用推荐 ID 和 BVID 的旧格式，无需迁移或重写原始事件。 |
 | 惊喜卡与普通卡共用反馈顺序 | ✅ | 两个入口操作同一内容时，延迟重发的旧事件不会覆盖新选择。普通推荐单卡仍能修复自己的历史记录。 |
+| 惊喜反馈参与选卡 | ✅ | 初始化时为缓存中的明确选择和有反馈时间的推荐行分别建局部索引。选卡快照和视觉偏好读取两处反馈，按内容去重。 |
 | Durable event ingress 回执 | ✅ | `events.ingest_key TEXT NOT NULL DEFAULT ''` 由旧库迁移幂等补列；`idx_events_ingest_key_unique` 只约束 `ingest_key <> ''`，因此无幂等键的 legacy/internal direct 写入仍保持 append-only。公开 HTTP 边界更严格：`/api/events` 每项 `event_id`、`/api/feedback` 与 `/api/recommendation-click` 的 `request_id` 都先 trim，再要求 1–400 字符；缺失/空白/超长在 route 前 422，不能产生 event、`seen_items` 或 recommendation 投影。CLI feedback 省略 ID 时生成并回显，OpenClaw CLI/skill 必填；这些边界不会把空 key 传到 storage。`EventIngressService` 把非空客户端键规范为 `producer:client_key`（总长 ≤512），逐项拒绝非法输入，再由 `MemoryManager.persist_events_with_receipts()` / `Database.insert_events_with_receipts()` 在一个独立短连接事务中提交全部合法项、同步 `seen_items` 与 cursor，并按原输入位置返回稳定 `event_id / inserted / duplicate`。并发重放只有首写成功，后续回执指回首写行；commit 后的 owner wake 只是延迟提示，失败不会撤销 durable fact。 |
 | Reddit 与知乎发现任务的旧版回执 | ✅ | `LegacyDiscoveryClaim` 记录旧扩展首次领取的时间。`mutate_unstaged_result()`、`stage_terminal_result()` 和 `complete_staged_result()` 在 SQLite 写锁内核对任务仍处于 `in_progress`、领取时间一致且未满 15 分钟、未签发令牌。旧扩展不能重领过期发现任务。新扩展可凭新租约恢复已暂存结果。普通令牌校验仍拒绝空字符串。沿用现有字段，无需迁移。 |
 | 九来源 staged canonical task result | ✅ | `XhsTaskQueue` / `DyTaskQueue` / `YtTaskQueue` / `ZhihuTaskQueue` / `RedditTaskQueue` / `LinuxdoTaskQueue` / `V2EXTaskQueue` / `WeiboTaskQueue` / `InstagramTaskQueue` 共用或复用 `sources.task_result_protocol`：`stage_final_result()` 在 `BEGIN IMMEDIATE` 下把首个 final callback 合并进 `result_json` 并写 `_openbiliclaw_terminal_status`，此时数据库 `status` 刻意保持非终态，普通 claim lease 仍可在请求 5xx / 进程崩溃后回收。marker 已存在即返回冻结结果，晚到 partial / final / failure（以及 XHS rate-limit）均不得改写。XHS `bootstrap_profile` 还会从该任务的不可变 `payload_json` 重读允许的 `scopes` 与 `max_items_per_scope`，在每次 partial/final/直接完成/风控失败合并时过滤未声明 scope 和非整数计数、按 scope 裁剪累计 canonical notes，并只从已接纳 note 派生 URL，防止分批回传扩大任务预算；同 identity duplicate 仍可只补发布时间与首个有效 tokenized URL，不新增 canonical 行。调用方只从冻结行重放 durable event ingress、来源投影与严格 bootstrap seen-key checkpoint；全部成功后 `complete_staged_result()` 才原子翻成 `completed`，且不替换 `result_json`。这些步骤是可重放的多次短事务，不宣称跨表原子；任一点崩溃都由下一次 lease reclaim 从首个 canonical result 修复。Instagram 任务另冻结 mode/scope/cap/account evidence 与 claim token，拒绝跨账号、越界或原始响应回调。GitHub 没有浏览器任务队列：公开 Star 由官方 REST 直接转成统一事件，因此不进入这套 task-result staging。 |
@@ -1032,7 +1034,7 @@ retired = db.retire_temporally_stale_pool_items()
 
 `get_recommendations(exclude_processed=True)` 先按时间与批次起点倒序，再按批内 ID 正序，最后按时效与数量限制返回待展示结果。首条被处理后，同行仍保留批次起点。默认的历史读取继续按时间与 ID 倒序。初始化按现有列检查幂等补充可空整数列，旧行无标记且视为独立记录。无需重放旧数据或重建推荐池。
 
-`get_batch_dislike_signals(recommendation_ids)` 输入当前可见的推荐 ID，一次查询返回同批仍生效的 `dislike`。同内容多条推荐共用最新偏好，同秒按缓存投影和记录 ID 消歧。旧记录的原站 ID 只有唯一命中才可用于改票。返回的目标 ID、批次、细主题、系列、平台和作者 ID 只供本地排序。初始化在补列后建局部索引，仅含负反馈记录。
+`get_batch_dislike_signals(recommendation_ids)` 输入当前可见的推荐 ID，一次查询返回同批仍生效的 `dislike`。同内容多条推荐共用最新偏好，同秒按缓存投影和记录 ID 消歧。缓存中同秒或更晚的喜欢、收藏也能撤销同批降权。旧记录的原站 ID 只有唯一命中才可用于改票。返回的目标 ID、批次、细主题、系列、平台和作者 ID 只供本地排序。初始化在补列后建局部索引，仅含负反馈记录。
 
 `get_recommendation_feed_version(pending_ids=())` 返回当前最新推荐 ID，空库为 0。指定的推荐中若有记录消失或被处理，返回 `None`。记录按主键核对，历史窗口包含被同系列限额挡住的卡片。同批负反馈另按目标和负反馈记录 ID 稳定排序，供缓存比对。
 
