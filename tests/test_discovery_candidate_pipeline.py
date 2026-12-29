@@ -1333,6 +1333,54 @@ async def test_admission_adapter_preserves_unseen_foreign_bv_ids(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_unanswered_only_counts_omissions_still_owned_by_the_claim(tmp_path: Path) -> None:
+    class EmptyResponse:
+        async def complete_structured_task(self, **kwargs: Any) -> _Response:
+            return _Response('{"results":[]}')
+
+    db = Database(tmp_path / "omitted.db")
+    db.initialize()
+    try:
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"bilibili:{key}",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    content_id=key,
+                    title=key,
+                )
+                for key in ("BVmissing", "BVlost", "BVviewed")
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db,
+            discovery_engine=ContentDiscoveryEngine(llm_service=EmptyResponse(), database=db),
+            pool_target_count=20,
+        )
+        claim = pipeline.claim_batch(limit=3)
+        assert claim is not None
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        ids = {row["content_id"]: int(row["id"]) for row in claim.rows}
+        assert db.cancel_discovery_evaluation_claim([ids["BVlost"]], claim_token=claim.token) == 1
+        db.mark_items_seen("bilibili", ["BVviewed"])
+        assert await pipeline.complete_claim(outcome) == {
+            "evaluated": 1,
+            "cached": 0,
+            "rejected": 1,
+            "stale": 1,
+            "unanswered": 1,
+        }
+        retried = db.claim_discovery_candidates_for_eval(limit=3)
+        assert {row["content_id"]: row["batch_eval_attempts"] for row in retried} == {
+            "BVmissing": 1,
+            "BVlost": 0,
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_late_view_after_a_missing_answer_frees_a_retry_slot(tmp_path: Path) -> None:
     db = Database(tmp_path / "missing-view.db")
     db.initialize()

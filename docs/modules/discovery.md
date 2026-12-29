@@ -126,6 +126,7 @@ max_calls 用尽也继续检查可填的既有批次，不重评候选、不增�
 | `ContentDiscoveryEngine.evaluate_content_batch()` 补评 | 重试时的已看项保留原位置，理由为 `recently_viewed`，不当作模型零分、响应缺失或可复用评分。主动重评已入库内容仍可覆盖已看项。 |
 | `ContentDiscoveryEngine.evaluate_content_batch()` 缓存写入 | 发送评分请求前按原输入固定各条标识，完整召回且评分通过校验才写回。混合平台等不满足逐条复用条件的批次跳过标识生成。 |
 | `evaluate_content_batch()`、`cache_admission_block_reason()` 和 `cache_evaluated_results_detailed()` | 三处按同一内容键检查已看。B 站兼容裸编号，带冒号的完整键不会被当成另一个平台的裸编号。 |
+| `DiscoveryCandidatePipeline.complete_claim()` 计数 | 本次租约实际处理未看漏项时，返回 `unanswered` 数量，包含本轮用尽重试机会的行。这些行不再计入 `stale`，没有漏项时保留原字段。 |
 | `DiscoveryCandidatePipeline.complete_claim()` 漏项 | 完成租约时，已看检查优先于漏答重排。结果为 `rejected_recently_viewed` 的条目不再占用下次评估名额。 |
 | `candidate_pool.seen_keys_for_candidates(database, contents, keys_for)` | 供评分、`complete_claim()` 和 `admit_evaluated()` 共用。按本次候选的规范键批量查已看记录。适配器仅提供裸编号或批查不可用时沿用旧接口。 |
 | `ContentDiscoveryEngine(compact_evaluation_json=True)` | 仅回放使用的紧凑格式有独立的批量 LLM 评分缓存。同一引擎切换格式后重新评分，切回时仍能命中原版。默认提示、回退提示和 Jev 不变。 |
@@ -1007,6 +1008,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 评分重试跳过新近已看 | ✅ | 缺项补评和拆批前按原位置过滤这期间看过的候选。没有剩余项时省去该次模型请求。 |
 | 评分排队期间的已看变化 | ✅ | 首批等待异步预筛、后续批次等待并发槽位时都可能发生新浏览。真正准备请求时再次按键检查，只发送仍需评分的内容。 |
 | 已看漏项腾出重试名额 | ✅ | 最后一次未返回评分的条目在完成租约时如已被看过，按已看拒绝。仅未看的漏项重新排队，保留原有技术失败和语义暂缓流程。 |
+| 区分漏答和过期租约 | ✅ | 以数据库实际处理的行数统计漏答。被另一任务接管、已取消或已看过的候选不计入漏答。 |
 | 保留同分候选的不同话题和作者 | ✅ | 系列限额后，风格名额只在边界同分时调整。统计达到该分数的整批保留项，保护每个已有话题和不同作者总数。无话题的候选不能替掉有话题的卡。 |
 | 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
 | 免费日期字段有界纠错 | ✅ | 时间契约无效或遗漏原文明示的完整截止时刻时，以本次局部ID单独重评一次；不改相关性分数，仍验证逐字证据/时区/日期/分类与范围；失败保留未验证状态 |

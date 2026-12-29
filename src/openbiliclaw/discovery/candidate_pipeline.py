@@ -80,6 +80,16 @@ class CandidateEvalOutcome:
     elapsed_seconds: float
 
 
+@dataclass(frozen=True)
+class _EvaluationWrites:
+    """Disjoint rows affected while the caller still owned its claim."""
+
+    updated_ids: set[int]
+    deferred: int = 0
+    blocked: int = 0
+    unanswered: int = 0
+
+
 class PostAdmissionCopyState(StrEnum):
     """Terminal ownership state for copy work following a candidate admission."""
 
@@ -624,14 +634,14 @@ class DiscoveryCandidatePipeline:
             [item for item in items if item.evaluation_failure is None]
         )
         recently_viewed = seen_keys_for_candidates(self.database, items, self._candidate_view_keys)
-        updated_ids, deferred_count, blocked_count = self._persist_evaluations(
+        writes = self._persist_evaluations(
             rows,
             items,
             scores,
             recently_viewed=recently_viewed,
             claim_token=claim.token,
         )
-        durable_rows = self._durable_candidate_rows(updated_ids)
+        durable_rows = self._durable_candidate_rows(writes.updated_ids)
         durable_by_id = {int(row["id"]): row for row in durable_rows}
         # Scoring may have crossed a settings change. Preserve the completed
         # score in the waiting queue until that source's window allows it.
@@ -641,7 +651,7 @@ class DiscoveryCandidatePipeline:
         rejected = 0
         for row, _item, _score in zip(rows, items, scores, strict=True):
             candidate_id = int(row["id"])
-            if candidate_id not in updated_ids:
+            if candidate_id not in writes.updated_ids:
                 continue
             durable_row = durable_by_id.get(candidate_id)
             if durable_row is None:
@@ -716,12 +726,18 @@ class DiscoveryCandidatePipeline:
             "evaluated": len(confirmed_ids),
             "cached": cached,
             "rejected": rejected + admission_rejected,
-            "stale": len(rows) - len(confirmed_ids) - deferred_count - blocked_count,
+            "stale": len(rows)
+            - len(confirmed_ids)
+            - writes.deferred
+            - writes.blocked
+            - writes.unanswered,
         }
-        if deferred_count:
-            result["deferred"] = deferred_count
-        if blocked_count:
-            result["blocked"] = blocked_count
+        if writes.deferred:
+            result["deferred"] = writes.deferred
+        if writes.blocked:
+            result["blocked"] = writes.blocked
+        if writes.unanswered:
+            result["unanswered"] = writes.unanswered
         return result
 
     def cancel_claim(self, claim: CandidateEvalClaim) -> int:
@@ -1058,7 +1074,7 @@ class DiscoveryCandidatePipeline:
         *,
         recently_viewed: set[str],
         claim_token: str | None = None,
-    ) -> tuple[set[int], int, int]:
+    ) -> _EvaluationWrites:
         evaluations: list[dict[str, Any]] = []
         unresolved_ids: list[int] = []
         deferred_ids: list[int] = []
@@ -1167,16 +1183,24 @@ class DiscoveryCandidatePipeline:
             reset_claimed = getattr(
                 self.database, "reset_claimed_discovery_candidates_to_pending", None
             )
+            unanswered = 0
             if unresolved_ids and callable(reset_claimed):
-                reset_claimed(
-                    unresolved_ids,
-                    claim_token=claim_token,
-                    reason="evaluation_response_missing",
-                    max_attempts=self.max_eval_attempts,
-                    max_batch_attempts=self.max_batch_eval_attempts,
-                    increment_attempts=False,
+                # A concurrent cancellation or replacement can win after scoring.
+                # Count only the omissions this claim actually released.
+                unanswered = int(
+                    reset_claimed(
+                        unresolved_ids,
+                        claim_token=claim_token,
+                        reason="evaluation_response_missing",
+                        max_attempts=self.max_eval_attempts,
+                        max_batch_attempts=self.max_batch_eval_attempts,
+                        increment_attempts=False,
+                    )
+                    or 0
                 )
-            return updated_ids, deferred_count, blocked_count
+            return _EvaluationWrites(
+                updated_ids, deferred=deferred_count, blocked=blocked_count, unanswered=unanswered
+            )
         if deferred_ids:
             # Legacy adapters cannot prove ownership for a temporary refusal.
             # Do not turn it into a permanent low-score result.
@@ -1187,8 +1211,11 @@ class DiscoveryCandidatePipeline:
             )
         updated = int(self.database.update_discovery_candidate_evaluations(evaluations) or 0)
         if updated == len(evaluations):
-            return {int(evaluation["candidate_id"]) for evaluation in evaluations}, 0, blocked_count
-        return set(), 0, blocked_count
+            return _EvaluationWrites(
+                {int(evaluation["candidate_id"]) for evaluation in evaluations},
+                blocked=blocked_count,
+            )
+        return _EvaluationWrites(set(), blocked=blocked_count)
 
     def _durable_candidate_rows(self, candidate_ids: set[int]) -> list[dict[str, Any]]:
         """Reload persisted rows before admission, failing closed if unavailable."""
