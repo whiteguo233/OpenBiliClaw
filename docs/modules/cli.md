@@ -216,6 +216,7 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 | `python -m openbiliclaw.integrations.openclaw.cli respond-avoidance-probe` | Agent JSON bridge：确认 / 否认 / 暂缓 / 多聊避雷探针 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli respond-interest-probe` | Agent JSON bridge：确认 / 否认 / 暂缓 / 多聊兴趣探针 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli respond-delight` | Agent JSON bridge：惊喜卡片 view / like / dislike / dismiss / chat | ✅ |
+| `respond-delight --source-platform github --content-id repository:123 --response like --request-id repo123-like` | 按平台和完整原站编号提交惊喜反馈 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli activity-feed` | Agent JSON bridge：读取活动流 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli platform-availability` | Agent JSON bridge：读取平台库存可用量 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli save-local/list-saved/remove-saved/sync-saved` | Agent JSON bridge：本地优先保存与显式授权同步 | ✅ |

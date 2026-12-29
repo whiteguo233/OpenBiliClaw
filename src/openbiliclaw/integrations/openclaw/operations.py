@@ -1079,6 +1079,8 @@ class OpenClawAdapter:
                     "feedback_type": request.response,
                     "event_namespace": "recommendation",
                     "source": "delight_response",
+                    # "web" can mean either the producer or an explicit web item.
+                    "delight_target_platform": normalize_source_platform(request.source_platform),
                     "profile_update_owner": "content_feedback",
                 },
             )
@@ -1107,6 +1109,11 @@ class OpenClawAdapter:
                     stored_id != identifier
                     or stored_type != request.response
                     or stored_platform != requested_platform
+                    or (
+                        "delight_target_platform" in metadata
+                        and metadata["delight_target_platform"]
+                        != normalize_source_platform(request.source_platform)
+                    )
                     or metadata.get("source") != "delight_response"
                 ):
                     raise AdapterValidationError(

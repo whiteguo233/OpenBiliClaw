@@ -2616,6 +2616,80 @@ async def test_delight_feedback_is_durable_and_idempotent() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("platform", "native_id"),
+    [("github", "repository:123"), ("instagram", "user:123"), ("web", "123")],
+)
+async def test_surprise_votes_resolve_the_full_native_id(
+    tmp_path: Path, platform: str, native_id: str
+) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.event_ingress import EventIngressService
+
+    with closing(Database(tmp_path / "native.db")) as db:
+        memory = MemoryManager(tmp_path / "data", database=db)
+        memory.initialize()
+        target = f"{platform}:{native_id}"
+        db.cache_content(target, source_platform=platform, content_id=native_id, title="预期项")
+        db.cache_content(
+            native_id, source_platform="bilibili", content_id=native_id, title="同号项"
+        )
+        sent: list[str] = []
+        adapter = OpenClawAdapter(
+            services=SimpleNamespace(
+                database=db,
+                event_ingress=EventIngressService(memory),
+                runtime_controller=SimpleNamespace(mark_delight_sent=sent.append),
+                soul_engine=object(),
+            )
+        )
+        request = DelightFeedbackRequest(
+            source_platform=platform,
+            content_id=native_id,
+            response="dislike",
+            request_id="original",
+        )
+        first = await adapter.respond_delight(request)
+        assert sent == [target]
+        assert dict(db.conn.execute("SELECT bvid, feedback_type FROM content_cache")) == {
+            native_id: None,
+            target: "dislike",
+        }
+        await adapter.respond_delight(
+            DelightFeedbackRequest(
+                source_platform=platform, content_id=target, response="like", request_id="change"
+            )
+        )
+        assert (await adapter.respond_delight(request)).event_id == first.event_id
+        assert dict(db.conn.execute("SELECT bvid, feedback_type FROM content_cache")) == {
+            native_id: None,
+            target: "like",
+        }
+        assert sent == [target]
+
+
+def test_surprise_platform_cannot_include_part_of_the_native_id(tmp_path: Path) -> None:
+    with closing(Database(tmp_path / "scope.db")) as db:
+        db.initialize()
+        db.cache_content(
+            "github:repository:123", source_platform="github", content_id="repository:123"
+        )
+        event_id = db.insert_event(
+            "feedback",
+            title="仓库",
+            metadata={
+                "source": "delight_response",
+                "event_namespace": "recommendation",
+                "source_platform": "github:repository",
+                "content_id": "123",
+                "feedback_type": "dislike",
+            },
+        )
+        assert db.project_delight_feedback(event_id) is None
+        assert db.get_feedback_signals() == []
+
+
+@pytest.mark.asyncio
 async def test_surprise_retry_uses_the_committed_platform_and_latest_vote(tmp_path: Path) -> None:
     from openbiliclaw.memory.manager import MemoryManager
     from openbiliclaw.runtime.event_ingress import EventIngressService

@@ -14039,9 +14039,9 @@ class Database:
             (feedback_type, recommendation_id),
         )
 
-    @staticmethod
+    @classmethod
     def _delight_feedback_target_on(
-        conn: sqlite3.Connection, metadata: dict[str, Any]
+        cls, conn: sqlite3.Connection, metadata: dict[str, Any]
     ) -> sqlite3.Row | None:
         """Resolve a surprise event to one cached item, never by a bare cross-site ID."""
         if (
@@ -14053,8 +14053,18 @@ class Database:
         bvid = str(metadata.get("bvid") or "").strip()
         content_id = str(metadata.get("content_id") or "").strip()
         platform = normalize_source_platform(metadata.get("source_platform"))
-        # The web endpoint uses 'web' for the producer and the storage BVID
-        # (which is unique across sites) as its target.
+        if platform == "web" and metadata.get("delight_target_platform") != "web":
+            # The web endpoint and unscoped legacy clients use "web" for the producer.
+            platform = ""
+        return cls._delight_target_on(conn, bvid=bvid, content_id=content_id, platform=platform)
+
+    @staticmethod
+    def _delight_target_on(
+        conn: sqlite3.Connection, *, bvid: str, content_id: str, platform: str
+    ) -> sqlite3.Row | None:
+        """Match one storage key or a complete native ID within its requested family."""
+        if platform and not _normalize_content_history_source_platform(platform):
+            return None
         fields = """
             SELECT item_key, bvid, source_platform, feedback_type, feedback_at, delight_notified
             FROM content_cache
@@ -14062,19 +14072,18 @@ class Database:
         if bvid:
             row: sqlite3.Row | None = conn.execute(fields + " WHERE bvid = ?", (bvid,)).fetchone()
             if row is not None:
-                if platform not in ("", "web", normalize_source_platform(row["source_platform"])):
+                if platform and platform != normalize_source_platform(row["source_platform"]):
                     return None
                 return row
         identifier = bvid or content_id
         if not identifier:
             return None
-        if ":" in identifier:
-            item_key = _normalize_content_history_item_key(identifier)
-            if platform not in ("", "web", item_key.partition(":")[0]):
-                return None
-        else:
-            family = "bilibili" if platform in ("", "web") else platform
-            item_key = f"{family}:{identifier}"
+        item_key = _normalize_content_history_item_key(identifier)
+        if platform and item_key.partition(":")[0] != platform:
+            # e.g. GitHub's native "repository:123" is one opaque ID.
+            item_key = _normalize_content_history_item_key(f"{platform}:{identifier}")
+        elif not platform and ":" not in identifier:
+            item_key = _normalize_content_history_item_key(f"bilibili:{identifier}")
         if not item_key:
             return None
         row = conn.execute(
