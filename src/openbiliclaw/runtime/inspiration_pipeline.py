@@ -508,37 +508,26 @@ class InspirationKeywordPipeline:
             return derive_inspiration_axis_id(source_interest, axis_label)
         return ""
 
-    @staticmethod
-    def _axes_for_upsert(axes: Sequence[AxisRow], *, bump_usage: bool) -> list[AxisRow]:
+    @classmethod
+    def _axes_for_upsert(cls, axes: Sequence[AxisRow], *, bump_usage: bool) -> list[AxisRow]:
+        """Write each identity once and union evidence from all folds in this pass."""
         now = datetime.now(UTC).isoformat()
-        result: list[AxisRow] = []
-        seen: set[str] = set()
+        by_id: dict[str, AxisRow] = {}
         for axis in axes:
-            if not axis.axis_id or axis.axis_id in seen:
+            if not axis.axis_id:
                 continue
-            seen.add(axis.axis_id)
-            result.append(
-                AxisRow(
-                    interest_label=axis.interest_label,
-                    axis_label=axis.axis_label,
-                    axis_kind=axis.axis_kind,
-                    source=axis.source,
-                    axis_id=axis.axis_id,
-                    interest_id=axis.interest_id,
-                    example_terms=axis.example_terms,
-                    evidence_refs=axis.evidence_refs,
-                    time_sensitive=axis.time_sensitive,
-                    freshness_ttl_days=axis.freshness_ttl_days,
-                    yield_score=axis.yield_score,
-                    admissions=axis.admissions,
-                    use_count=axis.use_count,
-                    status=axis.status,
-                    created_at=axis.created_at or now,
-                    last_used_at=now if bump_usage else axis.last_used_at,
-                    last_refreshed_at=now,
-                )
+            stored = by_id.get(axis.axis_id)
+            if stored is not None:
+                if cls._match_text(axis.interest_label) == cls._match_text(stored.interest_label):
+                    by_id[axis.axis_id] = cls._merge_axis_into(axis, stored)
+                continue
+            by_id[axis.axis_id] = replace(
+                axis,
+                created_at=axis.created_at or now,
+                last_used_at=now if bump_usage else axis.last_used_at,
+                last_refreshed_at=now,
             )
-        return result
+        return list(by_id.values())
 
     def _upsert_inspiration_axes(
         self,
@@ -603,6 +592,12 @@ class InspirationKeywordPipeline:
                 if not candidates or not axis.axis_label:
                     resolved.append(axis)
                     continue
+                # A re-proposed library row already has an owner. A similar
+                # neighbor must not take its feedback, even at cosine 1.
+                known = next((row for row in candidates if row.axis_id == axis.axis_id), None)
+                if known is not None:
+                    resolved.append(self._merge_axis_into(axis, known))
+                    continue
                 new_vec = await _vector(axis.axis_label)
                 if not new_vec:
                     resolved.append(axis)
@@ -610,7 +605,7 @@ class InspirationKeywordPipeline:
                 best: AxisRow | None = None
                 best_sim = _AXIS_EMBEDDING_MERGE_THRESHOLD
                 for candidate in candidates:
-                    if candidate.axis_id == axis.axis_id or not candidate.axis_label:
+                    if not candidate.axis_label:
                         continue
                     candidate_vec = await _vector(candidate.axis_label)
                     if not candidate_vec:
@@ -637,24 +632,10 @@ class InspirationKeywordPipeline:
         only a genuinely new cross-domain axis stays ``source='explore'``.
         """
 
-        return AxisRow(
-            interest_label=existing.interest_label,
-            axis_label=existing.axis_label,
-            axis_kind=existing.axis_kind,
-            source=existing.source,
-            axis_id=existing.axis_id,
-            interest_id=existing.interest_id,
+        return replace(
+            existing,
             example_terms=(*existing.example_terms, *new_axis.example_terms),
             evidence_refs=(*existing.evidence_refs, *new_axis.evidence_refs),
-            time_sensitive=existing.time_sensitive,
-            freshness_ttl_days=existing.freshness_ttl_days,
-            yield_score=existing.yield_score,
-            admissions=existing.admissions,
-            use_count=existing.use_count,
-            status=existing.status,
-            created_at=existing.created_at,
-            last_used_at=existing.last_used_at,
-            last_refreshed_at=existing.last_refreshed_at,
         )
 
     def _axis_backfill_last_run(self) -> datetime | None:
@@ -1029,6 +1010,13 @@ class InspirationKeywordPipeline:
                     record.grounding_source,
                 )
         axis_id_index = self._build_axis_id_index([*existing_axes, *new_axes])
+        # The model and the fallback both refer to the proposed axes. Attribute
+        # outcomes to the row that survived the merge, within the same interest.
+        merged_axes = {
+            (self._match_text(proposed.interest_label), proposed.axis_id): stored
+            for proposed, stored in zip(new_axes, axes_to_upsert, strict=True)
+            if proposed.axis_id != stored.axis_id
+        }
         for item in materialized:
             platform = self._storage_platform_from_materialized(item.metadata.get("source_domain"))
             if platform not in platform_set:
@@ -1049,6 +1037,10 @@ class InspirationKeywordPipeline:
                 axis_label=axis_label,
                 axis_id_index=axis_id_index,
             )
+            survivor = merged_axes.get((self._match_text(source_interest), axis_id))
+            if survivor is not None:
+                axis_id = survivor.axis_id
+                axis_label = survivor.axis_label
             metadata.pop("axis_id", None)
             metadata["angle_id"] = axis_id
             metadata["angle_label"] = axis_label

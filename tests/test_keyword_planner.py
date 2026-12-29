@@ -1572,6 +1572,75 @@ async def test_inspiration_exhausted_pool_does_not_inherit_other_pool_coverage(
     assert regular["deterministic_fill"] == 1
 
 
+@pytest.mark.parametrize("reference", ["label", "id", "fill"])
+async def test_inspiration_admission_credits_the_surviving_axis_after_a_merge(
+    db: Database, reference: str
+) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    kept = AxisRow("城市摄影", "霓虹街拍", "method", "external_search")
+    folded = AxisRow("城市摄影", "夜景构图", "method", "llm_axis_keyword")
+    db.upsert_inspiration_axes([kept], bump_usage=False)
+    term = "城市摄影 夜景倒影"
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {
+                    "interest": folded.interest_label,
+                    "axis_label": folded.axis_label,
+                    "axis_kind": folded.axis_kind,
+                    "example_terms": ["夜景倒影"],
+                }
+            ],
+            "keywords": []
+            if reference == "fill"
+            else [
+                {
+                    "interest": folded.interest_label,
+                    "axis_id_or_label": folded.axis_label
+                    if reference == "label"
+                    else folded.axis_id,
+                    "platform": _BILI,
+                    "core_concept": term,
+                }
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_max_keywords_per_platform=1,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    class SameDirection:
+        async def embed(self, text: str) -> list[float]:
+            return [0.0, 1.0]
+
+    planner._inspiration_pipeline._embedding_service = SameDirection()
+    assert await planner.run_once() == {_BILI: 1}
+    [claimed] = db.claim_keywords(_BILI, 1)
+    assert claimed["keyword"] == term
+    key = int(claimed["id"])
+    db.mark_keyword_used(key)
+    assert db.increment_keyword_yield(key, "BVexample")
+    assert not db.increment_keyword_yield(key, "BVexample")
+    db.backfill_inspiration_axis_yield(now=datetime.now(UTC))
+
+    [axis] = db.conn.execute(
+        "SELECT axis_id, window_uses, admissions FROM discovery_inspiration_axis"
+    ).fetchall()
+    assert tuple(axis) == (kept.axis_id, 1, 1)
+    [row] = db.conn.execute("SELECT angle_id, angle_label FROM discovery_keywords").fetchall()
+    assert tuple(row) == (kept.axis_id, kept.axis_label)
+    assert len(llm.calls) == 1
+
+
 @pytest.mark.parametrize("late_claim", [False, True])
 async def test_inspiration_uses_the_next_answer_before_spending_the_last_slot(
     db: Database, late_claim: bool

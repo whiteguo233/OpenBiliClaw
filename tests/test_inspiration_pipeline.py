@@ -499,6 +499,22 @@ async def test_axis_merge_folds_near_duplicate_into_existing_row(db: Database) -
     assert set(resolved[0].example_terms) == {"拆机", "自己修"}
 
 
+async def test_existing_axis_keeps_its_identity_without_embedding_again(db: Database) -> None:
+    saved = _axis("维修与DIY", terms=("拆机",))
+    neighbor = _axis("更换零件")
+    proposed = dataclasses.replace(saved, example_terms=("焊接",), source="explore")
+    service = _FakeEmbeddingService(vectors={"维修与DIY": [1.0, 0.0], "更换零件": [1.0, 0.0]})
+    pipeline = await _pipeline_with_embeddings(db, service)
+
+    [resolved], degraded = await pipeline._resolve_axis_merges([proposed], [neighbor, saved])
+
+    assert not degraded
+    assert resolved.axis_id == saved.axis_id
+    assert resolved.source == saved.source
+    assert set(resolved.example_terms) == {"拆机", "焊接"}
+    assert service.calls == []
+
+
 async def test_axis_merge_below_threshold_keeps_new_row(db: Database) -> None:
     existing = _axis("维修与DIY")
     new = _axis("剧情解析")
@@ -574,6 +590,46 @@ async def test_axis_merge_no_service_passes_through_without_degrade(db: Database
 
     assert degraded is False  # absence is not degradation
     assert len(resolved) == 1
+
+
+async def test_many_proposals_can_enrich_one_saved_axis_in_a_single_request(db: Database) -> None:
+    profile = _profile()
+    interest = "Switch 独立游戏"
+    original = _axis("冷门佳作", interest=interest, terms=("冷门精选",))
+    db.upsert_inspiration_axes([original], bump_usage=False)
+    payload = {
+        "axes": [
+            {
+                "interest": interest,
+                "axis_label": label,
+                "axis_kind": "community_vocab",
+                "example_terms": [term],
+                "evidence_refs": [url],
+            }
+            for label, term, url in (
+                ("小众神作", "冒险解谜", "https://example.test/first"),
+                ("宝藏小品", "独立策略", "https://example.test/second"),
+            )
+        ],
+        "keywords": [],
+    }
+    pipeline = _make_pipeline(
+        db,
+        llm=_FakeLLM(payload=payload),
+        host=_FakeHost(profile=profile),
+        provider=_FakeProvider(previews_by_query={}),
+    )
+    pipeline._embedding_service = _FakeEmbeddingService(
+        vectors={key: [1.0, 0.0] for key in ("冷门佳作", "小众神作", "宝藏小品")}
+    )
+
+    await pipeline.preview_inspiration_keywords([_BILI], profile=profile, persist_axes=True)
+
+    [stored] = db.list_inspiration_axes([interest], limit=5, now=_CLOCK)
+    assert stored.axis_id == original.axis_id
+    assert stored.example_terms == ("冷门精选", "冒险解谜", "独立策略")
+    assert stored.evidence_refs == ("https://example.test/first", "https://example.test/second")
+    assert stored.use_count == 0
 
 
 async def test_stage_embedding_merge_writes_single_row_and_flags_clean(db: Database) -> None:
