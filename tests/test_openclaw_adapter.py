@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -46,6 +48,10 @@ from openbiliclaw.recommendation.engine import Recommendation
 from openbiliclaw.runtime.douyin_producer import DouyinDiscoveryProducer
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from typing import Any
 
 
 def test_profile_response_serializes_only_public_fields() -> None:
@@ -842,10 +848,6 @@ async def test_recommend_falls_back_to_cached_rows_when_refresh_times_out() -> N
 async def test_recommend_reaches_cached_cards_beyond_head_before_new_serve(
     tmp_path: Path, blocked_by: str
 ) -> None:
-    from contextlib import closing
-
-    from openbiliclaw.storage.database import Database
-
     adapter, soul, _, _, _, _, engine = _build_adapter()
     soul.get_effective_disliked_topics = lambda: ["剧透", "带货广告"]  # type: ignore[attr-defined]
     with closing(Database(tmp_path / "cached.db")) as db:
@@ -975,6 +977,57 @@ async def test_realtime_refresh_keeps_the_existing_history_boundary() -> None:
     result = await adapter.recommend(
         limit=1, refresh_if_needed=True, realtime=True, excluded_item_ids=["BV1DB"]
     )
+    assert [item.bvid for item in result.items] == ["BV1REC"]
+    assert engine.calls == [(None, 1)]
+
+
+@pytest.mark.asyncio
+async def test_bridge_asks_storage_for_only_the_scoped_platform(tmp_path: Path) -> None:
+    delivered: list[str] = []
+
+    class Reader(Database):
+        def iter_pending_recommendation_windows(
+            self, *, window_size: int = 40, source_platform: str = ""
+        ) -> Generator[list[dict[str, Any]], None, None]:
+            with closing(
+                super().iter_pending_recommendation_windows(
+                    window_size=window_size, source_platform=source_platform
+                )
+            ) as pages:
+                for page in pages:
+                    delivered.extend(row["title"] for row in page)
+                    yield page
+
+    adapter, *_ = _build_adapter()
+    with closing(Reader(tmp_path / "platform.db")) as db:
+        adapter.services.database = db
+        db.initialize()
+        for i in range(10):
+            key = f"BV{10 + i}"
+            db.cache_content(
+                key,
+                title=key,
+                source_platform="twitter" if i < 2 else "bilibili",
+                relevance_score=0.9,
+            )
+            db.insert_recommendation(key, confidence=0.9)
+        result = await adapter.recommend(limit=2, source_platform="x", refresh_if_needed=True)
+        assert [item.title for item in result.items] == ["BV11", "BV10"]
+        assert delivered == ["BV11", "BV10"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_history_cannot_restore_a_phrase_outside_the_original_window() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    soul.get_effective_disliked_topics = lambda: ["带货广告"]  # type: ignore[attr-defined]
+
+    def windows(*, window_size: int, source_platform: str = ""):
+        if not source_platform:
+            yield [{"id": 1, "bvid": "yt:1", "source_platform": "youtube"}]
+        yield [{"id": 2, "bvid": "BV2", "source_platform": "bilibili", "description": "含带货广告"}]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=1, source_platform="bilibili", refresh_if_needed=True)
     assert [item.bvid for item in result.items] == ["BV1REC"]
     assert engine.calls == [(None, 1)]
 

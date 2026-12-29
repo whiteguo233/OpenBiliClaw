@@ -13556,13 +13556,20 @@ class Database:
             return [dict(row) for row in cursor]
 
     def iter_pending_recommendation_windows(
-        self, *, window_size: int = 40
+        self, *, window_size: int = 40, source_platform: str = ""
     ) -> Generator[list[dict[str, Any]], None, None]:
-        """Stream newest pending batches in order. Close before awaiting other work."""
+        """Stream pending rows in rank order within an optional platform or custom source.
+
+        A source ID takes precedence over its platform. Close before awaiting other work.
+        """
         size = int(window_size)
         if size <= 0:
             return
-        with closing(self._recommendation_history_cursor(size, exclude_processed=True)) as cursor:
+        with closing(
+            self._recommendation_history_cursor(
+                size, exclude_processed=True, source_platform=source_platform
+            )
+        ) as cursor:
             time_filter = self._pool_time_filter()
             eligible = []
             for stored in cursor:
@@ -13577,7 +13584,7 @@ class Database:
                 yield self._with_search_topics_on(self.conn, eligible)
 
     def _recommendation_history_cursor(
-        self, limit: int, *, exclude_processed: bool
+        self, limit: int, *, exclude_processed: bool, source_platform: str = ""
     ) -> sqlite3.Cursor:
         """Stream actionable rows for filtering, or limit the ordinary history query in SQL."""
         self._ensure_fresh_read()
@@ -13589,6 +13596,16 @@ class Database:
         # them with OR can make SQLite sort both feedback-index scans before
         # returning a single row, even though a newest-first index exists.
         processed_clause = "AND COALESCE(r.feedback_type, '') = ''" if exclude_processed else ""
+        scope = normalize_source_platform(source_platform)
+        source_clause = ""
+        if scope:
+            # Match the bridge's source ID precedence and legacy platform aliases.
+            # Avoid materializing descriptions and bodies for unrelated sources.
+            source_clause = (
+                "AND COALESCE(NULLIF(c.source_id, ''), "
+                "normalize_source_platform(c.source_platform)) = ?"
+            )
+            admission_params = (*admission_params, scope)
         strategy_column = (
             f"COALESCE(c.source, '') AS source_strategy, {_SEARCH_ITEM_KEY_SQL},"
             if exclude_processed
@@ -13674,6 +13691,7 @@ class Database:
             )
             AND {admission_sql}
             {processed_clause}
+            {source_clause}
             ORDER BY {order_by}
             {limit_clause}
             """,

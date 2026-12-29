@@ -156,13 +156,16 @@ async def _cached_recommendations(
     extend: bool,
 ) -> list[dict[str, Any]]:
     """Find a clean page before consuming a new batch from the pool."""
+    from openbiliclaw.llm.task_options import call_accepts_keyword
     from openbiliclaw.recommendation.exclusion import DislikeMatcher, filter_recommendation_rows
 
     stream = getattr(database, "iter_pending_recommendation_windows", None) if extend else None
+    narrow = bool(scope) and callable(stream) and call_accepts_keyword(stream, "source_platform")
 
     def history() -> Generator[dict[str, Any], None, None]:
         if callable(stream):
-            with closing(stream(window_size=limit)) as windows:
+            options = {"source_platform": scope} if narrow else {}
+            with closing(stream(window_size=limit, **options)) as windows:
                 for page in windows:
                     yield from page
             return
@@ -203,6 +206,13 @@ async def _cached_recommendations(
                 elif matched == "phrase" and position < limit:
                     # Only restore the original page if no clean alternative exists.
                     fallback.append(row)
+        if not clean and fallback and narrow and callable(stream):
+            # A scoped query has a different first page. Never expand the
+            # phrase-only fallback to older items just because SQL skipped
+            # other platforms. The ordinary clean path needs no second read.
+            with closing(stream(window_size=limit)) as windows:
+                head = {r["id"] for r in next(windows, []) if isinstance(r, dict) and r.get("id")}
+            fallback = [row for row in fallback if row.get("id") in head]
         return clean or fallback
 
     async def load(topics: list[str]) -> list[dict[str, Any]]:

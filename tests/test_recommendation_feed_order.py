@@ -653,6 +653,36 @@ def test_home_tops_up_based_on_visible_cards_after_dislikes_and_series_cap(
             assert db.count_recommendations() == 12 + new
 
 
+def test_pending_history_scopes_before_yielding_windows_and_respects_source_ids(
+    tmp_path: Path,
+) -> None:
+    with closing(Database(tmp_path / "scoped.db")) as db:
+        db.initialize()
+        custom = "custom_" + "a" * 32
+        for i, platform in enumerate(("twitter", "youtube", "x", "twitter", "twitter", "bilibili")):
+            key = f"BVscope{i}"
+            db.cache_content(key, title=key, source_platform=platform, relevance_score=0.9)
+            rid = db.insert_recommendation(key, confidence=0.9)
+            if i == 3:
+                db.update_recommendation_feedback(rid, feedback_type="like")
+        with db.conn:
+            db.conn.execute("UPDATE content_cache SET source_platform = 'x' WHERE bvid='BVscope2'")
+            db.conn.execute("UPDATE content_cache SET source_id=? WHERE bvid='BVscope4'", (custom,))
+
+        def pages(scope: str) -> list[list[str]]:
+            return [
+                [row["bvid"] for row in part]
+                for part in db.iter_pending_recommendation_windows(
+                    window_size=2, source_platform=scope
+                )
+            ]
+
+        assert pages("x") == pages("twitter") == [["BVscope2", "BVscope0"]]
+        assert pages(custom) == [["BVscope4"]]
+        assert pages("reddit") == []
+        assert pages("") == [["BVscope5", "BVscope4"], ["BVscope2", "BVscope1"], ["BVscope0"]]
+
+
 def test_home_history_scan_keeps_the_api_loop_free_and_stops_on_a_full_page(
     tmp_path: Path,
 ) -> None:
