@@ -2128,6 +2128,96 @@ async def test_preview_report_surfaces_axis_pipeline_telemetry(db: Database) -> 
     )
 
 
+async def test_inspiration_only_resolves_references_for_their_own_interest(db: Database) -> None:
+    camera = AxisRow("城市摄影", "夜景构图", "method", "external_search")
+    clay = AxisRow("陶艺制作", "釉料配比", "method", "external_search", axis_id="library-14")
+    refs = [
+        (camera.interest_label, clay.axis_id),
+        (clay.interest_label, camera.axis_id),
+        (camera.interest_label, "axis:00000000000000000000"),
+        (camera.interest_label, camera.axis_id),
+        (clay.interest_label, clay.axis_id),
+        (camera.interest_label, "镜头保养"),
+    ]
+    llm = _FakeLLM(
+        payload={
+            "axes": [],
+            "keywords": [
+                {
+                    "interest": name,
+                    "axis_id_or_label": ref,
+                    "platform": _BILI,
+                    "core_concept": f"独立候选 {i}",
+                }
+                for i, (name, ref) in enumerate(refs)
+            ],
+        }
+    )
+    planner = _make_planner(db, llm=llm, profile=_profile(), deficit=_FakeDeficitSource())
+    library = [camera, clay]
+    _, terms, stats = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": a.interest_label} for a in library],
+        existing_axes=library,
+        fresh_evidence=[],
+        allocation_targets={a.interest_label: {"platforms": [_BILI]} for a in library},
+    )
+
+    assert [(x.core_concept, x.axis_label, x.axis_id) for x in terms] == [
+        ("独立候选 3", camera.axis_label, camera.axis_id),
+        ("独立候选 4", clay.axis_label, clay.axis_id),
+        ("独立候选 5", "镜头保养", ""),
+    ]
+    assert stats["unresolved_axis_refs_dropped"] == 3
+    assert not stats["llm_call_failed"]
+
+
+async def test_preview_counts_an_axis_id_and_its_label_as_one_direction(db: Database) -> None:
+    interest = "城市摄影"
+    profile = _profile((interest, 0.95))
+    night = AxisRow(interest, "夜景构图", "method", "external_search")
+    film = AxisRow(interest, "胶片冲洗", "method", "external_search")
+    db.upsert_inspiration_axes([night, film], bump_usage=False)
+    candidates = [
+        (night.axis_id, "雨夜霓虹招牌倒影"),
+        (night.axis_label, "江面灯光长曝光"),
+        (film.axis_label, "暗房显影液温控"),
+    ]
+    llm = _FakeLLM(
+        payload={
+            "axes": [],
+            "keywords": [
+                {
+                    "interest": interest,
+                    "axis_id_or_label": label,
+                    "platform": _BILI,
+                    "core_concept": concept,
+                }
+                for label, concept in candidates
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 20}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_max_keywords_per_platform=2,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    report = await planner.preview_inspiration_keywords([_BILI], profile=profile)
+
+    assert report["platform_keywords"] == {_BILI: [candidates[0][1], candidates[2][1]]}
+    assert set(report["axis_coverage"][interest]["axes"]) == {night.axis_label, film.axis_label}
+    assert report["deterministic_fill"] == 0
+    assert len(llm.calls) == 1
+
+
 async def test_preview_single_axis_llm_response_fills_second_library_axis(
     db: Database,
 ) -> None:
@@ -2194,6 +2284,43 @@ async def test_preview_single_axis_llm_response_fills_second_library_axis(
     }
     assert report["deterministic_fill"] == 1
     assert report["coverage_shortfall"] == []
+
+
+async def test_model_cannot_assign_a_proposal_to_an_unrelated_library_row(db: Database) -> None:
+    saved = AxisRow("陶艺制作", "釉料配比", "method", "external_search")
+    db.upsert_inspiration_axes([saved], bump_usage=False)
+    fresh = AxisRow("城市摄影", "夜景构图", "method", "llm_axis_keyword")
+    profile = _profile((fresh.interest_label, 0.95))
+    planner = _make_planner(
+        db,
+        llm=_FakeLLM(
+            payload={
+                "axes": [
+                    {
+                        "interest": fresh.interest_label,
+                        "axis_label": fresh.axis_label,
+                        "axis_id": saved.axis_id,
+                        "axis_kind": "method",
+                        "example_terms": ["灯光倒影"],
+                    }
+                ],
+                "keywords": [],
+            }
+        ),
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 40}),
+        discovery=_discovery_cfg(inspiration_search_enabled=True),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    await planner.preview_inspiration_keywords([_BILI], profile=profile, persist_axes=True)
+
+    rows = db.conn.execute(
+        "SELECT axis_id, interest_label, axis_label FROM discovery_inspiration_axis"
+    ).fetchall()
+    assert {tuple(row) for row in rows} == {
+        (axis.axis_id, axis.interest_label, axis.axis_label) for axis in (saved, fresh)
+    }
 
 
 async def test_preview_persist_axes_flag_controls_axis_writes(db: Database) -> None:

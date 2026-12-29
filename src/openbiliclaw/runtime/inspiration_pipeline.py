@@ -64,10 +64,12 @@ from openbiliclaw.runtime.keyword_planner import (
     _allocation_target_platforms,
     _as_str_list,
     _as_text,
+    _axis_interest_label,
     _cap_inspiration_axis_keyword_inputs,
     _evidence_interest_label,
     _interest_match_key,
     _ledger_int,
+    _mapping_get,
     _parse_inspiration_axis_keyword_payload,
 )
 from openbiliclaw.storage.database import _parse_axis_datetime
@@ -182,6 +184,38 @@ def _compact_evidence_links(
             del row["url"]
             row["evidence_id"] = ref
     return references if assigned else {}
+
+
+def _resolve_keyword_axes(
+    existing: Sequence[object],
+    proposed: Sequence[AxisRow],
+    candidates: list[MaterializeCandidate],
+) -> list[MaterializeCandidate]:
+    """Count a library direction once, whether the reply echoes its ID or label."""
+    labels: dict[str, tuple[str, str]] = {}
+    for row in existing:
+        ref = _as_text(_mapping_get(row, "axis_id"))
+        if ref:
+            labels[ref] = (
+                _interest_match_key(_axis_interest_label(row)),
+                _as_text(_mapping_get(row, "axis_label")),
+            )
+    for axis in proposed:
+        labels.setdefault(axis.axis_id, (_interest_match_key(axis.interest_label), axis.axis_label))
+
+    result: list[MaterializeCandidate] = []
+    for item in candidates:
+        ref = item.axis_label
+        if ref in labels:
+            owner, label = labels[ref]
+            if not label or owner != _interest_match_key(item.interest):
+                continue
+            item = replace(item, axis_id=ref, axis_label=label)
+        elif ref.casefold().startswith("axis:"):
+            # A missing library reference is not a new human-readable direction.
+            continue
+        result.append(item)
+    return result
 
 
 def _restore_evidence_links(axis: AxisRow, references: dict[str, dict[str, str]]) -> AxisRow:
@@ -342,6 +376,9 @@ class InspirationKeywordPipeline:
         ]
         telemetry["unselected_axes_dropped"] = len(axes) - len(scoped_axes)
         axes = scoped_axes
+        resolved = _resolve_keyword_axes(existing_axes, axes, candidates)
+        telemetry["unresolved_axis_refs_dropped"] = len(candidates) - len(resolved)
+        candidates = resolved
         if not axes and not candidates:
             telemetry["llm_call_failed"] = True
         return axes, candidates, telemetry

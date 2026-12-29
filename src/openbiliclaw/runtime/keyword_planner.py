@@ -741,7 +741,8 @@ def _axis_rows_from_payload(raw_axes: Sequence[object]) -> list[AxisRow]:
                 axis_label=axis_label,
                 axis_kind=_axis_reply_choice(raw_axis, "axis_kind", _AXIS_KINDS, "other"),
                 source="llm_axis_keyword",
-                axis_id=_axis_reply_text(raw_axis.get("axis_id")),
+                # The schema only accepts IDs on keyword references. A proposal
+                # must derive its own ID, never select an arbitrary row to update.
                 example_terms=tuple(
                     v for v in _as_str_list(raw_axis.get("example_terms")) if _axis_reply_text(v)
                 ),
