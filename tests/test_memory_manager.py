@@ -426,6 +426,119 @@ def test_core_memory_omits_decay_cursor_but_preserves_real_evidence(tmp_path: Pa
     assert row["last_decay_at"] == "2026-11-05T10:12:00+08:00"
 
 
+def test_core_memory_prioritizes_live_manual_dislikes_before_the_five_topic_cap(
+    tmp_path: Path,
+) -> None:
+    from openbiliclaw.soul.overrides import ProfileOverrides, apply_edit
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    memory.get_layer("soul").data.update(
+        core={},
+        interest={"dislikes": [{"domain": f"已有{i}", "weight": 0.8} for i in range(8)]},
+    )
+    overrides, _ = apply_edit(ProfileOverrides(), target="dislikes", op="add", value="标题党")
+    overrides, _ = apply_edit(
+        overrides, target="dislikes", op="add", value="剧情剧透", parent="已有7"
+    )
+    memory.save_profile_overrides(overrides)
+    topics = memory.get_core_memory()["preference_summary"]["disliked_topics"]
+    assert set(topics[:2]) == {"标题党", "剧情剧透"}
+    assert topics[2:] == ["已有0", "已有1", "已有2"]
+    assert "剧情剧透" in memory.render_core_memory_prompt()
+
+    overrides, _ = apply_edit(overrides, target="dislikes", op="remove", value="已有7")
+    memory.save_profile_overrides(overrides)
+    topics = memory.get_core_memory()["preference_summary"]["disliked_topics"]
+    assert topics == ["标题党", "已有0", "已有1", "已有2", "已有3"]
+    assert "剧情剧透" not in memory.render_core_memory_prompt()
+
+
+@pytest.mark.parametrize("onion", [False, True])
+def test_core_memory_checks_all_dislikes_and_keeps_distinct_alternatives(
+    tmp_path: Path, onion: bool
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    labels = ["已有0", "已有1", "已有2", "已有3", "已有4", "游戏"]
+    specifics = ["剧情剧透", "绝密打折促销广告"]
+    names = [
+        " ",
+        "＃剧情剧透＃",
+        "今晚绝密打折促销广告",
+        "游 戏",
+        "游戏音乐",
+        "AI",
+        " ai ",
+        "山地骑行",
+        "书籍装帧",
+        "城市考古",
+    ]
+    likes = [{"name": name, "weight": 1.0 - i * 0.05} for i, name in enumerate(names)]
+    if onion:
+        layer = memory.get_layer("soul").data
+        layer.update(
+            core={},
+            interest={
+                "likes": [{"domain": "休闲", "specifics": likes}],
+                "dislikes": [
+                    *[{"domain": name} for name in labels],
+                    {"domain": "其他", "specifics": [{"name": name} for name in specifics]},
+                ],
+            },
+        )
+    else:
+        layer = memory.get_layer("preference").data
+        layer.update(interests=likes, disliked_topics=labels + specifics)
+    before = json.dumps(layer, ensure_ascii=False)
+    summary = memory.get_core_memory()["preference_summary"]
+    assert summary["disliked_topics"] == labels[:5]
+    assert [item["name"] for item in summary["top_interests"]] == [
+        "游戏音乐",
+        "AI",
+        "山地骑行",
+        "书籍装帧",
+        "城市考古",
+    ]
+    assert "剧情剧透" not in memory.render_core_memory_prompt()
+    assert json.dumps(layer, ensure_ascii=False) == before
+
+
+def test_core_memory_keeps_effective_dislikes_when_every_positive_conflicts(tmp_path: Path) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    memory.get_layer("preference").data.update(
+        interests=[
+            {"name": " AI ", "weight": 0.89},
+            {"name": "测试剧情剧透", "weight": 0.92},
+        ],
+        disliked_topics=["", " ", "AI", "ai", " AI ", "剧情剧透"],
+    )
+
+    summary = memory.get_core_memory()["preference_summary"]
+
+    assert summary["top_interests"] == []
+    assert summary["disliked_topics"] == ["AI", "剧情剧透"]
+
+
+def test_core_memory_avoids_contradictory_labels_without_a_one_letter_substring_ban(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    memory.get_layer("preference").data.update(
+        interests=[
+            {"name": "C", "weight": 0.95},
+            {"name": "C#", "weight": 0.9},
+            {"name": ["C"], "weight": 0.8},
+        ],
+        disliked_topics=["c", None],
+    )
+    summary = memory.get_core_memory()["preference_summary"]
+    assert summary["disliked_topics"] == ["c"]
+    assert [item["name"] for item in summary["top_interests"]] == ["C#"]
+
+
 def test_core_memory_uses_recent_evidence_and_omits_rejected_claims(tmp_path: Path) -> None:
     memory = MemoryManager(tmp_path)
     memory.initialize()

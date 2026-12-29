@@ -42,7 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
-from openbiliclaw.recommendation.exclusion import partition_disliked_items
+from openbiliclaw.recommendation.exclusion import DislikeMatcher, partition_disliked_items
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -606,8 +606,39 @@ def _is_archived_state(value: object) -> bool:
     return str(value or "").strip().lower() == "archived"
 
 
+def _core_top_interests(
+    interests: list[dict[str, object]], dislikes: list[str]
+) -> list[dict[str, object]]:
+    # Check the full effective list, even when the negative summary can only
+    # display five labels. Preserve narrower interests under a broad label.
+    matcher = DislikeMatcher(dislikes)
+    selected: list[dict[str, object]] = []
+    # Also avoid listing the very same one-letter label as both liked and
+    # disliked. Such labels are too broad for substring matching at serve time.
+    seen = {topic.strip().casefold() for topic in dislikes}
+    ranked = sorted(
+        interests, key=lambda item: _coerce_profile_float(item.get("weight")), reverse=True
+    )
+    for item in ranked:
+        raw = item.get("name")
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        key = name.casefold()
+        if not key or key in seen or matcher.match(_topic_fields(name)):
+            continue
+        seen.add(key)
+        selected.append(_prompt_interest({**item, "name": name}))
+        if len(selected) == 5:
+            break
+    return selected
+
+
 def core_preference_summary(
-    preference: Mapping[str, object], *, onion_interest: Mapping[str, object] | None = None
+    preference: Mapping[str, object],
+    *,
+    onion_interest: Mapping[str, object] | None = None,
+    manual_dislikes: frozenset[str] = frozenset(),
 ) -> dict[str, object]:
     """Project the effective preference layer for chat and dialogue learning."""
     exclude_archived = topic_lifecycle_serialization_enabled()
@@ -619,7 +650,13 @@ def core_preference_summary(
         interests = [
             item for item in _chat_dict_list(preference.get("interests")) if eligible(item)
         ]
-        dislikes = _chat_str_list(preference.get("disliked_topics"))
+        raw_dislikes = preference.get("disliked_topics")
+        dislikes = (
+            [t for t in raw_dislikes if isinstance(t, str)]
+            if isinstance(raw_dislikes, list)
+            else []
+        )
+        all_dislikes = dislikes
         authors = preference.get("favorite_up_users")
     else:
         interests = []
@@ -639,17 +676,30 @@ def core_preference_summary(
                             "weight": _coerce_profile_float(item.get("weight")),
                         }
                     )
-        dislikes = [
-            str(row.get("domain", "")) for row in _chat_dict_list(onion_interest.get("dislikes"))
+        domains = _chat_dict_list(onion_interest.get("dislikes"))
+        dislikes = [str(row.get("domain") or "") for row in domains]
+        # Preserve broad labels for inferred topics. A specific the user
+        # explicitly added must compete for a slot even when its parent is late.
+        specifics_to_avoid = [
+            str(spec.get("name") or "")
+            for row in domains
+            for spec in _chat_dict_list(row.get("specifics"))
         ]
+        all_dislikes = dislikes + specifics_to_avoid
+        dislikes.extend(t for t in specifics_to_avoid if t.strip().lower() in manual_dislikes)
         authors = onion_interest.get("favorite_up_users")
 
-    interests.sort(key=lambda item: _coerce_profile_float(item.get("weight")), reverse=True)
+    displayed: dict[str, str] = {}
+    for topic in _prioritize_manual_dislikes(dislikes, manual_dislikes):
+        if label := topic.strip():
+            displayed.setdefault(label.casefold(), label)
+            if len(displayed) == 5:
+                break
     return {
-        "top_interests": [_prompt_interest(item) for item in interests[:5]],
+        "top_interests": _core_top_interests(interests, all_dislikes),
         "style": preference.get("style", {}),
         "exploration_openness": preference.get("exploration_openness", 0.5),
-        "disliked_topics": dislikes[:5],
+        "disliked_topics": list(displayed.values()),
         "favorite_up_users": _chat_str_list(authors)[:5],
     }
 
@@ -1093,13 +1143,18 @@ def _is_manual_dislike(profile: SoulProfile, topic: str) -> bool:
 
 
 def _manual_dislikes_first(profile: SoulProfile) -> list[str]:
-    topics = profile.preferences.disliked_topics
+    return _prioritize_manual_dislikes(
+        profile.preferences.disliked_topics, getattr(profile, "_manual_dislikes", frozenset())
+    )
+
+
+def _prioritize_manual_dislikes(topics: list[str], manual_keys: frozenset[str]) -> list[str]:
     manual: list[str] = []
     seen_manual: set[str] = set()
     others: list[str] = []
     for topic in topics:
-        if _is_manual_dislike(profile, topic):
-            key = topic.strip().lower()
+        key = topic.strip().lower()
+        if key in manual_keys:
             if key not in seen_manual:
                 seen_manual.add(key)
                 manual.append(topic)

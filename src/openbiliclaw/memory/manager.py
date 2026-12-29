@@ -942,8 +942,8 @@ class MemoryManager:
 
     # --- Core Memory (always in context) ---
 
-    def _effective_soul_data(self) -> dict[str, Any]:
-        """Soul layer with user overrides applied (AI ⊕ ``profile_overrides.json``).
+    def _effective_soul_data(self) -> tuple[dict[str, Any], frozenset[str]]:
+        """Return the effective soul layer and surviving manual dislikes.
 
         Chat core memory must speak from the *effective* profile, exactly like
         ``SoulEngine.get_profile()`` (``soul/engine.py``) does for every other
@@ -965,15 +965,17 @@ class MemoryManager:
         """
         soul_data = self._layers["soul"].data
         if not soul_data:
-            return soul_data
+            return soul_data, frozenset()
         overrides = self.load_profile_overrides()
         if overrides.is_empty():
-            return soul_data
+            return soul_data, frozenset()
         from openbiliclaw.soul.overrides import apply_overrides
         from openbiliclaw.soul.profile import OnionProfile
 
         effective = apply_overrides(OnionProfile.from_dict(soul_data), overrides)
-        return effective.to_dict()
+        # The merge marks surviving edits only on the live object. Keep these
+        # keys separate from persisted data and reuse the same override read.
+        return effective.to_dict(), frozenset(getattr(effective, "_manual_dislikes", ()))
 
     def get_core_memory(self) -> dict[str, Any]:
         """Get core memory for LLM context injection.
@@ -987,7 +989,7 @@ class MemoryManager:
         """
         from openbiliclaw.soul.profile_views import core_preference_summary
 
-        soul = self._effective_soul_data()
+        soul, manual_dislikes = self._effective_soul_data()
         preference = self._layers["preference"].data
         awareness = self._layers["awareness"].data.get("notes", [])
         insights = self._layers["insight"].data.get("hypotheses", [])
@@ -1022,7 +1024,9 @@ class MemoryManager:
         return {
             "soul_summary": soul_summary,
             "preference_summary": core_preference_summary(
-                preference, onion_interest=soul.get("interest", {}) if is_onion else None
+                preference,
+                onion_interest=soul.get("interest", {}) if is_onion else None,
+                manual_dislikes=manual_dislikes,
             ),
             "recent_awareness": self._recent_awareness(awareness),
             "active_insights": self._active_insights(insights),
