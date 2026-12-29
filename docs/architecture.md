@@ -29,7 +29,7 @@ view / dismiss / dislike → committed state → delight.refreshed → UI refill
 
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
 source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → sparse LLM / Jev evaluation
-negative events → exclude later likes on the same platform and item → examples for discovery and pool classification
+negative events → exclude later likes on the same platform and item → age in UTC → examples for discovery and pool classification
 latest explicit preferences → platform and author from the same item → curator ranking
 classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
 active profile names + recent signals → two new leaders → limited category penalty relief

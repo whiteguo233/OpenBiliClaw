@@ -225,6 +225,7 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 初始化分片可观测性 | ✅ | `PreferenceAnalyzer` 为每个并发分片记录带序号的 started / done / failed / cancelled 生命周期和墙钟耗时；guided init 同时把严格递增的完成数回调给 CLI/API。日志只增强定位能力，不改变分片并发、失败传播、超时取消或偏好合并语义 |
 | filter_events_by_satisfaction | ✅ | `soul/event_filters.py` 中的纯函数，按 `inferred_satisfaction` 过滤事件，`"unknown"` 同时匹配缺失 / `None`，使 pre-migration 老行可被显式 opt-in 保留 |
 | recent_negative_exemplars | ✅ | 从事件中提取仍有效的负例，按新近程度排序，按标题前缀去重，限制每条 80 字、最多 16 条。发现评分和推荐池补分类共用，明确改赞后撤下同一内容的旧负例。 |
+| 负例时区 | ✅ | SQLite 无偏移时间按 UTC 读取。带时区的时间按实际时刻计算天数，支持混用。 |
 | SocraticDialogue.respond() | ✅ | 通过 LLMService 调用 LLM，自动注入画像；同一 dialogue 实例逐轮串行执行普通与工具调用，用户 turn 在真实回复完成前仅为临时历史，异常/取消只回滚本轮且不触发学习 |
 | Agent 显式聊天笔记 | ✅ | 通过 LLMService.memory 读取有界 agent_notes，仅 chat 且角色允许 read_memory 时加入 user 引用；原消息、system 与学习载荷不变 |
 | 指定链接的角色说明 | ✅ | 研究回合已取得各链接原文片段且关闭工具时，省去角色切换、订阅等操作说明，未改变学习和审批逻辑。 |
@@ -1121,6 +1122,8 @@ B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也
 `profile_views.ranked_content_interests(profile, *, exclude_disliked=False)` 接受扁平或分层画像，按权重从高到低返回兴趣标签。先遵循 `topic_lifecycle_serialization` 开关，可选应用上面的避雷检查，再由调用方截取。函数不改写原始画像，也不把生命周期字段带到模型输入。
 
 `recent_negative_exemplars(event_store, *, limit=16, half_life_days=14, now=None)` 返回带 `title`、`reason` 和 `age_days` 的示例。内置 SQLite 按内容核对后续点赞。只实现 `query_events()` 的适配器仍按 `satisfaction_modes={"negative"}` 读取，无法核对后续纠正。存储异常时返回空列表。
+
+`now` 默认取 UTC。无时区的 `now` 和事件时间都沿用 SQLite 的 UTC 约定，ISO 时间可带 `Z` 或偏移。无法解析或来自未来的时间仍记为 0 天。
 
 `SoulEngine.generate_awareness_note()` 在最近事件列表为空时返回空字符串。`generate_insight()` 先校验原始 `observation`，避免把缺失、空白、对象或 null 转成文字证据。如果本次没有可用笔记，同样返回空字符串。这两条手动路径跳过请求时不改写本地记忆，也不改变后台增量处理的游标。画像重建若收到无法完整解码的判断对象，保留原有诊断告警，不记录原始回答。
 

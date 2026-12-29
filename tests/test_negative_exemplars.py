@@ -64,6 +64,28 @@ def test_empty_store_returns_empty_list() -> None:
     assert out == []
 
 
+def test_mixed_sqlite_and_offset_clocks_preserve_negative_examples() -> None:
+    store = _StubEventStore(
+        [
+            {"title": "三天前的广告", "created_at": "2026-05-13T20:00:00+08:00"},
+            {"title": "昨天的带货", "created_at": "2026-05-15 12:00:00"},
+            {"title": "刚划走的课程", "created_at": "2026-05-16T11:15:00Z"},
+            {"title": "前天的预告", "created_at": datetime(2026, 5, 14, 12)},
+        ]
+    )
+    for now in (
+        datetime(2026, 5, 16, 12),
+        datetime.fromisoformat("2026-05-16T05:00:00-07:00"),
+    ):
+        records = recent_negative_exemplars(store, now=now)
+        assert [(row["title"], row["age_days"]) for row in records] == [
+            ("刚划走的课程", 0),
+            ("昨天的带货", 1),
+            ("前天的预告", 2),
+            ("三天前的广告", 3),
+        ]
+
+
 def test_returns_records_with_expected_shape() -> None:
     now = datetime(2026, 5, 16, 12, 0, 0)
     store = _StubEventStore(

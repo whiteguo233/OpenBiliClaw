@@ -6359,6 +6359,29 @@ async def test_eval_cache_rechecks_content_when_negative_exemplars_change() -> N
 
 
 @pytest.mark.asyncio
+async def test_eval_keeps_negative_feedback_and_reuses_scores_across_clock_formats() -> None:
+    first = _negative_row(1, "昨天的带货")
+    second = {**_negative_row(2, "今天的收费课"), "created_at": "2026-05-17T20:00:00+08:00"}
+    db = _StubNegativeExemplarsDatabase(rows=[second, first])
+    llm = _RecordingBatchLLMService(response='[{"score": 0.72, "reason": "兴趣相关"}]')
+    engine = ContentDiscoveryEngine(llm_service=llm, database=db)
+    profile = _build_profile()
+
+    async def evaluate() -> list[float]:
+        content = DiscoveredContent(bvid="BVclock", title="候选", source_strategy="search")
+        return await engine.evaluate_content_batch([content], profile)
+
+    assert await evaluate() == [0.72]
+    assert "昨天的带货" in llm.user_inputs[0]
+    assert "今天的收费课" in llm.user_inputs[0]
+    second["created_at"] = "2026-05-17 12:00:00"
+    db.bump_latest_event_id()
+    assert await evaluate() == [0.72]
+    assert db.query_calls == 2
+    assert len(llm.user_inputs) == 1
+
+
+@pytest.mark.asyncio
 async def test_evaluation_drops_a_corrected_anchor_without_replaying_unrelated_events(
     tmp_path: Path,
 ) -> None:
