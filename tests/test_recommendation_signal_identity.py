@@ -350,6 +350,39 @@ def test_feedback_target_does_not_follow_newer_unrelated_card(shared_id_pool: Da
     assert db.get_recommendation_by_identity(bvid="123", item_key="youtube:123") is None
 
 
+@pytest.mark.parametrize("surface", ["notification", "history"])
+@pytest.mark.parametrize("legacy_name", ["", "另一种作者名"])
+def test_pending_cards_check_the_platform_author_even_with_a_legacy_name(
+    tmp_path: Path, surface: str, legacy_name: str
+) -> None:
+    from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+
+    topics = ["手柄开箱攻略"]
+    with closing(Database(tmp_path / "creator.db")) as db:
+        db.initialize()
+        for key, name, score in (("safe", "技术志", 0.85), ("avoid", "手柄 开箱攻略组", 0.99)):
+            card = DiscoveredContent(
+                source_platform="youtube",
+                content_id=key,
+                title="硬件实测",
+                up_name=legacy_name,
+                author_name=name,
+                relevance_score=score,
+            )
+            db.cache_content(card.item_key, **card.to_cache_kwargs())
+            db.insert_recommendation(card.item_key, confidence=score)
+
+        if surface == "notification":
+            candidate = db.get_eligible_notification_candidate(disliked_topics=topics)
+            assert candidate and candidate["bvid"] == "youtube:safe"
+            assert "author_name" not in candidate
+        else:
+            rows = db.get_recommendations(exclude_processed=True)
+            safe = filter_recommendation_rows(rows, topics)
+            assert [row["bvid"] for row in safe] == ["youtube:safe"]
+            assert all("author_name" not in row for row in db.get_recommendations())
+
+
 def test_notification_and_cover_feedback_use_resolved_cache_key(shared_id_pool: Database) -> None:
     db = shared_id_pool
     rid = db.insert_recommendation("123", item_key="douyin:123", confidence=0.85)

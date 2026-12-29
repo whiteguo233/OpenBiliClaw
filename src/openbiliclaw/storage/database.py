@@ -9769,7 +9769,7 @@ class Database:
         if _exclude_topics and not full_rows:
             projection += ", topic_key, pool_topic_label"
         if _include_prose and not full_rows:
-            projection += ", title, description, body_text, up_name, tags"
+            projection += ", title, description, body_text, up_name, author_name, tags"
         sql = f"""
             SELECT {projection}
             FROM content_cache
@@ -13554,8 +13554,8 @@ class Database:
         disliked through another card or already in the seen ledger.
         Show newest batches first while preserving the order
         within each ranked serve. Unmarked history stays newest-first.
-        Only actionable rows include the internal ``source_strategy``
-        so the API can recheck the current admission policy.
+        Only actionable rows include ``source_strategy`` and ``author_name``
+        for admission and dislike checks before display.
 
         ``franchise_key`` (v0.3.18) is exposed so /api/recommendations
         can apply a final per-IP cap before returning to the client —
@@ -13618,8 +13618,9 @@ class Database:
                 "normalize_source_platform(c.source_platform)) = ?"
             )
             admission_params = (*admission_params, scope)
-        strategy_column = (
-            f"COALESCE(c.source, '') AS source_strategy, {_SEARCH_ITEM_KEY_SQL},"
+        pending_columns = (
+            f"COALESCE(c.source, '') AS source_strategy, {_SEARCH_ITEM_KEY_SQL}, "
+            "COALESCE(c.author_name, '') AS author_name,"
             if exclude_processed
             else ""
         )
@@ -13642,7 +13643,7 @@ class Database:
                 r.id,
                 r.bvid,
                 COALESCE(NULLIF(r.item_key, ''), c.item_key, '') AS item_key,
-                {strategy_column}
+                {pending_columns}
                 r.expression,
                 r.topic,
                 r.confidence,
@@ -13787,6 +13788,7 @@ class Database:
                 COALESCE(c.description, '') AS description,
                 COALESCE(c.body_text, '') AS body_text,
                 COALESCE(c.up_name, '') AS up_name,
+                COALESCE(c.author_name, '') AS author_name,
                 COALESCE(c.tags, '[]') AS tags,
                 COALESCE(c.topic_key, '') AS topic_key,
                 COALESCE(c.topic_group, '') AS topic_group,
@@ -13809,7 +13811,7 @@ class Database:
             for row in cursor:
                 item = dict(row)
                 if time_filter.allows(item) and not matcher.match(item):
-                    for field in ("source", "source_platform", "source_id"):
+                    for field in ("source", "source_platform", "source_id", "author_name"):
                         del item[field]
                     return item
         return None

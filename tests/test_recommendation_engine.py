@@ -4478,8 +4478,9 @@ async def test_hidden_ready_copy_does_not_crowd_out_an_eligible_replacement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("previously_written", [False, True])
+@pytest.mark.parametrize("field", ["title", "author_name"])
 async def test_copy_target_prioritizes_clean_topics_over_phrase_matches(
-    tmp_path: Path, previously_written: bool
+    tmp_path: Path, previously_written: bool, field: str
 ) -> None:
     db = Database(tmp_path / "avoid-phrases.db")
     db.initialize()
@@ -4491,7 +4492,8 @@ async def test_copy_target_prioritizes_clean_topics_over_phrase_matches(
         _seed_visible(
             db,
             "BVavoid",
-            title="一次手柄 开箱攻略实测",
+            title="一次手柄 开箱攻略实测" if field == "title" else "硬件实测",
+            author_name="手柄 开箱攻略组" if field == "author_name" else "",
             pool_expression="库存文案" if previously_written else "",
             pool_topic_label="实测" if previously_written else "",
             relevance_score=0.98,
