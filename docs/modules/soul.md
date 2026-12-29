@@ -88,6 +88,7 @@ MBTI 和现实身份仍需相应自述，不能仅靠观看/收藏补造。免�
 | 已实现能力 | 公共接口与行为 |
 | --- | --- |
 | 请求大小预规划 | `PreferenceAnalyzer.analyze_events(..., event_chunk_size=N)` 把 N 作为事件数上限，再按现有完整 prompt 预算预拆成独立批次，有限并发执行；每个计划批次完成即报告进度，不再等整个 200 条父批次。 |
+| 旧偏好入参预算 | 过滤前的对话长度和行数只用于判断能否随单批带上已有偏好。实际分批、证据时效、来源占比和进度都按筛选结果计算。 |
 | 初始化预算 | 新增 `PreferenceAnalyzer.planned_batch_count(events, *, event_chunk_size, ground_init_awareness=False)`，由 `SoulEngine.preference_analysis_batch_count(...)` 暴露给共享初始化编排，采用相同过滤、近期证据隔离与空偏好种子计算请求批次。 |
 | 免费模型偏好提取 | 实际调用链包含免费实例时，偏好提取的输出预算最多 4096 token；未显式指定思考强度时关闭额外思考。既有字段校验、事实落地和全部输入事件仍保留。 |
 | 分批限流重试 | `PreferenceAnalyzer.analyze_events()` 优先检查 SDK 的原始错误。免费配额耗尽、余额不足、本地预算用尽或 SDK 已等过的本地限流直接返回失败。上游临时限流仍可等待 65 秒后重试，最多两次。 |
@@ -1103,6 +1104,8 @@ system prompt 的核心约束是：
 `event_filters.eligible_for_profile_history(event)` 识别界面操作和画像裁决，支持旧字段 `type` 以及 SQLite 返回的 JSON 元数据。内容反馈保留。用户确认仍取 `active_insights` 中当下的 `user_verdict=confirmed`，历史裁决不重新解释为现行确认。
 
 `event_filters.is_noncommittal_dialogue(user_message)` 只匹配整句。`eligible_for_profile_history(event)` 在 `dialogue` 事件的字典或 JSON 元数据中检查 `user_message`。带 `anchor_ref`、`anchor_generation`、`anchor_kind` 或 `reply_to_turn_id` 的回复仍保留，避免脱离上下文判断。缺少明确用户原话的旧记录不作猜测。
+
+`PreferenceAnalyzer.analyze_events` 在有旧偏好时，按通过满意度筛选的原始对话估算单批条件。达到条数上限或整批超过字符预算，使用空偏好独立提取，再与旧偏好本地合并。原来能装入单批的历史仍带上旧偏好。`planned_batch_count` 只统计实际要分析的证据。
 
 对于 `douyin` 的 `click`，仅在抖音主域名或 www 的首页和 `/jingxuan`、无查询参数和片段、`tagName=BUTTON` 且文字为“搜索”时检查按钮事件。没有指向内容、查询、用户原文、满意度判定或停留的证据才排除。损坏的地址、独立 `search` 记录、含关键词的按钮和带时长的点击均保留原有处理。该筛选先于可选的满意度筛选。
 

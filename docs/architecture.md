@@ -556,6 +556,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - 苏格拉底式用户对话；API runtime 显式使用 `queued`，成功回复后同步提交 typed `learn` 到唯一 `DialogueSettlementQueue`，worker 在线内直接 await 学习；同一队列还拥有卡片动作、锚、普通 settles、探针/疑惑与 legacy façade。CLI/OpenClaw 两处显式使用 `legacy_direct`，保持既有 detached direct learning 且位于 queue/guard 外。两条学习链都用 task-local bypass 跳过 background admission（仍经过 total gate），所以空库存也能学习。若真正新增长期避雷项，偏好落盘即启动共享 dislike writeback：精确清池先执行，语义精判与完整画像重建并行，把匹配候选标成 `purged_by_dislike`，不阻塞回复
 - 完成聊天 → 保存对话事件 → 无锚且整句仅寒暄、未表态、问身份或问功能时返回空候选和结算。待确认话题仍要求判断。询问中带具体偏好时继续提取，避免把助手自己的回答写成新兴趣。
 - 对话事件 → 检查是否有绑定问题或回复对象 → 独立寒暄等不占历史样本 → 偏好分批、画像抽样与觉察回看共用同一准入规则。纯寒暄不能把只有标题证据的免费画像切到自述模式。
+- 旧偏好与原始对话估算单批上限 → 满足上限时带旧偏好分析有效行为，超出时用空偏好独立提取并在本地合并。真实请求大小、来源分布与进度只统计有效行为。
 
 对话链路的失败边界是端到端一致的：
 

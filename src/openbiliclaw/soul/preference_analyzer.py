@@ -171,6 +171,14 @@ class _NormalizedPreference(dict[str, object]):
         self.explicit_openness = explicit_openness
 
 
+@dataclass(frozen=True)
+class _PreferenceInputs:
+    """Only evidence may reach the model. Raw dialogue sizes guard seed admission."""
+
+    evidence: list[dict[str, object]]
+    seed_budget: list[dict[str, object]]
+
+
 @dataclass
 class PreferenceAnalyzer:
     """Analyze recent events into a structured preference profile."""
@@ -241,7 +249,8 @@ class PreferenceAnalyzer:
         historical events) where a single max-thinking call on the whole batch
         would block for minutes.
         """
-        events = self._maybe_filter_events(events)
+        inputs = self._select_inputs(events, estimate_seed=bool(existing_preference))
+        events = inputs.evidence
         if not events:
             # No new behavior to explain. Keep the stored state isolated
             # from downstream mutation and never re-emit old init drafts.
@@ -284,7 +293,12 @@ class PreferenceAnalyzer:
         # produce a live/recent draft with no way to tell which row supported
         # it. Split at the provenance boundary even when it fits in one call.
         mixed_awareness_window = len(partition_keys) > 1
-        if mixed_awareness_window or (event_chunk_size > 0 and len(events) >= event_chunk_size):
+        # A shorter dialogue must not reintroduce the entire stored preference
+        # at either cutover. Only charge the old size for deciding whether the
+        # seed fits. The independent planner and every send use actual evidence.
+        if mixed_awareness_window or (
+            event_chunk_size > 0 and len(inputs.seed_budget) >= event_chunk_size
+        ):
             planned_chunks = self._plan_fitting_independent_chunks(
                 events=events,
                 awareness_notes=awareness_notes,
@@ -318,7 +332,7 @@ class PreferenceAnalyzer:
             historical_import_guard=historical_import_guard,
         )
         whole_batch_events = self._prepare_chunk_events_for_prompt(
-            events,
+            inputs.seed_budget,
             is_historical_merge=whole_batch_historical,
             archive_historical_interests=archive_historical_interests,
             import_reference=import_reference,
@@ -567,28 +581,44 @@ class PreferenceAnalyzer:
         self,
         events: list[dict[str, object]],
     ) -> list[dict[str, object]]:
-        """Select behavior rows before both planning and actual preference extraction.
+        """Select unseeded evidence for progress estimates and Phase 3 replay cohorts."""
+        return self._select_inputs(events, estimate_seed=False).evidence
 
-        The ``"unknown"`` bucket is included so pre-classification legacy
-        rows (NULL ``inferred_satisfaction``) still feed the analyzer.
-        ``"neutral"`` is included because searches / shallow views are not
-        satisfaction evidence, but they are still useful preference context.
-        Explicit dislike feedback is kept so it can feed disliked_topics.
+    def _select_inputs(
+        self,
+        events: list[dict[str, object]],
+        *,
+        estimate_seed: bool,
+    ) -> _PreferenceInputs:
+        """Filter once before planning, merging and counting live evidence.
+
+        Keep neutral, unclassified and explicit negative actions. UI receipts
+        and hypothesis verdicts never influence either prompt budget. Only
+        dialogue that passes satisfaction filtering can reserve seed space.
         """
-        # UI receipts and hypothesis verdicts are outside content analysis
-        # regardless of the optional satisfaction filter. Exclude them before
-        # they can split a request or affect the platform mix.
-        events = [event for event in events if eligible_for_profile_history(event)]
-        if not self.satisfaction_filter_enabled:
-            return events
-        filtered = [event for event in events if self._keeps_event_under_satisfaction_filter(event)]
-        if len(filtered) != len(events):
+        evidence: list[dict[str, object]] = []
+        seed_budget: list[dict[str, object]] = []
+        dropped = 0
+        for event in events:
+            eligible = eligible_for_profile_history(event)
+            if not eligible and not (estimate_seed and event_type_of(event) == "dialogue"):
+                continue
+            if self.satisfaction_filter_enabled and not self._keeps_event_under_satisfaction_filter(
+                event
+            ):
+                dropped += 1
+                continue
+            if estimate_seed:
+                seed_budget.append(event)
+            if eligible:
+                evidence.append(event)
+        if dropped:
             logger.info(
                 "satisfaction_filter dropped %d/%d events before preference analysis",
-                len(events) - len(filtered),
-                len(events),
+                dropped,
+                dropped + (len(seed_budget) if estimate_seed else len(evidence)),
             )
-        return filtered
+        return _PreferenceInputs(evidence, seed_budget if estimate_seed else evidence)
 
     @staticmethod
     def _keeps_event_under_satisfaction_filter(event: dict[str, object]) -> bool:

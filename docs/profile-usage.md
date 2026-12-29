@@ -157,6 +157,12 @@ samples and awareness windows. Historical turns with a bound question or a
 reply target remain eligible. A greeting alone cannot establish personal
 evidence for a grounded portrait. Stored events are unchanged.
 
+When a prior preference is available, the analyzer uses the original dialogue
+size only to decide whether that preference would have fit in one request.
+Shorter dialogue cannot bring the full preference back into an independent
+batch. Actual batches use eligible evidence and merge with stored preferences
+locally.
+
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A
 verdict-only rejection therefore changes the evaluation digest when the

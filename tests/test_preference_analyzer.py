@@ -1819,6 +1819,42 @@ async def test_analyze_events_passes_unfiltered_when_satisfaction_flag_off() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("count", [4, 7])
+@pytest.mark.parametrize("boundary", ["count", "chars", "fits"])
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+async def test_filtering_chitchat_does_not_reintroduce_the_preference_seed(
+    count: int, boundary: str, view: str
+) -> None:
+    service = FakeStructuredService()
+    prior = {"disliked_topics": ["旧偏好标记" + "X" * 3000]}
+    events = [
+        {"type": "dialogue", "metadata": {"user_message": "你好", "assistant_reply": "闲聊" * 150}},
+        *[{"event_type": "view", "title": f"行为{i}"} for i in range(count - 1)],
+    ]
+    full = build_preference_analysis_prompt(
+        events=events, existing_preference=prior, input_view=view
+    )
+    budget = sum(len(message["content"]) for message in full)
+    analyzer = PreferenceAnalyzer(
+        service,
+        cognition_prompt_view=view,
+        max_prompt_chars=budget - (1 if boundary == "chars" else 0),
+    )
+    step = count if boundary == "count" else 0
+    assert analyzer.planned_batch_count(events, event_chunk_size=step) == 1
+    merged = await analyzer.analyze_events(
+        events=events, existing_preference=prior, event_chunk_size=step
+    )
+
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "闲聊" not in prompt
+    assert all(f"行为{i}" in prompt for i in range(count - 1))
+    assert ("旧偏好标记" in prompt) == (boundary == "fits")
+    assert merged["disliked_topics"] == prior["disliked_topics"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("filter_enabled", [False, True])
 async def test_plain_dialogue_questions_do_not_use_preference_chunks(filter_enabled: bool) -> None:
     service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
@@ -2033,16 +2069,18 @@ async def test_analyze_events_default_drops_quick_exit_but_keeps_explicit_dislik
     assert "它说明的是「这一次」，不是「这个题材」" in str(system_instruction)
 
 
-def test_maybe_filter_events_keeps_bangumi_view_and_dislike() -> None:
+@pytest.mark.asyncio
+async def test_preference_prompt_keeps_bangumi_view_and_dislike() -> None:
     """Bangumi collection events carry no ``inferred_satisfaction`` — a 'view'
     (完成/搁置收藏 → 中性浏览) resolves to 'unknown' and must survive, while an
     explicit dislike (低评分 → feedback/dislike) must survive as negative
     evidence. The satisfaction filter runs for real here (no LLM involved);
     earlier guided-init tests bypassed this layer with a soul double, so this
-    pins the real ``_maybe_filter_events`` path for Bangumi signals."""
+    pins the actual model input for Bangumi signals."""
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
 
-    analyzer = PreferenceAnalyzer(FakeStructuredService())  # filter on by default
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service)  # filter on by default
     events = [
         # view → no inferred_satisfaction → treated as "unknown" → kept
         {
@@ -2064,9 +2102,10 @@ def test_maybe_filter_events_keeps_bangumi_view_and_dislike() -> None:
         },
     ]
 
-    kept = analyzer._maybe_filter_events(events)
+    await analyzer.analyze_events(events=events, existing_preference={})
 
-    assert kept == events, "bangumi view + explicit dislikes must all pass the filter"
+    assert len(service.calls) == 1
+    assert all(event["title"] in str(service.calls[0]["user_input"]) for event in events)
 
 
 def test_normalize_style_coerces_schema_defying_llm_output(
