@@ -5593,6 +5593,35 @@ async def test_copy_retry_does_not_reuse_stale_evidence_or_fill_a_closed_deficit
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remaining", [0, 1])
+async def test_copy_queue_rechecks_unsent_batches_after_a_previous_request(
+    tmp_path: Path, remaining: int
+) -> None:
+    db = _pending_copy_pool(tmp_path, 33)
+    keys = [f"BVBacklog{i:03}" for i in range(33)]
+    _pin_seed_score_order(db, keys)
+    try:
+        llm = _CopyReadyExpressionLLM(block_first=True)
+        engine = RecommendationEngine(
+            llm=llm, database=db, expression_batch_concurrency=1, copy_ready_target_count=33
+        )
+        work = asyncio.create_task(engine.drain_pending_expression_copy(profile=_build_profile()))
+        await asyncio.wait_for(llm.entered.wait(), timeout=10)
+        db.update_pool_copy(keys[30], expression="另一处已经写好", topic_label="手作")
+        db.mark_items_seen("bilibili", keys[31 : 33 - remaining])
+        llm.release.set()
+
+        assert await work == 30 + remaining
+        assert llm.batch_sizes == ([30, 1] if remaining else [30])
+        rows = {r["bvid"]: r["pool_expression"] for r in db.get_cached_content(limit=40)}
+        assert rows[keys[30]] == "另一处已经写好"
+        assert not rows[keys[31]]
+        assert bool(rows[keys[32]]) == bool(remaining)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_split_copy_rejects_a_known_duplicate_and_keeps_the_repaired_peer(
     tmp_path: Path,
 ) -> None:

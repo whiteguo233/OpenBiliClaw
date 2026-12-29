@@ -2002,8 +2002,13 @@ class RecommendationEngine:
                     batch_index = next_batch_index
                     next_batch_index += 1
                     try:
+                        batch = batches[batch_index]
+                        if batch_index >= worker_count:
+                            batch = self._still_pending_copy(batch, limit=len(candidates))
+                            if not batch:
+                                continue
                         progress[batch_index] = await self._precompute_batch_with_split_retry(
-                            batches[batch_index],
+                            batch,
                             profile,
                             max_extra_requests=max_extra_requests,
                             stop_requests=stop_requests,

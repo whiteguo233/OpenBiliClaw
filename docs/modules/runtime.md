@@ -240,6 +240,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | 评分清理触发条件 | ✅ | 库存已满时，只有日期合格的已评分数量超过可入库数，才需要额外检查时效。 |
 | 补写目标 | ✅ | 排除精确避雷项，已有或待写库存中有未命中短语的卡片时只为这些卡片补写。持锁后重算差额，避免排队期间已补齐仍重复领取。 |
 | 补写漏答 | ✅ | 等待期间库存或偏好可能改变。拆批重试前重新读取同一范围内尚需补写的卡片，跳过已完成项和失效项。 |
+| 顺序补写 | ✅ | 即使前一批完整返回，只要本轮还有排队的批次，在其发出前也会核对库存和素材。单批成功时只按原流程读取。 |
 | 普通推荐通知 | ✅ | `get_pending_notification()` 先检查上次送达时间。冷却期间跳过候选查询，结束后按当前偏好选择第一条合适内容。 |
 | 推荐语中断后的进度 | 已实现 | `ExpressionCopyCoordinator` 收到临时故障、鉴权失败或无可用服务时，`expression_last_completed` 包括同轮其他批次成功写入的文案数量。待办仍按持久化缺口重读。 |
 | 候选池真实可换计数 | ✅ | `pool_available_count` 现在只表示后端当前可立即 `serve()` 的候选，并按默认每 `topic_group` 最多 3 条的候选窗口计数；runtime status / runtime stream 另带 `pool_raw_count`、`pool_pending_count`、`pool_pending_eval_count`、`pool_evaluated_pending_count` 区分素材库存、待评估和已评估待入池内容。换批先广播 `ServeResult.pool_counts_after`，精确 canonical 状态再由独立 serve worker 后台读取并收敛；runtime status 查询和 pool-status 发布同样不触碰维护连接，成熟库扫描不会同步阻塞事件循环。维护 INFO 日志只保留批次汇总，阶段明细与候选摘要下沉到 DEBUG，避免大对象格式化和终端日志锁放大尾延迟。 |

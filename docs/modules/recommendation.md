@@ -94,6 +94,7 @@ HTTPS URL。
 | 评分及文案的共享兴趣 | 已实现 | 先按完整避雷表核对兴趣名与分类，再取足可用项。实时补充和共享摘要都保留与大类避雷词不同的细分兴趣。 |
 | 文案输入与身份核对 | 已实现 | 单条和批量保留完整正文，省略空字段和逐字重复的简介。混合批次逐条指定平台。批量发送短编号，回答里的多个标识必须共同指向原批次中唯一一张卡。 |
 | 补写重试复核 | 已实现 | 后台补写遇到漏答或需要拆批时，重新检查原批仍待写的卡片、库存缺口和原始输入。已看、已写、已不符合条件或素材变动的卡不按旧内容重试。 |
+| 补写排队复核 | 已实现 | 同一轮的首批并发请求保持原样。尚未发出的后续批次在轮到时再看一遍待办，跳过已完成或已经不合适的卡片。 |
 | 文案输出与回显处理 | 已实现 | 提示词只说明字段要求。批量支持含 `items` 的对象和原有数组，单条和批量均会跳过空模板，继续找有效文案和标签。 |
 | 语气设置回显 | 已实现 | 推荐语或主题标签包含两个不同的有效语气设置时跳过该条。允许正常讨论写作语气或单独提及一个参数。实时保留本卡文案，后台沿用原有补缺预算。 |
 | 文案可用性 | 已实现 | 拒绝被写进单一字段的整组回答。按已核对的候选位置识别重复文案，即使多条内容都没有 B 站编号也能分别处理。 |
@@ -523,6 +524,7 @@ count = await engine.precompute_pool_copy(
 - 批量文案和推荐池分类调用复用 prompt 内 compact profile，并在兼容的 LLMService 路径上跳过额外 core memory 注入；这些调用还会复用共享画像分层缓存，画像核心 / 兴趣不变时保持前置 prompt block 完全相同。这只改变 token / prompt-cache 形态，不改变排序、入池 gate、评分 rubric 或文案策略。Delight score 预计算已改为零 LLM 的 Evo 结果复用路径
 - 批量文案并发由 `_expression_lock + expression_batch_concurrency(default=2)` 控制：多入口不会抢同一批候选，同一次 drain 内也只会有两个文案 batch 同时打 LLM；拆半重试在 worker 内串行执行，不额外创建嵌套并发任务
 - `drain_pending_expression_copy()` 的拆批请求发送前按本轮领取量重新读取待办，只保留仍在目标范围内、内容身份及模型可见素材与首轮相同的原卡。继续使用首轮编号、归属检查与总请求预算，无新卡加入。素材变动后可由下一轮重新读取。首轮已发出的请求不受此检查影响。
+- 最初一组按 `expression_batch_concurrency` 并发派发。初始并发名额以外的批次也在发送前复核，整批都不需要补写时直接跳过。
 - `copy_ready_target_count > 0` 时，每次 drain 都在 expression lock 内按 `max(copy_ready 水位缺口, min(公开 available 缺口, admitted_pending_available))` 重新钳制领取量，并先领取补齐后能进入 topic 展示窗口的行；只有 copy-ready 水位本身不足时才继续领取深层 backlog。API、CLI 和 OpenClaw 在构造引擎时同时注入钳制后的 copy 水位与 `pool_target_count`。`copy_ready_target_count = 0` 保留旧版排空全部 pending backlog 的显式回滚语义
 - 成功后把结果回写到 `content_cache.pool_expression / content_cache.pool_topic_label`
 - 生成失败时不会写 profile 级统一 fallback，而是保留空值，交给 popup 隐藏
