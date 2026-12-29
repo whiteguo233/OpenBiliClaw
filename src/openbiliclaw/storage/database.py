@@ -8844,6 +8844,14 @@ class Database:
 
     def get_existing_content_cache_item_keys(self, item_keys: Sequence[str]) -> set[str]:
         """Return canonical identities already present in the evaluated content cache."""
+        return self._lookup_item_keys(item_keys, seen=False)
+
+    def find_seen_item_keys(self, item_keys: Sequence[str]) -> set[str]:
+        """Return the requested canonical keys present in the durable seen ledger."""
+        return self._lookup_item_keys(item_keys, seen=True)
+
+    def _lookup_item_keys(self, item_keys: Sequence[str], *, seen: bool) -> set[str]:
+        table = "seen_items" if seen else "content_cache"
         clean = _unique_clean_strings(item_keys)
         if not clean:
             return set()
@@ -8852,7 +8860,7 @@ class Database:
         for chunk in _chunks(clean, 900):
             placeholders = ", ".join("?" for _ in chunk)
             cursor = self.conn.execute(
-                f"SELECT item_key FROM content_cache WHERE item_key IN ({placeholders})",
+                f"SELECT item_key FROM {table} WHERE item_key IN ({placeholders})",
                 chunk,
             )
             existing.update(str(row["item_key"]) for row in cursor.fetchall())

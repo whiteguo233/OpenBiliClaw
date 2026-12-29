@@ -7147,6 +7147,30 @@ def test_pool_copy_preserves_valid_text_when_the_writer_echoes_tone_settings(
         db.close()
 
 
+def test_seen_lookup_checks_only_requested_identities_in_sql_chunks(tmp_path: Path) -> None:
+    db = Database(tmp_path / "seen-keys.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bilibili", ["BV0", "BV900", "BV1800", "BVother"])
+        db.mark_items_seen("youtube", ["BV45"])
+        queries: list[str] = []
+        db.conn.set_trace_callback(queries.append)
+        assert db.find_seen_item_keys(["", "  "]) == set()
+        keys = [f"bilibili:BV{i}" for i in range(1801)]
+        assert db.find_seen_item_keys([*keys, "  bilibili:BV0  ", "BVother"]) == {
+            "bilibili:BV0",
+            "bilibili:BV900",
+            "bilibili:BV1800",
+        }
+        lookups = [sql for sql in queries if "FROM seen_items" in sql]
+        assert len(lookups) == 3
+        assert all("WHERE item_key IN" in sql for sql in lookups)
+        assert not db.get_existing_content_cache_item_keys(keys)
+        assert not db.conn.in_transaction
+    finally:
+        db.close()
+
+
 def test_seen_ledger_keeps_legacy_aliases_isolated_from_foreign_bv_ids(tmp_path: Path) -> None:
     db = Database(tmp_path / "seen.db")
     db.initialize()

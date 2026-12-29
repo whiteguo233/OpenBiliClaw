@@ -218,12 +218,13 @@ class DiscoveryCandidatePipeline:
         if diagnostics["input"] != diagnostics["kept"]:
             logger.info(
                 "candidate enqueue prefilter: input=%s kept=%s duplicate_in_batch=%s "
-                "known_candidate=%s known_cache=%s",
+                "known_candidate=%s known_cache=%s already_seen=%s",
                 diagnostics["input"],
                 diagnostics["kept"],
                 diagnostics["duplicate_in_batch"],
                 diagnostics["known_candidate"],
                 diagnostics["known_cache"],
+                diagnostics["already_seen"],
             )
         if duplicate_only_keyword_ids:
             retire = getattr(self.database, "retire_duplicate_only_keywords", None)
@@ -1542,6 +1543,7 @@ class DiscoveryCandidatePipeline:
             "duplicate_in_batch": 0,
             "known_candidate": 0,
             "known_cache": 0,
+            "already_seen": 0,
         }
         if not writes:
             return [], diagnostics, set()
@@ -1560,6 +1562,19 @@ class DiscoveryCandidatePipeline:
             getattr(self.database, "get_existing_content_cache_item_keys", None)
         )
         known_cache_keys = self._existing_content_cache_item_keys(candidate_keys)
+        remaining_keys = [
+            key
+            for key in candidate_keys
+            if key not in known_candidate_keys and key not in known_cache_keys
+        ]
+        viewed_keys: set[str] = set()
+        find_seen = getattr(self.database, "find_seen_item_keys", None)
+        if remaining_keys and callable(find_seen):
+            try:
+                viewed_keys = set(find_seen(remaining_keys))
+            except Exception:
+                # Evaluation and admission independently recheck the ledger.
+                logger.debug("candidate seen-key lookup failed", exc_info=True)
         known_cache_ids: set[str] = set()
         if not canonical_cache_lookup:
             content_ids = [
@@ -1600,6 +1615,9 @@ class DiscoveryCandidatePipeline:
                 not canonical_cache_lookup and identifiers & known_cache_ids
             ):
                 diagnostics["known_cache"] += 1
+                continue
+            if key in viewed_keys:
+                diagnostics["already_seen"] += 1
                 continue
             kept.append(write)
             if keyword_id > 0:
@@ -1811,16 +1829,11 @@ class DiscoveryCandidatePipeline:
                 return {str(value).strip() for value in view_key_fn(item) if str(value).strip()}
             except Exception:
                 logger.debug("discovery candidate view-key conversion failed", exc_info=True)
-        keys: set[str] = set()
-        platform = str(item.source_platform or ("bilibili" if item.bvid else "")).strip().lower()
-        for value in {item.bvid, item.content_id}:
-            content_id = str(value or "").strip()
-            if not content_id:
-                continue
-            keys.add(content_id)
-            if platform:
-                keys.add(f"{platform}:{content_id}")
-        return keys
+        # Adapters may only implement scoring and writes. Keep admission on
+        # the same canonical seen identities as the built-in evaluator.
+        from openbiliclaw.discovery.engine import ContentDiscoveryEngine
+
+        return ContentDiscoveryEngine._candidate_view_keys(item)
 
     def _is_recently_viewed(self, item: DiscoveredContent, recently_viewed: set[str]) -> bool:
         return bool(recently_viewed) and not self._candidate_view_keys(item).isdisjoint(

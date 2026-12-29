@@ -991,6 +991,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 候选队列日期复核 | ✅ | 调整某来源的严格范围后，待评、领取窗口和已评待入库按当前配置核对。暂缓的记录不消耗名额，日期合适后可继续。 |
 | 评分前后日期复核 | ✅ | 等待画像期间被排除的候选按原租约归队，剩余条目与评分顺序保持一致。评分期间被排除的行保留结果，推迟入库。 |
 | 已看按站点核对 | ✅ | 外站的原生编号即使以 BV 开头也只按站点身份核对。已看的同站内容继续跳过模型评分。 |
+| 已看候选提前过滤 | ✅ | `enqueue_candidates` 只检查新编号，跳过同步后已看、已收藏等已知内容。能继续拉取时用未看内容补位。适配器没有单独的身份规则时沿用内置评分器的判断。 |
 | 免费日期字段有界纠错 | ✅ | 时间契约无效或遗漏原文明示的完整截止时刻时，以本次局部ID单独重评一次；不改相关性分数，仍验证逐字证据/时区/日期/分类与范围；失败保留未验证状态 |
 | Evaluation Agent 证据驱动时效三态 | ✅ | evaluator 在同一请求中原子输出 `class/confidence/reason + validity_mode/valid_until/scope/evidence/state`，相关性分数保持时间中性；代码补齐评估/复审时钟、policy version 与 completeness。策略只在 `confidence>=0.80`、完整、`scope=core` 且 evidence 逐字 grounded 时，按已过明确 deadline 或 `expired/superseded` 状态 hard expire；其它内容 fail-neutral。1 / 14 / 60 天只是三类内容的复审节奏，`versioned` 另有 120 天准入 TTL（v1 legacy 行按年龄触发复审），旧 3 / 60 天行也只触发复审。`review_due` 回到待评估队列或进入可逆 `temporal_review_hold`，复审可恢复；`expired` 才进入 `rejected_temporal_stale` / `stale`。 |
 | v0.3.x eval-batch 限流保护 | ✅ | batch LLM 调用若失败原因为 provider rate limit / cooldown / quota，不再降级到逐条 `evaluate_content()`，也不把候选当 0 分拒绝；runtime 待评估池会把本批 claim 释放回 `pending_eval`，待 provider 恢复后继续评估，避免一次 Gemini 429 放大成逐条请求或误淘汰整批候选 |
@@ -1384,7 +1385,7 @@ drained = await pipeline.drain_pending(profile=profile, batch_size=45)
 
 行为说明：
 
-- `enqueue_candidates()` 把任意来源的 `DiscoveredContent` 规范化为 `DiscoveryCandidateWrite`，并在入库前过滤同批重复、历史 `discovery_candidates` 和已经进入 `content_cache` 的内容，再通过 `Database.enqueue_discovery_candidates()` 写入 `discovery_candidates`。
+- `enqueue_candidates()` 把任意来源的 `DiscoveredContent` 规范化为 `DiscoveryCandidateWrite`，并在入库前过滤同批重复、历史 `discovery_candidates`、已经进入 `content_cache` 以及在 `seen_items` 账本里的内容，再通过 `Database.enqueue_discovery_candidates()` 写入 `discovery_candidates`。站点身份检查保留先前的来源归因。只返回已看内容的关键词沿用重复词处理，仍有候选待评时不提前退役。旧适配器没有批量查询或查询失败时仍在评分和入库前核对。
 - `produce_and_enqueue()` 负责单次 raw 生产：用 `ContentDiscoveryEngine.produce_candidates()` 拉 raw candidates，再入待评估池。
 - `ensure_pending_supply()` 是 runtime 主补货路径：按 `pending_eval + evaluating` 水位循环生产 raw candidates，直到达到目标 batch、池子已满、没有新候选或达到尝试 / 时间预算；目标 batch 会受 `[scheduler].eval_min_batch_size`（默认 15）下限约束，它看实际 inserted 数，不再把 raw fetched 数当成 Evo 可评估供给。
 - `drain_pending()` 是统一 evaluator：从 `pending_eval` mixed-source batch claim，文本 batch 默认 45，并默认最多领取两个 `batch_size` 的候选交给 `evaluate_content_batch()` 以 2 个 worker 并发处理；完成 topic normalization 后将低分、重复、cache admission fallback、franchise quota 和已缓存候选写回不同 lifecycle status；batch 级 transient 或 runtime hot-reload / shutdown cancellation 会释放 claim 回 `pending_eval` 并递增高阈值 `batch_eval_attempts`，避免候选长期卡在 `evaluating`。
