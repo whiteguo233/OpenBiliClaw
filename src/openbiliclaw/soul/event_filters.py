@@ -14,6 +14,7 @@ the NULL branch by hand.
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -23,6 +24,36 @@ from .event_provenance import event_metadata, event_source_platform, event_type_
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
+
+
+# Match an entire standalone turn. In particular, short affirmations, refusals
+# and corrections can settle existing hypotheses and must reach the model.
+_SOCIAL_OR_UNCERTAIN = re.compile(
+    r"(?:你好|您好|早安|早上好|午安|下午好|晚上好|晚安|再见|谢谢你?|多谢|"
+    r"hi|hello|thanks|thank you|"
+    r"(?:我)?(?:暂时)?还?不确定(?:[，,]\s*先看看再说)?)"
+    r"[。！!.～~]*",
+    re.IGNORECASE,
+)
+
+
+# A request to describe the assistant or recall the current profile supplies
+# no new preference. A named topic, correction or reply to an open question
+# still needs the full analysis, even when it starts with the same words.
+_IDENTITY_OR_CAPABILITIES = re.compile(
+    r"(?:你是谁|你叫什么名字|你的名字是什么|你能做什么|你会做什么|你有什么功能|"
+    r"我是谁|我是什么样的人|你觉得我是(?:个|一个)?(?:怎么样|什么样|怎样)的人|"
+    r"你怎么看我|你还?记得我吗|你了解我吗|你了解我多少|你知道我是谁吗|"
+    r"who are you|who am i|what can you do)"
+    r"[。！!.～~?？]*",
+    re.IGNORECASE,
+)
+
+
+def is_noncommittal_dialogue(user_message: str) -> bool:
+    """Recognize whole standalone turns without a statement or verdict."""
+    text = user_message.strip()
+    return bool(_SOCIAL_OR_UNCERTAIN.fullmatch(text) or _IDENTITY_OR_CAPABILITIES.fullmatch(text))
 
 
 def _is_search_button_click(event: Mapping[str, Any]) -> bool:
@@ -85,6 +116,17 @@ def eligible_for_profile_history(event: Mapping[str, Any]) -> bool:
         return False
     if kind == "click":
         return not _is_search_button_click(event)
+    if kind == "dialogue":
+        metadata = event_metadata(event)
+        # Bound replies need their question for interpretation. Do not infer a
+        # personal statement from the assistant's answer or the stored title.
+        if any(
+            metadata.get(key)
+            for key in ("anchor_ref", "anchor_generation", "reply_to_turn_id", "anchor_kind")
+        ):
+            return True
+        text = metadata.get("user_message")
+        return not isinstance(text, str) or not is_noncommittal_dialogue(text)
     if kind != "feedback":
         return True
     metadata = event_metadata(event)

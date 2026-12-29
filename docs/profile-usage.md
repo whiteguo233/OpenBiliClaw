@@ -152,6 +152,11 @@ the current profile. A question with a specific topic or preference still goes
 through extraction. The dialogue event and pending candidates remain intact. Long claims copied verbatim from the assistant need a matching user
 quote when absent from the user's own words.
 
+The same whole-turn check runs before allocating preference batches, portrait
+samples and awareness windows. Historical turns with a bound question or a
+reply target remain eligible. A greeting alone cannot establish personal
+evidence for a grounded portrait. Stored events are unchanged.
+
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A
 verdict-only rejection therefore changes the evaluation digest when the

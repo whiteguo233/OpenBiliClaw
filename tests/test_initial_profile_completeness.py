@@ -259,6 +259,48 @@ async def test_free_profile_with_no_usable_source_keeps_evidence_without_a_reque
     assert [h.hypothesis for h in profile.active_insights] == [f"猜测 {i}" for i in range(3, 9)]
 
 
+async def test_free_profile_does_not_learn_from_small_talk_or_identity_questions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    service = GroundedFreeService("Qwen/Qwen3-8B", kinds=[])
+    events = [
+        {
+            "event_type": "dialogue",
+            "metadata": {"user_message": "您好！", "assistant_reply": "你喜欢骑车。"},
+        },
+        {
+            "event_type": "dialogue",
+            "metadata": json.dumps({"user_message": "你是谁？", "anchor_generation": 0}),
+        },
+    ]
+    profile = await ProfileBuilder(service).build(
+        history=events, preference={}, awareness_notes=[], active_insights=[]
+    )
+    assert not service.calls
+    assert not profile.core_traits
+    assert profile.life_stage == "暂无明确自述"
+
+    await ProfileBuilder(service).build(
+        history=[
+            *events,
+            {"event_type": "dialogue", "metadata": {"user_message": "谢谢，我喜欢散步。"}},
+            {
+                "event_type": "dialogue",
+                "metadata": {"user_message": "还不确定。", "anchor_ref": "question-1"},
+            },
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    assert len(service.calls) == 1
+    assert json.loads(service.calls[0]["user_input"])["user_statements"] == [
+        "谢谢，我喜欢散步。",
+        "还不确定。",
+    ]
+
+
 @pytest.mark.parametrize("confirmed", [False, True])
 async def test_free_profile_without_titles_still_reads_personal_evidence(
     monkeypatch: pytest.MonkeyPatch, confirmed: bool

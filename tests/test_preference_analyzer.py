@@ -1820,6 +1820,45 @@ async def test_analyze_events_passes_unfiltered_when_satisfaction_flag_off() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("filter_enabled", [False, True])
+async def test_plain_dialogue_questions_do_not_use_preference_chunks(filter_enabled: bool) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service, satisfaction_filter_enabled=filter_enabled)
+    controls = [
+        {
+            "type": "dialogue",
+            "title": "助手猜的题材",
+            "metadata": json.dumps({"user_message": msg, "assistant_reply": "你喜欢旅游。"}),
+        }
+        for msg in ("你是谁？", "你好", "谢谢。", "还不确定")
+    ]
+    original = {"disliked_topics": ["剧情泄露"]}
+    assert analyzer.planned_batch_count(controls, event_chunk_size=2) == 1
+    assert (
+        await analyzer.analyze_events(
+            events=controls, existing_preference=original, event_chunk_size=2
+        )
+        == original
+    )
+    assert not service.calls
+    mixed = [
+        *controls,
+        {"event_type": "dialogue", "metadata": {"user_message": "谢谢，我喜欢植物。"}},
+        {
+            "event_type": "dialogue",
+            "metadata": {"user_message": "还不确定。", "reply_to_turn_id": "reply-1"},
+        },
+    ]
+    assert analyzer.planned_batch_count(mixed, event_chunk_size=2) == 1
+    await analyzer.analyze_events(events=mixed, existing_preference=original, event_chunk_size=2)
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "助手猜的题材" not in prompt
+    assert "喜欢植物" in prompt and "还不确定" in prompt
+    assert isinstance(controls[0]["metadata"], str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_enabled", [False, True])
 async def test_preference_budget_ignores_bare_search_buttons_but_keeps_actual_queries(
     filter_enabled: bool,
 ) -> None:
