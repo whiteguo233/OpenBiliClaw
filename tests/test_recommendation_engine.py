@@ -538,6 +538,40 @@ async def test_select_diversified_batch_async_keeps_event_loop_responsive(
 
 
 @pytest.mark.asyncio
+async def test_supergroup_warming_preserves_topics_with_ambiguous_vectors(tmp_path: Path) -> None:
+    vectors = {
+        "园艺": [1.0, 0.0],
+        "观星": [1.0, 0.0],
+        "风筝": [0.99, 0.01],  # Could link both collided topics indirectly.
+        "小提琴": [0.0, 1.0],
+        "小提琴演奏": [0.01, 0.99],
+    }
+
+    class Embeddings:
+        async def embed(self, text: str) -> list[float]:
+            label, title = text.split(" | ")
+            assert title == f"学习{label}"
+            return vectors[label]
+
+    with closing(Database(tmp_path / "topics.db")) as db:
+        db.initialize()
+        for i, label in enumerate(vectors):
+            db.cache_content(
+                f"BVtopics{i}",
+                title=f"学习{label}",
+                topic_group=label,
+                relevance_score=0.9,
+                source="search",
+            )
+        engine = RecommendationEngine(llm=_DummyLLM(), database=db, embedding_service=Embeddings())
+        assert await engine.prewarm_supergroup_embeddings() == len(vectors)
+        remaining = {row["title"]: row["topic_group"] for row in db.get_cached_content()}
+        assert remaining == {
+            f"学习{label}": ("小提琴" if label == "小提琴演奏" else label) for label in vectors
+        }
+
+
+@pytest.mark.asyncio
 async def test_supergroup_canonical_map_async_matches_sync_output() -> None:
     embeddings = {
         "动漫": [1.0, 0.0],

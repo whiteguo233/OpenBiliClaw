@@ -1523,9 +1523,16 @@ class RecommendationEngine:
         prefix_len: int,
     ) -> dict[str, str]:
         """Build a deterministic union-find map from topic embeddings."""
-        from openbiliclaw.llm.embedding import cosine_similarity
+        from openbiliclaw.llm.embedding import PreparedEmbedding
 
-        labels = list(embeddings.keys())
+        # Different labels can collapse to the exact same coordinates. Do
+        # not let either label join a component, even via a third neighbor:
+        # these merges are written back to the pool and affect future votes.
+        vectors = {label: PreparedEmbedding(vec) for label, vec in embeddings.items()}
+        counts = Counter(vec.coordinates for vec in vectors.values() if vec.usable)
+        labels = [
+            label for label, vec in vectors.items() if vec.usable and counts[vec.coordinates] == 1
+        ]
         parent: dict[str, str] = {label: label for label in labels}
 
         def find(x: str) -> str:
@@ -1544,7 +1551,7 @@ class RecommendationEngine:
 
         for index, first in enumerate(labels):
             for second in labels[index + 1 :]:
-                similarity = cosine_similarity(embeddings[first], embeddings[second])
+                similarity = vectors[first].similarity(vectors[second])
                 shared_prefix = (
                     first[:prefix_len] == second[:prefix_len] and len(first) >= prefix_len
                 )

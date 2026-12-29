@@ -169,9 +169,9 @@ HTTPS URL。
 | 惊喜推送不打断输入（v0.3.157+） | ✅ | 桌面 Web：用户在惊喜卡聊天框互动中（composer 展开 / 输入框有焦点 / 有未发送草稿）时，`delight.candidate` 后台推送只静默入队并更新计数、不切当前卡（此前会 `setActiveDelight` 收起输入框，随后的发送还会把反馈串到换上来的新卡上）；`delight.refreshed` 队列刷新同样只同步数据，当前卡即使已被后端消费也保留引用，发送始终落在用户正对着的卡上；空闲时保持自动切到最新候选的原行为。无惊喜候选时 `renderDelightCover(null)` 只清空旧封面和背景后返回，不读取空候选或打断首页 hydration；有效但无封面的候选仍显示来源平台徽章。移动 Web：输入框聚焦时跳过推送触发的 DOM 重建（textarea 失焦 = 手机键盘收起），草稿本就实时存 state |
 | issue #79 桌面惊喜文字卡收尾 | ✅ | 桌面 Web 惊喜卡保留 `body_text` 并显示最多 5 行正文预览，仅在实际溢出时提供可访问的展开/收起；无封面或封面加载失败时，左侧媒体区以正文和来源徽章渲染毛玻璃文字卡。候选切换与空队列重置折叠态，不改变标题兜底、互动指标、聊天输入保护和反馈语义。 |
 | issue #126 移动惊喜卡整卡点击 | ✅ | 移动 Web 惊喜卡支持整卡点击打开内容，与下方信息流普通卡片一致；位移 <10px（`DELIGHT_DRAG_DEAD_ZONE`）视为点击，≥50px（`DELIGHT_SWIPE_THRESHOLD`）仍是左右切卡，中间区间不触发任何动作以防误触。反馈按钮 / 输入框在 `pointerdown` 阶段 stopPropagation，不会被整卡点击吸收；已反馈（`show_actions=false`）、聊天输入展开或无可用 URL 时不接管点击。桌面 Web 的普通卡片本就只有动作按钮、惊喜卡另有封面点击区，自身已一致，不在本次改动范围；插件无惊喜卡片，CLI 无此交互 |
-| v0.3.0 在线 supergroup 合并 | ✅ | `_merge_topic_supergroups` serve 时基于 embedding 把 `动漫杂谈/补番/解说` 等近义 topic 合并为同一聚类，让多样化器把它们当作一个桶 |
-| v0.3.0 reshuffle 性能优化 | ✅ | 三段并发：embedding `asyncio.gather` 并行（替代顺序 await）+ embedding cache key 改为 label-only（命中率 ~0% → ~100%）+ `batch_insert_recommendations` 单 transaction 插入 10 条（10 次 fsync → 1 次）。换一批 2.6s → 0.6s |
-| v0.3.0 supergroup embedding 预热 | ✅ | `prewarm_supergroup_embeddings` 在每次 refresh tick 后台并行预热所有池中 topic_group 的 embedding，让 reshuffle 跑全 cache hit |
+| 主题近义归组 | ✅ | 后台使用主题名和样本标题计算近义组。若不同主题返回完全相同的向量，两者都保留原名，避免经其他主题间接合并。首页和换批只查已生成的映射。 |
+| 换批的向量复用 | ✅ | 候选多样性只读取已有的内容向量，快照内批量写推荐。主题归组不在换批时发远程请求，缺少映射时沿用原主题。 |
+| 主题向量预热 | ✅ | 常驻刷新默认取池中最多 60 组，每组最多 5 条样本标题。每个可用向量的模长只算一次，同一次预热的两两比较复用。 |
 | 来源与兴趣匹配的取舍 | ✅ | 默认 `PoolCurator` 将来源重复扣分与探索加分合计限制在相当于 0.05 的相关性差距内，首页、换批和追加共用。[回放依据](../testing/2026-12-28-recommendation-quality.md#来源权重) |
 | 排序反馈窗口 | ✅ | `PoolCurator.build_context()` 和首页、换批使用的快照均取最近 30 条有效偏好。每条内容只学习最新明确选择，与封面画像一致。评论、关闭和系统隐藏不占名额。详见[存储查询](storage.md#推荐评分信号)。 |
 | 稀疏主题与系列名 | ✅ | 按全部近期记录计算主题和来源占比，缺失字段不触发匹配。主题和系列名忽略大小写和多余空白，保留标点及编号。 |
@@ -242,6 +242,8 @@ HTTPS URL。
 cover bonus 仍由前者单独控制。
 
 ## 公开 API
+
+`RecommendationEngine.prewarm_supergroup_embeddings()` 保持计数接口。各标签单独生成含样本的输入。归组排除无效向量和不同标签间完全重合的坐标，其他标签沿用原相似度、前缀规则和规范名称选择。只把有效映射用于内存和数据库归组。未追溯拆分以前的合并记录。
 
 `serve()` 与换批在选满至少 5 张且整批缺少可识别的观看风格时，会尝试从现有候选中换入一张易读内容。
 按 `scoring_key` 区分跨平台条目，原始相关度和当前排序分与被换卡片的差距均不得超过 0.10。
