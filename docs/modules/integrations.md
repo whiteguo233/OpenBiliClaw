@@ -49,6 +49,7 @@ OpenClaw bootstrap 与 API/CLI production composition 使用同一组近期供�
 | Agent Bridge adapter operations | ✅ | 已提供 `sync_account / get_profile / recommend / reshuffle / append_recommendations / submit_feedback / get_delight / respond_delight / get_runtime_status / get_activity_feed / get_platform_availability / chat / get_chat_history / profile edit / probe feedback / saved-list operations`；chat 仍显式固定为 `legacy_direct`，但新增 durable `turn_id`，不提交 API runtime 的 queue、也不持有 worker guard permit。失败转为携带安全 LLM 分类文案的 `AdapterOperationError`，不暴露原始上游细节。 |
 | 惊喜反馈重试 | ✅ | 同一请求跨平台复用会被拒绝。库存更新按持久事件的实际目标执行，过期重试不发送消费通知。 |
 | 惊喜反馈按原站编号定位 | ✅ | 明确指定平台时允许原生编号内含冒号，例如 GitHub 的 `repository:123`。显式 `web` 与通过网页提交的反馈分别处理。 |
+| 浏览和移除惊喜卡 | ✅ | 按平台和完整编号定位目标，浏览推进下次弹窗的候选，永久移除还写入已看账本。重复提交已完成的操作时跳过更新。 |
 | 推荐消费后的 durable inventory 同步 | ✅ | API 与 OpenClaw composition 都给真实 `RecommendationEngine` 注入 post-commit callback；独立 serve DB worker 把 recommendation + shown 在同一短事务提交成功后，callback 直接携带 `pool_counts_after` 更新共享 gate，不再同步重读共享连接。写失败不触发 callback，callback 失败也不改写 durable 提交结果；API 另在响应关键路径外读取精确 canonical snapshot 收敛广播。 |
 | Agent capability manifest | ✅ | `get_capabilities` / `capabilities` 返回 `agent-bridge/v2`、宿主兼容名和完整 skill 名称；`skill.py` 是唯一注册表，防止核心功能只进 HTTP/UI 而漏进 Agent |
 | Agent skill descriptors | ✅ | 已提供协议中立的 26 个 descriptor 与 async handler；OpenClaw 前缀保留为兼容命名 |
@@ -146,6 +147,7 @@ skills = build_openclaw_skills(adapter)
 - `get_delight()` / `respond_delight(request)`：支持 `view/like/dislike/dismiss/chat`；like/dislike/dismiss 要求稳定 `request_id`
 - `respond_delight(request)` 的点赞和点踩按原事件中的平台与编号更新唯一内容。消费通知使用库存中的 BVID。客户端收到重复回执时，内容可能已有更晚的反馈。
 - 只传 `content_id` 时，建议同时传 `source_platform`。可传完整内容键或原站编号。点赞、点踩事件的 `delight_target_platform` 记录调用方声明的平台，未指定时为空。旧事件保持原有解析方式。
+- `respond_delight(request)` 的 `view` 将卡设为已读并释放新候选名额，`dismiss` 还阻止同一内容返回普通推荐。成功响应沿用原格式。对同号内容，请明确传来源平台或库存键。
 - `get_runtime_status()`
 - `get_activity_feed()` / `get_platform_availability()`：复用当前 API 的活动流和平台库存快照
 - `chat(request)` / `get_chat_history()`：成功返回 `ChatResponse`，并通过显式 `legacy_direct` 保持原有

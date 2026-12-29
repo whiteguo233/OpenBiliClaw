@@ -14066,7 +14066,8 @@ class Database:
         if platform and not _normalize_content_history_source_platform(platform):
             return None
         fields = """
-            SELECT item_key, bvid, source_platform, feedback_type, feedback_at, delight_notified
+            SELECT item_key, bvid, source_platform, feedback_type, feedback_at,
+                   delight_notified, delight_seen
             FROM content_cache
         """
         if bvid:
@@ -23898,6 +23899,27 @@ class Database:
             if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
         ]
         return rows[: max(1, int(limit))]
+
+    def resolve_pending_delight_bvid(
+        self, *, bvid: str, content_id: str, source_platform: str, permanent: bool = False
+    ) -> str | None:
+        """Return the storage key if a surprise still needs a view or a permanent dismissal."""
+        self._ensure_fresh_read()
+        target = self._delight_target_on(
+            self.conn,
+            bvid=bvid.strip(),
+            content_id=content_id.strip(),
+            platform=normalize_source_platform(source_platform),
+        )
+        if target is None:
+            return None
+        # A prior view alone must not prevent a later dismissal. Repair
+        # a half-finished dismissal until both writes are visible.
+        if target["delight_seen"] and (
+            not permanent or self.find_seen_item_keys([target["item_key"]])
+        ):
+            return None
+        return str(target["bvid"] or "") or None
 
     def mark_delight_notified(self, bvid: str) -> None:
         """Mark one content item as delight-notified."""

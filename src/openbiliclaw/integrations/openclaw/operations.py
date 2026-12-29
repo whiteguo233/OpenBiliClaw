@@ -1032,19 +1032,32 @@ class OpenClawAdapter:
     ) -> DelightFeedbackResponse:
         """Record a view, reaction or contextual chat on a delight card."""
         identifier = request.bvid or request.content_id
-        if request.response == "view":
-            marker = getattr(self.services.database, "mark_delight_notified", None)
-            if callable(marker):
-                marker(identifier)
-            return DelightFeedbackResponse(ok=True, action="viewed", bvid=request.bvid)
-
-        if request.response == "dismiss":
-            marker = getattr(self.services.runtime_controller, "mark_delight_seen", None)
-            if not callable(marker):
-                marker = getattr(self.services.database, "mark_delight_seen", None)
-            if callable(marker):
-                marker(identifier)
-            return DelightFeedbackResponse(ok=True, action="dismissed", bvid=request.bvid)
+        if request.response in ("view", "dismiss"):
+            dismiss = request.response == "dismiss"
+            resolve = getattr(self.services.database, "resolve_pending_delight_bvid", None)
+            target = (
+                resolve(
+                    bvid=request.bvid,
+                    content_id=request.content_id,
+                    source_platform=request.source_platform,
+                    permanent=dismiss,
+                )
+                if callable(resolve)
+                else identifier
+            )
+            if dismiss:
+                marker = getattr(self.services.runtime_controller, "mark_delight_seen", None)
+                if not callable(marker):
+                    marker = getattr(self.services.database, "mark_delight_seen", None)
+            else:
+                marker = getattr(self.services.database, "mark_delight_viewed", None)
+                if not callable(marker):
+                    marker = getattr(self.services.database, "mark_delight_notified", None)
+            if target and callable(marker):
+                marker(target)
+            return DelightFeedbackResponse(
+                ok=True, action="dismissed" if dismiss else "viewed", bvid=request.bvid
+            )
 
         if request.response == "chat":
             message = (

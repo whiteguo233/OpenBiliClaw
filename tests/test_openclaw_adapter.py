@@ -2668,6 +2668,90 @@ async def test_surprise_votes_resolve_the_full_native_id(
         assert sent == [target]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False], ids=["native-id", "storage-key"])
+async def test_surprise_view_advances_queue_without_hiding_same_number_elsewhere(
+    tmp_path: Path, native: bool
+) -> None:
+    with closing(Database(tmp_path / "view.db")) as db:
+        db.initialize()
+        key = "zhihu:123"
+        for bvid, platform, score in [(key, "zhihu", 0.97), ("123", "bilibili", 0.82)]:
+            db.cache_content(
+                bvid,
+                title="测试",
+                source_platform=platform,
+                content_id="123",
+                relevance_score=score,
+                style_key="deep_focus",
+                topic_group=bvid,
+            )
+            db.update_pool_copy(bvid, expression="推荐文案", topic_label=bvid)
+            db.update_delight_score(
+                bvid, delight_score=score, delight_reason="推荐文案", delight_hook=bvid
+            )
+        db.mark_delight_notified(key)
+
+        def visible() -> list[str]:
+            return [row["bvid"] for row in db.get_ranked_delight_candidates(include_delivered=True)]
+
+        adapter = OpenClawAdapter(services=SimpleNamespace(database=db))
+        assert visible() == [key]
+        request = DelightFeedbackRequest(
+            bvid="" if native else key, content_id="123", source_platform="zhihu", response="view"
+        )
+        assert (await adapter.respond_delight(request)).action == "viewed"
+        assert visible() == ["123"]
+        assert db.get_seen_content_keys() == set()
+        assert dict(db.conn.execute("SELECT bvid, pool_status FROM content_cache")) == {
+            key: "shown",
+            "123": "fresh",
+        }
+        changes = db.conn.total_changes
+        await adapter.respond_delight(request)
+        assert db.conn.total_changes == changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["view", "none", "ledger-only"])
+async def test_surprise_dismiss_commits_the_selected_platform_once(
+    tmp_path: Path, first: str
+) -> None:
+    with closing(Database(tmp_path / "dismiss.db")) as db:
+        db.initialize()
+        target = "github:repository:23"
+        native = "repository:23"
+        db.cache_content(target, source_platform="github", content_id=native, title="目标")
+        db.cache_content(native, source_platform="bilibili", content_id=native, title="同号")
+        removed: list[str] = []
+
+        def consume(key: str) -> None:
+            removed.append(key)
+            db.mark_delight_seen(key)
+
+        adapter = OpenClawAdapter(
+            services=SimpleNamespace(
+                database=db, runtime_controller=SimpleNamespace(mark_delight_seen=consume)
+            )
+        )
+        if first == "view":
+            db.mark_delight_viewed(target)
+        elif first == "ledger-only":
+            db.mark_items_seen("github", [native])
+        request = DelightFeedbackRequest(
+            source_platform="github", content_id=native, response="dismiss", request_id="remove"
+        )
+        for _ in range(2):
+            assert (await adapter.respond_delight(request)).action == "dismissed"
+        assert removed == [target]
+        assert db.get_seen_content_keys() == {target}
+        assert dict(db.conn.execute("SELECT bvid, delight_seen FROM content_cache")) == {
+            target: 1,
+            native: 0,
+        }
+        assert db.get_feedback_signals() == []
+
+
 def test_surprise_platform_cannot_include_part_of_the_native_id(tmp_path: Path) -> None:
     with closing(Database(tmp_path / "scope.db")) as db:
         db.initialize()
