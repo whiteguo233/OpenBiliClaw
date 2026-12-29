@@ -16887,6 +16887,7 @@ class Database:
         *,
         keyword_kind: str = "regular",
         metadata_by_keyword: Mapping[str, Mapping[str, object]] | None = None,
+        inserted_words: set[str] | None = None,
     ) -> int:
         """Batch-insert ``pending`` keywords, ignoring in-flight duplicates.
 
@@ -16898,7 +16899,8 @@ class Database:
         **not** conflict, so the same word can be regenerated. Blank /
         duplicate words within ``keywords`` are de-duplicated up front.
 
-        Returns the number of rows actually inserted.
+        Returns the number of rows actually inserted. When supplied,
+        ``inserted_words`` receives only committed words for attribution.
         """
         platform_key = platform.strip()
         digest = profile_kw_digest.strip()
@@ -16940,9 +16942,7 @@ class Database:
             )
         if not rows:
             return 0
-        before = self.conn.total_changes
-        self._execute_many_write(
-            """
+        sql = """
             INSERT OR IGNORE INTO discovery_keywords
                 (
                     platform, keyword, keyword_kind, profile_kw_digest,
@@ -16952,10 +16952,18 @@ class Database:
                     grounding_source, status
                 )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-            """,
-            rows,
-        )
-        return self.conn.total_changes - before
+            """
+        if inserted_words is None:
+            return self._execute_many_write(sql, rows).rowcount
+        # executemany reports only a total. An ignored row can appear anywhere
+        # in the batch, including before an accepted word on a different axis.
+        accepted: set[str] = set()
+        with self.write_tx() as conn:
+            for row in rows:
+                if conn.execute(sql, row).rowcount == 1:
+                    accepted.add(str(row[1]))
+        inserted_words.update(accepted)
+        return len(accepted)
 
     def record_source_producer_run(self, platform: str, discovered: int) -> None:
         """Stamp one producer round on the shared cadence ledger.
@@ -18235,6 +18243,21 @@ class Database:
                 affected_interests.add(axis.interest_label)
             for interest_label in sorted(affected_interests):
                 self._enforce_inspiration_axis_active_cap(interest_label, conn=conn)
+
+    def record_inspiration_axis_usage(self, axis_ids: Sequence[str], *, now: datetime) -> None:
+        """Count each productive axis once per pass without renewing its evidence."""
+        distinct = _unique_clean_strings(axis_ids)
+        if not distinct:
+            return
+        used_at = _axis_now_utc(now).isoformat()
+        self._execute_many_write(
+            """
+            UPDATE discovery_inspiration_axis
+            SET use_count = use_count + 1, last_used_at = ?
+            WHERE axis_id = ?
+            """,
+            [(used_at, axis_id) for axis_id in distinct],
+        )
 
     def backfill_inspiration_axis_yield(
         self,

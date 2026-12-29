@@ -175,6 +175,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | 灵感词池 | 已实现 | 常规、探索和混合请求按各平台的目标词池提供历史词，沿用同一选择核对新词、标记来源并入队。 |
 | 灵感词补位 | 已实现 | 等模型和方向向量处理完，读取同池近期、待用和已领取的词。先去重后分配，预览与写入只记录可用结果。 |
 | 合并后的方向反馈 | 已实现 | 既有编号直接沿用。近似合并后，搜索词指向同兴趣下保留的方向，同批多份示例和依据合并写入。 |
+| 搜索方向冷却 | 已实现 | 入队成功才计入生产兴趣和方向使用。跨平台共享的方向每轮计一次。仅供模型参考的方向保留原时效。 |
 | 免费模型组件安装/升级 | 已实现，SDK组件已发布 | Core固定信任根、验签后自检、版本目录原子激活，Git/Docker/桌面共用；失败保留原组件。 |
 | 抖音 partial 失败与共享冷却 | ✅ | 有有效视频也保留 failed / timeout，不能清掉退避。`produce_if_due()` 在关键词领取前读取同一 `dy_tasks` 冷却，进程重启和 `min_interval_minutes=0` 都不会消耗新关键词后才发现暂停。 |
 | 抖音正式入口热词轮换 | ✅ | `build_douyin_discovery_producer()` 每轮仍安全重建 direct/plugin client，但新 client 会读取既有 hot 任务选择记录，6 小时轮换不再仅依赖单个 transport 对象。 |
@@ -348,6 +349,8 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 `KeywordPlanner.run_once()` 和预览在装配灵感词之前重读完整去重窗口及当前活跃词，额外内容仅在本机比对。替代词沿用自己的方向、兴趣、来源与平台信息，入队前再检查一次库存。
 
 `InspirationKeywordPipeline` 持久化方向时先核对同兴趣的有效编号，再对新方向比较向量。合并后统一解析模型写的方向名、编号和本地示例引用，`angle_id` 与 `angle_label` 都指向保留的方向。向量出错时保留原有精确匹配回退。
+
+`InspirationKeywordPipeline` 正式生成时，`platform_keywords`、`metadata_by_platform` 和 `realized_secondary_interests` 按实际入队结果汇总。数据库忽略的重复行不会触发冷却。预览仍按展示的词记录独立兴趣统计。显式持久化预览提案也不增加方向使用次数。
 
 `InspirationKeywordPipeline.plan_inspiration_axis_keywords()` 在数量、兴趣和去重筛选后只改写提示副本。已有方向的 `evidence_refs` 和有标题的本轮素材可共用请求内的链接编号。B 站 BV、抖音视频与 X 状态页必须匹配完整的标准链接。X 保留账号名，分集参数、项目路径、无标题素材或自带标识的记录保留原链接。
 

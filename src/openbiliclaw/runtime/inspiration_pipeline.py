@@ -509,9 +509,8 @@ class InspirationKeywordPipeline:
         return ""
 
     @classmethod
-    def _axes_for_upsert(cls, axes: Sequence[AxisRow], *, bump_usage: bool) -> list[AxisRow]:
+    def _axes_for_upsert(cls, axes: Sequence[AxisRow], *, now: str) -> list[AxisRow]:
         """Write each identity once and union evidence from all folds in this pass."""
-        now = datetime.now(UTC).isoformat()
         by_id: dict[str, AxisRow] = {}
         for axis in axes:
             if not axis.axis_id:
@@ -524,22 +523,17 @@ class InspirationKeywordPipeline:
             by_id[axis.axis_id] = replace(
                 axis,
                 created_at=axis.created_at or now,
-                last_used_at=now if bump_usage else axis.last_used_at,
                 last_refreshed_at=now,
             )
         return list(by_id.values())
 
-    def _upsert_inspiration_axes(
-        self,
-        axes: Sequence[AxisRow],
-        *,
-        bump_usage: bool,
-    ) -> None:
+    def _upsert_inspiration_axes(self, axes: Sequence[AxisRow]) -> None:
         upserter = getattr(self._db, "upsert_inspiration_axes", None)
         if not callable(upserter) or not axes:
             return
         try:
-            upserter(self._axes_for_upsert(axes, bump_usage=bump_usage), bump_usage=bump_usage)
+            proposals = self._axes_for_upsert(axes, now=self._clock().isoformat())
+            upserter(proposals, bump_usage=False)
         except Exception:
             logger.debug("keyword inspiration axis upsert failed", exc_info=True)
 
@@ -993,9 +987,8 @@ class InspirationKeywordPipeline:
                     )
             report["coverage_shortfall"] = shortfalls
         if persist_axes:
-            self._upsert_inspiration_axes(
-                [*axes_to_upsert, *existing_axes], bump_usage=bump_axis_usage
-            )
+            # Reading a direction is neither a use nor fresh evidence for its TTL.
+            self._upsert_inspiration_axes(axes_to_upsert)
 
         keywords_by_platform: dict[str, list[str]] = {platform: [] for platform in platforms}
         metadata_by_platform: dict[str, dict[str, dict[str, object]]] = {
@@ -1053,10 +1046,40 @@ class InspirationKeywordPipeline:
             metadata["query_kind"] = pools[platform]
             metadata_by_platform[platform][item.keyword] = metadata
 
+        ledger: dict[str, int] = {}
+        if persist_keywords:
+            for platform, words in keywords_by_platform.items():
+                accepted: set[str] = set()
+                metadata_for_words = metadata_by_platform[platform]
+                inserted = self._host._insert(
+                    platform,
+                    words,
+                    digest,
+                    keyword_kind=pools[platform],
+                    metadata_by_keyword=metadata_for_words,
+                    inserted_words=accepted,
+                )
+                if inserted > 0:
+                    ledger[platform] = inserted
+                keywords_by_platform[platform] = [word for word in words if word in accepted]
+                metadata_by_platform[platform] = {
+                    word: metadata_for_words[word] for word in keywords_by_platform[platform]
+                }
+
+        # Preview tracks the displayed terms. Production credits only rows
+        # accepted by the queue, including when a concurrent insert won a race.
+        realized_metadata = [
+            item for by_keyword in metadata_by_platform.values() for item in by_keyword.values()
+        ]
+        if persist_axes and bump_axis_usage and persist_keywords and realized_metadata:
+            used = [str(item["angle_id"]) for item in realized_metadata if item.get("angle_id")]
+            try:
+                self._db.record_inspiration_axis_usage(used, now=self._clock())
+            except Exception:
+                logger.debug("keyword inspiration axis usage write failed", exc_info=True)
         realized_interest_keys = {
             self._match_text(metadata.get("source_interest"))
-            for platform_metadata in metadata_by_platform.values()
-            for metadata in platform_metadata.values()
+            for metadata in realized_metadata
             if self._match_text(metadata.get("source_interest"))
         }
         realized_interests = [
@@ -1084,25 +1107,9 @@ class InspirationKeywordPipeline:
             ]
             for platform in platforms
         }
-        # F3 (Codex R1 S2): expose the per-keyword metadata (incl. core_concept /
-        # decoration) on the report explicitly. ``metadata_by_platform`` is
-        # otherwise built only for the insert call, and preview returns BEFORE
-        # inserting — so without this the preview path would never surface it.
+        # Include the original concepts and decorations in dry runs as well.
         report["metadata_by_platform"] = metadata_by_platform
 
-        ledger: dict[str, int] = {}
-        if not persist_keywords:
-            return ledger, report
-        for platform, words in keywords_by_platform.items():
-            inserted = self._host._insert(
-                platform,
-                words,
-                digest,
-                keyword_kind=pools[platform],
-                metadata_by_keyword=metadata_by_platform[platform],
-            )
-            if inserted > 0:
-                ledger[platform] = inserted
         return ledger, report
 
     @classmethod

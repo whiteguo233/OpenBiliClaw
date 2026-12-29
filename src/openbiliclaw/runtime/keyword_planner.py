@@ -2091,6 +2091,7 @@ class KeywordPlanner:
         keyword_kind: str = "regular",
         limit: int | None = None,
         metadata_by_keyword: dict[str, dict[str, object]] | None = None,
+        inserted_words: set[str] | None = None,
     ) -> int:
         if not words:
             return 0
@@ -2112,12 +2113,17 @@ class KeywordPlanner:
                     digest,
                     keyword_kind=keyword_kind,
                     metadata_by_keyword=metadata_by_keyword,
+                    **({"inserted_words": inserted_words} if inserted_words is not None else {}),
                 )
             )
         except TypeError:
             if keyword_kind != "regular":
                 return 0
-            return int(self._db.insert_pending_keywords(platform, filtered, digest))
+            count = int(self._db.insert_pending_keywords(platform, filtered, digest))
+            # A count-only adapter cannot identify the winners of a partial write.
+            if inserted_words is not None and count == len(filtered):
+                inserted_words.update(filtered)
+            return count
         except Exception:
             logger.exception("insert_pending_keywords failed for %s", platform)
             return 0

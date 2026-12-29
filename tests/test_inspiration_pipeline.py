@@ -88,7 +88,10 @@ class _FakeHost:
         *,
         keyword_kind: str = "regular",
         metadata_by_keyword: dict[str, dict[str, object]] | None = None,
+        inserted_words: set[str] | None = None,
     ) -> int:
+        if inserted_words is not None:
+            inserted_words.update(words)
         self.inserted.append((platform, list(words)))
         if words:
             self.insert_kinds.append((platform, keyword_kind))

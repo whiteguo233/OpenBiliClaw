@@ -12,7 +12,7 @@ import asyncio
 import dataclasses
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -1572,6 +1572,115 @@ async def test_inspiration_exhausted_pool_does_not_inherit_other_pool_coverage(
     assert regular["deterministic_fill"] == 1
 
 
+async def test_inspiration_counts_only_the_words_accepted_by_the_queue(db: Database) -> None:
+    profile = _profile(("城市摄影", 0.95), ("胶片冲洗", 0.94))
+    # Simulate the same per-row outcome as INSERT OR IGNORE losing a race.
+    db.conn.executescript(
+        """
+        CREATE TRIGGER skip_one BEFORE INSERT ON discovery_keywords
+        WHEN NEW.keyword LIKE '城市摄影%'
+        BEGIN SELECT RAISE(IGNORE); END;
+        """
+    )
+    topics = {"城市摄影": "夜景", "胶片冲洗": "显影"}
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {"interest": name, "axis_label": label, "axis_kind": "method"}
+                for name, label in topics.items()
+            ],
+            "keywords": [
+                {
+                    "interest": name,
+                    "axis_id_or_label": label,
+                    "platform": _BILI,
+                    "core_concept": f"{name} {label}时间",
+                }
+                for name, label in topics.items()
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_interest_sample_size=2,
+            inspiration_max_keywords_per_platform=2,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == ["胶片冲洗 显影时间"]
+    axes = db.list_inspiration_axes(list(topics), limit=4, now=datetime.now(UTC))
+    assert {axis.interest_label: axis.use_count for axis in axes} == {"城市摄影": 0, "胶片冲洗": 1}
+    selected = db.get_keyword_interest_coverage_snapshot(selection_scope="production")
+    assert selected.get("城市摄影", {}).get("interest_selection_count", 0) == 0
+    assert selected["胶片冲洗"]["interest_selection_count"] == 1
+
+
+async def test_inspiration_reference_is_not_usage_or_a_refresh(db: Database) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    now = datetime.now(UTC)
+    old = (now - timedelta(days=1)).isoformat()
+    saved = [
+        AxisRow(
+            "城市摄影",
+            label,
+            "method",
+            "external_search",
+            time_sensitive=True,
+            freshness_ttl_days=2,
+            last_refreshed_at=old,
+        )
+        for label in ("街头纪实", "霓虹街拍")
+    ]
+    db.upsert_inspiration_axes(saved, bump_usage=False)
+    llm = _FakeLLM(
+        payload={
+            "axes": [{"interest": "城市摄影", "axis_label": "街道俯拍", "axis_kind": "method"}],
+            "keywords": [
+                {
+                    "interest": "城市摄影",
+                    "axis_id_or_label": saved[0].axis_id,
+                    "platform": _BILI,
+                    "core_concept": "城市摄影 早市抓拍",
+                }
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_max_keywords_per_platform=1,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    assert await planner.run_once() == {_BILI: 1}
+
+    rows = {row.axis_label: row for row in db.list_inspiration_axes(["城市摄影"], limit=6, now=now)}
+    assert rows["街头纪实"].use_count == 1
+    assert rows["街头纪实"].last_used_at is not None
+    for name in ("霓虹街拍", "街道俯拍"):
+        assert rows[name].use_count == 0
+        assert rows[name].last_used_at is None
+    assert rows["霓虹街拍"].last_refreshed_at == rows["街头纪实"].last_refreshed_at == old
+    assert rows["街道俯拍"].last_refreshed_at != old
+    assert not planner._inspiration_pipeline._axis_saturation_penalties(["城市摄影"])
+    later = db.list_inspiration_axes(["城市摄影"], limit=6, now=now + timedelta(hours=36))
+    assert [row.axis_label for row in later] == ["街道俯拍"]
+
+
 @pytest.mark.parametrize("reference", ["label", "id", "fill"])
 async def test_inspiration_admission_credits_the_surviving_axis_after_a_merge(
     db: Database, reference: str
@@ -1870,6 +1979,9 @@ async def test_shared_inspiration_stage_uses_single_axis_keyword_llm_call(
     assert dict(kinds) == {_BILI: "regular", _REDDIT: "explore"}
     assert ledger == {_BILI: 1, _REDDIT: 1}
     assert explore_inserted == 1
+    [shared] = db.list_inspiration_axes(["独立游戏叙事"], limit=3, now=datetime.now(UTC))
+    assert shared.use_count == 1
+    assert shared.last_used_at is not None
 
 
 async def test_inspiration_llm_failure_uses_deterministic_candidates_without_retry(

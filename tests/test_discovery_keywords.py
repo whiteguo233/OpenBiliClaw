@@ -71,6 +71,50 @@ class TestKeywordStoreBasics:
         assert inserted == 2
         assert db.count_pending_keywords(_BILI, _DIGEST_A) == 2
 
+    def test_reported_words_only_include_committed_insertions(self, db: Database) -> None:
+        db.insert_pending_keywords(_BILI, ["held"], _DIGEST_A)
+        accepted: set[str] = set()
+        assert (
+            db.insert_pending_keywords(
+                _BILI, ["held", "  second ", "", "second"], _DIGEST_A, inserted_words=accepted
+            )
+            == 1
+        )
+        assert accepted == {"second"}
+
+        db.conn.executescript(
+            """
+            CREATE TRIGGER abort_batch BEFORE INSERT ON discovery_keywords
+            WHEN NEW.keyword = 'stop'
+            BEGIN SELECT RAISE(ABORT, 'cannot insert'); END;
+            """
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="cannot insert"):
+            db.insert_pending_keywords(
+                _BILI, ["rolled back", "stop"], _DIGEST_A, inserted_words=accepted
+            )
+        assert accepted == {"second"}
+        assert db.count_pending_keywords(_BILI, _DIGEST_A) == 2
+
+    def test_concurrent_inserts_cannot_both_credit_the_same_word(self, db: Database) -> None:
+        start = threading.Barrier(2)
+
+        def enqueue(own_word: str) -> set[str]:
+            accepted: set[str] = set()
+            start.wait(timeout=15)
+            count = db.insert_pending_keywords(
+                _BILI, ["shared", own_word], _DIGEST_A, inserted_words=accepted
+            )
+            assert len(accepted) == count
+            return accepted
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(enqueue, ("first", "second"))
+
+        assert "first" in first and "second" in second
+        assert first.isdisjoint(second)
+        assert first | second == {"first", "second", "shared"}
+
     def test_count_pending_is_digest_scoped(self, db: Database) -> None:
         db.insert_pending_keywords(_BILI, ["a", "b"], _DIGEST_A)
         db.insert_pending_keywords(_BILI, ["c"], _DIGEST_B)
