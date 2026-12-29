@@ -966,6 +966,7 @@ PyInstaller + Ollama/Tailnet/可选模型资源
 
 ```text
 profile-based seeds → check archive setting and dislikes → balance domains → clear blocked parents → skip empty selections
+platform → resolve regular or exploration pool → recent terms for prompt → same pool for local filtering, attribution and enqueue
 query inspiration → configured provider chain
                   ├ optional Parallel Search MCP ← title / URL / excerpts  ← https://search.parallel.ai/mcp
                   ├ optional Keenable Search API ← title / URL / snippets  ← https://api.keenable.ai/v1/search/public

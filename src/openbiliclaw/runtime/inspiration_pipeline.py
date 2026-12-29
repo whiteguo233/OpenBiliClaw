@@ -871,8 +871,14 @@ class InspirationKeywordPipeline:
         ]
 
         allocation = self._inspiration_allocation_targets(selected_interests, platforms)
+        # A shared pass can feed different pools. The model should avoid
+        # the same history that local selection and insertion will check.
+        pools = dict.fromkeys(platforms, query_kind)
+        if keyword_kind_by_platform:
+            pools.update(keyword_kind_by_platform)
         recent_by_platform = {
-            platform: self._host._history(platform)[:30] for platform in platforms
+            platform: self._host._history(platform, keyword_kind=pools[platform])[:30]
+            for platform in platforms
         }
         platform_guides = self._inspiration_platform_guides(
             platforms,
@@ -1043,11 +1049,7 @@ class InspirationKeywordPipeline:
                 "grounding_source",
                 grounding_source_by_interest.get(source_interest, ""),
             )
-            metadata["query_kind"] = (
-                keyword_kind_by_platform.get(platform, query_kind)
-                if (keyword_kind_by_platform is not None)
-                else query_kind
-            )
+            metadata["query_kind"] = pools[platform]
             metadata_by_platform[platform][item.keyword] = metadata
 
         # Apply the same recent-query family guard used by persistence before
@@ -1055,15 +1057,10 @@ class InspirationKeywordPipeline:
         # therefore agree, and a suffix-only replay does not falsely cool down
         # an interest that produced no usable keyword this round.
         for platform, words in keywords_by_platform.items():
-            keyword_kind = (
-                keyword_kind_by_platform.get(platform, query_kind)
-                if keyword_kind_by_platform is not None
-                else query_kind
-            )
             novel_words = self._host._novel_keywords(
                 platform,
                 words,
-                keyword_kind=keyword_kind,
+                keyword_kind=pools[platform],
             )
             keywords_by_platform[platform] = novel_words
             metadata_by_platform[platform] = {
@@ -1113,16 +1110,11 @@ class InspirationKeywordPipeline:
         if not persist_keywords:
             return ledger, report
         for platform, words in keywords_by_platform.items():
-            keyword_kind = (
-                keyword_kind_by_platform.get(platform, query_kind)
-                if keyword_kind_by_platform is not None
-                else query_kind
-            )
             inserted = self._host._insert(
                 platform,
                 words,
                 digest,
-                keyword_kind=keyword_kind,
+                keyword_kind=pools[platform],
                 metadata_by_keyword=metadata_by_platform[platform],
             )
             if inserted > 0:

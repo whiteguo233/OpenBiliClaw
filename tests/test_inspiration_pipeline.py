@@ -70,7 +70,7 @@ class _FakeHost:
     inserted: list[tuple[str, list[str]]] = field(default_factory=list)
     insert_kinds: list[tuple[str, str]] = field(default_factory=list)
 
-    def _history(self, platform: str) -> list[str]:
+    def _history(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
         return []
 
     def _platform_context(self, platform: str) -> dict[str, object]:

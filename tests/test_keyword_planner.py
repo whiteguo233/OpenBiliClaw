@@ -1501,6 +1501,35 @@ async def test_inspiration_stage_uses_deterministic_grounding_probes_without_bra
     assert ledger == {_BILI: 2}
 
 
+@pytest.mark.parametrize("kind", ["regular", "explore"])
+async def test_inspiration_preview_only_shows_history_from_the_target_pool(
+    db: Database, kind: str
+) -> None:
+    profile = _profile(("城市摄影", 0.9))
+    digest = profile_kw_digest(profile)
+    history = {"regular": "城市夜景", "explore": "水下构图"}
+    for pool, term in history.items():
+        db.insert_pending_keywords(_BILI, [term], digest, keyword_kind=pool)
+        [seed] = db.claim_keywords(_BILI, 1, keyword_kind=pool)
+        db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(),
+        discovery=_discovery_cfg(inspiration_search_enabled=True),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    await planner.preview_inspiration_keywords([_BILI], profile=profile, query_kind=kind)
+
+    assert len(llm.calls) == 1
+    for pool, term in history.items():
+        assert (term in llm.calls[0]["user"]) == (pool == kind)
+    assert not _pending(db, _BILI, digest, keyword_kind=kind)
+
+
 async def test_regular_inspiration_stage_uses_single_axis_keyword_llm_call(
     db: Database,
 ) -> None:
@@ -1565,6 +1594,15 @@ async def test_shared_inspiration_stage_uses_single_axis_keyword_llm_call(
 ) -> None:
     profile = _profile(("独立游戏叙事", 0.93))
     digest = profile_kw_digest(profile)
+    for platform, kind, word in [
+        (_BILI, "regular", "版画"),
+        (_BILI, "explore", "木工"),
+        (_REDDIT, "regular", "sailing"),
+        (_REDDIT, "explore", "gardening"),
+    ]:
+        db.insert_pending_keywords(platform, [word], digest, keyword_kind=kind)
+        [seed] = db.claim_keywords(platform, 1, keyword_kind=kind)
+        db.mark_keyword_used(int(seed["id"]))
     llm = _SequentialLLM(
         payloads=[
             {
@@ -1625,10 +1663,17 @@ async def test_shared_inspiration_stage_uses_single_axis_keyword_llm_call(
     )
 
     assert [call["caller"] for call in llm.calls] == ["discovery.keyword_inspiration"]
+    user = llm.calls[0]["user"]
+    assert "版画" in user and "木工" not in user
+    assert "gardening" in user and "sailing" not in user
     assert _pending(db, _BILI, digest) == ["B站 环境叙事 案例"]
     assert _pending(db, _REDDIT, digest, keyword_kind="explore") == [
         "environmental storytelling game design"
     ]
+    kinds = db.conn.execute(
+        "SELECT platform, query_kind FROM discovery_keywords WHERE status = 'pending'"
+    )
+    assert dict(kinds) == {_BILI: "regular", _REDDIT: "explore"}
     assert ledger == {_BILI: 1, _REDDIT: 1}
     assert explore_inserted == 1
 
