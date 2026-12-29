@@ -1333,6 +1333,49 @@ async def test_admission_adapter_preserves_unseen_foreign_bv_ids(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_late_view_after_a_missing_answer_frees_a_retry_slot(tmp_path: Path) -> None:
+    db = Database(tmp_path / "missing-view.db")
+    db.initialize()
+
+    class NoAnswer:
+        async def evaluate_content_batch(
+            self, items: list[DiscoveredContent], profile: object, **kwargs: object
+        ) -> list[float]:
+            db.mark_items_seen("bilibili", ["BVwatched"])
+            for item in items:
+                item.relevance_reason = "evaluation_response_missing"
+            return [0.0] * len(items)
+
+    try:
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"bilibili:{key}",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    content_id=key,
+                    title=key,
+                )
+                for key in ("BVwatched", "BVunanswered")
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=NoAnswer(), pool_target_count=20
+        )
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=2, flush=True)
+        assert result["cached"] == 0
+        counts = db.count_discovery_candidates_by_status()
+        assert counts.get("pending_eval") == 1
+        assert counts.get("rejected_recently_viewed") == 1
+        assert not counts.get("rejected_low_score")
+        assert not pipeline.last_admitted_items
+        retry = db.claim_discovery_candidates_for_eval(limit=2)
+        assert [row["candidate_key"] for row in retry] == ["bilibili:BVunanswered"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_pipeline_marks_recently_viewed_candidates_without_caching(
     tmp_path: Path,
 ) -> None:

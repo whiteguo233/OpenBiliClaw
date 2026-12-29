@@ -1072,15 +1072,16 @@ class DiscoveryCandidatePipeline:
                     int(row["id"])
                 )
                 continue
-            if item.relevance_reason == "evaluation_response_missing":
-                unresolved_ids.append(int(row["id"]))
-                continue
             final_score = float(item.relevance_score or score or 0.0)
             status = "evaluated"
             eval_error = ""
             if self._is_recently_viewed(item, recently_viewed):
                 status = REJECTED_RECENTLY_VIEWED
                 eval_error = "recently viewed"
+            elif item.relevance_reason == "evaluation_response_missing":
+                # Only an unseen omission needs a slot in the next claim.
+                unresolved_ids.append(int(row["id"]))
+                continue
             else:
                 temporal = evaluate_temporal_eligibility(
                     temporal_class=item.temporal_class,
