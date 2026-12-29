@@ -996,6 +996,96 @@ async def _run_production_pipeline(
     )
 
 
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_merged_proposal_leaves_a_slot_for_a_different_direction(
+    db: Database, by_id: bool
+) -> None:
+    topic = "Switch 独立游戏"
+    saved = _axis("冷门佳作", interest=topic)
+    different = _axis("关卡设计", interest=topic)
+    near = _axis("小众佳作", interest=topic)
+    db.upsert_inspiration_axes([saved, different], bump_usage=False)
+    terms = ["巴拉特罗卡牌组合", "动物井隐藏要素", "蔚蓝跳跃路线"]
+    refs = [saved.axis_label, near.axis_id if by_id else near.axis_label, different.axis_label]
+    llm = _FakeLLM(
+        payload={
+            "axes": [{"interest": topic, "axis_label": near.axis_label}],
+            "keywords": [
+                {
+                    "interest": topic,
+                    "axis_id_or_label": ref,
+                    "platform": _BILI,
+                    "core_concept": term,
+                }
+                for ref, term in zip(refs, terms, strict=True)
+            ],
+        }
+    )
+    profile = _profile()
+    pipeline = _make_pipeline(
+        db, llm=llm, host=_FakeHost(profile), provider=_FakeProvider(previews_by_query={})
+    )
+    params = dataclasses.replace(
+        derive_inspiration_breadth_params("medium"), max_keywords_per_platform=2
+    )
+    pipeline._inspiration_params_getter = lambda: params
+    pipeline._embedding_service = _FakeEmbeddingService(
+        vectors={
+            saved.axis_label: [1.0, 0.0],
+            near.axis_label: [1.0, 0.01],
+            different.axis_label: [0.0, 1.0],
+        }
+    )
+
+    ledger, report = await _run_production_pipeline(pipeline, profile=profile)
+
+    assert ledger == {_BILI: 2}
+    assert report["platform_keywords"][_BILI] == [terms[0], terms[2]]
+    assert set(report["axis_coverage"][topic.casefold()]["axes"]) == {
+        saved.axis_label,
+        different.axis_label,
+    }
+    assert {m["angle_id"] for m in report["metadata_by_platform"][_BILI].values()} == {
+        saved.axis_id,
+        different.axis_id,
+    }
+    assert len(llm.calls) == 1
+
+
+async def test_merged_fallback_prefers_current_examples_but_credits_the_saved_direction(
+    db: Database,
+) -> None:
+    topic = "Switch 独立游戏"
+    saved = _axis("冷门佳作", interest=topic, terms=("早期作品",))
+    db.upsert_inspiration_axes([saved], bump_usage=False)
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {"interest": topic, "axis_label": "佳作推荐", "example_terms": ["动物井隐藏要素"]}
+            ],
+            "keywords": [],
+        }
+    )
+    profile = _profile()
+    pipeline = _make_pipeline(
+        db, llm=llm, host=_FakeHost(profile), provider=_FakeProvider(previews_by_query={})
+    )
+    pipeline._embedding_service = _FakeEmbeddingService(
+        vectors={
+            saved.axis_label: [1.0, 0.0],
+            "佳作推荐": [1.0, 0.01],
+        }
+    )
+
+    _, report = await _run_production_pipeline(pipeline, profile=profile)
+
+    keyword = f"{topic} 动物井隐藏要素"
+    assert report["platform_keywords"][_BILI] == [keyword]
+    assert report["metadata_by_platform"][_BILI][keyword]["angle_id"] == saved.axis_id
+    assert report["axis_coverage"][topic.casefold()]["axes"] == [saved.axis_label]
+    assert report["deterministic_fill"] == 1
+
+
 async def test_pipeline_defaults_reproduce_regular_output_byte_stable(db: Database) -> None:
     # Hard gate: all four E0 params at their defaults reproduce the pre-refactor
     # regular path — same selected interest, keyword text, and ledger.

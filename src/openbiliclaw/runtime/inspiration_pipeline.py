@@ -567,8 +567,8 @@ class InspirationKeywordPipeline:
         return ""
 
     @classmethod
-    def _axes_for_upsert(cls, axes: Sequence[AxisRow], *, now: str) -> list[AxisRow]:
-        """Write each identity once and union evidence from all folds in this pass."""
+    def _unique_axes(cls, axes: Sequence[AxisRow]) -> list[AxisRow]:
+        """Union examples and evidence under the surviving direction's identity."""
         by_id: dict[str, AxisRow] = {}
         for axis in axes:
             if not axis.axis_id:
@@ -578,12 +578,54 @@ class InspirationKeywordPipeline:
                 if cls._match_text(axis.interest_label) == cls._match_text(stored.interest_label):
                     by_id[axis.axis_id] = cls._merge_axis_into(axis, stored)
                 continue
-            by_id[axis.axis_id] = replace(
-                axis,
-                created_at=axis.created_at or now,
-                last_refreshed_at=now,
-            )
+            by_id[axis.axis_id] = axis
         return list(by_id.values())
+
+    @classmethod
+    def _axes_for_upsert(cls, axes: Sequence[AxisRow], *, now: str) -> list[AxisRow]:
+        """Update timestamps only on directions with new evidence."""
+        return [
+            replace(axis, created_at=axis.created_at or now, last_refreshed_at=now)
+            for axis in cls._unique_axes(axes)
+        ]
+
+    @classmethod
+    def _align_merged_directions(
+        cls,
+        candidates: list[MaterializeCandidate],
+        existing: list[AxisRow],
+        proposals: list[AxisRow],
+        resolved: list[AxisRow],
+    ) -> tuple[list[MaterializeCandidate], list[AxisRow]]:
+        """Count coverage and choose fallback examples from the same rows we credit."""
+        replacements = {
+            (cls._match_text(new.interest_label), new.axis_id): stored
+            for new, stored in zip(proposals, resolved, strict=True)
+            if new.axis_id != stored.axis_id or new.axis_label != stored.axis_label
+        }
+        if not replacements:
+            return candidates, [*existing, *proposals]
+
+        index = cls._build_axis_id_index([*existing, *proposals])
+        aligned: list[MaterializeCandidate] = []
+        for item in candidates:
+            ref = cls._resolve_realized_axis_id(
+                raw_axis_id=item.axis_id,
+                source_interest=item.interest,
+                axis_label=item.axis_label,
+                axis_id_index=index,
+            )
+            survivor = replacements.get((cls._match_text(item.interest), ref))
+            if survivor is not None:
+                item = replace(item, axis_id=survivor.axis_id, axis_label=survivor.axis_label)
+            aligned.append(item)
+        # Try examples from this reply before older examples of the same
+        # direction. The durable rows keep their own evidence order.
+        current = [
+            replace(stored, example_terms=new.example_terms)
+            for new, stored in zip(proposals, resolved, strict=True)
+        ]
+        return aligned, cls._unique_axes([*current, *existing])
 
     def _upsert_inspiration_axes(self, axes: Sequence[AxisRow]) -> None:
         upserter = getattr(self._db, "upsert_inspiration_axes", None)
@@ -979,11 +1021,14 @@ class InspirationKeywordPipeline:
             )
             report["axis_embedding_degraded"] = embedding_degraded
 
+        candidates, selection_axes = self._align_merged_directions(
+            candidates, existing_axes, new_axes, axes_to_upsert
+        )
         max_keywords = int(self._inspiration_params.max_keywords_per_platform)
         materialized, materialize_telemetry = materialize_platform_keywords(
             candidates,
             allocation,
-            axes=[*existing_axes, *new_axes],
+            axes=selection_axes,
             recent_keywords_by_platform={
                 platform: self._host._selection_history(platform, keyword_kind=pools[platform])
                 for platform in platforms
@@ -1060,14 +1105,7 @@ class InspirationKeywordPipeline:
                     record.secondary_interest,
                     record.grounding_source,
                 )
-        axis_id_index = self._build_axis_id_index([*existing_axes, *new_axes])
-        # The model and the fallback both refer to the proposed axes. Attribute
-        # outcomes to the row that survived the merge, within the same interest.
-        merged_axes = {
-            (self._match_text(proposed.interest_label), proposed.axis_id): stored
-            for proposed, stored in zip(new_axes, axes_to_upsert, strict=True)
-            if proposed.axis_id != stored.axis_id
-        }
+        axis_id_index = self._build_axis_id_index(selection_axes)
         for item in materialized:
             platform = self._storage_platform_from_materialized(item.metadata.get("source_domain"))
             if platform not in platform_set:
@@ -1088,10 +1126,6 @@ class InspirationKeywordPipeline:
                 axis_label=axis_label,
                 axis_id_index=axis_id_index,
             )
-            survivor = merged_axes.get((self._match_text(source_interest), axis_id))
-            if survivor is not None:
-                axis_id = survivor.axis_id
-                axis_label = survivor.axis_label
             metadata.pop("axis_id", None)
             metadata["angle_id"] = axis_id
             metadata["angle_label"] = axis_label
