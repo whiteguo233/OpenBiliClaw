@@ -116,7 +116,7 @@ class _CopyReadyExpressionLLM:
                 [
                     {
                         "bvid": item["bvid"],
-                        "expression": f"{item['bvid']} 的按需推荐文案。",
+                        "expression": f"{item.get('topic_group', '')}里的{item['title']}。",
                         "topic_label": "按需补文案",
                     }
                     for item in batch
@@ -4096,10 +4096,11 @@ async def test_expression_mixed_batch_preserves_platform_and_distinct_evidence(
     assert "老B友" not in user.split("<tone_profile>")[1].split("</tone_profile>")[0]
     rows = _content_batch_from_prompt(user)
     assert [row["source_platform"] for row in rows] == [item.source_platform for item in items]
-    assert [row["bvid"] for row in rows] == [item.bvid for item in items]
+    assert [row["bvid"] for row in rows] == ["r0", "r1", "r2"]
+    assert [row["title"] for row in rows] == [item.title for item in items]
     assert "content_id" not in rows[0] and "body_text" not in rows[0]
     assert rows[0]["description"] == "独有的布光说明"
-    assert rows[1]["content_id"] == "42" and rows[1]["body_text"] == body
+    assert "content_id" not in rows[1] and rows[1]["body_text"] == body
     assert rows[1]["evaluated_at"] == items[1].temporal_evaluated_at
     assert "description" not in rows[1]
     assert rows[2]["description"] == items[2].description
@@ -5096,7 +5097,7 @@ async def test_drain_expression_copy_splits_failed_batch_before_single_fallback(
                     [
                         {
                             "bvid": item["bvid"],
-                            "expression": f"{item['bvid']} 拆半后生成的推荐文案。",
+                            "expression": f"{item['title']} 拆半后生成的推荐文案。",
                             "topic_label": "流程拆解",
                         }
                         for item in batch
@@ -5137,8 +5138,8 @@ async def test_drain_expression_copy_splits_failed_batch_before_single_fallback(
         assert completed == 4
         assert llm.write_batch_sizes == [4, 2, 2]
         assert llm.single_calls == 0
-        assert rows["BV_EXPR_SPLIT_0"]["pool_expression"].startswith("BV_EXPR_SPLIT_0")
-        assert rows["BV_EXPR_SPLIT_3"]["pool_expression"].startswith("BV_EXPR_SPLIT_3")
+        assert rows["BV_EXPR_SPLIT_0"]["pool_expression"].startswith("流程视频 0")
+        assert rows["BV_EXPR_SPLIT_3"]["pool_expression"].startswith("流程视频 3")
 
 
 @pytest.mark.asyncio
@@ -5164,7 +5165,7 @@ async def test_expression_retry_preserves_progress_in_recoverable_half(tmp_path:
     assert llm.batch_sizes[:3] == [16, 8, 8]
     assert len(llm.batch_sizes) <= 7
     assert all(not item.pool_expression for item in items[:8])
-    assert all(item.bvid in item.pool_expression for item in items[8:])
+    assert all(item.title in item.pool_expression for item in items[8:])
     rows = db.get_cached_content(limit=16)
     assert {row["bvid"] for row in rows if row["pool_expression"]} == {
         item.bvid for item in items[8:]
@@ -5178,7 +5179,7 @@ async def test_copy_reasoning_failure_allows_reserved_sibling_and_reports_progre
     class _ReasoningPrefix(_CopyReadyExpressionLLM):
         async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
             rows = _content_batch_from_prompt(user_input)
-            if any(row["bvid"] == "BV_BAD" for row in rows):
+            if any(row["title"] == "失败" for row in rows):
                 self.batch_sizes.append(len(rows))
                 raise LLMProviderExecutionError(
                     "provider returned reasoning but no final content (finish_reason=length)"
@@ -5199,7 +5200,7 @@ async def test_copy_reasoning_failure_allows_reserved_sibling_and_reports_progre
     assert llm.batch_sizes == [2, 1, 1]
     assert getattr(exc.value, "completed", 0) == 1
     assert not items[0].pool_expression
-    assert "BV_GOOD" in items[1].pool_expression
+    assert items[1].title in items[1].pool_expression
 
 
 @pytest.mark.asyncio
@@ -5328,8 +5329,12 @@ async def test_pool_copy_retry_checks_omitted_card_evidence_without_resending_it
         async def complete_structured_task(
             self, *, user_input: str, **kwargs: object
         ) -> LLMResponse:
-            keys = {str(item["bvid"]) for item in _content_batch_from_prompt(user_input)}
-            requests.append(keys)
+            by_title = {title: key for key, title in facts.items()}
+            keys = {
+                by_title[str(item["title"])]: item["bvid"]
+                for item in _content_batch_from_prompt(user_input)
+            }
+            requests.append(set(keys))
             if len(requests) > 1:
                 assert facts["BVriver"] not in user_input
             copies = {
@@ -5339,7 +5344,10 @@ async def test_pool_copy_retry_checks_omitted_card_evidence_without_resending_it
             }
             return LLMResponse(
                 content=json.dumps(
-                    [{"bvid": k, "topic_label": "分享", "expression": copies[k]} for k in keys]
+                    [
+                        {"bvid": keys[k], "topic_label": "分享", "expression": copies[k]}
+                        for k in keys
+                    ]
                 )
             )
 
@@ -5506,7 +5514,7 @@ async def test_split_copy_rejects_a_known_duplicate_and_keeps_the_repaired_peer(
                 {
                     "bvid": item["bvid"],
                     "expression": "只属于第二期的理由"
-                    if len(batch) == 1 and item["bvid"] == "BVBacklog001"
+                    if len(batch) == 1 and item["title"] == "主题001"
                     else "看看这条就知道了。",
                     "topic_label": "节目",
                 }
@@ -5635,14 +5643,17 @@ async def test_public_expression_drain_carries_partial_progress_into_missing_ret
             self, *, user_input: str, **kwargs: object
         ) -> LLMResponse:
             batch = _content_batch_from_prompt(user_input)
-            ids = tuple(str(item["bvid"]) for item in batch)
-            self.request_ids.append(ids)
+            self.request_ids.append(tuple(str(item["bvid"]) for item in batch))
             if len(self.request_ids) == 1:
                 return LLMResponse(
                     content=json.dumps(
                         [
-                            {"bvid": key, "expression": f"copy-{key}", "topic_label": "ok"}
-                            for key in ids[:2]
+                            {
+                                "bvid": item["bvid"],
+                                "expression": f"copy-{item['title']}",
+                                "topic_label": "ok",
+                            }
+                            for item in batch[:2]
                         ]
                     ),
                     provider="test",
@@ -5672,7 +5683,7 @@ async def test_public_expression_drain_carries_partial_progress_into_missing_ret
         with pytest.raises(ExpressionCopyTransientError) as exc_info:
             await engine.drain_pending_expression_copy(profile=_build_profile(), limit=4)
         rows = {row["bvid"]: dict(row) for row in db.get_cached_content(limit=10)}
-    assert llm.request_ids == [("A", "B", "C", "D"), ("C", "D")]
+    assert llm.request_ids == [("r0", "r1", "r2", "r3"), ("r2", "r3")]
     assert exc_info.value.kind == kind
     assert exc_info.value.completed == 2
     assert exc_info.value.retry_after == 45.0
@@ -5692,13 +5703,17 @@ async def test_expression_partial_progress_is_attached_to_downstream_auth_failur
             self, *, user_input: str, **kwargs: object
         ) -> LLMResponse:
             self.calls += 1
-            ids = tuple(str(item["bvid"]) for item in _content_batch_from_prompt(user_input))
+            batch = _content_batch_from_prompt(user_input)
             if self.calls == 1:
                 return LLMResponse(
                     content=json.dumps(
                         [
-                            {"bvid": key, "expression": f"copy-{key}", "topic_label": "ok"}
-                            for key in ids[:2]
+                            {
+                                "bvid": item["bvid"],
+                                "expression": f"copy-{item['title']}",
+                                "topic_label": "ok",
+                            }
+                            for item in batch[:2]
                         ]
                     ),
                     provider="test",
@@ -5737,13 +5752,17 @@ async def test_expression_coordinator_reports_same_branch_partial_progress() -> 
             self, *, user_input: str, **kwargs: object
         ) -> LLMResponse:
             self.calls += 1
-            ids = tuple(str(item["bvid"]) for item in _content_batch_from_prompt(user_input))
+            batch = _content_batch_from_prompt(user_input)
             if self.calls == 1:
                 return LLMResponse(
                     content=json.dumps(
                         [
-                            {"bvid": key, "expression": f"copy-{key}", "topic_label": "ok"}
-                            for key in ids[:2]
+                            {
+                                "bvid": item["bvid"],
+                                "expression": f"copy-{item['title']}",
+                                "topic_label": "ok",
+                            }
+                            for item in batch[:2]
                         ]
                     ),
                     provider="test",
@@ -5851,7 +5870,8 @@ async def test_precompute_batch_split_retry_halves_on_reasoning_budget() -> None
             caller: str = "",
             reasoning_effort: str | None = None,
         ) -> LLMResponse:
-            bvids = [chunk.split('"', 1)[0] for chunk in user_input.split('"bvid": "')[1:]]
+            batch = _content_batch_from_prompt(user_input)
+            bvids = [row["bvid"] for row in batch]
             self.batch_sizes.append(len(bvids))
             if len(bvids) > 1:
                 raise LLMProviderExecutionError(
@@ -5861,7 +5881,13 @@ async def test_precompute_batch_split_retry_halves_on_reasoning_budget() -> None
             assert bvids
             return LLMResponse(
                 content=json.dumps(
-                    [{"bvid": bvids[0], "expression": f"copy-{bvids[0]}", "topic_label": "t"}],
+                    [
+                        {
+                            "bvid": bvids[0],
+                            "expression": f"copy-{batch[0]['title']}",
+                            "topic_label": "t",
+                        }
+                    ],
                     ensure_ascii=False,
                 ),
                 provider="test",
@@ -5887,8 +5913,8 @@ async def test_precompute_batch_split_retry_halves_on_reasoning_budget() -> None
 
     assert completed == 2
     assert llm.batch_sizes == [2, 1, 1]
-    assert rows["BV_REASON_A"]["pool_expression"] == "copy-BV_REASON_A"
-    assert rows["BV_REASON_B"]["pool_expression"] == "copy-BV_REASON_B"
+    assert rows["BV_REASON_A"]["pool_expression"] == "copy-A"
+    assert rows["BV_REASON_B"]["pool_expression"] == "copy-B"
 
 
 @pytest.mark.asyncio
@@ -6034,6 +6060,144 @@ async def test_batch_ids_must_resolve_uniquely_across_platforms_and_aliases(
         assert exc.value.completed == 2
         assert exc.value.missing_items == (items[0], items[2], items[3])
         assert [item.pool_expression for item in items] == ["", "推荐 1", "", "", "推荐 5"]
+
+
+@pytest.mark.asyncio
+async def test_batch_copy_uses_short_keys_and_stores_reversed_answers_on_original_rows(
+    tmp_path: Path,
+) -> None:
+    class Model:
+        rows: list[dict[str, object]]
+
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            self.rows = _content_batch_from_prompt(user_input)
+            pairs = [
+                {
+                    "bvid": row["bvid"],
+                    "topic_label": row["title"],
+                    "expression": f"这条讲的是{row['title']}",
+                }
+                for row in reversed(self.rows)
+            ]
+            return LLMResponse(content=json.dumps({"items": pairs}))
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    items = [
+        DiscoveredContent(
+            bvid="twitter:1234567890123456789",
+            content_id="1234567890123456789",
+            source_platform="twitter",
+            title="珊瑚繁殖",
+        ),
+        DiscoveredContent(
+            bvid="douyin:1234567890123456789",
+            content_id="1234567890123456789",
+            source_platform="douyin",
+            title="小提琴保养",
+        ),
+        DiscoveredContent(bvid="r0", content_id="r1", title="城市街拍"),
+    ]
+    _seed_pool(db, items, precomputed=False)
+    model = Model()
+    engine = RecommendationEngine(llm=model, database=db)
+    assert await engine._precompute_batch(items, _build_profile()) == 3
+    keys = [row["bvid"] for row in model.rows]
+    assert len(set(keys)) == 3
+    assert all(isinstance(key, str) and 0 < len(key) <= 3 for key in keys)
+    assert set(keys).isdisjoint({k for item in items for k in (item.bvid, item.content_id)})
+    assert not any("content_id" in row for row in model.rows)
+    assert {row["bvid"]: row["pool_expression"] for row in db.get_cached_content()} == {
+        item.bvid: f"这条讲的是{item.title}" for item in items
+    }
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_key", ["completed", "shared_alias"])
+async def test_copy_retry_keeps_original_keys_and_rejects_out_of_scope_answers(
+    tmp_path: Path, stale_key: str
+) -> None:
+    class Model:
+        def __init__(self) -> None:
+            self.keys: list[list[object]] = []
+
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            keys = [row["bvid"] for row in _content_batch_from_prompt(user_input)]
+            self.keys.append(keys)
+            if len(self.keys) == 1:
+                answers = [{"bvid": keys[0], "expression": "已经写入", "topic_label": "第一条"}]
+            else:
+                stale = (
+                    {"bvid": self.keys[0][0]} if stale_key == "completed" else {"content_id": "42"}
+                )
+                answers = [
+                    {**stale, "expression": "过期的回答", "topic_label": "错位"},
+                    {"bvid": keys[-1], "expression": "正常补齐", "topic_label": "第三条"},
+                ]
+            return LLMResponse(content=json.dumps({"items": answers}))
+
+    items = [
+        DiscoveredContent(bvid="twitter:42", content_id="42", source_platform="twitter"),
+        DiscoveredContent(bvid="reddit:42", content_id="42", source_platform="reddit"),
+        DiscoveredContent(bvid="BVThird", title="水下摄影"),
+    ]
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    _seed_pool(db, items, precomputed=False)
+    model = Model()
+    engine = RecommendationEngine(llm=model, database=db)
+    assert await engine._precompute_batch_with_split_retry(items, _build_profile()) == 2
+    assert model.keys == [model.keys[0], model.keys[0][1:]]
+    assert [item.pool_expression for item in items] == ["已经写入", "", "正常补齐"]
+    assert {row["bvid"]: row["pool_expression"] for row in db.get_cached_content()} == {
+        item.bvid: item.pool_expression for item in items
+    }
+    db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["r99", True, ["r0"]])
+async def test_explicit_invalid_copy_id_prevents_singleton_fallback(
+    tmp_path: Path, identifier: object
+) -> None:
+    class Model:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            pair = {"id": identifier, "expression": "错位文案", "topic_label": "话题"}
+            return LLMResponse(content=json.dumps({"items": [pair]}))
+
+    engine = RecommendationEngine(llm=Model(), database=Database(tmp_path / "test.db"))
+    card = DiscoveredContent(bvid="BVOnly", title="画展")
+    assert await engine._generate_batch_expressions([card], _build_profile()) == {}
+
+
+@pytest.mark.asyncio
+async def test_copy_local_and_original_keys_must_name_one_row_once(tmp_path: Path) -> None:
+    class Model:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> LLMResponse:
+            a, b, c, d = [row["bvid"] for row in _content_batch_from_prompt(user_input)]
+            replies = [
+                {"bvid": a},
+                {"content_id": "A"},
+                {"bvid": b, "id": c},
+                {"id": c},
+                {"bvid": d, "content_id": "D"},
+            ]
+            return LLMResponse(
+                content=json.dumps(
+                    [
+                        {**reply, "expression": f"看第{i}集", "topic_label": "节目"}
+                        for i, reply in enumerate(replies)
+                    ]
+                )
+            )
+
+    cards = [DiscoveredContent(bvid="BV" + key, content_id=key) for key in "ABCD"]
+    engine = RecommendationEngine(llm=Model(), database=Database(tmp_path / "test.db"))
+    assert await engine._generate_batch_expressions(cards, _build_profile()) == {
+        2: ("看第3集", "节目"),
+        3: ("看第4集", "节目"),
+    }
 
 
 @pytest.mark.asyncio
@@ -8045,7 +8209,7 @@ async def test_realtime_cards_share_profile_keep_full_evidence_and_match_reverse
                     [
                         {
                             "bvid": row["bvid"],
-                            "expression": f"新文案 {row['bvid']}",
+                            "expression": f"新文案 {row['title']}",
                             "topic_label": row["title"],
                         }
                         for row in reversed(_content_batch_from_prompt(user_input))
@@ -8064,15 +8228,15 @@ async def test_realtime_cards_share_profile_keep_full_evidence_and_match_reverse
     assert not inject
     assert message.count("<profile_core>") == 1
     assert message.count('"name":"纪录片"') == 1
-    payload = {item["bvid"]: item for item in _content_batch_from_prompt(message)}
-    assert payload["BVphoto"]["source_platform"] == "bilibili"
-    assert payload["BVphoto"]["description"] == rows[0]["description"]
-    assert payload["BVphoto"]["evaluated_at"] == rows[0]["temporal_evaluated_at"]
-    assert payload["BVphoto"]["published_at"] == rows[0]["published_at"]
-    assert payload["ZHfilm"]["source_platform"] == "zhihu"
-    assert payload["ZHfilm"]["body_text"] == "长文原文"
+    payload = {item["title"]: item for item in _content_batch_from_prompt(message)}
+    assert payload[rows[0]["title"]]["source_platform"] == "bilibili"
+    assert payload[rows[0]["title"]]["description"] == rows[0]["description"]
+    assert payload[rows[0]["title"]]["evaluated_at"] == rows[0]["temporal_evaluated_at"]
+    assert payload[rows[0]["title"]]["published_at"] == rows[0]["published_at"]
+    assert payload[rows[1]["title"]]["source_platform"] == "zhihu"
+    assert payload[rows[1]["title"]]["body_text"] == "长文原文"
     for rec, saved in zip(result, stub.inserted, strict=True):
-        assert saved["expression"] == rec.expression == f"新文案 {rec.content.bvid}"
+        assert saved["expression"] == rec.expression == f"新文案 {rec.content.title}"
         assert saved["topic"] == rec.topic_label == rec.content.title
         assert rec.content.pool_expression == f"{rec.content.bvid} 的文案。"
 
@@ -8282,9 +8446,9 @@ async def test_live_batch_omits_unmatched_hints_instead_of_borrowing_a_shared_pr
     assert len(result) == 2
     assert len(llm.calls) == 1
     prompt = str(llm.calls[0]["user_input"])
-    items = {entry["bvid"]: entry for entry in _content_batch_from_prompt(prompt)}
-    assert [hint["name"] for hint in items["BV1"]["related_interests"]] == [match]
-    assert "related_interests" not in items["BV2"]
+    items = {entry["title"]: entry for entry in _content_batch_from_prompt(prompt)}
+    assert [hint["name"] for hint in items[rows[0]["title"]]["related_interests"]] == [match]
+    assert "related_interests" not in items[rows[1]["title"]]
     if "<profile_interests>" in prompt:
         block = prompt.split("<profile_interests>", 1)[1].split("</profile_interests>", 1)[0]
         assert not json.loads(block).get("interests")
@@ -8350,10 +8514,10 @@ async def test_live_batch_looks_up_each_interest_once_and_tries_again_next_batch
         assert len(await engine.serve(profile, limit=2, expression_mode="realtime")) == 2
         assert calls.count("纪录片") == calls.count("观鸟") == 1
         items = _content_batch_from_prompt(str(llm.calls[-1]["user_input"]))
-        selected = {item["bvid"]: item.get("related_interests", []) for item in items}
-        assert selected["BVbird"] == [{"name": "观鸟", "category": "自然", "weight": 0.2}]
+        selected = {item["title"]: item.get("related_interests", []) for item in items}
+        assert selected[rows[0]["title"]] == [{"name": "观鸟", "category": "自然", "weight": 0.2}]
         expected = [{"name": "纪录片", "category": "知识", "weight": 0.9}] if available else []
-        assert selected["BVfilm"] == expected
+        assert selected[rows[1]["title"]] == expected
 
 
 @pytest.mark.asyncio
@@ -8403,7 +8567,7 @@ async def test_realtime_batch_keeps_semantic_interest_order_per_card() -> None:
     items = _content_batch_from_prompt(str(llm.calls[0]["user_input"]))
     assert len(items) == 2
     for item in items:
-        assert item["related_interests"][0]["name"] == item["bvid"]
+        assert item["related_interests"][0]["name"] == item["title"].split()[-1]
     assert embedded.count("摄影") == embedded.count("纪录片") == 1
 
 
@@ -8434,7 +8598,7 @@ async def test_realtime_batch_persists_history_without_overwriting_pool(tmp_path
     history = {row["bvid"]: row["expression"] for row in db.get_recommendations()}
     cached = {row["bvid"]: row for row in db.get_cached_content()}
     for item in items:
-        assert history[item.bvid] == f"{item.bvid} 的按需推荐文案。"
+        assert history[item.bvid] == f"{item.topic_group}里的{item.title}。"
         assert cached[item.bvid]["pool_expression"] == item.pool_expression
         assert cached[item.bvid]["pool_topic_label"] == item.pool_topic_label
 
@@ -8499,7 +8663,9 @@ async def test_realtime_large_request_caps_groups_and_stops_during_cooldown(
         assert model.batch_sizes == ([2] if failure else [2, 2])
         for rec in result:
             expected = (
-                rec.content.pool_expression if failure else f"{rec.content.bvid} 的按需推荐文案。"
+                rec.content.pool_expression
+                if failure
+                else f"{rec.content.topic_group}里的{rec.content.title}。"
             )
             assert rec.expression == expected
 

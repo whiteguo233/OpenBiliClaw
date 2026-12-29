@@ -469,7 +469,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Explore → check names and cached vector collisions before search             │
 │  Vectors · dedupe → check finite nonzero vectors → verify Bili frames         │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
-│  Check IDs → retry gaps, reject reused copy → finish assigned work on backoff │
+│  Keep IDs on retries → fill gaps, check copy → finish in-flight work          │
 │  Search · rotate terms → reuse pages in batch → settle terms → credit axes    │
 │  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │
 │  Buying advice · compare specs, independent reviews and current prices        │

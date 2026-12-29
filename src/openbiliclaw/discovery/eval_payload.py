@@ -366,23 +366,36 @@ def parse_evaluation_score(raw_value: object) -> float | None:
 def resolve_content_results(
     payload: list[dict[str, Any]],
     batch: Sequence[DiscoveredContent],
+    *,
+    request_ids: Sequence[str] | None = None,
 ) -> dict[int, dict[str, Any]] | None:
     """Bind results to unique input rows, or return None for an entirely unkeyed reply.
 
     Platform-local IDs can collide. All supplied identifiers must agree on
-    exactly one row. Repeating that row via another alias is also a duplicate.
+    exactly one row. Request-local IDs, when used, share the same ownership
+    check. Repeating that row via another alias is also a duplicate.
     """
     owners: dict[str, set[int]] = defaultdict(set)
     for index, content in enumerate(batch):
         for value in (content.bvid, content.content_id):
             if key := str(value or "").strip():
                 owners[key].add(index)
+    if request_ids is not None:
+        if len(request_ids) != len(batch):
+            raise ValueError("Expected one request ID per row")
+        for index, key in enumerate(request_ids):
+            if not key or key.strip() != key or key in owners:
+                raise ValueError("Request IDs must be distinct from all other identifiers")
+            owners[key].add(index)
 
     matched: dict[int, dict[str, Any]] = {}
     seen: set[int] = set()
     saw_identifier = False
+    # Some copy providers shorten "bvid" to "id". A stale or mismatched
+    # key in that field must not enable positional fallback on a retry.
+    fields = ("bvid", "content_id", "id") if request_ids is not None else ("bvid", "content_id")
     for item in payload:
-        identifiers = (item.get("bvid"), item.get("content_id"))
+        identifiers = tuple(item.get(field) for field in fields)
         if any(
             value is not None and (isinstance(value, bool) or not isinstance(value, str | int))
             for value in identifiers

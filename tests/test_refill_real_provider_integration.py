@@ -779,7 +779,7 @@ async def test_real_provider_openclaw_one_shot_refill_uses_single_copy_owner(
             callback_profile: Any,
             *,
             fallback_to_single: bool = True,
-            omitted_peers: tuple[DiscoveredContent, ...] = (),
+            original_batch: tuple[DiscoveredContent, ...] = (),
             reserved_expressions: set[str] | None = None,
         ) -> int:
             attempt = _LiveCopyBatchAttempt(batch_size=len(batch))
@@ -790,7 +790,7 @@ async def test_real_provider_openclaw_one_shot_refill_uses_single_copy_owner(
                     batch,
                     callback_profile,
                     fallback_to_single=fallback_to_single,
-                    omitted_peers=omitted_peers,
+                    original_batch=original_batch,
                     reserved_expressions=reserved_expressions,
                 )
             except asyncio.CancelledError:

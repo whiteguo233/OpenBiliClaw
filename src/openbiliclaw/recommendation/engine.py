@@ -386,6 +386,19 @@ def _recommendation_profile_summary(
     )
 
 
+def _expression_request_ids(batch: tuple[DiscoveredContent, ...]) -> list[str]:
+    """Keep the copy wire compact without shadowing a platform ID or legacy alias."""
+    reserved = {str(key).strip() for item in batch for key in (item.bvid, item.content_id)}
+    keys: list[str] = []
+    index = 0
+    while len(keys) < len(batch):
+        key = f"r{index}"
+        if key not in reserved:
+            keys.append(key)
+        index += 1
+    return keys
+
+
 def _expression_content_summary(
     item: DiscoveredContent, *, batched: bool, realtime: bool = False
 ) -> dict[str, object]:
@@ -413,10 +426,6 @@ def _expression_content_summary(
         "content_type": item.content_type,
         "body_text": item.body_text,
     }
-    if batched:
-        fields["bvid"] = item.bvid
-        if item.content_id != item.bvid:
-            fields["content_id"] = item.content_id
     return {key: value for key, value in fields.items() if value != "" and value is not None}
 
 
@@ -4232,12 +4241,12 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         fallback_to_single: bool = True,
-        omitted_peers: tuple[DiscoveredContent, ...] = (),
+        original_batch: tuple[DiscoveredContent, ...] = (),
         reserved_expressions: set[str] | None = None,
     ) -> int:
         """Write validated rows to the pool and leave missing rows pending."""
         generated = await self._generate_batch_expressions(
-            batch, profile, omitted_peers=omitted_peers, reserved_expressions=reserved_expressions
+            batch, profile, original_batch=original_batch, reserved_expressions=reserved_expressions
         )
         for index, (expression, topic_label) in generated.items():
             item = batch[index]
@@ -4259,7 +4268,7 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         realtime: bool = False,
-        omitted_peers: tuple[DiscoveredContent, ...] = (),
+        original_batch: tuple[DiscoveredContent, ...] = (),
         reserved_expressions: set[str] | None = None,
     ) -> dict[int, tuple[str, str]]:
         """Return only unambiguous copy indexed by input position, without writing the pool."""
@@ -4269,8 +4278,23 @@ class RecommendationEngine:
             return {}
         platforms = {item.source_platform or "bilibili" for item in batch}
         platform = next(iter(platforms), "bilibili") if len(platforms) <= 1 else "mixed"
+        # Split requests retain their parent IDs. A late answer for a finished
+        # row must never bind to a different row in a smaller retry.
+        original = original_batch or tuple(batch)
+        request_ids = _expression_request_ids(original)
+        if not original_batch:
+            indices = list(range(len(batch)))
+        else:
+            # BatchRetryQueue keeps the original objects. Use their identity
+            # even if two different cards have identical content fields.
+            positions = {id(item): i for i, item in enumerate(original)}
+            indices = [positions[id(item)] for item in batch]
         content_items = [
-            _expression_content_summary(item, batched=True, realtime=realtime) for item in batch
+            {
+                "bvid": request_ids[i],
+                **_expression_content_summary(original[i], batched=True, realtime=realtime),
+            }
+            for i in indices
         ]
         if len(platforms) > 1:
             for fields, item in zip(content_items, batch, strict=True):
@@ -4337,7 +4361,7 @@ class RecommendationEngine:
         if payload is None:
             return {}
 
-        keyed_results = resolve_content_results(payload, batch)
+        keyed_results = resolve_content_results(payload, original, request_ids=request_ids)
         if keyed_results is None and (len(batch) != 1 or len(payload) != 1):
             # Without IDs only one input and one response are unambiguous.
             # Preserve the existing bounded split and pending-copy policy.
@@ -4351,7 +4375,7 @@ class RecommendationEngine:
         # un-copied items until a healthier regeneration fills them.
         gathered: dict[int, tuple[str, str]] = {}
         for i, item in enumerate(batch):
-            result = payload[i] if keyed_results is None else keyed_results.get(i)
+            result = payload[i] if keyed_results is None else keyed_results.get(indices[i])
             if not isinstance(result, dict):
                 continue
             validated = _validated_expression_fields(result, content_key=item.bvid)
@@ -4378,8 +4402,11 @@ class RecommendationEngine:
         distinct = {i: pair for i, pair in gathered.items() if pair[0] not in duplicated}
         # Split retries can repeat the same bad copy even after its source
         # dropped out of the prompt. Use the original evidence locally only.
+        included = set(indices)
         evidence = content_items + [
-            _expression_content_summary(item, batched=True) for item in omitted_peers
+            _expression_content_summary(item, batched=True)
+            for i, item in enumerate(original)
+            if i not in included
         ]
         mismatched = mismatched_copy_indices(evidence, {i: pair[0] for i, pair in distinct.items()})
         if mismatched:
@@ -4405,19 +4432,19 @@ class RecommendationEngine:
         )
         # A split never resends completed rows. Keep their copy and known
         # duplicates unavailable to sibling requests, even singleton retries.
+        original = tuple(batch)
         reserved_expressions: set[str] = set()
         completed = 0
         exhausted: Exception | None = None
         for items, depth in attempts:
             if depth and stop_requests is not None and stop_requests.is_set():
                 break
-            omitted = tuple(item for item in batch if item not in items) if depth else ()
             try:
                 completed += await self._precompute_batch(
                     items,
                     profile,
                     fallback_to_single=False,
-                    omitted_peers=omitted,
+                    original_batch=original if depth else (),
                     reserved_expressions=reserved_expressions,
                 )
             except ExpressionBatchMalformed as exc:
