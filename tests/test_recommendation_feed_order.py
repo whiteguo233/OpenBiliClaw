@@ -2,7 +2,7 @@
 
 import asyncio
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -215,6 +215,99 @@ def test_worker_sees_a_delayed_correction_to_a_card_that_already_left_the_page(
             assert page() == [other, repeat]
             writer.update_recommendation_feedback(first, feedback_type="like", event_id=correction)
             assert page() == [repeat, other]
+
+
+class _InterleavedReader(Database):
+    """Apply a second connection's change after the first page was fetched."""
+
+    def __init__(self, path: Path, on_first: Callable[[], None] | None) -> None:
+        super().__init__(path)
+        self.reads = 0
+        self.on_first = on_first
+
+    def iter_pending_recommendation_windows(
+        self, *, window_size: int = 40
+    ) -> Generator[list[dict[str, Any]], None, None]:
+        self.reads += 1
+        with closing(
+            super().iter_pending_recommendation_windows(window_size=window_size)
+        ) as windows:
+            for window in windows:
+                if self.on_first:
+                    self.on_first()
+                    self.on_first = None
+                yield window
+
+
+@pytest.mark.parametrize("action", ["dislike", "new_batch"])
+def test_preview_rechecks_feedback_and_inserts_committed_during_history_read(
+    tmp_path: Path, action: str
+) -> None:
+    path = tmp_path / "preview.db"
+    with closing(Database(path)) as writer:
+        writer.initialize()
+        for key in ("BVfirst", "BVreplacement"):
+            writer.cache_content(key, title=key, pool_status="shown", relevance_score=0.9)
+        first = writer.insert_recommendation("BVfirst", confidence=0.9)
+        _stock(writer, "BVunused")
+
+        def change_page() -> None:
+            if action == "dislike":
+                writer.update_recommendation_feedback(first, feedback_type=action)
+            else:
+                writer.insert_recommendation("BVreplacement", confidence=0.9)
+
+        with closing(_InterleavedReader(path, change_page)) as reader:
+            reader.initialize()
+            engine = RecommendationEngine(llm=None, database=reader, curator=PoolCurator(reader))
+            app = create_app(database=reader, soul_engine=_Soul(), recommendation_engine=engine)
+            with closing(TestClient(app)) as client:
+                result = client.get("/api/recommendations/preview", params={"limit": 1})
+                assert result.status_code == 200
+                expected = [] if action == "dislike" else ["BVreplacement"]
+                assert [item["bvid"] for item in result.json()["items"]] == expected
+                assert reader.reads == 2
+                assert writer.count_recommendations() == (1 if action == "dislike" else 2)
+
+
+@pytest.mark.parametrize("when", ["read", "profile"])
+def test_home_avoids_an_extra_serve_when_another_session_just_filled_the_page(
+    tmp_path: Path, when: str
+) -> None:
+    path = tmp_path / "overlap.db"
+    with closing(Database(path)) as writer:
+        writer.initialize()
+        for i in range(11):
+            key = f"BVrecent{i}"
+            writer.cache_content(key, title=key, pool_status="shown", relevance_score=0.9)
+        writer.insert_recommendation("BVrecent0", confidence=0.9)
+        _stock(writer, "BVspare")
+
+        def fill_page() -> None:
+            for i in range(1, 11):
+                writer.insert_recommendation(f"BVrecent{i}", confidence=0.9)
+
+        class ConcurrentSoul(_Soul):
+            requests = 0
+
+            async def get_profile(self) -> SoulProfile:
+                self.requests += 1
+                if when == "profile":
+                    fill_page()
+                return await super().get_profile()
+
+        on_first = fill_page if when == "read" else None
+        with closing(_InterleavedReader(path, on_first)) as reader:
+            reader.initialize()
+            soul = ConcurrentSoul()
+            engine = RecommendationEngine(llm=None, database=reader, curator=PoolCurator(reader))
+            app = create_app(database=reader, soul_engine=soul, recommendation_engine=engine)
+            with closing(TestClient(app)) as client:
+                items = client.get("/api/recommendations").json()["items"]
+                assert len(items) == writer.count_recommendations() == 11
+                assert all(item["bvid"].startswith("BVrecent") for item in items)
+                assert soul.requests == int(when == "profile")
+                assert reader.reads == 2
 
 
 def test_feedback_during_failed_top_up_refreshes_the_page_without_retrying_serve(

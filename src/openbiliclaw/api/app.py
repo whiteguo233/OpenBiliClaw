@@ -10859,22 +10859,25 @@ def create_app(
             with suppress(Exception):
                 pool_count_fn = getattr(ctx.database, "count_pool_candidates", None)
                 pool_count = int(pool_count_fn()) if callable(pool_count_fn) else 0
-            if pool_count > 0:
+            # The lock is local to this app. If another process already served
+            # a batch, leave the read-only refresh to the caller's version check.
+            if pool_count > 0 and _feed_version() == version:
                 first_page_topup_attempted_at = time.monotonic()
                 with suppress(Exception):
                     row_count_before = len(history)
                     profile = await ctx.soul_engine.get_profile()
-                    await ctx.recommendation_engine.serve(profile, limit=10)
-                    version = _feed_version()
-                    history = await _read_history()
-                    await _publish_pool_status_snapshot()
-                    logger.info(
-                        "GET /api/recommendations top-up: history had %d "
-                        "unprocessed row(s) (pool_count=%d → now %d rows)",
-                        row_count_before,
-                        pool_count,
-                        len(history),
-                    )
+                    if _feed_version() == version:
+                        await ctx.recommendation_engine.serve(profile, limit=10)
+                        version = _feed_version()
+                        history = await _read_history()
+                        await _publish_pool_status_snapshot()
+                        logger.info(
+                            "GET /api/recommendations top-up: history had %d "
+                            "unprocessed row(s) (pool_count=%d → now %d rows)",
+                            row_count_before,
+                            pool_count,
+                            len(history),
+                        )
             # The inventory read or the serve attempt can cross an expiry
             # boundary even if the pool was empty or serving failed.
             rows, snapshot_expires_at = _visible_page(history)
@@ -10942,9 +10945,11 @@ def create_app(
         else:
             # Populating the ordinary cache here would suppress the next interactive top-up.
             topics, policy = _feed_policy()
-            snapshot, _, _ = await _load_recommendations(topics, allow_top_up=False)
+            snapshot, _, state = await _load_recommendations(topics, allow_top_up=False)
             latest, current = _feed_policy()
-            if current != policy:
+            # Another session can cast a vote or serve a newer batch while
+            # the history cursor is open. Refresh once, still read-only.
+            if current != policy or _feed_version(state.pending_ids) != state.newest_id:
                 snapshot, _, _ = await _load_recommendations(latest, allow_top_up=False)
         platform = source_platform.strip().lower()
         items = [
