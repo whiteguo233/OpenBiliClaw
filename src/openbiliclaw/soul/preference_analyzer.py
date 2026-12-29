@@ -32,6 +32,8 @@ from openbiliclaw.soul.event_filters import (
     filter_events_by_satisfaction,
 )
 from openbiliclaw.soul.event_prompt_views import (
+    DIALOGUE_TITLE_CHARS,
+    dialogue_excerpt,
     normalize_cognition_input_view,
     project_dialogue_evidence,
 )
@@ -1014,11 +1016,14 @@ class PreferenceAnalyzer:
                 value = metadata.get(key)
                 if value in (None, ""):
                     continue
-                if isinstance(value, str):
+                if key == "user_message" and isinstance(value, str):
+                    compact_metadata[key] = dialogue_excerpt(
+                        value.strip(), self.compact_metadata_value_chars
+                    )
+                elif isinstance(value, str):
                     compact_metadata[key] = self._truncate_for_prompt(
                         value,
                         self.compact_metadata_value_chars,
-                        preserve_end=key == "user_message",
                     )
                 elif isinstance(value, bool | int | float):
                     compact_metadata[key] = value
@@ -1026,8 +1031,8 @@ class PreferenceAnalyzer:
             if (
                 isinstance(statement, str)
                 and isinstance(message, str)
-                and title == message[:60]
-                and statement.startswith(message[:60])
+                and title == message[:DIALOGUE_TITLE_CHARS]
+                and statement.startswith(message[:DIALOGUE_TITLE_CHARS])
             ):
                 # The generated dialogue title is the first 60 characters.
                 # Retain any independent title or part absent from the excerpt.
@@ -1051,7 +1056,7 @@ class PreferenceAnalyzer:
         return compact
 
     @staticmethod
-    def _truncate_for_prompt(value: object, max_chars: int, *, preserve_end: bool = False) -> str:
+    def _truncate_for_prompt(value: object, max_chars: int) -> str:
         if max_chars <= 0:
             return ""
         text = str(value or "").strip()
@@ -1059,12 +1064,6 @@ class PreferenceAnalyzer:
             return text
         if max_chars <= 3:
             return text[:max_chars]
-        if preserve_end and max_chars >= 5:
-            # Corrections can arrive after the initial description. Share the
-            # existing space between the two ends, leaving a visible omission.
-            head = (max_chars - 3) // 2
-            tail = max_chars - 3 - head
-            return text[:head].rstrip() + "..." + text[-tail:].lstrip()
         return text[: max_chars - 3].rstrip() + "..."
 
     async def _analyze_events_chunked(

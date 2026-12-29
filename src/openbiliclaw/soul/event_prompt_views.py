@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ from openbiliclaw.sources.event_format import RETRACTION_RENDER_MARKER
 from .event_provenance import event_metadata, event_type_of
 
 CognitionInputView = Literal["legacy", "compact-v1"]
+
+# Same width for event titles and checking whether a retry already includes one.
+DIALOGUE_TITLE_CHARS = 60
+_SENTENCE_END = re.compile(r"[。！？!?\n\r]|\.(?=\s)")
 
 _COGNITION_INPUT_VIEWS = frozenset({"legacy", "compact-v1"})
 
@@ -82,6 +87,28 @@ _HUMAN_CONTEXT_FIELDS = frozenset(
 # useful diagnostic/semantic prefix while staying below the existing 600-char
 # compact-context retry cap.  Revisit after any provider/model change.
 MALFORMED_METADATA_MAX_CHARS = 512
+
+
+def dialogue_excerpt(text: str, max_chars: int) -> str:
+    """Bound a statement while keeping corrections with their negation when possible."""
+    if len(text) <= max_chars:
+        return text
+    if max_chars < 5:
+        return text[: max(0, max_chars)]
+
+    budget = max_chars - len("...")
+    head = budget // 2
+    tail = len(text) - (budget - head)
+
+    # Move the tail to the start of its sentence, borrowing space from
+    # the head without losing the original preview. Only scan the excerpts.
+    preview = min(head, DIALOGUE_TITLE_CHARS)
+    for stop in _SENTENCE_END.finditer(text, len(text) - budget + preview - 1, tail):
+        tail = stop.end()
+    head = budget - (len(text) - tail)
+    for stop in _SENTENCE_END.finditer(text, preview - 1, head):
+        head = stop.end()
+    return text[:head].rstrip() + "..." + text[tail:].lstrip()
 
 
 def project_dialogue_evidence(event: dict[str, object]) -> dict[str, object]:

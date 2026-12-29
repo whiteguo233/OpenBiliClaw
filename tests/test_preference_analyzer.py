@@ -1546,6 +1546,37 @@ async def test_automatic_budget_repacks_after_skewed_oversized_event() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boundary", "negative", "topic"),
+    [
+        ("。", "我不", "喜欢滑雪。"),
+        ("\n", "我从来没", "喜欢滑雪。"),
+        (". ", "I do not ", "like skiing."),
+    ],
+)
+async def test_compact_dialogue_does_not_cut_negation_off_the_final_sentence(
+    boundary: str, negative: str, topic: str
+) -> None:
+    service = RejectingContextStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    # Place the old fixed cut exactly between the negation and the activity.
+    tail = (analyzer.compact_metadata_value_chars - 3 + 1) // 2
+    message = "背景" * 180 + boundary + negative + topic.ljust(tail, "x")
+    event = {
+        "event_type": "dialogue",
+        "context": "FORBIDDEN_CONTEXT",
+        "metadata": {"user_message": message},
+    }
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+    assert len(service.calls) == 2
+    prompt = service.calls[-1]
+    row = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])[0]
+    statement = row["metadata"]["user_message"]
+    assert len(statement) <= analyzer.compact_metadata_value_chars
+    assert negative + topic in statement
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reason", ["over_budget", "invalid_json"])
 @pytest.mark.parametrize("raw", [True, False])
 @pytest.mark.parametrize("padding", [0, 30, 160])

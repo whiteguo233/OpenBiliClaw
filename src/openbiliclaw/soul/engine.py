@@ -64,7 +64,7 @@ from .dialogue_learn_queue import (
     DialogueJobResult,
     DialogueSettlementQueue,
 )
-from .event_prompt_views import normalize_cognition_input_view
+from .event_prompt_views import DIALOGUE_TITLE_CHARS, normalize_cognition_input_view
 from .identity import build_hash8_map
 from .insight_analyzer import InsightAnalyzer
 from .ledger import ProfileLedger
@@ -2586,7 +2586,7 @@ class SoulEngine:
                 "source": "chat",
                 "session": session,
             }
-            title = user_message[:60]
+            title = user_message[:DIALOGUE_TITLE_CHARS]
             event: dict[str, object] = {
                 "event_type": "dialogue",
                 "title": title,
@@ -2616,7 +2616,9 @@ class SoulEngine:
                 )
             if binding_context is not None:
                 label = "卡片" if binding_context.source_type == "card" else "疑惑问题"
-                title = f"回复{label}「{binding_context.title}」：{user_message[:60]}"
+                title = (
+                    f"回复{label}「{binding_context.title}」：{user_message[:DIALOGUE_TITLE_CHARS]}"
+                )
                 event["title"] = title
                 event["context"] = (
                     f"用户在回复{label}「{binding_context.title}」时说：{user_message}\n"

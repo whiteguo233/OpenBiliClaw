@@ -175,7 +175,9 @@ stays outside the compact request.
 
 For dialogue, those retries also keep the question title, reply target,
 anchor and a bounded excerpt of the user's own words. Long excerpts show
-both ends with an ellipsis. An omitted passage can still contain relevant
+both ends with an ellipsis. They use sentence boundaries when space permits,
+so a negation at the start of a sentence can stay with its subject.
+An omitted passage or a cut within a very long sentence can still lose
 information. The original message remains available in the event ledger.
 
 Profile summaries, recommendation copy and both speculation tasks exclude
