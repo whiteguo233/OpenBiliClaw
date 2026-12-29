@@ -9,8 +9,8 @@ It holds injected dependencies (db, llm, inspiration provider, discovery-config
 planner infra helpers shared with the merged-keyword path (``_history`` /
 ``_insert`` / ``_avoid_hints`` / ``_supply_hints`` / ``_load_profile``).
 
-Behaviour is byte-for-byte identical to the pre-extraction planner; the planner
-keeps thin compatibility delegates that forward here.
+The planner provides the current keyword history and rechecks the queue
+before insertion. This pipeline spends platform slots on usable terms only.
 """
 
 from __future__ import annotations
@@ -927,11 +927,34 @@ class InspirationKeywordPipeline:
             candidates,
         )
 
+        # Snapshot the active word families after the last await. A search may
+        # claim a term while the model is replying or the axes are embedding.
+        axes_to_upsert = new_axes
+        if persist_axes:
+            # Retag freshly-generated axes with the caller's source (explore →
+            # ``source='explore'``) so the axis library records them under that
+            # source and Phase-2 backfill + ``list_inspiration_axes_by_source``
+            # can surface them as the explore lane's own reusable axes (E5).
+            # axis_id is derived from (interest, label), so retagging is stable.
+            if new_axis_source is not None:
+                new_axes = [replace(axis, source=new_axis_source) for axis in new_axes]
+            # ⑥ Embedding near-dup axis merge (Spec Part E), resolved here in the
+            # async layer so the synchronous upsert DAO stays zero-I/O. Preview
+            # (persist_axes=False) never embeds — observation stays read-only.
+            axes_to_upsert, embedding_degraded = await self._resolve_axis_merges(
+                new_axes, existing_axes
+            )
+            report["axis_embedding_degraded"] = embedding_degraded
+
         max_keywords = int(self._inspiration_params.max_keywords_per_platform)
         materialized, materialize_telemetry = materialize_platform_keywords(
             candidates,
             allocation,
             axes=[*existing_axes, *new_axes],
+            recent_keywords_by_platform={
+                platform: self._host._selection_history(platform, keyword_kind=pools[platform])
+                for platform in platforms
+            },
             max_keywords_per_platform=max_keywords,
         )
         hard_gate_rejects = materialize_telemetry.get("hard_gate_rejects")
@@ -989,20 +1012,6 @@ class InspirationKeywordPipeline:
                     )
             report["coverage_shortfall"] = shortfalls
         if persist_axes:
-            # Retag freshly-generated axes with the caller's source (explore →
-            # ``source='explore'``) so the axis library records them under that
-            # source and Phase-2 backfill + ``list_inspiration_axes_by_source``
-            # can surface them as the explore lane's own reusable axes (E5).
-            # axis_id is derived from (interest, label), so retagging is stable.
-            if new_axis_source is not None:
-                new_axes = [replace(axis, source=new_axis_source) for axis in new_axes]
-            # ⑥ Embedding near-dup axis merge (Spec Part E), resolved here in the
-            # async layer so the synchronous upsert DAO stays zero-I/O. Preview
-            # (persist_axes=False) never embeds — observation stays read-only.
-            axes_to_upsert, embedding_degraded = await self._resolve_axis_merges(
-                new_axes, existing_axes
-            )
-            report["axis_embedding_degraded"] = embedding_degraded
             self._upsert_inspiration_axes(
                 [*axes_to_upsert, *existing_axes], bump_usage=bump_axis_usage
             )
@@ -1051,23 +1060,6 @@ class InspirationKeywordPipeline:
             )
             metadata["query_kind"] = pools[platform]
             metadata_by_platform[platform][item.keyword] = metadata
-
-        # Apply the same recent-query family guard used by persistence before
-        # reporting or recording realized interests. Preview and production
-        # therefore agree, and a suffix-only replay does not falsely cool down
-        # an interest that produced no usable keyword this round.
-        for platform, words in keywords_by_platform.items():
-            novel_words = self._host._novel_keywords(
-                platform,
-                words,
-                keyword_kind=pools[platform],
-            )
-            keywords_by_platform[platform] = novel_words
-            metadata_by_platform[platform] = {
-                word: metadata_by_platform[platform][word]
-                for word in novel_words
-                if word in metadata_by_platform[platform]
-            }
 
         realized_interest_keys = {
             self._match_text(metadata.get("source_interest"))

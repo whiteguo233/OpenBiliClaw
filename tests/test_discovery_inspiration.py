@@ -1393,6 +1393,50 @@ def test_materialize_platform_keywords_selects_coverage_before_soft_score() -> N
     assert telemetry["soft_score_distribution"]["count"] == 5
 
 
+def test_inspiration_allocates_once_per_family_after_ranking_variants() -> None:
+    candidates = [
+        MaterializeCandidate("摄影", axis, _BILI, core, style, "low", "llm")
+        for axis, core, style in (
+            ("首个写法", "摄影 夜景构图", "教程"),
+            ("最佳写法", "摄影・夜景构图", "解析"),
+            ("其他方向", "摄影 逆光剪影", ""),
+        )
+    ]
+
+    words, telemetry = materialize_platform_keywords(
+        candidates,
+        {"摄影": AllocationTarget(platforms=(_BILI,), min_axes=2)},
+        max_keywords_per_platform=2,
+    )
+
+    assert [word.keyword for word in words] == ["摄影・夜景构图 解析", "摄影 逆光剪影"]
+    assert set(telemetry["axis_coverage"]["摄影"]["axes"]) == {"最佳写法", "其他方向"}
+
+
+def test_inspiration_fill_skips_only_the_target_platforms_recent_families() -> None:
+    axis = inspiration_module.AxisRow(
+        interest_label="Film",
+        axis_label="Light",
+        axis_kind="method",
+        source="test",
+        example_terms=("night shots tutorial", "window light"),
+    )
+    words, telemetry = materialize_platform_keywords(
+        [],
+        {"Film": AllocationTarget(platforms=("x", "reddit"), min_axes=1)},
+        axes=[axis],
+        recent_keywords_by_platform={"twitter": ["FILM: Night shots"]},
+        max_keywords_per_platform=1,
+    )
+
+    assert {item.metadata["source_domain"]: item.keyword for item in words} == {
+        "x": "Film window light",
+        "reddit": "Film night shots tutorial",
+    }
+    assert telemetry["deterministic_fill_count"] == 2
+    assert telemetry["coverage_shortfall"] == []
+
+
 def test_materialize_platform_keywords_deterministically_fills_thin_pool_from_axes() -> None:
     axes = [
         inspiration_module.AxisRow(

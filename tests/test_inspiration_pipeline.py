@@ -73,20 +73,12 @@ class _FakeHost:
     def _history(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
         return []
 
+    def _selection_history(self, platform: str, *, keyword_kind: str) -> list[str]:
+        return self._history(platform, keyword_kind=keyword_kind)
+
     def _platform_context(self, platform: str) -> dict[str, object]:
         """Canonical platforms have no dynamic source registry context."""
         return {}
-
-    def _novel_keywords(
-        self,
-        platform: str,
-        words: list[str],
-        *,
-        keyword_kind: str = "regular",
-    ) -> list[str]:
-        """Mirror the planner seam; rotation behaviour has dedicated tests."""
-        del platform, keyword_kind
-        return list(words)
 
     def _insert(
         self,

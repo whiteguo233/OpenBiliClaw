@@ -1530,6 +1530,131 @@ async def test_inspiration_preview_only_shows_history_from_the_target_pool(
     assert not _pending(db, _BILI, digest, keyword_kind=kind)
 
 
+async def test_inspiration_exhausted_pool_does_not_inherit_other_pool_coverage(
+    db: Database,
+) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    word = "城市摄影 夜景构图"
+    db.insert_pending_keywords(_BILI, [word], profile_kw_digest(profile), keyword_kind="explore")
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {
+                    "interest": "城市摄影",
+                    "axis_label": "夜景构图",
+                    "axis_kind": "method",
+                    "example_terms": ["夜景构图 教程"],
+                }
+            ],
+            "keywords": [],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(),
+        discovery=_discovery_cfg(inspiration_search_enabled=True),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    skipped = await planner.preview_inspiration_keywords(
+        [_BILI], profile=profile, query_kind="explore"
+    )
+    assert skipped["platform_keywords"] == {_BILI: []}
+    assert skipped["deterministic_fill"] == 0
+    assert skipped["realized_secondary_interests"] == []
+    assert skipped["materialize_telemetry"]["axis_coverage"] == {}
+    assert skipped["coverage_shortfall"]
+
+    regular = await planner.preview_inspiration_keywords([_BILI], profile=profile)
+    assert regular["platform_keywords"] == {_BILI: [f"{word} 教程"]}
+    assert regular["deterministic_fill"] == 1
+
+
+@pytest.mark.parametrize("late_claim", [False, True])
+async def test_inspiration_uses_the_next_answer_before_spending_the_last_slot(
+    db: Database, late_claim: bool
+) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    digest = profile_kw_digest(profile)
+    old = "城市摄影·夜景构图"
+    if late_claim:
+        db.upsert_inspiration_axes(
+            [
+                AxisRow(
+                    interest_label="城市摄影",
+                    axis_label="光影",
+                    axis_kind="method",
+                    source="external_search",
+                )
+            ],
+            bump_usage=False,
+        )
+    else:
+        db.insert_pending_keywords(_BILI, [old], digest)
+        [seed] = db.claim_keywords(_BILI, 1)
+        db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(
+        payload={
+            "axes": [{"interest": "城市摄影", "axis_label": "逆光剪影", "axis_kind": "method"}],
+            "keywords": [
+                {
+                    "interest": "城市摄影",
+                    "axis_id_or_label": label,
+                    "platform": _BILI,
+                    "core_concept": f"城市摄影 {label}",
+                    "decoration": "教程",
+                }
+                for label in ("夜景构图", "逆光剪影")
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_max_keywords_per_platform=1,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    expected = "城市摄影 逆光剪影 教程"
+    if late_claim:
+
+        class ConcurrentSearch:
+            async def embed(self, text: str) -> list[float]:
+                if text == "逆光剪影":
+                    db.insert_pending_keywords(_BILI, [old], digest)
+                    db.claim_keywords(_BILI, 1)
+                    return [1.0, 0.0]
+                return [0.0, 1.0]
+
+        planner._inspiration_pipeline._embedding_service = ConcurrentSearch()
+    else:
+        preview = await planner.preview_inspiration_keywords([_BILI], profile=profile)
+        assert preview["platform_keywords"] == {_BILI: [expected]}
+        assert preview["metadata_by_platform"][_BILI][expected]["angle_label"] == "逆光剪影"
+        assert [row["reason"] for row in preview["rejected_reasons"][_BILI]] == ["recent_keyword"]
+        coverage = preview["materialize_telemetry"]["axis_coverage"]
+        assert coverage["城市摄影"]["axes"] == ["逆光剪影"]
+        assert preview["realized_secondary_interests"] == ["城市摄影"]
+        assert preview["deterministic_fill"] == 0
+        assert not _pending(db, _BILI, digest)
+
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, digest) == [expected]
+    if late_claim:
+        assert old in db.inflight_keywords(_BILI)
+    assert [call["caller"] for call in llm.calls] == ["discovery.keyword_inspiration"] * (
+        1 if late_claim else 2
+    )
+
+
 async def test_regular_inspiration_stage_uses_single_axis_keyword_llm_call(
     db: Database,
 ) -> None:

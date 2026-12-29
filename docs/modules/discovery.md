@@ -889,6 +889,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 搜索加分与探索依据 | B 站先按生效避雷表核对原序兴趣，取前五个相容项。别名逐项复核。前十个已知兴趣仍参与探索查重。 |
 | 灵感搜索的兴趣起点 | 按归档开关核对有效领域和标签，按完整避雷表检查兴趣及上级名称。只在有可用兴趣时探测。 |
 | 灵感词的重复提示 | 平台指引的历史示例和本地去重使用同一词池。常规词不会仅因在探索中出现过就被排除，反之亦然。 |
+| 灵感候选补位 | 在分配平台名额前排除近期及在用词族。同批的多个写法先竞争，再将余下名额交给不同的搜索方向。 |
 | 分站取词输入 | 小红书、X、抖音、YouTube、TikTok 搜索和 TikTok 标签保持各自的提示格式，完整传入紧凑查询视图。用用户消息指定数量，系统指令避免引入真实话题示例。 |
 | 分站取词容错 | 六个独立取词入口共用 `parse_platform_search_terms`。仅已完成的有效文本占用名额，异常字段可退回有效兴趣，标签仍按平台规则检查。 |
 | 自动搜索词验证 | 脚本 `benchmark_token_inputs --search-quality` 逐路核对同类细化、歧义、探索、避雷、供给不足和回复缺失。 |
@@ -1230,6 +1231,8 @@ keywords, telemetry = materialize_platform_keywords(
 行为说明：
 
 - 这是 inspiration 轴化重构的纯装配函数，不调用 LLM、不写数据库。
+- 可传 `recent_keywords_by_platform` 提供按平台分组的不可用词，`twitter` 与 `x` 在此共享记录。命中历史的模型候选返回 `recent_keyword` 拒绝原因。模型候选与方向示例共用去重集合，空缺保留在 `coverage_shortfall`。
+- `discovery.keyword_families.keyword_family_key(value)` 返回本地冷却键。沿用常规规划器的规则，折叠大小写、空格、标点和通用结尾，保留具体主体与机制。原词用于实际搜索。
 - 硬门只包含 dedup、URL、长度和平台脚本兼容；平台检索语法由 `platform_style_score()` 作为软排序信号，不再硬拒绝候选。
 - 分配按 interest × axis × platform 覆盖优先，同槽位内再按 **`is_specific` 具体性优先、`platform_style_score()` 软分次之**排序（Phase 2.1 F1.5：具体锚点候选压过复述话题名的泛化候选）；候选不足时可用 axis `example_terms` 做 `origin="deterministic_fill"` 的确定性补位（`is_specific=False`）。
 - 无法补位的槽位会在 telemetry 中返回 `coverage_shortfall`，脚本不匹配会记录 `reason="script_mismatch"`，不会硬塞跨脚本垃圾词。

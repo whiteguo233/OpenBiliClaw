@@ -45,7 +45,6 @@ import copy
 import json
 import logging
 import math
-import re
 import socket
 import sqlite3
 import time
@@ -64,6 +63,7 @@ from openbiliclaw.discovery.inspiration import (
     normalize_lens_family,
 )
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
+from openbiliclaw.discovery.keyword_families import keyword_family_key
 from openbiliclaw.discovery.pool_snapshot import (
     build_cold_start_pool_snapshot,
     build_pool_distribution_snapshot,
@@ -2122,6 +2122,12 @@ class KeywordPlanner:
             logger.exception("insert_pending_keywords failed for %s", platform)
             return 0
 
+    def _selection_history(self, platform: str, *, keyword_kind: str) -> list[str]:
+        """Read recent and active terms together for local allocation."""
+        history = self._history(platform, keyword_kind=keyword_kind)
+        history.extend(self._inflight_keywords(platform, keyword_kind=keyword_kind))
+        return history
+
     def _novel_keywords(
         self,
         platform: str,
@@ -2131,8 +2137,7 @@ class KeywordPlanner:
     ) -> list[str]:
         """Remove exact and suffix-only variants of recently consumed queries."""
 
-        history = self._history(platform, keyword_kind=keyword_kind)
-        history.extend(self._inflight_keywords(platform, keyword_kind=keyword_kind))
+        history = self._selection_history(platform, keyword_kind=keyword_kind)
         filtered = self._new_keyword_families(words, history)
         if len(filtered) != len(words):
             logger.info(
@@ -2144,13 +2149,13 @@ class KeywordPlanner:
             )
         return filtered
 
-    @classmethod
-    def _new_keyword_families(cls, words: Sequence[str], history: Sequence[str]) -> list[str]:
+    @staticmethod
+    def _new_keyword_families(words: Sequence[str], history: Sequence[str]) -> list[str]:
         """Keep the first distinct wording outside the platform's cooldown."""
-        seen = {cls._keyword_family_key(item) for item in history}
+        seen = {keyword_family_key(item) for item in history}
         filtered: list[str] = []
         for word in words:
-            key = cls._keyword_family_key(word)
+            key = keyword_family_key(word)
             if key and key not in seen:
                 seen.add(key)
                 filtered.append(word)
@@ -2174,68 +2179,6 @@ class KeywordPlanner:
         except Exception:
             logger.exception("recycle_oldest_used failed for %s", platform)
             return 0
-
-    @staticmethod
-    def _keyword_novelty_key(value: object) -> str:
-        """Normalize formatting-only query differences for exact cooldown.
-
-        This is deliberately conservative: it collapses case, spaces and
-        punctuation but does not attempt semantic similarity, which could hide
-        genuinely different long-tail searches under the same broad interest.
-        """
-        return re.sub(r"[\W_]+", "", str(value or "").strip().casefold())
-
-    @classmethod
-    def _keyword_family_key(cls, value: object) -> str:
-        """Collapse a query plus generic trailing style markers to one family.
-
-        The rule stays intentionally narrow: only suffixes that add no new
-        search subject are stripped. Different entities or mechanisms remain
-        distinct, while ``同一事件 争议`` and ``同一事件 争议 复盘`` share a
-        cooldown family.
-        """
-
-        key = cls._keyword_novelty_key(value)
-        if not key:
-            return ""
-        suffixes = (
-            "深度解析",
-            "技术解析",
-            "原理解析",
-            "复盘分析",
-            "实测评测",
-            "入门教程",
-            "完整教程",
-            "详细教程",
-            "教程",
-            "复盘",
-            "解析",
-            "分析",
-            "盘点",
-            "解说",
-            "科普",
-            "测评",
-            "评测",
-            "实测",
-            "推荐",
-            "攻略",
-            "教学",
-            "explained",
-            "tutorial",
-            "analysis",
-            "review",
-            "guide",
-            "tips",
-        )
-        changed = True
-        while changed:
-            changed = False
-            for suffix in suffixes:
-                if key.endswith(suffix) and len(key) > len(suffix):
-                    key = key[: -len(suffix)]
-                    changed = True
-                    break
-        return key
 
     def _avoid_hints(self, profile: SoulProfile | None = None) -> dict[str, dict[str, object]]:
         """Per-platform topic avoid + global style/franchise avoid (P3.1).
