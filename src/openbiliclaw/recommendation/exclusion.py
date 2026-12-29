@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -240,7 +240,7 @@ def _matches_phrase(row: Mapping[str, object], prose_terms: Sequence[str]) -> bo
 
 def recommendation_row_matches_exact(
     row: Mapping[str, object],
-    disliked_terms: Sequence[str],
+    disliked_terms: Collection[str],
 ) -> bool:
     """Return whether a structured topic field exactly matches a dislike."""
 

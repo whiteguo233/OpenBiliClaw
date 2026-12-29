@@ -2361,12 +2361,18 @@ class Database:
         self._admission_min_score = _normalize_admission_min_score(value)
 
     def set_delight_dislikes_provider(self, provider: Callable[[], Sequence[str]]) -> None:
-        """Resolve current dislikes before ranking, including after hot reload."""
+        """Resolve current dislikes for copy and delight, including after hot reload."""
         self._delight_dislikes_provider = provider
 
     def set_delight_disliked_topics(self, topics: Sequence[str]) -> None:
         """Supply a profile snapshot for standalone engines without a provider."""
         self._delight_disliked_topics = tuple(topics)
+
+    def _effective_pool_dislikes(self) -> Sequence[str]:
+        """A live override, including an empty list, supersedes a saved snapshot."""
+        if self._delight_dislikes_provider is not None:
+            return self._delight_dislikes_provider()
+        return self._delight_disliked_topics
 
     def set_publication_date_preference(self, preference: object | None) -> None:
         """Set the current Bilibili publication policy used by pool reads."""
@@ -9759,6 +9765,7 @@ class Database:
         *,
         viewed_content_keys: set[str],
         limit: int | None = None,
+        exclude_topics: frozenset[str] = frozenset(),
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Apply the Python half of the canonical availability gate.
@@ -9768,6 +9775,8 @@ class Database:
         cannot disagree about rows sitting on a temporal boundary.
         """
 
+        from openbiliclaw.recommendation.exclusion import recommendation_row_matches_exact
+
         if limit is not None and limit <= 0:
             return []
         filtered: list[dict[str, Any]] = []
@@ -9775,6 +9784,8 @@ class Database:
         for row in rows:
             row_dict = dict(row)
             if not str(row_dict.get("bvid", "")).strip():
+                continue
+            if exclude_topics and recommendation_row_matches_exact(row_dict, exclude_topics):
                 continue
             if not time_filter.allows(row_dict):
                 continue
@@ -10289,8 +10300,14 @@ class Database:
             else _viewed_content_keys
         )
         with closing(cursor):
+            from openbiliclaw.recommendation.exclusion import normalize_disliked_topics
+
+            terms = normalize_disliked_topics(self._effective_pool_dislikes())
             return self._filter_available_pool_candidate_rows(
-                cursor, viewed_content_keys=viewed_content_keys, limit=max_rows
+                cursor,
+                viewed_content_keys=viewed_content_keys,
+                limit=max_rows,
+                exclude_topics=frozenset(terms),
             )
 
     @staticmethod
@@ -12854,10 +12871,11 @@ class Database:
         pending_rows = self._load_admitted_pending_copy_rows_on(
             self.conn,
             xhs_self_nickname=xhs_self_nickname,
+            limit=None if eligible_available_first else max_rows,
             _viewed_content_keys=viewed_content_keys,
         )
         if not eligible_available_first:
-            return pending_rows[:max_rows]
+            return pending_rows
 
         copy_ready_rows = self._load_available_pool_candidate_rows_on(
             self.conn,
@@ -23279,12 +23297,9 @@ class Database:
         """Apply the same live output policy before scoring or selecting a quota."""
         from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
 
-        topics = (
-            self._delight_dislikes_provider()
-            if self._delight_dislikes_provider is not None
-            else self._delight_disliked_topics
+        return filter_recommendation_rows(
+            rows, self._effective_pool_dislikes(), restore_on_total_fuzzy_match=False
         )
-        return filter_recommendation_rows(rows, topics, restore_on_total_fuzzy_match=False)
 
     def _selected_delight_rows_on(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         """Reserve exact identities; a score boundary alone over-selects ties."""

@@ -4380,6 +4380,53 @@ async def test_public_expression_drain_caps_sixty_then_processes_tail() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True])
+async def test_copy_skips_exact_bans_before_limit_and_recovers_after_removal(
+    tmp_path: Path, live: bool
+) -> None:
+    db = Database(tmp_path / "avoid-copy.db")
+    db.initialize()
+    try:
+        for bvid, group, key, label, score in [
+            ("BVgroup", "影视混剪", "甲", "", 0.99),
+            ("BVkey", "影评", "影 视 混 剪", "", 0.98),
+            ("BVlabel", "影片", "乙", "影视混剪", 0.97),
+            ("BVsafe", "木工", "丙", "", 0.92),
+        ]:
+            db.cache_content(
+                bvid,
+                title="木工科普",
+                source="search",
+                relevance_score=score,
+                style_key="tutorial",
+                topic_group=group,
+                topic_key=key,
+                pool_topic_label=label,
+            )
+        profile = _build_profile()
+        terms = ["影视混剪", "科普"]
+        if live:
+            db.set_delight_dislikes_provider(lambda: terms)
+        else:
+            profile.preferences.disliked_topics = terms
+        llm = _CopyReadyExpressionLLM()
+        engine = RecommendationEngine(llm=llm, database=db)
+
+        assert await engine.drain_pending_expression_copy(profile=profile, limit=1) == 1
+        assert [row["bvid"] for row in db.get_pool_candidates()] == ["BVsafe"]
+        assert engine.count_pending_expression_copy_demand() == 0
+        assert await engine.drain_pending_expression_copy(profile=profile) == 0
+        assert llm.batch_sizes == [1]
+
+        terms.clear()
+        assert await engine.drain_pending_expression_copy(profile=profile) == 3
+        assert llm.batch_sizes == [1, 3]
+        assert db.count_pool_readiness()["copy_ready"] == 4
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_copy_ready_target_fills_only_deficit_and_leaves_deep_backlog() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         db = Database(Path(tmpdir) / "test.db")

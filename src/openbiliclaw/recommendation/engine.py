@@ -1897,6 +1897,13 @@ class RecommendationEngine:
         _spawn_delight()
         return completed
 
+    def _supply_pool_dislikes(self, profile: SoulProfile) -> None:
+        """Keep standalone copy and delight in sync with the supplied profile."""
+        set_topics = getattr(self._database, "set_delight_disliked_topics", None)
+        if callable(set_topics):
+            prefs = getattr(profile, "preferences", None)
+            set_topics(getattr(prefs, "disliked_topics", []) or [])
+
     async def _drain_expression_copy(
         self,
         *,
@@ -1917,6 +1924,7 @@ class RecommendationEngine:
         pass so the same items are never double-spent on LLM tokens.
         """
         async with self._expression_lock:
+            self._supply_pool_dislikes(profile)
             # Re-read canonical ready inventory *inside* the expression lock.
             # This is what prevents two queued drains from both observing the
             # same deficit and overfilling the high watermark.
@@ -2512,9 +2520,7 @@ class RecommendationEngine:
         from openbiliclaw.recommendation.delight import effective_delight_threshold
 
         prefs = getattr(profile, "preferences", None)
-        set_topics = getattr(self._database, "set_delight_disliked_topics", None)
-        if callable(set_topics):
-            set_topics(getattr(prefs, "disliked_topics", []) or [])
+        self._supply_pool_dislikes(profile)
         exploration_openness = float(getattr(prefs, "exploration_openness", 0.5))
         default_threshold = effective_delight_threshold(exploration_openness)
         dynamic_threshold = getattr(self._database, "dynamic_delight_threshold", None)
