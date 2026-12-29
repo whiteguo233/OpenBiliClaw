@@ -109,7 +109,6 @@ from openbiliclaw.soul.profile_views import (
     build_profile_catalog,
     content_interest_candidates,
     omit_empty_content_profile_fields,
-    ranked_content_interests,
 )
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
@@ -1518,12 +1517,11 @@ class ContentDiscoveryEngine:
             return record_batch_failure(PREFILTER_EXPLORE_EXEMPT_STATUS)
 
         try:
-            # Include the full eligible recall pool, even tags below the
-            # prompt's top 48. Archived domains must not re-enter via children.
-            interests = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
-            if not interests:
+            # Use the same fixed window as recall, including visible names.
+            # A conflicting interest cannot turn into positive evidence here.
+            required = [item["name"] for item in content_interest_candidates(profile)]
+            if not required:
                 return record_batch_failure(PREFILTER_NO_INTERESTS_STATUS)
-            required = [tag.name.strip() for tag in interests if tag.name.strip()]
             labels = self._embedding_prefilter_interest_labels(profile, required)
         except Exception:
             logger.warning(
@@ -3465,6 +3463,7 @@ class ContentDiscoveryEngine:
             "recall_pool_cap": CONTENT_INTEREST_POOL_CAP,
             "recall_min_similarity": INTEREST_MIN_SIMILARITY,
             "recall_policy": "centered-v5",
+            "prefilter_interest_policy": "effective-positive-v1",
             "recall_weight_bonus": INTEREST_WEIGHT_BONUS,
         }
         for attribute in (

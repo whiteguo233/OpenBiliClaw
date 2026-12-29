@@ -931,6 +931,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 | 评分缓存核对兴趣线索 | 已实现 | 预筛的向量输入和兴趣词匹配依赖三个原始字段。保留其各自的边界，避免把不同的兴趣提示当成同一条评分。 |
 | 纯 Jev 完整评估 | ✅ 实验性，默认不启用 | `eval_scorer="jev"` 替换完整评估；原生 typed questions 组合 13 项 metadata，受控主题 / IP、明确未知、纯文本、无隐式 LLM。双字节预算拆批；超限和矛盾证据分别停放、不缓存。已有有界真实链路验收，中文质量仍未认证。 |
 | 独立 Jev 语义过滤 | ✅ 默认 off | 注入 `JevSemanticFilter`，使用独立 provider 与导演共享预算；窄范围稳定避雷判断、探索保留、完整校准 cohort、隐私安全审计、失败放行。校准 enforce 只在本 wave 延期，下一 claim 强制完整评估，不永久拉黑，不替代 LLM 元数据。 |
+| 预筛兴趣窗口 | 已实现 | 预筛和评分从前 256 个合格标签里选取有效名称，跳过空值、重复和完整避雷表中的冲突。预筛包括共享区可见的名称，窗口耗尽则放行，不向窗口外补取。 |
 | evaluator prefilter shadow 证据门 | ✅ | 默认仍为 `shadow`：每个未命中评分缓存的候选先生成不含标题、URL、正文或原始画像的审计决策，LLM 返回后用随机 decision id 回填原始模型分数和统一 admission 阈值结果；provider / parse 失败在产品评分路径可保守结算为 0，但审计行保持 unjoined，绝不把合成 0 伪装成 eventual LLM score。required-interest 集合与实际 embedding 输入使用同一份按权重排序的 top-256；无 embedding service 也使用固定域分隔 digest namespace 落下可连接证据，`profile_interests_missing` 与缺失/异常向量一并作为 degraded fail-open 进入 gate。审计写失败同样 fail-open。即使显式配置 `enforce`，当前批无法完整生成并持久化每条决策证据时也整批保留 LLM 路径；`scripts/evaluate_prefilter_shadow_gate.py` 只读冻结 retained cohort 并计算 §6.4 gate，从不自动切换 `enforce`。 |
 | evaluator learned scorer shadow 证据门 | ✅ | `[discovery].eval_scorer` 默认 `llm`；`shadow` 并跑 learned + 完整 LLM、由 LLM 决定 relevance 并积累完整隐私安全对照；人工通过 gate 后才可显式选 `learned`，且仅在 LLM 元数据完整、本批审计完整落库时由 learned 覆盖 relevance。当前两种校准模式都继续调用 LLM，不承诺降本。学习器不可用、异常、长度 / 数值 / 维度 / digest 非法或审计失败均 fail-open 到 LLM。只读 gate 要求 ≥100 完整对照、telemetry coverage=1、存在 admission、Spearman≥0.5、admission delta≤2%、admitted coverage≥90%，缺失指标一律失败，且从不自动改配置。 |
 | 5.6 发现引擎编排 | ✅ | 并发执行策略 + 高分去重 + 直接 discover 缓存收口；runtime 正常路径通过待评估池 admission 到 SQLite 推荐池 |
@@ -1051,7 +1052,7 @@ discovery 不是“把整个找片过程都交给 LLM”。当前实现里，LLM
 
 `evaluate_content()` 和 `evaluate_content_batch()` 在同一批长尾兴趣内检查完全相同的向量。发生重合时，分别核对标题、可见简介和正文。批量简介只用已有的前 400 字，单条保留原长度。英文词在相邻拉丁字母和数字处检查边界，中文允许连续短语。该判断只限制逐条提示，候选保留原有评分机会。启用向量服务时，评分缓存的语义召回标识包含本策略版本。无额外参数或请求。
 
-`evaluate_content()`、`evaluate_content_batch()` 通过 `ranked_content_interests()` 获取匹配兴趣。启用归档过滤后，跳过已归档领域及其下的细分兴趣。长尾候选从排名前 256 的兴趣中跳过共享列表已选的名称。向量预筛读取相同排名的前 256 个标签。没有可用兴趣时不因预筛拒绝候选。
+`evaluate_content()` 和 `evaluate_content_batch()` 通过 `content_interest_candidates()` 获取用于比较的兴趣。按开关排除已归档领域及其子兴趣，按权重稳定排序，限前 256 个标签，再移除空名、重复与避雷冲突。评分补充提示跳过实际共享的名称，预筛要求窗口内全部正向名称的向量可用。缺少必需兴趣或完全冲突时保留候选。预筛向量命名空间加入 `prefilter_interest_policy=effective-positive-v1`，新旧样本分开审计。
 
 `scripts/run_profile_diet_ab.py` 的回放引擎在候选传输审计中对对照组应用相同的空字段省略规则。`_evaluation_profile_summary()` 接受 `SoulProfile`，返回字典。该处理限于比较候选传输格式的实验，保留旧画像实验与应用回退路径原有行为。见[评分对照说明](../testing/2026-12-27-token-quality.md#批量评分分项复核)。
 

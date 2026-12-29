@@ -99,6 +99,8 @@ Live copy retains up to five explicit interests per card. When fewer than
 three are explicit, semantic evidence can fill the list to three. Discovery
 keeps the original recall limit.
 
+The embedding prefilter uses the full `content_interest_candidates(profile)` window, including compact names. Duplicates and exclusions leave a gap at the end of the original 256 slots. If no usable names remain or any required embedding is missing, keep the batch for scoring. The audit namespace tracks this policy separately from older prefilter samples.
+
 Scoring, semantic filtering, copy and Director provide `effective_dislikes`
 when compacting the profile. This also checks exclusions outside the serialized
 window. Match whole categories and qualified phrases before capping positive

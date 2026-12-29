@@ -35,7 +35,7 @@ classic CLI / API → source date preferences + PoolCurator → selection → re
 active profile names + recent signals → two new leaders → limited category penalty relief
 batch copy → reject echoed settings → match IDs → check quotes → save valid pairs or use existing copy
 pool copy retries → check against duplicate and accepted reasons from the same original batch
-profile → apply archive setting before flattening → ranked tags for prefilter, scoring and copy
+profile → apply archive setting before flattening → top 256 → exclude disliked names → prefilter / scoring / copy
 explore → match names → check repeated embedding coordinates in cache → apply search budget
 scoring and copy → check positive labels against all dislikes → fill shared interests → match remaining names
 eligible tags → interest_matching → discovery hints / live copy / platform query checks

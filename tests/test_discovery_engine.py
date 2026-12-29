@@ -1889,6 +1889,104 @@ async def test_embedding_prefilter_includes_long_tail_recall_interests() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+async def test_prefilter_respects_current_dislikes_before_embedding(
+    tmp_path: Path, mode: str
+) -> None:
+    profile = SoulProfile()
+    profile.preferences.interests = [
+        InterestTag(name, "摄影", weight=1 - i / 100)
+        for i, name in enumerate(["摄影", "#AI#", "器材抽奖直播", "天文摄影"])
+    ]
+    profile.preferences.disliked_topics = [
+        *(f"无关话题{i}" for i in range(100)),
+        "摄 影",
+        "ai",
+        "抽奖直播",
+    ]
+    blocked = {"摄影", "#AI#", "器材抽奖直播"}
+    embedding = _CountingEmbeddingService(
+        {
+            **{name: _LOW_SIM_VEC for name in blocked},
+            "天文摄影": _MATCH_VEC,
+            "旧方向": _LOW_SIM_VEC,
+            "新方向": _MATCH_VEC,
+        }
+    )
+    cards = [
+        DiscoveredContent(bvid="BVpast", title="旧方向", source_strategy="trending"),
+        DiscoveredContent(bvid="BVnew", title="新方向", source_strategy="trending"),
+    ]
+    llm = _DynamicBatchLLMService()
+    database = Database(tmp_path / "dislikes.db")
+    database.initialize()
+    try:
+        engine = ContentDiscoveryEngine(
+            llm_service=llm,
+            database=database,
+            embedding_service=embedding,
+            eval_prefilter_mode=mode,
+        )
+        scores = await engine.evaluate_content_batch(cards, profile, batch_size=2)
+        rows = database.query_prefilter_shadow_audit()
+        assert len(rows) == 2
+        assert sum(int(row["would_filter"]) for row in rows) == 1
+        assert blocked.isdisjoint(embedding.calls)
+        assert "天文摄影" in embedding.calls
+        assert scores == ([0.8, 0.8] if mode == "shadow" else [0.05, 0.8])
+        sent = [row["title"] for row in _batch_prompt_items(llm.user_inputs[0])]
+        assert sent == (["旧方向", "新方向"] if mode == "shadow" else ["新方向"])
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
+async def test_prefilter_cannot_reuse_a_veto_after_all_required_interests_drop_out(
+    tmp_path: Path,
+) -> None:
+    def build_profile(blocked: int) -> SoulProfile:
+        profile = SoulProfile()
+        profile.preferences.interests = [
+            *(InterestTag(f"第{i}场抽奖直播", "", weight=1.0) for i in range(blocked)),
+            InterestTag("天文摄影", "", weight=0.7),
+        ]
+        profile.preferences.disliked_topics = ["抽奖直播"]
+        return profile
+
+    def cards() -> list[DiscoveredContent]:
+        return [
+            DiscoveredContent(bvid="BVpast", title="旧方向", source_strategy="trending"),
+            DiscoveredContent(bvid="BVnew", title="新方向", source_strategy="trending"),
+        ]
+
+    embedding = _CountingEmbeddingService(
+        {"天文摄影": _MATCH_VEC, "旧方向": _LOW_SIM_VEC, "新方向": _MATCH_VEC}
+    )
+    llm = _DynamicBatchLLMService()
+    database = Database(tmp_path / "window.db")
+    database.initialize()
+    try:
+        engine = ContentDiscoveryEngine(
+            llm_service=llm,
+            database=database,
+            embedding_service=embedding,
+            eval_prefilter_mode="enforce",
+        )
+        # The last eligible label moves outside the first 256 slots.
+        first = await engine.evaluate_content_batch(cards(), build_profile(255))
+        assert first == [0.05, 0.8]
+        embedding.calls.clear()
+        second = await engine.evaluate_content_batch(cards(), build_profile(256))
+        assert second == [0.8, 0.8]
+        assert not embedding.calls
+        assert len(llm.user_inputs) == 2
+        rows = database.query_prefilter_shadow_audit()
+        assert sum(row["embedding_status"] == "profile_interests_missing" for row in rows) == 2
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
 async def test_embedding_prefilter_required_set_matches_weight_ranked_top_256() -> None:
     profile = SoulProfile()
     profile.preferences.interests = [
