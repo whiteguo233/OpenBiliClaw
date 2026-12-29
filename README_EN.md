@@ -455,7 +455,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Awareness · compact history → cite current events → save each batch          │
 │  Portrait & awareness · keep subsecond ties → check votes and citations       │
-│  Discovery · date and views → score → separate omissions from lost claims     │
+│  Discovery · check views → track missed scores → back off on empty batches    │
 │  Scoring · mark exploration per item → series cap → topic and creator ties    │
 │  Negative examples · check later likes per item & platform → UTC age → score  │
 │  Evaluation cancelled → requeue. Provider error → reuse valid results         │

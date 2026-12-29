@@ -243,12 +243,8 @@ class CandidateEvalCoordinator:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    delay = _TRANSIENT_BACKOFF_SECONDS[
-                        min(self._transient_streak, len(_TRANSIENT_BACKOFF_SECONDS) - 1)
-                    ]
-                    self._transient_streak += 1
+                    delay = self._back_off_transient()
                     self.last_error = str(exc)
-                    self._backoff_until = max(self._backoff_until, self.time_fn() + delay)
                     self.state = "backoff"
                     logger.exception(
                         "candidate evaluation tick failed; backing off %.0fs: %s",
@@ -457,14 +453,28 @@ class CandidateEvalCoordinator:
                 self._record_failure(exc)
                 continue
 
-            self.last_error = (
-                "evaluation_refused: inputs or evidence require attention; automatic retry stopped"
-                if int(result.get("blocked", 0)) > 0
-                else ""
-            )
             self.last_batch_seconds = float(getattr(outcome, "elapsed_seconds", 0.0) or 0.0)
             self.last_cached = int(result.get("cached", 0))
             self.last_rejected = int(result.get("rejected", 0))
+            evaluated = int(result.get("evaluated", 0))
+            blocked = int(result.get("blocked", 0))
+            if not (evaluated or blocked or self.last_cached) and result.get("unanswered", 0):
+                # complete_claim already returned these rows. A whole batch omitted
+                # after split retries must not spend its retry budget in a tight loop.
+                # Count concurrent misses within one cooldown as a single incident.
+                if self._backoff_until <= self.time_fn() and not self._paused:
+                    self.last_error = "evaluation_response_missing"
+                    delay = self._back_off_transient()
+                    logger.warning(
+                        "candidate evaluation missing all scores; backing off %.0fs", delay
+                    )
+                continue
+
+            self.last_error = (
+                "evaluation_refused: inputs or evidence require attention; automatic retry stopped"
+                if blocked
+                else ""
+            )
             if self._rate_limit_streak > 0 or self._transient_streak > 0:
                 logger.info(
                     "candidate evaluation recovered after backoff: cached=%d rejected=%d",
@@ -473,7 +483,7 @@ class CandidateEvalCoordinator:
                 )
             self._rate_limit_streak = 0
             self._transient_streak = 0
-            if int(result.get("evaluated", 0)) > 0 and self.last_cached <= 0:
+            if evaluated > 0 and self.last_cached <= 0:
                 self._zero_cache_streak += 1
             elif self.last_cached > 0:
                 self._zero_cache_streak = 0
@@ -511,7 +521,7 @@ class CandidateEvalCoordinator:
             ]
             self._rate_limit_streak += 1
             backoff = max(delay, self._retry_after_seconds(exc))
-            self._backoff_until = now + backoff
+            self._backoff_until = max(self._backoff_until, now + backoff)
             logger.warning(
                 "candidate evaluation rate limited; backing off %.0fs (streak=%d): %s",
                 backoff,
@@ -531,12 +541,17 @@ class CandidateEvalCoordinator:
         if kind not in {"timeout", "connection", "server_error"}:
             logger.warning("candidate evaluation worker failed: %s", exc)
             return
+        self._back_off_transient(self._retry_after_seconds(exc))
+        logger.warning("candidate evaluation worker failed: %s", exc)
+
+    def _back_off_transient(self, retry_after: float = 0.0) -> float:
         delay = _TRANSIENT_BACKOFF_SECONDS[
             min(self._transient_streak, len(_TRANSIENT_BACKOFF_SECONDS) - 1)
         ]
         self._transient_streak += 1
-        self._backoff_until = now + max(delay, self._retry_after_seconds(exc))
-        logger.warning("candidate evaluation worker failed: %s", exc)
+        now = float(self.time_fn())
+        self._backoff_until = max(self._backoff_until, now + max(delay, retry_after))
+        return self._backoff_until - now
 
     async def _wait_for_activity(self, timeout: float) -> None:
         observed_generation = self._generation
