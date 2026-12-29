@@ -83,7 +83,9 @@ def _parse_sse(body: str) -> list[tuple[str, dict[str, Any]]]:
     events: list[tuple[str, dict[str, Any]]] = []
     for block in body.split("\n\n"):
         block = block.strip()
-        if not block:
+        # A slow agent can send heartbeat comments between any two events.
+        # Invalid or absent JSON on real event frames must still fail.
+        if not block or all(line.startswith(":") for line in block.splitlines()):
             continue
         event = ""
         data = ""
@@ -574,14 +576,6 @@ def test_durable_fallback_reruns_agent_loop_for_orphaned_streaming_turn(
         assert dialogue.legacy_calls == []
 
 
-def _parse_sse_tolerant(body: str) -> list[tuple[str, dict[str, Any]]]:
-    """Parse SSE frames while skipping heartbeat comment blocks (``: ping``)."""
-    frames = [
-        block for block in body.split("\n\n") if block.strip() and not block.strip().startswith(":")
-    ]
-    return _parse_sse("\n\n".join(frames))
-
-
 class SlowAgentDialogue(FakeAgentDialogue):
     """Dialogue double with a silent gap between two agent events."""
 
@@ -605,16 +599,23 @@ def test_agent_stream_emits_heartbeat_during_silent_gap(
     The real events must still arrive intact around the heartbeat lines.
     """
     monkeypatch.setattr(app_module, "_SSE_HEARTBEAT_INTERVAL_SECONDS", 0.05)
-    app = _app(tmp_path, SlowAgentDialogue(gap_seconds=0.3))
+    dialogue = SlowAgentDialogue(gap_seconds=0.3)
+    app = _app(tmp_path, dialogue)
+    payload = {"turn_id": "slow-turn", "message": "你好", "streaming": True}
 
     with TestClient(app) as client:
-        response = client.post("/api/chat/agent/stream", json={"message": "你好"})
+        assert client.post("/api/chat/turns", json=payload).status_code == 200
+        response = client.post("/api/chat/agent/stream", json=payload)
+        replay = client.post("/api/chat/agent/stream", json=payload)
 
     assert response.status_code == 200
     assert ": ping" in response.text
-    events = _parse_sse_tolerant(response.text)
+    events = _parse_sse(response.text)
     assert [event for event, _data in events] == ["thinking", "final", "done"]
     assert events[2][1]["reply"] == "想好了"
+    assert replay.status_code == 200
+    assert _parse_sse(replay.text) == events
+    assert len(dialogue.agent_calls) == 1
 
 
 def test_chat_agent_ping_endpoint_streams_numbered_events(
