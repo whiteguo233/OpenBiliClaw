@@ -6391,6 +6391,28 @@ async def test_sparse_evaluation_profiles_elide_blank_dates_only_on_new_wire() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["production", "sparse-json"])
+async def test_batch_cache_separates_replay_profile_rendering(transport: str) -> None:
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, evaluation_candidate_transport=transport, eval_prefilter_mode="off"
+    )
+    profile = _build_profile()
+    for compact in (False, True, True, False):
+        engine.compact_evaluation_json = compact
+        item = DiscoveredContent(bvid="BVreplay", title="纸飞机设计", source_strategy="search")
+        assert await engine.evaluate_content_batch([item], profile) == [0.8]
+
+    assert len(llm.user_inputs) == 2
+    normal, compacted = llm.user_inputs
+    assert normal != compacted
+    assert _json_prompt_block(normal, "profile_interests") == _json_prompt_block(
+        compacted, "profile_interests"
+    )
+    assert _batch_prompt_items(normal) == _batch_prompt_items(compacted)
+
+
+@pytest.mark.asyncio
 async def test_evaluate_batch_compact_json_minifies_profile_and_content_blocks() -> None:
     llm = _RecordingBatchLLMService()
     engine = ContentDiscoveryEngine(llm_service=llm, compact_evaluation_json=True)

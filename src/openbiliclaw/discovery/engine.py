@@ -3713,10 +3713,14 @@ class ContentDiscoveryEngine:
         transport_suffix = (
             "" if candidate_transport == "production" else f":transport:{candidate_transport}"
         )
-        if getattr(self, "_eval_scorer", "llm") == "jev":
+        if is_jev:
             evaluator = self._jev_evaluator
             assert evaluator is not None
             transport_suffix += f":evaluator:{evaluator.cache_namespace}"
+        elif getattr(self, "compact_evaluation_json", False):
+            # The replay-only rendering changes the actual user message.
+            # Do not let a warm control arm stand in for the experiment.
+            transport_suffix += ":compact-json"
         version = _SPARSE_EVAL_CACHE_VERSION if sparse else _EVAL_BATCH_CACHE_VERSION
         return (
             f"{version}:batch:"
