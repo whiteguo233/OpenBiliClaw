@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
+from scripts import benchmark_token_inputs
 from scripts.benchmark_token_inputs import (
     run_awareness_benchmark,
     run_benchmark,
@@ -48,6 +50,8 @@ async def test_embedding_replay_counts_new_provider_requests_and_checks_card_evi
         assert row["calls_after_discovery"] == row["read_only_calls"] == 0
         assert 0 < row["input_bytes"] <= budget
         assert row["input_tokens"] == row["input_chars"] > 0
+        assert row["scripted_replies"] == row["scripted_output_tokens"] == 0
+        assert row["measured_total_tokens"] == row["input_tokens"]
         assert "月食" not in json.dumps(row, ensure_ascii=False)
 
 
@@ -204,9 +208,36 @@ async def test_benchmark_preserves_grounding_and_limits_replay_work() -> None:
 
 @pytest.mark.asyncio
 async def test_benchmark_supports_a_counter_without_a_tokenizer_dependency() -> None:
-    report = await run_benchmark(count_tokens=len)
-    for stats in report.values():
-        assert stats["input_tokens"] == stats["input_chars"]
+    # One marker per separate string catches accidental concatenation across calls.
+    report = await run_benchmark(count_tokens=lambda s: len(s) + 1)
+    for case, stats in report.items():
+        assert stats["input_tokens"] == stats["input_chars"] + stats["calls"]
+        replies = 0 if case in {"search", "explore"} else stats["calls"]
+        assert stats["scripted_replies"] == replies
+        assert stats["scripted_output_tokens"] == stats["scripted_output_chars"] + replies
+    totals = benchmark_token_inputs.summarize_usage(report)
+    assert totals["input_only_calls"] == 2
+    assert totals["calls"] == totals["scripted_replies"] + 2
+    assert totals["measured_total_tokens"] == sum(
+        row["input_tokens"] + row["scripted_output_tokens"] for row in report.values()
+    )
+
+
+def test_offline_cli_marks_unpaired_requests_and_omits_unmeasured_tokens(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["benchmark_token_inputs", "--platform-queries"])
+    benchmark_token_inputs.main()
+    result = json.loads(capsys.readouterr().out)
+    totals = result["totals"]
+    assert totals["calls"] == totals["scripted_replies"] == len(result["cases"]) == 12
+    assert totals["input_only_calls"] == 0
+    assert totals["scripted_output_bytes"] == sum(
+        row["scripted_output_bytes"] for row in result["cases"].values()
+    )
+    assert totals["scripted_output_chars"] > 0
+    assert "measured_total_tokens" not in totals
+    assert "input_tokens" not in totals
 
 
 @pytest.mark.asyncio
@@ -238,9 +269,18 @@ async def test_retry_stress_counts_failed_input_and_recovers_valid_siblings() ->
         assert report[name]["batch_sizes"] == [16]
     assert report["all_invalid"]["correct_scores"] == 0
     assert report["all_invalid"]["input_tokens"] > report["healthy"]["input_tokens"]
+    assert report["pair"]["scripted_output_tokens"] == 3 * len("unparseable")
+    assert report["truncated_member"]["scripted_replies"] == 2
+    assert report["healthy"]["scripted_output_bytes"] > report["healthy"]["scripted_output_chars"]
     for stats in report.values():
         assert stats["calls"] == len(stats["batch_sizes"]) <= 7
         assert stats["input_tokens"] == stats["input_chars"]
+        assert stats["scripted_replies"] == stats["calls"]
+        assert stats["scripted_output_tokens"] == stats["scripted_output_chars"] > 0
+        assert (
+            stats["measured_total_tokens"]
+            == stats["input_tokens"] + stats["scripted_output_tokens"]
+        )
         assert stats["invalid_accepted"] == 0
 
 

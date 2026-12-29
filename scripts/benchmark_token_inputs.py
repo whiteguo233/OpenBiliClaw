@@ -2,8 +2,10 @@
 
 Run with `python -m scripts.benchmark_token_inputs`. The default counter needs
 no tokenizer or network. Optional tiktoken encodings may download vocabulary
-files on first use. Only aggregate counts are emitted. Measure a different
-revision by putting that revision's src directory first on PYTHONPATH.
+files on first use. The totals include each synthetic reply and retry. An
+input-only call measures an embedding or just a prompt; its output is not
+estimated. Provider overhead, hidden reasoning and billing are out of scope.
+Measure a different revision by putting its src directory first on PYTHONPATH.
 """
 
 from __future__ import annotations
@@ -127,7 +129,7 @@ class _RetryCase:
 
 
 class _Recorder:
-    """Collect request sizes and respond with known IDs in reverse order."""
+    """Measure each request and its synthetic reply, including damaged replies."""
 
     def __init__(self, count_tokens: _TokenCounter | None, retry: _RetryCase | None = None) -> None:
         self.count_tokens = count_tokens
@@ -136,19 +138,42 @@ class _Recorder:
         self.scope = ""
 
     def record(self, case: str, text: str) -> dict[str, Any]:
-        stats = self.report.setdefault(case, {"calls": 0, "input_chars": 0, "input_bytes": 0})
+        stats = self.report.setdefault(
+            case,
+            {
+                "calls": 0,
+                "input_chars": 0,
+                "input_bytes": 0,
+                "scripted_replies": 0,
+                "scripted_output_chars": 0,
+                "scripted_output_bytes": 0,
+            },
+        )
         stats["calls"] += 1
         stats["input_chars"] += len(text)
         stats["input_bytes"] += len(text.encode())
         if self.count_tokens is not None:
             stats["input_tokens"] = stats.get("input_tokens", 0) + self.count_tokens(text)
+            stats.setdefault("scripted_output_tokens", 0)
+            stats["measured_total_tokens"] = stats["input_tokens"] + stats["scripted_output_tokens"]
         return stats
+
+    def reply(self, stats: dict[str, Any], content: str) -> LLMResponse:
+        """Count the raw reply before parsing or recovery, separately from its input."""
+        stats["scripted_replies"] += 1
+        stats["scripted_output_chars"] += len(content)
+        stats["scripted_output_bytes"] += len(content.encode())
+        if self.count_tokens is not None:
+            tokens = self.count_tokens(content)
+            stats["scripted_output_tokens"] += tokens
+            stats["measured_total_tokens"] += tokens
+        return LLMResponse(content=content, provider="test")
 
     async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> LLMResponse:
         stats = self.record(self.scope, "".join(row["content"] for row in messages))
         active = _section(messages[-1]["content"], "active_list")
         stats["settlement_targets"] = len(active.get("insights", []))
-        return LLMResponse(content='{"candidates":[],"settles":[]}', provider="test")
+        return self.reply(stats, '{"candidates":[],"settles":[]}')
 
     async def complete_structured_task(
         self, *, system_instruction: str, user_input: str, caller: str = "", **kwargs: Any
@@ -189,7 +214,7 @@ class _Recorder:
             rows = payload["items"] if isinstance(payload, dict) else payload
             stats.setdefault("batch_sizes", []).append(len(rows))
             if self.retry and self.retry.rejects(rows):
-                return LLMResponse(content="unparseable", provider="test")
+                return self.reply(stats, "unparseable")
             key = "id" if "id" in rows[0] else "bvid"
             results: list[dict[str, object] | None] = [
                 None
@@ -198,11 +223,11 @@ class _Recorder:
                 for row in reversed(rows)
             ]
             if self.retry and self.retry.fault and stats["calls"] == 1:
-                return LLMResponse(content=self.retry.damaged_reply(results), provider="test")
+                return self.reply(stats, self.retry.damaged_reply(results))
             data = {"results": results}
         else:
             data = self._copy(user_input, stats, case)
-        return LLMResponse(content=json.dumps(data, ensure_ascii=False), provider="test")
+        return self.reply(stats, json.dumps(data, ensure_ascii=False))
 
     def _insight(self, system: str, user: str) -> LLMResponse:
         stats = self.record(self.scope, system + user)
@@ -230,7 +255,7 @@ class _Recorder:
         result = [
             {"hypothesis": "用户可能关注摄影的实际操作", "evidence": evidence, "confidence": 0.6}
         ]
-        return LLMResponse(content=json.dumps(result), provider="test")
+        return self.reply(stats, json.dumps(result))
 
     def _awareness(self, system: str, user: str) -> LLMResponse:
         stats = self.record(self.scope, system + user)
@@ -262,7 +287,7 @@ class _Recorder:
             retracted=sum("(已撤销)" in item.get("context", "") for item in events),
         )
         note = {"observation": "用户对夸张标题给了负反馈。", "source_event_ids": negatives}
-        return LLMResponse(content=json.dumps({"notes": [note], "confusions": []}), provider="test")
+        return self.reply(stats, json.dumps({"notes": [note], "confusions": []}))
 
     @staticmethod
     def _copy(user: str, stats: dict[str, Any], case: str) -> object:
@@ -403,7 +428,7 @@ class _PlatformQueryProbe:
             dislike_preserved="理财荐股" in summary["disliked_topics"],
         )
         payload = {self.field: self.reply} if self.reply is not None else {}
-        return LLMResponse(content=json.dumps(payload), provider="test")
+        return self.recorder.reply(stats, json.dumps(payload))
 
     async def search(self, word: str, **kwargs: object) -> list[Any]:
         self.terms.append(word)
@@ -775,7 +800,25 @@ async def run_awareness_benchmark(*, count_tokens: _TokenCounter | None = None) 
     return recorder.report
 
 
+def summarize_usage(report: _Report) -> dict[str, int]:
+    """Sum measured text only, without adding per-case quality metrics."""
+    fields: tuple[str, ...] = (
+        "calls",
+        "input_chars",
+        "input_bytes",
+        "scripted_replies",
+        "scripted_output_chars",
+        "scripted_output_bytes",
+    )
+    if report and all("input_tokens" in stats for stats in report.values()):
+        fields += ("input_tokens", "scripted_output_tokens", "measured_total_tokens")
+    totals = {key: sum(stats[key] for stats in report.values()) for key in fields}
+    totals["input_only_calls"] = totals["calls"] - totals["scripted_replies"]
+    return totals
+
+
 def main() -> None:
+    """Print counts and quality checks for one independent workload."""
     """Print one aggregate JSON report for the selected checkout."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
@@ -842,7 +885,8 @@ def main() -> None:
     elif args.insight:
         run = run_insight_benchmark
     report = asyncio.run(run(count_tokens=counter))
-    print(json.dumps({"encoding": args.encoding, "cases": report}, indent=2, sort_keys=True))
+    result = {"encoding": args.encoding, "cases": report, "totals": summarize_usage(report)}
+    print(json.dumps(result, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
