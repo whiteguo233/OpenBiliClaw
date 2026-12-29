@@ -196,6 +196,7 @@
 | 待通知推荐 | 已实现 | 在同一次查询中跳过不合时效、日期和当前偏好的记录，再选首条。全量命中短语时不发送。 |
 | 同批负反馈 | 已实现 | 可见推荐 ID 通过 `idx_recommendations_batch_dislikes` 定位同次写入的负反馈，再按内容身份核对最新偏好。批次标记不上送。 |
 | 队列日期复核 | 已实现 | 每次扫描按来源解析严格日期范围。领取名额、待评就绪计数、入库顺序与份额统计跳过暂不可用的行，放宽范围后可以重新选择。 |
+| 领取后的日期复核 | 已实现 | 对已经领取或刚完成评分的一组记录做一次只读日期筛选，返回当前不符合严格范围的 ID。 |
 | 候选评估取消 | 已实现 | 租约匹配才归还原队列，重复取消和过期租约不改后续任务。时效复审已设置的下次可评估时间继续生效。 |
 | 来源主题保留 | 已实现 | 领取、评估、入池及推荐历史信号可沿用首次写入的主题键，与评分大类分列。无需变更表结构。 |
 | 旧搜索主题核对 | 已实现 | 只对当前窗口内缺键的 B 站搜索记录查找。队列已入池，缓存与原队列的平台、策略、内容身份及关键词编号完全匹配，关键词的创建和使用时间与入池顺序一致才复用。已有主题或证据冲突时保留原值。 |
@@ -651,6 +652,7 @@ cached_bilibili = db.get_unrecommended_content(
 - `persist_claimed_discovery_candidate_evaluations(..., claim_token=...)` 返回实际更新的 ID 集合，只接受仍为 `evaluating` 且 token 匹配的行；完成后清空 token / claimed_at。`reset_claimed_discovery_candidates_to_pending()` 使用相同所有权条件，因此旧 worker 不能覆盖或释放重新领取的行。
 - `requeue_discovery_candidate_for_temporal_review(candidate_id, reason="")` 以 CAS 方式把仍为 `evaluating/evaluated` 的单行恢复为 `pending_eval` 并清理 claim；三态 admission 与等待扫描在 `review_due` 时复用它，保留完整 temporal 证据作为复审审计输入，不把复审当失败 attempt。
 - `set_source_publication_date_preferences()` 同时作用于本轮入队、领取、待入库和有效库存。`count_discovery_candidates_by_status()` 的 `pending_eval` 保留物理条数，`pending_eval_ready` 只计当前严格日期范围内且复审退避已结束的待评行。`claim_discovery_candidates_for_eval()` 在来源轮转窗口内只计符合条件的记录，选定后再读完整载荷。
+- `get_date_excluded_discovery_ids(rows)` 使用候选自身的平台和发布日期，返回本轮严格偏好暂时排除的 ID 集合。调用前归还只对持有相同租约的记录生效，已完成的评分仍然落库。
 - 下列等候入库、原始供给和按来源统计接口都先按各自平台的严格日期范围过滤，时效判定和来源份额规则在此基础上生效。
 - `get_evaluated_discovery_candidates_for_admission(limit=..., preferred_source_platforms=None)` 读取已完成评估但尚未写入 `content_cache` 且 disposition 为 `eligible` 的行，供池子从满池降回目标以下后重试 admission；pipeline 每轮读取前会把 `review_due` 等待行重排到 `pending_eval`、把 `expired` 行终态化。v0.3.181+（份额公平 spec 2026-07-20）：传入 `preferred_source_platforms` 时用 `CASE WHEN source_platform IN (…) THEN 0 ELSE 1 END` 把欠份额来源排到 FIFO 前面，防止超份额积压霸占取行窗口；缺省不传时排序与旧 `evaluated_at ASC` 逐字节一致。
 - `count_evaluated_discovery_candidates_by_source()`（v0.3.181+）按 family 统计 disposition 为 `eligible` 的 `status='evaluated'` 待入池供给。

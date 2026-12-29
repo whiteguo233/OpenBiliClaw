@@ -30,7 +30,7 @@ from openbiliclaw.llm.base import classify_llm_unavailability
 from openbiliclaw.sources.platforms import source_family as _source_family
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
 
@@ -563,10 +563,30 @@ class DiscoveryCandidatePipeline:
             return max_wait
         return max(0.0, max_wait - max(0.0, float(self.time_fn()) - first_seen))
 
+    def _date_excluded_ids(self, rows: Sequence[dict[str, Any]]) -> set[int]:
+        check = getattr(self.database, "get_date_excluded_discovery_ids", None)
+        return set(check(rows)) if callable(check) else set()
+
     async def evaluate_claim(self, claim: CandidateEvalClaim, profile: Any) -> CandidateEvalOutcome:
         """Run evaluator I/O and optional evidence audits, but never admit content."""
 
         started = self.time_fn()
+        # A profile lookup can span a policy change or a local date boundary.
+        excluded = self._date_excluded_ids(claim.rows)
+        if excluded:
+            self.database.cancel_discovery_evaluation_claim(
+                sorted(excluded), claim_token=claim.token
+            )
+            keep = [i for i, row in enumerate(claim.rows) if int(row["id"]) not in excluded]
+            claim = CandidateEvalClaim(
+                token=claim.token,
+                rows=tuple(claim.rows[i] for i in keep),
+                items=tuple(claim.items[i] for i in keep),
+            )
+            if not keep:
+                return CandidateEvalOutcome(
+                    claim=claim, scores=(), elapsed_seconds=max(0.0, self.time_fn() - started)
+                )
         scores = await self.discovery_engine.evaluate_content_batch(
             list(claim.items),
             profile,
@@ -592,6 +612,9 @@ class DiscoveryCandidatePipeline:
         """Persist and admit one completed claim while honoring token ownership."""
 
         claim = outcome.claim
+        if not claim.rows:
+            self.last_admitted_items = []
+            return {"evaluated": 0, "cached": 0, "rejected": 0, "stale": 0}
         rows = list(claim.rows)
         items = list(claim.items)
         scores = list(outcome.scores)
@@ -608,6 +631,9 @@ class DiscoveryCandidatePipeline:
         )
         durable_rows = self._durable_candidate_rows(updated_ids)
         durable_by_id = {int(row["id"]): row for row in durable_rows}
+        # Scoring may have crossed a settings change. Preserve the completed
+        # score in the waiting queue until that source's window allows it.
+        excluded = self._date_excluded_ids(durable_rows)
 
         accepted: list[tuple[dict[str, Any], DiscoveredContent]] = []
         rejected = 0
@@ -672,7 +698,8 @@ class DiscoveryCandidatePipeline:
                 )
                 rejected += 1
                 continue
-            accepted.append((durable_row, item))
+            if candidate_id not in excluded:
+                accepted.append((durable_row, item))
 
         admitted_items: list[DiscoveredContent] = []
         cached, admission_rejected = self._admit_until_full(

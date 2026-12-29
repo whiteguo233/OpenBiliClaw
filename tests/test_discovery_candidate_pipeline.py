@@ -17,6 +17,7 @@ from openbiliclaw.discovery.candidate_pool import (
     row_to_discovered_content,
 )
 from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
+from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
 from openbiliclaw.storage.database import Database
 
 from .test_search_strategy import _build_profile
@@ -367,6 +368,92 @@ async def test_source_topics_stay_distinct_through_evaluation_without_extra_embe
         )
         assert [tuple(row) for row in rows] == [(key, key, "摄影") for key in keys]
         assert not set(keys).intersection(embeddings.sent)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_one", [True, False])
+async def test_date_change_after_claim_avoids_sending_ineligible_rows(
+    tmp_path: Path, keep_one: bool
+) -> None:
+    db = Database(tmp_path / "before-dispatch.db")
+    db.initialize()
+    try:
+        writes = [
+            DiscoveryCandidateWrite(
+                candidate_key=f"bilibili:BV{i}",
+                source_platform="bilibili",
+                source_strategy="search",
+                content_id=f"BV{i}",
+                title=f"作品{i}",
+                published_at="2026-07-01T00:00:00Z" if keep_one and i == 1 else "",
+            )
+            for i in range(3)
+        ]
+        assert db.enqueue_discovery_candidates(writes) == 3
+        engine = _BatchRecordingEvalEngine()
+        pipeline = DiscoveryCandidatePipeline(database=db, discovery_engine=engine)
+        claim = pipeline.claim_batch(limit=3)
+        assert claim is not None
+        db.set_source_publication_date_preferences(
+            {"bilibili": PublicationDatePreference("custom", start_date="2026-01-01", weight=1)}
+        )
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        assert engine.batch_lengths == ([1] if keep_one else [])
+        assert [r["content_id"] for r in outcome.claim.rows] == (["BV1"] if keep_one else [])
+        result = await pipeline.complete_claim(outcome)
+        n = int(keep_one)
+        assert result == {"evaluated": n, "cached": n, "rejected": 0, "stale": 0}
+        counts = db.count_discovery_candidates_by_status()
+        assert counts["pending_eval"] == 3 - n
+        assert counts["pending_eval_ready"] == 0
+        db.set_source_publication_date_preferences(None)
+        next_claim = pipeline.claim_batch(limit=3)
+        assert next_claim is not None and len(next_claim.rows) == 3 - n
+        assert all(row["eval_attempts"] == 0 for row in next_claim.rows)
+        assert pipeline.cancel_claim(claim) == 0
+        assert db.count_discovery_candidates_by_status()["evaluating"] == 3 - n
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_date_change_during_scoring_saves_the_score_until_it_can_be_used(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "during-evaluation.db")
+    db.initialize()
+    try:
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"youtube:clip{i}",
+                    source_platform="youtube",
+                    source_strategy="search",
+                    content_id=f"clip{i}",
+                    title=f"候选{i}",
+                    published_at=published,
+                )
+                for i, published in enumerate(["", "2026-07-01T00:00:00Z"])
+            ]
+        )
+        engine = _BatchRecordingEvalEngine()
+        pipeline = DiscoveryCandidatePipeline(database=db, discovery_engine=engine)
+        claim = pipeline.claim_batch(limit=2)
+        assert claim is not None
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        db.set_source_publication_date_preferences(
+            {"youtube": PublicationDatePreference("custom", start_date="2026-01-01", weight=1)}
+        )
+        result = await pipeline.complete_claim(outcome, admission_limit=1)
+        assert result == {"evaluated": 2, "cached": 1, "rejected": 0, "stale": 0}
+        assert [item.content_id for item in pipeline.last_admitted_items] == ["clip1"]
+        assert pipeline.admit_evaluated(limit=1) == {"cached": 0, "rejected": 0}
+        db.set_source_publication_date_preferences(None)
+        assert pipeline.admit_evaluated(limit=1) == {"cached": 1, "rejected": 0}
+        assert [item.content_id for item in pipeline.last_admitted_items] == ["clip0"]
+        assert engine.batch_lengths == [2]
     finally:
         db.close()
 

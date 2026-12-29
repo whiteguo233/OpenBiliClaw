@@ -225,6 +225,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | 候选池文案预计算状态同步 | ✅ | 独立 `_loop_pool_precompute()` 将 fresh 候选补齐 `pool_expression` / `pool_topic_label` 后，会同步更新 `last_replenished_count` 并推送 `refresh.pool_updated`；推荐文案 batch 默认 30 条、2 个 worker 并发生成，但仍受 `_expression_lock` 串行化多入口，避免重复消费同一批候选。推荐消费通过专属 serve DB worker 的独立短事务把推荐历史与 `pool_status='shown'` 原子提交；提交后 callback 直接携带 `pool_counts_after` 更新 gate 和事件订阅者，不再在响应关键路径同步重读共享连接。多次热重载后旧 engine 的迟到 callback 仍解析当前 controller/target；写或 subscriber 失败不伪报提交成功。 |
 | Copy-ready 高水位补货 | ✅ | API runtime 的 `ExpressionCopyCoordinator.pending_count_provider` 读取推荐引擎的持久化双缺口：正数 `copy_ready_target_count` 补 `max(copy_ready 水位缺口, min(pool available 缺口, admitted_pending_available))`，并优先领取能进入每 topic 三条展示窗口的 pending；公开目标达到后仍只维持 copy 水位，不排空同 topic 深层 backlog。`0` 保留 legacy drain-all。serve 消费或暂无 ready 卡、feedback、delight 消费与 maintenance mutation 只同步发送唤醒，provider 工作继续由后台 coordinator 执行；引擎在 `_expression_lock` 内再读缺口，避免并发通知过量回填。**退避可观测（fix/expression-copy-backoff-observability）**：transient 失败进入 15/30/60/120/300s 退避、no_provider/auth_failed 暂停、零进展重试、退避后恢复、config/manual 唤醒恢复各打一条 WARNING/INFO（含退避时长、pending 数、失败摘要）——此前这些分支完全静默，provider 429 后出现「十分钟无文案进展且零日志」的排查盲区；干净 drain 不刷日志。 |
 | 补写与即时偏好 | ✅ | `ExpressionCopyCoordinator` 读取待办与实际补写时，按当前偏好跳过精确命中的避雷主题。热重载和用户移除避雷词后重新计算。 |
+| 画像加载与候选评分 | ✅ | 画像加载结束时重新检查已领候选的日期。队列中仍属于原批次的暂缓行安全归还，不占模型失败次数。 |
 | 补写目标 | ✅ | 排除精确避雷项，已有或待写库存中有未命中短语的卡片时只为这些卡片补写。持锁后重算差额，避免排队期间已补齐仍重复领取。 |
 | 普通推荐通知 | ✅ | `get_pending_notification()` 先检查上次送达时间。冷却期间跳过候选查询，结束后按当前偏好选择第一条合适内容。 |
 | 推荐语中断后的进度 | 已实现 | `ExpressionCopyCoordinator` 收到临时故障、鉴权失败或无可用服务时，`expression_last_completed` 包括同轮其他批次成功写入的文案数量。待办仍按持久化缺口重读。 |
@@ -308,6 +309,8 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 后新 embedding provenance 会重新筛选待处理池。
 
 ## 公开 API
+
+`CandidateEvalCoordinator` 保留原领取令牌处理取消和回收。`DiscoveryCandidatePipeline.evaluate_claim()` 返回的有效子集与对应分数交由 `complete_claim()` 保存，暂缓候选不消耗入库名额。
 
 `ContinuousRefreshController.get_pending_notification()` 仍返回单条通知或空值。冷却中、没有合适候选、候选触发避雷均可返回空值。API 不再绕过本轮决定查库。
 

@@ -7341,6 +7341,17 @@ class Database:
             return "publication_date"
         return ""
 
+    def get_date_excluded_discovery_ids(self, rows: Sequence[Mapping[str, Any]]) -> set[int]:
+        """Check a claimed or newly scored batch against current source dates without writing."""
+        dates = self._discovery_dates()
+        if not dates.windows:
+            return set()
+        return {
+            int(row["id"])
+            for row in rows
+            if not dates.allows(str(row.get("source_platform") or ""), row.get("published_at"))
+        }
+
     def enqueue_discovery_candidates(
         self,
         candidates: Sequence[Any],
