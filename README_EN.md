@@ -466,7 +466,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Active interests → chat with manual dislikes, search, explore, rank, copy    │
 │  Search · check dislikes, history & active jobs → reuse terms within caps     │
 │  Prefilter, score & copy · check dislikes → fill interests → verify aliases   │
-│  Explore → check names and cached vector collisions before search             │
+│  Explore · check names & vectors → use compatible interests for probes        │
 │  Vectors · dedupe → check finite nonzero vectors → verify Bili frames         │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
 │  Keep IDs on retries → fill gaps, check copy → finish in-flight work          │

@@ -1282,6 +1282,34 @@ async def test_planner_does_not_request_explore_domains_when_not_due(
     assert deficit.explore_marked == 0
 
 
+@pytest.mark.parametrize("replace_merged", [False, True])
+async def test_disliked_seed_skips_inspiration_without_vetoing_regular_search(
+    db: Database, replace_merged: bool
+) -> None:
+    profile = _profile(("短视频 营销培训课", 0.9))
+    profile.preferences.disliked_topics = ["短视频营销培训"]
+    digest = profile_kw_digest(profile)
+    provider = _FakeInspirationProvider(previews_by_query={})
+    llm = _FakeLLM(payload={_BILI: ["短片剪辑"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True, inspiration_replace_merged_keywords=replace_merged
+        ),
+        inspiration_provider=provider,
+    )
+
+    await planner.run_once()
+    assert not provider.calls
+    assert [c["caller"] for c in llm.calls] == (
+        [] if replace_merged else ["discovery.keyword_planner"]
+    )
+    assert _pending(db, _BILI, digest) == ([] if replace_merged else ["短片剪辑"])
+
+
 async def test_inspiration_replace_mode_skips_merged_keyword_planner(
     db: Database,
 ) -> None:

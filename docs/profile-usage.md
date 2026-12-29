@@ -63,6 +63,11 @@ names can supply extra choices. Explicit empty arrays still skip the platform.
 Xiaohongshu with weight-ranked fallback terms. It deduplicates trimmed names
 before limiting. Standalone generation skips a request with no usable names.
 
+Search inspiration uses `eligible_interest_domains(profile)` before expanding
+children and `eligible_content_interests(profile)` for flat interests. Check
+labels before sampling. Remove excluded parent names after balancing the
+selection across domains. This keeps compatible children available.
+
 `eligible_content_interests(profile)` preserves the source order for Bilibili,
 Douyin, YouTube and TikTok fallbacks. Bilibili also uses this view for related
 seeds and identifying topics already covered in exploration. Search bonuses

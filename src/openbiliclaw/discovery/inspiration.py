@@ -13,14 +13,20 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
+
+from openbiliclaw.soul.profile_views import (
+    InterestExclusions,
+    eligible_content_interests,
+    eligible_interest_domains,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-    from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.soul.profile import OnionProfile, SoulProfile
 
 
 _DEFAULT_GENERIC_TERMS = {
@@ -1045,7 +1051,7 @@ def _clean_optional_text(value: object) -> str | None:
 
 
 def build_like_secondary_interest_window(
-    profile: SoulProfile,
+    profile: SoulProfile | OnionProfile,
     *,
     coverage_snapshot: dict[str, dict[str, object]] | None = None,
     max_interests: int,
@@ -1060,7 +1066,9 @@ def build_like_secondary_interest_window(
         for key, value in (coverage_snapshot or {}).items()
         if _normalize_match_text(key) and isinstance(value, dict)
     }
-    disliked = _normalized_terms(_profile_disliked_terms(profile))
+    exclusions = InterestExclusions(
+        [_clean_term(term) for term in profile.preferences.disliked_topics]
+    )
     interests = _positive_secondary_interest_candidates(profile)
     result: list[SecondaryInterest] = []
     seen: set[str] = set()
@@ -1068,7 +1076,7 @@ def build_like_secondary_interest_window(
         if not label:
             continue
         norm = _normalize_match_text(label)
-        if norm in seen or norm in disliked:
+        if norm in seen or exclusions.blocks(label):
             continue
         seen.add(norm)
         score_weight = weight * (0.45 if low_specificity else 1.0)
@@ -1088,11 +1096,16 @@ def build_like_secondary_interest_window(
                 low_specificity=low_specificity,
             )
         )
-    return _select_diverse_secondary_interests(result, limit)
+    # Keep sibling groups intact during sampling. A blocked parent may
+    # group topics locally, but must not endorse a child in a model prompt.
+    return [
+        replace(item, parent="") if exclusions.blocks(item.parent) else item
+        for item in _select_diverse_secondary_interests(result, limit)
+    ]
 
 
 def _positive_secondary_interest_candidates(
-    profile: object,
+    profile: SoulProfile | OnionProfile,
 ) -> list[tuple[str, str, float, str, bool]]:
     """Return positive interest candidates as label, parent, weight, source, low-specificity."""
 
@@ -1100,9 +1113,8 @@ def _positive_secondary_interest_candidates(
     if onion_candidates:
         return onion_candidates
 
-    preferences = getattr(profile, "preferences", None)
     result: list[tuple[str, str, float, str, bool]] = []
-    for interest in getattr(preferences, "interests", []) or []:
+    for interest in eligible_content_interests(profile):
         label = _clean_term(getattr(interest, "name", ""))
         if not label:
             continue
@@ -1117,12 +1129,10 @@ def _positive_secondary_interest_candidates(
 
 
 def _onion_like_secondary_interest_candidates(
-    profile: object,
+    profile: SoulProfile | OnionProfile,
 ) -> list[tuple[str, str, float, str, bool]]:
-    interest_layer = getattr(profile, "interest", None)
-    likes = getattr(interest_layer, "likes", []) or []
     result: list[tuple[str, str, float, str, bool]] = []
-    for domain in likes:
+    for domain in eligible_interest_domains(profile):
         parent = _clean_term(getattr(domain, "domain", ""))
         if not parent:
             continue
@@ -1141,22 +1151,6 @@ def _onion_like_secondary_interest_candidates(
             valid_specific_count += 1
         if valid_specific_count <= 0:
             result.append((parent, parent, domain_weight, source, True))
-    return result
-
-
-def _profile_disliked_terms(profile: object) -> list[str]:
-    result: list[str] = list(
-        getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
-    )
-    interest_layer = getattr(profile, "interest", None)
-    for domain in getattr(interest_layer, "dislikes", []) or []:
-        label = _clean_term(getattr(domain, "domain", ""))
-        if label:
-            result.append(label)
-        for specific in getattr(domain, "specifics", []) or []:
-            specific_label = _clean_term(getattr(specific, "name", ""))
-            if specific_label:
-                result.append(specific_label)
     return result
 
 

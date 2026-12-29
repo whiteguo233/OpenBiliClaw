@@ -702,6 +702,14 @@ def core_preference_summary(
     }
 
 
+def eligible_interest_domains(profile: SoulProfile | OnionProfile) -> list[InterestDomain]:
+    """Return the original domain order before any child expansion or sampling."""
+    domains = list(getattr(getattr(profile, "interest", None), "likes", None) or [])
+    if topic_lifecycle_serialization_enabled():
+        domains = [domain for domain in domains if not _is_archived_state(domain.state)]
+    return domains
+
+
 def eligible_content_interests(
     profile: SoulProfile | OnionProfile, *, exclude_disliked: bool = False
 ) -> list[InterestTag]:
@@ -711,7 +719,7 @@ def eligible_content_interests(
     exclude_archived = topic_lifecycle_serialization_enabled()
     if exclude_archived and isinstance(profile, OnionProfile):
         # Flattening first would discard the parent state of each specific.
-        active = [d for d in profile.interest.likes if not _is_archived_state(d.state)]
+        active = eligible_interest_domains(profile)
         profile = replace(profile, interest=replace(profile.interest, likes=active))
     preference = profile.preferences
     interests = preference.interests

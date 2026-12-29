@@ -360,6 +360,34 @@ async def test_pipeline_llm_failure_falls_back_deterministically(db: Database) -
     assert host.inserted == [(_BILI, ["Switch 独立游戏"])]
 
 
+async def test_preview_skips_probes_and_model_when_only_blocked_positive_seeds_remain(
+    db: Database,
+) -> None:
+    searches: list[str] = []
+
+    class RecordingProvider(_FakeProvider):
+        async def search(self, query: str, *, limit: int) -> list[ExaPreviewItem]:
+            searches.append(query)
+            return await super().search(query, limit=limit)
+
+    profile = _profile()
+    profile.preferences.disliked_topics = ["独立游戏"]
+    host = _FakeHost(profile=profile)
+    llm = _FakeLLM(payload=_axis_payload())
+    provider = RecordingProvider(previews_by_query={})
+    pipeline = _make_pipeline(db, llm=llm, host=host, provider=provider)
+
+    report = await pipeline.preview_inspiration_keywords([_BILI], profile=profile)
+    assert report["selected_secondary_interests"] == []
+    assert not searches and not llm.calls and not host.inserted
+
+    profile.preferences.disliked_topics = []
+    report = await pipeline.preview_inspiration_keywords([_BILI], profile=profile)
+    assert searches
+    assert llm.calls == ["discovery.keyword_inspiration"]
+    assert report["platform_keywords"] == {_BILI: ["Switch 独立游戏 冷门佳作 盘点"]}
+
+
 async def test_pipeline_preview_does_not_persist_keywords_or_run_backfill(db: Database) -> None:
     profile = _profile()
     host = _FakeHost(profile=profile)
