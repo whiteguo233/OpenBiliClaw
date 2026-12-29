@@ -804,7 +804,7 @@ Content-Type: application/json
 | `llm_chain` | 从 `default_chain[0]` 开始真实执行整条顺序链 | 任一实例成功；响应的 `instance_id` 表明最终由谁处理 |
 | `llm` | 旧客户端兼容入口，精确探测全局首实例 | 首实例返回非空 `content` |
 | `llm_fallback` | 旧客户端兼容入口，精确探测链中第二项 | 第二实例存在且返回非空 `content` |
-| `embedding` | 构建临时 `EmbeddingService`，调用 `EmbeddingService.probe()` 绕过缓存真实取一次向量 | provider 已配置，并返回非空向量 |
+| `embedding` | 构建临时 `EmbeddingService`，调用 `EmbeddingService.probe()` 绕过缓存真实取一次向量 | provider 已配置，并返回各维有限、可用 float32 存储且舍入后非全零的向量 |
 
 响应统一为：
 

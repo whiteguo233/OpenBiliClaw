@@ -42,6 +42,7 @@ eligible tags → interest_matching → discovery hints / live copy / platform q
 title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
 live copy → one vector request per distinct text in the batch → shared or per-card interests
 optional ranking bonuses → Bilibili video comments and frames → validate each frame → reuse compatible visual comparisons and interest vectors
+text / document / image vectors → check finite float32 range and direction → cache and match interests, skip invalid rows
 background delight → eligible cover and score below ceiling → resolve interest vectors once
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener

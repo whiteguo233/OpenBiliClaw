@@ -467,7 +467,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Platform and merged queries · prefer alternatives before dedup and caps      │
 │  Prefilter, score & copy · check dislikes → fill interests → match items      │
 │  Explore → check names and cached vector collisions before search             │
-│  Vectors · reuse titles → check Bili frames → share visual comparisons        │
+│  Vectors · dedupe → check finite nonzero vectors → verify Bili frames         │
 │  Live copy · skip echoed settings → check IDs, text and expiry → history      │
 │  Check IDs → retry gaps, reject reused copy → finish assigned work on backoff │
 │  Search · rotate terms → reuse pages in batch → settle terms → credit axes    │

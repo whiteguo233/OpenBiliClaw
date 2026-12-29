@@ -140,6 +140,8 @@
 
 ### L2 embedding 缓存（`data/embedding_cache.db`）
 
+写入前要求分量有限、在 float32 范围内且至少一维舍入后非零。读取旧 JSON 和 OBLV 时按行检查，坏行按未命中处理。旧 JSON 的过大整数和过深嵌套也按单行损坏处理，不影响后续迁移。表结构与编码版本不变。
+
 该文件是**可重建派生缓存**，刻意排除在 `.obcbackup` 导出之外（issue #153 整改后）：
 
 - **存储格式**：向量以版本化 little-endian float32 BLOB 存储（`OBLV` 头 + dtype/dimension），4096 维约 16 KiB/行；旧 JSON 行（`encoding=0`）与降级回写的 mixed-format 行仍可透明读取，读取按内容自适应解码，单行损坏降级为 miss。

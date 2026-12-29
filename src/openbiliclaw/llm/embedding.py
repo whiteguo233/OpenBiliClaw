@@ -61,6 +61,10 @@ _EMBEDDING_BLOB_VERSION = 1
 _EMBEDDING_BLOB_DTYPE_FLOAT32 = 1
 _EMBEDDING_BLOB_DTYPE_FLOAT64 = 2  # reserved; not produced today
 _EMBEDDING_BLOB_HEADER = struct.Struct("<4sHBBI")
+# The persistent format is IEEE binary32. Values up to half the smallest
+# subnormal round to signed zero, including the exact tie (round-to-even).
+_FLOAT32_ZERO_CUTOFF = 2.0**-150
+_FLOAT32_MAX = float.fromhex("0x1.fffffep+127")
 
 # ``encoding`` column values on embedding_cache rows.
 _ENCODING_LEGACY_JSON = 0  # JSON text written by <= v0.3.x binaries
@@ -122,7 +126,9 @@ def decode_embedding_vector_blob(payload: bytes) -> list[float] | None:
     if len(payload) != expected:
         return None
     floats = struct.unpack(f"<{dimension}f", payload[_EMBEDDING_BLOB_HEADER.size :])
-    return [float(value) for value in floats]
+    if not any(floats) or not all(map(math.isfinite, floats)):
+        return None
+    return list(floats)
 
 
 def decode_embedding_vector_payload(payload: str | bytes) -> list[float] | None:
@@ -142,7 +148,9 @@ def decode_embedding_vector_payload(payload: str | bytes) -> list[float] | None:
             return None
     try:
         return _coerce_embedding_vector(json.loads(payload))
-    except (json.JSONDecodeError, TypeError):
+    except (ValueError, TypeError, RecursionError):
+        # The JSON decoder can reject oversized integers or deeply nested
+        # legacy data before producing a value for vector validation.
         return None
 
 
@@ -580,7 +588,7 @@ class EmbeddingCache:
     def put(self, key: str, vector: list[float], model: str = "") -> None:
         coerced = _coerce_embedding_vector(vector)
         if not coerced:
-            raise ValueError("EmbeddingCache.put requires a non-empty finite float vector")
+            raise ValueError("EmbeddingCache.put requires a finite, nonzero float32 vector")
         blob = encode_embedding_vector_blob(coerced)
         with self._lock:
             self.conn.execute(
@@ -1600,7 +1608,7 @@ class EmbeddingService:
         """Bypass the cache, optionally preserving the cause for interactive probes.
 
         Returns ``True`` only when the provider currently returns a
-        non-empty vector. The L1/L2 cache is bypassed on purpose: a
+        usable vector. The L1/L2 cache is bypassed on purpose: a
         previously-cached success must never mask a provider that has
         since gone down (Ollama stopped, ``bge-m3`` never pulled so every
         call 404s, remote key revoked, …). ``/api/health`` calls this
@@ -1617,7 +1625,7 @@ class EmbeddingService:
                 if raise_on_error:
                     raise
                 return False
-        if not vector:
+        if _coerce_embedding_vector(vector) is None:
             self._register_embedding_failure()
             return False
         self._register_embedding_success()
@@ -1678,14 +1686,21 @@ class EmbeddingService:
 
 
 def _coerce_embedding_vector(value: object) -> list[float] | None:
+    """Keep a vector only if it still has a direction after float32 storage."""
     if not isinstance(value, list):
         return None
     vector: list[float] = []
+    nonzero = False
     for item in value:
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             return None
-        fval = float(item)
-        if not math.isfinite(fval):
+        try:
+            fval = float(item)
+        except OverflowError:
             return None
+        magnitude = abs(fval)
+        if not magnitude <= _FLOAT32_MAX:  # Also rejects NaN and infinity.
+            return None
+        nonzero = nonzero or magnitude > _FLOAT32_ZERO_CUTOFF
         vector.append(fval)
-    return vector
+    return vector if nonzero else None
