@@ -40,6 +40,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
+from datetime import datetime
 from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
 from openbiliclaw.recommendation.exclusion import DislikeMatcher
@@ -365,6 +366,54 @@ def _cognition_profile_sequence(value: object) -> list[object]:
         if not _cognition_value_is_empty(detached):
             projected.append(detached)
     return projected
+
+
+def summarize_interest_times(preference: dict[str, object]) -> dict[str, object]:
+    """Show local interest times to seconds unless two observations would tie.
+
+    Apply after selecting portrait or compact observation evidence. Preference
+    extraction must retain the original length when choosing its batch plan.
+    """
+    interests = preference.get("interests")
+    if not isinstance(interests, list | tuple):
+        return preference
+    fields = ("first_seen", "last_seen", "last_evidence_at")
+    # The analyzer records local datetime.isoformat() values. Keep imported
+    # formats, offsets and invalid timestamps verbatim. Check across rows too.
+    instants: dict[str, set[str]] = {}
+    for item in interests:
+        if not isinstance(item, Mapping):
+            continue
+        for key in fields:
+            value = item.get(key)
+            if not isinstance(value, str) or len(value) < 19:
+                continue
+            try:
+                instant = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            if instant.tzinfo is None:
+                instants.setdefault(instant.isoformat(timespec="seconds"), set()).add(value)
+
+    shorter = {
+        value: second
+        for second, originals in instants.items()
+        if len(originals) == 1
+        for value in originals
+        if value.startswith(second + ".") and len(value) == 26
+    }
+    if not shorter:
+        return preference
+    rows: list[object] = []
+    for item in interests:
+        if isinstance(item, Mapping):
+            item = dict(item)
+            for key in fields:
+                raw = item.get(key)
+                if isinstance(raw, str) and raw in shorter:
+                    item[key] = shorter[raw]
+        rows.append(item)
+    return {**preference, "interests": rows}
 
 
 def _cognition_preference_mapping(value: Mapping[str, object]) -> dict[str, object]:
@@ -1133,11 +1182,10 @@ def build_profile_rebuild_preference(preference: Mapping[str, object]) -> dict[s
     History already identifies the authors of sampled events. The engine merges
     current init drafts into awareness and insights with user verdicts applied.
     """
-    return {
-        key: value
-        for key, value in preference_prompt_payload(preference).items()
-        if key not in {"favorite_up_users", "_init_cognition_context"}
-    }
+    projected = preference_prompt_payload(preference)
+    projected.pop("favorite_up_users", None)
+    projected.pop("_init_cognition_context", None)
+    return summarize_interest_times(projected)
 
 
 def build_profile_rebuild_awareness(

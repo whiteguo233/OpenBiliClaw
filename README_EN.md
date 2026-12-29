@@ -454,7 +454,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Profile & chat · skip greetings → check refs → count repeats → verify writes │
 │  Interest and avoidance probes · fill open slots → validate → ask the user    │
 │  Awareness · compact history → cite current events → save each batch          │
-│  Portrait · check votes and citations → skip empty free requests              │
+│  Portrait & awareness · keep subsecond ties → check votes and citations       │
 │  Discovery · date and views → score → retry unseen omissions → recheck        │
 │  Scoring · mark exploration per item → series cap → topic and creator ties    │
 │  Negative examples · check later likes per item & platform → UTC age → score  │

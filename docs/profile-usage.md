@@ -158,6 +158,15 @@ claim was visible. Removing an already excluded row does not trigger a
 second request. Historical cognition and settlement inputs still have
 access to the original verdicts.
 
+Ordinary portrait generation and compact awareness with confusions use
+`summarize_interest_times` for the selected preference block. It renders
+local ISO timestamps with six fractional digits at second precision in
+`interests[].first_seen`, `last_seen` and `last_evidence_at`. It keeps the
+original strings if distinct local values share a second anywhere in the
+list. Offsets, event provenance, user quotes and storage keep their precision.
+Preference extraction retains its original text because a shorter snapshot
+can change the choice between independent batches and a full-profile request.
+
 Portrait generation (`soul.profile_build`) reads the named
 `build_profile_rebuild_preference`, `build_profile_rebuild_awareness` and
 `build_profile_rebuild_insights` views. The latest 30 nonempty observations

@@ -168,6 +168,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
 | 免费画像输入 | 已实现 | 每条来源的编号和标题同行，保留重复条目。自述模式另含明确确认和原话数组，继续使用原有两份静态指令。 |
 | 常规画像输入格式 | 已实现 | 偏好用有序紧凑 JSON，觉察和洞察每条一行，历史保留换行并移除缩进。免费来源核对格式独立。 |
+| 兴趣时间精度 | 已实现 | 普通画像和 `compact-v1` 带疑惑觉察对无同秒冲突的本地兴趣时间省略六位小数秒。现有偏好、事件、回看和引用编号保持各自的输入约定。 |
 | 偏好分析输入格式 | 已实现 | 两种视图的已有偏好用排序稳定的紧凑 JSON，觉察、洞察和事件一条一行。按实际发送长度计划分批。 |
 | 事件回放校验 | 已实现 | 偏好消息和标准觉察消息分别核对固定输入的字节摘要及完整事件列表。偏好事件还核对每条一行，缺少事件时间时保留时间来源标记。 |
 | 空库存时的反馈分析 | 已实现 | 补货等待者优先。统一兴趣线达到反馈阈值后，偏好分析可以使用一个空闲后台名额，仍计入后台请求次数、每日预算和总并发。 |
@@ -370,6 +371,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_speculation_generation_prompt()` 区分可继续深入的 `main_axes` 和禁止重复的 `hard_exclude`。`build_avoidance_generation_prompt()` 将 `count` 与可选的 `source_mode_quota` 放在用户消息末尾。已有方向列表与逐条详情的领域完全相同时只传详情，有额外排除项时保留原列表。两者都沿用 `profile_views.speculation()`，签名和输出字段不变。
 
 `build_batch_content_evaluation_prompt(..., local_result_ids=True)` 静态说明输入、相关度、观看方式、时效和字段类型。所有候选、画像、负例与时钟仍在用户消息中。全局标识的回退路径继续使用原提示。见[离线对照](../testing/2026-12-27-token-quality.md)。
+
+`build_soul_profile_prompt()` 的普通画像和 `build_awareness_with_confusions_prompt(input_view="compact-v1")` 的稳定偏好块共用 `summarize_interest_times`。系统指令、标题证据、用户原话和单独的偏好抽取请求保持原样。
 
 `build_insight_prompt()` 要求模型从本批觉察中摘录依据、给出谨慎假设和置信度，历史判断只用于核对。系统段只展示空字段结构和 `{"hypotheses":[]}`，使用对象形式兼容 JSON 对象模式。解析端继续支持历史数组等返回格式。测试中的任务路由使用 `soul.insight` 或 `soul.awareness`、`soul.awareness_confusions`，不依赖提示词是否提到 `awareness_notes`。
 

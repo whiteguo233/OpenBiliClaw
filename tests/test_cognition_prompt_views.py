@@ -17,6 +17,7 @@ from openbiliclaw.llm.prompts import (
     build_awareness_with_confusions_prompt,
     build_insight_prompt,
     build_preference_analysis_prompt,
+    build_soul_profile_prompt,
 )
 from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
 from openbiliclaw.soul.event_prompt_views import (
@@ -351,6 +352,56 @@ def test_cognition_profile_view_v1_removes_duplicates_and_bookkeeping_without_mu
     assert awareness[0]["date"] == "2026-07-31"
     assert awareness[0]["source_event_ids"] == [90, 94]
     assert insights[0]["user_verdict"] == "confirmed"
+
+
+def test_portrait_and_compact_awareness_summarize_only_unambiguous_interest_seconds() -> None:
+    instant = "2026-08-09T14:30:00.234567"
+    earlier = "2026-08-09T15:31:20.000001"
+    later = "2026-08-09T15:31:20.000002"
+    rows = [
+        {"name": "手工", "first_seen": instant, "last_seen": instant, "source": instant},
+        {"name": "折纸", "last_evidence_at": earlier, "weight": 0.8},
+        {"name": "染色", "last_seen": later, "evidence_count": 0},
+        {"name": "拼贴", "first_seen": "2026-08-09", "last_seen": instant + "Z"},
+        {"name": "演示", "last_seen": "2026-02-31T00:00:00.123456"},
+    ]
+    pref: dict[str, object] = {"interests": rows, "disliked_topics": [instant]}
+    original = copy.deepcopy(pref)
+    expected = copy.deepcopy(rows)
+    expected[0].update(first_seen=instant[:19], last_seen=instant[:19])
+
+    def awareness(view: str) -> list[dict[str, str]]:
+        return build_awareness_with_confusions_prompt(
+            events=[], preference_summary=pref, soul_profile={}, input_view=view
+        )
+
+    portrait = build_soul_profile_prompt(
+        history_summary={}, preference_summary=pref, tone_profile=None
+    )
+    for messages, wanted in (
+        (portrait, expected),
+        (awareness("compact-v1"), expected),
+        (awareness("legacy"), rows),
+    ):
+        rendered = messages[1]["content"].split("<preference_summary>")[1]
+        preference = json.loads(rendered.split("</preference_summary>")[0])
+        assert preference["interests"] == wanted
+        assert preference["disliked_topics"] == [instant]
+    assert pref == original
+
+
+def test_interest_time_summary_cannot_change_the_preference_chunk_budget() -> None:
+    # A shorter whole-batch request can pull a large prior profile back into a
+    # call that would otherwise send only the current events, then merge locally.
+    instant = "2026-07-18T08:20:00.123456"
+    row = {"name": "篆刻", "last_seen": instant}
+    for view in ("legacy", "compact-v1"):
+        messages = build_preference_analysis_prompt(
+            events=[], existing_preference={"interests": [row]}, input_view=view
+        )
+        user = messages[1]["content"]
+        data = json.loads(user.split("<existing_preference>")[1].split("</existing_preference>")[0])
+        assert data["interests"] == [row]
 
 
 def test_cognition_profile_view_v1_does_not_cap_active_or_negative_evidence() -> None:

@@ -28,6 +28,7 @@ from openbiliclaw.soul.profile_views import (
     preference_prompt_payload,
     prioritize_automatic_search_terms,
     structured_core_memory,
+    summarize_interest_times,
 )
 
 from .consolidation_prompt import (
@@ -1140,7 +1141,7 @@ def build_awareness_with_confusions_prompt(
             _compact_task_json(profile_view.stable_soul),
             "</soul_profile>",
             "<preference_summary>",
-            _compact_task_json(profile_view.stable_preference),
+            _compact_task_json(summarize_interest_times(profile_view.stable_preference)),
             "</preference_summary>",
         ]
         for tag, rows in (

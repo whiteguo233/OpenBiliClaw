@@ -12,6 +12,7 @@ Local evidence → skip UI telemetry and profile verdicts
                ├ sample history + bounded observations and hypotheses → portrait
                │  └ title-only grounding → omit negative and withdrawn evidence → verify visible source indices
                └ user statements and explicit confirmations → personal evidence
+Portrait and compact awareness → check local interest times across rows → keep fractions on ties
 Profile / awareness / insight → validate text, evidence & finite scores → store usable rows
 Profile ledger → count consecutive identical summaries → posture decision
 Role / posture decisions → one complete object with unique keys → check typed fields
