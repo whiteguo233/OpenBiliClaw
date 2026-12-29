@@ -838,6 +838,148 @@ async def test_recommend_falls_back_to_cached_rows_when_refresh_times_out() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_by", ["excluded", "source", "topic", "phrase"])
+async def test_recommend_reaches_cached_cards_beyond_head_before_new_serve(
+    tmp_path: Path, blocked_by: str
+) -> None:
+    from contextlib import closing
+
+    from openbiliclaw.storage.database import Database
+
+    adapter, soul, _, _, _, _, engine = _build_adapter()
+    soul.get_effective_disliked_topics = lambda: ["剧透", "带货广告"]  # type: ignore[attr-defined]
+    with closing(Database(tmp_path / "cached.db")) as db:
+        adapter.services.database = db
+        db.initialize()
+        for i in range(8):
+            hidden = i >= 3
+            key = f"BVpast{i}"
+            db.cache_content(
+                key,
+                title=key,
+                source_platform="youtube" if hidden and blocked_by == "source" else "bilibili",
+                topic_group="剧透" if hidden and blocked_by == "topic" else "天文",
+                description="含带货广告" if hidden and blocked_by == "phrase" else "",
+                pool_status="shown",
+                relevance_score=0.9,
+            )
+            db.insert_recommendation(key, expression=f"看看{key}", confidence=0.9)
+        result = await adapter.recommend(
+            limit=2,
+            refresh_if_needed=True,
+            source_platform="bilibili",
+            excluded_item_ids=[f"BVpast{i}" for i in range(3, 8)]
+            if blocked_by == "excluded"
+            else [],
+        )
+        assert [item.bvid for item in result.items] == ["BVpast2", "BVpast1"]
+        assert engine.calls == []
+        assert db.count_recommendations() == 8
+
+
+@pytest.mark.asyncio
+async def test_cached_bridge_history_closes_after_one_full_window_off_event_loop() -> None:
+    from threading import get_ident
+
+    adapter, _, _, db, _, _, engine = _build_adapter()
+    caller = get_ident()
+    readers: list[int] = []
+    closed: list[int] = []
+
+    def windows(*, window_size: int):
+        readers.append(get_ident())
+        try:
+            yield [{"id": i, "bvid": f"BV{i}"} for i in range(1, window_size + 1)]
+            pytest.fail("one full page needs no extra history")
+        finally:
+            closed.append(get_ident())
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=3, refresh_if_needed=True)
+    assert [item.recommendation_id for item in result.items] == [1, 2, 3]
+    assert len(readers) == 1 and closed == readers
+    assert caller != readers[0]
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cached_bridge_history_rechecks_dislikes_changed_while_reading() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    topics: list[str] = []
+    soul.get_effective_disliked_topics = lambda: topics.copy()  # type: ignore[attr-defined]
+    reads: list[int] = []
+
+    def windows(*, window_size: int):
+        reads.append(window_size)
+        if len(reads) == 1:
+            topics.append("剧透")
+        yield [{"id": 1, "bvid": "BV1", "topic_key": "剧透"}]
+        yield [{"id": 2, "bvid": "BV2", "topic_key": "天文"}]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=1, refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV2"]
+    assert len(reads) == 2
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cached_history_keeps_first_page_phrase_fallback_and_never_restores_topics() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    soul.get_effective_disliked_topics = lambda: ["剧透", "带货广告"]  # type: ignore[attr-defined]
+
+    def windows(*, window_size: int):
+        yield [
+            {"id": 1, "bvid": "BV1", "description": "含带货广告"},
+            {"id": 2, "bvid": "BV2", "topic": "剧透"},
+        ]
+        yield [{"id": 3, "bvid": "BV3", "tags": ["带货广告"]}]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=2, refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV1"]
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cached_history_does_not_keep_rescanning_while_dislikes_change() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    reads: list[int] = []
+    topics: list[str] = []
+    soul.get_effective_disliked_topics = lambda: topics.copy()  # type: ignore[attr-defined]
+
+    def windows(*, window_size: int):
+        reads.append(window_size)
+        assert len(reads) <= 2
+        topics.append("剧透" if len(reads) == 1 else "带货广告")
+        yield [
+            {"id": 1, "bvid": "BV1", "topic": "剧透"},
+            {"id": 2, "bvid": "BV2", "description": "含带货广告"},
+        ]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=1, refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV1REC"]
+    assert reads == [1, 1]
+    assert engine.calls == [(None, 1)]
+
+
+@pytest.mark.asyncio
+async def test_realtime_refresh_keeps_the_existing_history_boundary() -> None:
+    adapter, _, _, db, _, _, engine = _build_adapter()
+
+    def windows(*, window_size: int):
+        pytest.fail("explicit live writing must not scan older pages")
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(
+        limit=1, refresh_if_needed=True, realtime=True, excluded_item_ids=["BV1DB"]
+    )
+    assert [item.bvid for item in result.items] == ["BV1REC"]
+    assert engine.calls == [(None, 1)]
+
+
+@pytest.mark.asyncio
 async def test_recommend_cached_fallback_honors_latest_effective_dislikes() -> None:
     adapter, soul_engine, _, database, _, _, recommendation_engine = _build_adapter()
     soul_engine.get_effective_disliked_topics = lambda: [  # type: ignore[attr-defined]

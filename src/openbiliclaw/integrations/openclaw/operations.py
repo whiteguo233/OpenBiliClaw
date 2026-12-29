@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -65,7 +65,7 @@ from .schemas import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Generator, Iterator
 
     from openbiliclaw.recommendation.director.runtime import DirectorRuntime
     from openbiliclaw.recommendation.director.store import BatchInstance
@@ -144,6 +144,86 @@ def _suppress_exceptions(label: str) -> Iterator[None]:
         yield
     except Exception:
         logger.warning("%s failed", label, exc_info=True)
+
+
+async def _cached_recommendations(
+    database: Any,
+    *,
+    limit: int,
+    scope: str,
+    excluded: set[str],
+    latest_dislikes: Callable[[], list[str]],
+    extend: bool,
+) -> list[dict[str, Any]]:
+    """Find a clean page before consuming a new batch from the pool."""
+    from openbiliclaw.recommendation.exclusion import DislikeMatcher, filter_recommendation_rows
+
+    stream = getattr(database, "iter_pending_recommendation_windows", None) if extend else None
+
+    def history() -> Generator[dict[str, Any], None, None]:
+        if callable(stream):
+            with closing(stream(window_size=limit)) as windows:
+                for page in windows:
+                    yield from page
+            return
+        read = getattr(database, "get_recommendations", None)
+        if callable(read):
+            try:
+                rows = read(limit=limit, exclude_processed=True)
+            except TypeError:
+                rows = read(limit=limit)
+            yield from rows
+
+    def read(disliked_topics: list[str]) -> list[dict[str, Any]]:
+        matcher = DislikeMatcher(disliked_topics)
+        clean: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
+        with closing(history()) as rows:
+            for position, row in enumerate(rows):
+                if not isinstance(row, dict) or _as_text(row.get("feedback_type")):
+                    continue
+                if (
+                    scope
+                    and (
+                        row.get("source_id")
+                        or normalize_source_platform(row.get("source_platform"))
+                    )
+                    != scope
+                ):
+                    continue
+                if excluded and any(
+                    _as_text(row.get(key)) in excluded for key in ("item_key", "content_id", "bvid")
+                ):
+                    continue
+                matched = matcher.match(row)
+                if matched is None:
+                    clean.append(row)
+                    if len(clean) == limit:
+                        break
+                elif matched == "phrase" and position < limit:
+                    # Only restore the original page if no clean alternative exists.
+                    fallback.append(row)
+        return clean or fallback
+
+    async def load(topics: list[str]) -> list[dict[str, Any]]:
+        # A worker owns the cursor for its entire lifetime. SQLite's private
+        # in-memory database exists only on the original connection.
+        if callable(stream) and str(getattr(database, "_db_path", "")) != ":memory:":
+            return await asyncio.to_thread(read, topics)
+        return read(topics)
+
+    topics = latest_dislikes()
+    selected = await load(topics)
+    current = latest_dislikes()
+    if current == topics:
+        return selected
+    # One rescan can restore cards the first pass had to skip. Further
+    # changes can only remove rows, never cause an unbounded read loop.
+    selected = await load(current)
+    latest = latest_dislikes()
+    if latest != current:
+        return filter_recommendation_rows(selected, latest, restore_on_total_fuzzy_match=False)
+    return selected
 
 
 def _recommendation_from_row(row: dict[str, object]) -> RecommendationItem:
@@ -623,43 +703,14 @@ class OpenClawAdapter:
                             "OpenClaw recommend refresh failed; "
                             "falling back to cached recommendations."
                         )
-                get_recommendations = getattr(self.services.database, "get_recommendations", None)
-                if callable(get_recommendations):
-                    history_limit = limit
-                    try:
-                        stored_rows = get_recommendations(
-                            limit=history_limit,
-                            exclude_processed=True,
-                        )
-                    except TypeError:
-                        stored_rows = get_recommendations(limit=history_limit)
-                    rows = [
-                        row
-                        for row in stored_rows
-                        if isinstance(row, dict)
-                        and not str(row.get("feedback_type", "") or "").strip()
-                        and (
-                            not scope
-                            or (
-                                row.get("source_id")
-                                or normalize_source_platform(row.get("source_platform"))
-                            )
-                            == scope
-                        )
-                        and not excluded.intersection(
-                            {
-                                _as_text(row.get("item_key")),
-                                _as_text(row.get("content_id")),
-                                _as_text(row.get("bvid")),
-                            }
-                        )
-                    ]
-                    if rows:
-                        from openbiliclaw.recommendation.exclusion import (
-                            filter_recommendation_rows,
-                        )
-
-                        rows = filter_recommendation_rows(rows, latest_dislikes())[:limit]
+                rows = await _cached_recommendations(
+                    self.services.database,
+                    limit=limit,
+                    scope=scope,
+                    excluded=excluded,
+                    latest_dislikes=latest_dislikes,
+                    extend=not realtime,
+                )
             # A fresh one-shot runtime has canonical pool rows but no
             # recommendation-history rows yet.  Only return the history fast
             # path when it actually has entries; otherwise serve the newly

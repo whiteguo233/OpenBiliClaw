@@ -38,6 +38,7 @@ OpenClaw bootstrap 与 API/CLI production composition 使用同一组近期供�
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 经典推荐的平台分散 | ✅ | `build_openclaw_adapter_services()` 把 `scheduler.batch_platform_cap` 传给推荐引擎，缺省为 0。 |
+| 经典推荐的刷新与补位 | ✅ | `refresh_if_needed=True` 时，非实时请求沿用未处理历史的批内顺序，按来源、排除标识及最新避雷项向后补齐。没有合适记录时才尝试从库存取卡。 |
 | OpenClaw 单次文案补充 | ✅ | 抖音候选的两个标识相等时模型只收到一个标识。一次请求返回部分文案，已完成的卡可立即使用，其余保留待补，接口不发起拆批重试。 |
 | OpenClaw bootstrap | ✅ | `build_openclaw_adapter_services()` 初始化 database/memory 后立刻用 canonical available 配置共享 LLM gate，再构造任何可调用 provider 的 service；构造 `SoulEngine` 时与 API runtime 一样透传 canonical `database`、`[soul.preference].satisfaction_filter_enabled`，以及 task-scoped `preference_prompt_view / awareness_prompt_view / insight_prompt_view`（默认 `legacy / compact-v1 / legacy`）；其中 Awareness 值只控制 `soul.awareness_confusions`，普通 `soul.awareness` 固定 `legacy`，避免 integration 面使用分裂的持久化、满意度过滤或 cognition rollout 语义；暴露 adapter 前同步调用 controller 的幂等 `run_startup_maintenance()`。OpenClaw direct adapter 不启动 daemon `run_forever()`，因此不 attach `CandidateEvalCoordinator` 或 `ExpressionCopyCoordinator`、不把 producer 标为 coordinator-owned；`recommend(refresh_if_needed=True)` 专用 controller 把首轮 source supply 与 inline claim 固定限制为 4（fetch oversample=1、min eval batch=4、inline evaluator=1），后续调用再继续补货。每次 durable admission 会在同一请求内 await `RecommendationEngine.drain_pending_expression_copy(profile, limit=4, max_extra_requests=0)`：首 batch 的有效 subset 立刻成为 canonical available，未完成行保持 pending 由下一请求续补，避免在 45 秒交互窗口内递归拆分；若该 subset 非空且推荐历史为空，`recommend(refresh_if_needed=True)` 会直接 serve 已复制 pool。若首 batch 全部无效，本次仍可能返回空池并由后续请求重试。该首批限制是 bootstrap 内部策略，不新增 `config.toml` 字段，API daemon 的 coordinator、每轮 60 条 copy drain 与 4× supply oversample 保持不变。 |
 | OpenClaw 价格 / 预算 / 峰谷接线（issue #353） | ✅ | `build_openclaw_adapter_services()` 用 `catalog_for_runtime(config)` 构造 `UsageRecorder(catalog=...)`，让 direct adapter 的 `llm_usage` 也用同一份 provider/model 价目与峰谷窗口；`peak_predicate_for_config(config)` 注入 controller 的 `peak_tariff_predicate`；`llm.cost_aware_routing=true` 时给 registry 挂 `build_cost_ranker(...)`。这些路径与 API runtime 共用 canonical 配置，不新增宿主参数。 |
@@ -60,6 +61,8 @@ OpenClaw bootstrap 与 API/CLI production composition 使用同一组近期供�
 ## 公开 API
 
 `OpenClawAdapter.recommend()` 的输出字段不变。批量文案提示以 `bvid` 标识候选，`content_id` 相同时不重复发送。回归用例 `test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_split_retry` 验证取回的推荐语与原候选标识对应。
+
+`OpenClawAdapter.recommend(refresh_if_needed=True, realtime=False)` 在刷新后分段读取尚未处理的历史推荐。文件库的游标在同一工作线程内打开、筛选和关闭。满页即停，有合适的结果时可返回不足一页的清单。整体都没有干净候选时，只恢复原始首段中仅命中短语的项，精确避雷始终排除。读取中避雷表变化时重读一次，再变化只过滤。显式实时写作及仅有单页接口的旧库不扩读。导演模式保留独立的整屏选择与恢复流程。
 
 ### Native-save 平台集成边界
 
@@ -127,7 +130,7 @@ skills = build_openclaw_skills(adapter)
   serializer 一律排除画像；详见 [画像使用登记表](../profile-usage.md)。
 - `recommend(limit=5, refresh_if_needed=False, source_platform="", excluded_item_ids=[])`：
   输出同时携带 Bilibili 兼容别名和 `item_key/content_id/source_platform/content_type/body_text`
-  等多源字段。经典模式选取新批次时沿用 API 和 CLI 的同平台软上限。读取历史推荐时保持原顺序。
+  等多源字段。经典模式选取新批次时沿用 API 和 CLI 的同平台软上限。历史保持原顺序，刷新后可向后找符合本次条件的卡片。
 - `reshuffle(...)` / `append_recommendations(...)`：对应当前 UI 的换一批和追加分页能力
 - `restore_recommendations(stream_ref="openclaw", batch_ref="", source_platform="")`：导演开启时只恢复已提交整屏，不重新选择候选。
 - `present_recommendations(batch_ref, ack_id, item_keys)`：宿主确认真实可见子集，稳定 `ack_id` 保证重试不重复曝光。工具返回或 Agent 读取内容不构成曝光证据。
