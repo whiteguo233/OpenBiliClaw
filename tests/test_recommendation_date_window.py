@@ -119,3 +119,76 @@ def test_pending_legacy_platform_uses_original_strategy(served_cards: Database) 
 
     rows = db.get_recommendations(exclude_processed=True)
     assert [row["bvid"] for row in rows] == ["OTHER", "BVWITHIN"]
+
+
+def test_policy_change_between_snapshot_and_commit_does_not_consume_the_card(
+    tmp_path: Path,
+) -> None:
+    with closing(Database(tmp_path / "commit.db")) as db:
+        db.initialize()
+        for bvid, platform in [("BVOLD", "bilibili"), ("OTHER", "zhihu")]:
+            db.cache_content(
+                bvid,
+                title=bvid,
+                source_platform=platform,
+                source="search",
+                published_at="2024-04-15T08:00:00Z",
+                relevance_score=0.95,
+                style_key="tutorial",
+                topic_group="风景摄影",
+                pool_topic_label="风景摄影",
+                pool_expression="一起看风景",
+                content_url="https://www.zhihu.com/question/1/answer/2" if bvid == "OTHER" else "",
+            )
+        snapshot = db.load_pool_serve_snapshot(limit=10)
+        ids = [row["bvid"] for row in snapshot.candidate_rows]
+        assert set(ids) == {"BVOLD", "OTHER"}
+        db.set_publication_date_preference(_since_2026())
+        items = [{"bvid": bvid, "confidence": 0.95} for bvid in ids]
+        result = db.persist_pool_serve(items, ids)
+
+        assert result.committed_bvids == ("OTHER",)
+        assert result.skipped_bvids == ("BVOLD",)
+        assert not result.temporally_stale_bvids
+        assert db.count_recommendations() == 1
+        db.set_publication_date_preference(None)
+        assert [row["bvid"] for row in db.load_pool_serve_snapshot(limit=10).candidate_rows] == [
+            "BVOLD"
+        ]
+        restored = db.persist_pool_serve(items, ids)
+        assert restored.committed_bvids == ("BVOLD",)
+        assert db.count_recommendations() == 2
+
+
+def test_unread_and_notification_skip_strict_date_misses_before_picking_best(
+    served_cards: Database,
+) -> None:
+    db = served_cards
+    db.set_publication_date_preference(_since_2026())
+    assert db.count_unread_recommendations() == 2
+    candidate = db.get_notification_candidate()
+    assert candidate is not None and candidate["bvid"] == "OTHER"
+    db.mark_notification_sent("OTHER")
+    assert db.get_notification_candidate(min_confidence=0.95) is None
+    candidate = db.get_notification_candidate()
+    assert candidate is not None and candidate["bvid"] == "BVWITHIN"
+    db.set_publication_date_preference(_since_2026(weight=0.7))
+    assert db.count_unread_recommendations() == 4
+    candidate = db.get_notification_candidate()
+    assert candidate is not None and candidate["bvid"] == "BVOLD"
+
+
+@pytest.mark.parametrize("action", ["dislike", "dismiss", "like"])
+def test_a_vote_before_the_presentation_receipt_stops_notifications(
+    served_cards: Database, action: str
+) -> None:
+    db = served_cards
+    db.set_publication_date_preference(_since_2026())
+    first = db.get_notification_candidate()
+    assert first is not None and first["bvid"] == "OTHER"
+    db.update_recommendation_feedback(first["id"], feedback_type=action)
+
+    candidate = db.get_notification_candidate()
+    assert candidate is not None and candidate["bvid"] == "BVWITHIN"
+    assert db.count_unread_recommendations() == 1
+    assert db.count_recommendations() == 4

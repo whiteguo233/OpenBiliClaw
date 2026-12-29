@@ -636,7 +636,7 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 | `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。与首页使用同一策略门槛，先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
 | `GET /api/recommendations` | ✅ | 按过滤与系列限额后的可见数量决定是否补位。经典模式先读新批次，同批默认保留引擎排序。当前批的有效负反馈可使分数接近的其他内容提前，预览共用该顺序。1 秒快照同时核对时效、B 站严格发布日期范围、避雷摘要、待展示窗口和同批负反馈。 |
 | `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
-| `GET /api/notifications/pending` | ✅ | 单条候选在返回前按最新 dislike 复核；模糊命中时不使用多卡窗口的“全灭恢复”保护。 |
+| `GET /api/notifications/pending` | ✅ | 内置存储按当前严格发布日期和时效选择未处理、未展示、未通知的候选。单条候选在返回前按最新避雷表复核，短语命中时保持隐藏。 |
 | profile edit / `POST /api/feedback` | ✅ | durable edit 或单卡反馈 projection 完成后立即失效 recommendation snapshot；单卡反馈仍由 `exclude_processed` 同步隐藏。 |
 
 这些边界不阻止 discovery 搜索，也不等待异步语义清池或完整 Soul rebuild。

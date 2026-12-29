@@ -1152,6 +1152,23 @@ _RECOMMENDATION_ITEM_KEY_SQL = """
     )
 """
 
+_UNREAD_CARD_TIME_SQL = """
+    c.source, c.source_platform, c.source_id,
+    COALESCE(c.published_at, '') AS published_at,
+    COALESCE(c.temporal_class, 'unknown') AS temporal_class,
+    COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
+    COALESCE(c.temporal_policy_version, 'v1') AS temporal_policy_version,
+    COALESCE(c.temporal_validity_mode, 'none') AS temporal_validity_mode,
+    COALESCE(c.temporal_valid_until, '') AS temporal_valid_until,
+    COALESCE(c.temporal_scope, 'none') AS temporal_scope,
+    COALESCE(c.temporal_state, 'unknown') AS temporal_state,
+    COALESCE(c.temporal_evidence, '') AS temporal_evidence,
+    COALESCE(c.temporal_next_review_at, '') AS temporal_next_review_at,
+    COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
+    COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete
+"""
+
+
 # Project only the lookup identity. The ranking reader removes this field
 # before returning signals or visible cards to callers.
 _SEARCH_ITEM_KEY_SQL = """
@@ -13074,8 +13091,8 @@ class Database:
                         processed_bvids.add(bvid)
                         row = cursor.execute(
                             """
-                            SELECT bvid, pool_status, published_at,
-                                   temporal_class, temporal_confidence,
+                            SELECT bvid, pool_status, source, source_platform, source_id,
+                                   published_at, temporal_class, temporal_confidence,
                                    temporal_policy_version, temporal_validity_mode,
                                    temporal_valid_until, temporal_scope,
                                    temporal_state, temporal_evidence,
@@ -13091,10 +13108,8 @@ class Database:
                         if row is None or str(row["pool_status"] or "fresh") != "fresh":
                             skipped_bvids.append(bvid)
                             continue
-                        temporal = self._temporal_decision_for_row(
-                            dict(row),
-                            now=effective_now,
-                        )
+                        stored = dict(row)
+                        temporal = self._temporal_decision_for_row(stored, now=effective_now)
                         disposition = _temporal_decision_disposition(temporal)
                         if disposition != "eligible":
                             target_status = (
@@ -13113,6 +13128,11 @@ class Database:
                                 temporally_stale_bvids.append(bvid)
                             else:
                                 skipped_bvids.append(bvid)
+                            continue
+                        # A changed date preference can hide a card between
+                        # read and write. Keep it fresh for a later window.
+                        if not self._publication_date_row_is_eligible(stored, now=effective_now):
+                            skipped_bvids.append(bvid)
                             continue
                         already_recommended = cursor.execute(
                             "SELECT 1 FROM recommendations WHERE bvid = ? LIMIT 1",
@@ -13569,32 +13589,22 @@ class Database:
         return row is not None
 
     def count_unread_recommendations(self) -> int:
-        """Return temporally eligible recommendations not yet presented."""
+        """Count unprocessed, unpresented recommendations inside both time windows."""
         self._ensure_fresh_read()
         cursor = self.conn.execute(
             f"""
-            SELECT COALESCE(c.published_at, '') AS published_at,
-                   COALESCE(c.temporal_class, 'unknown') AS temporal_class,
-                   COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
-                   COALESCE(c.temporal_policy_version, 'v1') AS temporal_policy_version,
-                   COALESCE(c.temporal_validity_mode, 'none') AS temporal_validity_mode,
-                   COALESCE(c.temporal_valid_until, '') AS temporal_valid_until,
-                   COALESCE(c.temporal_scope, 'none') AS temporal_scope,
-                   COALESCE(c.temporal_state, 'unknown') AS temporal_state,
-                   COALESCE(c.temporal_evidence, '') AS temporal_evidence,
-                   COALESCE(c.temporal_next_review_at, '') AS temporal_next_review_at,
-                   COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
-                   COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete
+            SELECT {_UNREAD_CARD_TIME_SQL}
             FROM recommendations AS r
             LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
+              AND COALESCE(r.feedback_type, '') = ''
             """
         )
         temporal_now = datetime.now(UTC)
         return sum(
             1
-            for row in cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
+            for row in cursor
+            if self._pool_time_is_eligible(dict(row), now=temporal_now)
         )
 
     def get_notification_candidate(
@@ -13603,6 +13613,7 @@ class Database:
         min_confidence: float = 0.82,
     ) -> dict[str, Any] | None:
         """Return one recommendation worth notifying the user about."""
+        self._ensure_fresh_read()
         cursor = self.conn.execute(
             f"""
             SELECT
@@ -13619,23 +13630,13 @@ class Database:
                 COALESCE(c.topic_key, '') AS topic_key,
                 COALESCE(c.topic_group, '') AS topic_group,
                 COALESCE(c.pool_topic_label, '') AS pool_topic_label,
-                COALESCE(c.published_at, '') AS published_at,
-                COALESCE(c.temporal_class, 'unknown') AS temporal_class,
-                COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
-                COALESCE(c.temporal_policy_version, 'v1') AS temporal_policy_version,
-                COALESCE(c.temporal_validity_mode, 'none') AS temporal_validity_mode,
-                COALESCE(c.temporal_valid_until, '') AS temporal_valid_until,
-                COALESCE(c.temporal_scope, 'none') AS temporal_scope,
-                COALESCE(c.temporal_state, 'unknown') AS temporal_state,
-                COALESCE(c.temporal_evidence, '') AS temporal_evidence,
-                COALESCE(c.temporal_next_review_at, '') AS temporal_next_review_at,
-                COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
-                COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete,
+                {_UNREAD_CARD_TIME_SQL},
                 c.notification_sent,
                 c.notified_at
             FROM recommendations AS r
             JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
+              AND COALESCE(r.feedback_type, '') = ''
               AND c.notification_sent = 0
               AND r.confidence >= ?
             ORDER BY r.confidence DESC, r.created_at DESC, r.id DESC
@@ -13643,14 +13644,14 @@ class Database:
             (min_confidence,),
         )
         temporal_now = datetime.now(UTC)
-        return next(
-            (
-                dict(row)
-                for row in cursor.fetchall()
-                if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-            ),
-            None,
-        )
+        with closing(cursor):
+            for row in cursor:
+                item = dict(row)
+                if self._pool_time_is_eligible(item, now=temporal_now):
+                    for field in ("source", "source_platform", "source_id"):
+                        del item[field]
+                    return item
+        return None
 
     def mark_notification_sent(self, bvid: str) -> None:
         """Mark one cached item as already notified."""

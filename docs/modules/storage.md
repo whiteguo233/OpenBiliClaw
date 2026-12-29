@@ -189,6 +189,7 @@
 | 排除后补位 | 已实现 | SQLite 推荐快照用本次排除表和避雷表判断缺口。仅在排除影响本页供给时读取未截断的库存，在同一事务重新应用主题上限，平台保底项仍排在末尾。 |
 | 严格日期与待办 | 已实现 | 经典池备货、缓存补评和惊喜候选先核对 B 站严格发布日期，再截断结果或领取复审。不会按用户日期偏好清理库存。 |
 | 待展示日期 | 已实现 | 读取已推荐但未处理的卡片，先检查 B 站严格日期和内容时效，再取所需条数。缺平台的旧行按保存的来源策略判断。 |
+| 提交与未读 | 已实现 | 经典推荐写入前复核严格发布日期。统计未读和挑选通知时先排除已经反馈的记录，然后核对时效与严格日期。 |
 | 同批负反馈 | 已实现 | 可见推荐 ID 通过 `idx_recommendations_batch_dislikes` 定位同次写入的负反馈，再按内容身份核对最新偏好。批次标记不上送。 |
 | 候选评估取消 | 已实现 | 租约匹配才归还原队列，重复取消和过期租约不改后续任务。时效复审已设置的下次可评估时间继续生效。 |
 | 来源主题保留 | 已实现 | 领取、评估、入池及推荐历史信号可沿用首次写入的主题键，与评分大类分列。无需变更表结构。 |
@@ -996,6 +997,8 @@ retired = db.retire_temporally_stale_pool_items()
 这些操作由 database-owned serve executor 串行执行，并为每次操作创建/关闭独立连接。snapshot 先调用幂等的兼容方法 `retire_temporally_stale_pool_items()`；尽管保留旧方法名，它现在执行完整三态迁移。常见的“全部 eligible”路径只做只读 preflight，不取得写锁；发现 due item 后才在短 `BEGIN IMMEDIATE` 中重读、复判，把 `review_due` 的 `fresh` 行改为 `temporal_review_hold`，把 `expired` 行改为 `stale`。随后显式只读事务提供一致的 readiness、候选窗口、平台补位、`seen_items` 与 curator/feedback rows。写锁暂不可用时 snapshot 仍以同一纯策略在内存中排除两类行，不会因持久化迁移延迟而展示。
 
 persist 不再假定 snapshot 后状态不会变化：同一个 `BEGIN IMMEDIATE` 会按最终 `selected_bvids` 重读 `pool_status` 与完整 temporal 证据组，重新计算三态；只有仍为 `fresh`、尚未生成推荐且仍为 `eligible` 的行才写入推荐历史并标为 shown。竞态中变成 `review_due` 的行原子写为 `temporal_review_hold` 并计入 skipped，变成 `expired` 的行写为 `stale` 并进入 `temporally_stale_bvids`。`PoolServePersistResult` 返回 `recommendation_ids + committed_bvids + temporally_stale_bvids + skipped_bvids`，RecommendationEngine 只把真正提交成功的条目返回给调用方，并把并发消费的 skipped 行从本轮库存估算扣除，从而关闭复审/过期边界与其它进程状态变化造成的 TOCTOU 窗口。旧 adapter 只返回 recommendation IDs 时保留兼容行为。
+
+`batch_insert_eligible_recommendations_and_mark_shown()` 在上述事务内复核 B 站严格日期，仅因用户设置暂时不可见的行计入 `skipped_bvids` 并保留 `fresh`。`count_unread_recommendations()` 与 `get_notification_candidate()` 只读未展示且未处理记录。后者按置信度从高到低读到第一条符合时效和日期的候选后关闭游标。三个方法签名不变。
 
 `source_platform` 为可选 canonical 平台作用域：非空时候选行改由 `_available_platform_rows_on()` 装载，并**跳过平台保底补位**——给平台定向批次补进别的平台，正是该作用域要防的泄漏。`readiness` 始终保持全池口径（它是 API 上报与补货判断依据的库存），排序、持久化与 shown 提交全部与跨平台路径共用。省略该参数时调用形状与行为与引入前一致。
 
