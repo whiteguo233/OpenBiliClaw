@@ -33,6 +33,29 @@ _ORIGINAL_INPUT_BYTES = {
 
 
 @pytest.mark.asyncio
+async def test_recommendation_workload_pairs_total_usage_with_ready_and_served_cards() -> None:
+    report = await benchmark_token_inputs.run_recommendation_workload(count_tokens=len)
+    assert set(report) == {"unchanged", "date_change", "late_dislikes", "combined"}
+    for case, (evaluated, usable) in {
+        "unchanged": (48, 48),
+        "date_change": (36, 36),
+        "late_dislikes": (48, 24),
+        "combined": (36, 12),
+    }.items():
+        row = report[case]
+        assert row["scored"] == row["aligned_scores"] == evaluated
+        assert row["restored"] == 48 - evaluated
+        assert row["written"] == row["usable"] == row["aligned_copy"] == usable
+        assert row["home"] == row["reshuffle"] == 5
+        assert row["repeats"] == row["blocked_shown"] == row["serve_calls"] == 0
+        assert row["scripted_replies"] == row["calls"]
+        assert row["measured_total_tokens"] == row["input_chars"] + row["scripted_output_chars"]
+    assert (
+        report["combined"]["measured_total_tokens"] < report["unchanged"]["measured_total_tokens"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_embedding_replay_counts_new_provider_requests_and_checks_card_evidence() -> None:
     report = await run_content_embedding_benchmark(count_tokens=len)
     assert set(report) == {"cold", "partial", "legacy"}

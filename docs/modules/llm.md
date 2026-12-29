@@ -152,6 +152,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 损坏的批量 JSON | 已实现 | 评分、文案等逐项校验的任务先尝试完整解析，再按字符串和括号边界隔离坏项。保留前后完整记录，未结束的对象不补全。 |
 | 批量评分故障回放 | 已实现 | 离线检查数组和编号映射的各个位置，核对每次补发范围与最终写回。 |
 | 整组输入与模拟回复 | 已实现 | 统计逐次请求和原始回复，覆盖解析失败、截断、重试与向量输入。分词器仍为可选。 |
+| 连续推荐用量回放 | 已实现 | 每组从候选入队到首页与换批，统计原始输入和逆序模拟回复。日期范围、避雷、分数及文案归属单独检查。 |
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
 | 结构化生成的失败分流 | 已实现 | 画像、觉察与实时文案遇到不可用路由、认证、限流、预算或明确的免费组件策略拒绝时停止即时重发。请求过长和格式错误仍按各任务规则恢复。 |
 | 结构化标量校验 | 已实现 | 认知和评分共用有限数值校验，自动排除布尔值、无穷值和数值溢出。可选文本和依据列表不再接纳嵌套结构。 |
@@ -381,6 +382,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_batch_expression_prompt()` 支持候选内可选的 `related_interests`。各条排序一致时由共享画像提供兴趣。逐条关联的兴趣仅用于解释看点，不能充当内容证据。结尾明确要求每项只写三个非空字段，在 `expression` 内转述关键事实。解析器仍兼容额外字段，但不会把它们当作文案。
 
 `python -m scripts.benchmark_token_inputs [--encoding o200k_base|cl100k_base]` 输出 `encoding`、`cases` 和 `totals`。`summarize_usage(report)` 汇总调用、模拟回复和仅输入的次数、字符数与 UTF-8 字节数。选择编码时另给 `input_tokens`、`scripted_output_tokens`、`measured_total_tokens`。原始回复在解析前单独计数，失败重试也计入。`input_only_calls` 涵盖仅构造提示或生成向量的调用。不会为缺失回复填入估算值。封装开销、隐藏推理、缓存折扣与用户实际花费均未测量。
+
+`--recommendation-workload` 运行 `run_recommendation_workload(count_tokens=...)`，四组场景各自使用全新临时库。`scored` 与 `written` 统计实际请求中的条目数，`aligned_scores` 和 `aligned_copy` 按内容标题回查归属。`serve_calls` 单列首次展示和换批阶段的请求数，已经包含在总数中。
 
 `python -m scripts.benchmark_token_inputs --retry-positions` 调用 `run_retry_positions()`，用倒序和固定乱序回放 192 组故障，返回各组请求数、批量大小、输入量、正确写回数和异常接收数。可选分词器和接入方式与 `--retry-stress` 相同，不访问真实模型。见[逐位置故障回放](../testing/2026-12-27-token-quality.md#逐位置故障回放)。
 

@@ -18,6 +18,7 @@ import random
 import re
 import tempfile
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import import_module
@@ -169,6 +170,10 @@ class _Recorder:
             stats["measured_total_tokens"] += tokens
         return LLMResponse(content=content, provider="test")
 
+    @staticmethod
+    def _classification(title: str) -> dict[str, str]:
+        return {}
+
     async def complete(self, messages: list[dict[str, str]], **kwargs: Any) -> LLMResponse:
         stats = self.record(self.scope, "".join(row["content"] for row in messages))
         active = _section(messages[-1]["content"], "active_list")
@@ -219,7 +224,13 @@ class _Recorder:
             results: list[dict[str, object] | None] = [
                 None
                 if self.retry is None and stats["calls"] == 1 and row["title"] == "样本2"
-                else {key: row[key], "score": 0.8, "reason": row["title"], **_UNKNOWN_TIME}
+                else {
+                    key: row[key],
+                    "score": 0.8,
+                    "reason": row["title"],
+                    **self._classification(row["title"]),
+                    **_UNKNOWN_TIME,
+                }
                 for row in reversed(rows)
             ]
             if self.retry and self.retry.fault and stats["calls"] == 1:
@@ -642,6 +653,143 @@ async def run_benchmark(*, count_tokens: _TokenCounter | None = None) -> _Report
     return recorder.report
 
 
+class _WorkloadRecorder(_Recorder):
+    """Return one identifiable expression per requested card, in reverse order."""
+
+    @staticmethod
+    def _classification(title: str) -> dict[str, str]:
+        subject, number = title.split("现场记录 ", 1)
+        style = ("hands_on", "deep_focus", "daily_wander")[int(number) % 3]
+        return {"topic_group": subject, "style_key": style}
+
+    @staticmethod
+    def _copy(user: str, stats: dict[str, Any], case: str) -> object:
+        rows = _section(user, "content_batch")
+        stats.setdefault("batch_sizes", []).append(len(rows))
+        return [
+            {"bvid": row["bvid"], "expression": "看看" + row["title"], "topic_label": "实地观察"}
+            for row in reversed(rows)
+        ]
+
+
+async def run_recommendation_workload(*, count_tokens: _TokenCounter | None = None) -> _Report:
+    """Compare ordinary work with changes between enqueue, scoring and writing."""
+    report: _Report = {}
+    clock = content_evaluation_clock(now=datetime(2026, 12, 27, tzinfo=UTC))
+    with (
+        tempfile.TemporaryDirectory() as temp,
+        patch("openbiliclaw.llm.prompts.content_evaluation_clock", return_value=clock),
+    ):
+        for case in ("unchanged", "date_change", "late_dislikes", "combined"):
+            recorder = _WorkloadRecorder(count_tokens)
+            with closing(Database(Path(temp) / f"{case}.db")) as db:
+                db.initialize()
+                report[case] = await _exercise_workload(
+                    recorder,
+                    db,
+                    dates=case in {"date_change", "combined"},
+                    dislikes=case in {"late_dislikes", "combined"},
+                )
+    return report
+
+
+async def _exercise_workload(
+    recorder: _Recorder, db: Database, *, dates: bool, dislikes: bool
+) -> dict[str, int]:
+    from openbiliclaw.discovery.candidate_pipeline import DiscoveryCandidatePipeline
+    from openbiliclaw.discovery.candidate_pool import discovered_content_to_candidate_write
+    from openbiliclaw.recommendation.curator import PoolCurator
+    from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(interests=[InterestTag("城市摄影", "摄影", weight=0.85)])
+    )
+    blocked: set[str] = set()
+    candidates = []
+    for i in range(48):
+        key = f"BVwork{i}"
+        old, exact, phrase = i < 12, 12 <= i < 24, 24 <= i < 36
+        if (dates and old) or (dislikes and (exact or phrase)):
+            blocked.add(key)
+        subject = ("鸟鸣采集", "屋顶花园", "木桥修缮", "日落取景", "湿地观鸟", "暗房冲洗")[i % 6]
+        content = DiscoveredContent(
+            bvid=key,
+            content_id=key,
+            source_platform="bilibili",
+            source_strategy="search",
+            title=f"{subject}现场记录 {i}",
+            topic_key="影视混剪" if exact else subject,
+            description="含手柄开箱攻略" if phrase else "近距离看城市的细节。",
+            published_at=("2020-01-01T00:00:00Z" if i % 2 else "")
+            if old
+            else "2026-04-09T00:00:00Z",
+        )
+        candidates.append(discovered_content_to_candidate_write(content, source_context="search"))
+    db.enqueue_discovery_candidates(candidates)
+    window = PublicationDatePreference()
+    if dates:
+        window = PublicationDatePreference("custom", start_date="2026-01-01", weight=1.0)
+        db.set_source_publication_date_preferences({"bilibili": window})
+    # Match the API runtime's queue, classic-pool and serve-time settings.
+    db.set_publication_date_preference(window)
+    pipeline = DiscoveryCandidatePipeline(
+        database=db,
+        discovery_engine=ContentDiscoveryEngine(llm_service=recorder, database=db),
+        pool_target_count=48,
+    )
+    aligned_scores = 0
+    for _ in range(4):
+        claim = pipeline.claim_batch(limit=16)
+        if not claim:
+            break
+        result = await pipeline.evaluate_claim(claim, profile)
+        aligned_scores += sum(
+            item.relevance_reason == item.title and score == 0.8
+            for item, score in zip(result.claim.items, result.scores, strict=True)
+        )
+        await pipeline.complete_claim(result)
+
+    if dislikes:
+        profile.preferences.disliked_topics = ["影视混剪", "手柄开箱攻略"]
+    db.set_delight_dislikes_provider(lambda: profile.preferences.disliked_topics)
+    engine = RecommendationEngine(
+        llm=recorder,
+        database=db,
+        curator=PoolCurator(db, publication_preference=window),
+        copy_ready_target_count=48,
+        pool_available_target_count=48,
+    )
+    for _ in range(4):
+        if not await engine.drain_pending_expression_copy(
+            profile=profile, limit=48, max_extra_requests=0
+        ):
+            break
+    ready = db.conn.execute(
+        "SELECT bvid, title, pool_expression FROM content_cache WHERE pool_expression != ''"
+    ).fetchall()
+    before = summarize_usage(recorder.report)["calls"]
+    home = await engine.serve(profile, limit=5)
+    reshuffle = await engine.reshuffle_recommendations(profile=profile, limit=5)
+    shown = [rec.content.bvid for rec in (*home, *reshuffle)]
+    db.set_publication_date_preference(None)
+    db.set_source_publication_date_preferences({})
+    totals = summarize_usage(recorder.report)
+    totals.update(
+        scored=sum(recorder.report["partial_evaluation"]["batch_sizes"]),
+        aligned_scores=aligned_scores,
+        restored=db.count_discovery_candidates_by_status()["pending_eval_ready"],
+        written=sum(recorder.report.get("pool_copy", {}).get("batch_sizes", [])),
+        usable=sum(row["bvid"] not in blocked for row in ready),
+        aligned_copy=sum(row["pool_expression"] == "看看" + row["title"] for row in ready),
+        home=len(home),
+        reshuffle=len(reshuffle),
+        repeats=len(shown) - len(set(shown)),
+        blocked_shown=sum(key in blocked for key in shown),
+        serve_calls=totals["calls"] - before,
+    )
+    return totals
+
+
 async def _exercise_evaluation(recorder: _Recorder, profile: SoulProfile) -> None:
     retry = recorder.retry
     candidates = [
@@ -824,6 +972,11 @@ def main() -> None:
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument(
+        "--recommendation-workload",
+        action="store_true",
+        help="Replay queue, evaluation, copy, home and reshuffle across preference changes.",
+    )
+    suite.add_argument(
         "--content-embeddings",
         action="store_true",
         help="Measure text sent for candidate vectors with cold and pre-existing caches.",
@@ -872,7 +1025,9 @@ def main() -> None:
 
         counter = count
     run = run_retry_stress if args.retry_stress else run_benchmark
-    if args.content_embeddings:
+    if args.recommendation_workload:
+        run = run_recommendation_workload
+    elif args.content_embeddings:
         run = run_content_embedding_benchmark
     elif args.platform_queries:
         run = run_platform_query_benchmark

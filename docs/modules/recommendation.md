@@ -73,6 +73,7 @@ HTTPS URL。
 |------|------|------|
 | 同批负反馈 | 已实现 | 已生成卡片按最近一次有效反馈调整，批次边界、数量和历史保持不变。只在置信度接近时减少细主题、系列和同平台作者的重复。[回放与边界](../testing/2026-12-28-recommendation-quality.md#已生成卡片如何响应不感兴趣) |
 | 离线推荐回放 | 已实现 | `python -m scripts.benchmark_recommendation_quality` 在临时库轮换四种来源，分别报告首页、换批、负反馈和相邻兴趣的结果。[样本与口径](../testing/2026-12-28-recommendation-quality.md#可复用的离线推荐回放) |
+| 推荐全流程用量 | 已实现 | `python -m scripts.benchmark_token_inputs --recommendation-workload` 从排队到换批，同时核对两页张数、避雷、重复、文案归属和模型文本量。[四组对照](../testing/2026-12-29-recommendation-value.md) |
 | 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
 | 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
 | 搜索顺序共用避雷规则 | 已实现 | 分站自动搜索把查询词当作一个主题交给同一个分类与短语匹配器。结果仅用于顺序，最终推荐仍检查有效画像。 |
@@ -649,6 +650,8 @@ Content-Type: application/json
 ### 离线检查
 
 `scripts.benchmark_recommendation_quality.run_quality_benchmark()` 异步返回 `QualityReport`。它调用正式的 `serve()`、`reshuffle_recommendations()` 和待展示历史读取接口。样本手工标注与虚构画像的关系，不读取本机用户数据。模型计数器只记录尝试，不发送请求。该工具用于版本间回归检查。
+
+`scripts.benchmark_token_inputs.run_recommendation_workload()` 在队列准备完毕后应用日期设置，在评分完成后改变避雷词。`usable` 是已写文案中符合预先标记条件的卡数。`blocked_shown` 是两页中命中预标记日期或避雷限制的卡数。`restored` 计放宽日期后待评的数量。两页合计十张，回放不联系 B 站或模型供应商。
 
 ### PoolCurator
 
