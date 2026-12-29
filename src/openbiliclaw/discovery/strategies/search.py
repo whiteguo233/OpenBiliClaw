@@ -47,7 +47,7 @@ from openbiliclaw.recommendation.publication_preference import (
     resolve_publication_window,
 )
 from openbiliclaw.runtime.keyword_fetch import BilibiliSearchBatch
-from openbiliclaw.soul.profile_views import eligible_content_interests
+from openbiliclaw.soul.profile_views import prioritize_automatic_search_terms, query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
@@ -700,7 +700,9 @@ class SearchStrategy(DiscoveryStrategy):
                 reasoning_effort=None,
                 **without_core_memory_kwargs(complete_structured),
             )
-            queries = parse_search_queries(str(getattr(response, "content", "")), limit=query_count)
+            queries = parse_search_queries(
+                str(getattr(response, "content", "")), limit=query_count, profile=profile
+            )
             if queries:
                 if cache_key is not None:
                     self._store_queries(cache_key, queries)
@@ -757,28 +759,14 @@ class SearchStrategy(DiscoveryStrategy):
         return deduped
 
     def _fallback_queries(self, profile: SoulProfile) -> list[str]:
-        queries: list[str] = []
-        seen: set[str] = set()
-
-        for interest_item in eligible_content_interests(profile):
-            query = str(interest_item.name).strip()
-            if not query or query in seen:
-                continue
-            seen.add(query)
-            queries.append(query)
-            if len(queries) >= min(self.queries_per_run, 5):
-                return queries
-
-        for trait in profile.core_traits:
-            query = str(trait).strip()
-            if not query or query in seen:
-                continue
-            seen.add(query)
-            queries.append(query)
-            if len(queries) >= min(self.queries_per_run, 5):
-                break
-
-        return queries
+        limit = min(self.queries_per_run, 5)
+        queries = query_interest_names(profile, limit)
+        if len(queries) >= limit:
+            return queries
+        # Traits fill spare slots only. Keep specific interests ahead of
+        # general traits even if every remaining interest was deferred.
+        traits = [q for q in self._dedupe_queries(profile.core_traits) if q not in queries]
+        return queries + prioritize_automatic_search_terms(profile, traits)[: limit - len(queries)]
 
     # ------------------------------------------------------------------
     # Delegating static helpers — keep backwards-compatible class API

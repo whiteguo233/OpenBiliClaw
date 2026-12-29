@@ -158,6 +158,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | B 站探索待用词 | 直接使用合并回复的探索词时，各方向轮流入队，保留方向内部顺序。成功生成的灵感搜索结果仍使用自身排序，普通搜索与探索队列继续独立。 |
 | B 站探索词归还 | `ExploreStrategy` 在每次请求结束后通知 `KeywordFetchCoordinator`。已完成的请求保留各自结果，未完成的同步查询用 `rollback` 归还，继续遵守平台冷却。 |
 | B 站普通搜索词 | `ContinuousRefreshController` 将同次领取的词放进兼容 `dict[str, int]` 的 `BilibiliSearchBatch`。`use_page_outcomes()` 启用逐词结算，`record()` 记录每次请求，`settle()` 在刷新退出时调用。搜索缺席、实际补货次数为零、派发前取消时归还原词。只提供整批结果的旧适配器保留整批结算。 |
+| B 站扩展自动生成词 | 优先未命中当前避雷的词，备用兴趣遵守归档设置。明确给出的搜索词与领到的任务保持原序。 |
 | 复用本次搜索结果 | `BilibiliSearchBatch.pages_for(client)` 只服务本次领取的原始候选补货，客户端改变后重新取页。空结果、缺少有效视频编号和失败请求不保存。结算释放引用，不持久化，不跨刷新。 |
 | 追踪 B 站探索词 | `KeywordFetchCoordinator.claim` 交出的行号随探索候选进入评估。已用词、入选条数和后续方向得分各有独立的统计时点。 |
 | GitHub 显式初始化补池 | 与 Instagram 共用来源 producer → 同步 flush 评估 → 推荐文案的完成边界；不以未选择的 B站替代。 |
@@ -341,6 +342,8 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 `KeywordPlanner.run_once()` 保留原有返回结构。非空数组只有包含有效字符串才算答复，明确的 `[]` 仍代表本轮弃权。全空、遗漏平台或格式无效的批次不会复用到下一轮。本轮能使用的结果照常处理，缺失平台仍有本地兴趣名称兜底。对常规词按近期词族去重后，单平台最多插入本轮展示给模型的 `need` 个新词，原有库存复用策略不变。
 
 `generate_bili_search_keywords(..., count=5)` 将数量传给模型，非正数直接返回空列表。模型回复和普通 B 站搜索共用 `parse_search_queries()`。
+
+返回有效搜索词时先按完整生效偏好排序，保留限定短语以外的相邻词。生成失败时复用 `query_interest_names(profile, count)`，本地选择已有兴趣，无第二次模型调用。
 
 `resolve_public_addresses(host, *, proxy=None, use_public_dns=False)` 的新增开关仅供已识别
 合成 DNS 的调用方显式使用。它使 DNS 验证走固定 Cloudflare DoH；`proxy` 仍控制此查询

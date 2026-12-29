@@ -22,6 +22,7 @@ from openbiliclaw.recommendation.publication_preference import (
 )
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_BILIBILI as _PLATFORM_BILIBILI
 from openbiliclaw.runtime.pool_gate import candidate_pool_full_for_source
+from openbiliclaw.soul.profile_views import query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.service import LLMService
@@ -55,12 +56,18 @@ async def generate_bili_search_keywords(
             max_tokens=512,
             **without_core_memory_kwargs(complete_structured),
         )
-        queries = parse_search_queries(str(getattr(response, "content", "")), limit=count)
+        queries = parse_search_queries(
+            str(getattr(response, "content", "")), limit=count, profile=profile
+        )
         if queries:
             return queries
     except Exception:
         logger.exception("bili extension search keyword generation failed")
-    return _fallback_queries(profile, count)
+    try:
+        return query_interest_names(profile, count)
+    except (AttributeError, TypeError, ValueError):
+        logger.warning("bili extension search: invalid fallback preferences")
+        return []
 
 
 @dataclass
@@ -287,17 +294,6 @@ class BilibiliExtensionSearchProducer:
             logger.info("bili extension producer skip: reason=%s", reason)
         self._last_skip_reason = reason
         return {"enqueued": 0, "attempted": 0, "reason": reason}
-
-
-def _fallback_queries(profile: Any, count: int) -> list[str]:
-    preferences = getattr(profile, "preferences", None)
-    interests = getattr(preferences, "interests", []) if preferences is not None else []
-    out: list[str] = []
-    for item in interests:
-        name = str(getattr(item, "name", "") or "").strip()
-        if name:
-            out.append(name)
-    return _dedupe_keywords(out)[: max(1, int(count))]
 
 
 def _dedupe_keywords(keywords: list[str]) -> list[str]:

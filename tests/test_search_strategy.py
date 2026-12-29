@@ -869,6 +869,34 @@ async def test_search_trades_followup_pages_for_first_pages_without_more_request
 
 
 @pytest.mark.asyncio
+async def test_search_applies_dislikes_before_trimming_only_generated_keywords() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    profile = _build_profile()
+    profile.preferences.disliked_topics = ["短视频营销培训"]
+    llm = FakeLLMService('{"queries":["短视频营销培训 课程","摄影","摄影","版画"]}')
+    client = FakeBilibiliClient({})
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=6),
+        llm_evaluation=False,
+    )
+    await strategy.discover(profile)
+    await strategy.discover(profile)
+    assert client.calls == ["摄影", "版画"] * 2
+    assert len(llm.calls) == 1
+    supplied = ["短视频营销培训 课程", "摄影"]
+    await strategy.discover(profile, queries=supplied)
+    assert client.calls[-2:] == supplied
+    assert len(llm.calls) == 1
+    profile.preferences.disliked_topics = []
+    await strategy.discover(profile)
+    assert client.calls[-2:] == supplied
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_query_cache_tracks_executable_count_and_skips_zero_result_requests() -> None:
     from openbiliclaw.discovery.strategies.search import SearchStrategy
 
@@ -1225,6 +1253,32 @@ async def test_search_strategy_boosts_high_weight_interest_matches() -> None:
     assert [item.bvid for item in results] == ["BV1A", "BV1B"]
     assert results[0].relevance_score >= 0.5
     assert results[0].relevance_score > results[1].relevance_score
+
+
+@pytest.mark.asyncio
+async def test_search_fallback_scans_beyond_the_first_interests_without_losing_backups() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    profile = _build_profile()
+    profile.preferences.disliked_topics = ["纪录片"]
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="摄影", category="创作"),
+            InterestTag(name="木刻", category="艺术", weight=1.0),
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = SearchStrategy(
+        llm_service=FakeLLMService("{}"),
+        bilibili_client=client,
+        queries_per_run=2,
+        llm_evaluation=False,
+    )
+    await strategy.discover(profile)
+    assert client.calls == ["摄影", "木刻"]
+    profile.preferences.disliked_topics = ["摄影", "纪录片", "木刻"]
+    await strategy.discover(profile)
+    assert client.calls[-2:] == ["纪录片", "摄影"]
 
 
 @pytest.mark.asyncio

@@ -26,6 +26,7 @@ from openbiliclaw.soul.profile_views import (
     build_profile_rebuild_preference,
     legacy_cognition_soul_view,
     preference_prompt_payload,
+    prioritize_automatic_search_terms,
     structured_core_memory,
 )
 
@@ -39,6 +40,7 @@ from .consolidation_prompt import (
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from openbiliclaw.soul.profile import OnionProfile, SoulProfile
     from openbiliclaw.soul.tone import ToneProfile
 
 
@@ -1332,8 +1334,10 @@ _SEARCH_QUERIES_SYSTEM_PROMPT = """
 """.strip()
 
 
-def parse_search_queries(content: str, *, limit: int) -> list[str]:
-    """Extract distinct nonempty query strings from a structured Bilibili reply."""
+def parse_search_queries(
+    content: str, *, limit: int, profile: SoulProfile | OnionProfile | None = None
+) -> list[str]:
+    """Extract distinct Bilibili queries and prefer compatible terms before the cap."""
     if limit <= 0:
         return []
     parsed = extract_llm_json_groups(
@@ -1341,7 +1345,11 @@ def parse_search_queries(content: str, *, limit: int) -> list[str]:
         group_keys=("queries",),
         item_predicate=lambda item: bool(distinct_search_terms(item.get("queries"), 1)),
     )
-    return distinct_search_terms(parsed.get("queries") if parsed else None, limit)
+    raw = parsed.get("queries") if parsed else None
+    if profile is None or not isinstance(raw, list):
+        return distinct_search_terms(raw, limit)
+    terms = distinct_search_terms(raw, len(raw))
+    return prioritize_automatic_search_terms(profile, terms)[:limit]
 
 
 def distinct_search_terms(

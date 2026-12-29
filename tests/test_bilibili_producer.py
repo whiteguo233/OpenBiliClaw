@@ -58,6 +58,64 @@ async def test_extension_generation_uses_only_requested_valid_search_terms() -> 
     assert "<query_count>\n\n1\n\n</query_count>" in llm.calls[0]
 
 
+@pytest.mark.asyncio
+async def test_extension_prioritizes_alternatives_before_limiting_automatic_queries() -> None:
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.profile import PreferenceLayer
+
+    class _LLM:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            return LLMResponse(
+                content='{"queries":["广告","广告"," #广告 ","广告设计","海报","版式"]}',
+                provider="test",
+            )
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(disliked_topics=[f"旧话题{i}" for i in range(132)] + ["广告"])
+    )
+    assert await generate_bili_search_keywords(_LLM(), profile, count=2) == ["广告设计", "海报"]
+    assert await generate_bili_search_keywords(_LLM(), profile, count=5) == [
+        "广告设计",
+        "海报",
+        "版式",
+        "广告",
+        "#广告",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_extension_fallback_checks_the_archive_setting_before_interest_priority() -> None:
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.profile import InterestTag, PreferenceLayer
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    class _LLM:
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            return LLMResponse(content="{}", provider="test")
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name="木工", category="手工", state="archived"),
+                InterestTag(name="广告", category="创作"),
+                InterestTag(name="木刻", category="手工"),
+            ],
+            disliked_topics=["广告"],
+        )
+    )
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        assert await generate_bili_search_keywords(_LLM(), profile, count=2) == ["木刻", "广告"]
+        set_topic_lifecycle_serialization(False)
+        assert await generate_bili_search_keywords(_LLM(), profile, count=2) == ["木工", "木刻"]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
 class _Presence:
     def __init__(self, present: bool = True) -> None:
         self.present = present

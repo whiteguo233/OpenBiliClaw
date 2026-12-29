@@ -805,11 +805,19 @@ def prioritize_automatic_search_terms(
 
 def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
     """Return distinct usable search seeds, ranking before deduplication and limiting."""
+    return query_interest_names(profile, limit, rank_by_weight=True)
+
+
+def query_interest_names(
+    profile: SoulProfile | OnionProfile, limit: int, *, rank_by_weight: bool = False
+) -> list[str]:
+    """Select distinct fallback queries, keeping profile order within each priority by default."""
     if limit <= 0:
         return []
-    names = dict.fromkeys(
-        name for tag in ranked_content_interests(profile) if (name := str(tag.name or "").strip())
+    tags = (
+        ranked_content_interests(profile) if rank_by_weight else eligible_content_interests(profile)
     )
+    names = dict.fromkeys(name for tag in tags if (name := str(tag.name or "").strip()))
     return prioritize_automatic_search_terms(profile, list(names))[:limit]
 
 
