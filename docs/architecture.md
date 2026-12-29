@@ -531,6 +531,7 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - `MemoryManager.get_core_memory` 将生效兴趣与仍生效的手动避雷标记交给 `profile_views.core_preference_summary`，不重复读取用户修改。按归档开关过滤，正向兴趣与全部避雷项核对，分别去重取最多 5 条，手动避雷优先。对话学习和姿态判断保留行为证据、去掉衰减游标。
 - 评分、语义预筛、Director 和推荐文案 → 先按完整避雷表筛选正向标签 → 分层截取。`content_interest_candidates` 对评分跳过共享列表中实际入选的名称，对实时文案保留逐条匹配的顺序。
 - `query_interest_name_groups` → 统一规划器按平台剔除近期词族 → 按缺口和生成限额写入。X 与小红书的 `ranked_query_interest_names` 共用去重与顺序，独立生成会先检查可用兴趣与数量。
+- 合并词缓存和入队 → 限长提示历史 + 本地 `inflight_keywords` → 各平台、各词池独立查重 → 复用尚可用的词族并限制入队量。
 - 统一规划器常规词 → `prioritize_automatic_search_terms` 分平台核对完整避雷表 → 按同族冷却、容量选择 → 生成缓存和待搜索队列。独立探索域保留原覆盖顺序。
 - `eligible_content_interests` 让抖音、YouTube 和 TikTok 在按原序取词前应用同一归档过滤。YouTube 和 TikTok 另从查询摘要判断是否还有正向兴趣线索。
 - B 站读取同一视图 → 搜索回退词和加分、相关推荐种子、探索的重复主题与关联判断。规划器指定词和创作者种子沿用原路径。

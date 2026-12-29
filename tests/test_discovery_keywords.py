@@ -386,6 +386,25 @@ class TestDigestGraceReconciliation:
 
 
 class TestHistoryAndRecycle:
+    def test_inflight_skips_terminal_words_and_keeps_live_work_across_digests(
+        self, db: Database
+    ) -> None:
+        db.insert_pending_keywords(_BILI, ["搜过", "失败", "已领", "执行"], _DIGEST_A)
+        used, failed, claimed, executing = db.claim_keywords(_BILI, 4)
+        db.mark_keyword_used(int(used["id"]))
+        db.mark_keyword_failed(int(failed["id"]))
+        db.mark_keyword_executing(int(executing["id"]))
+        _backdate(db, int(claimed["id"]), "claimed_at", minutes_ago=60 * 72)
+        db.insert_pending_keywords(_BILI, ["排队"], _DIGEST_B)
+        db.insert_pending_keywords(_BILI, ["探索"], _DIGEST_B, keyword_kind="explore")
+        db.insert_pending_keywords(_XHS, ["另一站"], _DIGEST_B)
+
+        assert set(db.inflight_keywords(_BILI)) == {"已领", "执行", "排队"}
+        assert db.inflight_keywords(_BILI, keyword_kind="explore") == ["探索"]
+        assert db.inflight_keywords(_XHS) == ["另一站"]
+        assert not db.inflight_keywords(" ")
+        assert db.history_keywords(_BILI, 1, 48, include_pending=True) == ["排队"]
+
     def test_history_returns_inflight_and_used_newest_first(self, db: Database) -> None:
         db.insert_pending_keywords(_BILI, ["h_used", "h_exec", "h_claim"], _DIGEST_A)
         rows = {r["keyword"]: r for r in db.claim_keywords(_BILI, 10)}

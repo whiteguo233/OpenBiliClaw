@@ -3079,6 +3079,84 @@ async def test_recent_and_same_family_terms_do_not_spend_generation_cap(
     assert _pending(db, _XHS, digest) == ["城市公园", "胶片 色彩"]
 
 
+@pytest.mark.parametrize("older", ["木刻", "木刻 盘点"])
+async def test_inflight_families_outside_prompt_history_do_not_spend_the_next_slots(
+    db: Database, older: str
+) -> None:
+    profile = _profile(("手工", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, [older, "版画"], digest)
+    llm = _FakeLLM(payload={_BILI: ["木刻", "桥梁", "街拍"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            history_window_size=1, kw_cache_high=5, kw_cache_low=4, gen_batch=2
+        ),
+    )
+
+    assert await planner.run_once() == {_BILI: 2}
+    assert _pending(db, _BILI, digest) == [older, "版画", "桥梁", "街拍"]
+    assert await planner.run_once() == {}
+    assert len(llm.calls) == 1
+    assert "版画" in llm.calls[0]["user"]
+    assert older not in llm.calls[0]["user"]
+
+
+async def test_generation_reuses_spare_terms_without_replaying_inflight_work(db: Database) -> None:
+    profile = _profile(("手工", 0.9))
+    digest = profile_kw_digest(profile)
+    llm = _FakeLLM(payload={_BILI: ["木刻", "桥梁", "木刻 复盘", "街拍", "海鸟"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            keyword_digest_grace_hours=0, kw_cache_high=6, kw_cache_low=5, gen_batch=2
+        ),
+    )
+
+    assert await planner.run_once() == {_BILI: 2}
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁"]
+    llm.payload = {_BILI: ["植染", "远洋"]}
+    assert await planner.run_once() == {_BILI: 2}
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁", "街拍", "海鸟"]
+    assert len(llm.calls) == 1
+    assert await planner.run_once() == {_BILI: 2}
+    assert len(llm.calls) == 2
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁", "街拍", "海鸟", "植染", "远洋"]
+    assert await planner.run_once() == {}
+    assert len(llm.calls) == 2
+
+
+async def test_only_inflight_reply_does_not_block_recovery_outside_prompt_history(
+    db: Database,
+) -> None:
+    profile = _profile(("工艺", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_XHS, ["木刻"], digest)
+    llm = _FakeLLM(payload={_XHS: ["木刻 复盘"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_XHS: 10}),
+        discovery=_discovery_cfg(
+            keyword_digest_grace_hours=0, kw_cache_high=4, kw_cache_low=2, gen_batch=1
+        ),
+    )
+    assert await planner.run_once() == {_XHS: 0}
+    assert _pending(db, _XHS, digest) == ["木刻"]
+    llm.payload = {_XHS: ["漆器"]}
+    assert await planner.run_once() == {_XHS: 1}
+    assert _pending(db, _XHS, digest) == ["木刻", "漆器"]
+    assert len(llm.calls) == 2
+    assert llm.calls[0]["user"] == llm.calls[1]["user"]
+
+
 async def test_only_recent_terms_do_not_poison_next_generation(db: Database) -> None:
     profile = _profile(("城市", 0.9))
     digest = profile_kw_digest(profile)

@@ -464,7 +464,7 @@ Free-model releases: the local private build seals the SDK → the public repo r
 │  Home & preview · fill from history, recheck votes and batches → alerts       │
 │  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
 │  Active interests → chat with manual dislikes, search, explore, rank, copy    │
-│  Search · check dislikes → apply platform history → fill gaps within caps     │
+│  Search · check dislikes, history & active jobs → reuse terms within caps     │
 │  Prefilter, score & copy · check dislikes → fill interests → verify aliases   │
 │  Explore → check names and cached vector collisions before search             │
 │  Vectors · dedupe → check finite nonzero vectors → verify Bili frames         │

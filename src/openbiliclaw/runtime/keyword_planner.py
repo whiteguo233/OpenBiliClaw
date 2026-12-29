@@ -1663,11 +1663,19 @@ class KeywordPlanner:
         if time.monotonic() >= expires_at:
             self._generation_cache.pop(cache_key, None)
             return None
-        return (
-            {platform: list(words) for platform, words in generated.items()},
-            set(present),
-            copy.deepcopy(explore_domains),
-        )
+        remaining: dict[str, list[str]] = {}
+        for platform, words in generated.items():
+            if not words:
+                remaining[platform] = []
+                continue
+            # The prompt history (part of the key) can omit older active
+            # work. Exhaustion is not a deliberate empty-array response.
+            available = self._new_keyword_families(words, self._inflight_keywords(platform))
+            if not available:
+                self._generation_cache.pop(cache_key, None)
+                return None
+            remaining[platform] = available
+        return remaining, set(present), copy.deepcopy(explore_domains)
 
     def _store_generation(
         self,
@@ -1689,12 +1697,21 @@ class KeywordPlanner:
             # A nonempty list of repeats is not an intentional decline.
             # Preserve the original result for this cycle's recycling logic,
             # but let the next cycle try again. Insertion rechecks live history.
-            fresh = self._new_keyword_families(words, _as_str_list(block.get("recent_keywords")))
+            history = _as_str_list(block.get("recent_keywords"))
+            if words:
+                history.extend(self._inflight_keywords(platform))
+            fresh = self._new_keyword_families(words, history)
             if words and not fresh:
                 return
-            selected[platform] = fresh[: int(cast("Any", block["need"]))]
+            # Keep spare distinct terms already paid for. Insertion always
+            # applies the current per-platform deficit and generation cap.
+            selected[platform] = fresh
+        now = time.monotonic()
+        expired = [key for key, entry in self._generation_cache.items() if entry[0] <= now]
+        for key in expired:
+            del self._generation_cache[key]
         self._generation_cache[cache_key] = (
-            time.monotonic() + self._generation_cache_ttl_seconds(),
+            now + self._generation_cache_ttl_seconds(),
             selected,
             set(present),
             copy.deepcopy(explore_domains),
@@ -2054,6 +2071,17 @@ class KeywordPlanner:
             logger.exception("history_keywords failed for %s", platform)
             return []
 
+    def _inflight_keywords(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
+        """Supplement the bounded prompt history only for local selection."""
+        read = getattr(self._db, "inflight_keywords", None)
+        if not callable(read):
+            return []
+        try:
+            return list(read(platform, keyword_kind=keyword_kind))
+        except Exception:
+            logger.exception("inflight_keywords failed for %s", platform)
+            return []
+
     def _insert(
         self,
         platform: str,
@@ -2104,6 +2132,7 @@ class KeywordPlanner:
         """Remove exact and suffix-only variants of recently consumed queries."""
 
         history = self._history(platform, keyword_kind=keyword_kind)
+        history.extend(self._inflight_keywords(platform, keyword_kind=keyword_kind))
         filtered = self._new_keyword_families(words, history)
         if len(filtered) != len(words):
             logger.info(

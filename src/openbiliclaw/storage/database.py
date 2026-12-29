@@ -17221,6 +17221,25 @@ class Database:
         )
         return int(cursor.rowcount or 0)
 
+    def inflight_keywords(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
+        """List all active work in one pool for local deduplication across profile changes.
+
+        Unlike prompt history, these rows still occupy real search slots even
+        outside the rolling time or size window.
+        """
+        self._ensure_fresh_read()
+        rows = self.conn.execute(
+            """
+            SELECT keyword
+            FROM discovery_keywords
+            WHERE platform = ?
+              AND keyword_kind = ?
+              AND status IN ('pending', 'claimed', 'executing')
+            """,
+            (platform.strip(), _normalize_keyword_kind(keyword_kind)),
+        ).fetchall()
+        return [str(row["keyword"]) for row in rows]
+
     def history_keywords(
         self,
         platform: str,
