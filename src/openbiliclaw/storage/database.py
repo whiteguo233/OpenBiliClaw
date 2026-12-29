@@ -1207,6 +1207,10 @@ _RECOMMENDATION_ITEM_KEY_SQL = """
 # reaction intentionally keeps the unopened card available.
 _PENDING_RECOMMENDATION_SQL = """
     COALESCE(r.feedback_type, '') = '' AND COALESCE(c.feedback_type, '') != 'dislike'
+    AND NOT EXISTS (
+        SELECT 1 FROM seen_items AS seen
+        WHERE seen.item_key = COALESCE(NULLIF(r.item_key, ''), c.item_key)
+    )
 """
 
 _UNREAD_CARD_TIME_SQL = """
@@ -13546,9 +13550,9 @@ class Database:
         xhs rows whose cached ``content_url`` is missing ``xsec_token``
         are filtered out — clicking them hits xhs's 300031 login wall.
 
-        When *exclude_processed* is True, rows that have already been
-        acted upon (liked / disliked / dismissed / commented) are
-        omitted. Show newest batches first while preserving the order
+        With *exclude_processed*, omit processed cards and any items
+        disliked through another card or already in the seen ledger.
+        Show newest batches first while preserving the order
         within each ranked serve. Unmarked history stays newest-first.
         Only actionable rows include the internal ``source_strategy``
         so the API can recheck the current admission policy.
@@ -13735,7 +13739,7 @@ class Database:
         return row is not None
 
     def count_unread_recommendations(self) -> int:
-        """Count unprocessed, unpresented recommendations inside both time windows."""
+        """Count unseen pending recommendations inside both time windows before presentation."""
         self._ensure_fresh_read()
         cursor = self.conn.execute(
             f"""

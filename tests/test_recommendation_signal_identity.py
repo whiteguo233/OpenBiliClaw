@@ -179,6 +179,51 @@ def test_item_dislike_applies_across_recommendation_surfaces(
         assert db.get_recommendation_feed_version([other]) == newer
 
 
+@pytest.mark.parametrize("action", ["snapshot", "dismiss"])
+def test_consumed_items_leave_all_pending_surfaces_but_other_platforms_stay(
+    shared_id_pool: Database, action: str
+) -> None:
+    db = shared_id_pool
+    other = db.insert_recommendation("123", item_key="twitter:123", confidence=0.83)
+    seen = db.insert_recommendation("123", item_key="douyin:123", confidence=0.99)
+    if action == "snapshot":
+        db.mark_items_seen("douyin", ["123"])
+    else:
+        assert db.mark_delight_seen("douyin:123")
+
+    rows = db.get_recommendations(limit=1, exclude_processed=True)
+    assert [row["id"] for row in rows] == [other]
+    assert db.count_unread_recommendations() == 1
+    assert db.get_recommendation_feed_version([other, seen]) is None
+    assert db.get_recommendation_feed_version([other]) == seen
+    candidate = db.get_eligible_notification_candidate(disliked_topics=[])
+    assert candidate and candidate["id"] == other
+    assert [row["id"] for row in db.get_recommendations()] == [seen, other]
+
+
+@pytest.mark.parametrize("event", ["view", "like", "favorite", "coin"])
+def test_pending_history_recognizes_consumption_with_one_missing_identity(
+    tmp_path: Path, event: str
+) -> None:
+    with closing(Database(tmp_path / "seen.db")) as db:
+        db.initialize()
+        db.cache_content("BValready", title="已看", relevance_score=0.9)
+        legacy = db.insert_recommendation("BValready", confidence=0.9)
+        db._execute_write("UPDATE recommendations SET item_key = '' WHERE id = ?", (legacy,))
+        uncached = db.insert_recommendation("BVmissing", confidence=0.9)
+        ids = [uncached, legacy]
+        assert [row["id"] for row in db.get_recommendations(exclude_processed=True)] == ids
+        for key in ("BValready", "BVmissing"):
+            db.insert_event(
+                event, url=f"https://www.bilibili.com/video/{key}", metadata={"bvid": key}
+            )
+
+        assert db.get_recommendations(exclude_processed=True) == []
+        assert db.get_recommendation_feed_version(ids) is None
+        assert db.count_unread_recommendations() == 0
+        assert [row["id"] for row in db.get_recommendations()] == ids
+
+
 def test_history_and_feedback_use_the_recommended_platform(shared_id_pool: Database) -> None:
     db = shared_id_pool
     rid = db.insert_recommendation("123", item_key="douyin:123", confidence=0.85)

@@ -257,8 +257,12 @@ def test_new_page_only_moves_a_higher_ranked_unrelated_alternative(guard: str) -
     assert result == (ranked if guard == "none" else items)
 
 
-def test_delight_dislike_invalidates_an_already_cached_home_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("response", "should_hide"),
+    [("dislike", True), ("dismiss", True), ("like", False), ("view", False)],
+)
+def test_cached_home_respects_the_scope_of_surprise_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str, should_hide: bool
 ) -> None:
     from openbiliclaw.memory.manager import MemoryManager
 
@@ -279,11 +283,13 @@ def test_delight_dislike_invalidates_an_already_cached_home_card(
             ]
             reaction = client.post(
                 "/api/delight/respond",
-                json={"bvid": "BVavoid", "response": "dislike", "request_id": "avoid-on-home"},
+                json={"bvid": "BVavoid", "response": response, "request_id": "avoid-on-home"},
             )
             assert reaction.status_code == 200
+            expected = ["BVsafe"] if should_hide else ["BVavoid", "BVsafe"]
             for path in (home, home + "/preview"):
-                assert [item["bvid"] for item in client.get(path).json()["items"]] == ["BVsafe"]
+                assert [item["bvid"] for item in client.get(path).json()["items"]] == expected
+        assert db.count_unread_recommendations() == len(expected)
         assert db.count_recommendations() == 2
 
 
