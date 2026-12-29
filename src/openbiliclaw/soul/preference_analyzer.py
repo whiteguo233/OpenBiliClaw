@@ -991,8 +991,10 @@ class PreferenceAnalyzer:
         if url not in (None, ""):
             compact["url"] = self._truncate_for_prompt(url, self.compact_metadata_value_chars)
 
-        metadata = event.get("metadata")
-        if isinstance(metadata, dict):
+        # SQLite returns JSON text for feedback, retractions and authored
+        # comments too. Apply the same allowlist as for a newly captured row.
+        metadata = event_metadata(event)
+        if metadata:
             compact_metadata: dict[str, object] = {}
             for key in sorted(_COMPACT_METADATA_KEYS):
                 value = metadata.get(key)

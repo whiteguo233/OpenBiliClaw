@@ -168,6 +168,11 @@ target, anchor and any retraction. It omits the current assistant answer and
 its exact copy at the end of a generated reply context. Quoted text within
 the user's message stays intact.
 
+For an oversized event or an invalid response, compact retries read stored
+JSON metadata the same way as a live event. They retain explicit dislikes,
+retraction flags, signal strength and authored comments. Unknown page data
+stays outside the compact request.
+
 Profile summaries, recommendation copy and both speculation tasks exclude
 user-rejected hypotheses before applying a positive-context window. A
 verdict-only rejection therefore changes the evaluation digest when the

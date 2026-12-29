@@ -1546,6 +1546,50 @@ async def test_automatic_budget_repacks_after_skewed_oversized_event() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["over_budget", "invalid_json"])
+@pytest.mark.parametrize(
+    ("kind", "metadata"),
+    [
+        (
+            "feedback",
+            {"feedback_type": "dislike", "reaction": "thumbs_down", "signal_strength": -0.8},
+        ),
+        ("like", {"retracted": True, "signal_strength": 0.2}),
+        ("comment", {"comment_kind": "danmaku", "comment_text": "我更喜欢慢节奏"}),
+    ],
+)
+async def test_compact_preference_preserves_ledger_verdicts_and_user_words(
+    kind: str, metadata: dict[str, object], reason: str
+) -> None:
+    source = {"source_platform": "bilibili", "bvid": "BV_COMPACT", **metadata}
+    prompts: list[str] = []
+    for raw in [True, False]:
+        service = RejectingContextStructuredService()
+        analyzer = PreferenceAnalyzer(service)
+        stored = {**source, "unused": "无关页面状态"}
+        event = {
+            "event_type": kind,
+            "title": "旅行日记",
+            "context": "页面" * 13000 if reason == "over_budget" else "FORBIDDEN_CONTEXT",
+            "metadata": json.dumps(stored) if raw else dict(stored),
+        }
+        original = json.dumps(event)
+        await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+        assert json.dumps(event) == original
+        assert len(service.calls) == (1 if reason == "over_budget" else 2)
+        prompt = service.calls[-1]
+        prompts.append(prompt)
+        assert "无关页面状态" not in prompt and "FORBIDDEN_CONTEXT" not in prompt
+        rows = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])
+        assert len(rows) == 1
+        for key, value in source.items():
+            assert rows[0]["metadata"].get(key) == value
+        if kind == "like":
+            assert rows[0]["context"].endswith("(已撤销)")
+    assert prompts[0] == prompts[1]
+
+
+@pytest.mark.asyncio
 async def test_single_oversized_preference_event_is_compacted_before_llm_call() -> None:
     from openbiliclaw.llm.prompts import build_preference_analysis_prompt
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
