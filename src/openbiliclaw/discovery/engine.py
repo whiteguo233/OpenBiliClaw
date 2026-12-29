@@ -225,6 +225,17 @@ class _BatchRelatedInterestRecall:
     complete_indices: frozenset[int]
 
 
+_BatchReply = tuple[str, bool]
+_BatchRequestKey = tuple[tuple[int, ...], int, tuple[str, ...]]
+
+
+@dataclass
+class _BatchRetryReplies:
+    """Only readers of the same first reply can reuse its verified repairs."""
+
+    completed: dict[_BatchRequestKey, _BatchReply] | None = None
+
+
 def discovery_raw_candidate_mode_enabled() -> bool:
     """Return whether the current coroutine should fetch without LLM evaluation."""
 
@@ -3748,8 +3759,8 @@ class ContentDiscoveryEngine:
     def _pending_batch_replies(
         self,
     ) -> dict[
-        tuple[asyncio.AbstractEventLoop, int, tuple[str, ...]],
-        asyncio.Future[tuple[str, bool] | None],
+        tuple[asyncio.AbstractEventLoop, _BatchRequestKey],
+        tuple[asyncio.Future[_BatchReply | None], _BatchRetryReplies | None],
     ]:
         """Allocate the registry only when this engine evaluates cacheable text."""
         return {}
@@ -3759,11 +3770,12 @@ class ContentDiscoveryEngine:
         dispatch: Callable[[], Awaitable[object]],
         *,
         stop_requests: asyncio.Event | None,
-        identity: tuple[str, ...] = (),
-    ) -> tuple[str, bool]:
+        identity: _BatchRequestKey | None = None,
+        root: _BatchRetryReplies | None = None,
+    ) -> _BatchReply:
         """Share only the reply text and sponsored flag, never parsed scores or caller state."""
 
-        async def send() -> tuple[str, bool]:
+        async def send() -> _BatchReply:
             if stop_requests is not None and stop_requests.is_set():
                 raise asyncio.CancelledError
             call = dispatch()
@@ -3774,19 +3786,26 @@ class ContentDiscoveryEngine:
             raw = str(getattr(reply, "content", "")).strip()
             return raw, getattr(reply, "provider", "") == "sponsored"
 
-        if not identity:
+        if identity is None:
             return await send()
         loop = asyncio.get_running_loop()
-        key = loop, id(self._llm_service), identity
-        pending = self._pending_batch_replies.get(key)
-        if pending is not None:
+        key = loop, identity
+        active = self._pending_batch_replies.get(key)
+        if active is not None:
+            pending, owner = active
+            if root is not None and owner is not None and owner.completed is None:
+                owner.completed = {}
             # A cancelled reader must not cancel the sender. If that sender
             # failed, every remaining caller retains its own retry policy.
             shared = await asyncio.shield(pending)
-            return shared if shared is not None else await send()
+            if shared is None:
+                return await send()
+            if root is not None and owner is not None:
+                root.completed = owner.completed
+            return shared
 
         pending = loop.create_future()
-        self._pending_batch_replies[key] = pending
+        self._pending_batch_replies[key] = pending, root
         result = None
         try:
             result = await send()
@@ -3806,8 +3825,10 @@ class ContentDiscoveryEngine:
         evaluation_bucket: str = "",
         normal_cache_enabled: bool = True,
         stop_requests: asyncio.Event | None = None,
+        retries: _BatchRetryReplies | None = None,
+        retry_indices: tuple[int, ...] = (),
     ) -> list[float | None]:
-        """Send one LLM call for a batch of items."""
+        """Evaluate one request, retaining local ID and temporal checks on reuse."""
         from openbiliclaw.llm.prompts import (
             build_batch_content_evaluation_prompt,
             content_evaluation_clock,
@@ -3985,6 +4006,8 @@ class ContentDiscoveryEngine:
             "complete_multimodal_structured_task",
             None,
         )
+        identity: _BatchRequestKey | None = None
+        completed = retries.completed if retries is not None and retry_indices else None
         if image_inputs and callable(multimodal_call):
             kwargs: dict[str, Any] = {
                 "system_instruction": messages[0]["content"],
@@ -4017,15 +4040,23 @@ class ContentDiscoveryEngine:
             kwargs.update(without_core_memory_kwargs(complete_structured))
             # Per-item keys protect cache namespaces and incomplete recall.
             # Exact text also binds seconds, related interests and request-local IDs.
-            identity = (
-                (*cache_keys.values(), messages[0]["content"], messages[1]["content"])
-                if batch and len(cache_keys) == len(batch)
-                else ()
+            if batch and len(cache_keys) == len(batch):
+                identity = (
+                    retry_indices,
+                    id(self._llm_service),
+                    (*cache_keys.values(), messages[0]["content"], messages[1]["content"]),
+                )
+            # A fast retry can finish before another reader even wakes up.
+            # Different halves can have identical sparse prompts, so bind
+            # both pending and completed replies to the original positions.
+            repaired = (
+                completed.get(identity) if completed is not None and identity is not None else None
             )
-            raw, sponsored = await self._batch_reply(
+            raw, sponsored = repaired or await self._batch_reply(
                 lambda: complete_structured(**kwargs),
                 stop_requests=stop_requests,
                 identity=identity,
+                root=None if retry_indices else retries,
             )
         payload = _parse_batch_evaluation_payload(raw)
         if payload is None:
@@ -4104,6 +4135,13 @@ class ContentDiscoveryEngine:
                     self._set_eval_cache_entry(
                         cache_keys[index], _eval_cache_entry_for_content(content)
                     )
+        if (
+            completed is not None
+            and identity is not None
+            and not temporal_repairs
+            and all(score is not None for score in results)
+        ):
+            completed[identity] = (raw, sponsored)
         return results
 
     async def _repair_sponsored_temporal_results(
@@ -4437,6 +4475,7 @@ class ContentDiscoveryEngine:
             max_extra_requests=max_extra_requests,
         )
         viewed: set[int] = set()
+        retries = _BatchRetryReplies() if normal_cache_enabled else None
         for indices, depth in attempts:
             if stop_requests is not None and stop_requests.is_set():
                 break
@@ -4464,6 +4503,8 @@ class ContentDiscoveryEngine:
                     evaluation_bucket=evaluation_bucket,
                     normal_cache_enabled=normal_cache_enabled,
                     stop_requests=stop_requests,
+                    retries=retries,
+                    retry_indices=tuple(indices) if depth else (),
                 )
             except Exception as exc:
                 oversized = _is_sponsored_input_too_large(exc)

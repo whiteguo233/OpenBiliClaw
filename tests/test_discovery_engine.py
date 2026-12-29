@@ -7107,6 +7107,99 @@ async def test_overlapping_evaluations_keep_local_ids_and_reapply_caps(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("keep", [0, 2])
+async def test_overlapping_evaluations_do_not_resend_completed_repairs(
+    fixed_eval_time: None, keep: int
+) -> None:
+    class _Partial(_DynamicBatchLLMService):
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            result = await super().complete_structured_task(
+                system_instruction=kwargs["system_instruction"], user_input=kwargs["user_input"]
+            )
+            if len(_batch_prompt_items(kwargs["user_input"])) == 4:
+                assert isinstance(result, _SlowResponse)
+                await asyncio.sleep(0)
+                return _SlowResponse(json.dumps(json.loads(result.content)[:keep]))
+            return result
+
+    provider = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=provider, eval_prefilter_mode="off")
+    scores = await asyncio.gather(
+        *(
+            engine.evaluate_content_batch(_split_retry_contents(4, prefix="G"), _build_profile())
+            for _ in range(4)
+        )
+    )
+    assert scores == [[0.8] * 4] * 4
+    sizes = [len(_batch_prompt_items(body)) for body in provider.user_inputs]
+    assert sizes == ([4, 2] if keep else [4, 2, 2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_left", [False, True])
+async def test_overlapping_evaluations_distinguish_identical_split_halves(
+    fixed_eval_time: None, missing_left: bool
+) -> None:
+    class _Twins:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                return _SlowResponse("[]")
+            if self.calls == 2 and missing_left:
+                return _SlowResponse("[]")
+            if self.calls == 3:
+                if missing_left:
+                    # Keep the right half pending as the other reader retries the left.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                return _SlowResponse('[{"id":"0","score":0.6,"reason":"right"}]')
+            return _SlowResponse('[{"id":"0","score":0.8,"reason":"left"}]')
+
+    provider = _Twins()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def run() -> list[float]:
+        first, second = _overlapping_items()
+        second.title = first.title
+        return await engine.evaluate_content_batch([first, second], _build_profile())
+
+    left = 0.0 if missing_left else 0.8
+    assert await asyncio.gather(run(), run()) == [[left, 0.6], [0.8, 0.6]]
+    assert provider.calls == (4 if missing_left else 3)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_keep_unresolved_repairs_open(
+    fixed_eval_time: None,
+) -> None:
+    class _Interrupted:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                return _SlowResponse('[{"id":"0","score":0.7,"reason":"first"}]')
+            if self.calls == 2:
+                return _SlowResponse("[]")
+            return _SlowResponse('[{"id":"0","score":0.9,"reason":"second"}]')
+
+    provider = _Interrupted()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+    scores = await asyncio.gather(
+        *(engine.evaluate_content_batch(_overlapping_items(), _build_profile()) for _ in range(2))
+    )
+    assert sorted(scores) == [[0.7, 0.0], [0.7, 0.9]]
+    assert await engine.evaluate_content_batch(_overlapping_items(), _build_profile()) == [0.7, 0.9]
+    assert provider.calls == 3
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("edit", ["title", "embedding"])
 async def test_batch_cache_binds_to_inputs_sent_before_provider_returns(edit: str) -> None:
     embedding = _NamespacedEmbeddingService({}, fingerprint="old")
