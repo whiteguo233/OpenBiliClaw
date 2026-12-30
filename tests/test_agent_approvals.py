@@ -526,6 +526,7 @@ def _wait_for_approval_status(
         time.sleep(0.01)
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 class TestApprovalApi:
     @pytest.mark.parametrize("changed_before_approval", [False, True])
     def test_delete_memory_rechecks_saved_value_when_approval_executes(

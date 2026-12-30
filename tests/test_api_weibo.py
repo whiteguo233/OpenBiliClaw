@@ -6,6 +6,7 @@ import asyncio
 import json
 from typing import TYPE_CHECKING
 
+import pytest
 from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
@@ -16,7 +17,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from typing import Any
 
-    import pytest
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
 
 
 def _config_with_test_llm() -> Config:
@@ -141,7 +142,6 @@ def test_weibo_credentials_never_export_or_claim_a_stored_visitor(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     monkeypatch.delenv("OPENBILICLAW_DOUYIN_COOKIE", raising=False)
     monkeypatch.delenv("OPENBILICLAW_X_COOKIE", raising=False)
     cfg = Config()
@@ -233,7 +233,6 @@ def test_weibo_config_api_get_put_and_disk_reload_round_trip_every_field(
     real_load_config = config_module.load_config
     real_save_config = config_module.save_config
     real_save_config(cfg, config_path)
-    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(config_module, "load_config", lambda *_a, **_kw: cfg)
     monkeypatch.setattr(
         config_module,

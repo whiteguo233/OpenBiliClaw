@@ -48,6 +48,8 @@ cp config.example.toml config.toml
 ## 配置文件位置与恢复
 
 > 测试说明。需要执行默认配置读写的 CLI 用例使用临时项目根目录，并隔离继承的 `OPENBILICLAW_PROJECT_ROOT` 和 `OPENBILICLAW_CONFIG_TEMPLATE`。容器启动测试仍可显式指定这两个变量。以下配置查找规则适用于实际运行。
+>
+> 接口测试在临时项目下执行保存和热重载。`tests/test_api_config_guards.py` 会核对 `config.toml.bak` 的字节内容与这次保存前的 `config.toml` 一致。
 
 托管 Ego 的显式域名直连偏好保存于实际数据库旁 `ego-managed/network.json`，不属于
 `[network].mode/proxy` 的海外后端客户端配置。默认 `direct_hosts=[]`，所有网站沿用

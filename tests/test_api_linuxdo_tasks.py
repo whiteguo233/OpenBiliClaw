@@ -49,6 +49,7 @@ class _EventHub:
 
 @pytest.fixture
 def linuxdo_api(
+    isolated_api_runtime: None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[TestClient, Database, MemoryManager, _EventHub, Config]:

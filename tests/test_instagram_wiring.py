@@ -43,6 +43,8 @@ from openbiliclaw.sources.platforms import (
     source_family,
 )
 
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
+
 ROOT = Path(__file__).resolve().parents[1]
 
 

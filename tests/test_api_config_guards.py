@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
 from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import create_app
@@ -18,6 +19,9 @@ from openbiliclaw.config import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+
+
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
 
 
 def _make_client(
@@ -80,9 +84,12 @@ def test_put_config_ignores_masked_chat_provider_api_key(monkeypatch, tmp_path) 
 def test_put_config_ignores_empty_chat_provider_api_key(monkeypatch, tmp_path) -> None:
     client, _cfg, config_path = _make_client(monkeypatch, tmp_path, _base_config())
 
+    original = config_path.read_bytes()
     response = client.put("/api/config", json={"llm": {"openai": {"api_key": ""}}})
 
     assert response.status_code == 202
+    assert client.app.state.active_runtime_data_path == (tmp_path / "data").resolve()
+    assert config_path.with_suffix(".toml.bak").read_bytes() == original
     assert load_config_from_path(config_path).llm.openai.api_key == "sk-real-key-1234567890abcdef"
 
 

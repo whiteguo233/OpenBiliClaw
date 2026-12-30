@@ -20,6 +20,13 @@ if TYPE_CHECKING:
 
 
 @pytest.fixture
+def isolated_api_runtime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Pin config snapshots and hot-reload data to the API test's own project."""
+    # A mocked load_config or injected database alone doesn't redirect either path.
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
+
+
+@pytest.fixture
 def isolated_cli_runtime(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_logging: None
 ) -> None:

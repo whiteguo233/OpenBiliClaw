@@ -41,6 +41,7 @@ def test_reddit_api_schema_defaults_match_rdt_discovery_defaults() -> None:
     assert cfg.daily_related_budget == 300
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_reddit_task_api_claims_and_records_extension_result(tmp_path: Path) -> None:
     db = _make_database(tmp_path)
     queue = RedditTaskQueue(db)
@@ -89,6 +90,7 @@ def test_reddit_task_api_claims_and_records_extension_result(tmp_path: Path) -> 
     assert payload["items"][0]["title"] == "Local-first agents"
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_reddit_kick_broadcasts_runtime_event(tmp_path: Path) -> None:
     db = _make_database(tmp_path)
     hub = _FakeEventHub()
