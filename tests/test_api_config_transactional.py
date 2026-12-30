@@ -413,6 +413,7 @@ async def test_put_config_explains_blank_hot_reload_timeout(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_logging")
 async def test_put_config_hot_reload_failure_file_log_keeps_traceback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -4,8 +4,12 @@ import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+import pytest
+
 from openbiliclaw.config import Config, LoggingConfig
 from openbiliclaw.logging_setup import configure_logging
+
+pytestmark = pytest.mark.usefixtures("isolated_logging")
 
 
 def test_configure_logging_creates_log_directory_and_file(tmp_path: Path) -> None:

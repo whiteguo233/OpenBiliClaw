@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import OrderedDict
 from functools import wraps
 from typing import TYPE_CHECKING
@@ -12,8 +13,35 @@ from openbiliclaw.bilibili import search_backoff
 from openbiliclaw.bilibili.api import BilibiliAPIClient
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
     from typing import Any
+
+
+@pytest.fixture
+def isolated_logging() -> Iterator[None]:
+    """Keep a test's application or evaluation logs inside its own lifetime."""
+    from openbiliclaw.logging_setup import _NOISY_LOGGERS
+
+    root = logging.getLogger()
+    original = root.handlers
+    levels = {root: root.level}
+    for name in _NOISY_LOGGERS:
+        logger = logging.getLogger(name)
+        levels[logger] = logger.level
+
+    # Both setup functions close the handlers they replace. Detach the originals
+    # first so they cannot be restored closed, pointing at a removed tmp_path.
+    root.handlers = []
+    try:
+        yield
+    finally:
+        temporary, root.handlers = root.handlers, original
+        for logger, level in levels.items():
+            logger.setLevel(level)
+        for handler in temporary:
+            if handler not in original:
+                handler.close()
 
 
 @pytest.fixture(autouse=True)

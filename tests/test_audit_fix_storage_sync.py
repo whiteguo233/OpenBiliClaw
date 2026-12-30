@@ -940,6 +940,7 @@ async def test_p1_optimization_loop_baseline_applied_gate_test_gate_and_reload(
         sys.modules.pop("openbiliclaw_dummy_mod", None)
 
 
+@pytest.mark.usefixtures("isolated_logging")
 async def test_p1_evaluator_and_discovery_evaluator_and_run_logger(tmp_path: Path) -> None:
     # 1. Zero-match interest tree scores 0.0 (not 0.60)
     score, _ = _score_interest_tree(
@@ -981,21 +982,11 @@ async def test_p1_evaluator_and_discovery_evaluator_and_run_logger(tmp_path: Pat
 
     # 6. setup_logging closes removed FileHandlers
     root = logging.getLogger()
-    saved_handlers = root.handlers[:]
-    try:
-        log1 = tmp_path / "run1.log"
-        log2 = tmp_path / "run2.log"
-        setup_logging(log_file=log1)
-        fh1 = next(h for h in root.handlers if isinstance(h, logging.FileHandler))
-        assert fh1.stream is not None
-        setup_logging(log_file=log2)
-        assert fh1.stream is None
-    finally:
-        for h in root.handlers[:]:
-            root.removeHandler(h)
-            h.close()
-        for h in saved_handlers:
-            root.addHandler(h)
+    setup_logging(log_file=tmp_path / "run1.log")
+    fh1 = next(h for h in root.handlers if isinstance(h, logging.FileHandler))
+    assert fh1.stream is not None
+    setup_logging(log_file=tmp_path / "run2.log")
+    assert fh1.stream is None
 
 
 def test_review2_scoped_continuous_accessor_skips_comments_and_handles_int_literals(

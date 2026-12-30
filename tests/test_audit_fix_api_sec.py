@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import http.client
 import json
-import logging
 import os
 import socket
 import ssl
@@ -36,7 +35,7 @@ from openbiliclaw.config import (
     load_config,
     save_config,
 )
-from openbiliclaw.logging_setup import _NOISY_LOGGERS, configure_logging
+from openbiliclaw.logging_setup import configure_logging
 from openbiliclaw.storage.database import Database
 
 _SECRET = "fixed-audit26-test-secret-0123456789abcdef"
@@ -812,6 +811,7 @@ def test_put_config_forbids_remote_modification_of_system_paths_and_env_vars(
         assert ok_resp.status_code == 202
 
 
+@pytest.mark.usefixtures("isolated_logging")
 def test_logging_sweep_only_touches_regular_log_files(tmp_path: Path) -> None:
     log_dir = tmp_path / "mixed"
     log_dir.mkdir()
@@ -849,21 +849,7 @@ def test_logging_sweep_only_touches_regular_log_files(tmp_path: Path) -> None:
             aggregate_budget_mb=1,
         )
     )
-    # configure_logging closes the root handlers it replaces. Keep test
-    # capture and subsequent CLI tests independent of this log sweep.
-    root = logging.getLogger()
-    handlers = root.handlers
-    levels = {logging.getLogger(name): logging.getLogger(name).level for name in _NOISY_LOGGERS}
-    levels[root] = root.level
-    root.handlers = []
-    try:
-        configure_logging(cfg)
-    finally:
-        for handler in root.handlers:
-            handler.close()
-        root.handlers = handlers
-        for target, level in levels.items():
-            target.setLevel(level)
+    configure_logging(cfg)
 
     for fpath in non_log_files:
         assert fpath.exists(), f"{fpath.name} must never be deleted"

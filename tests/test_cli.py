@@ -3,7 +3,6 @@
 import asyncio
 import io
 import json
-import logging
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -37,18 +36,13 @@ from openbiliclaw.soul.profile import (
 
 
 @pytest.fixture(autouse=True)
-def _restore_cli_process_state() -> Iterator[None]:
+def _restore_cli_process_state(isolated_logging: None) -> Iterator[None]:
     """Keep CLI-owned process globals from leaking into later tests."""
     # Load the lazy public LLM exports before CLI tests replace LLMService.
     # Otherwise a first import can retain the test double in SoulEngine.
     from importlib import import_module
 
     import_module("openbiliclaw.soul.engine")
-    root_logger = logging.getLogger()
-    original_handlers = list(root_logger.handlers)
-    original_level = root_logger.level
-    noisy_loggers = ("httpx", "httpcore", "openai", "openai._base_client")
-    original_noisy_levels = {name: logging.getLogger(name).level for name in noisy_loggers}
     runtime_components = cli_module._RUNTIME_COMPONENTS
     original_runtime_components = dict(runtime_components)
     image_service_url = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_URL")
@@ -56,15 +50,6 @@ def _restore_cli_process_state() -> Iterator[None]:
     try:
         yield
     finally:
-        for handler in list(root_logger.handlers):
-            root_logger.removeHandler(handler)
-            if handler not in original_handlers:
-                handler.close()
-        for handler in original_handlers:
-            root_logger.addHandler(handler)
-        root_logger.setLevel(original_level)
-        for name, level in original_noisy_levels.items():
-            logging.getLogger(name).setLevel(level)
         cli_module._RUNTIME_COMPONENTS.clear()
         cli_module._RUNTIME_COMPONENTS.update(original_runtime_components)
         if image_service_url is None:
