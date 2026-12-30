@@ -255,6 +255,13 @@ class TestUiCatalogs:
 
 
 class TestCatalogGenerator:
+    def test_source_catalog_matches_current_ui_copy(self) -> None:
+        """Catch drift even if every locale still agrees on outdated text."""
+        from scripts.build_i18n_catalogs import collect_inventory, collect_patterns
+
+        assert set(_ui_messages("zh-Hans")) == set(collect_inventory())
+        assert set(_ui_patterns("zh-Hans")) == set(collect_patterns())
+
     def test_traditional_catalogs_match_the_opencc_generator(self) -> None:
         opencc = pytest.importorskip("opencc")
         converter = opencc.OpenCC("s2twp")
