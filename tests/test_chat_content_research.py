@@ -315,6 +315,7 @@ async def test_bilibili_live_search_links_can_be_read_by_the_subtitle_tool():
     assert page["items"][0]["url"] == "https://www.bilibili.com/video/BV1qU421o7XD"
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_desktop_chat_stream_pages_all_favorites_and_replays_the_same_result(library):
     from fastapi.testclient import TestClient
 
@@ -516,6 +517,7 @@ def test_request_for_three_saved_items_does_not_walk_the_whole_collection():
     assert not task.enumerate
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_xhs_explicit_chat_search_can_be_claimed_with_background_scheduler_off(library):
     from fastapi.testclient import TestClient
 

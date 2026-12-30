@@ -14,6 +14,8 @@ from openbiliclaw.api.app import create_app
 from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
 from openbiliclaw.storage.database import Database
 
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
+
 
 @pytest.fixture
 def served_cards(tmp_path: Path) -> Iterator[Database]:

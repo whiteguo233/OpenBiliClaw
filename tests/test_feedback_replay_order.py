@@ -9,6 +9,8 @@ from openbiliclaw.api.app import create_app
 from openbiliclaw.memory.manager import MemoryManager
 from openbiliclaw.storage.database import Database
 
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
+
 
 @pytest.mark.parametrize("same_card", [True, False], ids=["same-card", "shared-content"])
 def test_feedback_retry_after_new_action_preserves_latest_choice(

@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
+
+
 class FakeAgentDialogue:
     """Dialogue double streaming a scripted sequence of agent events."""
 

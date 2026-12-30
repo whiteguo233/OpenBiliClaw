@@ -961,6 +961,8 @@ report: PoolHealthReport = curator.check_pool_health()
 
 ## 换批与库存一致性（2026-09-07）
 
+`test_recommendation_date_window.py`、`test_recommendation_feed_order.py` 和 `test_feedback_replay_order.py` 分别验证日期窗口、首页及换批排序、延迟反馈。每个用例使用独立项目目录，避免默认数据库和发现运行状态影响回放。
+
 | 已实现能力 | 行为 |
 | --- | --- |
 | 独立推荐进程中的原子消费 | 全量排序仍在线程中执行；每次从独立 SQLite 连接读当前候选，推荐历史与 shown 标记在一个短事务完成后才返回真实 ID。旧 worker JSON 快照和 outbox 不再参与交互式选取或写入。 |

@@ -25,6 +25,8 @@ from openbiliclaw.recommendation.engine import RecommendationEngine
 from openbiliclaw.soul.profile import SoulProfile
 from openbiliclaw.storage.database import Database
 
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
+
 
 class _Soul:
     def is_profile_ready(self) -> bool:
