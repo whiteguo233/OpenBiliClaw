@@ -292,6 +292,8 @@ TOML 持久化，POSIX 权限 0600，非加密密钥库。后台按既有 apply 
 
 ## 初始化期间的配置探测
 
+缺少本地 Ollama 向量模型时，初始化自动拉取与 `POST /api/embedding/repair` 都要检查模型卷。可用空间低于 2 GiB 时，初始化跳过拉取，手动修复返回 HTTP 409 和 `disk_full`。`TestEmbeddingDiagnosisAndRepair` 单独模拟磁盘容量，保留实际的预检和接口分支。
+
 `GET /api/runtime-status` 的 `discovery_failure_message` 是安全的用户提示，默认空串。已保存画像但 guided init 首轮发现以 `discovery_partial/discovery_timeout` 结束、尚无可用候选/推荐时返回失败与恢复下一步；不透传上游异常、账号或 URL。较新的初始化及已恢复的可用候选/推荐优先，不能被历史失败遮盖。客户端不得把 `pending_signal_events > 0` 当作 worker 正在运行，也不能把只完成关键词规划或未执行的 success 当作内容发现已恢复。
 
 该端点有一项有界本地 reconciliation：首次观察到当前失败 init 已有可用供给时，在 `memory/init_discovery_resolution.json` 原子记录唯一 `run_id`。不改 init 原始结果，不写上游/业务内容；恢复后的自然消费、库存归零或进程重启不会让历史失败复活。新 init ID 不继承旧凭据。写入持有文件锁，并重查当前 owner 与实时供给，已被 force re-init 退休的推荐历史不算恢复。

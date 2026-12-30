@@ -20560,6 +20560,16 @@ class TestEmbeddingDiagnosisAndRepair:
     checklist because the reason ladder had no trusted branch.
     """
 
+    @pytest.fixture(autouse=True)
+    def model_volume(self, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+        """Exercise the real 2 GiB preflight independently of the host's free space."""
+        from openbiliclaw.llm import ollama_diagnostics as od
+
+        usage = SimpleNamespace(free=2 * 1024**3)
+        # Scope the probe to Ollama. Other services still see their own volumes.
+        monkeypatch.setattr(od, "shutil", SimpleNamespace(disk_usage=lambda _path: usage))
+        return usage
+
     def _make_app(self, tmp_path, *, embedding_provider=None, prereqs=None):
         from openbiliclaw.config import Config
         from openbiliclaw.storage.database import Database
@@ -20839,7 +20849,7 @@ class TestEmbeddingDiagnosisAndRepair:
         assert diagnosed == ["http://127.0.0.1:11435/v1"]
 
     def test_init_autostart_skips_pull_when_disk_space_is_low(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_volume: SimpleNamespace
     ) -> None:
         from fastapi.testclient import TestClient
 
@@ -20856,11 +20866,7 @@ class TestEmbeddingDiagnosisAndRepair:
             return True, ""
 
         monkeypatch.setattr(od, "diagnose_ollama_embedding", fake_diagnose)
-        monkeypatch.setattr(
-            od,
-            "ollama_embedding_disk_space_error",
-            lambda model: (od.DIAG_DISK_FULL, "disk full"),
-        )
+        model_volume.free -= 1
         monkeypatch.setattr(od, "pull_ollama_model", fake_pull)
         prereqs = _FakeInitPrereqs(bili="ok", chat=True, platforms=["bilibili"])
         app, _ = self._make_app(tmp_path, embedding_provider="ollama", prereqs=prereqs)
@@ -21181,7 +21187,7 @@ class TestEmbeddingDiagnosisAndRepair:
         assert pulled == []
 
     def test_repair_disk_precheck_short_circuits_missing_model_pull(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_volume: SimpleNamespace
     ) -> None:
         from fastapi.testclient import TestClient
 
@@ -21197,16 +21203,14 @@ class TestEmbeddingDiagnosisAndRepair:
         monkeypatch.setattr(
             "openbiliclaw.llm.ollama_diagnostics.diagnose_ollama_embedding", fake_diagnose
         )
-        monkeypatch.setattr(
-            "openbiliclaw.llm.ollama_diagnostics.ollama_embedding_disk_space_error",
-            lambda *_args, **_kw: ("disk_full", "磁盘空间不足，至少需要 2.0 GB。"),
-        )
+        model_volume.free -= 1
         monkeypatch.setattr("openbiliclaw.llm.ollama_diagnostics.pull_ollama_model", fake_pull)
         app, _ = self._make_app(tmp_path, embedding_provider="ollama")
         with TestClient(app) as client:
             resp = client.post("/api/embedding/repair")
         assert resp.status_code == 409
         assert resp.json()["error"] == "disk_full"
+        assert "磁盘空间不足" in resp.json()["detail"]
         assert pulled == []
 
     def test_repair_provider_error_restarts_managed_ollama_once_then_409(

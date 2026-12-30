@@ -457,6 +457,7 @@ def test_migration_request_blocks_when_trust_loopback_disabled(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_api_runtime")
 async def test_image_proxy_rejects_svg_and_sets_csp_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

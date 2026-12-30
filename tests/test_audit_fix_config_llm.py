@@ -392,7 +392,9 @@ async def test_relay_sqlite_error_on_authenticate_returns_503(
 
 def test_embedding_config_default_model_is_empty_and_works_for_ollama_and_free(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     assert EmbeddingConfig().model == ""
 
     ollama_toml = tmp_path / "ollama.toml"
@@ -402,6 +404,7 @@ def test_embedding_config_default_model_is_empty_and_works_for_ollama_and_free(
     svc = build_embedding_service(cfg_ollama, LLMRegistry())
     assert svc is not None
     assert svc.embedding_model == "bge-m3"
+    assert (tmp_path / "data" / "embedding_cache.db").is_file()
 
     free_toml = tmp_path / "free.toml"
     free_toml.write_text('[llm.embedding]\nprovider = "siliconflow_free"\n', encoding="utf-8")

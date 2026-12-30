@@ -195,8 +195,7 @@ async def test_sponsor_only_registry_and_shared_child_with_embedding(tmp_path: P
     from openbiliclaw.llm.registry import build_embedding_service, build_llm_registry
     from openbiliclaw.llm.sponsored_router import close_shared_provider, shared_sponsored_provider
 
-    cfg = Config()
-    cfg.storage.data_dir = str(tmp_path)
+    cfg = Config(data_dir=str(tmp_path))
     cfg.llm.sponsored = SponsoredRuntimeSettings(
         enabled=True,
         runtime_path=shlex.join(
@@ -214,6 +213,7 @@ async def test_sponsor_only_registry_and_shared_child_with_embedding(tmp_path: P
         embedding = build_embedding_service(cfg, registry)
         assert embedding is not None
         assert await embedding.embed("兴趣")
+        assert (tmp_path / "embedding_cache.db").is_file()
         assert (
             shared_sponsored_provider(model="Qwen/Qwen3-8B", settings=cfg.llm.sponsored) is child
             and child._process is process

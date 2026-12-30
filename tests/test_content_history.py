@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from openbiliclaw.api.app import (
@@ -18,6 +19,8 @@ from openbiliclaw.api.app import (
 from openbiliclaw.memory.manager import MemoryManager
 from openbiliclaw.saved_sync.models import SavedItemInput
 from openbiliclaw.storage.database import CONTENT_HISTORY_RETENTION_DAYS, Database
+
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
 
 
 def _cursor_payload(token: str) -> dict[str, Any]:

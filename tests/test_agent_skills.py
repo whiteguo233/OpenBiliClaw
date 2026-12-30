@@ -435,6 +435,7 @@ def _parse_sse(body: str) -> list[tuple[str, dict[str, Any]]]:
     return events
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_stream_endpoint_defaults_to_taste_companion(tmp_path: Path) -> None:
     dialogue = FakeSkillDialogue()
     app = _skill_app(tmp_path, dialogue, with_registry=True)
@@ -459,6 +460,7 @@ def test_stream_endpoint_defaults_to_taste_companion(tmp_path: Path) -> None:
     assert "system-steward" in call["skill_switch_guide"]
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_stream_endpoint_with_explicit_skill(tmp_path: Path) -> None:
     dialogue = FakeSkillDialogue()
     app = _skill_app(tmp_path, dialogue, with_registry=True)
@@ -480,6 +482,7 @@ def test_stream_endpoint_with_explicit_skill(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_stream_endpoint_unknown_skill_rejected(tmp_path: Path) -> None:
     dialogue = FakeSkillDialogue()
     app = _skill_app(tmp_path, dialogue, with_registry=True)
@@ -495,6 +498,7 @@ def test_stream_endpoint_unknown_skill_rejected(tmp_path: Path) -> None:
     assert dialogue.agent_calls == []
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_list_chat_skills_endpoint(tmp_path: Path) -> None:
     dialogue = FakeSkillDialogue()
     app = _skill_app(tmp_path, dialogue, with_registry=False)

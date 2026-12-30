@@ -478,6 +478,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 
 ### 本地 Ollama 向量运行模式
 
+缺少向量模型时，`ollama_embedding_disk_space_error()` 检查模型目录所在卷。可用空间达到 2 GiB 即通过空间检查，少 1 字节就会报告 `disk_full`。向量服务的 SQLite 缓存另存于 `Config.data_path / "embedding_cache.db"`。默认模型和免费组件共享进程的回归测试会核对缓存确实落在本次测试的临时目录。
+
 `ollama_embedding_runtime.post_embedding(client, root, model, prompt, timeout=None)` 是
 `OllamaProvider.embed()` 与 `diagnose_ollama_embedding()` 共用的原生请求入口：
 
