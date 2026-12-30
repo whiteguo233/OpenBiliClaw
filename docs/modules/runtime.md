@@ -19,6 +19,8 @@ B 站队列使用领取 fence 和 canonical receipt，候选键保证重放不�
 
 ## 运行时安全、容错与生命周期加固（待发布）
 
+> 测试会把默认封面缓存指向每个用例单独的目录。回归用例同时放置两张过期封面，核对启动清理只移除临时缓存中的那张。更新测试在独立目录中竞争同一把文件锁，验证服务热重载后第二次请求仍返回 HTTP 409。
+
 | 模块 | 变更行为 |
 | --- | --- |
 | `image_cache.py` | `_validate_content_headers()` 与 `save_extension_cover()` 收紧为显式光栅 MIME 白名单（`jpeg/png/webp/gif/avif`，拒绝 `image/svg+xml`）；`render_cover_for_display()` 在 PIL 解码失败或非白名单类型时抛出 `CoverFetchError(400)`，不再原样回退 SVG；`cleanup_image_cache()` 在 `iter_cover_lifecycle()` 查询异常时中止当次清理以防误删合法封面；缓存探测改为按已知扩展名 O(1) stat。 |

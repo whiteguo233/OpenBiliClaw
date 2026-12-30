@@ -417,6 +417,7 @@ class TestXhsObservedUrls:
 
         from .test_search_strategy import _build_profile
 
+        monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
         db = Database(tmp_path / "xhs-e2e.db")
         db.initialize()
         memory = RecordingMemoryManager()
@@ -528,6 +529,7 @@ class TestXhsObservedUrls:
 
         from .test_search_strategy import _build_profile
 
+        monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
         db = Database(tmp_path / "xhs-low-score.db")
         db.initialize()
         memory = RecordingMemoryManager()
@@ -616,6 +618,7 @@ class TestXhsObservedUrls:
         from openbiliclaw.api.app import create_app
         from openbiliclaw.storage.database import Database
 
+        monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
         db = Database(tmp_path / "legacy-classify.db")
         db.initialize()
         memory = RecordingMemoryManager()

@@ -674,7 +674,9 @@ async def test_request_apply_blocks_dirty_worktree_before_install_or_restart(
 @pytest.mark.asyncio
 async def test_request_apply_rejects_second_concurrent_apply(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     started = asyncio.Event()
     release = asyncio.Event()
     service = updater.AutoUpdateService(enabled=False)
@@ -711,7 +713,9 @@ async def test_request_apply_rejects_second_concurrent_apply(
 @pytest.mark.asyncio
 async def test_request_apply_reports_already_applying_after_service_hot_reload(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     started = asyncio.Event()
     release = asyncio.Event()
     first = updater.AutoUpdateService(enabled=False)
@@ -739,6 +743,7 @@ async def test_request_apply_reports_already_applying_after_service_hot_reload(
     assert first_status == 202
     assert second_status == 409
     assert second_payload["reason"] == "already_applying"
+    assert (tmp_path / ".openbiliclaw-update.lock").is_file()
 
 
 @pytest.mark.parametrize(

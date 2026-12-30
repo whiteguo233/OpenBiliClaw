@@ -14,6 +14,8 @@ from openbiliclaw.cli import app
 from openbiliclaw.config import Config
 from openbiliclaw.sources.github_client import GitHubAPIError, GitHubIdentity
 
+pytestmark = pytest.mark.usefixtures("isolated_cli_runtime")
+
 FIXTURES = Path(__file__).parent / "fixtures" / "github"
 
 

@@ -590,12 +590,15 @@ async def test_heartbeat_swallows_touch_errors(tmp_path) -> None:
         await task
 
 
-def test_init_status_endpoint_surfaces_last_activity(tmp_path) -> None:
+def test_init_status_endpoint_surfaces_last_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from fastapi.testclient import TestClient
 
     from openbiliclaw.api.app import create_app
     from openbiliclaw.storage.database import Database
 
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(tmp_path))
     db = Database(tmp_path / "e1.db")
     db.initialize()
     app = create_app(memory_manager=object(), database=db, soul_engine=object())

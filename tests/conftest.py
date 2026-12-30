@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from collections import OrderedDict
 from functools import wraps
 from typing import TYPE_CHECKING
@@ -16,6 +17,23 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from pathlib import Path
     from typing import Any
+
+
+@pytest.fixture
+def isolated_cli_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_logging: None
+) -> None:
+    """Give real CLI commands a fresh config, data and log root per test."""
+    from openbiliclaw import config
+
+    # Setting the root environment variable would also turn on Docker bootstrap.
+    # Keep that path opt-in and use the checkout fallback with a clean template.
+    root = tmp_path / "cli-runtime"
+    root.mkdir()
+    shutil.copyfile(config._PROJECT_ROOT / "config.example.toml", root / "config.example.toml")
+    monkeypatch.delenv("OPENBILICLAW_PROJECT_ROOT", raising=False)
+    monkeypatch.delenv("OPENBILICLAW_CONFIG_TEMPLATE", raising=False)
+    monkeypatch.setattr(config, "_PROJECT_ROOT", root)
 
 
 @pytest.fixture
@@ -50,6 +68,14 @@ def _isolate_autostart_startup_env(monkeypatch: pytest.MonkeyPatch) -> None:
     from openbiliclaw.runtime.autostart import guards
 
     monkeypatch.setattr(guards, "_startup_env_keys", None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cover_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """API startup prunes aged covers even when a test only reads a status endpoint."""
+    from openbiliclaw.runtime import image_cache
+
+    monkeypatch.setattr(image_cache, "_CACHE_DIR", tmp_path / "image-cache")
 
 
 @pytest.fixture(autouse=True)

@@ -260,6 +260,7 @@ def test_business_errors_and_missing_list_never_become_valid_empty(body: bytes) 
 
 
 @pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.usefixtures("isolated_cli_runtime")
 def test_transport_smoke_isolates_state_and_reports_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
 ) -> None:
@@ -269,12 +270,14 @@ def test_transport_smoke_isolates_state_and_reports_failures(
     from openbiliclaw.sources.tiktok_state import TiktokRequestError
 
     cfg = Config()
-    cfg.data_dir = str(tmp_path)
+    data_dir = tmp_path / "user-data"
+    data_dir.mkdir()
+    cfg.data_dir = str(data_dir)
     captured: list[Path] = []
 
     def build(config: Config, source: object) -> SimpleNamespace:
         captured.append(config.data_path)
-        assert config.data_path != tmp_path
+        assert not config.data_path.is_relative_to(data_dir)
         return SimpleNamespace(
             web=None,
             get_feed=AsyncMock(
@@ -290,4 +293,4 @@ def test_transport_smoke_isolates_state_and_reports_failures(
     assert result.exit_code == int(fails)
     assert ("rate_limited" if fails else "candidate_writes=0") in result.stdout
     assert captured and not captured[0].exists()
-    assert not list(tmp_path.iterdir())
+    assert not list(data_dir.iterdir())

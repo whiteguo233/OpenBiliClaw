@@ -14,6 +14,7 @@ from openbiliclaw.runtime.image_cache import (
     cleanup_image_cache,
     fetch_cover_bytes,
     get_or_fetch_cover_bytes,
+    image_cache_dir,
     image_cache_extension,
     image_cache_key,
     is_allowed_image_url,
@@ -95,6 +96,25 @@ def _write_cover(cache_dir: Path, url: str, *, size: int = 1024, age_days: float
         old = path.stat().st_mtime - age_days * 86400
         os.utime(path, (old, old))
     return path
+
+
+def test_startup_cleanup_is_scoped_to_the_temporary_test_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A TestClient startup must only age out files in this test's own cache."""
+    root = tmp_path / "external"
+    monkeypatch.setenv("OPENBILICLAW_PROJECT_ROOT", str(root))
+    external = root / "data" / "image-cache"
+    external.mkdir(parents=True)
+    untouched = _write_cover(external, BILI, age_days=40)
+    local = image_cache_dir()
+    assert local.is_relative_to(tmp_path)
+    stale = _write_cover(local, XHS, age_days=40)
+
+    cleanup_image_cache(database=None, max_age_days=30)
+
+    assert untouched.exists()
+    assert not stale.exists()
 
 
 def test_consumed_unsaved_refetchable_is_evicted(tmp_path: Path) -> None:

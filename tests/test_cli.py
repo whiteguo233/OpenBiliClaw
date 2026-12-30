@@ -36,7 +36,7 @@ from openbiliclaw.soul.profile import (
 
 
 @pytest.fixture(autouse=True)
-def _restore_cli_process_state(isolated_logging: None) -> Iterator[None]:
+def _restore_cli_process_state(isolated_cli_runtime: None) -> Iterator[None]:
     """Keep CLI-owned process globals from leaking into later tests."""
     # Load the lazy public LLM exports before CLI tests replace LLMService.
     # Otherwise a first import can retain the test double in SoulEngine.
@@ -5130,6 +5130,8 @@ def test_init_includes_douyin_bootstrap_events_in_analysis_and_profile(
     result = runner.invoke(app, ["init", "--no-xhs", "--yes-douyin"])
 
     assert result.exit_code == 0, result.output
+    assert config_module._default_config_path().is_relative_to(tmp_path)
+    assert config_module.load_config().sources.douyin.enabled
     assert "抖音" in result.stdout
     assert "抖音信号" in result.stdout
     assert "收藏" in result.stdout

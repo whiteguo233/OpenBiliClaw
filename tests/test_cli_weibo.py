@@ -13,6 +13,8 @@ from openbiliclaw import cli as cli_module
 from openbiliclaw.cli import app
 from openbiliclaw.config import Config
 
+pytestmark = pytest.mark.usefixtures("isolated_cli_runtime")
+
 
 def _fail_if_called(name: str):
     def _fail(*_args: object, **_kwargs: object) -> None:

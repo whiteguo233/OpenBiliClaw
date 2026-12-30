@@ -819,6 +819,7 @@ def test_manual_takeover_requires_observed_login_origin(service):
     session.close.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("isolated_cli_runtime")
 def test_cli_activation_and_policy_use_shared_service(service, monkeypatch):
     from typer.testing import CliRunner
 

@@ -77,6 +77,7 @@ TikTok 是 guided init 的正式来源（`guidedInit: true`）：
 
 - **准入**：`_INIT_SOURCE_ORDER` 与 `init_prereqs._PLATFORM_SOURCE_FIELDS` 均含 `tiktok`；`POST /api/init` 的显式 `sources` 选择可只选 tiktok（不再归一化为空）。前端 setup / 桌面 / popup 的初始化来源清单由 `web/shared/source-status.js` 的 `SOURCE_CAPABILITIES` 派生，无需逐页注册。
 - **CLI**：`openbiliclaw init --yes-tiktok` 跳过提问直接启用，`--no-tiktok` 跳过；`OPENBILICLAW_NO_TIKTOK=1` 优先级最高（覆盖 `--yes-tiktok`）。非交互终端默认不启用。交互模式会展示扩展安装 / 登录 tiktok.com / 后台任务标签页的准备清单。
+- **CLI 回归测试**在临时项目中核对初始化后的来源开关。`discover-tiktok` 的成功和限流用例分别检查请求结束后临时状态已删除，模拟用户数据目录仍为空。
 - **采集链**：init 第 1 阶段在 Instagram 之后串行调用 `_enqueue_tiktok_bootstrap_task`（`enqueue_tiktok_bootstrap` + kick）与 `_collect_tiktok_bootstrap_events`（轮询 `tiktok_tasks` 行直到 terminal，默认等待 480 秒，`OPENBILICLAW_TIKTOK_BOOTSTRAP_WAIT_SECONDS` 可调）；终态标签为 `ok / degraded / empty / timeout / failed / skipped`，`degraded` 保留已采事件并按部分完成上报。
 - **画像链**：任务结果由 task-result 路由负责持久化与事件入口重放（init-owned 任务的画像传播不被 init 围栏跳过）；本 run 的偏好分析与画像构建直接使用收集到的事件，经 `_tiktok_events_to_history_items` 转成画像构建行（`source_platform=tiktok`）。
 - **调度种子**：`ok` 终态 seed `last_attempt_at` / `last_success_at`（`seed_guided_init_attempts` 的 ok-only 组），`empty` / `degraded` / `failed` 不推进增量时钟。

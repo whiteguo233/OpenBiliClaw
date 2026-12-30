@@ -1010,6 +1010,8 @@ Instagram opt-in 的第 4 阶段传递本次来源选择，CLI 与 API 共用 so
 >
 > `tests/test_free_model_init_budget.py` 用独立时钟模拟逐批回复，核对进度总数与实际拆分一致，并要求最后一批也刷新进度。`tests/test_web_guided_init.py` 另行验证停滞、绝对期限和取消。阶段 1 的取消用例等采集线程启动后才推进时钟，验证线程确实收到停止信号。测试时钟不改变用户初始化的等待时间。
 
+> CLI 回归测试通过 `isolated_cli_runtime` 在临时目录中复制 `config.example.toml`。抖音和 TikTok 初始化用例会重新加载保存的配置，核对来源开关。微博、GitHub、自定义来源和 TikTok 命令也在各自的临时目录中记录日志。
+
 安装渠道里的首选路径是 `scripts/agent_bootstrap.py` 自动运行 init：Bash / PowerShell 人类一行安装会先在终端向导里按顺序确认 LLM、embedding、B 站 Cookie 和各来源 opt-in；Docker / AI agent / CI 非交互安装则通过显式 flags 和 `BOOTSTRAP_STATUS` 推进，不会阻塞读 stdin。bootstrap 随后会对默认 LLM provider 与 embedding 服务各做一次轻量真实调用；两者都可用才触发本命令。若 bootstrap 返回 `service_check_failed`，说明 `openbiliclaw init` 尚未运行，应先修 API key / base_url / model / Ollama，再重跑 bootstrap。直接执行 `openbiliclaw init` 仍保留为高级手动 fallback 和重复初始化入口。
 
 默认初始化信号上限：B 站观看历史最多 500 条、收藏最多 500 条（跨收藏夹总预算，单个收藏夹会按页补齐）、关注 UP 最多 100 人；小红书 / 抖音 / YouTube 的 `bootstrap_profile` 每个 scope 默认最多 300 条；知乎 `bootstrap_events` 的四个分支默认各最多 300 条；Reddit 三个分支与 Linux.do 三个分支默认各最多 300 条；Bangumi 公开收藏使用 `[sources.bangumi].bootstrap_limit`，GitHub 公开 Star 使用 `[sources.github].bootstrap_limit`，两者默认均为 300。GitHub 还用 `bootstrap_max_pages=10` 作分页安全上限，不在未证明完整时冒充 full snapshot。交互式 `init` 会让用户确认 B 站收藏 / 关注上限；脚本化场景可传 `--bilibili-favorite-limit N` / `--bilibili-follow-limit N`，传 `0` 表示跳过对应信号。

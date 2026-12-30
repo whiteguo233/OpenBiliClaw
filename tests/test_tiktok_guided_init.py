@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 from typer.testing import CliRunner
 
 from openbiliclaw import cli as cli_module
+from openbiliclaw import config as config_module
 from openbiliclaw.cli import app
 
 if TYPE_CHECKING:
@@ -334,7 +335,7 @@ def test_collect_tiktok_bootstrap_events_surfaces_failed_status(
 
 
 def test_init_yes_tiktok_includes_bootstrap_events_in_analysis_and_profile(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_cli_runtime: None
 ) -> None:
     """`init --yes-tiktok` runs the tiktok collector and feeds its events to
     preference analysis and the initial profile build."""
@@ -478,6 +479,8 @@ def test_init_yes_tiktok_includes_bootstrap_events_in_analysis_and_profile(
     result = CliRunner().invoke(app, ["init", "--no-xhs", "--yes-tiktok"])
 
     assert result.exit_code == 0, result.output
+    assert config_module._default_config_path().is_relative_to(tmp_path)
+    assert config_module.load_config().sources.tiktok.enabled
     assert "TikTok" in result.stdout
     assert fake_soul.analyzed_events
     analyzed_events = fake_soul.analyzed_events[0]
@@ -500,7 +503,9 @@ def test_init_yes_tiktok_includes_bootstrap_events_in_analysis_and_profile(
     )
 
 
-def test_init_no_tiktok_skips_enqueue(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_init_no_tiktok_skips_enqueue(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_cli_runtime: None
+) -> None:
     """`--no-tiktok` wins even over --yes-tiktok and never enqueues."""
     from openbiliclaw.bilibili.auth import AuthStatus
 
