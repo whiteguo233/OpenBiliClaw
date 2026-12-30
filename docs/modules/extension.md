@@ -710,6 +710,8 @@ search / creator 任务的 note 路由与被动采集共用 `NOTE_ANCHOR_SELECTO
 
 真实浏览器联调可用 `XHS_BROWSER_E2E=1 .venv/bin/pytest tests/test_xhs_browser_e2e.py -q -s`。默认要求后端在 `http://127.0.0.1:8420`，Chrome CDP 在 `http://[::1]:9222`；如果 9222 已被其它 Chrome 占用，可启动另一个带扩展的 Chrome 并设置 `XHS_BROWSER_E2E_CDP=http://127.0.0.1:<port>`，后端地址也可用 `XHS_BROWSER_E2E_BACKEND=...` 覆盖。
 
+请对独立的测试后端和浏览器资料目录运行。联调会向指定后端写入观测链接、增删测试订阅并验证未知任务 ID 被拒绝。验证合法回执时，测试在独立的临时队列里创建并领取搜索任务，传入浏览器提取的链接，再核对落库内容。匿名页面可能没有笔记链接，此时测试核对 `empty` 对应的 `xhs_empty_result`，不能据此推断已抓取笔记。
+
 #### v0.3.10 self_info 全路径捕获
 
 **任意** XHS 页面只要登录,`window.__INITIAL_STATE__.user.userInfo` 就带 self user_id + nickname。v0.3.10 起把抽取从只在 bootstrap_profile 任务里发生,扩到三条入池路径全覆盖:

@@ -784,6 +784,8 @@ Web／扩展沿用「设置 → 日志 → 异常报警」；原生 App 使用�
 
 ## 小红书任务安全边界
 
+提交搜索回执前，先从 `GET /api/sources/xhs/next-task` 领取任务并沿用返回的 ID。向 `POST /api/sources/xhs/task-result` 提交不存在的任务 ID 会得到 HTTP 409 和 `task_result_conflict`，已领取任务保持原状。可用 `XHS_E2E_SMOKE=1 .venv/bin/pytest tests/test_xhs_e2e_smoke.py` 对临时 SQLite 验证未知 ID、有结果和空结果三个分支。
+
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
 | `GET /api/sources/xhs/next-task` | ✅ | native-save job 仍是用户显式动作；自动 discovery 的 search / creator / bootstrap 则在每次 claim 前动态检查 `sources.xiaohongshu.enabled` 与 `scheduler.enabled`。任一关闭时返回 bodyless 204，既有任务保持 pending，不会再驱动扩展打开页面。search / creator 的 `task_interval_seconds` 是目标值，后端按任务 ID 施加 ±25% 稳定抖动并持久化实际下一次时间；处于节流或平台冷却时返回 204，存在明确等待时间时附 `Retry-After`。 |

@@ -28,10 +28,18 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
+
+from .test_xhs_e2e_smoke import assert_claimed_search_result
+from .test_xhs_e2e_smoke import smoke_client as smoke_client
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from fastapi.testclient import TestClient
 
 _E2E_ENABLED = os.environ.get("XHS_BROWSER_E2E", "") == "1"
 
@@ -129,12 +137,12 @@ def cdp_evaluate(tab_ws_url: str, expression: str) -> Any:
 
 
 @pytest.fixture
-def backend() -> httpx.Client:
+def backend() -> Iterator[httpx.Client]:
     # Per-test client to avoid keep-alive connection resets between tests
-    client = httpx.Client(base_url=BACKEND, timeout=30, trust_env=False)
-    resp = client.get("/api/health")
-    assert resp.status_code == 200, f"Backend not healthy: {resp.text}"
-    return client
+    with httpx.Client(base_url=BACKEND, timeout=30, trust_env=False) as client:
+        resp = client.get("/api/health")
+        assert resp.status_code == 200, f"Backend not healthy: {resp.text}"
+        yield client
 
 
 @pytest.fixture(scope="module")
@@ -196,17 +204,21 @@ class TestBackendApi:
         assert resp.json()["ok"] is True
         print(f"✓ Observed URLs accepted: {resp.json()['accepted']}")
 
-    def test_task_result(self, backend: httpx.Client) -> None:
+    def test_task_result(self, backend: httpx.Client, smoke_client: TestClient) -> None:
+        urls = ["https://www.xiaohongshu.com/explore/e2e_result"]
         resp = backend.post(
             "/api/sources/xhs/task-result",
             json={
                 "task_id": "e2e-api-test",
                 "status": "ok",
-                "urls": ["https://www.xiaohongshu.com/explore/e2e_result"],
+                "urls": urls,
             },
         )
-        assert resp.status_code == 200
-        print("✓ Task result accepted")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "task_result_conflict"
+        # The external API has no enqueue endpoint. Seed the positive case in
+        # a temporary queue so the test never claims a user's pending search.
+        assert_claimed_search_result(smoke_client, urls)
 
     def test_creator_crud(self, backend: httpx.Client) -> None:
         # Add
@@ -347,7 +359,7 @@ class TestExtensionContentScript:
 @pytest.mark.integration
 class TestFullPipeline:
     def test_discover_extract_ingest_flow(
-        self, search_tab: dict[str, Any], backend: httpx.Client
+        self, search_tab: dict[str, Any], backend: httpx.Client, smoke_client: TestClient
     ) -> None:
         """Simulate the full task executor flow: extract URLs → post to backend."""
         # 1. Extract URLs from search page (like task executor would)
@@ -379,17 +391,8 @@ class TestFullPipeline:
                 assert resp.status_code == 200
                 print(f"  Step 2: Backend accepted {resp.json()['accepted']} observed URLs")
 
-        # 3. Simulate task result (like dispatcher would report)
-        resp = backend.post(
-            "/api/sources/xhs/task-result",
-            json={
-                "task_id": "e2e-pipeline",
-                "status": "ok",
-                "urls": urls[:5] if urls else [],
-            },
-        )
-        assert resp.status_code == 200
-        print("  Step 3: Task result posted OK")
+        # 3. Submit the extracted URLs under a real claim in an isolated queue.
+        assert_claimed_search_result(smoke_client, urls[:5])
 
         # 4. Creator subscription round-trip
         resp = backend.post(

@@ -71,8 +71,15 @@ def test_observed_urls_accepted(smoke_client: TestClient) -> None:
 
 
 @pytest.mark.integration
-def test_task_queue_round_trip(smoke_client: TestClient) -> None:
-    """Claim a real task and verify only its acknowledged result is stored."""
+@pytest.mark.parametrize(
+    "urls", [["https://www.xiaohongshu.com/explore/e2etest"], []], ids=["found", "empty"]
+)
+def test_task_queue_round_trip(smoke_client: TestClient, urls: list[str]) -> None:
+    assert_claimed_search_result(smoke_client, urls)
+
+
+def assert_claimed_search_result(smoke_client: TestClient, urls: list[str]) -> None:
+    """Exercise the actual claim and receipt API without consuming a user's tasks."""
     prefix = "/api/sources/xhs"
     queue = XhsTaskQueue(smoke_client.app.state.runtime_context.database)
     assert smoke_client.get(f"{prefix}/next-task").status_code == 204
@@ -82,16 +89,22 @@ def test_task_queue_round_trip(smoke_client: TestClient) -> None:
     assert claimed.status_code == 200
     assert claimed.json()["id"] == task_id
 
-    url = "https://www.xiaohongshu.com/explore/e2etest"
-    result = {"task_id": "e2e-fake", "status": "ok", "urls": [url]}
+    result = {"task_id": "e2e-fake", "status": "ok" if urls else "empty", "urls": urls}
     assert smoke_client.post(f"{prefix}/task-result", json=result).status_code == 409
     assert queue.get(task_id)["status"] == "in_progress"
     result["task_id"] = task_id
     resp = smoke_client.post(f"{prefix}/task-result", json=result)
     assert resp.status_code == 200
+    assert resp.json()["ok"] is True
     stored = queue.get(task_id)
-    assert stored is not None and stored["status"] == "completed"
-    assert json.loads(stored["result_json"])["urls"] == [url]
+    assert stored is not None
+    receipt = json.loads(stored["result_json"])
+    if urls:
+        assert stored["status"] == "completed"
+        assert receipt["urls"] == urls
+    else:
+        assert stored["status"] == "failed"
+        assert receipt["error"] == "xhs_empty_result"
 
 
 @pytest.mark.integration
