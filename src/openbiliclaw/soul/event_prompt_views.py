@@ -139,6 +139,27 @@ def project_dialogue_evidence(event: dict[str, object]) -> dict[str, object]:
     return row
 
 
+def omit_dialogue_preview(event: dict[str, object]) -> dict[str, object]:
+    """Omit only a chat preview still visible verbatim in the user's statement.
+
+    Run at rendering time so sizing a raw preference seed and preparing a
+    shorter retry both retain the original title.
+    """
+    if event_type_of(event) != "dialogue" or not event.get("title"):
+        return event
+    metadata = event_metadata(event)
+    if metadata.get("source") != "chat" or "assistant_reply" in metadata:
+        return event
+    message = metadata.get("user_message")
+    if (
+        isinstance(message, str)
+        and message.strip()
+        and event["title"] == message[:DIALOGUE_TITLE_CHARS]
+    ):
+        return {key: value for key, value in event.items() if key != "title"}
+    return event
+
+
 def build_portrait_history_view(summary: Mapping[str, object]) -> dict[str, object]:
     """Send one context per event, retaining the original titles for exact quotations."""
     view = dict(summary)

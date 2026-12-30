@@ -157,6 +157,8 @@ samples and awareness windows. Historical turns with a bound question or a
 reply target remain eligible. A greeting alone cannot establish personal
 evidence for a grounded portrait. Stored events are unchanged.
 
+Preference inputs and compact awareness with confusions omit a chat title only when it repeats the first 60 characters of the user's message after removing the assistant reply. Raw budget estimates keep the preview, including for an empty reply. Distinct titles, replies to cards and retractions remain visible.
+
 When a prior preference is available, the analyzer uses the original dialogue
 size only to decide whether that preference would have fit in one request.
 Shorter dialogue cannot bring the full preference back into an independent

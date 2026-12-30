@@ -210,6 +210,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 检索词格式占位 | 已实现 | 搜索、独立取词和合并取词共用同一检查，分配名额前跳过仅含省略号的词条。 |
 | 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
 | 觉察引用中的发言人 | 已实现 | `compact-v1` 带疑惑觉察对本批与只读回看统一移除明确归属助手的本轮回答。保留用户原话和问题。普通觉察和 `legacy` 渲染不变。 |
+| 对话预览 | 已实现 | 两种偏好输入及带疑惑的紧凑觉察只去掉与原话开头完全相同的聊天预览。普通觉察和旧版觉察保持原样。 |
 | 只读历史的输入格式 | ✅ | `render_awareness_lookback` 先应用行为时间与撤销规则，去掉历史事件编号。`compact-v1` 按本轮事件的同一视图逐行渲染。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
 | 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
@@ -439,6 +440,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_soul_profile_prompt()` 在 `passive_grounding` 或 `authored_grounding` 下用 `_compact_task_rows` 逐条输出 `sources`。每条仍为包含 `index` 和 `title` 的对象。自述模式在来源后按键名顺序用 `_compact_task_json` 序列化 `user_confirmed` 和 `user_statements`，每条字符串的原文保留。
 
 `build_preference_analysis_prompt(...)` 保留 `legacy` 默认和 `compact-v1` 可选投影。两者先标记撤回并执行时间、账号库存规则，再将偏好用 `_compact_task_json` 渲染，将三组记录用 `_compact_task_rows` 渲染。事件沿用键后单空格。系统提示及段落顺序固定。预算内能装入更多记录时，同平台同类账号关注可能合成更少的库存行，仍受单组创作者名上限约束。
+
+偏好分析先核对对话预览，再清理空字段。原始对话即使只有空的助手回复，也保留预览参与已有偏好能否装入的判断。实际发送时保留完整用户原话。
 
 `build_soul_profile_prompt(..., passive_grounding=False, authored_grounding=False)` 可为免费被动历史切换到有来源编号的信息偏好提取，或在存在用户原文/明确确认时只整理这些个人证据；调用方负责校验来源与闭集标签。两种窄任务均关闭隐式思考。`build_temporal_repair_prompt(items)` 只接受本次候选的局部ID和内容，不包含画像、相关性评分或评估时钟；由 `discovery.temporal_repair` 通过同一 LLMService/gate 调用，归入 `evaluation` 路由及补池评估队列，与原评估同优先级；空池时不能把它停在维护队列，否则评估和入池会互相等待。两接口均不改变模型路由或允许付费回退。
 

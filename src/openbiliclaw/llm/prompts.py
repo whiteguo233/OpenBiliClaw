@@ -18,6 +18,7 @@ from openbiliclaw.soul.event_prompt_views import (
     build_cognition_event_view_v1,
     build_portrait_history_view,
     normalize_cognition_input_view,
+    omit_dialogue_preview,
     project_dialogue_evidence,
 )
 from openbiliclaw.soul.event_provenance import prepare_cognition_events
@@ -503,6 +504,9 @@ def build_preference_analysis_prompt(
     # Provenance first: the model must never see an ingest timestamp dressed up
     # as event time, and an account import must not arrive as N behaviour rows.
     rendered_events = prepare_cognition_events(render_retraction_marked_events(events))
+    # Check before the compact view drops empty assistant replies. Even an
+    # empty reply distinguishes the original seed estimate from sent evidence.
+    rendered_events = [omit_dialogue_preview(row) for row in rendered_events]
     notes: Sequence[object] = awareness_notes or ()
     insights: Sequence[object] = active_insights or ()
     if selected_view == "compact-v1":
@@ -1097,7 +1101,7 @@ _AWARENESS_WITH_CONFUSIONS_SYSTEM_PROMPT = """
 
 def _compact_awareness_rows(events: list[dict[str, object]]) -> str:
     """Share speaker attribution across current and read-only compact evidence."""
-    rows = [project_dialogue_evidence(event) for event in events]
+    rows = [omit_dialogue_preview(project_dialogue_evidence(event)) for event in events]
     return _compact_task_rows(build_cognition_event_view_v1(rows).events)
 
 

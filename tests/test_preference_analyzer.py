@@ -2029,6 +2029,78 @@ async def test_preference_dialogue_keeps_unrelated_context_and_unattributed_lega
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+async def test_preference_does_not_double_count_the_start_of_a_corrected_statement(
+    view: str,
+) -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service, cognition_prompt_view=view)
+    message = "我以前喜欢滑雪。" + "现在想换个方向。" * 8 + "纠正一下，我不再看滑雪了。"
+    metadata = {"source": "chat", "user_message": message, "assistant_reply": "收到"}
+    events = [
+        {
+            "id": 1,
+            "event_type": "dialogue",
+            "title": message[:60],
+            "metadata": json.dumps({**metadata, "retracted": True}),
+        },
+        {
+            "id": 2,
+            "event_type": "dialogue",
+            "title": "回复卡片「冬季」：" + message[:60],
+            "metadata": {**metadata, "anchor_ref": "card"},
+        },
+        {
+            "id": 3,
+            "event_type": "dialogue",
+            "title": message[:60],
+            "metadata": {**metadata, "source": "import"},
+        },
+    ]
+    before = json.dumps(events)
+    await analyzer.analyze_events(events=events, existing_preference={})
+    assert json.dumps(events) == before
+    assert len(service.calls) == 1
+    body = str(service.calls[0]["user_input"])
+    rows = json.loads(body.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert [row["id"] for row in rows] == [1, 2, 3]
+    assert "title" not in rows[0]
+    assert rows[0]["metadata"]["user_message"] == message
+    assert "(已撤销)" in rows[0]["context"]
+    assert rows[1]["title"] == events[1]["title"]
+    assert rows[1]["metadata"]["anchor_ref"] == "card"
+    assert rows[2]["title"] == events[2]["title"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["", "已经收到"])
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+async def test_preview_removal_cannot_make_an_old_preference_fit_again(
+    reply: str, view: str
+) -> None:
+    service = FakeStructuredService()
+    prior = {"favorite_up_users": ["旧作者" + "A" * 2000]}
+    message = "现在我只想看自然地理纪录片"
+    event = {
+        "event_type": "dialogue",
+        "title": message,
+        "metadata": {"source": "chat", "user_message": message, "assistant_reply": reply},
+    }
+    # A distinct title of the same width recovers the original admission cost.
+    full = build_preference_analysis_prompt(
+        events=[{**event, "title": "另" * len(message)}],
+        existing_preference=prior,
+        input_view=view,
+    )
+    budget = sum(len(block["content"]) for block in full) - 1
+    analyzer = PreferenceAnalyzer(service, cognition_prompt_view=view, max_prompt_chars=budget)
+    await analyzer.analyze_events(events=[event], existing_preference=prior)
+    body = str(service.calls[0]["user_input"])
+    assert body.count(message) == 1
+    assert "旧作者" not in body
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("seeded", [False, True])
 async def test_preference_sizes_batches_after_removing_generated_answers(seeded: bool) -> None:
     service = FakeStructuredService()

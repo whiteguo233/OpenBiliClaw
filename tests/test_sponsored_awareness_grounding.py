@@ -130,15 +130,18 @@ async def test_only_compact_confusions_excludes_generated_dialogue_answers(
         {
             "id": 17,
             "event_type": "dialogue",
+            "title": "我喜欢林间散步",
             "metadata": json.dumps(
-                {"user_message": "我喜欢林间散步", "assistant_reply": "推荐沙滩"}
+                {"source": "chat", "user_message": "我喜欢林间散步", "assistant_reply": "推荐沙滩"}
             ),
         },
         {
             "id": 101,
             "event_type": "dialogue",
+            "title": "回复疑惑问题「编程」：我喜欢 Rust",
             "context": "用户在回复疑惑问题「编程」时说：我喜欢 Rust\n阿B 回复：推荐攀岩",
             "metadata": {
+                "source": "chat",
                 "user_message": "我喜欢 Rust",
                 "assistant_reply": "推荐攀岩",
                 "anchor_ref": "subject",
@@ -166,6 +169,8 @@ async def test_only_compact_confusions_excludes_generated_dialogue_answers(
     keep_answer = not (with_confusions and view == "compact-v1")
     assert ("攀岩" in current) is keep_answer
     assert ("沙滩" in history) is keep_answer
+    assert history.count("我喜欢林间散步") == (2 if keep_answer else 1)
+    assert "回复疑惑问题「编程」：我喜欢 Rust" in current
 
 
 @pytest.mark.parametrize("with_confusions", [False, True])
