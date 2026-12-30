@@ -246,6 +246,24 @@ async def test_benchmark_supports_a_counter_without_a_tokenizer_dependency() -> 
     )
 
 
+def test_offline_cli_keeps_workload_diagnostics_out_of_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = benchmark_token_inputs.run_platform_query_benchmark
+
+    async def noisy_queries(*, count_tokens: object) -> object:
+        print("query diagnostics")
+        assert count_tokens is None
+        return await original()
+
+    monkeypatch.setattr(benchmark_token_inputs, "run_platform_query_benchmark", noisy_queries)
+    monkeypatch.setattr(sys, "argv", ["benchmark_token_inputs", "--platform-queries"])
+    benchmark_token_inputs.main()
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["totals"]["calls"] == 12
+    assert "query diagnostics" in captured.err
+
+
 def test_offline_cli_marks_unpaired_requests_and_omits_unmeasured_tokens(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

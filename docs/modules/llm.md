@@ -154,6 +154,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 已有搜索方向编号 | 已实现 | 运行时将长存储摘要替换为请求内的短编号。静态提示、关键词的引用格式及持久化编号保持原样。 |
 | 损坏的批量 JSON | 已实现 | 评分、文案等逐项校验的任务先尝试完整解析，再按字符串和括号边界隔离坏项。保留前后完整记录，未结束的对象不补全。 |
 | 批量评分故障回放 | 已实现 | 离线检查数组和编号映射的各个位置，核对每次补发范围与最终写回。 |
+| 离线用量报告 | 已实现 | 基准命令标准输出只保留一份 JSON。回放期间打印的诊断信息转到标准错误，方便脚本直接读取。 |
 | 整组输入与模拟回复 | 已实现 | 统计逐次请求和原始回复，覆盖解析失败、截断、重试与向量输入。分词器仍为可选。 |
 | 连续推荐用量回放 | 已实现 | 每组从候选入队到首页与换批，统计原始输入和逆序模拟回复。日期范围、避雷、分数及文案归属单独检查。 |
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
@@ -414,6 +415,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `build_batch_expression_prompt()` 依旧透传调用方提供的编号。`RecommendationEngine` 仅为批量文案生成本批短编号，映射保留在调用方。模型乱序返回时也按编号核对，不把数组位置当作编号。
 
 `python -m scripts.benchmark_token_inputs [--encoding o200k_base|cl100k_base]` 输出 `encoding`、`cases` 和 `totals`。`summarize_usage(report)` 汇总调用、模拟回复和仅输入的次数、字符数与 UTF-8 字节数。选择编码时另给 `input_tokens`、`scripted_output_tokens`、`measured_total_tokens`。原始回复在解析前单独计数，失败重试也计入。`input_only_calls` 涵盖仅构造提示或生成向量的调用。不会为缺失回复填入估算值。封装开销、隐藏推理、缓存折扣与用户实际花费均未测量。
+
+命令行入口 `scripts.benchmark_token_inputs.main()` 在运行工作负载期间把写入标准输出的诊断信息转到标准错误。最终 JSON 的字段和调用接口不变。
 
 `--recommendation-workload` 运行 `run_recommendation_workload(count_tokens=...)`，四组场景各自使用全新临时库。`scored` 与 `written` 统计实际请求中的条目数，`aligned_scores` 和 `aligned_copy` 按内容标题回查归属。`serve_calls` 单列首次展示和换批阶段的请求数，已经包含在总数中。
 

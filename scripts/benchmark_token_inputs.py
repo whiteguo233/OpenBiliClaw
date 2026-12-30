@@ -16,9 +16,10 @@ import hashlib
 import json
 import random
 import re
+import sys
 import tempfile
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import import_module
@@ -966,8 +967,7 @@ def summarize_usage(report: _Report) -> dict[str, int]:
 
 
 def main() -> None:
-    """Print counts and quality checks for one independent workload."""
-    """Print one aggregate JSON report for the selected checkout."""
+    """Print a single JSON report, with workload diagnostics on stderr."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--encoding", choices=["o200k_base", "cl100k_base"])
     suite = parser.add_mutually_exclusive_group()
@@ -1039,7 +1039,8 @@ def main() -> None:
         run = run_awareness_benchmark
     elif args.insight:
         run = run_insight_benchmark
-    report = asyncio.run(run(count_tokens=counter))
+    with redirect_stdout(sys.stderr):
+        report = asyncio.run(run(count_tokens=counter))
     result = {"encoding": args.encoding, "cases": report, "totals": summarize_usage(report)}
     print(json.dumps(result, indent=2, sort_keys=True))
 
