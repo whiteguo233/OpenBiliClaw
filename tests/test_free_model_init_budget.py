@@ -20,7 +20,7 @@ async def test_prompt_splits_keep_guided_init_alive_and_report_actual_batches() 
     class RespondingService:
         async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
             nonlocal completed
-            await asyncio.sleep(0.02)
+            await asyncio.sleep(0)
             completed += 1
             return LLMResponse(
                 content=json.dumps(
@@ -37,7 +37,10 @@ async def test_prompt_splits_keep_guided_init_alive_and_report_actual_batches() 
         {"event_type": "view", "title": f"编程 {i}", "context": "示例上下文" * 180}
         for i in range(16)
     ]
-    marker = _InitProgressMarker()
+    # Each model response advances the watchdog clock by 20 ms. Host scheduling
+    # delays must not count as a stall in this simulated model.
+    marker = _InitProgressMarker(clock=lambda: completed * 0.02)
+    idle_seconds = 0.12
     progress: list[tuple[int, int]] = []
 
     async def report(done: int, total: int) -> None:
@@ -53,12 +56,13 @@ async def test_prompt_splits_keep_guided_init_alive_and_report_actual_batches() 
             llm_concurrency=1,
         ),
         marker=marker,
-        idle_seconds=0.12,
+        idle_seconds=idle_seconds,
         absolute_seconds=3,
-        poll_seconds=0.01,
+        poll_seconds=0,
     )
     assert result["interests"]
     assert completed >= 8
+    assert marker.last == marker.now() > idle_seconds
     assert len(progress) == completed
     assert progress == [(i, completed) for i in range(1, completed + 1)]
     assert analyzer.planned_batch_count(events, event_chunk_size=16) == completed

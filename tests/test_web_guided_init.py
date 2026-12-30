@@ -958,6 +958,13 @@ async def test_run_guided_init_bounds_stage1_and_stops_extension_worker(monkeypa
     engine = _StubEngine()
     _patch_run_guided_init_collectors(monkeypatch, engine)
     cancel_seen = threading.Event()
+    # Expire the stage only once the worker is blocked. A wall-clock race
+    # during enqueue or dispatcher startup could skip the collector entirely.
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    offset = _FakeClock()
+    budget = 60.0
+    monkeypatch.setattr(loop, "time", lambda: real_time() + offset.now)
 
     def _blocking_collector(
         task_id,
@@ -967,6 +974,8 @@ async def test_run_guided_init_bounds_stage1_and_stops_extension_worker(monkeypa
     ):
         assert task_id == "xhs-timeout"
         assert cancel_event is not None
+        assert 0 < max_wait_seconds <= budget
+        loop.call_soon_threadsafe(offset.advance, budget)
         cancel_event.wait(2)
         if cancel_event.is_set():
             cancel_seen.set()
@@ -996,7 +1005,7 @@ async def test_run_guided_init_bounds_stage1_and_stops_extension_worker(monkeypa
             discover_backfill=lambda *args, **kwargs: None,
             coordinator=coord,
             run_id="run-collection-timeout",
-            collection_timeout_seconds=0.03,
+            collection_timeout_seconds=budget,
         )
 
     assert excinfo.value.reason == "collection_timeout"
