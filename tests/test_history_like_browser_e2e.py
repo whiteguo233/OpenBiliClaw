@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 
 from openbiliclaw.api.app import create_app
 from openbiliclaw.memory.manager import MemoryManager
@@ -11,18 +12,37 @@ from .test_bilibili_library_e2e import served
 from .test_content_history import _click, _database, _recommendation
 
 playwright = pytest.importorskip("playwright.sync_api")
+pytestmark = pytest.mark.usefixtures("isolated_api_runtime")
+
+
+class _OfflineProjectStats:
+    """The desktop shell requests star counts independently of history feedback."""
+
+    async def get_snapshot(self) -> dict[str, object]:
+        return {"github_stars": None, "stale": True, "source": "unavailable"}
+
+
+def _history_app(tmp_path: Path) -> tuple[FastAPI, MemoryManager]:
+    database = _database(tmp_path)
+    recommendation_id = _recommendation(database, "BV1LIKEABLE", "历史推荐")
+    _click(database, recommendation_id, "BV1LIKEABLE")
+    _click(database, 99999, "BV1STALE")
+    memory = MemoryManager(tmp_path / "data", database=database)
+    memory.initialize()
+    app = create_app(
+        database=database,
+        memory_manager=memory,
+        soul_engine=object(),
+        project_stats_service=_OfflineProjectStats(),
+    )
+    assert app.state.active_runtime_data_path == (tmp_path / "data").resolve()
+    return app, memory
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("mobile", [False, True])
 def test_can_like_a_clicked_recommendation_from_history(tmp_path: Path, mobile: bool) -> None:
-    database = _database(tmp_path)
-    id_ = _recommendation(database, "BV1LIKEABLE", "历史推荐")
-    _click(database, id_, "BV1LIKEABLE")
-    _click(database, 99999, "BV1STALE")
-    memory = MemoryManager(tmp_path / "data", database=database)
-    memory.initialize()
-    app = create_app(database=database, memory_manager=memory, soul_engine=object())
+    app, memory = _history_app(tmp_path)
     with served(app) as base, playwright.sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(viewport={"width": 390 if mobile else 1250, "height": 900})
@@ -61,14 +81,9 @@ def test_can_like_from_installed_extension_history(tmp_path: Path) -> None:
         pytest.skip("BILI_EXTENSION_E2E=1 not set")
     extension = Path(__file__).resolve().parents[1] / "extension"
     worker_path = "/dist/background/service-worker.js"
-    assert (extension / worker_path.lstrip("/")).is_file(), "Build extension with npm run build"
-    database = _database(tmp_path)
-    recommendation_id = _recommendation(database, "BV1LIKEABLE", "历史推荐")
-    _click(database, recommendation_id, "BV1LIKEABLE")
-    _click(database, 99999, "BV1STALE")
-    memory = MemoryManager(tmp_path / "data", database=database)
-    memory.initialize()
-    app = create_app(database=database, memory_manager=memory, soul_engine=object())
+    for asset in (worker_path.lstrip("/"), "popup/shared/i18n.js", "popup/locales/zh-Hans.json"):
+        assert (extension / asset).is_file(), f"Missing {asset}. Run npm run build in extension/"
+    app, memory = _history_app(tmp_path)
     with served(app) as base, playwright.sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             str(tmp_path / "chrome"),

@@ -13438,7 +13438,9 @@ async function initPopupLocale() {
 }
 
 async function initializePopup() {
-  await initPopupLocale();
+  // The tabs are already visible. Bind them and select the initial tab before
+  // yielding so a slow catalog cannot swallow or overwrite the first click.
+  const localeReady = initPopupLocale();
   const params = new URLSearchParams(window.location.search);
   const requestedTab = params.get("tab");
   const requestedLibraryTab = params.get("section") || params.get("library") || "";
@@ -13463,6 +13465,7 @@ async function initializePopup() {
       : "recommend",
     { libraryTab: requestedLibraryTab },
   );
+  await localeReady;
   setHint("先看看本地后端连上没。");
   await initializeRecommendations();
   void maybeShowEmbeddingBanner();

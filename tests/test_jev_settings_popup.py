@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+import pytest
+
 from .test_desktop_web_settings_save_e2e import (
     chromium_page as chromium_page,
 )
@@ -16,30 +18,21 @@ from .test_desktop_web_settings_save_e2e import (
 from .test_jev_evaluation_config import _client, _configured
 
 if TYPE_CHECKING:
-    import pytest
     from playwright.sync_api import Page, Route
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_popup_saves_jev_connection_through_the_real_config_api(
-    settings_save_server: tuple,
-    chromium_page: Page,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    base_url, _ = settings_save_server
-    page = chromium_page
+def _prepare_popup(page: Page, base_url: str) -> None:
     page.set_viewport_size({"width": 420, "height": 900})
-    config = _configured()
-    config.llm.deepseek.model = "deepseek-chat"
-    client = _client(monkeypatch, tmp_path, config)
 
     def popup_assets(route: Route) -> None:
         path = urlsplit(route.request.url).path.removeprefix("/popup/")
         file = ROOT / "extension/popup" / path
         if path.startswith("shared/"):
             file = ROOT / "src/openbiliclaw/web" / path
+        if path.startswith("locales/"):
+            file = ROOT / "src/openbiliclaw/i18n/ui" / file.name
         if not file.is_file():
             route.fulfill(status=404, body="not found")
             return
@@ -47,17 +40,7 @@ def test_popup_saves_jev_connection_through_the_real_config_api(
             content_type=mimetypes.guess_type(file.name)[0] or "text/plain", body=file.read_bytes()
         )
 
-    def config_api(route: Route) -> None:
-        if route.request.method == "PUT":
-            response = client.put("/api/config", json=route.request.post_data_json)
-        else:
-            response = client.get("/api/config")
-        route.fulfill(
-            status=response.status_code, content_type="application/json", body=response.content
-        )
-
     page.route("**/popup/**", popup_assets)
-    page.route("**/api/config*", config_api)
     port = urlsplit(base_url).port
     page.add_init_script(f"""
       const fixtureStore = {{popup_backend_endpoint: {{
@@ -71,12 +54,69 @@ def test_popup_saves_jev_connection_through_the_real_config_api(
           }},
           remove: (keys, cb) => {{cb?.(); return Promise.resolve();}}
         }}, onChanged: {{addListener() {{}}}}}},
-        runtime: {{id: 'isolated-popup-fixture', getURL: path => '/popup/' + path,
+        runtime: {{id: 'isolated-popup-fixture', getURL: path => '/' + path,
           getManifest: () => ({{version: '0.0.0'}}), sendMessage: async () => ({{}}),
           onMessage: {{addListener() {{}}, removeListener() {{}}}}}},
         tabs: {{create: async () => ({{}})}}
       }};
     """)
+
+
+@pytest.mark.parametrize(
+    ("locale", "label"), [("zh-Hans", "历史记录"), ("zh-Hant", "歷史記錄"), ("en", "History")]
+)
+def test_popup_keeps_first_tab_selection_while_catalog_loads(
+    settings_save_server: tuple, chromium_page: Page, locale: str, label: str
+) -> None:
+    base_url, _ = settings_save_server
+    page = chromium_page
+    _prepare_popup(page, base_url)
+    page.add_init_script(f"localStorage.setItem('openbiliclaw.locale', '{locale}')")
+    # All three locales load the bundled fallback before applying the selected language.
+    pending: list[Route] = []
+    page.route("**/popup/locales/zh-Hans.json", lambda route: pending.append(route))
+
+    with page.expect_request("**/popup/locales/zh-Hans.json"):
+        page.goto(base_url + "/popup/popup.html")
+    assert not page.evaluate("window.OpenBiliClawI18n.ready")
+    page.locator("#tabLibrary").click()
+    history = page.locator("#tabHistory")
+    assert history.is_visible()
+    history.click()
+    assert history.get_attribute("aria-selected") == "true"
+
+    with page.expect_response("**/popup/locales/zh-Hans.json") as response:
+        pending.pop().fallback()
+    assert response.value.status == 200
+    page.wait_for_function("window.OpenBiliClawI18n.ready")
+    assert history.inner_text() == label
+    assert history.is_visible()
+    assert history.get_attribute("aria-selected") == "true"
+
+
+def test_popup_saves_jev_connection_through_the_real_config_api(
+    settings_save_server: tuple,
+    chromium_page: Page,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    base_url, _ = settings_save_server
+    page = chromium_page
+    _prepare_popup(page, base_url)
+    config = _configured()
+    config.llm.deepseek.model = "deepseek-chat"
+    client = _client(monkeypatch, tmp_path, config)
+
+    def config_api(route: Route) -> None:
+        if route.request.method == "PUT":
+            response = client.put("/api/config", json=route.request.post_data_json)
+        else:
+            response = client.get("/api/config")
+        route.fulfill(
+            status=response.status_code, content_type="application/json", body=response.content
+        )
+
+    page.route("**/api/config*", config_api)
     page.goto(base_url + "/popup/popup.html")
     page.locator("#settingsGear").click()
     page.get_by_role("tab", name="高级功能").click()

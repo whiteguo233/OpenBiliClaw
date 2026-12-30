@@ -660,6 +660,8 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 
 ### 30 天内容历史（issue #112）
 
+> 历史点赞的浏览器用例在独立临时项目中执行。桌面、移动端和扩展共用真实的本机历史与反馈接口，刷新后核对点赞状态和事件数量。项目星标数由离线测试服务返回，避免这组测试请求 GitHub 或写入开发者的统计缓存。
+
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
 | `GET /api/content-history?category=clicked\|shown\|removed&limit=12&cursor={opaque}` | ✅ | 分页返回最近 30 天的「主动点开过 / 出现过但没点开 / 最近移除」。每类按 canonical `item_key` 去重，并以 `occurred_at DESC, source_kind DESC, source_id DESC, item_key ASC` 形成全序。首屏省略 `cursor` 和 `offset`；响应通过 `next_cursor` / `has_more` 驱动续页。`limit` 为 1–50；旧客户端仍可在不传 cursor 时单独使用非负 `offset`，越过 SQLite signed integer 范围会在参数校验阶段返回 422。端点只读本地数据、在 LLM 降级态仍可用；仍受现有 API auth middleware 保护。 |
