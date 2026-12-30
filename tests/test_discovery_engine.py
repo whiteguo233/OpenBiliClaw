@@ -7200,6 +7200,140 @@ async def test_overlapping_evaluations_keep_unresolved_repairs_open(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["[]", "invalid", '[{"id":"0","score":1.2,"reason":"bad"}]'])
+async def test_overlapping_evaluations_do_not_spread_an_unusable_last_reply(
+    fixed_eval_time: None, invalid: str
+) -> None:
+    class _Intermittent:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                return _SlowResponse(invalid)
+            return _SlowResponse('[{"id":"0","score":0.9,"reason":"ok"}]')
+
+    provider = _Intermittent()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+    scores = await asyncio.gather(
+        *(
+            engine.evaluate_content_batch(_overlapping_items()[:1], _build_profile())
+            for _ in range(2)
+        )
+    )
+    assert sorted(scores) == [[0.0], [0.9]]
+    assert await engine.evaluate_content_batch(_overlapping_items()[:1], _build_profile()) == [0.9]
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_try_a_fresh_reply_after_two_complete_misses(
+    fixed_eval_time: None,
+) -> None:
+    class _Unreliable:
+        def __init__(self) -> None:
+            self.omitted: set[str] = set()
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            body = kwargs["user_input"]
+            if body not in self.omitted:
+                self.omitted.add(body)
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                return _SlowResponse("[]")
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": row["id"], "score": 0.8, "reason": "ok"}
+                        for row in _batch_prompt_items(body)
+                    ]
+                )
+            )
+
+    provider = _Unreliable()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def run() -> list[float]:
+        return await engine.evaluate_content_batch(
+            _split_retry_contents(16, prefix="LAST"), _build_profile()
+        )
+
+    a, b = await asyncio.gather(run(), run())
+    # The sender spends seven calls, the reader can recover in two half batches.
+    assert all(max(x, y) == 0.8 for x, y in zip(a, b, strict=True))
+    assert provider.calls == 9
+    calls = provider.calls
+    assert await run() == [0.8] * 16
+    assert provider.calls == calls
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_can_share_one_fresh_valid_replacement(
+    fixed_eval_time: None,
+) -> None:
+    class _BriefOutage:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            current = self.calls
+            await asyncio.sleep(0)
+            if current == 1:
+                return _SlowResponse("[]")
+            return _SlowResponse('[{"id":"0","score":0.91,"reason":"ok"}]')
+
+    provider = _BriefOutage()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+    scores = await asyncio.gather(
+        *(
+            engine.evaluate_content_batch(_overlapping_items()[:1], _build_profile())
+            for _ in range(4)
+        )
+    )
+    assert sorted(scores) == [[0.0], [0.91], [0.91], [0.91]]
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_preserve_the_last_multi_item_attempt(
+    fixed_eval_time: None,
+) -> None:
+    class _Partial:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            rows = _batch_prompt_items(kwargs["user_input"])
+            if self.calls < 5:
+                rows = rows[:1]
+            for _ in range(3):
+                await asyncio.sleep(0)
+            return _SlowResponse(
+                json.dumps([{"id": row["id"], "score": 0.8, "reason": "ok"} for row in rows])
+            )
+
+    provider = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def run() -> list[float]:
+        return await engine.evaluate_content_batch(
+            _split_retry_contents(6, prefix="PART"), _build_profile()
+        )
+
+    # Three successive partial responses have exhausted the depth budget.
+    a, b = await asyncio.gather(run(), run())
+    assert sorted([a, b]) == [[0.8] * 4 + [0.0] * 2, [0.8] * 6]
+    assert await run() == [0.8] * 6
+    assert provider.calls == 5
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("edit", ["title", "embedding"])
 async def test_batch_cache_binds_to_inputs_sent_before_provider_returns(edit: str) -> None:
     embedding = _NamespacedEmbeddingService({}, fingerprint="old")

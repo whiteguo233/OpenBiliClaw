@@ -157,6 +157,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 整组输入与模拟回复 | 已实现 | 统计逐次请求和原始回复，覆盖解析失败、截断、重试与向量输入。分词器仍为可选。 |
 | 连续推荐用量回放 | 已实现 | 每组从候选入队到首页与换批，统计原始输入和逆序模拟回复。日期范围、避雷、分数及文案归属单独检查。 |
 | 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
+| 补评预算预览 | 已实现 | 各发现评分任务独立查询还能否补缺或拆半。预览不会占用配额，也不会调整排队顺序。 |
 | 结构化生成的失败分流 | 已实现 | 画像、觉察与实时文案遇到不可用路由、认证、限流、预算或明确的免费组件策略拒绝时停止即时重发。请求过长和格式错误仍按各任务规则恢复。 |
 | 结构化标量校验 | 已实现 | 认知和评分共用有限数值校验，自动排除布尔值、无穷值和数值溢出。可选文本和依据列表不再接纳嵌套结构。 |
 | 批量返回值逐项解析 | 已实现 | 数组与逐行 JSON 可选保留异常行的空位。评分映射按编号保留完整成员，忽略重复键。说明文字后的截断回复仍从外层数组或对象恢复，避开内嵌的示例。通用截断恢复按需构造前缀。多组数组及指定的同级对象分别恢复完整条目，不把缺失的尾部解释成空组。可同时返回恢复状态和丢弃计数。 |
@@ -424,6 +425,8 @@ B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 
 `python -m scripts.benchmark_token_inputs --content-embeddings` 调用 `run_content_embedding_benchmark()`。`cold`、`partial`、`legacy` 使用同一批 8 张虚构卡，分别预置 0、1、3 个历史双标题向量。`calls` 和输入量排除预置成本，`matching_vectors` 校验 7 张有效卡的线索，`calls_after_discovery` 和 `read_only_calls` 分别检查二次预热与选卡读缓存的额外调用。向量提供方由确定性替身代替，不能用命中数推断语义准确率。
 
 `llm.batch_retry.BatchRetryQueue(batch, *, max_depth, max_extra_requests)` 在当前工作协程中按序产生批次和深度。用 `retry_missing(missing, request_size=..., depth=..., require_all=False)` 登记尚缺结果的成员。部分成功只重试缺失子集，整批失败拆半。登记时预留次数，`require_all=True` 时不接受只够一半的预算。队列不访问模型或缓存。
+
+`retry_slots(request_size=..., depth=...)` 返回当前请求还能登记的子请求数量。到达深度上限或单条请求返回 0，其余按未预留的次数返回 0、1 或 2。登记时仍由 `retry_missing` 复核。
 
 `build_search_queries_prompt(..., query_count=8)` 包含本轮搜索词目标。`build_explore_domains_prompt(..., max_domains=5, queries_per_domain=3)` 含方向目标、每方向上限和最多 12 个已有主题。`search_pool_prompt_hints()` 为搜索提示与缓存提供相同的非空字段。`parse_search_queries(content, limit=...)` 只提取非空字符串，去重时忽略大小写和连续空白的差异，保留首次出现的原词。多平台解析复用同一词条校验，可读常见包装对象。明确给出的空数组表示弃权，格式错误的非空数组按缺失处理。自定义来源使用请求给出的平台 ID。
 

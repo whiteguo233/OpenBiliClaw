@@ -229,6 +229,12 @@ _BatchReply = tuple[str, bool]
 _BatchRequestKey = tuple[tuple[int, ...], int, tuple[str, ...]]
 
 
+@dataclass(frozen=True)
+class _SharedBatchReply:
+    reply: _BatchReply
+    required_slots: int
+
+
 @dataclass
 class _BatchRetryReplies:
     """Only readers of the same first reply can reuse its verified repairs."""
@@ -974,6 +980,9 @@ class DiscoveredContent:
             "source_name": self.source_name,
             "source_keyword_id": self.source_keyword_id,
         }
+
+
+_BatchAssessment = tuple[list[float | None], list[tuple[int, DiscoveredContent, dict[str, object]]]]
 
 
 @dataclass(frozen=True)
@@ -3760,7 +3769,7 @@ class ContentDiscoveryEngine:
         self,
     ) -> dict[
         tuple[asyncio.AbstractEventLoop, _BatchRequestKey],
-        tuple[asyncio.Future[_BatchReply | None], _BatchRetryReplies | None],
+        tuple[asyncio.Future[_SharedBatchReply | None], _BatchRetryReplies | None],
     ]:
         """Allocate the registry only when this engine evaluates cacheable text."""
         return {}
@@ -3770,10 +3779,12 @@ class ContentDiscoveryEngine:
         dispatch: Callable[[], Awaitable[object]],
         *,
         stop_requests: asyncio.Event | None,
+        bind: Callable[[_BatchReply], _BatchAssessment],
         identity: _BatchRequestKey | None = None,
         root: _BatchRetryReplies | None = None,
-    ) -> _BatchReply:
-        """Share only the reply text and sponsored flag, never parsed scores or caller state."""
+        retry_slots: int = 0,
+    ) -> _BatchAssessment:
+        """Share a partial reply only when this reader can still retry every missing row."""
 
         async def send() -> _BatchReply:
             if stop_requests is not None and stop_requests.is_set():
@@ -3787,32 +3798,48 @@ class ContentDiscoveryEngine:
             return raw, getattr(reply, "provider", "") == "sponsored"
 
         if identity is None:
-            return await send()
+            return bind(await send())
         loop = asyncio.get_running_loop()
         key = loop, identity
-        active = self._pending_batch_replies.get(key)
-        if active is not None:
+        # A reply the reader cannot repair leaves its own dispatch available.
+        # Join at most one replacement so repeated failures cannot serialize
+        # an unbounded number of readers behind one provider timeout.
+        for _ in range(2):
+            active = self._pending_batch_replies.get(key)
+            if active is None:
+                break
             pending, owner = active
             if root is not None and owner is not None and owner.completed is None:
                 owner.completed = {}
-            # A cancelled reader must not cancel the sender. If that sender
-            # failed, every remaining caller retains its own retry policy.
             shared = await asyncio.shield(pending)
             if shared is None:
-                return await send()
+                return bind(await send())
+            # One total miss can be size-related. If a smaller retry also
+            # failed completely, let a reader try that request independently
+            # before it spends the rest of its own budget on even smaller calls.
+            if shared.required_slots > retry_slots or (root is None and shared.required_slots == 2):
+                continue
             if root is not None and owner is not None:
                 root.completed = owner.completed
-            return shared
+            return bind(shared.reply)
+        else:
+            return bind(await send())
 
         pending = loop.create_future()
         self._pending_batch_replies[key] = pending, root
-        result = None
+        publish = None
         try:
-            result = await send()
-            return result
+            reply = await send()
+            scores, repairs = bind(reply)
+            # A partial miss needs one subset request. A total miss needs
+            # both halves. Each reader has its own queue and reservations.
+            missing = scores.count(None)
+            required = 0 if not missing else 2 if missing == len(scores) else 1
+            publish = _SharedBatchReply(reply, required)
+            return scores, repairs
         finally:
             del self._pending_batch_replies[key]
-            pending.set_result(result)
+            pending.set_result(publish)
 
     async def _evaluate_batch_once(
         self,
@@ -3827,6 +3854,7 @@ class ContentDiscoveryEngine:
         stop_requests: asyncio.Event | None = None,
         retries: _BatchRetryReplies | None = None,
         retry_indices: tuple[int, ...] = (),
+        retry_slots: int = 0,
     ) -> list[float | None]:
         """Evaluate one request, retaining local ID and temporal checks on reuse."""
         from openbiliclaw.llm.prompts import (
@@ -4008,6 +4036,25 @@ class ContentDiscoveryEngine:
         )
         identity: _BatchRequestKey | None = None
         completed = retries.completed if retries is not None and retry_indices else None
+
+        def bind(reply: _BatchReply) -> _BatchAssessment:
+            scores, repairs = self._bind_batch_reply(
+                reply,
+                batch=batch,
+                content_items=content_items,
+                canonical_batch=canonical_batch,
+                local_content_by_id=local_content_by_id,
+                evaluated_at=evaluated_at,
+            )
+            if (
+                completed is not None
+                and identity is not None
+                and not repairs
+                and all(score is not None for score in scores)
+            ):
+                completed[identity] = reply
+            return scores, repairs
+
         if image_inputs and callable(multimodal_call):
             kwargs: dict[str, Any] = {
                 "system_instruction": messages[0]["content"],
@@ -4018,8 +4065,8 @@ class ContentDiscoveryEngine:
                 "caller": "discovery.evaluate_batch",
             }
             kwargs.update(without_core_memory_kwargs(multimodal_call))
-            raw, sponsored = await self._batch_reply(
-                lambda: multimodal_call(**kwargs), stop_requests=stop_requests
+            results, temporal_repairs = await self._batch_reply(
+                lambda: multimodal_call(**kwargs), stop_requests=stop_requests, bind=bind
             )
         else:
             kwargs = {
@@ -4052,15 +4099,50 @@ class ContentDiscoveryEngine:
             repaired = (
                 completed.get(identity) if completed is not None and identity is not None else None
             )
-            raw, sponsored = repaired or await self._batch_reply(
-                lambda: complete_structured(**kwargs),
-                stop_requests=stop_requests,
-                identity=identity,
-                root=None if retry_indices else retries,
+            if repaired is not None:
+                results, temporal_repairs = bind(repaired)
+            else:
+                results, temporal_repairs = await self._batch_reply(
+                    lambda: complete_structured(**kwargs),
+                    stop_requests=stop_requests,
+                    bind=bind,
+                    identity=identity,
+                    root=None if retry_indices else retries,
+                    retry_slots=retry_slots,
+                )
+
+        # A queued correction can be cancelled while waiting for an LLM
+        # slot. Save verified siblings first and defer only the affected IDs.
+        pending_indices = {index for index, _, _ in temporal_repairs}
+        for index, cache_key in cache_keys.items():
+            if results[index] is not None and index not in pending_indices:
+                self._set_eval_cache_entry(cache_key, _eval_cache_entry_for_content(batch[index]))
+        if temporal_repairs and (stop_requests is None or not stop_requests.is_set()):
+            await self._repair_sponsored_temporal_results(
+                temporal_repairs, evaluated_at=evaluated_at, stop_requests=stop_requests
             )
+            for index, content, _ in temporal_repairs:
+                if index in cache_keys:
+                    self._set_eval_cache_entry(
+                        cache_keys[index], _eval_cache_entry_for_content(content)
+                    )
+        return results
+
+    def _bind_batch_reply(
+        self,
+        reply: _BatchReply,
+        *,
+        batch: list[DiscoveredContent],
+        content_items: list[dict[str, object]],
+        canonical_batch: CanonicalEvaluationBatch | None,
+        local_content_by_id: dict[str, DiscoveredContent],
+        evaluated_at: str,
+    ) -> _BatchAssessment:
+        """Validate the wire reply against the receiving caller's own candidates."""
+        raw, sponsored = reply
         payload = _parse_batch_evaluation_payload(raw)
         if payload is None:
-            return [None] * len(batch)
+            return [None] * len(batch), []
 
         local_payload: list[dict[str, Any] | None] | None = None
         payload_by_index: dict[int, dict[str, Any]] | None = None
@@ -4079,7 +4161,7 @@ class ContentDiscoveryEngine:
                     len(payload),
                     len(batch),
                 )
-                return [None] * len(batch)
+                return [None] * len(batch), []
 
         results: list[float | None] = []
         temporal_repairs: list[tuple[int, DiscoveredContent, dict[str, object]]] = []
@@ -4120,29 +4202,7 @@ class ContentDiscoveryEngine:
 
             results.append(score)
 
-        # A queued correction can be cancelled while waiting for an LLM
-        # slot. Save verified siblings first and defer only the affected IDs.
-        pending_indices = {index for index, _, _ in temporal_repairs}
-        for index, cache_key in cache_keys.items():
-            if results[index] is not None and index not in pending_indices:
-                self._set_eval_cache_entry(cache_key, _eval_cache_entry_for_content(batch[index]))
-        if temporal_repairs and (stop_requests is None or not stop_requests.is_set()):
-            await self._repair_sponsored_temporal_results(
-                temporal_repairs, evaluated_at=evaluated_at, stop_requests=stop_requests
-            )
-            for index, content, _ in temporal_repairs:
-                if index in cache_keys:
-                    self._set_eval_cache_entry(
-                        cache_keys[index], _eval_cache_entry_for_content(content)
-                    )
-        if (
-            completed is not None
-            and identity is not None
-            and not temporal_repairs
-            and all(score is not None for score in results)
-        ):
-            completed[identity] = (raw, sponsored)
-        return results
+        return results, temporal_repairs
 
     async def _repair_sponsored_temporal_results(
         self,
@@ -4505,6 +4565,7 @@ class ContentDiscoveryEngine:
                     stop_requests=stop_requests,
                     retries=retries,
                     retry_indices=tuple(indices) if depth else (),
+                    retry_slots=attempts.retry_slots(request_size=len(indices), depth=depth),
                 )
             except Exception as exc:
                 oversized = _is_sponsored_input_too_large(exc)

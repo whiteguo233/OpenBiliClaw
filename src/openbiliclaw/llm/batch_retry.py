@@ -28,6 +28,12 @@ class BatchRetryQueue(Generic[_T]):
         while self._pending:
             yield self._pending.popleft()
 
+    def retry_slots(self, *, request_size: int, depth: int) -> int:
+        """Return how many smaller requests could be queued now, without reserving any."""
+        if request_size <= 1 or depth >= self._max_depth:
+            return 0
+        return min(2, self._remaining)
+
     def retry_missing(
         self,
         missing: list[_T],
@@ -42,7 +48,8 @@ class BatchRetryQueue(Generic[_T]):
         attempt. An already isolated request cannot be reduced again.
         An input-limit failure needs room to process both halves.
         """
-        if not missing or request_size <= 1 or depth >= self._max_depth or self._remaining <= 0:
+        slots = self.retry_slots(request_size=request_size, depth=depth)
+        if not missing or not slots:
             return False
         groups: tuple[list[_T], ...]
         if len(missing) < request_size:
@@ -50,9 +57,9 @@ class BatchRetryQueue(Generic[_T]):
         else:
             midpoint = len(missing) // 2
             groups = (missing[:midpoint], missing[midpoint:])
-        if require_all and len(groups) > self._remaining:
+        if require_all and len(groups) > slots:
             return False
-        for group in groups[: self._remaining]:
+        for group in groups[:slots]:
             self._pending.append((group, depth + 1))
             self._remaining -= 1
         return True
