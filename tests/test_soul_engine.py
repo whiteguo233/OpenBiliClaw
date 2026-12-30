@@ -603,6 +603,32 @@ async def test_get_profile_raises_when_soul_not_initialized(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_manual_cognition_without_evidence_skips_calls_and_preserves_memory(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    memory.get_layer("soul").data["core"] = {"mbti": {"type": "ENTP"}}
+    memory.get_layer("insight").data["hypotheses"] = [{"hypothesis": "尚待确认的判断"}]
+    registry = FakeRegistry("[]")
+    engine = SoulEngine(llm=registry, memory=memory)
+
+    assert await engine.generate_awareness_note() == ""
+    assert await engine.generate_insight() == ""
+    unusable = [
+        {"observation": "  "},
+        {},
+        {"observation": None},
+        {"observation": {"text": "旧字段"}},
+    ]
+    memory.get_layer("awareness").data["notes"] = [dict(item) for item in unusable]
+    assert await engine.generate_insight() == ""
+    assert not registry.calls
+    assert memory.get_layer("insight").data["hypotheses"] == [{"hypothesis": "尚待确认的判断"}]
+    assert memory.get_layer("awareness").data["notes"] == unusable
+
+
+@pytest.mark.asyncio
 async def test_generate_awareness_note_saves_awareness_layer(tmp_path: Path) -> None:
     memory = MemoryManager(tmp_path)
     memory.initialize()
@@ -1265,6 +1291,57 @@ async def test_process_feedback_batch_new_dislikes_trigger_pool_purge(
     assert calls[0]["newly_added"] == ["标题党"]
     assert calls[0]["all_dislikes"] == ["标题党"]
     assert calls[0]["database"] is memory._database
+
+
+@pytest.mark.asyncio
+async def test_unresolved_chat_is_logged_without_learning_the_assistant_guess(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    registry = FakeRegistry("{}")
+    engine = SoulEngine(llm=registry, memory=memory)
+    text = "暂时还不确定，先看看再说。"
+    reply = "那你应该还是喜欢露营的。"
+    result = await engine.learn_from_dialogue(
+        user_message=text, assistant_reply=reply, session="cli"
+    )
+    assert registry.calls == []
+    assert result["event_logged"] is True
+    assert result["candidate_count"] == 0
+    assert result["preference_updated"] is False
+    events = memory.query_events(event_types=["dialogue"])
+    assert len(events) == 1 and events[0]["title"] == text
+    assert not memory.load_insight_candidates()
+
+
+@pytest.mark.asyncio
+async def test_repeated_signal_in_one_response_cannot_trigger_second_turn_learning(
+    tmp_path: Path,
+) -> None:
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    signal = {"kind": "interest", "content": "复古相机", "confidence": 0.65}
+    registry = FakeRegistry(
+        json.dumps({"candidates": [signal, {**signal, "content": "复古 相机"}]})
+    )
+    engine = SoulEngine(llm=registry, memory=memory)
+    result = await engine.learn_from_dialogue(
+        user_message="偶尔也看复古相机。", assistant_reply="明白。", session="cli"
+    )
+    assert len(registry.calls) == 1
+    assert result["candidate_count"] == 1
+    assert not result["preference_updated"]
+    assert not result["profile_rebuilt"]
+    assert [item["occurrences"] for item in memory.load_insight_candidates()] == [1]
+
+    # Independent turns still meet the two-occurrence learning threshold.
+    again = await engine.learn_from_dialogue(
+        user_message="今天又看了复古相机的测评。", assistant_reply="明白。", session="cli"
+    )
+    assert again["preference_updated"]
+    assert len(registry.calls) == 3
+    assert [item["occurrences"] for item in memory.load_insight_candidates()] == [2]
 
 
 @pytest.mark.asyncio
@@ -3823,6 +3900,44 @@ async def test_stopwords_do_not_false_positive_anchor_overlap(
     )
 
     assert [item["content"] for item in memory.load_insight_candidates()] == ["the tool is useful"]
+
+
+@pytest.mark.parametrize("mode", ["anchored", "detached", "probe"])
+async def test_dialogue_only_sends_targets_that_can_be_settled(tmp_path: Path, mode: str) -> None:
+    from openbiliclaw.soul.dialogue_turn_context import DialogueTurnBinding
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    registry = FakeRegistry('{"candidates":[],"settles":[],"anchor":{"relation":"ambiguous"}}')
+    engine = SoulEngine(llm=registry, memory=memory)
+    _seed_insight(memory, "另一条假设", validated=False, confidence=0.5)
+    _seed_active_speculation(engine, tmp_path, "桌游")
+    anchor = (
+        _seed_dialogue_anchor_hypothesis(memory, engine, hypothesis="偏好对比测试")
+        if mode == "anchored"
+        else None
+    )
+
+    await engine.learn_from_dialogue(
+        user_message="我还在想这件事",
+        assistant_reply="好",
+        session="popup",
+        scope="probe" if mode == "probe" else "chat",
+        anchor_ref=anchor.ref if anchor else "",
+        anchor_generation=anchor.generation if anchor else 0,
+        dialogue_binding=DialogueTurnBinding.detached() if mode == "detached" else None,
+    )
+
+    user_input = registry.calls[0][-1]["content"]
+    targets = json.loads(user_input.split("<active_list>")[1].split("</active_list>")[0])
+    assert targets == {}
+    assert "我还在想这件事" in user_input
+    if anchor:
+        context = json.loads(user_input.split("<current_anchor>")[1].split("</current_anchor>")[0])
+        assert context["ref"] == anchor.ref
+        assert context["generation"] == anchor.generation
+    else:
+        assert "<current_anchor>" not in user_input
 
 
 async def test_anchored_turn_skips_retrieval_settles(

@@ -64,7 +64,7 @@ from .dialogue_learn_queue import (
     DialogueJobResult,
     DialogueSettlementQueue,
 )
-from .event_prompt_views import normalize_cognition_input_view
+from .event_prompt_views import DIALOGUE_TITLE_CHARS, normalize_cognition_input_view
 from .identity import build_hash8_map
 from .insight_analyzer import InsightAnalyzer
 from .ledger import ProfileLedger
@@ -2586,7 +2586,7 @@ class SoulEngine:
                 "source": "chat",
                 "session": session,
             }
-            title = user_message[:60]
+            title = user_message[:DIALOGUE_TITLE_CHARS]
             event: dict[str, object] = {
                 "event_type": "dialogue",
                 "title": title,
@@ -2616,7 +2616,9 @@ class SoulEngine:
                 )
             if binding_context is not None:
                 label = "卡片" if binding_context.source_type == "card" else "疑惑问题"
-                title = f"回复{label}「{binding_context.title}」：{user_message[:60]}"
+                title = (
+                    f"回复{label}「{binding_context.title}」：{user_message[:DIALOGUE_TITLE_CHARS]}"
+                )
                 event["title"] = title
                 event["context"] = (
                     f"用户在回复{label}「{binding_context.title}」时说：{user_message}\n"
@@ -2624,7 +2626,6 @@ class SoulEngine:
                 )
             return event
 
-        active_list, insight_hash_map = self._build_dialogue_active_list()
         active_anchor: DialogueAnchor | None = None
         anchor_context: dict[str, object] | None = None
         anchor_texts: list[str] = []
@@ -2671,6 +2672,15 @@ class SoulEngine:
             anchor_context, anchor_texts = self._build_dialogue_anchor_context(active_anchor)
         else:
             await self._memory.propagate_event(_dialogue_event(status="not_applicable"))
+        # The very same permission controls both what the model sees and
+        # which settlements we accept. Anchored and detached turns, probes and
+        # clarifications never need to read or transmit the whole inventory.
+        can_settle_inventory = (
+            scope == "chat" and active_anchor is None and inventory_settles_allowed
+        )
+        active_list, insight_hash_map = (
+            self._build_dialogue_active_list() if can_settle_inventory else ({}, {})
+        )
         anchor_decision: dict[str, object] | None = None
         try:
             if anchor_context is None:
@@ -2774,7 +2784,7 @@ class SoulEngine:
         # Process inventory settles (single ownership, spec §invariant 6): an
         # anchored turn belongs to the dialogue-anchor processor. Probe turns
         # retain their durable side effect, so both paths are excluded here.
-        if scope == "chat" and settles and active_anchor is None and inventory_settles_allowed:
+        if can_settle_inventory and settles:
             await self._process_dialogue_settles(
                 settles=settles,
                 active_list=active_list,
@@ -3971,6 +3981,8 @@ class SoulEngine:
             Natural language awareness note.
         """
         events = self._memory.query_events(limit=50)
+        if not events:
+            return ""
         notes = await self._awareness_analyzer.analyze(
             events=events,
             preference=self._memory.get_layer("preference").data,
@@ -3993,7 +4005,9 @@ class SoulEngine:
         Returns:
             Natural language insight.
         """
-        awareness_notes = self._load_awareness_notes()
+        awareness_notes = self._load_awareness_notes(require_observation=True)
+        if not awareness_notes:
+            return ""
         insights = await self._insight_analyzer.analyze(
             awareness_notes=awareness_notes,
             preference=self._memory.get_layer("preference").data,
@@ -4005,10 +4019,20 @@ class SoulEngine:
         self._save_insights(merged)
         return insights[0].hypothesis
 
-    def _load_awareness_notes(self) -> list[AwarenessNote]:
+    def _load_awareness_notes(self, *, require_observation: bool = False) -> list[AwarenessNote]:
         layer_data = self._memory.get_layer("awareness").data
         notes = layer_data.get("notes", [])
-        return [awareness_note_from_dict(item) for item in notes if isinstance(item, dict)]
+        # Keep the stored rows for merges. For a manual generation, validate
+        # evidence before the legacy decoder can stringify nulls or objects.
+        return [
+            awareness_note_from_dict(item)
+            for item in notes
+            if isinstance(item, dict)
+            and (
+                not require_observation
+                or (isinstance(item.get("observation"), str) and item["observation"].strip())
+            )
+        ]
 
     def _persist_init_cognition_drafts(self, context: dict[str, Any]) -> None:
         """Write init's awareness/insight drafts into the long-term layers.
@@ -4706,7 +4730,7 @@ class SoulEngine:
                 user_message=user_message,
                 assistant_reply=str(job.payload.get("reply", "")),
                 core_memory=self._memory.get_core_memory(),
-                active_list=self._build_dialogue_active_list()[0],
+                active_list={},  # This replay can only resolve the bound confusion.
                 anchor=anchor_context,
             )
         except DialogueInsightAnalysisError:

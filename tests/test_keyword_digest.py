@@ -45,6 +45,31 @@ def test_digest_deterministic_and_order_independent() -> None:
     assert profile_kw_digest(p1) == profile_kw_digest(p2)
 
 
+def test_digest_tracks_archival_only_when_content_filters_it() -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _profile()
+    tag = profile.preferences.interests[0]
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(False)
+        active = profile_kw_digest(profile)
+        tag.state = "archived"
+        assert profile_kw_digest(profile) == active
+        set_topic_lifecycle_serialization(True)
+        archived = profile_kw_digest(profile)
+        assert archived != active
+        tag.weight = 0.12
+        assert profile_kw_digest(profile) == archived
+        tag.state = "active"
+        assert profile_kw_digest(profile) != archived
+    finally:
+        set_topic_lifecycle_serialization(previous)
+
+
 def test_small_weight_drift_does_not_flip() -> None:
     # 0.91 → 0.94 both quantize to the 0.9 bucket → same digest.
     p1 = _profile()

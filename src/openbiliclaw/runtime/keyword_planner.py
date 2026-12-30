@@ -41,10 +41,10 @@ through the DB-level planner lock, whose write transaction is released
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
-import re
 import socket
 import sqlite3
 import time
@@ -63,6 +63,7 @@ from openbiliclaw.discovery.inspiration import (
     normalize_lens_family,
 )
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
+from openbiliclaw.discovery.keyword_families import keyword_family_key
 from openbiliclaw.discovery.pool_snapshot import (
     build_cold_start_pool_snapshot,
     build_pool_distribution_snapshot,
@@ -70,14 +71,22 @@ from openbiliclaw.discovery.pool_snapshot import (
 from openbiliclaw.discovery.strategies._utils import (
     build_query_generation_profile_summary,
     cached_embedding_lookup,
+    interleave_buckets,
 )
+from openbiliclaw.llm.json_utils import extract_llm_json_groups_with_stats
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
 from openbiliclaw.llm.prompts import (
     build_merged_keywords_prompt,
+    distinct_search_terms,
+    keyword_platform_blocks,
     parse_merged_keywords_with_presence,
     parse_merged_keywords_with_presence_and_explore_domains,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    prioritize_automatic_search_terms,
+    query_interest_name_groups,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.config import Config, DiscoveryConfig
@@ -449,11 +458,11 @@ def _as_str_list(value: object) -> list[str]:
         return [text] if text else []
     if not isinstance(value, (list, tuple)):
         return []
-    return [str(item).strip() for item in value if str(item).strip()]
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
 
 
 def _as_text(value: object) -> str:
-    return str(value or "").strip()
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _as_bool(value: object) -> bool:
@@ -557,6 +566,62 @@ def _platform_guides_count(platform_guides: object) -> int:
     return 0
 
 
+def _interest_match_key(label: object) -> str:
+    """Use the planner's whitespace and case equivalence for evidence joins."""
+    return " ".join(_as_text(label).casefold().split())
+
+
+def _group_probe_terms(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Render one article once when a single probe produced multiple terms."""
+    grouped: list[dict[str, object]] = []
+    terms_by_source: dict[str, list[str]] = {}
+    for row in rows:
+        terms = row.get("source_terms")
+        if not (
+            (row.get("title") or row.get("url"))
+            and isinstance(terms, list | tuple)
+            and terms
+            and all(isinstance(term, str) for term in terms)
+        ):
+            grouped.append(row)
+            continue
+        # Include all metadata, even unknown fields. Never pool across
+        # interests, search queries, sources, or different evidence URLs.
+        source = {k: v for k, v in row.items() if k != "source_terms"}
+        key = json.dumps(source, ensure_ascii=False, sort_keys=True)
+        if key not in terms_by_source:
+            terms_by_source[key] = []
+            grouped.append({**source, "source_terms": terms_by_source[key]})
+        combined = terms_by_source[key]
+        combined.extend(term for term in terms if term not in combined)
+    return grouped
+
+
+def _balanced_evidence_rows(
+    fresh_evidence: Sequence[object], selected_keys: set[str]
+) -> list[dict[str, object]]:
+    """Fill the existing evidence budget in rounds, preserving original order."""
+    per_interest: dict[str, list[dict[str, object]]] = {}
+    ranked: list[tuple[int, int, dict[str, object]]] = []
+    for index, row in enumerate(fresh_evidence):
+        key = _interest_match_key(_evidence_interest_label(row))
+        if key not in selected_keys:
+            continue
+        entries = per_interest.setdefault(key, [])
+        if len(entries) >= _INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_PER_INTEREST:
+            continue
+        entry = _evidence_prompt_row(row)
+        if entry in entries:
+            continue
+        ranked.append((len(entries), index, entry))
+        entries.append(entry)
+    # Four selected interests can offer 8 each for 24 total places. Give
+    # each its first result before granting any interest its second, etc.
+    ranked.sort(key=lambda row: row[0])
+    kept = ranked[:_INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_TOTAL]
+    return [entry for _, _, entry in sorted(kept, key=lambda row: row[1])]
+
+
 def _cap_inspiration_axis_keyword_inputs(
     *,
     platform_guides: object,
@@ -569,6 +634,7 @@ def _cap_inspiration_axis_keyword_inputs(
     list[dict[str, object]],
     list[dict[str, object]],
     list[dict[str, object]],
+    dict[str, object],
     dict[str, int],
 ]:
     selected = [
@@ -582,85 +648,80 @@ def _cap_inspiration_axis_keyword_inputs(
         "platform_guides_dropped": 0,
     }
 
+    selected_keys = {_interest_match_key(row["label"]) for row in selected} - {""}
+    targets = {
+        label: target
+        for label, target in allocation_targets.items()
+        if _interest_match_key(label) in selected_keys
+    }
     axes_by_interest: dict[str, int] = {}
     capped_axes: list[dict[str, object]] = []
     for axis in existing_axes:
-        interest = _axis_interest_label(axis)
+        interest = _interest_match_key(_axis_interest_label(axis))
         count = axes_by_interest.get(interest, 0)
-        if count >= _INSPIRATION_AXIS_KEYWORD_MAX_AXES_PER_INTEREST:
+        if (
+            interest not in selected_keys
+            or count >= _INSPIRATION_AXIS_KEYWORD_MAX_AXES_PER_INTEREST
+        ):
             telemetry["existing_axes_truncated"] += 1
             continue
         axes_by_interest[interest] = count + 1
         capped_axes.append(_axis_prompt_row(axis))
 
-    evidence_by_interest: dict[str, int] = {}
-    capped_evidence: list[dict[str, object]] = []
-    for row in fresh_evidence:
-        interest = _evidence_interest_label(row)
-        count = evidence_by_interest.get(interest, 0)
-        if (
-            count >= _INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_PER_INTEREST
-            or len(capped_evidence) >= _INSPIRATION_AXIS_KEYWORD_MAX_EVIDENCE_TOTAL
-        ):
-            telemetry["fresh_evidence_truncated"] += 1
-            continue
-        evidence_by_interest[interest] = count + 1
-        capped_evidence.append(_evidence_prompt_row(row))
+    retained = _balanced_evidence_rows(fresh_evidence, selected_keys)
+    capped_evidence = _group_probe_terms(retained)
+    telemetry["fresh_evidence_truncated"] = len(fresh_evidence) - len(retained)
+    telemetry["fresh_evidence_grouped"] = len(retained) - len(capped_evidence)
 
-    target_platforms = _allocation_target_platforms(allocation_targets)
+    target_platforms = _allocation_target_platforms(targets)
     capped_guides = _filter_platform_guides(platform_guides, target_platforms)
     telemetry["platform_guides_dropped"] = max(
         0,
         _platform_guides_count(platform_guides) - _platform_guides_count(capped_guides),
     )
-    return capped_guides, selected, capped_axes, capped_evidence, telemetry
+    return capped_guides, selected, capped_axes, capped_evidence, targets, telemetry
 
 
-def _loads_json_object(content: str) -> dict[str, object] | None:
-    try:
-        parsed = json.loads(content.strip())
-    except json.JSONDecodeError:
-        start = content.find("{")
-        end = content.rfind("}")
-        if start < 0 or end <= start:
-            return None
-        try:
-            parsed = json.loads(content[start : end + 1])
-        except json.JSONDecodeError:
-            return None
-    if isinstance(parsed, dict):
-        return parsed
-    return None
+# The planner's output schema plus the older community_vocab alias.
+_AXIS_KINDS = frozenset(
+    {
+        "subgenre",
+        "creator_lens",
+        "method",
+        "artifact",
+        "community_language",
+        "community_vocab",
+        "debate",
+        "other",
+    }
+)
+_RECENCY_VALUES = frozenset({"low", "medium", "high"})
+_AXIS_PLACEHOLDERS = frozenset(
+    {
+        "string",
+        "short searchable concept",
+        "optional style marker",
+        "existing axis_id or exact axis_label",
+        "url or evidence id",
+    }
+)
 
 
-def _extract_object_array_prefix(content: str, key: str) -> tuple[list[dict[str, object]], int]:
-    match = re.search(rf'"{re.escape(key)}"\s*:\s*\[', content)
-    if match is None:
-        return [], 0
-    decoder = json.JSONDecoder()
-    index = match.end()
-    result: list[dict[str, object]] = []
-    dropped = 0
-    while index < len(content):
-        while index < len(content) and content[index].isspace():
-            index += 1
-        if index < len(content) and content[index] == ",":
-            index += 1
-            continue
-        if index >= len(content) or content[index] == "]":
-            break
-        try:
-            item, next_index = decoder.raw_decode(content, index)
-        except json.JSONDecodeError:
-            if content[index:].strip():
-                dropped += 1
-            break
-        if isinstance(item, dict):
-            result.append({str(k): v for k, v in item.items()})
-        else:
-            dropped += 1
-        index = next_index
-    return result, dropped
+def _axis_reply_text(value: object) -> str:
+    """Ignore literal format hints and avoid stringifying nested model output."""
+    text = _as_text(value)
+    return "" if text in _AXIS_PLACEHOLDERS else text
+
+
+def _axis_reply_choice(
+    row: Mapping[str, object], field: str, choices: frozenset[str], default: str
+) -> str:
+    value = _as_text(row.get(field)).casefold()
+    if value in choices:
+        return value
+    if field in row:
+        logger.warning("Invalid inspiration %s, using %s", field, default)
+    return default
 
 
 def _axis_rows_from_payload(raw_axes: Sequence[object]) -> list[AxisRow]:
@@ -668,19 +729,26 @@ def _axis_rows_from_payload(raw_axes: Sequence[object]) -> list[AxisRow]:
     for raw_axis in raw_axes:
         if not isinstance(raw_axis, Mapping):
             continue
-        interest = _as_text(raw_axis.get("interest")) or _as_text(raw_axis.get("interest_label"))
-        axis_label = _as_text(raw_axis.get("axis_label"))
+        interest = _axis_reply_text(raw_axis.get("interest")) or _axis_reply_text(
+            raw_axis.get("interest_label")
+        )
+        axis_label = _axis_reply_text(raw_axis.get("axis_label"))
         if not interest or not axis_label:
             continue
         axes.append(
             AxisRow(
                 interest_label=interest,
                 axis_label=axis_label,
-                axis_kind=_as_text(raw_axis.get("axis_kind")) or "other",
+                axis_kind=_axis_reply_choice(raw_axis, "axis_kind", _AXIS_KINDS, "other"),
                 source="llm_axis_keyword",
-                axis_id=_as_text(raw_axis.get("axis_id")),
-                example_terms=tuple(_as_str_list(raw_axis.get("example_terms"))),
-                evidence_refs=tuple(_as_str_list(raw_axis.get("evidence_refs"))),
+                # The schema only accepts IDs on keyword references. A proposal
+                # must derive its own ID, never select an arbitrary row to update.
+                example_terms=tuple(
+                    v for v in _as_str_list(raw_axis.get("example_terms")) if _axis_reply_text(v)
+                ),
+                evidence_refs=tuple(
+                    v for v in _as_str_list(raw_axis.get("evidence_refs")) if _axis_reply_text(v)
+                ),
                 time_sensitive=_as_bool(raw_axis.get("time_sensitive")),
             )
         )
@@ -694,12 +762,12 @@ def _materialize_candidates_from_payload(
     for raw_keyword in raw_keywords:
         if not isinstance(raw_keyword, Mapping):
             continue
-        interest = _as_text(raw_keyword.get("interest"))
-        axis_label = _as_text(raw_keyword.get("axis_id_or_label")) or _as_text(
+        interest = _axis_reply_text(raw_keyword.get("interest"))
+        axis_label = _axis_reply_text(raw_keyword.get("axis_id_or_label")) or _axis_reply_text(
             raw_keyword.get("axis_label")
         )
         platform = _as_text(raw_keyword.get("platform"))
-        core_concept = _as_text(raw_keyword.get("core_concept"))
+        core_concept = _axis_reply_text(raw_keyword.get("core_concept"))
         if not interest or not axis_label or not platform or not core_concept:
             continue
         candidates.append(
@@ -708,8 +776,10 @@ def _materialize_candidates_from_payload(
                 axis_label=axis_label,
                 platform=platform,
                 core_concept=core_concept,
-                decoration=_as_text(raw_keyword.get("decoration")),
-                recency_sensitivity=_as_text(raw_keyword.get("recency_sensitivity")) or "low",
+                decoration=_axis_reply_text(raw_keyword.get("decoration")),
+                recency_sensitivity=_axis_reply_choice(
+                    raw_keyword, "recency_sensitivity", _RECENCY_VALUES, "low"
+                ),
                 origin="llm_axis_keyword",
             )
         )
@@ -801,37 +871,29 @@ def _parse_inspiration_axis_keyword_payload(
     selected_interests: Sequence[object] = (),
     platforms: Sequence[str] = (),
 ) -> tuple[list[AxisRow], list[MaterializeCandidate], dict[str, object]]:
+    keys = ("axes", "keywords", "expansions")
+    result = extract_llm_json_groups_with_stats(
+        content,
+        group_keys=keys,
+        item_predicate=lambda row: any(isinstance(row.get(key), list) for key in keys),
+    )
+    payload = result.payload or {}
     telemetry: dict[str, object] = {
-        "parse_salvaged": False,
-        "parse_dropped_count": 0,
+        "parse_salvaged": result.salvaged and any(payload.get(key) for key in keys),
+        "parse_dropped_count": result.dropped_count,
     }
-    if not content.strip():
-        return [], [], telemetry
-
-    payload = _loads_json_object(content)
-    raw_axes: Sequence[object] = []
-    raw_keywords: Sequence[object] = []
-    if payload is not None:
-        axes_value = payload.get("axes")
-        keywords_value = payload.get("keywords")
-        raw_axes = axes_value if isinstance(axes_value, list) else []
-        raw_keywords = keywords_value if isinstance(keywords_value, list) else []
-        expansions_value = payload.get("expansions")
-        if not raw_axes and not raw_keywords and isinstance(expansions_value, list):
-            axes, candidates = _legacy_axis_keyword_payload_from_expansions(
-                expansions_value,
-                selected_interests=selected_interests,
-                platforms=platforms,
-            )
-            return axes, candidates, telemetry
-    else:
-        axes_prefix, axes_dropped = _extract_object_array_prefix(content, "axes")
-        keywords_prefix, keywords_dropped = _extract_object_array_prefix(content, "keywords")
-        raw_axes = axes_prefix
-        raw_keywords = keywords_prefix
-        dropped_count = axes_dropped + keywords_dropped
-        telemetry["parse_salvaged"] = bool(raw_axes or raw_keywords)
-        telemetry["parse_dropped_count"] = dropped_count
+    axes_value = payload.get("axes")
+    keywords_value = payload.get("keywords")
+    raw_axes = axes_value if isinstance(axes_value, list) else []
+    raw_keywords = keywords_value if isinstance(keywords_value, list) else []
+    expansions = payload.get("expansions")
+    if not raw_axes and not raw_keywords and isinstance(expansions, list):
+        axes, candidates = _legacy_axis_keyword_payload_from_expansions(
+            expansions,
+            selected_interests=selected_interests,
+            platforms=platforms,
+        )
+        return axes, candidates, telemetry
 
     return (
         _axis_rows_from_payload(raw_axes),
@@ -1279,7 +1341,7 @@ class KeywordPlanner:
         for platform in due:
             current_pending = self._count_pending(platform, digest)
             need = max(0, self._target_high(platform) - current_pending)
-            # Never ask the model for more than we keep this cycle: the parse caps
+            # Never ask the model for more than we keep this cycle: insertion caps
             # each platform at gen_batch, so asking for the full (possibly dynamic,
             # up to high × _DYNAMIC_HIGH_CAP_MULT) gap only bloats the merged JSON
             # and pushes the trailing platforms toward truncation. Cap the ask.
@@ -1369,7 +1431,7 @@ class KeywordPlanner:
                         embedding_lookup=cached_embedding_lookup(self._embedding_service),
                     )
                     profile_blocks = self._profile_prompt_cache.render_json_layers(
-                        profile_prompt_layers(profile_summary)
+                        profile_prompt_layers(profile_summary), compact=True
                     )
                     messages = build_merged_keywords_prompt(
                         profile_summary=profile_summary,
@@ -1395,7 +1457,7 @@ class KeywordPlanner:
                         ) = parse_merged_keywords_with_presence_and_explore_domains(
                             content,
                             target_platforms,
-                            per_platform_cap=gen_batch,
+                            per_platform_cap=None,
                             max_explore_domains=int(cast("Any", explore_request["need_domains"])),
                             queries_per_domain=int(
                                 cast("Any", explore_request["queries_per_domain"])
@@ -1405,9 +1467,16 @@ class KeywordPlanner:
                         generated, present = parse_merged_keywords_with_presence(
                             content,
                             target_platforms,
-                            per_platform_cap=gen_batch,
+                            per_platform_cap=None,
                         )
-                    self._store_generation(cache_key, generated, present, explore_domains)
+                    # The generation cache and _insert both collapse each
+                    # family to its first member. Choose the preferred form
+                    # once, before either pass. The digest covers all dislikes.
+                    generated = {
+                        name: prioritize_automatic_search_terms(profile, terms)
+                        for name, terms in generated.items()
+                    }
+                    self._store_generation(cache_key, blocks, generated, present, explore_domains)
                 except Exception:
                     logger.exception(
                         "keyword planner merged generation failed; "
@@ -1425,6 +1494,7 @@ class KeywordPlanner:
         # at high (need == 0) was dropped from ``blocks`` above and must NOT
         # receive a fallback insert.
         inspiration_platforms: list[str] = []
+        fallback_names: list[str] | None = None
         for platform in needs:
             words = generated.get(platform, [])
             declined = False
@@ -1437,17 +1507,23 @@ class KeywordPlanner:
                     # is re-offered next cycle if still due.
                     declined = True
                 else:
-                    # Call failed entirely, or the model omitted this platform →
-                    # deterministic interest-name fallback (P1.3 mirror).
-                    cap = max(0, int(self._discovery.gen_batch))
-                    words = self._interest_fallback(profile, cap)
+                    # _insert checks each platform's recent families before
+                    # applying the cap. Only extend the compatible group,
+                    # retaining exactly the original allowance for conflicts.
+                    if fallback_names is None:
+                        preferred, deferred = query_interest_name_groups(
+                            profile, rank_by_weight=True
+                        )
+                        allowance = max(0, gen_batch - len(preferred))
+                        fallback_names = preferred + deferred[:allowance]
+                    words = fallback_names
 
             if declined:
                 ledger[platform] = 0
                 continue
 
             inspiration_platforms.append(platform)
-            inserted = self._insert(platform, words, digest)
+            inserted = self._insert(platform, words, digest, limit=min(needs[platform], gen_batch))
             if inserted <= 0:
                 # Sparse profile: generation + fallback produced nothing new
                 # for a due platform → recycle its oldest used keywords so the
@@ -1555,48 +1631,17 @@ class KeywordPlanner:
             and self._inspiration_provider is not None
         )
 
-    @staticmethod
-    def _match_text(value: object) -> str:
-        return re.sub(r"\s+", " ", str(value or "").strip().casefold())
-
     def _generation_cache_key(
         self,
         digest: str,
         blocks: list[dict[str, object]],
         explore_request: dict[str, object] | None = None,
     ) -> str:
-        cache_blocks: list[dict[str, object]] = []
-        for block in blocks:
-            cache_blocks.append(
-                {
-                    "platform": str(block.get("platform", "")),
-                    **{
-                        key: block[key]
-                        for key in ("source_name", "source_origin", "source_intent")
-                        if key in block
-                    },
-                    "need": int(cast("Any", block.get("need", 0)) or 0),
-                    # The prompt already receives this list. It must also shape
-                    # the cache key: omitting it made a stable profile replay the
-                    # same generated batch for ``plan_ttl_hours`` even after the
-                    # words had been searched and moved into recent history.
-                    "recent_keywords": [
-                        self._match_text(item)
-                        for item in _as_str_list(block.get("recent_keywords"))
-                    ],
-                    "avoid_topics": _as_str_list(block.get("avoid_topics")),
-                    "avoid_styles": _as_str_list(block.get("avoid_styles")),
-                    "avoid_franchises": _as_str_list(block.get("avoid_franchises")),
-                    "prefer_axes": _as_str_list(block.get("prefer_axes")),
-                    "cold_start": bool(block.get("cold_start")),
-                    "supply_hint": _as_str_list(block.get("supply_hint")),
-                }
-            )
         blob = json.dumps(
             {
                 "digest": digest,
                 "gen_batch": int(self._discovery.gen_batch),
-                "blocks": cache_blocks,
+                "blocks": keyword_platform_blocks(blocks),
                 "explore_domains": explore_request or None,
             },
             ensure_ascii=False,
@@ -1619,24 +1664,58 @@ class KeywordPlanner:
         if time.monotonic() >= expires_at:
             self._generation_cache.pop(cache_key, None)
             return None
-        return (
-            {platform: list(words) for platform, words in generated.items()},
-            set(present),
-            [dict(domain) for domain in explore_domains],
-        )
+        remaining: dict[str, list[str]] = {}
+        for platform, words in generated.items():
+            if not words:
+                remaining[platform] = []
+                continue
+            # The prompt history (part of the key) can omit older active
+            # work. Exhaustion is not a deliberate empty-array response.
+            available = self._new_keyword_families(words, self._inflight_keywords(platform))
+            if not available:
+                self._generation_cache.pop(cache_key, None)
+                return None
+            remaining[platform] = available
+        return remaining, set(present), copy.deepcopy(explore_domains)
 
     def _store_generation(
         self,
         cache_key: str,
+        blocks: list[dict[str, object]],
         generated: dict[str, list[str]],
         present: set[str],
-        explore_domains: list[dict[str, object]] | None = None,
+        explore_domains: list[dict[str, object]],
     ) -> None:
+        """Cache only complete replies with reusable work for this history."""
+        if not any(generated.values()) and not explore_domains:
+            return
+        selected: dict[str, list[str]] = {}
+        for block in blocks:
+            platform = str(block["platform"])
+            if platform not in present:
+                return
+            words = generated[platform]
+            # A nonempty list of repeats is not an intentional decline.
+            # Preserve the original result for this cycle's recycling logic,
+            # but let the next cycle try again. Insertion rechecks live history.
+            history = _as_str_list(block.get("recent_keywords"))
+            if words:
+                history.extend(self._inflight_keywords(platform))
+            fresh = self._new_keyword_families(words, history)
+            if words and not fresh:
+                return
+            # Keep spare distinct terms already paid for. Insertion always
+            # applies the current per-platform deficit and generation cap.
+            selected[platform] = fresh
+        now = time.monotonic()
+        expired = [key for key, entry in self._generation_cache.items() if entry[0] <= now]
+        for key in expired:
+            del self._generation_cache[key]
         self._generation_cache[cache_key] = (
-            time.monotonic() + self._generation_cache_ttl_seconds(),
-            {platform: list(words) for platform, words in generated.items()},
+            now + self._generation_cache_ttl_seconds(),
+            selected,
             set(present),
-            [dict(domain) for domain in (explore_domains or [])],
+            copy.deepcopy(explore_domains),
         )
 
     # ── per-cycle observability ledger (P1.9) ───────────────────────────
@@ -1841,19 +1920,16 @@ class KeywordPlanner:
 
     @staticmethod
     def _explore_domain_queries(explore_domains: list[dict[str, object]]) -> list[str]:
-        queries: list[str] = []
-        seen: set[str] = set()
+        buckets: list[list[str]] = []
+        reserved: list[str] = []
         for domain in explore_domains:
             raw_queries = domain.get("queries", [])
             if not isinstance(raw_queries, (list, tuple)):
                 continue
-            for raw in raw_queries:
-                query = str(raw).strip()
-                if not query or query in seen:
-                    continue
-                seen.add(query)
-                queries.append(query)
-        return queries
+            queries = distinct_search_terms(list(raw_queries), len(raw_queries), exclude=reserved)
+            reserved.extend(queries)
+            buckets.append(queries)
+        return interleave_buckets(buckets)
 
     def _mark_explore_planned(self) -> None:
         source = self._deficit_source
@@ -1996,6 +2072,17 @@ class KeywordPlanner:
             logger.exception("history_keywords failed for %s", platform)
             return []
 
+    def _inflight_keywords(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
+        """Supplement the bounded prompt history only for local selection."""
+        read = getattr(self._db, "inflight_keywords", None)
+        if not callable(read):
+            return []
+        try:
+            return list(read(platform, keyword_kind=keyword_kind))
+        except Exception:
+            logger.exception("inflight_keywords failed for %s", platform)
+            return []
+
     def _insert(
         self,
         platform: str,
@@ -2003,7 +2090,9 @@ class KeywordPlanner:
         digest: str,
         *,
         keyword_kind: str = "regular",
+        limit: int | None = None,
         metadata_by_keyword: dict[str, dict[str, object]] | None = None,
+        inserted_words: set[str] | None = None,
     ) -> int:
         if not words:
             return 0
@@ -2012,6 +2101,9 @@ class KeywordPlanner:
             words,
             keyword_kind=keyword_kind,
         )
+        if limit is not None:
+            # Old families must not consume the few slots that are still open.
+            filtered = filtered[:limit]
         if not filtered:
             return 0
         try:
@@ -2022,15 +2114,26 @@ class KeywordPlanner:
                     digest,
                     keyword_kind=keyword_kind,
                     metadata_by_keyword=metadata_by_keyword,
+                    **({"inserted_words": inserted_words} if inserted_words is not None else {}),
                 )
             )
         except TypeError:
             if keyword_kind != "regular":
                 return 0
-            return int(self._db.insert_pending_keywords(platform, filtered, digest))
+            count = int(self._db.insert_pending_keywords(platform, filtered, digest))
+            # A count-only adapter cannot identify the winners of a partial write.
+            if inserted_words is not None and count == len(filtered):
+                inserted_words.update(filtered)
+            return count
         except Exception:
             logger.exception("insert_pending_keywords failed for %s", platform)
             return 0
+
+    def _selection_history(self, platform: str, *, keyword_kind: str) -> list[str]:
+        """Read recent and active terms together for local allocation."""
+        history = self._history(platform, keyword_kind=keyword_kind)
+        history.extend(self._inflight_keywords(platform, keyword_kind=keyword_kind))
+        return history
 
     def _novel_keywords(
         self,
@@ -2041,19 +2144,8 @@ class KeywordPlanner:
     ) -> list[str]:
         """Remove exact and suffix-only variants of recently consumed queries."""
 
-        recent = {
-            self._keyword_family_key(item)
-            for item in self._history(platform, keyword_kind=keyword_kind)
-            if self._keyword_family_key(item)
-        }
-        filtered: list[str] = []
-        seen: set[str] = set()
-        for word in words:
-            key = self._keyword_family_key(word)
-            if not key or key in recent or key in seen:
-                continue
-            seen.add(key)
-            filtered.append(str(word))
+        history = self._selection_history(platform, keyword_kind=keyword_kind)
+        filtered = self._new_keyword_families(words, history)
         if len(filtered) != len(words):
             logger.info(
                 "keyword planner novelty filter: platform=%s kind=%s input=%d kept=%d",
@@ -2062,6 +2154,18 @@ class KeywordPlanner:
                 len(words),
                 len(filtered),
             )
+        return filtered
+
+    @staticmethod
+    def _new_keyword_families(words: Sequence[str], history: Sequence[str]) -> list[str]:
+        """Keep the first distinct wording outside the platform's cooldown."""
+        seen = {keyword_family_key(item) for item in history}
+        filtered: list[str] = []
+        for word in words:
+            key = keyword_family_key(word)
+            if key and key not in seen:
+                seen.add(key)
+                filtered.append(word)
         return filtered
 
     def _recycle(self, platform: str, n: int, digest: str) -> int:
@@ -2082,68 +2186,6 @@ class KeywordPlanner:
         except Exception:
             logger.exception("recycle_oldest_used failed for %s", platform)
             return 0
-
-    @staticmethod
-    def _keyword_novelty_key(value: object) -> str:
-        """Normalize formatting-only query differences for exact cooldown.
-
-        This is deliberately conservative: it collapses case, spaces and
-        punctuation but does not attempt semantic similarity, which could hide
-        genuinely different long-tail searches under the same broad interest.
-        """
-        return re.sub(r"[\W_]+", "", str(value or "").strip().casefold())
-
-    @classmethod
-    def _keyword_family_key(cls, value: object) -> str:
-        """Collapse a query plus generic trailing style markers to one family.
-
-        The rule stays intentionally narrow: only suffixes that add no new
-        search subject are stripped. Different entities or mechanisms remain
-        distinct, while ``同一事件 争议`` and ``同一事件 争议 复盘`` share a
-        cooldown family.
-        """
-
-        key = cls._keyword_novelty_key(value)
-        if not key:
-            return ""
-        suffixes = (
-            "深度解析",
-            "技术解析",
-            "原理解析",
-            "复盘分析",
-            "实测评测",
-            "入门教程",
-            "完整教程",
-            "详细教程",
-            "教程",
-            "复盘",
-            "解析",
-            "分析",
-            "盘点",
-            "解说",
-            "科普",
-            "测评",
-            "评测",
-            "实测",
-            "推荐",
-            "攻略",
-            "教学",
-            "explained",
-            "tutorial",
-            "analysis",
-            "review",
-            "guide",
-            "tips",
-        )
-        changed = True
-        while changed:
-            changed = False
-            for suffix in suffixes:
-                if key.endswith(suffix) and len(key) > len(suffix):
-                    key = key[: -len(suffix)]
-                    changed = True
-                    break
-        return key
 
     def _avoid_hints(self, profile: SoulProfile | None = None) -> dict[str, dict[str, object]]:
         """Per-platform topic avoid + global style/franchise avoid (P3.1).
@@ -2353,25 +2395,3 @@ class KeywordPlanner:
             logger.info("keyword planner skipped: soul profile unavailable: %s", exc)
             return None
         return cast("SoulProfile | None", profile)
-
-    @staticmethod
-    def _interest_fallback(profile: SoulProfile, count: int) -> list[str]:
-        """Deterministic weight-ranked interest names (mirrors P1.3 XHS/X)."""
-        if count <= 0:
-            return []
-        ranked = sorted(
-            profile.preferences.interests,
-            key=lambda tag: float(tag.weight or 0.0),
-            reverse=True,
-        )
-        seen: set[str] = set()
-        out: list[str] = []
-        for tag in ranked:
-            name = str(tag.name).strip()
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            out.append(name)
-            if len(out) >= count:
-                break
-        return out

@@ -27,6 +27,7 @@ YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBili
 | Takeout 导入 | ✅ | `import-youtube` 支持 Google Takeout `.zip` 或目录，JSON / HTML watch history、subscriptions CSV、liked videos CSV |
 | 统一事件转换 | ✅ | `yt_history -> view`、`yt_subscriptions -> follow`、`yt_likes -> like`，全部携带 `metadata.source_platform="youtube"` |
 | `yt_search` discovery | ✅ | LLM 从真实画像生成 YouTube 搜索关键词，`scrapetube` 拉搜索结果（失败或 0 条时 fallback 到 `yt-dlp` 的 `ytsearchN:` 匿名搜索），再进入 LLM 相关性打分 |
+| 自动搜索顺序 | ✅ | 优先选择未命中避雷的生成词或备用兴趣，保留用户输入顺序和总预算。 |
 | `yt_trending` discovery | ✅ | 优先通过 YouTube InnerTube browse API 拉 trending feed；当前 `FEtrending` 返回 400 时会降级抓取 YouTube 公开 topic 页（gaming / sports / news / podcasts / live）的 `ytInitialData` 视频，再进入 LLM 过滤。刻意不加 `yt-dlp` 层：`/feed/trending` 已被 YouTube 下线（2026-07 实测重定向首页），yt-dlp flat 解析对 shelf 型 topic 页拿不到条目 |
 | `yt_channel` discovery | ✅ | 从 DB 读取 `event_type=follow` 且 `metadata.source_platform="youtube"` 的订阅频道，优先 `scrapetube`（失败或 0 条时 fallback），频道 handle URL 走 `yt-dlp` fallback 拉最新视频 |
 | 后台 discovery producer | ✅ | `YoutubeDiscoveryProducer` 独立调度 `yt_search` / `yt_trending` / `yt_channel`，按 `min_interval_minutes` 与每日执行 ledger 控制频率和预算；注入 `DiscoveryCandidatePipeline` 后只入待评估池并触发统一 batch 评估 / 入池 |
@@ -34,6 +35,8 @@ YouTube 模块负责把用户在 YouTube 上的长期兴趣信号接入 OpenBili
 | 原生保存与持久状态确认 | ✅ | favorite 精确使用 `OpenBiliClaw`，watch-later 只使用 renderer id 为 `WL` 的平台列表。legacy checkbox renderer 与新版 `toggleable-list-item-view-model` 都受支持；新版真实状态和点击点读取内层 `button[role=menuitem][aria-pressed]`，不会误点仅作 presentation 的外层组件。mutation 后页面未及时显示 selected 时，runner 会在终止旧 document sender 后重载同一视频；只有不同 `document_instance_id` 的新页面通过 READY，才执行 `verification_only` exact-row 检查。复核不创建 playlist、不点击 row，正面 membership 证据返回 `already_synced`，其它结果保留 `native_confirmation_not_observed`。任务 tab 从首次导航起禁止普通行为采集。 |
 
 ## 公开 API
+
+`YoutubeSearchStrategy.discover()` 自动选词时，依据完整生效画像调整优先级再应用查询上限。显式传入的查询列表保持原样。
 
 `get_public_captions(video_id)` 使用既有 yt-dlp 及海外网络策略。只从校验过的视频 ID 构造公开 watch 请求，最多尝试三条原语言 JSON3 字幕，每条上限 2 MiB。忽略空轨、自动翻译和非字幕链接。无可用轨时返回 None。返回的 `Document.track` 包含字幕和时间信息，未提供的结束时间保持为空。只取字幕数据，不传账户 Cookie、下载媒体或公开签名地址。
 

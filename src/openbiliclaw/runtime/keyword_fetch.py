@@ -8,9 +8,11 @@ the P1.5 injection param, fetches, and walks each claimed word through its
 lifecycle terminal — ``used`` / ``failed`` / (async) ``executing`` — depending
 on the site's *execution shape* (design spec §5.1 / §11):
 
-* **Inline-admit** (B站 search, 抖音 plugin): fetch → evaluate → admit happen
-  synchronously in the call. A successful return marks every claimed word
-  ``used``; a fetch exception / empty result marks them ``failed``.
+* **Bilibili search** tracks each dispatched word across pages. A valid hit
+  consumes that word even if admission is deferred or duplicates get filtered.
+  Interrupted and undispatched words can be claimed again without a penalty.
+* **Inline-admit** (抖音 plugin): fetch → evaluate → admit happen synchronously
+  in the call. A fetch exception / empty result marks the word ``failed``.
 * **Fetch-only → deferred pipeline admit** (X, YouTube): the producer fetches
   raw candidates and hands them to ``discovery_candidates`` / the candidate
   pipeline; admission is downstream. The word is *consumed* on that handoff →
@@ -93,6 +95,63 @@ class ClaimedKeyword:
 
     id: int
     keyword: str
+
+
+class BilibiliSearchBatch(dict[str, int]):
+    """Carry per-term outcomes with the query-to-ID map for a single refresh.
+
+    Older discovery adapters only read the dictionary. They retain batch-level
+    settlement unless discovery opts in by calling use_page_outcomes().
+    """
+
+    def __init__(self, claimed: list[ClaimedKeyword]) -> None:
+        super().__init__((word.keyword, int(word.id)) for word in claimed)
+        self._claimed = tuple(claimed)
+        self._observed = False
+        self._used: set[int] = set()
+        self._failed: set[int] = set()
+        self._deferred: set[int] = set()
+        self._page_owner: object | None = None
+        self._pages: dict[object, list[dict[str, object]]] = {}
+
+    def pages_for(self, client: object) -> dict[object, list[dict[str, object]]]:
+        """Scope successful raw search pages to this claim and its original client."""
+        if self._page_owner is not client:
+            self._pages = {}
+            self._page_owner = client
+        return self._pages
+
+    def use_page_outcomes(self) -> None:
+        """Leave untouched terms pending even if another strategy produces candidates."""
+        self._observed = True
+
+    def record(self, query: str, *, found: bool, interrupted: bool = False) -> None:
+        """Merge page outcomes. A successful page takes precedence over any failures."""
+        keyword_id = self.get(query)
+        if keyword_id is None:
+            return
+        if found:
+            self._used.add(keyword_id)
+        elif interrupted:
+            self._deferred.add(keyword_id)
+        else:
+            self._failed.add(keyword_id)
+
+    def settle(self, coordinator: KeywordFetchCoordinator, *, batch_result: bool | None) -> None:
+        """Use a legacy producer's result only when it actually ran and supplied no details."""
+        self._pages.clear()
+        self._page_owner = None
+        if not self._observed and batch_result is not None:
+            mark = coordinator.mark_used if batch_result else coordinator.mark_failed
+            mark(list(self._claimed))
+            return
+        for word in self._claimed:
+            if word.id in self._used:
+                coordinator.mark_used([word])
+            elif word.id in self._failed and word.id not in self._deferred:
+                coordinator.mark_failed([word])
+            else:
+                coordinator.rollback(word)
 
 
 class KeywordFetchCoordinator:

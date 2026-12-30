@@ -349,13 +349,8 @@ def test_generation_remains_monotonic_after_release(tmp_path: Path) -> None:
     assert second.generation == first.generation + 1
 
 
-def test_no_anchor_dialogue_insight_prompt_bytes_match_pre_task_baseline() -> None:
-    """Byte baseline for the no-anchor dialogue-insight prompt.
-
-    Re-captured once, deliberately: system rule 9 now forbids turning
-    "operating this product" into a taste candidate. The baseline still
-    guards that the no-anchor path carries no anchor contract.
-    """
+def test_no_anchor_dialogue_insight_prompt_bytes_match_compact_baseline() -> None:
+    """Pin the no-anchor contract without seeding a fictional user preference."""
     from openbiliclaw.llm.prompts import build_dialogue_insight_prompt
 
     messages = build_dialogue_insight_prompt(
@@ -366,8 +361,15 @@ def test_no_anchor_dialogue_insight_prompt_bytes_match_pre_task_baseline() -> No
     )
     raw = json.dumps(messages, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
+    system = messages[0]["content"]
+    assert "用工具不等于兴趣" in system and "user_message" in system
+    assert "桌游" not in system and "国际局势" not in system
+    assert "<anchor_contract>" not in raw and "<current_anchor>" not in raw
+    assert all(
+        key in system for key in ("speculations[].domain", "insights[].hash", "confusions[].id")
+    )
     assert hashlib.sha256(raw.encode()).hexdigest() == (
-        "816cbe40eb03ac35c90d9d72bd16635e04436c9c9f5f3dd07933d7e31a9f1f50"
+        "085c4e4393d7665bbe80d0f0901ebf90ab20be56266464d6322db85f55926f47"
     )
 
 
@@ -395,7 +397,12 @@ def test_anchored_prompt_adds_contract_only_to_user_message() -> None:
 
     assert anchored[0] == base[0]
     assert "<current_anchor>" in anchored[1]["content"]
-    assert '"relation": "support"' in anchored[1]["content"]
+    contract = anchored[1]["content"].split("<anchor_contract>")[1].split("</anchor_contract>")[0]
+    assert '{"relation":"ambiguous","interpretation":"","derived":[]}' in contract
+    for relation in ("support", "contradict", "revise", "answer", "ambiguous", "unrelated"):
+        assert relation in contract
+    for interpretation in ("real_interest", "proxy_behavior", "dismissed"):
+        assert interpretation in contract
     assert "归锚内容禁止重复写进 candidates" in anchored[1]["content"]
 
 

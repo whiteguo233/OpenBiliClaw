@@ -9,9 +9,13 @@ pattern-match clickbait look-alikes against.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.soul.negative_exemplars import recent_negative_exemplars
+from openbiliclaw.storage.database import Database
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class _StubEventStore:
@@ -58,6 +62,28 @@ def _row(
 def test_empty_store_returns_empty_list() -> None:
     out = recent_negative_exemplars(_StubEventStore([]))
     assert out == []
+
+
+def test_mixed_sqlite_and_offset_clocks_preserve_negative_examples() -> None:
+    store = _StubEventStore(
+        [
+            {"title": "三天前的广告", "created_at": "2026-05-13T20:00:00+08:00"},
+            {"title": "昨天的带货", "created_at": "2026-05-15 12:00:00"},
+            {"title": "刚划走的课程", "created_at": "2026-05-16T11:15:00Z"},
+            {"title": "前天的预告", "created_at": datetime(2026, 5, 14, 12)},
+        ]
+    )
+    for now in (
+        datetime(2026, 5, 16, 12),
+        datetime.fromisoformat("2026-05-16T05:00:00-07:00"),
+    ):
+        records = recent_negative_exemplars(store, now=now)
+        assert [(row["title"], row["age_days"]) for row in records] == [
+            ("刚划走的课程", 0),
+            ("昨天的带货", 1),
+            ("前天的预告", 2),
+            ("三天前的广告", 3),
+        ]
 
 
 def test_returns_records_with_expected_shape() -> None:
@@ -149,3 +175,30 @@ def test_helper_requests_negative_modes_from_event_store() -> None:
     recent_negative_exemplars(store)
     assert store.calls, "helper should call query_events"
     assert store.calls[0]["satisfaction_modes"] == frozenset({"negative"})
+
+
+def test_corrected_dislike_stops_guiding_discovery_only_on_its_platform(tmp_path: Path) -> None:
+    db = Database(tmp_path / "feedback.db")
+    db.initialize()
+    try:
+
+        def feedback(platform: str, action: str, title: str) -> None:
+            db.insert_event(
+                "feedback",
+                source_platform=platform,
+                content_id="42",
+                title=title,
+                metadata={"feedback_type": action},
+            )
+
+        feedback("douyin", "dislike", "篮球收费课")
+        feedback("twitter", "dislike", "绘画广告")
+        feedback("douyin", "like", "篮球收费课")
+
+        assert [r["title"] for r in recent_negative_exemplars(db)] == ["绘画广告"]
+        assert len(db.query_events(satisfaction_modes=frozenset({"negative"}))) == 2
+
+        feedback("douyin", "dislike", "篮球收费课")
+        assert [r["title"] for r in recent_negative_exemplars(db)] == ["篮球收费课", "绘画广告"]
+    finally:
+        db.close()

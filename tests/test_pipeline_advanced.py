@@ -1355,6 +1355,72 @@ async def test_update_role_with_empty_evidence_returns_unchanged(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_role_delta_does_not_use_empty_or_malformed_evidence(tmp_path: Path) -> None:
+    from openbiliclaw.soul.layer_updaters import _update_role
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    service = _RichFakeService()
+    profile = OnionProfile()
+    outcome = await _update_role(
+        signals=[
+            {"payload": {"title": None, "content": []}},
+            {"payload": {"title": "  ", "content": {"text": "bad"}}},
+        ],
+        profile=profile,
+        memory=memory,
+        profile_builder=ProfileBuilder(registry=service),
+    )
+    assert not outcome.changed and not service.calls
+
+
+@pytest.mark.asyncio
+async def test_role_delta_needs_a_complete_proposal_and_a_boolean_flag(tmp_path: Path) -> None:
+    from openbiliclaw.soul.layer_updaters import _update_role
+
+    class Reply:
+        text = ""
+
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            self.user_input = kwargs["user_input"]
+            return LLMResponse(content=self.text, provider="fake")
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    profile = OnionProfile()
+    profile.role.life_stage = "学生"
+    profile.role.current_phase = "学期中"
+    reply = Reply()
+
+    async def submit(text: str) -> bool:
+        reply.text = text
+        result = await _update_role(
+            signals=[{"payload": {"title": None, "content": "正在  准备毕业展"}}],
+            profile=profile,
+            memory=memory,
+            profile_builder=ProfileBuilder(registry=reply),
+        )
+        return result.changed
+
+    for text in [
+        '{"changed":true,"current_phase":"半条回复","reason":"',
+        '{"changed":false,"changed":true,"current_phase":"重复标记"}',
+    ]:
+        with pytest.raises(ValueError):
+            await submit(text)
+    for flag in ("false", "true", 1, ["yes"], False, None):
+        assert not await submit(json.dumps({"changed": flag, "life_stage": "无效"}))
+    for value in (None, False, 0, ["错误"], {"text": "错误"}):
+        assert not await submit(json.dumps({"changed": True, "current_phase": value}))
+    assert (profile.role.life_stage, profile.role.current_phase) == ("学生", "学期中")
+    assert await submit('{"changed":true,"life_stage":"毕业生","current_phase":"毕业展筹备"}')
+    assert (profile.role.life_stage, profile.role.current_phase) == ("学生", "毕业展筹备")
+    assert "正在  准备毕业展" in reply.user_input and "None" not in reply.user_input
+    assert await submit('{"changed":true,"life_stage":"毕业生"}')
+    assert (profile.role.life_stage, profile.role.current_phase) == ("毕业生", "毕业展筹备")
+
+
+@pytest.mark.asyncio
 async def test_update_role_handles_llm_exception(tmp_path: Path) -> None:
     """_update_role should propagate LLM exceptions so pipeline restores signals."""
     from openbiliclaw.soul.layer_updaters import _update_role
@@ -2444,7 +2510,7 @@ _INSIGHT_RESP = json.dumps(
 
 
 class _CognitionFakeService:
-    """Fake LLM that discriminates awareness vs insight prompts."""
+    """Dispatch by the structured task, since insight also reads awareness notes."""
 
     def __init__(self) -> None:
         self.awareness_calls = 0
@@ -2460,19 +2526,14 @@ class _CognitionFakeService:
         max_tokens: int = 4096,
         caller: str = "",
     ) -> LLMResponse:
-        # Match on distinct keywords present only in each prompt type
-        if "awareness" in system_instruction.lower() or "观察" in system_instruction:
+        if caller in {"soul.awareness", "soul.awareness_confusions"}:
             self.awareness_calls += 1
             return LLMResponse(content=_AWARENESS_RESP, provider="fake")
-        if (
-            "insight" in system_instruction.lower()
-            or "洞察" in system_instruction
-            or "假设" in system_instruction
-        ):
+        if caller == "soul.insight":
+            assert "hypothesis" in system_instruction and "<awareness_notes>" in user_input
             self.insight_calls += 1
             return LLMResponse(content=_INSIGHT_RESP, provider="fake")
-        # Fallback
-        return LLMResponse(content=_INSIGHT_RESP, provider="fake")
+        raise AssertionError(f"Unexpected cognition task: {caller}")
 
 
 def _seed_cognition_events(
@@ -2661,10 +2722,12 @@ async def test_cognition_cycle_awareness_failure_does_not_block_insight(
             *,
             system_instruction: str,
             user_input: str,
+            caller: str,
             **_: Any,
         ) -> LLMResponse:
-            if "观察" in system_instruction or "awareness" in system_instruction.lower():
+            if caller in {"soul.awareness", "soul.awareness_confusions"}:
                 raise RuntimeError("awareness LLM broken")
+            assert caller == "soul.insight"
             return LLMResponse(content=_INSIGHT_RESP, provider="fake")
 
     svc = _BrokenAwarenessSvc()
@@ -2943,10 +3006,12 @@ async def test_cognition_cycle_insight_failure_is_recorded(
             *,
             system_instruction: str,
             user_input: str,
+            caller: str,
             **_: Any,
         ) -> LLMResponse:
-            if "观察" in system_instruction or "awareness" in system_instruction.lower():
+            if caller in {"soul.awareness", "soul.awareness_confusions"}:
                 return LLMResponse(content=_AWARENESS_RESP, provider="fake")
+            assert caller == "soul.insight"
             raise RuntimeError("insight LLM broken")
 
     svc = _BrokenInsightSvc()
@@ -3023,10 +3088,12 @@ async def test_cognition_cycle_empty_insight_response_returns_zero(
             *,
             system_instruction: str,
             user_input: str,
+            caller: str,
             **_: Any,
         ) -> LLMResponse:
-            if "观察" in system_instruction or "awareness" in system_instruction.lower():
+            if caller in {"soul.awareness", "soul.awareness_confusions"}:
                 return LLMResponse(content=_AWARENESS_RESP, provider="fake")
+            assert caller == "soul.insight"
             return LLMResponse(content="[]", provider="fake")
 
     svc = _EmptyInsightSvc()

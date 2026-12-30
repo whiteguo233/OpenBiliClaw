@@ -7,6 +7,20 @@ B 站浏览器 fallback 仍进入原有候选管道，细化为 `领取/claim to
 ## 系统概览
 
 ```text
+Local evidence → skip UI telemetry and profile verdicts
+               ├ satisfaction filter → timed preference batches or retain prior state if empty
+               ├ sample history + bounded observations and hypotheses → portrait
+               │  └ title-only grounding → omit negative and withdrawn evidence → verify visible source indices
+               └ user statements and explicit confirmations → personal evidence
+Portrait and compact awareness → check local interest times across rows → keep fractions on ties
+Profile / awareness / insight → validate text, evidence & finite scores → store usable rows
+Profile ledger → count consecutive identical summaries → posture decision
+Role / posture decisions → one complete object with unique keys → check typed fields
+                             → repair format only when the route is available
+Effective profile + surviving edits → archive and dislike checks → top five interests and dislikes → core memory
+Chat learning → recent core memory + permitted targets → validated settlement
+               └ bound topic / detached / probe → no inventory settlement
+
 SDK release lock → private v3 build → five signed archives → Core verification + Cargo audit → desktop / Docker
 Existing install-only catalog → signed runtime installation only → retired on catalog replacement
 
@@ -16,7 +30,23 @@ admitted copy-ready content → unread / current dislikes / temporal / history f
 view / dismiss / dislike → committed state → delight.refreshed → UI refill + bounded supply wake
 
 trusted local UI → private API; remote UI → password setup → authenticated HTTP / WS
-source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → LLM sparse v7 / Jev evaluation
+source metadata (including XHS note body / tag names) → candidate storage → semantic allowlist → sparse LLM / Jev evaluation
+negative events → exclude later likes on the same platform and item → age in UTC → examples for discovery and pool classification
+latest explicit preferences → platform and author from the same item → curator ranking
+classic CLI / API → source date preferences + PoolCurator → selection → recommendation copy
+active profile names + recent signals → two new leaders → limited category penalty relief
+batch copy → short IDs stable across retries → reject echoed settings → match IDs and quotes → save to original cards or use existing copy
+pool copy retries → check against duplicate and accepted reasons from the same original batch
+profile → apply archive setting before flattening → top 256 → exclude disliked names → prefilter / scoring / copy
+Bilibili search + exploration → check interests and aliases against dislikes → boost matching items and flag connections
+explore → match names → check repeated embedding coordinates in cache → apply search budget
+scoring and copy → check positive labels against all dislikes → fill shared interests → match remaining names
+eligible tags → interest_matching → discovery hints / live copy / platform query checks
+title alone in several fields → reuse prior vector or embed one title → prefilter / recall / MMR / live copy
+live copy → one vector request per distinct text in the batch → shared or per-card interests
+optional ranking bonuses → Bilibili video comments and frames → validate each frame → reuse compatible visual comparisons and interest vectors
+text / document / image vectors → check finite float32 range and direction → cache and match interests, skip invalid rows
+background delight → eligible cover and score below ceiling → resolve interest vectors once
 
 LAN / system Tailscale interfaces + ready embedded helper + effective listener
   → GET /api/qr-info → shared mobile-connection.js → Web / extension QR
@@ -111,6 +141,10 @@ background ─ background admission (default 3) ──────┘
              │  ├─ supply includes explore queries / source extraction while low
              │  └─ while queued: guarantee 2, may borrow all 3
              │     expression owner: 8 immediate / 3s fixed tail / 60 drain / 30×2 provider
+             │       → on provider backoff, finish reserved work and report saved rows
+             │       → full text + distinct teaser + platform → topic + copy → ID and text checks
+             │       → live copy → validated rows or existing pairs → TTL check → history
+             │       → per-row validation + ID checks → breadth-first retries of missing rows
              └─ maintenance: at most 1 while refill waits;
                 parked when canonical available = 0
 
@@ -164,7 +198,7 @@ interest updates: HTTP/source event → durable commit + wake (no pipeline/LLM w
                   │                                               → owner tick_if_buffered → INTEREST
                   │                                                → feedback threshold met → idle background slot after queued refill
                   │  periodic profile maintenance only → tick
-                  └─ dialogue → typed settlement worker → learning
+                  └─ dialogue → typed settlement worker → log event → skip social-only extraction unless anchored → verify sources and count each claim once
                   legacy feedback batch retired; unified_interest_line=false is rollback only
 
 dislike output boundary:
@@ -261,9 +295,11 @@ dialogue entries → app-stable execution lease(max active 1; reload pause/drain
                    → visible completion CAS; transient/cancel → pending + bounded in-place retry
                    explicit invalid → failed CAS
   direct chat/probes → same lease through response + ctx-dependent side effects
+  desktop main chat → share pending skills check → restore session + skill or use legacy stream
   chat agent loop (「聊一聊」) → POST /api/chat/agent/stream → API-owned durable producer
                  → session metadata.persona → turn-frozen agent_persona (expression only)
                  → same dialogue lease + terminal-state recheck → session-local context + bounded saved notes + skill tools + persona + AgentLoop
+                   → dispatch limit per turn → whole source links and decoded character offsets for paged text
                    → SourceScope (before link ingestion and tool execution)
                      → ResearchTurn → local collections / live platform connections / public web
                        → ResearchChannels → batches of ≤3 independent searches, one extension job per batch
@@ -310,7 +346,8 @@ config hot-reload → accepting drain old settlement worker → atomic pause →
 
 reshuffle HTTP → temporal review-hold / expiry retirement → PoolServeSnapshot → serve DB worker / isolated read connection
                → latest effective-dislike final check → HTTP serialization
-               → greedy / MMR selector → optional cross-platform swaps and spacing
+               → greedy / incremental MMR → feedback check → style tie-break → optional cross-platform swaps and spacing
+                 (prepared vectors and pair cache shared for this batch only)
                → final temporal recheck + short recommendation+shown transaction
   optional source_platform (PC Web tabs only, additive):
     canonical platform → platform-scoped candidate rows, no cross-platform floor
@@ -327,12 +364,19 @@ V2EX / GitHub / Bangumi / Weibo → per-branch pending_eval before slower siblin
 
 manual `discover --source douyin` → same Douyin producer as daemon
                                  → unified keyword lifecycle → plugin search/hot/feed
+                                    profile + platform history → query targets → check declines → unique terms
+                                    selected interests → balanced evidence → scoped axes
                                  → discovery_candidates(pending_eval)
 source-scoped cache backfill → strategy source_platform set → SQL filter before balance/LIMIT
                              → only that platform can supplement an underfilled run
 
+source topic_key → discovery_candidates → evaluated topic_group + original key → content_cache → feedback
+direct discovery + backfill → exact label first → grouped items keep source topic_key → content_cache
+legacy Bilibili search without key → verify queue + keyword at read time → pool / feed / signals
+interrupted evaluation → cancel_claim → matching evaluating rows → pending_eval (keep retries)
+
 candidate evaluation → effective profile view + exact tail-recall pool + negative exemplars
-                     → prompt-visible content/context digest + embedding namespace
+                     → prompt-visible digest + raw recall fields when enabled + embedding namespace
                      → normal eval LRU lookup ─hit─→ relevance + atomic temporal evidence → caller-group diversity caps
                      └─miss─→ complete recall → LLM batch → time-neutral relevance + temporal v2 evidence group
                                → discovery_candidates → eligible/review_due/expired → content_cache/hold/stale
@@ -456,25 +500,69 @@ tag-owned 节点；`GET /api/config` 只投影 staged 布尔值和安全运行�
 - 六平台 production adapter、runtime broker 与 extension executor 已 6/6 接线；三个图形界面只解释后端 `sync_status/sync_task_id/resolved_target/error_code`：`unsupported_content_type` local-only，`unsupported_adapter_missing` 可滚动升级重试，`pending + 非空 sync_task_id` / `syncing` 禁止重复提交。真实登录态平台写入仍必须逐平台显式授权，fixture 不能替代授权 E2E
 
 ### User Soul Engine (`soul/`)
+- 画像重建只压缩发给模型的副本。近期觉察和洞察与完整历史分开，确认过的自述独立保留。原始事件和追溯关系仍可在本地读取。
+- 画像历史先分开界面操作与画像裁决。常规画像用反馈动作补全通用描述，标注撤销及误判降权。只接收标题的路径提前排除无法表达方向的事件。
+- 免费画像的标题来源 → 按平台与内容编号核对显式表态 → 优先使用真实互动时间，无法确认改赞时避开已点踩标题 → 代表性抽样及本次来源编号校验。
+- 免费画像检查标题、用户原话和明确确认。三者全空时在本地投影证据不足的结果。模型与本地路径共用快照装配，保留已有认知来源。
+- 只有标题时，免费模型返回的信息偏好 → 分组保留完整引用 → 校验闭集与来源 → 本地生成待确认文本及各层字段。有原话或确认时继续核验完整画像。
+- 抖音首页和精选页的空搜索按钮点击只保留在账本，偏好与画像读取实际搜索、定向点击和用户反馈。
+- 历史抽样上限 100 条。时间不足以分时段时，补入明确操作优先占用同一内容的重复浏览位，保留已抽到的用户原话与充分阅读。
+- 分时段选取时，按行号保留各次互动。时段配额边界只在同一权重内延后已覆盖的普通浏览，候选不足则回填。
+- 偏好和觉察投影按原始导入成员归并创作者关注，保留同一平台、同类动作中独立发生的新关注及已有汇总。动作时间仍来自来源。
+- 画像与觉察通过统一的模型失败分类决定是否立即修复，额度和路由错误交给已有调度。无效的响应对象不能成为文本特质，觉察只提交成功批次的水位。
+- 觉察提前触发、首批历史和增量分批共用画像的有效行为筛选。窗口限 900 条原始事件，按编号处理，末批成功后才越过尾部的界面记录。全为空操作时跳过觉察请求。
+- `AwarenessAnalyzer` 区分新行为与只读回看 → `render_awareness_lookback` 移除回看编号 → 在带疑惑觉察的紧凑视图中过滤重复网址与内部字段。只有新行为编号可供引用。
+- 免费模型返回觉察输入超限 → 核对签名中的输出上限和拒绝原因 → 先去掉只读回看，必要时对半拆分 → 各批单独校验证据和提交游标。
+- 偏好、觉察和洞察从包装对象取回同一份回答。写入前核对文字与数值，保留有效的同批记录。服务商的事件引用仍在筛选觉察前检查，模型不能把原始事件列表写进使用情境。
+- 用户否定的洞察留在纠错历史中，先从正向上下文排除再取近期窗口。发现评估按更新后的可见摘要决定是否复用评分，推荐文案和兴趣推测也遵守该边界。
 - 行为数据分析和画像构建；免费初始化以来源校验的信息偏好形成待确认的内容侧画像，并把已有觉察/洞察写入画像快照后再提交，避免摘要接口读取到空快照。MBTI/现实身份保留未知语义。
 - 五层灵魂模型（事件→偏好→觉察→洞察→灵魂）
-- Phase 2 cognition prompt 边界由 `CognitionEventViewV1` + `CognitionProfileViewV1` 提供 provider-independent 的确定性投影，并按 stable soul / preference → volatile cognition → current batch 排序。生产配置逐 task 选择视图：只有真实 SenseTime gate 通过的 `soul.awareness_confusions` 默认 compact-v1；Preference、Insight 与 plain `soul.awareness` 均保持 legacy，不能由一个聚合开关整体切换。
+- Phase 2 cognition prompt 边界由 `CognitionEventViewV1` + `CognitionProfileViewV1` 提供 provider-independent 的确定性投影，并按 stable soul / preference → volatile cognition → current batch 排序。带疑惑的觉察使用紧凑的稳定段，动态数组中每行一条完整记录。生产配置逐 task 选择视图：只有真实 SenseTime gate 通过的 `soul.awareness_confusions` 默认 compact-v1；Preference、Insight 与 plain `soul.awareness` 均保持 legacy，不能由一个聚合开关整体切换。
 - Phase 3 继续保持 legacy/compact 选择不变，只收紧 analyzer 送入 builder 的请求集合：Preference 自动预算路径从每个剩余 offset 按独立 chunk 的真实 prompt shape 二分找最大前缀，偏斜的大事件仍交给既有单条 compact recovery。Insight 的 Phase 3 固定 `latest-20 ∪ latest-20 judged/validated` 视图现保留为异常回退/历史 control；生产视图最多 40 条，按 latest-8、judged-8、当前 awareness/profile 相关性 16、重要性/多样性 8 四路选择并加权补位。同状态近重复只竞争 prompt 槽，不同确认状态分别保留，随后仍与完整 durable hypothesis ledger 合并并保存。因此 token 优化边界位于 `CognitionCycle/PreferenceAnalyzer → prompts.py` 之间，不改变 MemoryManager 的持久层、system/output contract、max-token ceiling 或 provider 路由。
 - 认知画像流水线（`soul/ledger.py` + `soul/dialogue_anchor.py` + `soul/confusion.py` + `soul/posture_gate.py`）：兴趣层的事件驱动写入已经收敛为一条 `ProfileUpdatePipeline → INTEREST` 路径，行为、对话与 feedback 都是管线信号，其中 feedback 带优先级阈值；旧反馈批默认退役，仅 `unified_interest_line=false` 回退时恢复。其上叠加统一审计与一致性纪律。**单锚**由 queue admission 冻结成带 kind/ref/generation 的 persisted/reserved/failed/absent snapshot；worker 只做 exact validation，绝不把受理时的 generation 0 升级成执行时出现的未来锚。**对象结算**在 `SoulEngine` 中拆成公开 `submit_*` 与 worker-only `_apply_*`；11 个 declared kind 的生产入口已全部接入一个 in-memory queue/actual worker，锚 relation 和普通 chat settles 在当前 learn worker task 内直接 apply，不递归排队或 inline dispatch。guard 校验 actual worker Task + lifecycle nonce，不存在 child 临时授权；request task、active child 与跨 job detached child 均不能进入 protected façade 或冒充队外 producer。`card_settlements` 只保存 immutable winner、result、stable event identity 与 `applied`，数据库级文件锁、5 分钟 lease、claim token、三段 CAS、discussion attempt token 与恢复 scanner 已删除。apply 顺序固定为 event → object → derived → rebuild marker → applied → projection → exact-generation anchor release；前四类 effect 可幂等重放，`applied=1` 后的显式 retry 只补 ledger observer / projection / anchor publication。结算与 revise-derived 台账使用稳定 hash effect key，首次 audit 写失败不阻断业务，恢复后补写不重复。列表/单 turn GET 只 submit `card.reconcile`，由 worker 补 publication 或修复无活锚 orphan discussion。队列 job 不落盘；重启后由 action retry/GET reconcile 重新 admission，不增加 scanner/job table。疑惑锚对象段仍先入 `confusions.replay_queue`（FIFO 5、精确队头、四类解锚清空台账），12h cycle 只枚举并提交专属 attribution replay。疑惑 topic 冻结、held 重放与代理证据折价不变。**态势门控**继续只覆盖深层对话候选与 soul 整份重建；VALUES/CORE 管线层已退役，三模式仍为 off/shadow/enforce。
+- 觉察证据按 `soul.awareness` 或 `soul.awareness_confusions` 的实际路由准备。免费模型收到去掉编号的只读历史和本轮可引用编号清单。逐条核对全部引用，无法确认的编号不能精确归属。
 - 事件时间溯源（`event_provenance.py`）：cognition prompt 边界统一投影事件——`events.created_at` 是写入时刻，永不进入模型；只有 `metadata.timestamp`（历史 `view_at` / 收藏 `fav_time` / 关注 `mtime`）算发生时间，缺失的行标 `time_quality=ingest`（时间未知）。`metadata.snapshot` / `import_source` 标记的账号存量关注合并成一行「导入存量：关注了 N 位创作者（时间区间）」，创作者名单保留在 `metadata.creators`；单条新增关注仍按真实行为处理。该投影由偏好 / 觉察 / 觉察+疑惑三个 builder 共用，输入行不被修改。
   - 平台时间契约（2026-10-27 审计）：读取侧 `event_format.parse_event_timestamp` 认 `timestamp` 以及所有交互时间私有键（`INTERACTION_TIME_KEYS`：`view_at` / `fav_time` / `mtime` / `watched_at` / `interaction_time` / `starred_at` / `liked_at` …），**永不**把 `published_at` / `pubtime` / `created_at`（内容发布时间）当行为时间。有真实交互时间的来源：B 站历史 `view_at`、B 站收藏 `fav_time`、B 站关注 `mtime`、YouTube Takeout `watched_at`、linux.do / 微博 / 知乎 `interaction_time`、GitHub `starred_at`；只有内容发布时间、拿不到「用户何时点的」的来源：小红书、抖音、TikTok、Instagram、Reddit、V2EX、X 点赞/书签——这些行一律按「时间未知」处理，不猜、不用发布时间顶替。
 - 分类词表（`taxonomy.py`）：偏好层一级分类收敛到固定 `CATEGORY_VOCAB`，`PreferenceAnalyzer` 在写入前用精确命中 / embedding 最近邻 /「其他」兜底解析，避免自由文本分类污染长期画像。
 - 分类迁移与画像整理：`CategoryMigrator` 通过 `profile-consolidate --migrate-categories` 把存量自由分类迁到固定词表；`ProfileConsolidator` 的 12h 整理流程按 `(name, category)` 处理同名异义主题，支持 LLM 用 `{name, category}` 精确引用成员。
+- 旧版觉察和洞察将 `preference_prompt_payload` 的结果与画像快照交给 `legacy_cognition_soul_view`。当前偏好保留一份，快照中额外的来源、时间和层级信息继续进入请求。
 - 用户画像覆盖层（`overrides.py`）：用户手动编辑存独立 `profile_overrides.json`，在读收口 `get_profile()` 与镜像收口 `sync_profile_files()` 叠加到 AI 画像之上（有效画像 = AI ⊕ 覆盖），画像重建不覆盖用户编辑；删 / 拉黑经有效 dislikes 影响 discovery / recommendation / delight 硬过滤（Phase 1 后端；编辑 UI 见 Phase 2/3）
 - `event_filters` / `satisfaction_filter_enabled` — 偏好分析前只丢弃 `negative`（quick_exit / explicit_negative）事件，保留 positive / neutral / unknown 作为上下文
-- `negative_exemplars` — 从事件层抽取近期 negative 标题，供 Discovery eval-batch 做负样本锚点
+- `negative_exemplars` 从活跃账号的事件中提取近期负例。SQLite 先按平台和内容核对后续点赞，发现评分和推荐池补分类共用筛选后的标题。
+- `profile_views.ranked_content_interests` 在分层画像转为标签前应用已有的归档开关。关键词缓存摘要、规划器备用词、语义预筛、发现评分和推荐文案共用这份排序。
+- `MemoryManager.get_core_memory` 将生效兴趣与仍生效的手动避雷标记交给 `profile_views.core_preference_summary`，不重复读取用户修改。按归档开关过滤，正向兴趣与全部避雷项核对，分别去重取最多 5 条，手动避雷优先。对话学习和姿态判断保留行为证据、去掉衰减游标。
+- 评分、语义预筛、Director 和推荐文案 → 先按完整避雷表筛选正向标签 → 分层截取。`content_interest_candidates` 对评分跳过共享列表中实际入选的名称，对实时文案保留逐条匹配的顺序。
+- `query_interest_name_groups` → 统一规划器按平台剔除近期词族 → 按缺口和生成限额写入。X 与小红书的 `ranked_query_interest_names` 共用去重与顺序，独立生成会先检查可用兴趣与数量。
+- 合并词缓存和入队 → 限长提示历史 + 本地 `inflight_keywords` → 各平台、各词池独立查重 → 复用尚可用的词族并限制入队量。
+- 统一规划器常规词 → `prioritize_automatic_search_terms` 分平台核对完整避雷表 → 按同族冷却、容量选择 → 生成缓存和待搜索队列。独立探索域保留原覆盖顺序。
+- `eligible_content_interests` 让抖音、YouTube 和 TikTok 在按原序取词前应用同一归档过滤。YouTube 和 TikTok 另从查询摘要判断是否还有正向兴趣线索。
+- B 站读取同一视图 → 搜索回退词和加分、相关推荐种子、探索的重复主题与关联判断。规划器指定词和创作者种子沿用原路径。
+- `domains` 或 `explore_domains` → 在各自的探索计划内跨方向去重 → 每轮每方向取一词 → 直接搜索按预算截取，或写入探索队列。扩展灵感生成成功时沿用其结果顺序。
+- B 站探索按预算领取 → 每词请求 → 正常返回或失败后立即记录终态。冷却、超时及取消后未完成的词由 `KeywordFetchCoordinator.rollback` 归还到探索队列。
+- B 站普通搜索领取 → `BilibiliSearchBatch` 随词号进入发现引擎 → 按词合并普通页和最新页结果 → 刷新结束时分别标记已用、失败或归还。其他策略的产出不参与判定。
+- 同批候选补货扩大窗口 → 优先取本批相同请求已取得的完整页 → 补齐其余请求 → 按原计划合并后截取候选。搜索页只在领取和结算之间保留。
+- `ClaimedKeyword.id` → 探索候选 `source_keyword_id` → 候选队列和内容缓存 → 入池时去重记录关键词产出 → 按现有方向关联重算探索方向得分。重复视频保留首个来源，低分淘汰不计入产出。
+- 画像 → `build_query_generation_profile_summary` → `render_platform_query_json` → 固定的平台指令与本批数量。小红书、X、抖音保留画像标签。YouTube、TikTok 搜索与标签保留各自的数量字段。
+- 分站生成 → `llm.prompts.parse_platform_search_terms` 校验命名数组中已完成的字符串 → 去重与平台限制 → 执行搜索。手工词和规划器注入词不走模型回复解析。
+- 独立自动生成 → `resolve_search_categories` 核对同一份摘要中的分类与子兴趣 → 匹配避雷短语与去重。混合回答要求有明确子兴趣或无歧义的映射，单个大类与其他兴趣并列时核对分层依据。标签另检查平台语法和常驻项。
+- 自动取词与备用兴趣 → 完整偏好和 `recommendation.exclusion` 的类别及短语规则 → 优先未命中项 → 平台数量限制。显式词和在途任务仍可搜索同主题，最终展示另做复核。
+- B 站普通与扩展搜索 → 自动回复取完整词或从有效兴趣补词 → 同组保持原序 → 按可执行数量选词。相关推荐也从有效兴趣中优先取相容种子。
 - 三个公开事件 ID 字段使用严格 JSON string：数字、布尔或其它非字符串不会被 Pydantic 自动转换，
   与缺失、空白、超长输入一样在 route 前 422 且零写入。
 - `/api/events` — 浏览器插件统一行为入口；每个 event 必须携带 trim 后 1–400 字符的 `event_id`，缺失/空白/超长时整个请求在 handler 前 422、零写入。批次内验证后由 `EventIngressService` 在一个 durable transaction 中提交所有有效行与 receipt，raw `dislike` 规范为 `feedback`，未知事件进入响应 `rejected` 明细而不是让整批 500。若 soul 画像明确未初始化，普通行为事件返回 `not_initialized` 拒收且不写 memory；首轮画像信号只由 guided init 来源任务拉取。profile ready 后 HTTP 只做 commit+wake，不同步调用 pipeline/LLM：app-owned `EventProcessingScheduler` 让 `profile_events` generic consumer 与 `content_feedback` consumer 按各自 cursor 扫描显式 owner，使用 event-row 稳定 signal ID，并通过 `checkpointed_enqueue_batch()` 将 buffer+cursor 一次原子发布到 `pipeline_state.json`，随后 owner 调 `tick_if_buffered()`。只有独立周期画像维护调用 `tick()`。retraction 投影属于 generic claim，在 cursor 前完成；hypothesis/import feedback 由其它 owner 处理或只越过 feedback cursor。首次 startup 只同步完成 owner cutover fence 与 scheduler task admission，lifespan 随即返回；consumer/LLM 在 owned background task 中恢复，5 秒安全扫描继续兜底。shutdown 取消并 gather，热重载则保留同步 pause/drain/recover/rebind 屏障。三者共同覆盖 commit→wake、scan→checkpoint、checkpoint→consume 崩溃窗口。`pending_signal_events` 只保留 discovery refresh 水位，不代表画像 backlog。
 - `/api/feedback` — 推荐卡主动反馈入口；trim 后 1–400 字符的 `request_id` 必填，缺失/空白/超长在 handler 前 422 且不写 event/投影。桌面 Web 的 `like/dislike/dismiss` 先经过客户端 10 秒 pending-action 屏障，撤销时不会发出写请求，倒计时结束或 `pagehide` keepalive flush 后才进入 API；失败时客户端回滚。API 的成功边界是 event-first 的两个独立 commit：先按 `request_id` 提交 durable `feedback` event，再更新 recommendation 展示投影；投影失败时请求失败，同一 `request_id` 重试会校验首写 payload 并补投影，冲突 payload 返回 409。之后只 wake 并立即返回，不获取 pipeline lock、不等待 LLM。`/api/recommendation-click` 使用相同必填 `request_id` 边界和 409 首写冲突语义。`EventProcessingScheduler` 是 generic 与内容反馈 owner 的 app-owned 调度器；旧名 `FeedbackBatchScheduler` 仅为兼容 alias。内容反馈 owner 把显式 `like/dislike/comment/dismiss` 且非 import 的行转成稳定 signal，通过 `checkpointed_enqueue_batch()` 同时发布 buffer+cursor，再调用 `tick_if_buffered()`；其它 feedback namespace 只越过。首次 startup 发布 owner-v2 cutover fence 后只 admission background recovery；配置热重载才同步 recover。`ProfileUpdatePipeline` 的 buffer mutation / layer drain 由 `_ingest_lock` 串行，成功 drain 在非 buffer maintenance 前保存。仅 `unified_interest_line=false` 回退时恢复旧批的游标读取与全量偏好分析。评论和探针聊天不走客户端屏障；进入 LLM 偏好分析前会剥离插件原始大字段，只保留偏好相关 metadata。
 - `InterestSpeculator` — 兴趣推测与投机性发现
+- 兴趣与避雷探针从各自的空位计算候选数，避雷另按三种来源的余量分配配额。模型返回后逐条校验，交由原有的新颖性与多样性筛选决定是否入池。
 - `AvoidanceSpeculator` — 不喜欢领域探针；未确认前只展示给用户确认，不进入推荐过滤，确认后通过共享 dislike writeback 写入 `disliked_topics` 并清理候选池
 - 苏格拉底式用户对话；API runtime 显式使用 `queued`，成功回复后同步提交 typed `learn` 到唯一 `DialogueSettlementQueue`，worker 在线内直接 await 学习；同一队列还拥有卡片动作、锚、普通 settles、探针/疑惑与 legacy façade。CLI/OpenClaw 两处显式使用 `legacy_direct`，保持既有 detached direct learning 且位于 queue/guard 外。两条学习链都用 task-local bypass 跳过 background admission（仍经过 total gate），所以空库存也能学习。若真正新增长期避雷项，偏好落盘即启动共享 dislike writeback：精确清池先执行，语义精判与完整画像重建并行，把匹配候选标成 `purged_by_dislike`，不阻塞回复
+- 完成聊天 → 保存对话事件 → 无锚且整句仅寒暄、未表态、问身份或问功能时返回空候选和结算。待确认话题仍要求判断。询问中带具体偏好时继续提取，避免把助手自己的回答写成新兴趣。
+- 对话事件 → 检查是否有绑定问题或回复对象 → 独立寒暄等不占历史样本 → 偏好分批、画像抽样与觉察回看共用同一准入规则。纯寒暄不能把只有标题证据的免费画像切到自述模式。
+- 旧偏好与原始对话估算单批上限 → 满足上限时带旧偏好分析有效行为，超出时用空偏好独立提取并在本地合并。真实请求大小、来源分布与进度只统计有效行为。
+- 偏好学习 → 分开发言人 → 保留用户表达、原问题和撤销状态 → 按实际证据装入批次。去掉当前助手回答的操作只发生在模型输入副本，聊天历史和实时结算保留双方发言。
+- 带疑惑的紧凑觉察 → 本批证据与免费模式只读历史分开 → 两段按相同规则保留用户原话和问题 → 当前证据编号用于检查引用。
+- 偏好分析及带疑惑的紧凑觉察 → 分开用户原话与助手回复 → 有完整原话时去掉重复的聊天预览 → 按原序渲染。已有偏好的预算检查使用原始对话。
+- 单条偏好分析需要精简 → 统一解码数据库与即时事件的元数据 → 选择反馈、撤销和用户评论等允许字段 → 核对字符上限后才发送。
+- 对话精简 → 保留原话和回复目标 → 在首尾预算内优先沿句界摘录 → 与生成标题共用预览长度，只去除原样重复的标题。
 
 对话链路的失败边界是端到端一致的：
 
@@ -485,7 +573,7 @@ card action → await local job ≤1s → 200 | 202 processing → popup/mobile/
 direct delight/legacy/probe/avoidance chat ─────────┘ (same lease through post-reply effects)
 CLI/OpenClaw → SocraticDialogue(legacy_direct) → user+agent history
                └─ detached direct learning (outside queue/guard)
-learning → bypass background admission; keep total gate
+learning → validate complete replies by record → deduplicate claims per turn → keep total gate, bypass background admission
          └─ new dislike → shared pool purge
 transient/provider/timeout/cancel → rollback provisional history → durable pending + bounded retry
 explicit invalid/empty response → rollback provisional history → safe error / failed CAS
@@ -497,14 +585,21 @@ explicit invalid/empty response → rollback provisional history → safe error 
 Web durable turn 只在成功 completion CAS 后交接认知与成功事件；瞬态失败行保持 `pending/reply=""/error=""`，只有显式 terminal 行持久化安全分类文案。热重载在发布新 context 前暂停并排空 app-stable lease；排队请求随后才解析新 dialogue 与 Soul owner，超时则恢复旧 owner。桌面 Web 首屏的推荐读取、runtime 读取与 health/profile/activity/config 等次级 hydration 保持三个独立分支，任一慢请求不阻塞其余分支渲染；后台恢复 / 配置水合先检查本地推荐列表，已有卡片时跳过可能触发 `serve()` 补池的 `/api/recommendations`，只合并 runtime / 库存状态，空列表或明确手动刷新才读取推荐快照。
 
 ### Memory System (`memory/`)
+- 聊天和门控读取最近有效观察。已否定的判断留在本地记录中，不进入当前洞察摘要。
 - 五层网状记忆管理
 - 跨层关联和双向修正
 - 自我编辑和遗忘机制
 - 「已消费」事件（`view` / `favorite` / `like` / `coin`，2026-07-26 起不再只有 `view`）在与事件行相同的 SQLite 事务内 upsert canonical `seen_items(source_platform:content_id)`；旧库按游标回填全部历史，类型集扩大时按 `scanned_event_types_version` 自动倒回重扫一次，不再用“最近 2000 条”扫描充当推荐去重。另有两条**非事件**入口：account sync 每轮把完整 B 站收藏快照经 `Database.mark_items_seen()` 直接写入账本；三端惊喜卡“× / 看过了”经 `Database.mark_delight_seen()` 先写 canonical ledger、再置 `delight_notified`。二者都幂等且不产生偏好事件，因此不会重复计入学习信号。普通推荐与 delight 动态阈值、打分 backlog、计数、pending 出口统一硬过滤这份账本。`reshuffle` 只记录一次强度 `0.1`、satisfaction-neutral 的批次导航事实，不把当前十张卡伪装成十条负反馈。
 
 ### Content Discovery (`discovery/`)
+- 探索短词先比较文字。向量命中后，仅借助已缓存的有效兴趣向量核对碰撞。多个无共同字词的名称出现相同向量时，保留符合条件的新方向供后续检索。
+- 搜索和探索把实际需求数量与画像分开发送。多平台常规补词保留各平台历史，验证字符串并过滤近期同类词后按缺口写入。解析失败不占用后续缓存，扩展搜索共享 B 站搜索解析器。输出要求只列字段，避免示例选题干扰。可识别外层包装，显式空数组仍表示本轮弃权。
+- 灵感搜索的 24 个证据名额按兴趣轮流分配。只有同一兴趣、同次搜索且来源元数据一致的材料才合并提取词。对可明确识别的 B 站、抖音视频与 X 帖子，将长编号换成本轮证据标识。方向与关键词按组恢复完整记录。模型新建的检索方向在写入和向量化前核对所属兴趣，并将该兴趣已知的标识还原为原始链接。
+- 模型方向提案 → 本机派生存储编号。已有方向按请求编号 → 同兴趣核对搜索词引用并还原名称 → 按向量合并结果分配不同方向 → 入队后记录实际使用。跨兴趣编号不能占用搜索位。
 - 多策略内容发现覆盖十四平台与 Web：B 站四策略、小红书、抖音、YouTube、TikTok、X、GitHub、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、Instagram 与 Web。`runtime.source_policy` 以默认 `5:1:1:1:1:1:1:1:1:1:1:1:1:1:1` 比例补池，关闭来源不占 quota，Web 没有 enabled recipe 时也不占 quota；GitHub 的 `search/ranked/latest` 只读取公开 repository，分支预算在 canonical 去重和最终保留后扣减。统一 `KeywordPlanner` 只生产并管理关键词生命周期，实际抓取、去重与候选入池仍由来源 producer 负责。
 Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公共 URL；允许复用已有登录会话被动读取页面自然返回的公开 MediaGrid，不构造搜索请求或主动写 Recent Searches，结果单独标记 authenticated-topic 证据。
+- 觉察和多平台补词经 `llm.json_utils.extract_llm_json_groups` 独立提取各组完整记录。只接受写完的引用和明确返回的空数组，损坏条目不跨组补位。
+- 合并补词和缓存键共用每个平台的历史与提示。历史中完全相同的词只列一次。按平台检查冷却和同族词，之后才按缺口与批量上限取词，写入前重新读取历史。
 - 统一关键词水位在 due 计算前经过 digest-grace 整理：`KeywordPlanner → Database.reconcile_pending_keyword_digests()` 在短事务中保留当前 digest 和宽限内安全的旧 `regular/pending`（原 digest/生成溯源不变），过龄、避雷、重复或超 cap 才过期；随后 `count_pending_keywords_all_digests()` 决定是否仍需 LLM 生成，retained pending 同时进入 history。整理失败或 DAO 不可用会退回 `expire_pending_by_digest()` + exact-digest count；grace=0 是显式旧行为。`claimed/executing/terminal` 与 explore 通道不经过这条迁移。
 - XHS 自动发现的停止与风控链路是 `config source/scheduler gate → /api/sources/xhs/next-task → xhs_task_runtime_state → extension dispatcher → task executor risk detector → rate_limited result → persistent cooldown / keyword requeue`。关闭来源只暂停 legacy discovery claim，不删除排队计划；扩展因此不再打开 search / creator / bootstrap 页面，重新开启后可恢复。可见安全验证、操作频繁或 429 会把 `rate_limit_strikes` 推进到下一个独立轮次，并打开 `1h → 2h → 4h … → 24h` 平台级冷却，阻断所有 XHS task claim（包括 native-save）并停止 producer；同一活动冷却内的重复报告不加轮次，冷却后的正常 search / creator 成功才重置。关联 planner 关键词从 executing 回到 pending、不增加 attempts。明确的用户 native-save 与 discovery 开关正交，但仍不能越过安全冷却。
 - Query inspiration cache 是关键词生成侧的可选基础设施：`[discovery].inspiration_search_enabled=true` 时，`KeywordPlanner` 会先读取 keyword / pool coverage snapshot，并统一归一化兴趣标签 join；随后从 like 二级兴趣中按覆盖缺口抽样，经确定性 probe 和 search provider 链（local cache / 已启用平台源 / Bing RSS / Exa / You.com）grounding 具体实体、社区词与讨论点。grounding 有 stage 级搜索预算、平台源扇出预算、每 probe 页数预算和 B 站 / 抖音 / X 等风险源预算；regular + explore 同轮共享 selected interests 与 grounding。`platform_sources` 可复用已启用且具备同步搜索实现的 B站 / 小红书 / 抖音 / YouTube / X / GitHub / 知乎 / Reddit / Bangumi / V2EX / 微博，只把标题、URL、摘要作为灵感 evidence，不写 `discovery_candidates` 或推荐池；Linux.do 仍由异步扩展任务取数，不冒充同步 grounding backend。GitHub formal / inspiration 共用 public query sanitizer 和持久 cooldown，私有行、异常或限流结果 fail closed；latest 仍限定近 30 天创建窗口并按最近更新排序。随后由唯一的 `discovery.keyword_inspiration` LLM 调用生成轴与平台 keyed 关键词，系统按 coverage、平台 query style 和近期 query family 装配；失败时复用轴库并做 deterministic fill。关键词携带兴趣 / 轴 / grounding 溯源写入 storage，admission yield 回填控制环。新配置默认以混合模式开启（`inspiration_search_enabled=true`、`inspiration_replace_merged_keywords=false`），与旧 merged planner 并行；实验开关 `inspiration_replace_merged_keywords=true` 会让 due 平台跳过旧 merged call，只通过 inspiration flow 填充各平台 `regular` 关键词池，并在 B 站 explore 到期时额外填充 `keyword_kind="explore"` 的探索词池；开 replace 前由 `keyword-inspiration-report` 按 cohort 门禁判定。
@@ -513,6 +608,18 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - B 站近期供给 lane：API daemon、CLI 与 OpenClaw 的 `SearchStrategy` 在既有 per-strategy 搜索预算内预留 1 个 `order=pubdate` 请求、最多 5 条；普通/近期 bucket 按 query 交错，保证小评估窗口能看到少量近期供给。API search 冷却时，`BilibiliExtensionSearchProducer` 同样只把每轮第一个任务标为 `pubdate/recent/5`。两路都保留原 `source_strategy` 和 admission，仅在 `discovery_candidates.source_context` 与 raw payload 记录 lane provenance。
 - 统一发布时间与证据驱动时效契约：Bilibili、小红书、抖音、YouTube、X、知乎、Reddit、Bangumi 和 GitHub 的当前来源 payload 只在存在语义明确字段时生成 `published_at`（UTC RFC 3339）或 `published_label`（清洗后的来源相对文本）。GitHub 使用 repository `created_at` 作为内容发布时间；latest 分支以 `created:>=...` 限定近 30 天创建窗口并按 API `updated` 顺序取供给。字段与时长/互动元数据一起走 `source normalizer -> DiscoveredContent -> discovery_candidates -> candidate evaluation prompt (published_at + exact UTC evaluated_at) -> time-neutral relevance + temporal evidence group -> eligible/review_due/expired -> content_cache -> recommendation publication bonus -> pre-serve retirement -> final atomic recheck -> aggregate no-bonus shadow audit`。Agent 原子输出 `temporal_class/confidence/reason`，以及 `validity_mode`（`none/explicit_deadline/event_state/version_state/freshness_only`）、`valid_until`、`scope`（`none/core/hook`）、正文逐字 `evidence` 和 `state`（`unknown/active/expired/superseded`）；代码拥有 `evaluated_at/next_review_at/policy_version/evidence_complete`，storage 重新计算复审时钟，不接受模型或调用方伪造生命周期时间。只有置信度 `>=0.80`、证据组完整、作用于核心价值且逐字锚定 Agent 实际看到的 prompt projection 时，已过明确 deadline 或 `expired/superseded` 状态才会 hard expire；deadline 还必须逐字包含日期、时刻和时区且与 `valid_until` 为同一瞬间，终态证据必须正向明示结束 / 替代。日期-only、反向证据、标题钩子、低置信、缺字段、未 grounding 和不一致组合均 fail-neutral。`breaking/current/versioned` 的 1 / 14 / 60 天只决定何时复审，不是内容死亡线；旧 v1 行的 3 / 60 天也只转换成 `review_due`，`versioned` v1 行另有 120 天准入 TTL。单条 / 批量 eval cache 同时绑定发布时间摘要与独立评估小时桶，后补时间或跨小时会重评；缺失值不阻断候选，重新发现的空值不覆盖已有非空值，旧缓存不联网回填，也不从 `discovered_at`、任务时间、互动时间或推荐时间猜测。shadow 只保存 Top10/50/100 与 class/source/age 聚合，本身不调整 serving policy。
 - 统一待评估池：`source adapters -> discovery_candidates -> tokenized claim -> 最多 3 个 LLM-only worker -> 串行 commit -> relevance + temporal tri-state admission -> content_cache -> expression copy -> servable pool`。`CandidateEvalCoordinator` 是 API runtime 唯一 claim owner，按 `[scheduler].eval_min_batch_size / eval_max_wait_seconds`（默认 15 / 90 秒）凑批；每个 worker 最多 30 条，任一完成即补位，总在途不超过 90。worker 只运行 LLM；串行 lane 先持久化全部 token-owned 评分，再按 `target - available - admitted_pending_available` admission，超额合格结果保留为 `evaluated`。明确过期的 discovery 行终态为 `rejected_temporal_stale`；到复审点的行回到 `pending_eval`，并使用逐行 `1 / 2 / 4 / 8 / 16 / 24` 小时 not-before 租约退避；租约未到的行不 claim，也不计 raw、projected 或来源容量。commit 后 admission 必须重读 durable row，只有数据库最终状态仍为 `evaluated` 才能入池，复审失败留下的 `pending_eval` 不能被同批内存结果绕过。已在 `content_cache` 的条目进入 `pool_status='temporal_review_hold'`，不展示、不计 canonical 库存，并由现有评估链复审后恢复 `fresh` 或转 `stale`。每次生命周期清扫最多持久化 500 条，但 readiness / raw / source cap 读取立即排除所有 hard-expired 或 review-due waiter。完整 temporal 证据组只能整组覆盖，`unknown`、malformed、未 grounding、旧缓存或 raw 重抓不能洗掉字段或让 hold/stale 内容复活。`admitted_pending_available` 是全部 admitted pending-copy 中补齐文案后能进入当前 topic 三条展示窗口的子集；projected 只计 `available + admitted_pending_available + evaluated_pending_admission`，同 topic 深层 backlog 不再虚报为公开库存。手动 CLI 固定 `1 / 0` 立即 drain。`[discovery].eval_prefilter_mode` 默认 shadow 只记录 would-filter，enforce 仅在 recall-visible 兴趣与 compact domains 均低相似时缓存 0–1 分并跳过 LLM，单批过滤过高 fail-open。OpenClaw one-shot 不启动 daemon owner：首轮 source supply / inline claim ≤4（oversample=1、min batch=4、inline evaluator=1），admission 后 await ≤4 durable expression copy 且禁用本次 split retry；有效 subset 立即成为 canonical pool，未完成行保持 pending，不留 detached provider task。complete/release 必须匹配 `id + status + claim_token`，60 秒仅作 safety wake。
+- 前台取消与后台停止共用 `DiscoveryCandidatePipeline.cancel_claim`，存储按候选 ID、状态、租约三者核对后归还原队列。保留上次发现时间、两类失败计数、语义复核标记与已设定的时效复审退避。
+- 一轮候选评估 → 并发批次共用停止事件 → 首次服务异常关闭新请求，已发出请求返回的有效评分照常进入缓存 → 原异常交回领取方。排队中的拆分与日期修正同样检查停止事件。主动取消则取消同轮任务并等其退出，再交还租约。
+- 可缓存的文本批量评分 → 按顺序核对缓存标识与两段完整消息 → 同一引擎、事件循环及服务共用在途回复 → 各自绑定候选、核实日期、执行多样性限额。取消等待只影响本轮，发送任务在退出时释放记录。
+- 共用首份回复的调用 → 必要时先复查已看 → 核对待补评的原位置和实际消息 → 复用在途或同组已核实的补评正文 → 各自解析。整组结束后释放临时补评记录。
+- 发送方解析评分 → 计算覆盖缺项所需的子请求数 → 等待方只读复核自己的次数与深度 → 可补齐则共用，否则保留独立请求。更小的补评若再次全部失败，也允许独立请求。
+- 后台领取候选 → 有限补评后提交 → 保存本次仍持有的未答数量 → 整批漏答复用短暂故障等待 → 再次申请候选。仅过期、已暂缓或已拒绝的任务不触发这一分支。并发返回的较短等待不覆盖更长的服务商限流。
+- 队列保留首次写入的 `topic_key` 与评分 `topic_group`，缺失大类只用同名标签补齐。直接发现和补充候选也先对齐同名标签，已有大类的候选直接按大类分桶并保留来源词。缺大类时仍可使用向量辅助。
+- 直接发现 → `discovery.topic_labels.TopicLabel` 核对共有文字和词序 → 对有依据的词对比较语义 → 决定是否补齐大类或当轮错开。已有大类使用原写法，并列结果保留未知。同一轮共享成功向量与范数，向量服务的跨轮缓存策略独立。
+- 无大类候选 → 当轮临时主题别名 → 池快照排序和去重 → 按来源身份取回原候选 → 补货或缓存。后续反馈沿用原 `topic_key`。
+- 旧版 B 站搜索记录缺少主题时，存储层核对当前页的队列、缓存和关键词，成功后把原查询按搜索策略相同的规则归一化。推荐池、未处理卡片与反馈信号共享这套读取逻辑。
+- 发现预筛、关联兴趣、推荐多样性预热和实时兴趣排序统一从 `DiscoveredContent.embedding_text(lookup_cached=...)` 取文本。若只有标题且多处重复，先查旧输入的向量，缺失时只取单份标题。普通向量服务继续清理首尾空白、转小写、取前 200 字，隔离不同模型。换一批只查缓存。
+- 评分与文案在分层渲染前调用 `soul.profile_views.omit_empty_content_profile_fields`，去掉可选空字段，保留零值和避雷列表。稀疏评分在生成候选和缓存键时使用相同的简介去重规则。复核时效只取评分请求中可见的原文与时间标签。旧版评估入口仍使用原始摘要格式。
 - evaluator wire 默认使用 canonical compact `sparse-json` envelope 与请求内 `0..N-1` local ID；严格按 local ID 绑定结果和图片锚点，URL、全局 ID、重复字段及空/零可选字段不进入模型 wire。`published_at` 仍按候选保留，exact UTC `evaluated_at` 仍在顶层 evaluation context；输出同时带时间中性的相关性与完整 temporal v2 证据组，cache namespace 为 v6（active / terminal 状态证据必须是无条件的当前事实）。显式 `production` 保留历史 pretty-JSON/global-ID rollback，`row-wire-v1` 只作历史 replay seam，遇到新增 `published_at` 会显式拒绝而非静默丢字段。
 - 候选分层、去重和缓存写入：`discovery.admission` 定义贯穿候选评估、缓存写入与数据库展示的唯一相关性准入策略——非 `explore` 至少使用全局门槛，精确 `explore` 唯一使用 `0.58`；`discovery.temporal` 独立提供三态生命周期。达标且 `eligible` 的候选通过 `cache_evaluated_results()` admission 到正式推荐池 `content_cache`，`_cache_results()` 写前再次 fail closed，数据库取池 / 回填 / delight 等出口再执行同一来源感知条件；`review_due` 进入可逆 hold，`expired` 进入终态。写入时 `pool_status='suppressed'` 的旧候选只有在新分数达标且完整复审证据仍 eligible 时才自动复活成 `'fresh'`，`temporal_review_hold` 也只有新一轮完整复审能恢复。`DiscoveredContent.item_key` 由共享 identity helper 派生；B 站缓存仍使用 raw BV storage key，其它平台使用 namespaced key，原始 ID 独立保留在 `content_id`。非空 `item_key` 由 partial unique index 保护，空串仅容纳不知道该 additive 列的旧写入器；当前初始化会补全空 identity、合并 canonical 冲突并恢复 partial unique。`content_cache` 是 recommendation serve 的唯一正式池，`discovery_candidates` 是 discovery 阶段的待评估 / 已评估队列。
 
@@ -545,7 +652,37 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - `SourceRecipe` — 源任务持久化与分发
 
 ### Recommendation Engine (`recommendation/`)
+- 经典推荐和 Director 的候选评分临时读取活跃兴趣名。原评分前两条均为新的不同方向，第三条明显偏弱时，才允许一项高权重兴趣中的新细主题减少大类重复扣分，随后沿用原有选卡约束。
+- 经典推荐的显示顺序为 `serve()` 选卡和交错 → SQLite 事务逐项复核并记录首条 ID → 首页及预览按新批优先、同批按排名读取 → 依据当前批次有效负反馈调整分数接近的卡片。反馈仍以推荐 ID 定位。普通历史和导演模式沿用原有顺序。
+- 如同批降权让作者或系列更集中，展示前只在相邻同分替代项中尝试一次交换，复核批内与整屏的相邻重复和前三重复。首条及命中项锁定，不增加数据库或模型请求。
+- OpenClaw 惊喜反馈 → 保留调用方明确指定的平台 → 按完整原生编号或同平台内容键定位库存。网页入口身份与来源平台分开处理。
+- 网页、OpenClaw 浏览或移除 → 核对目标平台和已读状态 → 浏览推进弹窗，永久移除先写已看账本再记已读。两项都完成后再提交移除，不重复通知补货。
+- 普通卡、惊喜卡与 OpenClaw 反馈 → 持久事件 → 写锁内按同一内容核对更新的反馈 → 写入库存 → 仅需补办时通知和补货。旧回执仍可查询。
+- 推荐记录与库存中有时间的偏好 → 每条内容的最近一次明确选择 → 经典选卡上下文和可选的视觉画像。普通卡同批降权还会核对后续改票。
+- API 复用经典首页快照 → 比较避雷摘要与存储层给出的严格日期范围 → 核对最新推荐 ID 和原窗口中仍待展示的记录 → 比对同批有效负反馈。其他服务写入的新批次和改票、日期切换或滚动范围移动都可以让快照失效。
+- `RecommendationEngine.serve()` → SQLite 候选快照 → `PoolServeBackfill` 检查本页缺口 → 必要时在同一事务中先排除再取每类前三 → 补位和原候选一起复核、排序和原子提交。
+- 各来源日期配置 → 待评就绪计数 → 合格项轮转 → 等画像后按租约归还暂缓项 → 评分并保存 → 日期内的记录复核时效后入库。调度按范围内评分数与可入库数之差判断是否需要清理，物理状态计数保留暂缓行。
+- 缓存补货、补评和惊喜候选 → 存储层核对 B 站严格日期 → 选择待办或登记复审。经典池待写计数与实际补写复用可见性检查。
+- 后台写作 → 实时避雷表或独立画像 → 在同一读事务中核对已有和待写库存的日期与明确避雷主题 → 有替代时跳过命中短语的卡片 → 按主题名额和缺口补写。移除避雷词后可以再次选择原行。
+- 后台文案遇到漏答或拆批 → 重读待办与缺口 → 匹配原批编号、内容标识和模型可见素材 → 只重试仍需写作的原卡。
+- 补写排队 → 首轮按配置并发 → 其余批次发送前复核待写原卡 → 空批不发请求。
+- 后台文案返回 → 读取当前排除主题 → 库存写事务复核原卡、材料、待写状态与时效 → 整批提交 → 按实际写入数更新进度。
+- 已写文案的候选、待展示历史与通知 → 读取站内和通用作者名 → 分别检查避雷短语。普通历史仍按原字段返回。
+- 经典首页与预览按 `item_key` 关联的发现策略复核分数。`Database.get_recommendations(exclude_processed=True)` 附带内部 `source_strategy`，API 用 `discovery.admission.effective_admission_threshold()` 区分精确的 `explore` 策略和普通来源。HTTP 卡片不增加字段。
+- 经典首页先检查避雷、时效和同系列限额，再按可见卡片数决定是否调用 `serve()`。库存检查后再复核一次可见卡，避免展示刚过期的内容。只读预览跳过库存检查与补位。
+- OpenClaw 在经典非实时刷新后复用待展示历史。工作线程从 SQLite 按请求来源分段取卡，复核来源、排除项与避雷，满页即关闭游标。短语兜底只使用全平台原始首段。避雷表变化最多再读一次。历史仍空才走新卡流程。导演模式和普通历史查询保持原样。
+- 后台主题归组 → 为标签附上样本标题 → 保留向量重合的各个标签原名 → 比较其余主题 → 更新池内映射，换批时直接读取。
+- 经典推荐引擎输出 → HTTP 换批、追加及 OpenClaw 新卡入口重读偏好 → 以原卡片及展示主题匹配 → 生成客户端所需的精简字段。
+- 实时文案与发现评分共享 `soul/interest_matching.py`。`soul/profile_views.py` 提供去重的候选词，实时文案在本批内按向量维度分别匹配。发现评分沿用完整向量校验与原有缓存策略。
 - 推荐排序与朋友式推荐表达生成；统一从候选池读取
+- 经典 CLI 的 `recommend` 独立装配 `PoolCurator`，与 API 一样先应用日期偏好和反馈排序。CLI 的发现与推荐共用日期和兴趣归档设置，启动任一入口都能按本次配置筛选。
+- `recommendation/copy_validation.py` 在本地检查批量文案是否明显串用了另一卡的原文。后台重试仅发送未完成项，原批次仍参与本地校验。实时请求遇到错配复用该卡已有文案或标题。
+- 推荐文案复用紧凑画像层，候选保留完整正文、独有简介和评估时间。跨平台批次逐条传入平台。模型先提炼主题再撰写文案，批量返回的 `items` 和旧数组都核对唯一标识。旧池补分类沿用相同的标识校验，避免站内同号串写。
+- 推荐生成、旧文案回退和 `Database.update_pool_copy` 共用 `recommendation.copy_validation`，复用 `llm.json_utils` 的整段回答检测和 `soul.tone` 的语气取值。回显两项不同语气设置时跳过该字段，保留同批其他可验证文案。
+- 实时推荐每批共用一次画像。兴趣排序相同就提到画像前缀，排序不同则逐条归属。只更新本次推荐历史，最终时效检查仍晚于模型调用。前台坏行优先使用该条已有的完整文案与标签，后台任务保留重试策略。
+- 发现评估、补分类与文案共用 `llm.batch_retry.BatchRetryQueue`。每个工作协程先排完同层重试再处理子批，不引入额外并发。发现和文案保留已成功的行，补分类整批写入。免费模型输入超限或补分类需要拆半时，预算须能覆盖两半。Jev 继续独立管理拆分。
+- 文案预生成以本轮为界共享服务故障状态。保留已分派的首批，遇到需要等待或暂停的服务故障后，未领取的批次与补缺任务都留待后续调度。成功内容直接写入，`completed` 合并各批次已写入的数量。
+- 评分与文案按行检查返回值。模型输出混有空值时，数组和逐行 JSON 保留原位置。发现评估和推荐补分类通过 `discovery.eval_payload.parse_batch_evaluation_payload` 读取完整评分行，按编号返回的对象可独立恢复未损坏的条目。生产稀疏评估沿用请求内 ID，旧评估、补分类与文案共用 `discovery.eval_payload.resolve_content_results`，跨平台同号必须有额外标识消歧。
 - `recommendation/director/` 默认关闭；启用后提供 Jev 二卡递推、Agent 多屏草稿 + Jev 局部修补、纯 Agent 预排。`policy.py` 将画像、最近三屏真实经历与 ≤40 张个性化候选转为共用的屏目标／证据／软角色上下文：Jev 一次选择 pair + role，Agent 先判断有用供给，再规划最多三屏 brief 和具体配对。`planner_refs.py` 仅在 Agent seam 使用 `c0..` 短引用，还原所选／遗漏而不改 evidence refs；`horizon_coverage.py` 统一目标覆盖与合法提前结束，保留初始 completion。首次非法 JSON／结构／引用／覆盖可在原总 deadline 内纠正一次（总调用 ≤2，已知用量累计），网络／超时不因此重试；修补保留原职责及语义短尾，不机械补满。校验并原子提交 ≤20 张的不可变屏，真实可见 ACK 和精确反馈影响后续草稿。服务失败明确回退，配置／策略换代使旧计划失效；没有固定探索配额，局部硬可行性与标题重复诊断不代表语义质量或全局最优认证。隔离验收脚本通过只读生产数据快照与真实 loopback HTTP／Luna 调用检查该链路，不启动发现／长期学习／恢复／Jev，不向源数据写入。详见[运行时合同](modules/director.md)。
 - 文案生成与 admitted backlog 解耦：canonical `copy_ready` 使用全部 serve gate 但不套 topic 展示窗口。正数水位生成量为 `max(copy_ready_target-copy_ready, min(pool_target-available, admitted_pending_available))`，再受全部 pending 与单批上限钳制；锁内先领取能净增 topic 展示窗口的行，公开目标达到后只维持 copy-ready 水位。serve/feedback/delight/maintenance 只发非阻塞 refill 通知，provider 工作由 coordinator 承担并在 expression lock 内复核缺口。`0` 是 legacy drain-all 回滚，任何模式都不放松非空文案硬门。
 - 惊喜队列 `GET /api/delight/pending-batch` 的完整阈值和候选读取在 FastAPI 线程池执行，避免手机刷新时占住主 API 事件循环、拖住独立推荐进程的转发响应；相对精选过滤在取名额前完成，返回结构保持不变。
@@ -555,6 +692,8 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - 推荐、delight 与保存列表出口共享 `item_key / content_id / source_platform / content_url / content_type` 身份契约；`content_cache.item_key` 对非空 canonical identity 使用 partial unique index，并用独立普通索引支持 lookup，`recommendations.item_key` 引用同一 identity。插件 side panel、桌面 Web 与移动 Web 的卡片先 POST `/api/saved/{list_kind}`，保存页再用 `/sync` + durable task poll 做显式平台写入；默认关闭的 `saved_sync.auto_sync_enabled` 只决定本地保存后是否创建后台任务。手动同步对当前 adapter 支持且未处于已同步 / 同步中的项始终可用；仅 `unsupported_adapter_missing` 可在 adapter 注册后重新进入单项/批量快照，`unsupported_content_type` 等真实能力限制继续显示为仅本地保存。本地 `/remove` 永不反向删除平台记录。
 - `/api/feedback` 的 event ledger 与 recommendation 展示字段不是跨表原子写：先按 `request_id` commit durable feedback event，再以独立 commit 更新 recommendation projection。第二步失败时响应失败；同 `request_id` 重试会命中 duplicate event、核对 durable payload 后重做 projection，修复 commit gap；冲突 payload 返回 409。画像学习由上述 content-feedback durable consumer 异步领取，不扩大 HTTP 成功边界。
 - `/api/recommendation-click` 会保留 `content_id / content_url / source_platform`：插件、移动 Web 或桌面 Web 打开推荐内容后，后端把点击写成对应来源的统一事件和 `recommendation_click` 强画像信号；只传 `recommendation_id` 时会从 `recommendations + content_cache` 回填跨源字段，避免 YouTube / 抖音等 ID 被套成 B 站 URL。
+- 经典选片线程在主题交错后复用同一份反馈，检查第二、三条是否与近期点踩的细主题、系列或作者对应。仅在批内恢复原本排名靠前且分差合适的内容，保留首条。该步不发起额外查询或模型请求。
+- 复核后如有同分同平台的相邻卡片，选片线程可在前三条内或第 4、5 条之间错开相同风格。保持首条和每个位置的分数，复用同一批的向量及相似度缓存。
 - 经典批次选片后可通过 `scheduler.batch_platform_cap` 开启平台分散。Runtime、CLI 和 OpenClaw 共享 `RecommendationEngine`，由 `recommendation/platform_spread.py` 在混合平台候选中尝试同层近分交换和交错。默认关闭，单平台和 Director 路径不参与，复用本批向量，无额外服务调用。
 - `PoolCurator` 五维评分（relevance · publication temporal bonus · topic_fatigue · source_monotony · serendipity）；第二维只奖励发布时间明确且高置信的 `breaking/current/versioned`，常青、历史、未知或缺时间内容为中性，完全不读取 `discovered_at`。三态 temporal eligibility 独立于评分：年龄只能触发复审，grounded deadline / terminal state 才能 hard expire；它与 bonus 共用 `discovery.temporal` 的类别策略、置信门和时间解析。每次评分 best-effort 写入 aggregate-only Top10/50/100 no-bonus shadow，观察排序 churn 与 class/source/age 偏移，不改变 eligibility、分数、MMR 或 serving
 - v0.3.1 双轴 fatigue：`recent_topic_keys` (细) + `recent_topic_groups` (粗) 取 max；曲线 `count^1.5/len*5`，count=2 即触发 0.47 强抑制
@@ -563,6 +702,16 @@ Instagram 不注册任意关键词内容搜索，topic seed 只打开直接公�
 - `prewarm_supergroup_embeddings` — refresh tick 后台预热所有池中 topic_group embedding，让 reshuffle 跑全 cache hit
 - `PoolServeSnapshot` — 专属 serve DB worker 先清退已超过 temporal eligibility 的 fresh 行，再在一个只读事务内统一读取 readiness、候选窗口、平台补位、持久化 `seen_items` 和 curator 信号；最终 persist 的同一写事务再次复核，Engine 只返回实际提交条目。MMR/多样性纯函数与排序规则不变；同一只读事务仅复用相同 SQL 原始行与动态阈值，仍逐次执行时间资格过滤。MMR 仅在单批复用精确余弦值，条目/顺序与既有算法一致。
 - 推荐历史快路径 — 默认历史查询保留已过期记录；仅面向“尚待展示”的 API/OpenClaw actionable 读取、未读计数与主动通知复用 temporal eligibility，并在 limit 前过滤。legacy pool 补分类写回 temporal 元数据后立即退役过期行，cached-backfill 只读取 fresh/eligible 行且不得丢 temporal 字段
+- 单条反馈 → 更新内容缓存中的最新态度 → 经典待展示查询、首页快照复用、未读数与通知按同一内容标识排除差评。已发生的推荐记录仍保留。
+- 经典出卡 → 获取库存写锁 → 检查时效、已看、差评和既有推荐 → 写历史、标记已展示 → 只返回已提交项。
+- 已看过滤 → 评分前、库存、补位和出卡按平台核对 → 仅 B 站兼容裸 BV 编号。
+- 混合候选队列 → 逐项检查探索策略 → 仅探索项写入 `mode=explore` → 按评分模式区分缓存。
+- 新评分或原始缓存 → 系列限额 → 风格边界同分时保护话题与作者覆盖 → 入库。作者按站内身份比较。
+- 发现候选 → 保存来源证据 → 按编号或网址排除重复和已看 → 评分与重试前按键复查 → 结束租约时按实际处理行数区分未看漏答与租约过期 → 入库前再查。空队列不读历史，旧适配器保留已看集合回退。
+- 已消费事件、账号快照与惊喜永久叉掉 → `seen_items` → 待展示推荐、缓存核对与通知按内容标识排除 → 剩余记录依原顺序补位。
+- 经典首页与预览 → 工作线程分段读取未处理记录 → 复核准入、避雷和全页系列名额 → 可用 20 张即停。首页补位取画像前后核对最新批次。预览在返回前复核未处理记录与批次，必要时只读重取一次。
+- 经典推荐提交事务 → 复核时效与严格日期 → 仅合格项写入历史。未读计数与通知 → 先剔除已处理记录 → 复核上述两个时间条件。日期偏好不使卡片永久退役。
+- 普通通知轮询 → 控制器先检查冷却 → 存储按置信度跳过过期、已处理和避雷项 → 返回首条合适卡片。收到空决定后结束本轮，仅未配置通知控制器时走直接查询。
 - `serve_with_result()` — 返回 items、提交后扣减库存与分阶段耗时；推荐历史和 shown 在独立短事务中原子提交，API 先广播结果库存，再 detached 精确收敛
 - 换批是默认硬去重动作：桌面 Web、移动 Web 与扩展 side panel 都提交当前卡片 ID，后端继续叠加推荐历史和 `seen_items`；成功响应只写一条 `reshuffle` 批次事件。桌面端不再暴露“换一批时忽略当前”开关，也不会逐卡提交 `dismiss`。CLI 没有持久卡片列表，只复用后两层去重。
 - 平台定向作用域（PC Web 平台 Tab）：`serve / reshuffle / append` 的可选 `source_platform` 让 snapshot 只装载该 canonical 平台的候选并跳过跨平台保底补位，其后的 curator、MMR、多样性、文案、持久化与 shown 提交完全复用同一实现；返回前校验并丢弃跨平台泄漏行（记 ERROR）。数据流为 `PC Web tab → POST {reshuffle,append}.source_platform → RecommendationEngine → Storage 平台候选`，配套只读 `GET /api/recommendations/platform-availability` 提供 Tab 库存徽标。Tab 集合取“启用配置 ∪ 正库存 ∪ 已加载卡片”；首屏 `/api/config` 瞬断时按 1s / 2s / 4s / 8s 有界恢复，页签转入后台会取消重试定时器，恢复可见后重新水合并收敛。库存与选片共用同一份 canonical available 行集合，`total_available == sum(by_platform)`。移动 Web、扩展与 CLI 无平台 Tab，继续走不带平台的兼容路径。桌面保存页徽标另走首屏 `saved list → total → sidebar badge` 水合链，完整列表刷新用独立 generation fence 保证旧响应不能覆盖新状态。
@@ -742,6 +891,8 @@ flowchart LR
 详见[模块文档](modules/decision.md)和[评估合同](modules/discovery.md)。
 
 ### LLM Providers (`llm/`)
+- `LLMService` 绑定本次调用来源 → OpenAI 兼容接口丢弃已报告用量的响应 → `UsageRecorder.record_discarded` 逐次计价 → `llm_usage` → 调用成本及每日预算。观测仅在服务调用期生效，响应原文和工具参数不进入账本。
+- 服务失败 → 遍历异常链，区分状态码、请求编号和 token 数量 → 限流退避，付款要求停止重试，真实长度超限交由调用方缩小请求。偏好提取拆批与灵感生成重试共用这项判断。
 - 统一的多模型接口（OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go）
 - `[llm.instances.<id>]` 为每个端点保存独立 `provider_type` / Base URL / token / model；registry 以实例 ID 注册，同一个 adapter 可实例化多次。`default_chain` 可包含任意数量实例，失败与限流 cooldown 都只影响当前实例
 - `LLMService` 通过 caller bucket 选择 `[llm.routes.soul/discovery/recommendation/evaluation]`：默认继承全局链，`inherit=false` 时执行模块自己的完整链并严格禁止 spill 到全局链。旧 provider/model override 会投影为等价实例或派生实例
@@ -850,10 +1001,14 @@ PyInstaller + Ollama/Tailnet/可选模型资源
 可选关键词 grounding：在 `[discovery].inspiration_search_backends` 中加入 `parallel`；默认链不变，见 [Discovery](modules/discovery.md#可选-parallel-grounding)。也可加入 `keenable`，见 [Discovery](modules/discovery.md#可选-keenable-grounding)。
 
 ```text
+profile-based seeds → check archive setting and dislikes → balance domains → clear blocked parents → skip empty selections
+platform → regular or exploration pool → recent terms for prompt → await model and axis comparison → refresh active families → rank and allocate → recheck pool at enqueue
+inspiration generation → inspect rejection and causes → lower output cap once for recoverable size errors → parse or use the lane’s fallback
+proposed axes → same-interest match or vector merge → write evidence → accepted keywords by pool → credit each surviving axis once → separate search consumption and admission backfill
 query inspiration → configured provider chain
                   ├ optional Parallel Search MCP ← title / URL / excerpts  ← https://search.parallel.ai/mcp
                   ├ optional Keenable Search API ← title / URL / snippets  ← https://api.keenable.ai/v1/search/public
-                  → keyword grounding (no direct recommendation-pool writes)
+                  → keyword grounding → validate complete axes and terms → check references (no direct recommendation-pool writes)
 ```
 
 

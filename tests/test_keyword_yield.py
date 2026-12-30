@@ -72,6 +72,135 @@ def _age_used_at(db: Database, keyword_id: int, *, days_ago: int) -> None:
     db.conn.commit()
 
 
+def _legacy_search_card(db: Database, bvid: str, keyword_id: int) -> None:
+    item = DiscoveredContent(
+        bvid=bvid,
+        title="走访古桥",
+        source_strategy="search",
+        source_platform=_BILI,
+        source_keyword_id=keyword_id,
+    )
+    db.enqueue_discovery_candidates([discovered_content_to_candidate_write(item)])
+    db.conn.execute("UPDATE discovery_candidates SET status='cached' WHERE bvid=?", (bvid,))
+    db.conn.commit()
+    db.cache_content(
+        bvid,
+        title=item.title,
+        topic_group="建筑",
+        source="search",
+        source_platform=_BILI,
+        source_keyword_id=keyword_id,
+        style_key="deep_focus",
+        relevance_score=0.91,
+        pool_expression="看看古桥的结构",
+        pool_topic_label="走访古桥",
+    )
+
+
+def test_legacy_search_topic_is_resolved_only_on_read_in_both_pool_views(db: Database) -> None:
+    kid = _seed_used_keyword(db, _BILI, "古桥  Workshop")
+    _legacy_search_card(db, "BVlegacy", kid)
+    for platform in ("", _BILI):
+        snapshot = db.load_pool_serve_snapshot(limit=5, source_platform=platform)
+        assert [row["topic_key"] for row in snapshot.candidate_rows] == ["古桥workshop"]
+    assert db.get_pool_candidates()[0]["topic_key"] == "古桥workshop"
+    assert db.get_pool_candidates_for_platform(_BILI)[0]["topic_key"] == "古桥workshop"
+    assert db.conn.execute("SELECT topic_key FROM content_cache").fetchone()[0] == ""
+    assert db.conn.execute("SELECT topic_key FROM discovery_candidates").fetchone()[0] == ""
+
+
+def test_legacy_search_topic_matches_history_feedback_and_pending_siblings(db: Database) -> None:
+    from datetime import UTC, datetime
+
+    kid = _seed_used_keyword(db, _BILI, "古桥  Workshop")
+    ids = [f"BVlegacy{i}" for i in range(3)]
+    for bvid in ids:
+        _legacy_search_card(db, bvid, kid)
+    served = db.persist_pool_serve(
+        [
+            {"bvid": bvid, "confidence": 0.91, "expression": "看古桥", "topic": "建筑"}
+            for bvid in ids
+        ],
+        ids,
+    )
+    assert len(served.recommendation_ids) == 3
+    db.update_recommendation_feedback(served.recommendation_ids[0], feedback_type="dislike")
+    snapshot = db.load_pool_serve_snapshot(limit=5)
+    groups = (
+        snapshot.curator_signals,
+        snapshot.feedback_signals,
+        db.get_recent_recommendation_signals_since(since=datetime(2020, 1, 1, tzinfo=UTC)),
+        db.get_batch_dislike_signals(served.recommendation_ids[1:]),
+        db.get_recommendations(exclude_processed=True),
+    )
+    for records in groups:
+        assert records
+        assert all(record["topic_key"] == "古桥workshop" for record in records)
+        assert all("_search_item_key" not in record for record in records)
+    assert (
+        db.conn.execute("SELECT COUNT(*) FROM content_cache WHERE topic_key != ''").fetchone()[0]
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        "UPDATE discovery_candidates SET source_keyword_id = NULL",
+        "UPDATE discovery_candidates SET source_strategy = 'explore'",
+        "UPDATE discovery_candidates SET source_platform = 'douyin'",
+        "UPDATE discovery_candidates SET candidate_key = 'bilibili:BVother'",
+        "UPDATE discovery_candidates SET bvid = 'BVother'",
+        "UPDATE discovery_candidates SET topic_key = '已有来源'",
+        "UPDATE discovery_candidates SET status = 'pending_eval'",
+        "UPDATE discovery_candidates SET created_at = '2001-01-01'",
+        "UPDATE discovery_keywords SET platform = 'douyin'",
+        "UPDATE discovery_keywords SET keyword_kind = 'explore'",
+        "UPDATE discovery_keywords SET used_at = NULL",
+        "UPDATE discovery_keywords SET used_at = '2099-01-01'",
+        "UPDATE discovery_keywords SET used_at = '2001-01-01'",
+        "UPDATE discovery_keywords SET keyword = '  '",
+        "UPDATE content_cache SET source_keyword_id = NULL",
+        "UPDATE content_cache SET source = 'related_chain'",
+        "UPDATE content_cache SET discovered_at = '2001-01-01'",
+    ],
+)
+def test_legacy_search_topic_requires_matching_evidence(db: Database, mismatch: str) -> None:
+    kid = _seed_used_keyword(db, _BILI, "古桥  Workshop")
+    _legacy_search_card(db, "BVlegacy", kid)
+    db.conn.execute(mismatch)
+    db.conn.commit()
+    assert db.get_pool_candidates()[0]["topic_key"] == ""
+
+
+def test_stored_topic_wins_without_looking_up_a_legacy_query(db: Database) -> None:
+    kid = _seed_used_keyword(db, _BILI, "古桥  Workshop")
+    _legacy_search_card(db, "BVlegacy", kid)
+    db.conn.execute("UPDATE content_cache SET topic_key = '原有方向'")
+    db.conn.commit()
+    queries: list[str] = []
+    db.conn.set_trace_callback(queries.append)
+    try:
+        assert db.get_pool_candidates()[0]["topic_key"] == "原有方向"
+    finally:
+        db.conn.set_trace_callback(None)
+    assert not any("discovery_keywords" in query for query in queries)
+
+
+def test_legacy_search_topics_share_one_lookup_per_page(db: Database) -> None:
+    queries: list[str] = []
+    for index in range(4):
+        kid = _seed_used_keyword(db, _BILI, f"桥梁 {index}")
+        _legacy_search_card(db, f"BVbridge{index}", kid)
+    db.conn.set_trace_callback(queries.append)
+    try:
+        rows = db.get_pool_candidates(limit=4, max_per_topic_group=0)
+    finally:
+        db.conn.set_trace_callback(None)
+    assert {row["topic_key"] for row in rows} == {f"桥梁{i}" for i in range(4)}
+    assert sum("discovery_keywords" in query for query in queries) == 1
+
+
 # ── DAO: increment idempotency + counting ────────────────────────────
 
 
@@ -105,6 +234,31 @@ class TestIncrementKeywordYield:
 
 
 class TestRetireZeroYield:
+    def test_wait_for_all_pending_stages_before_retiring_a_zero_yield_word(
+        self, db: Database
+    ) -> None:
+        kid = _seed_used_keyword(db, _BILI, "等待评分")
+        _age_used_at(db, kid, days_ago=1)
+        item = DiscoveredContent(bvid="BVwait", title="等待评分", source_keyword_id=kid)
+        db.enqueue_discovery_candidates([discovered_content_to_candidate_write(item)])
+
+        def assert_still_waiting() -> None:
+            assert db.retire_duplicate_only_keywords([kid]) == 0
+            assert db.retire_zero_yield_keywords(_BILI, min_age_minutes=60) == 0
+
+        assert_still_waiting()
+        [row] = db.claim_discovery_candidates_for_eval(limit=1)
+        assert_still_waiting()
+        assert (
+            db.update_discovery_candidate_evaluations(
+                [{"candidate_id": row["id"], "status": "evaluated", "relevance_score": 0.8}]
+            )
+            == 1
+        )
+        assert_still_waiting()
+        db.reject_discovery_candidate(row["id"], status="rejected_franchise_quota")
+        assert db.retire_zero_yield_keywords(_BILI, min_age_minutes=60) == 1
+
     def test_retires_old_zero_yield_used_word(self, db: Database) -> None:
         kid = _seed_used_keyword(db, _BILI, "barren")
         _age_used_at(db, kid, days_ago=1)
@@ -273,6 +427,81 @@ def _scored(content_id: str, score: float) -> dict[str, Any]:
         "topic_group": "tech",
         "style_key": "deep_dive",
     }
+
+
+@pytest.mark.asyncio
+async def test_explore_credits_only_the_first_word_that_produced_an_admitted_video(
+    db: Database,
+) -> None:
+    from datetime import UTC, datetime
+
+    from openbiliclaw.config import DiscoveryConfig
+    from openbiliclaw.discovery.inspiration import AxisRow
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.runtime.keyword_fetch import KeywordFetchCoordinator
+
+    from .test_explore_strategy import FakeBilibiliClient
+
+    ordinary = _seed_used_keyword(db, _BILI, "城市声音")
+    axis = AxisRow("历史", "城市声景", "subgenre", "explore")
+    db.upsert_inspiration_axes([axis], bump_usage=False)
+    words = ["城市声音", "街头录音"]
+    db.insert_pending_keywords(
+        _BILI,
+        words,
+        "dig",
+        keyword_kind="explore",
+        metadata_by_keyword={word: {"angle_id": axis.axis_id} for word in words},
+    )
+    first, second = [
+        row["id"]
+        for row in db.conn.execute(
+            "SELECT id FROM discovery_keywords WHERE keyword_kind='explore' ORDER BY id"
+        )
+    ]
+    client = FakeBilibiliClient(
+        {
+            words[0]: [{"bvid": "BVone", "title": "钟楼报时"}],
+            words[1]: [
+                {"bvid": "BVone", "title": "钟楼报时"},
+                {"bvid": "BVtwo", "title": "河岸蝉鸣"},
+            ],
+        }
+    )
+    model = _ScoringLLM([_scored("BVone", 0.90), _scored("BVtwo", 0.20)])
+    strategy = ExploreStrategy(
+        llm_service=model,
+        bilibili_client=client,
+        keyword_fetch=KeywordFetchCoordinator(
+            database=db, discovery_config=DiscoveryConfig(unified_keyword_planner_enabled=True)
+        ),
+        llm_evaluation=False,
+    )
+    profile = _build_profile()
+    candidates = await strategy.discover(profile)
+    assert model.calls == []
+    assert [item.bvid for item in candidates] == ["BVone", "BVtwo"]
+    db.enqueue_discovery_candidates(
+        [discovered_content_to_candidate_write(item) for item in candidates]
+    )
+    assert db.keyword_yield_count(first) == db.keyword_yield_count(second) == 0
+
+    engine = ContentDiscoveryEngine(llm_service=model, database=db)
+    pipeline = DiscoveryCandidatePipeline(
+        database=db, discovery_engine=engine, pool_target_count=30
+    )
+    result = await pipeline.drain_pending(profile=profile, batch_size=30)
+    assert result["cached"] == 1
+    assert len(model.calls) == 1
+    assert db.keyword_yield_count(first) == 1
+    assert db.keyword_yield_count(second) == db.keyword_yield_count(ordinary) == 0
+    assert [item.source_keyword_id for item in candidates] == [first, second]
+    db.backfill_inspiration_axis_yield(window_days=30, now=datetime.now(UTC))
+    counts = db.conn.execute(
+        "SELECT window_uses, admissions FROM discovery_inspiration_axis WHERE axis_id=?",
+        (axis.axis_id,),
+    ).fetchone()
+    assert tuple(counts) == (2, 1)
 
 
 @pytest.mark.asyncio

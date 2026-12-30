@@ -6,8 +6,8 @@ import asyncio
 import inspect
 import json
 import logging
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import uuid4
@@ -65,7 +65,7 @@ from .schemas import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Generator, Iterator
 
     from openbiliclaw.recommendation.director.runtime import DirectorRuntime
     from openbiliclaw.recommendation.director.store import BatchInstance
@@ -144,6 +144,117 @@ def _suppress_exceptions(label: str) -> Iterator[None]:
         yield
     except Exception:
         logger.warning("%s failed", label, exc_info=True)
+
+
+def _dislike_reader(soul: object, profile: object) -> Callable[[], list[str]]:
+    """Keep a copy of the starting policy if the effective preferences cannot be read."""
+    preferences = getattr(profile, "preferences", None)
+    initial = getattr(preferences, "disliked_topics", None) or ()
+    fallback = [str(item).strip() for item in initial if str(item).strip()]
+
+    def latest_dislikes() -> list[str]:
+        getter = getattr(soul, "get_effective_disliked_topics", None)
+        if not callable(getter):
+            return fallback
+        try:
+            return [str(item).strip() for item in getter() if str(item).strip()]
+        except Exception:
+            logger.warning(
+                "OpenClaw effective dislike read failed; using profile snapshot", exc_info=True
+            )
+            return fallback
+
+    return latest_dislikes
+
+
+async def _cached_recommendations(
+    database: Any,
+    *,
+    limit: int,
+    scope: str,
+    excluded: set[str],
+    latest_dislikes: Callable[[], list[str]],
+    extend: bool,
+) -> list[dict[str, Any]]:
+    """Find a clean page before consuming a new batch from the pool."""
+    from openbiliclaw.llm.task_options import call_accepts_keyword
+    from openbiliclaw.recommendation.exclusion import DislikeMatcher, filter_recommendation_rows
+
+    stream = getattr(database, "iter_pending_recommendation_windows", None) if extend else None
+    narrow = bool(scope) and callable(stream) and call_accepts_keyword(stream, "source_platform")
+
+    def history() -> Generator[dict[str, Any], None, None]:
+        if callable(stream):
+            options = {"source_platform": scope} if narrow else {}
+            with closing(stream(window_size=limit, **options)) as windows:
+                for page in windows:
+                    yield from page
+            return
+        read = getattr(database, "get_recommendations", None)
+        if callable(read):
+            try:
+                rows = read(limit=limit, exclude_processed=True)
+            except TypeError:
+                rows = read(limit=limit)
+            yield from rows
+
+    def read(disliked_topics: list[str]) -> list[dict[str, Any]]:
+        matcher = DislikeMatcher(disliked_topics)
+        clean: list[dict[str, Any]] = []
+        fallback: list[dict[str, Any]] = []
+        with closing(history()) as rows:
+            for position, row in enumerate(rows):
+                if not isinstance(row, dict) or _as_text(row.get("feedback_type")):
+                    continue
+                if (
+                    scope
+                    and (
+                        row.get("source_id")
+                        or normalize_source_platform(row.get("source_platform"))
+                    )
+                    != scope
+                ):
+                    continue
+                if excluded and any(
+                    _as_text(row.get(key)) in excluded for key in ("item_key", "content_id", "bvid")
+                ):
+                    continue
+                matched = matcher.match(row)
+                if matched is None:
+                    clean.append(row)
+                    if len(clean) == limit:
+                        break
+                elif matched == "phrase" and position < limit:
+                    # Only restore the original page if no clean alternative exists.
+                    fallback.append(row)
+        if not clean and fallback and narrow and callable(stream):
+            # A scoped query has a different first page. Never expand the
+            # phrase-only fallback to older items just because SQL skipped
+            # other platforms. The ordinary clean path needs no second read.
+            with closing(stream(window_size=limit)) as windows:
+                head = {r["id"] for r in next(windows, []) if isinstance(r, dict) and r.get("id")}
+            fallback = [row for row in fallback if row.get("id") in head]
+        return clean or fallback
+
+    async def load(topics: list[str]) -> list[dict[str, Any]]:
+        # A worker owns the cursor for its entire lifetime. SQLite's private
+        # in-memory database exists only on the original connection.
+        if callable(stream) and str(getattr(database, "_db_path", "")) != ":memory:":
+            return await asyncio.to_thread(read, topics)
+        return read(topics)
+
+    topics = latest_dislikes()
+    selected = await load(topics)
+    current = latest_dislikes()
+    if current == topics:
+        return selected
+    # One rescan can restore cards the first pass had to skip. Further
+    # changes can only remove rows, never cause an unbounded read loop.
+    selected = await load(current)
+    latest = latest_dislikes()
+    if latest != current:
+        return filter_recommendation_rows(selected, latest, restore_on_total_fuzzy_match=False)
+    return selected
 
 
 def _recommendation_from_row(row: dict[str, object]) -> RecommendationItem:
@@ -230,6 +341,31 @@ def _recommendation_from_object(item: object) -> RecommendationItem:
         "up_mid": getattr(content, "up_mid", 0),
     }
     return _recommendation_from_row(row)
+
+
+def _live_recommendations(
+    items: list[Any],
+    *,
+    scope: str,
+    excluded: set[str],
+    limit: int,
+    disliked_topics: list[str],
+) -> RecommendationResponse:
+    """Retain structured topics, tags and descriptions until the last dislike check."""
+    from openbiliclaw.recommendation.exclusion import filter_recommendation_objects
+
+    accepted: list[RecommendationItem] = []
+    for raw in filter_recommendation_objects(items, disliked_topics):
+        item = _recommendation_from_object(raw)
+        source = item.source_id or item.source_platform
+        if scope and source and source != scope:
+            continue
+        if excluded and excluded.intersection((item.item_key, item.content_id, item.bvid)):
+            continue
+        accepted.append(item)
+        if len(accepted) == limit:
+            break
+    return RecommendationResponse(items=accepted)
 
 
 def _delight_from_row(row: dict[str, object]) -> DelightItem:
@@ -580,29 +716,7 @@ class OpenClawAdapter:
         excluded = {str(item).strip() for item in (excluded_item_ids or []) if str(item).strip()}
         try:
             profile = await self.services.soul_engine.get_profile()
-            fallback_dislikes = [
-                str(item).strip()
-                for item in getattr(profile.preferences, "disliked_topics", [])
-                if str(item).strip()
-            ]
-
-            def latest_dislikes() -> list[str]:
-                getter = getattr(
-                    self.services.soul_engine,
-                    "get_effective_disliked_topics",
-                    None,
-                )
-                if not callable(getter):
-                    return fallback_dislikes
-                try:
-                    return [str(item).strip() for item in getter() if str(item).strip()]
-                except Exception:
-                    logger.warning(
-                        "OpenClaw effective dislike read failed; using profile snapshot",
-                        exc_info=True,
-                    )
-                    return fallback_dislikes
-
+            latest_dislikes = _dislike_reader(self.services.soul_engine, profile)
             rows: list[dict[str, object]] | None = None
             if refresh_if_needed:
                 refresh = getattr(self.services.runtime_controller, "refresh_if_needed", None)
@@ -623,43 +737,14 @@ class OpenClawAdapter:
                             "OpenClaw recommend refresh failed; "
                             "falling back to cached recommendations."
                         )
-                get_recommendations = getattr(self.services.database, "get_recommendations", None)
-                if callable(get_recommendations):
-                    history_limit = limit
-                    try:
-                        stored_rows = get_recommendations(
-                            limit=history_limit,
-                            exclude_processed=True,
-                        )
-                    except TypeError:
-                        stored_rows = get_recommendations(limit=history_limit)
-                    rows = [
-                        row
-                        for row in stored_rows
-                        if isinstance(row, dict)
-                        and not str(row.get("feedback_type", "") or "").strip()
-                        and (
-                            not scope
-                            or (
-                                row.get("source_id")
-                                or normalize_source_platform(row.get("source_platform"))
-                            )
-                            == scope
-                        )
-                        and not excluded.intersection(
-                            {
-                                _as_text(row.get("item_key")),
-                                _as_text(row.get("content_id")),
-                                _as_text(row.get("bvid")),
-                            }
-                        )
-                    ]
-                    if rows:
-                        from openbiliclaw.recommendation.exclusion import (
-                            filter_recommendation_rows,
-                        )
-
-                        rows = filter_recommendation_rows(rows, latest_dislikes())[:limit]
+                rows = await _cached_recommendations(
+                    self.services.database,
+                    limit=limit,
+                    scope=scope,
+                    excluded=excluded,
+                    latest_dislikes=latest_dislikes,
+                    extend=not realtime,
+                )
             # A fresh one-shot runtime has canonical pool rows but no
             # recommendation-history rows yet.  Only return the history fast
             # path when it actually has entries; otherwise serve the newly
@@ -688,29 +773,13 @@ class OpenClawAdapter:
                 )
         except Exception as exc:  # pragma: no cover - defensive adapter boundary
             raise AdapterOperationError("Failed to generate recommendations.") from exc
-        response_items = [_recommendation_from_object(item) for item in items]
-        if response_items:
-            from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
-
-            filtered_rows = filter_recommendation_rows(
-                [asdict(item) for item in response_items],
-                latest_dislikes(),
-            )
-            response_items = [RecommendationItem(**row) for row in filtered_rows]
-        if scope:
-            response_items = [
-                item
-                for item in response_items
-                if (item.source_id or item.source_platform) == scope
-                or (not item.source_id and not item.source_platform)
-            ]
-        if excluded:
-            response_items = [
-                item
-                for item in response_items
-                if not excluded.intersection({item.item_key, item.content_id, item.bvid})
-            ]
-        return RecommendationResponse(items=response_items[:limit])
+        return _live_recommendations(
+            items,
+            scope=scope,
+            excluded=excluded,
+            limit=limit,
+            disliked_topics=latest_dislikes() if items else [],
+        )
 
     async def reshuffle(
         self,
@@ -785,6 +854,7 @@ class OpenClawAdapter:
         excluded = [str(item).strip() for item in (excluded_item_ids or []) if str(item).strip()]
         try:
             profile = await self.services.soul_engine.get_profile()
+            latest_dislikes = _dislike_reader(self.services.soul_engine, profile)
             engine = self.services.recommendation_engine
             method = getattr(
                 engine,
@@ -818,44 +888,17 @@ class OpenClawAdapter:
                     )
                     or []
                 )
-            response_items = [_recommendation_from_object(item) for item in items]
+            return _live_recommendations(
+                items,
+                scope=scope,
+                excluded=set(excluded),
+                limit=limit,
+                disliked_topics=latest_dislikes() if items else [],
+            )
         except (AdapterOperationError, AdapterValidationError):
             raise
         except Exception as exc:  # pragma: no cover - defensive adapter boundary
             raise AdapterOperationError(f"Failed to {operation} recommendations.") from exc
-        if response_items:
-            from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
-
-            get_effective_dislikes = getattr(
-                self.services.soul_engine,
-                "get_effective_disliked_topics",
-                None,
-            )
-            disliked_topics = (
-                [str(item).strip() for item in get_effective_dislikes() if str(item).strip()]
-                if callable(get_effective_dislikes)
-                else []
-            )
-            filtered_rows = filter_recommendation_rows(
-                [asdict(item) for item in response_items],
-                disliked_topics,
-            )
-            response_items = [RecommendationItem(**row) for row in filtered_rows]
-        if scope:
-            response_items = [
-                item
-                for item in response_items
-                if (item.source_id or item.source_platform) == scope
-                or (not item.source_id and not item.source_platform)
-            ]
-        if excluded:
-            excluded_set = set(excluded)
-            response_items = [
-                item
-                for item in response_items
-                if not excluded_set.intersection({item.item_key, item.content_id, item.bvid})
-            ]
-        return RecommendationResponse(items=response_items[:limit])
 
     async def submit_feedback(self, request: FeedbackRequest) -> FeedbackResponse:
         """Persist recommendation feedback and trigger downstream learning hooks."""
@@ -989,19 +1032,32 @@ class OpenClawAdapter:
     ) -> DelightFeedbackResponse:
         """Record a view, reaction or contextual chat on a delight card."""
         identifier = request.bvid or request.content_id
-        if request.response == "view":
-            marker = getattr(self.services.database, "mark_delight_notified", None)
-            if callable(marker):
-                marker(identifier)
-            return DelightFeedbackResponse(ok=True, action="viewed", bvid=request.bvid)
-
-        if request.response == "dismiss":
-            marker = getattr(self.services.runtime_controller, "mark_delight_seen", None)
-            if not callable(marker):
-                marker = getattr(self.services.database, "mark_delight_seen", None)
-            if callable(marker):
-                marker(identifier)
-            return DelightFeedbackResponse(ok=True, action="dismissed", bvid=request.bvid)
+        if request.response in ("view", "dismiss"):
+            dismiss = request.response == "dismiss"
+            resolve = getattr(self.services.database, "resolve_pending_delight_bvid", None)
+            target = (
+                resolve(
+                    bvid=request.bvid,
+                    content_id=request.content_id,
+                    source_platform=request.source_platform,
+                    permanent=dismiss,
+                )
+                if callable(resolve)
+                else identifier
+            )
+            if dismiss:
+                marker = getattr(self.services.runtime_controller, "mark_delight_seen", None)
+                if not callable(marker):
+                    marker = getattr(self.services.database, "mark_delight_seen", None)
+            else:
+                marker = getattr(self.services.database, "mark_delight_viewed", None)
+                if not callable(marker):
+                    marker = getattr(self.services.database, "mark_delight_notified", None)
+            if target and callable(marker):
+                marker(target)
+            return DelightFeedbackResponse(
+                ok=True, action="dismissed" if dismiss else "viewed", bvid=request.bvid
+            )
 
         if request.response == "chat":
             message = (
@@ -1036,6 +1092,8 @@ class OpenClawAdapter:
                     "feedback_type": request.response,
                     "event_namespace": "recommendation",
                     "source": "delight_response",
+                    # "web" can mean either the producer or an explicit web item.
+                    "delight_target_platform": normalize_source_platform(request.source_platform),
                     "profile_update_owner": "content_feedback",
                 },
             )
@@ -1058,13 +1116,29 @@ class OpenClawAdapter:
                 metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
                 stored_id = _as_text(metadata.get("bvid"), _as_text(metadata.get("content_id")))
                 stored_type = _as_text(metadata.get("feedback_type")).lower()
-                if stored_id != identifier or stored_type != request.response:
+                stored_platform = normalize_source_platform(metadata.get("source_platform"))
+                requested_platform = normalize_source_platform(request.source_platform or "web")
+                if (
+                    stored_id != identifier
+                    or stored_type != request.response
+                    or stored_platform != requested_platform
+                    or (
+                        "delight_target_platform" in metadata
+                        and metadata["delight_target_platform"]
+                        != normalize_source_platform(request.source_platform)
+                    )
+                    or metadata.get("source") != "delight_response"
+                ):
                     raise AdapterValidationError(
                         "request_id was already used for a different delight reaction."
                     )
 
+            project = getattr(self.services.database, "project_delight_feedback", None)
             execute_write = getattr(self.services.database, "_execute_write", None)
-            if callable(execute_write):
+            projected_bvid = identifier
+            if callable(project):
+                projected_bvid = project(item_receipt.event_id, duplicate=item_receipt.duplicate)
+            elif callable(execute_write):
                 clauses: list[str] = []
                 params: list[object] = []
                 bvid = str(request.bvid or "").strip()
@@ -1110,16 +1184,16 @@ class OpenClawAdapter:
                             f"WHERE {where_sql}",
                             tuple(params),
                         )
-            if request.response == "dislike":
+            if projected_bvid and request.response == "dislike":
                 marker = getattr(self.services.runtime_controller, "mark_delight_sent", None)
                 if not callable(marker):
                     marker = getattr(self.services.database, "mark_delight_notified", None)
                 if callable(marker):
-                    marker(identifier)
+                    marker(projected_bvid)
             immediate = getattr(
                 self.services.soul_engine, "record_immediate_feedback_cognition", None
             )
-            if item_receipt.inserted and callable(immediate):
+            if projected_bvid is not None and item_receipt.inserted and callable(immediate):
                 with _suppress_exceptions("delight feedback cognition follow-up"):
                     immediate(
                         feedback_type=request.response,

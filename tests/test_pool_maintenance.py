@@ -172,6 +172,89 @@ def test_strict_publication_preference_counts_effective_inventory_only(tmp_path:
     assert db.conn.execute("SELECT COUNT(*) FROM content_cache").fetchone()[0] == 2
 
 
+def test_strict_publication_window_filters_copy_before_counts_and_limits(tmp_path: Path) -> None:
+    db = _database(tmp_path)
+    try:
+        for index, (key, platform, published) in enumerate(
+            [
+                ("BVold", "bilibili", "2025-07-12"),
+                ("BVmissing", "bilibili", ""),
+                ("BVinvalid", "bilibili", "invalid"),
+                ("BVcurrent", "bilibili", "2026-07-12T10:00:00Z"),
+                ("ZHanswer", "zhihu", "2025-07-12"),
+            ]
+        ):
+            db.cache_content(
+                key,
+                title=f"备用内容{index}",
+                source="search",
+                source_platform=platform,
+                content_url=(
+                    "https://www.zhihu.com/question/1/answer/2"
+                    if platform == "zhihu"
+                    else f"https://www.bilibili.com/video/{key}"
+                ),
+                relevance_score=0.96 - index * 0.01,
+                published_at=published,
+                topic_group="摄影",
+                style_key="tutorial",
+            )
+        db.set_publication_date_preference(
+            PublicationDatePreference(
+                preset="custom", start_date="2026-01-01", end_date="2026-12-31", weight=1.0
+            )
+        )
+        inventory = db.count_pool_readiness()
+        assert inventory["raw"] == inventory["pending"] == 2
+        assert inventory["admitted_pending_copy"] == inventory["admitted_pending_available"] == 2
+        for priority in (False, True):
+            rows = db.get_pool_candidates_needing_copy(limit=2, eligible_available_first=priority)
+            assert [row["bvid"] for row in rows] == ["BVcurrent", "ZHanswer"]
+
+        db.set_publication_date_preference(
+            PublicationDatePreference(
+                preset="custom", start_date="2026-01-01", end_date="2026-12-31", weight=0.8
+            )
+        )
+        assert db.count_pool_readiness()["admitted_pending_copy"] == 5
+        assert db.get_pool_candidates_needing_copy(limit=1)[0]["bvid"] == "BVold"
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("path", ["backfill", "delight", "delight_sync"])
+def test_strict_date_applies_before_cached_backfill_and_delight_limits(
+    tmp_path: Path, path: str
+) -> None:
+    db = _database(tmp_path)
+    try:
+        _seed_ready(
+            db,
+            "BVpast",
+            topic_group="鸟鸣",
+            published_at="2025-02-01T12:00:00Z",
+            relevance_score=0.95,
+        )
+        _seed_ready(db, "BVnow", topic_group="观鸟", published_at="2026-02-01T12:00:00Z")
+
+        def first() -> str:
+            if path == "backfill":
+                return str(db.get_unrecommended_content(limit=1)[0]["bvid"])
+            rows = db.get_pool_candidates_needing_delight_score(
+                limit=1, min_delight_score_for_reason=0.8 if path == "delight_sync" else None
+            )
+            return str(rows[0]["bvid"])
+
+        db.set_publication_date_preference(
+            PublicationDatePreference(preset="custom", start_date="2026-01-01", weight=1.0)
+        )
+        assert first() == "BVnow"
+        db.set_publication_date_preference(None)
+        assert first() == "BVpast"
+    finally:
+        db.close()
+
+
 def test_user_b_source_trim_defers_to_ten_available_zhihu_rows(tmp_path: Path) -> None:
     db = _database(tmp_path)
     sources = ("zhihu-creator", "zhihu-hot", "zhihu-feed", "zhihu-related")

@@ -10,19 +10,27 @@ and the B站 controller path in ``test_refresh_runtime.py``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from openbiliclaw.discovery.candidate_pipeline import DiscoveryCandidatePipeline
+from openbiliclaw.discovery.engine import ContentDiscoveryEngine
+from openbiliclaw.discovery.strategies.search import SearchStrategy
+from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
 from openbiliclaw.runtime.keyword_fetch import (
+    BilibiliSearchBatch,
     ClaimedKeyword,
     KeywordFetchCoordinator,
     mark_keyword_terminal_from_xhs_task,
     requeue_keyword_from_xhs_rate_limit,
 )
 from openbiliclaw.storage.database import Database
+
+from .test_search_strategy import FakeBilibiliClient, FakeLLMService, _build_profile
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -49,6 +57,196 @@ def _statuses(db: Database, platform: str = "xiaohongshu") -> dict[str, str]:
         (platform,),
     ).fetchall()
     return {str(r["keyword"]): str(r["status"]) for r in rows}
+
+
+# ── Bilibili page results ───────────────────────────────────────────────
+
+
+def _claim_search_words(
+    db: Database, queries: list[str]
+) -> tuple[KeywordFetchCoordinator, BilibiliSearchBatch]:
+    db.insert_pending_keywords("bilibili", queries, "dig")
+    coord = KeywordFetchCoordinator(database=db, discovery_config=_DiscoveryCfg(True))
+    return coord, BilibiliSearchBatch(coord.claim("bilibili"))
+
+
+async def test_cooldown_while_waiting_between_pages_returns_unused_terms(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    class Client(FakeBilibiliClient):
+        remaining = 0.0
+
+        def search_cooldown_remaining(self) -> float:
+            return self.remaining
+
+    client = Client({"街拍": [{"bvid": "BVphoto", "title": "街拍"}]})
+
+    async def enter_cooldown(delay: float) -> None:
+        client.remaining = 5.0
+
+    monkeypatch.setattr(asyncio, "sleep", enter_cooldown)
+    coord, batch = _claim_search_words(db, ["街拍", "蓝染"])
+    strategy = SearchStrategy(FakeLLMService("{}"), client, llm_evaluation=False)
+    await strategy.discover(_build_profile(), queries=list(batch), keyword_ids=batch)
+    batch.settle(coord, batch_result=True)
+
+    assert client.calls == ["街拍"]
+    assert _statuses(db, "bilibili") == {"街拍": "used", "蓝染": "pending"}
+
+
+@pytest.mark.parametrize(
+    ("ordinary", "recent", "status", "attempts"),
+    [
+        ("empty", "hit", "used", 0),
+        ("hit", "timeout", "used", 0),
+        ("failed", "empty", "failed", 1),
+        ("timeout", "empty", "pending", 0),
+        ("empty", "cancelled", "pending", 0),
+        ("hit", "cancelled", "used", 0),
+    ],
+)
+async def test_search_merges_page_results_once_per_claimed_term(
+    db: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    ordinary: str,
+    recent: str,
+    status: str,
+    attempts: int,
+) -> None:
+
+    async def skip_delay(delay: float) -> None:
+        pass
+
+    class Client:
+        async def search(self, query: str, **kwargs: Any) -> list[dict[str, str]]:
+            result = recent if kwargs.get("order") == "pubdate" else ordinary
+            if result == "cancelled":
+                raise asyncio.CancelledError
+            if result == "timeout":
+                raise RuntimeError("wrapped timeout") from TimeoutError()
+            if result == "failed":
+                raise RuntimeError("invalid query")
+            return [{"bvid": "BVphoto", "title": "街拍"}] if result == "hit" else []
+
+    monkeypatch.setattr(asyncio, "sleep", skip_delay)
+    coord, batch = _claim_search_words(db, ["街拍"])
+    strategy = SearchStrategy(
+        FakeLLMService("{}"), Client(), llm_evaluation=False, recent_lane_queries_per_run=1
+    )
+    try:
+        await strategy.discover(_build_profile(), queries=list(batch), keyword_ids=batch)
+        assert recent != "cancelled"
+    except asyncio.CancelledError:
+        assert recent == "cancelled"
+    batch.settle(coord, batch_result=None)
+
+    row = db.conn.execute("SELECT status, attempts FROM discovery_keywords").fetchone()
+    assert tuple(row) == (status, attempts)
+
+
+async def test_larger_supply_retry_reuses_the_whole_successful_page(db: Database) -> None:
+
+    db.cache_content("BVseen", title="已见", source="search")
+    coord, batch = _claim_search_words(db, ["街拍"])
+    client = FakeBilibiliClient(
+        {"街拍": [{"bvid": bvid, "title": "街拍"} for bvid in ["BVseen", "BVa", "BVb", "BVc"]]}
+    )
+    llm = FakeLLMService("{}")
+    engine = ContentDiscoveryEngine(llm_service=llm, database=db)
+    engine.register_strategy(SearchStrategy(llm, client))
+    pipeline = DiscoveryCandidatePipeline(
+        database=db, discovery_engine=engine, pool_target_count=30, candidate_fetch_oversample=1
+    )
+    supply = await pipeline.ensure_pending_supply(
+        profile=_build_profile(),
+        strategies=["search"],
+        limit=2,
+        target_pending=2,
+        keywords=list(batch),
+        keyword_ids=batch,
+    )
+    batch.settle(coord, batch_result=True)
+
+    assert supply["attempts"] == 2
+    assert supply["inserted"] == 3
+    assert {row["bvid"] for row in db.claim_discovery_candidates_for_eval(limit=10)} == {
+        "BVa",
+        "BVb",
+        "BVc",
+    }
+    assert not llm.calls
+    assert client.calls == ["街拍"]
+
+
+@pytest.mark.parametrize("error", [False, True])
+async def test_supply_retry_fetches_only_unresolved_pages_in_original_order(
+    db: Database, monkeypatch: pytest.MonkeyPatch, error: bool
+) -> None:
+
+    async def skip_delay(delay: float) -> None:
+        pass
+
+    monkeypatch.setattr(asyncio, "sleep", skip_delay)
+    coord, batch = _claim_search_words(db, ["街拍", "蓝染", "园艺"])
+    client = FakeBilibiliClient(
+        {"街拍": [{"bvid": "BVa", "title": "街拍"}], "园艺": [{"bvid": "BVc", "title": "园艺"}]},
+        failing_queries={"蓝染"} if error else set(),
+    )
+    model = FakeLLMService("{}")
+    engine = ContentDiscoveryEngine(llm_service=model, database=db)
+    engine.register_strategy(SearchStrategy(model, client))
+
+    async def produce() -> list[tuple[str, int | None]]:
+        items = await engine.produce_candidates(
+            _build_profile(), strategies=["search"], keywords=list(batch), keyword_ids=batch
+        )
+        return [(item.bvid, item.source_keyword_id) for item in items]
+
+    assert await produce() == [("BVa", batch["街拍"]), ("BVc", batch["园艺"])]
+    client.failing_queries.clear()
+    client.results_by_query["蓝染"] = [{"bvid": "BVb", "title": "蓝染"}]
+    assert await produce() == [
+        ("BVa", batch["街拍"]),
+        ("BVb", batch["蓝染"]),
+        ("BVc", batch["园艺"]),
+    ]
+    assert client.calls == ["街拍", "蓝染", "园艺", "蓝染"]
+    batch.settle(coord, batch_result=True)
+    assert list(_statuses(db, "bilibili").values()) == ["used"] * 3
+
+
+async def test_raw_search_pages_are_bound_to_request_client_and_claim(db: Database) -> None:
+
+    coord, batch = _claim_search_words(db, ["街拍"])
+    model = FakeLLMService("{}")
+    engine = ContentDiscoveryEngine(llm_service=model, database=db)
+    client = FakeBilibiliClient({"街拍": [{"bvid": "BVfirst", "title": "街拍"}]})
+    strategy = SearchStrategy(model, client)
+    engine.register_strategy(strategy)
+
+    async def produce(words: BilibiliSearchBatch) -> str:
+        [item] = await engine.produce_candidates(
+            _build_profile(), strategies=["search"], keywords=list(words), keyword_ids=words
+        )
+        return item.bvid
+
+    assert await produce(batch) == "BVfirst"
+    assert await produce(batch) == "BVfirst"
+    strategy.page_size += 1
+    assert await produce(batch) == "BVfirst"
+    strategy.publication_preference = PublicationDatePreference(
+        preset="custom", start_date="2026-01-01", weight=1.0
+    )
+    assert await produce(batch) == "BVfirst"
+    assert len(client.calls) == 3
+    other = FakeBilibiliClient({"街拍": [{"bvid": "BVsecond", "title": "街拍"}]})
+    strategy.bilibili_client = other
+    assert await produce(batch) == "BVsecond"
+    batch.settle(coord, batch_result=True)
+    new_batch = BilibiliSearchBatch([ClaimedKeyword(100, "街拍")])
+    assert await produce(new_batch) == "BVsecond"
+    assert len(other.calls) == 2
 
 
 # ── flag gate ────────────────────────────────────────────────────────────

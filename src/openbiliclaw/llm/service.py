@@ -8,6 +8,7 @@ import uuid
 from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 from openbiliclaw.diagnostics_alerts import record_diagnostics_alert
@@ -15,6 +16,8 @@ from openbiliclaw.soul.profile import SoulProfile, preference_layer_from_dict
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
 
 from .base import (
+    _LLM_PAYMENT_STATUS,
+    _LLM_RATE_STATUS,
     LLMBudgetExhaustedError,
     LLMProviderError,
     LLMRateLimitError,
@@ -230,7 +233,6 @@ class LLMProviderExecutionError(LLMServiceError):
 # Legacy providers can surface payment errors as text alone, sometimes
 # beneath an otherwise generic "429" wrapper.
 _BILLING_ERROR_MARKERS = (
-    "402",
     "quota exceeded",
     "payment required",
     "insufficient balance",
@@ -242,7 +244,6 @@ _BILLING_ERROR_MARKERS = (
 )
 _RATE_LIMIT_ERROR_MARKERS = (
     "rate limit",
-    "429",
     "cooling down",
     "too many requests",
     "resource exhausted",
@@ -268,12 +269,19 @@ def is_llm_rate_limit_error(exc: BaseException, *, retryable_only: bool = False)
             if retryable_only and not current.retry_after_backoff:
                 return False
             matched = True
+        payment_required = bool(_LLM_PAYMENT_STATUS.search(message))
         if retryable_only and (
-            "insufficient_quota" in message
+            payment_required
+            or "insufficient_quota" in message
             or any(marker in message for marker in _BILLING_ERROR_MARKERS)
         ):
             return False
-        matched = matched or any(marker in message for marker in _RATE_LIMIT_ERROR_MARKERS)
+        matched = (
+            matched
+            or payment_required
+            or bool(_LLM_RATE_STATUS.search(message))
+            or any(marker in message for marker in _RATE_LIMIT_ERROR_MARKERS)
+        )
         if matched and not retryable_only:
             return True
         current = current.__cause__ or current.__context__
@@ -397,8 +405,8 @@ class LLMService:
     registry: SupportsComplete
     memory: MemoryManager
     # v0.3.26+: optional usage ledger sink. When supplied, every
-    # successful LLM response is written to the ``llm_usage`` table so
-    # ``openbiliclaw cost`` can report daily spend. Default None
+    # successful response and reported usage of discarded OpenAI-compatible
+    # attempts contribute to ``openbiliclaw cost``. Default None
     # preserves prior behaviour for tests / standalone callers that
     # don't care about cost tracking.
     usage_recorder: object | None = None
@@ -448,8 +456,14 @@ class LLMService:
                 if override is not None:
                     chain = [override[0]]
             guaranteed_free = bool(check(chain))
-        from .base import _FREE_ONLY_BUDGET_ROUTE
+        from .base import _DISCARDED_USAGE, _FREE_ONLY_BUDGET_ROUTE
 
+        # Scope unused receipts to this caller, including failures before a
+        # fallback provider succeeds. Legacy recorders only see final answers.
+        discarded = getattr(self.usage_recorder, "record_discarded", None)
+        observer = _DISCARDED_USAGE.set(
+            partial(discarded, caller=caller) if callable(discarded) else None
+        )
         # Routes can be switched live during semaphore waits or when a free
         # provider becomes unavailable. An exempt admission must never reach
         # a possibly paid adapter, even after that routing change.
@@ -465,6 +479,7 @@ class LLMService:
                 yield
         finally:
             _FREE_ONLY_BUDGET_ROUTE.reset(budget_fence)
+            _DISCARDED_USAGE.reset(observer)
 
     @classmethod
     def _resolve_priority(cls, caller: str) -> int:

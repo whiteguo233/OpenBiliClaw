@@ -178,10 +178,23 @@ def setup_project(root: Path, url: str, *, has_existing_profile: bool = True) ->
     return data_dir
 
 
-def cli(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def cli(
+    root: Path, *args: str, preload_chat_resource: bool = False
+) -> subprocess.CompletedProcess[str]:
     src = Path(__file__).resolve().parents[1] / "src"
+    command = [sys.executable, "-m", "openbiliclaw.cli"]
+    if preload_chat_resource:
+        # This case exercises cancellation *after* a real HTTP POST. The
+        # first lazy SDK import alone can exceed its one-second deadline.
+        # Use the same module entry point, without a warm-up model call.
+        command = [
+            sys.executable,
+            "-c",
+            "import openai.resources.chat, runpy; "
+            "runpy.run_module('openbiliclaw.cli', run_name='__main__', alter_sys=True)",
+        ]
     return subprocess.run(
-        [sys.executable, "-m", "openbiliclaw.cli", "rebuild-profile", *args],
+        [*command, "rebuild-profile", *args],
         env={
             **os.environ,
             "OPENBILICLAW_PROJECT_ROOT": str(root),
@@ -222,6 +235,7 @@ def test_preview_then_apply_safe_local_rebuild(tmp_path: Path, existing: bool) -
         # re-analyze the rest of the user's sources.
         receipt = load_analysis_rules(data)
         assert receipt["last_scoped_rebuild"]["source"] == "bilibili"
+        assert receipt["last_scoped_rebuild"]["version"] == 2
         assert "analysis_rules_version" not in receipt
         preference = json.loads((memory / "preference.json").read_text())
         assert "Archived addition" not in {i["name"] for i in preference["interests"]}
@@ -321,6 +335,32 @@ def test_publish_rolls_back_if_interrupted_between_derived_files(
     assert local_profile_rebuild.capture_profile_files(tmp_path) == before
 
 
+def test_v1_profile_can_keep_its_results_and_review_new_evidence_rules(tmp_path: Path) -> None:
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    profile = memory / "soul.json"
+    profile.write_text("{}", encoding="utf-8")
+    old = {
+        "analysis_rules_version": 1,
+        "dismissed_upgrade_version": 1,
+        "last_full_build": {"version": 1, "mode": "guided", "events": 50},
+    }
+    (memory / RULES_FILENAME).write_text(json.dumps(old), encoding="utf-8")
+    notice = analysis_rules_notice(tmp_path, include_current=False)
+    assert "v1，当前 v2" in notice
+    assert "点踩" in notice and "撤销" in notice and "界面操作" in notice
+    assert load_analysis_rules(tmp_path) == old
+    partial = updated_analysis_rules(old, mode="local", events=7, source="bilibili")
+    assert partial["last_scoped_rebuild"]["version"] == 2
+    assert partial["analysis_rules_version"] == 1
+    assert partial["last_full_build"] == old["last_full_build"]
+    local_profile_rebuild.dismiss_profile_rules_notice(tmp_path)
+    assert not analysis_rules_notice(tmp_path, include_current=False)
+    assert analysis_rules_notice(tmp_path, include_current=True) == notice
+    assert load_analysis_rules(tmp_path) == {**old, "dismissed_upgrade_version": 2}
+    assert profile.read_text(encoding="utf-8") == "{}"
+
+
 def test_rules_version_is_separate_and_future_is_not_overwritten(tmp_path: Path) -> None:
     memory = tmp_path / "memory"
     memory.mkdir()
@@ -328,7 +368,7 @@ def test_rules_version_is_separate_and_future_is_not_overwritten(tmp_path: Path)
     assert "继续用旧画像" in analysis_rules_notice(tmp_path, include_current=False)
     local_profile_rebuild.write_guided_analysis_rules(tmp_path, events=9)
     rules = load_analysis_rules(tmp_path)
-    assert rules["analysis_rules_version"] == 1
+    assert rules["analysis_rules_version"] == 2
     assert rules["last_full_build"]["mode"] == "guided"
     assert analysis_rules_notice(tmp_path, include_current=False) == ""
     assert "当前" in analysis_rules_notice(tmp_path, include_current=True)
@@ -434,7 +474,7 @@ def test_dismiss_current_rule_notice_keeps_old_version_and_never_calls_model(
         assert {k: v for k, v in after.items() if k != RULES_FILENAME} == {
             k: v for k, v in before.items() if k != RULES_FILENAME
         }
-        assert load_analysis_rules(data) == {"dismissed_upgrade_version": 1}
+        assert load_analysis_rules(data) == {"dismissed_upgrade_version": 2}
         assert not analysis_rules_notice(data, include_current=False)
         # Manual preflight still explains which rule version would be used.
         assert "旧画像未记录版本" in analysis_rules_notice(data, include_current=True)
@@ -445,7 +485,14 @@ def test_stage_deadline_cancels_actual_loopback_request_before_publish(tmp_path:
         data = setup_project(tmp_path, url)
         before = local_profile_rebuild.capture_profile_files(data)
         result = cli(
-            tmp_path, "--source", "bilibili", "--apply", "--no-analyze", "--stage-timeout", "1"
+            tmp_path,
+            "--source",
+            "bilibili",
+            "--apply",
+            "--no-analyze",
+            "--stage-timeout",
+            "1",
+            preload_chat_resource=True,
         )
         assert result.returncode == 1
         assert "模型阶段超过等待时间" in result.stdout
@@ -461,9 +508,9 @@ def test_full_rebuild_stamps_rules_only_after_success(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stdout + result.stderr
         assert sorted(calls) == ["old preference", "profile", "recent preference"]
         rules = load_analysis_rules(data)
-        assert rules["analysis_rules_version"] == 1
+        assert rules["analysis_rules_version"] == 2
         assert rules["last_full_build"] == {
-            "version": 1,
+            "version": 2,
             "mode": "local",
             "events": 3,
             "source": "",

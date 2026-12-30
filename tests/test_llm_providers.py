@@ -605,10 +605,105 @@ async def test_openai_compatible_retries_explicit_no_reasoning_with_disabled_thi
     )
 
     assert response.content == '{"keywords":["并发控制"]}'
-    assert calls[0]["response_format"] == {"type": "json_object"}
-    assert "response_format" not in calls[1]
-    assert calls[2]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert len(calls) == 3
+    assert calls[0]["response_format"] == calls[1]["response_format"] == {"type": "json_object"}
+    assert "extra_body" not in calls[0]
+    assert "response_format" not in calls[2]
+    assert calls[1]["extra_body"] == calls[2]["extra_body"] == {"thinking": {"type": "disabled"}}
     assert "reasoning_effort" not in calls[2]
+
+
+@pytest.mark.asyncio
+async def test_compatible_explicit_no_reasoning_keeps_json_after_thoughts_hit_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", provider_name="openai_compatible")
+    calls: list[dict[str, object]] = []
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        calls.append(kwargs)
+        if kwargs.get("extra_body") != {"thinking": {"type": "disabled"}}:
+            return _length_exhausted_response()
+        if "response_format" not in kwargs:
+            return _openai_response("Here are your scores.")
+        return _openai_response('{"results":[{"id":"0","score":0.84}]}')
+
+    monkeypatch.setattr(provider, "_request_with_retry", request)
+    for _ in range(2):
+        response = await provider.complete(
+            [{"role": "user", "content": "return json"}],
+            json_mode=True,
+            reasoning_effort="",
+            max_tokens=8192,
+        )
+        assert response.content == '{"results":[{"id":"0","score":0.84}]}'
+    assert len(calls) == 3
+    assert all(call["response_format"] == {"type": "json_object"} for call in calls)
+    assert all(call["max_tokens"] == 8192 for call in calls)
+    assert "extra_body" not in calls[0]
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+async def test_compatible_rejected_thinking_option_allows_format_only_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", provider_name="openai_compatible")
+    calls: list[dict[str, object]] = []
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        calls.append(kwargs)
+        if "extra_body" in kwargs:
+            raise LLMInvalidRequestError("Unsupported parameter: 'thinking'")
+        if "response_format" in kwargs:
+            return _length_exhausted_response()
+        return _openai_response('{"score":0.71}')
+
+    monkeypatch.setattr(provider, "_request_with_retry", request)
+    for _ in range(2):
+        response = await provider.complete(
+            [{"role": "user", "content": "return json"}],
+            json_mode=True,
+            reasoning_effort="",
+        )
+        assert response.content == '{"score":0.71}'
+    assert len(calls) == 4
+    assert sum("extra_body" in call for call in calls) == 1
+    assert all("response_format" not in call for call in calls[-2:])
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMInvalidRequestError("Unknown parameter: 'tools'. Model: thinking"),
+        LLMInvalidRequestError("HTTP 403: thinking not allowed for this account"),
+        LLMRateLimitError("thinking not supported: daily limit"),
+        LLMProviderError("thinking not supported: no route"),
+    ],
+)
+async def test_compatible_thinking_probe_stops_on_unrelated_errors(
+    monkeypatch: pytest.MonkeyPatch, error: LLMProviderError
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", provider_name="openai_compatible")
+    attempts = 0
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _length_exhausted_response()
+        raise error
+
+    monkeypatch.setattr(provider, "_request_with_retry", request)
+    with pytest.raises(LLMProviderError) as raised:
+        await provider.complete(
+            [{"role": "user", "content": "return json"}], json_mode=True, reasoning_effort=""
+        )
+    assert raised.value is error
+    assert attempts == 2
+    await provider.aclose()
 
 
 def _length_exhausted_response() -> SimpleNamespace:
@@ -673,6 +768,235 @@ async def test_openai_compatible_retries_length_exhausted_reasoning_with_larger_
     assert calls[1]["max_tokens"] == 8192
     assert calls[2]["max_tokens"] == 16384
     assert calls[2]["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("flavor", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("first", "retry"),
+    [
+        ('{"keywords":["并发控制"]}  \n', False),
+        ('[{"score":0,"reason":""}]', False),
+        ('{"ok":false}', False),
+        ('{"results":[{}]}', True),
+        ('{"keywords":[]}', True),
+        ("{}", True),
+        ("[]", True),
+        ('"scalar"', True),
+        ('{"score":0.3,"score":0.6}', True),
+        ('{"score":NaN}', True),
+        ('{"score":1e999}', True),
+        ('{"keywords":["词"]} {"more":', True),
+        ('{"nested":{"score":0.9}', True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_cap_reuses_only_a_complete_json_answer(
+    monkeypatch: pytest.MonkeyPatch, flavor: str, first: str, retry: bool
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", api_flavor=flavor)
+    budgets: list[object] = []
+    repaired = '{"keywords":["补发"]}'
+
+    async def fake_request(**kwargs: object) -> SimpleNamespace:
+        budgets.append(kwargs.get("max_output_tokens", kwargs.get("max_tokens")))
+        initial = len(budgets) == 1
+        text = first if initial else repaired
+        if flavor == "responses":
+            return _responses_response(text, truncated=initial)
+        response = _openai_response(text)
+        response.choices[0].finish_reason = "max_tokens" if initial else "stop"
+        return response
+
+    monkeypatch.setattr(provider._client.responses, "create", fake_request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", fake_request)
+    response = await provider.complete(
+        [{"role": "user", "content": "return json"}], json_mode=True, max_tokens=512
+    )
+    assert budgets == ([512, 1024] if retry else [512])
+    assert response.content.strip() == (repaired if retry else first.strip())
+
+
+@pytest.mark.parametrize("flavor", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("payload", "answer"),
+    [
+        ('```json\n{"score":0}\n```', '{"score":0}'),
+        (' ```JSON\r\n[{"ok":false}]\r\n```\n', '[{"ok":false}]'),
+        ('```\n{"reason":"include ``` as text"}\n```', '{"reason":"include ``` as text"}'),
+        ('```json\n{"score":0.8}', None),
+        ('```json\n{"score":0\n```', None),
+        ('```json\n{"score":1,"score":0}\n```', None),
+        ('```json\n{"scores":[]}\n```', None),
+        ('```json\n{"score":0.1}\n```\n```json\n{"score":0.9}\n```', None),
+        ('```python\n{"score":0}\n```', None),
+        ('```json\n{"score":0}\n```\ncomment', None),
+    ],
+)
+async def test_output_cap_accepts_one_complete_fenced_json_value(
+    monkeypatch: pytest.MonkeyPatch, flavor: str, payload: str, answer: str | None
+) -> None:
+    provider = OpenAIProvider(api_key="test-key", api_flavor=flavor)
+    replies: list[SimpleNamespace] = []
+    repaired = '{"score":0.8}'
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        initial = not replies
+        text = payload if initial else repaired
+        if flavor == "responses":
+            response = _responses_response(text, truncated=initial)
+        else:
+            response = _openai_response(text)
+            response.choices[0].finish_reason = "length" if initial else "stop"
+        replies.append(response)
+        return response
+
+    monkeypatch.setattr(provider._client.responses, "create", request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", request)
+    response = await provider.complete(
+        [{"role": "user", "content": "return json"}], json_mode=True, max_tokens=512
+    )
+    assert len(replies) == (2 if answer is None else 1)
+    assert response.content == (answer or repaired)
+    assert response.raw is replies[-1]
+    assert response.usage and response.usage["total_tokens"] == 15
+
+
+@pytest.mark.parametrize("flavor", ["chat_completions", "responses"])
+@pytest.mark.parametrize(
+    ("first_content", "reported"), [('{"items":[', True), ("", True), ("", False)]
+)
+@pytest.mark.asyncio
+async def test_structured_retry_records_only_reported_receipts_separately(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, flavor: str, first_content: str, reported: bool
+) -> None:
+    from contextlib import closing
+
+    from openbiliclaw.llm.base import LLMRegistry
+    from openbiliclaw.llm.service import LLMService
+    from openbiliclaw.llm.usage_recorder import UsageRecorder
+    from openbiliclaw.storage.database import Database
+
+    provider = OpenAIProvider(api_key="test-key", api_flavor=flavor)
+    registry = LLMRegistry()
+    registry.register(provider, default=True)
+    count = 0
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        nonlocal count
+        count += 1
+        first = count == 1
+        content = first_content if first else '{"items":[1]}'
+        if flavor == "responses":
+            response = _responses_response(content, truncated=first)
+        else:
+            response = _openai_response(content)
+            response.choices[0].finish_reason = "length" if first else "stop"
+        if first:
+            response.model = "initial-model"
+            response.usage = SimpleNamespace(
+                prompt_tokens=103,
+                completion_tokens=28,
+                prompt_cache_hit_tokens=77,
+                input_tokens=103,
+                output_tokens=28,
+                input_tokens_details=SimpleNamespace(cached_tokens=77),
+                total_tokens=131,
+            )
+            if not reported:
+                response.usage = None
+        else:
+            response.model = "final-model"
+        return response
+
+    monkeypatch.setattr(provider._client.responses, "create", request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", request)
+    with closing(Database(tmp_path / "retry.db")) as db:
+        db.initialize()
+        service = LLMService(
+            registry=registry, memory=object(), usage_recorder=UsageRecorder(sink=db)
+        )
+        response = await service.complete_structured_task(
+            system_instruction="Return JSON",
+            user_input="sample",
+            caller="discovery.evaluate_batch",
+            inject_core_memory=False,
+        )
+        assert response.content == '{"items":[1]}'
+        assert response.usage and response.usage["total_tokens"] == 15
+        assert count == 2
+        rows = db.conn.execute(
+            "SELECT caller, model, prompt_tokens, completion_tokens, cached_input_tokens, success "
+            "FROM llm_usage ORDER BY id"
+        )
+        expected = [
+            ("discovery.evaluate_batch", "initial-model", 103, 28, 77, 0),
+            (
+                "discovery.evaluate_batch",
+                "final-model",
+                10,
+                5,
+                4 if flavor == "responses" else 0,
+                1,
+            ),
+        ]
+        assert [tuple(row) for row in rows] == (expected if reported else expected[1:])
+    await provider.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["chat_completions", "responses", "no_choices", "tools"])
+async def test_unusable_provider_response_reports_counts_inside_the_service_call_only(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from openbiliclaw.llm.base import LLMRegistry, LLMResponse
+    from openbiliclaw.llm.service import LLMProviderExecutionError, LLMService
+
+    records: list[tuple[str, int]] = []
+
+    class Observer:
+        def record_discarded(self, response: LLMResponse, *, caller: str) -> None:
+            if response.usage and response.raw is None and not response.content:
+                records.append((caller, response.usage["total_tokens"]))
+
+    async def request(**kwargs: object) -> SimpleNamespace:
+        if case == "responses":
+            return _responses_response("")
+        answer = _openai_response("")
+        if case == "no_choices":
+            answer.choices = []
+        return answer
+
+    provider = OpenAIProvider(
+        api_key="test-key", api_flavor="responses" if case == "responses" else "chat_completions"
+    )
+    monkeypatch.setattr(provider._client.responses, "create", request)
+    monkeypatch.setattr(provider._client.chat.completions, "create", request)
+    registry = LLMRegistry()
+    registry.register(provider, default=True)
+    service = LLMService(registry=registry, memory=object(), usage_recorder=Observer())
+    with pytest.raises(LLMProviderExecutionError):
+        if case == "tools":
+            await service.complete_with_native_tools(
+                messages=[{"role": "user", "content": "hello"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {"name": "count", "parameters": {"type": "object"}},
+                    }
+                ],
+                caller="test.empty",
+            )
+        else:
+            await service.complete_with_core_memory(
+                system_instruction="test",
+                user_input="hello",
+                caller="test.empty",
+                inject_core_memory=False,
+            )
+    with pytest.raises(LLMResponseError):
+        await provider.complete([{"role": "user", "content": "hello"}])
+    assert records == [("test.empty", 15)]
+    await provider.aclose()
 
 
 @pytest.mark.asyncio

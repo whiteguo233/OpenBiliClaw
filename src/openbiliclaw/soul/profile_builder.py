@@ -5,23 +5,41 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-from openbiliclaw.llm.base import LLMProviderError, LLMResponse
+from openbiliclaw.llm.base import LLMProviderError, LLMResponse, blocks_structured_repair
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_groups_with_stats,
+    extract_llm_json_object,
+    finite_model_number,
     format_parse_failure,
+    model_text_items,
+    parse_complete_llm_json_object,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.llm.prompts import build_soul_profile_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
+from openbiliclaw.sources.event_format import classify_event_satisfaction
 
-from .event_provenance import normalize_ledger_view
+from .event_filters import eligible_for_profile_history
+from .event_provenance import (
+    TIME_QUALITY_METADATA_KEY,
+    TIME_QUALITY_SOURCE,
+    event_metadata,
+    event_source_platform,
+    event_source_time,
+    event_type_of,
+    is_snapshot_event,
+    normalize_ledger_view,
+)
 from .profile import SoulProfile, awareness_note_from_dict, insight_hypothesis_from_dict
+from .profile_views import build_profile_rebuild_awareness, build_profile_rebuild_insights
 from .tone import build_tone_profile
 
 logger = logging.getLogger(__name__)
@@ -135,6 +153,21 @@ class _MissingInformationPreferencesError(SoulProfileBuildError):
     """Free-model output supplied no usable evidence for the initial profile."""
 
 
+def _has_portrait(payload: Mapping[str, object]) -> bool:
+    """Apply the existing 30–500 character profile contract to candidate JSON objects."""
+    portrait = payload.get("personality_portrait")
+    return isinstance(portrait, str) and 30 <= len(portrait.strip()) <= 500
+
+
+def _mbti_number(raw: object, default: float) -> float:
+    """Avoid treating non-numeric values or infinity as confident evidence."""
+    value = finite_model_number(raw)
+    if value is not None:
+        return value
+    logger.warning("Invalid numeric MBTI field, using %s", default)
+    return default
+
+
 # Init history sampling (2026-07-26). The profile builder used to feed the LLM
 # the first N rows of history — titles[:100], contexts[:100], recent/older[:50]
 # — i.e. whatever the fetch happened to return first. On a real account that is
@@ -210,6 +243,90 @@ def _history_timestamp(item: dict[str, Any]) -> float:
     return 0.0
 
 
+def _eligible_for_title_grounding(item: dict[str, Any]) -> bool:
+    """Exclude actions whose meaning would be lost in a bare list of titles."""
+    kind = event_type_of(item)
+    if kind in {"dislike", "dismiss", "retraction"}:
+        return False
+    metadata = event_metadata(item)
+    if metadata.get("retracted") or metadata.get("discounted_by_confusion"):
+        return False
+    if item.get("inferred_satisfaction") == "negative":
+        return False
+    if kind in {"feedback", "click"}:
+        category, _ = classify_event_satisfaction(
+            {**item, "event_type": kind, "metadata": metadata}
+        )
+        if kind == "feedback":
+            # A dismissal, comment or withdrawal is not an endorsement.
+            return category == "positive"
+        return category != "negative"
+    return True
+
+
+def _feedback_action(item: dict[str, Any]) -> str:
+    """Recover the content action when a producer recorded generic feedback."""
+    metadata = event_metadata(item)
+    category, reason = classify_event_satisfaction(
+        {**item, "event_type": "feedback", "metadata": metadata}
+    )
+    if reason == "retraction":
+        return "retraction"
+    if reason == "explicit_negative":
+        return "dislike"
+    if category == "positive":
+        return "like"
+    kind = str(metadata.get("feedback_type") or "").strip().lower()
+    return kind if kind in {"dismiss", "comment"} else "feedback"
+
+
+def _history_context(item: dict[str, Any]) -> str:
+    """Render one action while preserving source wording, notes and corrections."""
+    from openbiliclaw.sources.event_format import (
+        RETRACTION_RENDER_MARKER,
+        SOURCE_BILIBILI,
+        format_event_context,
+    )
+
+    kind = event_type_of(item) or "view"
+    action = _feedback_action(item) if kind == "feedback" else kind
+    metadata = event_metadata(item)
+    platform = event_source_platform(item)
+    if not platform and kind != "feedback":
+        platform = SOURCE_BILIBILI  # Raw Bilibili history predates source attribution.
+    title = str(item.get("title") or "").strip()
+    context = str(item.get("context") or "").strip()
+    if not context:
+        if not title:
+            return ""
+        author = (
+            str(item.get("author_name") or "").strip()
+            or str(item.get("author") or "").strip()
+            or str(item.get("up_name") or "").strip()
+            or str(metadata.get("author", "") or metadata.get("up_name", "") or "").strip()
+        )
+        context = format_event_context(
+            event_type=action, source_platform=platform, title=title, author=author
+        )
+    elif action != kind and action != "retraction":
+        # The API supplies an action and possibly a note. CLI / chat can
+        # supply just the generic prefix. Never substitute inside a title.
+        generic = format_event_context(event_type=kind, source_platform=platform, title=title)
+        if context.startswith(generic):
+            specific = format_event_context(
+                event_type=action, source_platform=platform, title=title
+            )
+            context = specific + context[len(generic) :]
+
+    if action == "retraction" or metadata.get("retracted"):
+        marker = RETRACTION_RENDER_MARKER
+    elif metadata.get("discounted_by_confusion"):
+        marker = "(因误判降权)"
+    else:
+        return context
+    return context if context.endswith(marker) else context + marker
+
+
 def _history_weight(item: dict[str, Any]) -> float:
     """How representative this row is of the user, not how recent it is."""
     item = normalize_ledger_view(item)
@@ -243,6 +360,147 @@ def _history_weight(item: dict[str, Any]) -> float:
     return 0.3  # bounced: still evidence, just weak
 
 
+def _has_explicit_history_action(item: dict[str, Any]) -> bool:
+    """Require an active and identifiable interaction for a reserved slot."""
+    kind = event_type_of(item)
+    if kind not in _STRONG_HISTORY_EVENTS and kind != "dislike":
+        return False
+    metadata = event_metadata(item)
+    if metadata.get("retracted") or metadata.get("discounted_by_confusion"):
+        return False
+    if kind == "feedback" and _feedback_action(item) not in {"like", "dislike"}:
+        return False
+    return bool(str(item.get("title") or "").strip())
+
+
+def _history_content_key(item: dict[str, Any]) -> tuple[str, str] | None:
+    """Only a stable, platform-scoped identifier can establish a repeat."""
+    platform = event_source_platform(item)
+    value = item.get("content_id") or event_metadata(item).get("content_id")
+    if not platform or platform == "unknown" or not isinstance(value, str):
+        return None
+    content_id = value.strip()
+    return (platform, content_id) if content_id else None
+
+
+def _uncorrected_dislike(votes: list[tuple[dict[str, Any], bool]]) -> bool:
+    """Require a demonstrably later like to clear a dislike in title-only evidence."""
+    if not any(negative for _, negative in votes):
+        return False
+    if all(negative for _, negative in votes):
+        return True
+    # Prefer the time the user acted, including when imports arrive in reverse.
+    now = datetime.now(UTC)
+    dated = [
+        (when, negative)
+        for row, negative in votes
+        if event_metadata(row).get(TIME_QUALITY_METADATA_KEY) in (None, "", TIME_QUALITY_SOURCE)
+        if (when := event_source_time(row, not_after=now)) is not None
+    ]
+    if len(dated) == len(votes):
+        return max(dated)[1]
+    # Local feedback may lack source times. Use the same ledger order as
+    # negative exemplars, never the order a caller supplied the history in.
+    ledger = [
+        (created, number, negative)
+        for row, negative in votes
+        if event_type_of(row) == "feedback"
+        and not is_snapshot_event(row)
+        and isinstance((created := row.get("created_at")), str)
+        and created
+        and type(number := row.get("id")) is int
+        and number > 0
+    ]
+    return len(ledger) != len(votes) or max(ledger)[2]
+
+
+def _title_grounding_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep a rejected item out of a title list that loses action direction."""
+    votes: dict[tuple[str, str], list[tuple[dict[str, Any], bool]]] = {}
+    eligible: list[dict[str, Any]] = []
+    for row in history:
+        metadata = event_metadata(row)
+        if metadata.get("profile_inactive"):
+            continue
+        if "metadata" in row and not isinstance(row["metadata"], dict):
+            row = {**row, "metadata": metadata}
+        if _eligible_for_title_grounding(row):
+            eligible.append(row)
+        kind = event_type_of(row)
+        if kind not in {"feedback", "like", "dislike"} or not eligible_for_profile_history(row):
+            continue
+        action = _feedback_action(row) if kind == "feedback" else kind
+        if action not in {"like", "dislike"}:
+            continue
+        if metadata.get("retracted") or metadata.get("discounted_by_confusion"):
+            continue
+        if key := _history_content_key(row):
+            votes.setdefault(key, []).append((row, action == "dislike"))
+    rejected = {key for key, rows in votes.items() if _uncorrected_dislike(rows)}
+    if not rejected:
+        return eligible
+
+    kept: list[dict[str, Any]] = []
+    for row in eligible:
+        if _history_content_key(row) not in rejected:
+            kept.append(row)
+        elif event_type_of(row) in {"dialogue", "search", "comment", "reply", "danmaku"}:
+            # The user's words remain evidence independent of the title.
+            kept.append({**row, "title": ""})
+    return kept
+
+
+def _is_passive_history_view(item: dict[str, Any]) -> bool:
+    """Protect measured engagement alongside deliberate acts and authored words."""
+    kind = event_type_of(item) or "view"
+    if kind not in {"view", "click"} or item.get("inferred_satisfaction") == "positive":
+        return False
+    category, _ = classify_event_satisfaction(
+        {**item, "event_type": kind, "metadata": event_metadata(item)}
+    )
+    return category != "positive"
+
+
+def _sample_in_arrival_order(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep the original prefix except where passive views can yield to explicit intent."""
+    prefix = items[:limit]
+    reserve = int(limit * _HISTORY_STRONG_RESERVE)
+    needed = reserve - sum(_has_explicit_history_action(item) for item in prefix)
+    if needed <= 0:
+        return prefix
+    replaceable = []
+    seen = set()
+    for i, item in enumerate(prefix):
+        if _is_passive_history_view(item):
+            replaceable.append(i)
+        elif event_type_of(item) != "dialogue":
+            seen.add(_history_content_key(item))
+    needed = min(needed, len(replaceable))
+    if not needed:
+        return prefix
+    extra: list[dict[str, Any]] = []
+    for i in range(limit, len(items)):
+        if _has_explicit_history_action(items[i]):
+            extra.append(items[i])
+            if len(extra) == needed:
+                break
+    if not extra:
+        return prefix
+    # Mark later passive repeats, including views of an item whose explicit
+    # action just entered the sample. Two titles alone cannot prove identity.
+    seen.update(_history_content_key(item) for item in extra)
+    repeats: set[int] = set()
+    for i in replaceable:
+        key = _history_content_key(prefix[i])
+        if key is not None:
+            if key in seen:
+                repeats.add(i)
+            seen.add(key)
+    replaceable.sort(key=lambda i: (i not in repeats, _history_weight(prefix[i]), -i))
+    removed = set(replaceable[: len(extra)])
+    return [item for i, item in enumerate(prefix) if i not in removed] + extra
+
+
 def _sample_representative(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     """Pick ``limit`` rows spread across time, preferring representative ones.
 
@@ -262,49 +520,53 @@ def _sample_representative(items: list[dict[str, Any]], limit: int) -> list[dict
     """
     if limit <= 0 or len(items) <= limit:
         return list(items)
-    dated = [(idx, item, _history_timestamp(item)) for idx, item in enumerate(items)]
-    timestamps = [ts for _, _, ts in dated if ts > 0]
-    if len(timestamps) < len(dated) // 2:
-        return items[:limit]  # not enough time signal to bucket honestly
+    timestamps = [_history_timestamp(item) for item in items]
+    if sum(ts > 0 for ts in timestamps) * 2 < len(items):
+        return _sample_in_arrival_order(items, limit)
 
-    picked: list[tuple[int, dict[str, Any], float]] = []
-    chosen: set[int] = set()
-
+    # Select input positions, not object identities. Equal timestamps keep
+    # the caller's order even when the same mapping occurs more than once.
+    ordered = sorted(range(len(items)), key=timestamps.__getitem__)
+    weights = [_history_weight(item) for item in items]
     reserve = int(limit * _HISTORY_STRONG_RESERVE)
-    by_weight = sorted(dated, key=lambda row: (-_history_weight(row[1]), row[2], row[0]))
-    for row in by_weight:
-        if len(picked) >= reserve or _history_weight(row[1]) < _STRONG_HISTORY_WEIGHT:
-            break
-        picked.append(row)
-        chosen.add(id(row[1]))
+    strong = [i for i in ordered if weights[i] >= _STRONG_HISTORY_WEIGHT]
+    chosen = set(strong[:reserve])
+    seen = {_history_content_key(items[i]) for i in chosen}
 
-    remaining = limit - len(picked)
-    if remaining > 0:
-        ordered = sorted(
-            (row for row in dated if id(row[1]) not in chosen),
-            key=lambda row: (row[2], row[0]),
-        )
-        span = max(1, len(ordered))
-        buckets: list[list[tuple[int, dict[str, Any], float]]] = [
-            [] for _ in range(_HISTORY_TIME_BUCKETS)
-        ]
-        for position, row in enumerate(ordered):
-            index = min(_HISTORY_TIME_BUCKETS - 1, position * _HISTORY_TIME_BUCKETS // span)
-            buckets[index].append(row)
-        for bucket_index, bucket in enumerate(buckets):
-            share = remaining // max(1, _HISTORY_TIME_BUCKETS - bucket_index)
-            ranked = sorted(bucket, key=lambda row: (-_history_weight(row[1]), row[2]))
-            take = ranked[:share]
-            picked.extend(take)
-            chosen.update(id(taken[1]) for taken in take)
-            remaining -= len(take)
-        if remaining > 0:  # thin buckets left budget on the table
-            leftovers = sorted(
-                (row for row in dated if id(row[1]) not in chosen),
-                key=lambda row: (-_history_weight(row[1]), row[2]),
-            )
-            picked.extend(leftovers[:remaining])
-    return [row[1] for row in sorted(picked, key=lambda row: (row[2], row[0]))]
+    def take(indices: list[int], quota: int) -> None:
+        if quota <= 0 or not indices:
+            return
+        ranked = sorted(indices, key=weights.__getitem__, reverse=True)
+        cutoff = weights[ranked[min(quota, len(ranked)) - 1]]
+        deferred: list[int] = []
+        for i in ranked:
+            if not quota or weights[i] < cutoff:
+                break
+            key = _history_content_key(items[i])
+            # Only the tied rows at the quota boundary compete. Keep stronger
+            # interactions, and backfill repeats before accepting weaker ones.
+            if (
+                weights[i] == cutoff
+                and key is not None
+                and key in seen
+                and _is_passive_history_view(items[i])
+            ):
+                deferred.append(i)
+                continue
+            chosen.add(i)
+            seen.add(key)
+            quota -= 1
+        chosen.update(deferred[:quota])
+
+    remaining = [i for i in ordered if i not in chosen]
+    buckets: list[list[int]] = [[] for _ in range(_HISTORY_TIME_BUCKETS)]
+    for position, i in enumerate(remaining):
+        buckets[position * _HISTORY_TIME_BUCKETS // len(remaining)].append(i)
+    for j, bucket in enumerate(buckets):
+        take(bucket, (limit - len(chosen)) // (_HISTORY_TIME_BUCKETS - j))
+    if len(chosen) < limit:
+        take([i for i in remaining if i not in chosen], limit - len(chosen))
+    return [items[i] for i in ordered if i in chosen]
 
 
 @dataclass
@@ -328,20 +590,35 @@ class ProfileBuilder:
         awareness_notes: list[dict[str, Any]],
         active_insights: list[dict[str, Any]],
     ) -> SoulProfile:
+        from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
+
+        source_grounding = uses_sponsored_route(self.registry, "soul.profile_build")
+        if source_grounding:
+            # Only this route reduces content actions to index + title.
+            # Filter before sampling and use the same list for validation
+            # and compact retry, so source_index always means the same thing.
+            history = _title_grounding_history(history)
         history_summary = self._summarize_history(history)
         try:
             return await self._build_from_summary(
                 history_summary=history_summary,
+                source_grounding=source_grounding,
                 preference=preference,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
             )
         except SoulProfileBuildError as exc:
-            from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
-
+            # Less history can repair a size or response-format problem,
+            # never an unavailable route, credentials or quota. Only look at
+            # provider causes, not arbitrary words in model output.
+            if exc.__cause__ is not None and blocks_structured_repair(exc.__cause__):
+                raise
+            # Only rows eligible for the portrait can justify a size retry.
+            evidence_count = history_summary["count"]
             if (
                 not preference
-                and len(history) < 100
+                and isinstance(evidence_count, int)
+                and evidence_count < _HISTORY_SAMPLE_LIMIT
                 and not isinstance(exc, _MissingInformationPreferencesError)
             ):
                 raise
@@ -354,10 +631,10 @@ class ProfileBuilder:
                     history_summary,
                     original_count=len(history),
                     preserve_sources=(
-                        isinstance(exc, _MissingInformationPreferencesError)
-                        or uses_sponsored_route(self.registry, "soul.profile_build")
+                        isinstance(exc, _MissingInformationPreferencesError) or source_grounding
                     ),
                 ),
+                source_grounding=source_grounding,
                 preference=preference,
                 awareness_notes=awareness_notes,
                 active_insights=active_insights,
@@ -367,12 +644,11 @@ class ProfileBuilder:
         self,
         *,
         history_summary: dict[str, object],
+        source_grounding: bool,
         preference: dict[str, Any],
         awareness_notes: list[dict[str, Any]],
         active_insights: list[dict[str, Any]],
     ) -> SoulProfile:
-        from openbiliclaw.llm.sponsored_adapter import uses_sponsored_route
-
         # User confirmation is evidence; model confidence or auto-validation
         # alone is not. Preserve this distinction on history-free rebuilds.
         confirmed = [
@@ -384,15 +660,23 @@ class ProfileBuilder:
         ]
         history_summary = {**history_summary, "confirmed_self_descriptions": confirmed}
         personal_evidence = bool(history_summary.get("authored_expressions") or confirmed)
-        source_grounding = uses_sponsored_route(self.registry, "soul.profile_build")
         passive_grounding = source_grounding and not personal_evidence
+        if passive_grounding and not history_summary.get("titles"):
+            # This route accepts only choices citing a visible title. With
+            # zero choices the existing neutral projection is deterministic.
+            neutral: dict[str, object] = {}
+            self._apply_information_profile(
+                neutral, history_summary, personal_evidence=False, require_evidence=True
+            )
+            return self._assemble_profile(neutral, awareness_notes, active_insights)
+
         raw_mix = preference.get("source_platform_mix") if isinstance(preference, dict) else None
         source_mix = raw_mix if isinstance(raw_mix, dict) and raw_mix else None
         messages = build_soul_profile_prompt(
             history_summary=history_summary,
             preference_summary=preference,
-            recent_awareness=awareness_notes,
-            active_insights=active_insights,
+            recent_awareness=build_profile_rebuild_awareness(awareness_notes),
+            active_insights=build_profile_rebuild_insights(active_insights),
             tone_profile=build_tone_profile(
                 profile=None,
                 preference_summary=preference,
@@ -418,8 +702,12 @@ class ProfileBuilder:
             )
         except (LLMProviderError, LLMServiceError) as exc:
             raise SoulProfileBuildError(str(exc)) from exc
-        payload = self._parse_response(response.content)
-        if not personal_evidence:
+        payload = (
+            self._parse_passive_choices(response.content)
+            if passive_grounding
+            else self._parse_response(response.content)
+        )
+        if not personal_evidence and not passive_grounding:
             # Consumption does not establish social behaviour or identity.
             mbti = payload.get("mbti")
             if isinstance(mbti, dict) and isinstance(mbti.get("dimensions"), dict):
@@ -437,6 +725,17 @@ class ProfileBuilder:
                 personal_evidence=personal_evidence,
                 require_evidence=source_grounding,
             )
+            if passive_grounding:
+                self._validate_payload(payload)
+        return self._assemble_profile(payload, awareness_notes, active_insights)
+
+    def _assemble_profile(
+        self,
+        payload: dict[str, object],
+        awareness_notes: list[dict[str, Any]],
+        active_insights: list[dict[str, Any]],
+    ) -> SoulProfile:
+        """Carry the same cognition and source references into every snapshot."""
         profile = SoulProfile(
             personality_portrait=str(payload.get("personality_portrait", "")),
             core_traits=self._as_str_list(payload.get("core_traits")),
@@ -587,10 +886,43 @@ class ProfileBuilder:
         compact["authored_expressions"] = history_summary.get("authored_expressions", [])
         return compact
 
+    def _parse_passive_choices(self, content: str) -> dict[str, object]:
+        """Read whole citations only. All portrait fields are written locally."""
+        result = extract_llm_json_groups_with_stats(
+            content,
+            group_keys=("information_preferences",),
+            item_predicate=lambda obj: isinstance(obj.get("information_preferences"), list),
+        )
+        if result.payload is not None:
+            if result.salvaged:
+                logger.warning(
+                    "Recovered complete portrait choices, discarded %d damaged entries",
+                    result.dropped_count,
+                )
+            return {"information_preferences": result.payload["information_preferences"]}
+        # Older providers sometimes wrap a full portrait in "profile" or
+        # "soul_profile". Never use tolerant repair on a partial source index.
+        if parse_complete_llm_json_object(content) is None:
+            raise SoulProfileBuildError("LLM returned invalid JSON for title-only soul profile.")
+        return self._parse_response(content)
+
     def _parse_response(self, content: str) -> dict[str, object]:
         if not content.strip():
             raise SoulProfileBuildError("LLM returned an empty soul profile.")
         parsed = parse_llm_json_tolerant(content)
+        if isinstance(parsed, list):
+            # The service contracts for one person. Do not extract an
+            # arbitrary portrait from an array of answers.
+            raise SoulProfileBuildError("LLM soul profile response must be a JSON object.")
+        if parsed is None or not _has_portrait(parsed):
+            # A prose prefix, echoed schema or provider wrapper can precede a
+            # usable answer. If no such answer exists, retain the original
+            # validation diagnostic instead of reporting generic invalid JSON.
+            recovered = extract_llm_json_object(
+                content, wrapper_keys=("profile", "soul_profile"), item_predicate=_has_portrait
+            )
+            if recovered is not None:
+                parsed = recovered
         if parsed is None:
             exc = ValueError("unrecoverable JSON")
             logger.error(
@@ -600,8 +932,6 @@ class ProfileBuilder:
             raise SoulProfileBuildError(
                 f"LLM returned invalid JSON for soul profile (raw_len={len(content.strip())})"
             )
-        if not isinstance(parsed, dict):
-            raise SoulProfileBuildError("LLM soul profile response must be a JSON object.")
         payload: dict[str, object] = {key: value for key, value in parsed.items()}
         payload = self._normalize_payload(payload)
         self._validate_payload(payload)
@@ -630,10 +960,11 @@ class ProfileBuilder:
                 payload[field] = []
             defaulted.append(field)
 
-        if "life_stage" not in payload:
+        if not isinstance(payload.get("life_stage"), str):
             payload["life_stage"] = ""
             defaulted.append("life_stage")
-        if not str(payload.get("current_phase", "")).strip():
+        phase = payload.get("current_phase")
+        if not isinstance(phase, str) or not phase.strip():
             payload["current_phase"] = "还在根据最近的行为信号整理当前阶段。"
             defaulted.append("current_phase")
         self._normalize_mbti_payload(payload)
@@ -662,6 +993,7 @@ class ProfileBuilder:
         """
         raw = payload.get("mbti")
         if not isinstance(raw, dict):
+            payload.pop("mbti", None)
             return
         raw_dimensions = raw.get("dimensions")
         dimensions: dict[str, dict[str, object]] = {}
@@ -679,17 +1011,15 @@ class ProfileBuilder:
                         "soul profile mbti: dropping %s dimension with invalid pole %r", axis, pole
                     )
                     continue
-                try:
-                    strength = float(entry.get("strength", 0.5))
-                except (TypeError, ValueError):
-                    strength = 0.5
+                strength = _mbti_number(entry.get("strength", 0.5), 0.5)
                 # A "pole strength" below 0.5 is self-contradictory (it would
                 # argue for the other pole); 1.0 is the ceiling by schema.
                 clamped = round(min(1.0, max(0.5, strength)), 4)
                 dimensions[axis] = {"pole": pole, "strength": clamped}
                 strengths[axis] = clamped
 
-        declared = str(raw.get("type") or "").strip().upper()
+        raw_type = raw.get("type")
+        declared = raw_type.strip().upper() if isinstance(raw_type, str) else ""
         derived = "".join(str(dimensions[axis]["pole"]) for axis in axes if axis in dimensions)
         if dimensions and derived != declared:
             logger.warning(
@@ -700,10 +1030,7 @@ class ProfileBuilder:
             )
             declared = derived
 
-        try:
-            confidence = float(raw.get("confidence", 0.0))
-        except (TypeError, ValueError):
-            confidence = 0.0
+        confidence = _mbti_number(raw.get("confidence", 0.0), 0.0)
         # Calibration (reopen on any provider/model swap): 0.60 is the first
         # strength at which a pole is meaningfully off the midpoint. Anything
         # below it is a coin flip with a decimal point, so the whole type must
@@ -729,7 +1056,7 @@ class ProfileBuilder:
         }
         inferred_from = raw.get("inferred_from")
         if isinstance(inferred_from, list):
-            normalized["inferred_from"] = [str(item) for item in inferred_from if str(item)]
+            normalized["inferred_from"] = ProfileBuilder._as_str_list(inferred_from)
         payload["mbti"] = normalized
 
     def _validate_payload(self, payload: Mapping[str, object]) -> None:
@@ -738,12 +1065,13 @@ class ProfileBuilder:
                 "LLM soul profile response is missing fields: personality_portrait"
             )
 
-        portrait = str(payload.get("personality_portrait", "")).strip()
-        portrait_len = len(portrait)
-        if portrait_len < 30 or portrait_len > 500:
+        portrait = payload.get("personality_portrait")
+        if not isinstance(portrait, str):
+            raise SoulProfileBuildError("LLM soul profile portrait must be text.")
+        if not _has_portrait(payload):
             raise SoulProfileBuildError(
                 f"LLM soul profile portrait length out of range "
-                f"(got {portrait_len}, expected 30-500 chars)."
+                f"(got {len(portrait.strip())}, expected 30-500 chars)."
             )
 
         list_fields = (
@@ -764,25 +1092,36 @@ class ProfileBuilder:
         favorites_summary: str = ""
         following_summary: str = ""
         for item in history:
+            # Match the incremental learning gate before rows can take a
+            # representative slot or make an incidental author look frequent.
+            if not eligible_for_profile_history(item):
+                continue
             if item.get("_favorites_summary"):
                 favorites_summary = str(item["_favorites_summary"])
             elif item.get("_following_summary"):
                 following_summary = str(item["_following_summary"])
             else:
+                # Ledger reads supply JSON while live events already carry
+                # mappings. Decode once, without changing the source event.
+                if "metadata" in item and not isinstance(item["metadata"], dict):
+                    item = {**item, "metadata": event_metadata(item)}
                 regular_items.append(item)
 
         # Representative sampling replaces "whatever arrived first". Everything
         # below derives from this sample, so titles / contexts / recent / older
         # all describe the same rows rather than three different prefixes.
         sampled_items = _sample_representative(regular_items, _HISTORY_SAMPLE_LIMIT)
+        # A conversation is evidence only through the user's own words. Its
+        # title, reply and generated context must not become a watched item.
+        content_items = [item for item in sampled_items if event_type_of(item) != "dialogue"]
         titles = [
-            str(item.get("title", "")).strip()
-            for item in sampled_items
-            if item.get("title") and item.get("event_type") != "dialogue"
+            title for item in content_items if (title := str(item.get("title") or "").strip())
         ]
         # Extract authors from multiple possible field names
         authors: list[str] = []
         for item in regular_items:  # frequency ranking stays on the full set
+            if event_type_of(item) == "dialogue":
+                continue
             author = (
                 item.get("author_name")
                 or item.get("author")
@@ -798,95 +1137,38 @@ class ProfileBuilder:
         author_counts = Counter(authors)
         top_authors = [name for name, _ in author_counts.most_common(50)]
 
-        # v0.3.23+: per-item natural-language context. For history rows
-        # that already carry ``context`` (xhs items, future sources that
-        # plumbed through event_format) we use it verbatim. For raw B站
-        # history items we synthesize from event_format.format_event_context
-        # so the LLM sees a uniform stream of "在 X 平台干了 Y" sentences
-        # regardless of where the signal originated. This makes
-        # cross-platform behaviour readable instead of forcing the model
-        # to reverse-engineer it from titles + author lists.
-        from openbiliclaw.sources.event_format import (
-            SOURCE_BILIBILI,
-            format_event_context,
-        )
-
-        def _item_context(item: dict[str, Any]) -> str:
-            existing = str(item.get("context", "")).strip()
-            if existing:
-                return existing
-            raw_metadata = item.get("metadata")
-            metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
-            source_platform = (
-                str(item.get("source_platform", "")).strip()
-                or str(metadata.get("source_platform", "")).strip()
-                or SOURCE_BILIBILI  # legacy raw-B站-history default
-            )
-            event_type = (
-                str(item.get("event_type", "")).strip()
-                or "view"  # raw history items are implicitly views
-            )
-            title = str(item.get("title", "")).strip()
-            author = (
-                str(item.get("author_name", "")).strip()
-                or str(item.get("author", "")).strip()
-                or str(item.get("up_name", "")).strip()
-                or str(metadata.get("author", "") or metadata.get("up_name", "") or "").strip()
-            )
-            if not title:
-                return ""
-            return format_event_context(
-                event_type=event_type,
-                source_platform=source_platform,
-                title=title,
-                author=author,
-            )
-
-        # Only source timestamps establish chronology. Sampling is ascending,
-        # so taking its first 30% used to label the oldest records as recent.
-        # Unknown dates remain in the main summary; ties stay in one group.
+        # Only source timestamps establish chronology. Keep undated events
+        # out of both comparison groups. Equal timestamps stay together.
+        contexts = [
+            (_history_timestamp(item), str(item.get("title") or "").strip(), line)
+            for item in content_items
+            if (line := _history_context(item))
+        ]
         recent_titles: list[str] = []
         older_titles: list[str] = []
         recent_contexts: list[str] = []
         older_contexts: list[str] = []
-        source_times = sorted(t for item in sampled_items if (t := _history_timestamp(item)) > 0)
+        source_times = sorted(timestamp for timestamp, _, _ in contexts if timestamp > 0)
         cutoff_time = (
             source_times[-max(1, math.ceil(len(source_times) * 0.3))] if source_times else None
         )
-        for item in sampled_items:
-            timestamp = _history_timestamp(item)
+        for timestamp, title, ctx_line in contexts:
             if timestamp <= 0 or cutoff_time is None:
                 continue
-            title = str(item.get("title", "")).strip()
-            if not title:
-                continue
-            ctx_line = _item_context(item)
             if timestamp >= cutoff_time:
-                recent_titles.append(title)
-                if ctx_line:
-                    recent_contexts.append(ctx_line)
+                recent_contexts.append(ctx_line)
+                if title:
+                    recent_titles.append(title)
             else:
-                older_titles.append(title)
-                if ctx_line:
-                    older_contexts.append(ctx_line)
-
-        # Cap context lists to keep prompt token cost bounded. Each line
-        # is ~30 chars Chinese ≈ 60-90 tokens; 50 + 50 + 100 ≈ 12k tokens
-        # additional payload at the worst case, comparable to the existing
-        # titles[:100] payload.
-        all_contexts: list[str] = []
-        for item in sampled_items:
-            ctx_line = _item_context(item)
-            if ctx_line:
-                all_contexts.append(ctx_line)
+                older_contexts.append(ctx_line)
+                if title:
+                    older_titles.append(title)
 
         summary: dict[str, object] = {
             "count": len(regular_items),
             "titles": titles,
             "authors": top_authors,
         }
-        from .event_provenance import event_metadata, event_type_of
-
         # Titles name someone else's content; only typed, user-authored text
         # can supply self-description. Never promote assistant dialogue text.
         expressions = []
@@ -905,14 +1187,11 @@ class ProfileBuilder:
         summary["authored_expressions"] = expressions
         if len(sampled_items) < len(regular_items):
             summary["sampling_hint"] = (
-                f"共 {len(regular_items)} 条历史，按「时间分布 + 代表性权重」抽取 "
-                f"{len(sampled_items)} 条送入分析："
-                "先按时间分成若干段保证长期兴趣不被最近行为淹没，"
-                "段内优先收藏/点赞/投币等明确互动与高完播内容，"
-                "短暂划走的内容只保留少量。titles / contexts 描述的是同一批被抽中的行为。"
+                f"共 {len(regular_items)} 条历史，抽取 {len(sampled_items)} 条，优先明确互动。"
+                "仅在来源时间充足时分时段抽取，不能从排列顺序推断新旧。"
             )
-        if all_contexts:
-            summary["contexts"] = all_contexts
+        if contexts:
+            summary["contexts"] = [line for _, _, line in contexts]
             summary["contexts_hint"] = (
                 "contexts 是 v0.3.22+ 跨源统一的事件自然语言摘要,"
                 "每行一个'在 X 平台干了 Y'。优先以 contexts 来理解用户行为,"
@@ -921,14 +1200,14 @@ class ProfileBuilder:
             )
         if recent_titles:
             summary["recent_titles"] = recent_titles
+        if recent_contexts:
+            summary["recent_contexts"] = recent_contexts
             summary["recent_hint"] = (
-                f"以下{len(recent_titles)}条属于有来源时间的样本中较新的约30%；"
+                f"recent_contexts 的{len(recent_contexts)}条属于有来源时间的样本中较新的约30%；"
                 "相同时间不拆分，未定时事件不参与新旧比较，不代表最近几天。"
             )
         if older_titles:
             summary["older_titles"] = older_titles
-        if recent_contexts:
-            summary["recent_contexts"] = recent_contexts
         if older_contexts:
             summary["older_contexts"] = older_contexts
         if favorites_summary:
@@ -941,4 +1220,7 @@ class ProfileBuilder:
     def _as_str_list(raw_value: object) -> list[str]:
         if not isinstance(raw_value, list):
             return []
-        return [str(item).strip() for item in raw_value if str(item).strip()]
+        items = model_text_items(raw_value)
+        if len(items) != len(raw_value):
+            logger.warning("Discarded empty or non-text profile entries")
+        return items

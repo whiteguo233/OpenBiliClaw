@@ -1505,6 +1505,36 @@ def test_update_confusion_rejects_unknown_column(tmp_path: Path) -> None:
         db.update_confusion(cid, bogus="x")
 
 
+@pytest.mark.parametrize("platform,kind", [("douyin", "video"), ("bilibili", "article")])
+def test_visual_enrichment_rechecks_video_identity_after_selection(
+    tmp_path: Path, platform: str, kind: str
+) -> None:
+    db = _db(tmp_path)
+    try:
+        db.cache_content(bvid="BVshared", title="测试", source="search")
+        db.update_danmaku_text("BVshared", danmaku_text="原摘要", embedding_fingerprint="old")
+        assert db.get_danmaku_texts_for(["BVshared"]) == {"BVshared": "原摘要"}
+        # A previously selected legacy key now points at a different kind of card.
+        with db.write_tx() as conn:
+            conn.execute(
+                "UPDATE content_cache SET source_platform = ?, content_type = ? WHERE bvid = ?",
+                (platform, kind, "BVshared"),
+            )
+        db.mark_keyframes_fetched("BVshared", keyframe_count=2)
+        db.update_danmaku_text("BVshared", danmaku_text="迟到的摘要")
+        db.update_danmaku_embedding_provenance(
+            "BVshared", embedding_fingerprint="new", embedding_dimension=3
+        )
+        row = db.conn.execute(
+            "SELECT keyframe_count, danmaku_text, danmaku_embedding_fingerprint "
+            "FROM content_cache WHERE bvid = 'BVshared'"
+        ).fetchone()
+        assert tuple(row) == (0, "原摘要", "old")
+        assert db.get_danmaku_texts_for(["BVshared"]) == {}
+    finally:
+        db.close()
+
+
 def test_visual_enrichment_provenance_requeues_old_namespace_and_sampling(
     tmp_path: Path,
 ) -> None:

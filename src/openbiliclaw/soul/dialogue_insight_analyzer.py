@@ -9,15 +9,23 @@ from typing import Protocol
 from openbiliclaw.llm.base import LLMProviderError, LLMResponse
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_groups,
+    finite_model_number,
     format_parse_failure,
-    parse_llm_json_tolerant,
+    model_text,
 )
 from openbiliclaw.llm.prompts import build_dialogue_insight_prompt
 from openbiliclaw.llm.service import LLMServiceError
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.event_filters import is_noncommittal_dialogue
 from openbiliclaw.soul.meta_usage import should_drop_dialogue_candidate
 
 logger = logging.getLogger(__name__)
+
+
+def _quote_text(text: str) -> str:
+    """Match literal quotations across spacing and sentence boundaries."""
+    return "".join(text.split()).strip("。.!！?？“”‘’「」\"'")
 
 
 class SupportsCoreMemoryTask(Protocol):
@@ -49,6 +57,7 @@ class DialogueInsightAnalyzer:
                 "DialogueInsightAnalyzer requires a service with complete_structured_task()."
             )
 
+    _ALLOWED_KINDS = frozenset({"interest", "dislike", "goal", "value", "state"})
     _ALLOWED_SETTLE_KINDS = frozenset({"speculation", "insight", "confusion"})
     _ALLOWED_SETTLE_VERDICTS = frozenset({"confirm", "reject"})
     _ALLOWED_ANCHOR_RELATIONS = frozenset(
@@ -75,6 +84,9 @@ class DialogueInsightAnalyzer:
         (speculations / insights / confusions) is injected so the LLM can
         reference active objects by their natural keys in ``settles``.
         """
+        if not anchor and is_noncommittal_dialogue(user_message):
+            return {"candidates": [], "settles": []}
+
         messages = build_dialogue_insight_prompt(
             user_message=user_message,
             assistant_reply=assistant_reply,
@@ -83,11 +95,8 @@ class DialogueInsightAnalyzer:
             anchor=anchor,
         )
         try:
-            # ``build_dialogue_insight_prompt`` already serializes the full
-            # ``core_memory`` dict (soul + preference + awareness + insights) into
-            # the user prompt, so the default core-memory *injection* would be an
-            # exact duplicate. Opt out: the model still sees the curated core memory
-            # via the explicit param, we just drop the redundant second copy.
+            # The builder already serializes structured_core_memory. Do not
+            # inject the profile again through the service.
             response = await self.registry.complete_structured_task(
                 system_instruction=messages[0]["content"],
                 user_input=messages[1]["content"],
@@ -102,6 +111,22 @@ class DialogueInsightAnalyzer:
             response.content,
             anchor_kind=str(anchor.get("kind", "")) if anchor else "",
         )
+        user = _quote_text(user_message)
+        assistant = _quote_text(assistant_reply)
+
+        def assistant_only(row: dict[str, object]) -> bool:
+            # A long literal echo of the reply needs independent user evidence.
+            # Leave short topic names and supported paraphrases alone.
+            claim = _quote_text(str(row["content"]))
+            if len(claim) < 6 or claim in user or claim not in assistant:
+                return False
+            quote = _quote_text(str(row["evidence"]))
+            return len(quote) < 4 or quote not in user
+
+        decision = parsed.get("anchor")
+        if isinstance(decision, dict) and decision.get("derived"):
+            decision["derived"] = [row for row in decision["derived"] if not assistant_only(row)]
+
         # Talking about configuring / testing / deploying this product is not a
         # taste. Candidates raised in such a turn are dropped when they are
         # themselves operational ("系统配置与测试"), while a genuine interest
@@ -112,7 +137,8 @@ class DialogueInsightAnalyzer:
             kept = [
                 candidate
                 for candidate in candidates
-                if not should_drop_dialogue_candidate(
+                if not assistant_only(candidate)
+                and not should_drop_dialogue_candidate(
                     str(candidate.get("content", "")),
                     user_message=user_message,
                 )
@@ -120,15 +146,24 @@ class DialogueInsightAnalyzer:
             dropped = len(candidates) - len(kept)
             if dropped:
                 logger.info(
-                    "dialogue insight: dropped %d meta-usage candidate(s) from a "
-                    "product-operations turn",
+                    "dialogue insight: dropped %d assistant-only or meta-usage candidate(s)",
                     dropped,
                 )
-            parsed["candidates"] = kept
+            parsed["candidates"] = kept[:3]
         return parsed
 
     def _parse_response(self, content: str, *, anchor_kind: str = "") -> dict[str, object]:
-        parsed = parse_llm_json_tolerant(content)
+        parsed = extract_llm_json_groups(
+            content,
+            group_keys=("candidates", "settles"),
+            object_keys=("anchor",) if anchor_kind else (),
+            item_predicate=lambda row: (
+                not row
+                or isinstance(row.get("candidates"), list)
+                or isinstance(row.get("settles"), list)
+                or (bool(anchor_kind) and isinstance(row.get("anchor"), dict))
+            ),
+        )
         if parsed is None:
             exc = ValueError("unrecoverable JSON")
             logger.error(
@@ -139,28 +174,8 @@ class DialogueInsightAnalyzer:
                 f"LLM returned invalid JSON for dialogue insight analysis "
                 f"(raw_len={len(content.strip())})"
             )
-        if not isinstance(parsed, dict):
-            raise DialogueInsightAnalysisError("Dialogue insight response must be a JSON object.")
-        raw_candidates = parsed.get("candidates", [])
-        if not isinstance(raw_candidates, list):
-            raise DialogueInsightAnalysisError("Dialogue insight candidates must be a list.")
-        normalized: list[dict[str, object]] = []
-        for item in raw_candidates:
-            if not isinstance(item, dict):
-                continue
-            content_text = str(item.get("content", "")).strip()
-            if not content_text:
-                continue
-            normalized.append(
-                {
-                    "kind": str(item.get("kind", "")).strip() or "state",
-                    "content": content_text,
-                    "confidence": self._clamp_confidence(item.get("confidence", 0.0)),
-                    "evidence": str(item.get("evidence", "")).strip(),
-                }
-            )
         result: dict[str, object] = {
-            "candidates": normalized,
+            "candidates": self._signals(parsed.get("candidates"), with_kind=True),
             "settles": self._parse_settles(parsed.get("settles")),
         }
         if anchor_kind:
@@ -197,7 +212,7 @@ class DialogueInsightAnalyzer:
                 relation,
             )
             relation = "unrelated"
-        interpretation = str(raw_anchor.get("interpretation", "")).strip()
+        interpretation = model_text(raw_anchor.get("interpretation"))
         if (
             anchor_kind == "confusion"
             and relation == "answer"
@@ -208,45 +223,61 @@ class DialogueInsightAnalyzer:
                 interpretation,
             )
             return None
-        derived = self._parse_anchor_derived(raw_anchor.get("derived"))
+        derived = (
+            self._signals(raw_anchor.get("derived"), with_kind=False)
+            if relation == "revise"
+            else []
+        )
         return {
             "relation": relation,
             "interpretation": interpretation,
-            "derived": derived if relation == "revise" else [],
+            "derived": derived[:3],
         }
 
-    def _parse_anchor_derived(self, raw_derived: object) -> list[dict[str, object]]:
-        if not isinstance(raw_derived, list):
+    def _signals(self, rows: object, *, with_kind: bool) -> list[dict[str, object]]:
+        """Count a claim once per turn, using the same identity as SoulEngine."""
+        if not isinstance(rows, list):
             return []
-        derived: list[dict[str, object]] = []
-        for item in raw_derived:
+        unique: dict[tuple[str, str], dict[str, object]] = {}
+        for item in rows:
             if not isinstance(item, dict):
                 continue
-            content = str(item.get("content", "")).strip()
-            if not content:
+            kind = model_text(item.get("kind")) if with_kind else ""
+            if with_kind and kind not in self._ALLOWED_KINDS:
                 continue
-            derived.append(
-                {
-                    "content": content,
-                    "confidence": self._clamp_confidence(item.get("confidence", 0.0)),
-                    "evidence": str(item.get("evidence", "")).strip(),
-                }
-            )
-            if len(derived) >= 3:
-                break
-        return derived
+            content = model_text(item.get("content"))
+            confidence = finite_model_number(item.get("confidence", 0.0))
+            if not content or confidence is None or not 0 <= confidence <= 1:
+                continue
+            signal: dict[str, object] = {
+                "content": content,
+                "confidence": round(confidence, 4),
+                "evidence": model_text(item.get("evidence")),
+            }
+            if with_kind:
+                signal["kind"] = kind
+            unique.setdefault((kind, "".join(content.split())), signal)
+        opposite = {"interest": "dislike", "dislike": "interest"}
+        return [
+            signal
+            for (kind, text), signal in unique.items()
+            if kind not in opposite or (opposite[kind], text) not in unique
+        ]
 
     def _parse_settles(self, raw_settles: object) -> list[dict[str, object]]:
         """Whitelist/validate settles; drop malformed rows (parse-failure = drop)."""
         if not isinstance(raw_settles, list):
             return []
-        settles: list[dict[str, object]] = []
+        settles: dict[tuple[str, str], dict[str, object] | None] = {}
         for item in raw_settles:
             if not isinstance(item, dict):
                 continue
-            kind = str(item.get("kind", "")).strip()
-            ref = str(item.get("ref", "")).strip()
-            verdict = str(item.get("verdict", "")).strip()
+            kind = model_text(item.get("kind"))
+            raw_ref = item.get("ref")
+            ref = model_text(raw_ref)
+            if kind == "confusion" and type(raw_ref) is int:
+                ref = str(raw_ref)
+            verdict = model_text(item.get("verdict"))
             if kind not in self._ALLOWED_SETTLE_KINDS:
                 logger.warning("dialogue settle dropped: bad kind=%r", kind)
                 continue
@@ -255,25 +286,15 @@ class DialogueInsightAnalyzer:
                 continue
             if not ref:
                 continue
-            settles.append(
-                {
+            key = kind, ref
+            if key not in settles:
+                settles[key] = {
                     "kind": kind,
                     "ref": ref,
                     "verdict": verdict,
-                    "note": str(item.get("note", "")).strip(),
+                    "note": model_text(item.get("note")),
                 }
-            )
-        return settles
-
-    @staticmethod
-    def _clamp_confidence(raw_value: object) -> float:
-        if isinstance(raw_value, bool | int | float):
-            value = float(raw_value)
-        elif isinstance(raw_value, str):
-            try:
-                value = float(raw_value)
-            except ValueError:
-                value = 0.0
-        else:
-            value = 0.0
-        return max(0.0, min(1.0, round(value, 4)))
+            elif (prior := settles[key]) is not None and prior["verdict"] != verdict:
+                # A later duplicate must not break the tie either.
+                settles[key] = None
+        return [row for row in settles.values() if row is not None]

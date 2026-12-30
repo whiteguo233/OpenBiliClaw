@@ -4,7 +4,13 @@ import json
 
 import pytest
 
-from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.base import (
+    LLMAuthError,
+    LLMBudgetExhaustedError,
+    LLMRateLimitError,
+    LLMResponse,
+)
+from openbiliclaw.llm.service import LLMProviderExecutionError
 
 
 class FakeRegistry:
@@ -147,6 +153,176 @@ async def test_profile_builder_creates_soul_profile_from_json() -> None:
     assert profile.life_stage == "处于探索与积累阶段"
     assert profile.deep_needs == ["被理解", "持续成长"]
     assert service.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMAuthError("credentials rejected"),
+        LLMBudgetExhaustedError("local calls exhausted"),
+        LLMRateLimitError("429 cooldown"),
+        LLMProviderExecutionError("no provider was available"),
+        LLMProviderExecutionError("requested model not found"),
+    ],
+)
+async def test_profile_build_does_not_resend_history_for_provider_failures(
+    error: Exception,
+) -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    class _Unavailable:
+        calls = 0
+
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            self.calls += 1
+            raise error
+
+    service = _Unavailable()
+    with pytest.raises(SoulProfileBuildError) as failure:
+        await ProfileBuilder(service).build(
+            history=[{"title": "胶片扫描"}] * 120,
+            preference={"interests": [{"name": "摄影"}]},
+            awareness_notes=[],
+            active_insights=[],
+        )
+    assert failure.value.__cause__ is error
+    assert service.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "AUTH_FAILED",
+        "POLICY_INVALID",
+        "LEDGER_TAMPERED",
+        "QUOTA_EXCEEDED",
+        "BALANCE_LOW",
+        "RATE_LIMITED",
+        "CONTRACT_MISMATCH",
+        "UNSUPPORTED_TASK",
+    ],
+)
+async def test_profile_build_does_not_repair_typed_sponsored_rejections(code: str) -> None:
+    from openbiliclaw.llm.sponsored_errors import error_from_payload
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    cause = error_from_payload({"code": code})
+
+    class _Rejected:
+        calls = 0
+
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            self.calls += 1
+            raise LLMProviderExecutionError("structured task failed") from cause
+
+    service = _Rejected()
+    with pytest.raises(SoulProfileBuildError) as failure:
+        await ProfileBuilder(service).build(
+            history=[{"title": "胶片扫描"}] * 120,
+            preference={},
+            awareness_notes=[],
+            active_insights=[],
+        )
+    assert service.calls == 1
+    assert failure.value.__cause__ is not None
+    assert failure.value.__cause__.__cause__ is cause
+
+
+@pytest.mark.asyncio
+async def test_smaller_profile_can_recover_from_a_sponsored_input_limit() -> None:
+    from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    class _Oversized:
+        sizes: list[int]
+
+        def __init__(self) -> None:
+            self.sizes = []
+
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            self.sizes.append(len(str(kwargs["user_input"])))
+            if len(self.sizes) == 1:
+                raise LLMProviderExecutionError("task failed") from SponsoredRequestTooLargeError()
+            return LLMResponse(content=_VALID_PROFILE_PAYLOAD)
+
+    service = _Oversized()
+    result = await ProfileBuilder(service).build(
+        history=[{"title": f"摄影教程{index}"} for index in range(120)],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    assert result.personality_portrait
+    assert len(service.sizes) == 2
+    assert service.sizes[1] < service.sizes[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", ["", '{"personality_portrait":"string"}\n'])
+async def test_profile_build_recovers_wrapped_valid_answer_without_replay(prefix: str) -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    result = json.loads(_VALID_PROFILE_PAYLOAD)
+    service = SequenceStructuredService([prefix + json.dumps({"result": {"profile": result}})])
+    profile = await ProfileBuilder(service).build(
+        history=[], preference={"disliked_topics": ["广告"]}, awareness_notes=[], active_insights=[]
+    )
+    assert profile.personality_portrait == result["personality_portrait"]
+    assert profile.core_traits == result["core_traits"]
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_profile_build_rejects_nested_portrait_instead_of_saving_python_repr() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    service = FakeStructuredService(json.dumps({"personality_portrait": [{"note": "x" * 60}]}))
+    with pytest.raises(SoulProfileBuildError, match="portrait"):
+        await ProfileBuilder(service).build(
+            history=[], preference={}, awareness_notes=[], active_insights=[]
+        )
+
+
+@pytest.mark.asyncio
+async def test_profile_build_rejects_multiple_portraits_instead_of_guessing() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    first = json.loads(_VALID_PROFILE_PAYLOAD)
+    second = {**first, "personality_portrait": "另一份画像，无法确定属于哪个用户。" * 3}
+    service = FakeStructuredService(json.dumps([first, second]))
+    with pytest.raises(SoulProfileBuildError, match="JSON object"):
+        await ProfileBuilder(service).build(
+            history=[], preference={}, awareness_notes=[], active_insights=[]
+        )
+
+
+@pytest.mark.asyncio
+async def test_profile_build_drops_non_text_preferences_and_nonfinite_confidence() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    result = json.loads(_VALID_PROFILE_PAYLOAD)
+    result.update(
+        core_traits=[None, False, " 好奇 ", {"trait": "猜测"}, ["错误"]],
+        life_stage={"phase": "工作中"},
+        current_phase=["探索"],
+        mbti={
+            "type": "ENTP",
+            "confidence": "Infinity",
+            "inferred_from": ["手动确认", {"k": 1}],
+            "dimensions": {"SN": {"pole": "N", "strength": "Infinity"}},
+        },
+    )
+    profile = await ProfileBuilder(FakeStructuredService(json.dumps(result))).build(
+        history=[], preference={}, awareness_notes=[], active_insights=[]
+    )
+    assert profile.core_traits == ["好奇"]
+    assert profile.life_stage == ""
+    assert "探索" not in profile.current_phase
+    assert profile._raw_mbti["inferred_from"] == ["手动确认"]
+    assert profile._raw_mbti["confidence"] == 0.0
+    assert profile._raw_mbti["dimensions"]["SN"]["strength"] == 0.5
 
 
 @pytest.mark.asyncio
@@ -425,6 +601,526 @@ async def test_profile_builder_injects_old_friend_tone_in_prompt() -> None:
     assert "core_traits" in str(service.calls[0]["system_instruction"])
     assert "<recent_awareness>" in str(service.calls[0]["user_input"])
     assert "<active_insights>" in str(service.calls[0]["user_input"])
+
+
+async def test_profile_rebuild_limits_observations_without_losing_snapshot_provenance() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    observations = [
+        {
+            "date": "2026-12-15",
+            "observation": f"观察 {index}",
+            "trend": "更喜欢完整对照",
+            "note_id": f"trace-{index}",
+            "source_event_ids": list(range(1000)),
+            "source_event_ids_approximate": True,
+        }
+        for index in range(100)
+    ]
+    result = await ProfileBuilder(service).build(
+        history=[], preference={}, awareness_notes=observations, active_insights=[]
+    )
+
+    prompt = str(service.calls[0]["user_input"])
+    rows = json.loads(prompt.split("<recent_awareness>")[1].split("</recent_awareness>")[0])
+    assert [row["observation"] for row in rows] == [f"观察 {i}" for i in range(70, 100)]
+    assert rows[-1]["trend"] == "更喜欢完整对照"
+    assert "source_event_ids" not in prompt
+    assert "trace-" not in prompt
+    assert [note.note_id for note in result.recent_awareness] == [
+        f"trace-{i}" for i in range(92, 100)
+    ]
+    assert result.recent_awareness[-1].source_event_ids == list(range(1000))
+    assert result.recent_awareness[-1].source_event_ids_approximate
+    assert len(observations) == 100
+    assert observations[-1]["source_event_ids"] == list(range(1000))
+
+
+async def test_profile_rebuild_keeps_confirmations_but_limits_unverified_hypotheses() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    insights = [
+        {"hypothesis": "我做摄影教学", "user_verdict": "confirmed"},
+        {"hypothesis": "会留意布光", "validated": True, "evidence": ["收藏了打光教程"]},
+        *[{"hypothesis": f"猜想 {i}", "confidence": 0.6} for i in range(100)],
+        {"hypothesis": "错误的职业判断", "user_verdict": "rejected", "confidence": 0.99},
+        {"hypothesis": " "},
+    ]
+    profile = await ProfileBuilder(service).build(
+        history=[],
+        preference={"disliked_topics": ["假测评"]},
+        awareness_notes=[],
+        active_insights=insights,
+    )
+
+    prompt = str(service.calls[0]["user_input"])
+    rows = json.loads(prompt.split("<active_insights>")[1].split("</active_insights>")[0])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["confirmed_self_descriptions"] == ["我做摄影教学"]
+    assert len(rows) <= 40
+    assert any(row.get("evidence") == ["收藏了打光教程"] for row in rows)
+    assert rows[-1]["hypothesis"] == "猜想 99"
+    assert "错误的职业判断" not in prompt
+    assert "假测评" in prompt
+    assert [item.hypothesis for item in profile.active_insights] == [
+        f"猜想 {i}" for i in range(94, 100)
+    ]
+    assert insights[-2]["user_verdict"] == "rejected"
+
+
+async def test_profile_rebuild_does_not_treat_inventory_or_stale_init_drafts_as_evidence() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    preference = {
+        "interests": [{"name": "编曲", "evidence_count": 2, "last_decay_at": "cursor"}],
+        "favorite_up_users": ["关注列表里的一位作者"] * 500,
+        "_init_cognition_context": {"insights": [{"hypothesis": "被用户否定的旧猜测"}]},
+        "disliked_topics": ["伪教程"],
+        "cognitive_style": ["通过实例学习"],
+    }
+    await ProfileBuilder(service).build(
+        history=[{"title": "编曲实践", "author_name": "当前内容的作者"}],
+        preference=preference,
+        awareness_notes=[],
+        active_insights=[],
+    )
+
+    prompt = str(service.calls[0]["user_input"])
+    assert "关注列表里的一位作者" not in prompt
+    assert "被用户否定的旧猜测" not in prompt
+    assert "当前内容的作者" in prompt
+    summary = json.loads(prompt.split("<preference_summary>")[1].split("</preference_summary>")[0])
+    assert summary == {
+        "interests": [{"name": "编曲", "evidence_count": 2}],
+        "disliked_topics": ["伪教程"],
+        "cognitive_style": ["通过实例学习"],
+    }
+    assert len(preference["favorite_up_users"]) == 500
+    assert "_init_cognition_context" in preference
+
+
+async def test_profile_excludes_only_unattributed_douyin_search_button_clicks() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    metadata = {"tagName": "BUTTON", "text": "搜索", "href": None, "source_platform": "douyin"}
+    button = {"type": "click", "url": "https://www.douyin.com/", "metadata": metadata}
+    controls = [{**button, "title": "首页操作", "author": "页面标题"} for _ in range(101)]
+    evidence = [
+        {**button, "title": "停留", "metadata": {**metadata, "watch_seconds": 0}},
+        {**button, "title": "搜索词", "metadata": {**metadata, "query": "暗房"}},
+        {**button, "title": "目标", "metadata": {**metadata, "href": "/video/12345678"}},
+        {**button, "title": "作品", "content_id": "12345678"},
+        {**button, "title": "短视频", "metadata": {**metadata, "aweme_id": "12345678"}},
+        {**button, "title": "收藏", "type": "favorite"},
+        {**button, "title": "反馈", "inferred_satisfaction": "negative"},
+        {**button, "title": "其他来源", "source_platform": "bilibili"},
+        {**button, "title": "有参数", "url": "https://www.douyin.com/?modal_id=12345678"},
+        {**button, "title": "详情页", "url": "https://www.douyin.com/video/12345678"},
+        {**button, "title": "无法解析来源", "url": "https://["},
+        {**button, "title": "同名其他站", "url": "https://www.douyin.com.example.com/"},
+        {**button, "title": "关键词跳转", "metadata": {**metadata, "text": "搜索手工艺"}},
+        {**button, "title": "卡片正文", "metadata": {**metadata, "tagName": "SPAN"}},
+    ]
+    await ProfileBuilder(service).build(
+        history=controls + evidence, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["titles"] == [row["title"] for row in evidence]
+    assert summary["count"] == len(evidence)
+    assert "页面标题" not in prompt and "首页操作" not in prompt
+    assert "sampling_hint" not in summary
+
+
+async def test_portrait_ignores_navigation_before_sampling_or_counting_authors() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        {"type": kind, "title": "仅界面操作", "author_name": "界面作者"}
+        for _ in range(20)
+        for kind in ("reshuffle", "hover", "scroll", "snapshot", "pause", "seek")
+    ]
+    history.extend(
+        [
+            {"event_type": "favorite", "title": "木版画的套色", "author_name": "版画小课"},
+            {"event_type": "search", "title": "套色", "metadata": {"query": "水印套色"}},
+        ]
+    )
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["count"] == 2
+    assert summary["titles"] == ["木版画的套色", "套色"]
+    assert summary["authors"] == ["版画小课"]
+    assert summary["authored_expressions"] == ["水印套色"]
+    assert "界面" not in prompt and "sampling_hint" not in summary
+    assert len(history) == 122
+
+
+async def test_navigation_alone_cannot_trigger_a_long_history_retry() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder, SoulProfileBuildError
+
+    service = SequenceStructuredService(["invalid", _VALID_PROFILE_PAYLOAD])
+    with pytest.raises(SoulProfileBuildError):
+        await ProfileBuilder(service).build(
+            history=[{"event_type": "reshuffle", "title": "换一批"}] * 110 + [{"title": "古琴"}],
+            preference={},
+            awareness_notes=[],
+            active_insights=[],
+        )
+    assert len(service.calls) == 1
+
+
+async def test_profile_prompt_separates_ledger_dialogue_from_content_evidence() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        {
+            "type": "dialogue",
+            "title": "助手推测的职业",
+            "context": "助手说你是医生",
+            "metadata": json.dumps({"user_message": "我喜欢示意图", "timestamp": 1800000000}),
+        },
+        {
+            "type": "favorite",
+            "title": "和弦讲解",
+            "metadata": json.dumps(
+                {"timestamp": 1700000000, "source_platform": "bilibili", "author": "音乐小课"}
+            ),
+        },
+    ]
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["authored_expressions"] == ["我喜欢示意图"]
+    assert summary["titles"] == ["和弦讲解"]
+    assert "助手" not in prompt
+    assert "音乐小课" in prompt
+    assert "收藏" in prompt
+    assert not summary.get("older_contexts")
+    assert isinstance(history[0]["metadata"], str)
+
+
+async def test_portrait_recovers_content_feedback_direction_from_ledger_and_live_events() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+    from openbiliclaw.sources.event_format import build_event, format_event_context
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    ledger = build_event(
+        event_type="feedback",
+        source_platform="youtube",
+        title="机场延时",
+        metadata={"feedback_type": "dislike"},
+    )
+    ledger["metadata"] = json.dumps(ledger["metadata"])
+    native = (
+        format_event_context(event_type="dislike", source_platform="bilibili", title="航拍技巧")
+        + ",备注:太晃了"
+    )
+    await ProfileBuilder(service).build(
+        history=[
+            ledger,
+            {"type": "feedback", "title": "竹编", "metadata": {"reaction": "thumbs_up"}},
+            {
+                "event_type": "feedback",
+                "title": "航拍技巧",
+                "context": native,
+                "metadata": {"feedback_type": "dislike"},
+            },
+            {
+                "event_type": "feedback",
+                "title": "配音",
+                "metadata": {"feedback_type": "dismiss"},
+            },
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    negative, positive, original, skipped = summary["contexts"]
+    assert "标记不喜欢《机场延时》" in negative and "YouTube" in negative
+    assert "点赞了《竹编》" in positive
+    assert original == native
+    assert "忽略了《配音》" in skipped and "不喜欢" not in skipped
+    assert summary["authored_expressions"] == []
+    assert "反馈过" in str(ledger["context"]) and isinstance(ledger["metadata"], str)
+
+
+async def test_portrait_replaces_only_the_action_of_unattributed_feedback() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+    from openbiliclaw.sources.event_format import build_event
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    event = build_event(
+        event_type="feedback",
+        source_platform="",
+        author="原作者",
+        title="反馈过《版画》",
+        metadata={"reaction": "thumbs_down"},
+    )
+    await ProfileBuilder(service).build(
+        history=[
+            event,
+            {"type": "feedback", "title": "篆刻", "metadata": {"feedback_type": "like"}},
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["contexts"] == ["标记不喜欢《反馈过《版画》》,作者:原作者", "点赞了《篆刻》"]
+
+
+async def test_portrait_distinguishes_withdrawals_and_corrections_from_dislikes() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        {"event_type": "like", "title": "海报设计", "metadata": {"retracted": True}},
+        {
+            "event_type": "feedback",
+            "title": "海报设计",
+            "metadata": {"feedback_type": "retraction", "reaction": "thumbs_down"},
+        },
+        {"type": "retraction", "title": "晒图", "context": "原动作(已撤销)"},
+        {
+            "event_type": "favorite",
+            "title": "花窗",
+            "context": "某站已收藏花窗",
+            "metadata": {"discounted_by_confusion": True},
+        },
+    ]
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    original, withdrawal, marked, corrected = summary["contexts"]
+    assert "点赞了《海报设计》(已撤销)" in original
+    assert "海报设计" in withdrawal and withdrawal.endswith("(已撤销)")
+    assert marked == "原动作(已撤销)"
+    assert corrected == "某站已收藏花窗(因误判降权)"
+    assert "不喜欢" not in str(summary)
+    assert history[3]["context"] == "某站已收藏花窗"
+
+
+async def test_undated_profile_leaves_room_for_explicit_actions_beyond_the_prefix() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        *[{"title": f"浏览{i}"} for i in range(97)],
+        {"type": "like", "title": "初始点赞"},
+        {"type": "dialogue", "metadata": {"user_message": "我想看竹编过程"}},
+        {"type": "search", "title": "工艺", "query": "篾条"},
+        {"type": "favorite", "title": "分篾入门"},
+        {"type": "feedback", "title": "带货", "metadata": {"feedback_type": "dislike"}},
+        {"type": "feedback", "title": "编织", "metadata": {"reaction": "thumbs_up"}},
+        {"type": "dislike", "title": "纯广告"},
+    ]
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["count"] == 104
+    assert summary["titles"] == [f"浏览{i}" for i in range(93)] + [
+        "初始点赞",
+        "工艺",
+        "分篾入门",
+        "带货",
+        "编织",
+        "纯广告",
+    ]
+    assert summary["authored_expressions"] == ["我想看竹编过程", "篾条"]
+    assert "标记不喜欢《带货》" in prompt and "点赞了《编织》" in prompt
+    assert "recent_contexts" not in summary and "older_contexts" not in summary
+    assert "先按时间分成" not in summary["sampling_hint"]
+    assert "104" in summary["sampling_hint"] and "100" in summary["sampling_hint"]
+
+
+async def test_undated_profile_replaces_repeated_views_of_the_same_source_item_first() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    same = {"type": "view", "source_platform": "youtube", "content_id": "42"}
+    other = {**same, "content_id": "87"}
+    history = [
+        {**same, "title": "第一次"},
+        {**same, "title": "第二次"},
+        {**other, "title": "普通浏览"},
+        {**same, "source_platform": "bilibili", "title": "另一平台"},
+        {**same, "content_id": "61", "title": "浏览再收藏"},
+        {**same, "content_id": "61", "type": "favorite", "title": "已收藏"},
+        *[{"title": f"独立内容{i}"} for i in range(92)],
+        {"title": "同名"},
+        {"title": "同名"},
+        {**other, "type": "like", "title": "后来点赞"},
+        {"type": "favorite", "title": "后来收藏"},
+        {"type": "like", "title": "后续点赞"},
+    ]
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert len(summary["titles"]) == 100
+    assert summary["titles"][:3] == ["第一次", "另一平台", "已收藏"]
+    assert summary["titles"][-5:] == ["同名", "同名", "后来点赞", "后来收藏", "后续点赞"]
+    assert "普通浏览" not in prompt and "第二次" not in prompt
+
+
+async def test_undated_profile_keeps_engaged_views_and_caps_reserved_actions() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    history = [
+        *[{"title": f"浏览{i}"} for i in range(96)],
+        {"event_type": "view", "title": "已看完", "inferred_satisfaction": "positive"},
+        {
+            "type": "click",
+            "title": "认真阅读",
+            "metadata": json.dumps({"watch_seconds": 60, "dwell_source": "content_page_exit"}),
+        },
+        {"type": "like", "title": "点赞甲"},
+        {"type": "favorite", "title": "收藏乙"},
+        {"type": "like", "title": "取消了", "metadata": {"retracted": True}},
+        {"type": "like", "title": "误点", "metadata": {"discounted_by_confusion": True}},
+        {"type": "feedback", "title": "忽略", "metadata": {"feedback_type": "dismiss"}},
+        {"type": "feedback", "title": "未知类型"},
+        *[{"type": "favorite", "title": f"收藏{i}"} for i in range(60)],
+    ]
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["titles"] == [
+        *[f"浏览{i}" for i in range(58)],
+        "已看完",
+        "认真阅读",
+        "点赞甲",
+        "收藏乙",
+        *[f"收藏{i}" for i in range(38)],
+    ]
+
+
+@pytest.mark.parametrize("weaker_alternatives", [False, True])
+async def test_dated_profile_exchanges_only_tied_passive_repeats_in_each_period(
+    weaker_alternatives: bool,
+) -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    # The first two buckets get 16 of their 20 rows each. Row 1 repeats
+    # inside one bucket, and row 20 repeats the same item in the next.
+    history = [
+        {
+            "event_type": "view",
+            "title": f"课程{i}",
+            "source_platform": "youtube" if i == 2 else "bilibili",
+            "content_id": "lesson" if i in {0, 1, 2, 3, 20} else str(i),
+            "timestamp": 1_700_000_000 + i,
+        }
+        for i in range(120)
+    ]
+    history[3].update({"event_type": "click", "watch_seconds": 90})
+    if weaker_alternatives:
+        for i in [16, 17, 18, 19, 36, 37, 38, 39]:
+            history[i].update({"watch_seconds": 2, "duration": 100})
+    await ProfileBuilder(service).build(
+        history=history, preference={}, awareness_notes=[], active_insights=[]
+    )
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    indices = [int(title.removeprefix("课程")) for title in summary["titles"]]
+    assert len(indices) == 100 and indices == sorted(indices)
+    assert {0, 2, 3} <= set(indices)
+    assert [i for i in indices if i in {1, 16, 20, 36}] == (
+        [1, 20] if weaker_alternatives else [16, 36]
+    )
+    assert sum(i < 20 for i in indices) == sum(20 <= i < 40 for i in indices) == 16
+
+
+async def test_dated_profile_depends_on_evidence_not_object_identity() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    action = {"event_type": "like", "title": "重复的明确互动", "timestamp": 1_700_000_000}
+    histories = [[action] * 101, [dict(action) for _ in range(101)]]
+    prompts = []
+    for history in histories:
+        service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+        await ProfileBuilder(service).build(
+            history=history, preference={}, awareness_notes=[], active_insights=[]
+        )
+        prompts.append(str(service.calls[0]["user_input"]))
+    assert prompts[0] == prompts[1]
+    summary = json.loads(prompts[0].split("<history_summary>")[1].split("</history_summary>")[0])
+    assert len(summary["titles"]) == 100 and summary["count"] == 101
+
+
+async def test_profile_prompt_describes_each_event_once_even_across_time_groups() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    await ProfileBuilder(service).build(
+        history=[
+            {"title": "同一主题", "view_at": 1800000000},
+            {"title": "同一主题"},
+            {"title": "另一主题", "view_at": 1700000000, "context": "自定义旧行为"},
+            {"title": "同一主题", "view_at": 1600000000},
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["titles"] == ["同一主题", "同一主题", "另一主题", "同一主题"]
+    assert len(summary["recent_contexts"]) == 1
+    assert len(summary["older_contexts"]) == 2
+    assert len(summary["undated_contexts"]) == 1
+    assert "contexts" not in summary
+    assert "recent_titles" not in summary
+    assert summary["older_titles"] == ["另一主题", "同一主题"]
+    assert prompt.count("自定义旧行为") == 1
+    assert prompt.count("《同一主题》") == 3
+
+
+async def test_profile_prompt_keeps_dated_native_context_without_a_title_in_its_period() -> None:
+    from openbiliclaw.soul.profile_builder import ProfileBuilder
+
+    service = FakeStructuredService(_VALID_PROFILE_PAYLOAD)
+    await ProfileBuilder(service).build(
+        history=[
+            {"context": "只留下行为摘要", "view_at": 1600000000},
+            {"title": "完整标题", "context": None, "view_at": 1800000000},
+        ],
+        preference={},
+        awareness_notes=[],
+        active_insights=[],
+    )
+
+    prompt = str(service.calls[0]["user_input"])
+    summary = json.loads(prompt.split("<history_summary>")[1].split("</history_summary>")[0])
+    assert summary["older_contexts"] == ["只留下行为摘要"]
+    assert "完整标题" in summary["recent_contexts"][0]
+    assert "undated_contexts" not in summary
 
 
 def test_summarize_history_includes_favorites_and_following() -> None:

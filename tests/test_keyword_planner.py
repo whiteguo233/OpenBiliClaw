@@ -12,7 +12,7 @@ import asyncio
 import dataclasses
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -30,7 +30,10 @@ from openbiliclaw.discovery.inspiration import (
     materialize_platform_keywords,
 )
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
-from openbiliclaw.runtime.keyword_planner import KeywordPlanner
+from openbiliclaw.runtime.keyword_planner import (
+    KeywordPlanner,
+    _parse_inspiration_axis_keyword_payload,
+)
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
 
@@ -426,6 +429,327 @@ def _pending(
     return [str(r["keyword"]) for r in rows]
 
 
+async def test_inspiration_distributes_evidence_and_scope_across_four_interests(
+    db: Database,
+) -> None:
+    labels = ["镜头", "构图", "布光", "色彩"]
+    llm = _RawLLM(
+        json.dumps(
+            {
+                "axes": [
+                    {"interest": "色彩", "axis_label": "白平衡"},
+                    {"interest": "过期领域", "axis_label": "不能写回"},
+                ],
+                "keywords": [],
+            }
+        )
+    )
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    evidence = [
+        {"interest": label, "url": f"https://example.test/{i}", "title": f"{label} {i}"}
+        for label in [*labels, "过期领域"]
+        for i in range(8)
+    ]
+    axes, _, stats = await planner.plan_inspiration_axis_keywords(
+        profile_digest="digest",
+        platform_guides={_BILI: {}, _XHS: {"avoid": ["过期领域"]}},
+        selected_interests=[{"label": label} for label in [*labels, "过期领域"]],
+        existing_axes=[{"interest": "过期领域", "axis_label": "旧轴"}],
+        fresh_evidence=evidence,
+        allocation_targets={
+            **{label: {"platforms": [_BILI]} for label in labels},
+            "过期领域": {"platforms": [_XHS]},
+        },
+    )
+    user = llm.calls[0]["user"]
+    assert "过期领域" not in user and _XHS not in user
+    rows = json.loads(user.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0])
+    assert len(rows) == 24
+    for label in labels:
+        assert [r["title"] for r in rows if r["interest"] == label] == [
+            f"{label} {i}" for i in range(6)
+        ]
+    assert stats["fresh_evidence_truncated"] == 16
+    assert [axis.axis_label for axis in axes] == ["白平衡"]
+
+
+async def test_inspiration_merges_only_same_probe_terms_and_keeps_input_immutable(
+    db: Database,
+) -> None:
+    llm = _RawLLM('{"axes": [], "keywords": []}')
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    article = {
+        "interest": "镜头",
+        "title": "同一座桥",
+        "url": "https://example.test/photo",
+        "source": "local_cache",
+        "probe_query": "城市摄影",
+        "lens_family": "method",
+    }
+    evidence = [
+        dict(article, source_terms=["长焦", "特写"]),
+        dict(article, source_terms=["特写", "移轴"]),
+        dict(article, source_terms=["长焦", "特写"]),
+        dict(article, source_terms=["移轴"], probe_query="建筑摄影"),
+        dict(article, source_terms=["移轴"], interest="布光"),
+    ]
+    original = json.dumps(evidence)
+    await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}, {"label": "布光"}],
+        existing_axes=[],
+        fresh_evidence=evidence,
+        allocation_targets={label: {"platforms": [_BILI]} for label in ("镜头", "布光")},
+    )
+    user = llm.calls[0]["user"]
+    rows = json.loads(user.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0])
+    assert rows == [dict(article, source_terms=["长焦", "特写", "移轴"]), *evidence[3:]]
+    assert json.dumps(evidence) == original
+
+
+async def test_inspiration_skips_llm_without_an_eligible_platform(db: Database) -> None:
+    llm = _RawLLM("{}")
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    axes, candidates, telemetry = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=[],
+        allocation_targets={"过期领域": {"platforms": [_BILI]}},
+    )
+    assert (axes, candidates, llm.calls) == ([], [], [])
+    assert telemetry["llm_call_failed"] is False
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+async def test_inspiration_round_trips_links_within_each_interest(
+    db: Database, truncated: bool
+) -> None:
+    bridge = "https://www.bilibili.com/video/BV1abcDEfg23"
+    reel = "https://www.douyin.com/video/1234567890123456789"
+    post = "https://x.com/film_lab/status/1234567890123456789"
+    other = "https://github.com/example/long-meaningful-repository-name"
+    fresh = [
+        {
+            "interest": "镜头",
+            "title": "立交桥夜景",
+            "url": bridge,
+            "source_terms": ["移轴"],
+            "probe_query": "夜景 移轴",
+        },
+        {"interest": "暗房", "title": "胶卷冲洗", "url": reel},
+        {"interest": "暗房", "title": "彩色负片", "url": post},
+        {"interest": "镜头", "title": "开源渲染", "url": other},
+    ]
+    existing = [
+        {
+            "interest": "镜头",
+            "axis_label": "构图",
+            "evidence_refs": ["bilibili#1", bridge],
+        }
+    ]
+    calls: list[str] = []
+
+    class _Referencing:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> Any:
+            from openbiliclaw.llm.base import LLMResponse
+
+            calls.append(user_input)
+            rows = json.loads(user_input.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0])
+            old = json.loads(user_input.split("<existing_axes>")[1].split("</existing_axes>")[0])
+            ref = rows[0]["evidence_id"]
+            assert old[0]["evidence_refs"] == ["bilibili#1", ref]
+            assert ref != "bilibili#1"
+            assert rows[0]["source_terms"] == ["移轴"]
+            assert rows[0]["probe_query"] == "夜景 移轴"
+            assert "film_lab" in rows[2]["evidence_id"]
+            assert rows[3]["url"] == other
+            payload = {
+                "axes": [
+                    {
+                        "interest": "镜头",
+                        "axis_label": "建筑",
+                        "evidence_refs": [
+                            ref,
+                            rows[1]["evidence_id"],
+                            "bilibili#999",
+                            other,
+                            "bilibili#1",
+                            reel,
+                            ref,
+                        ],
+                    },
+                    {
+                        "interest": "暗房",
+                        "axis_label": "冲洗",
+                        "evidence_refs": [rows[1]["evidence_id"], rows[2]["evidence_id"], ref],
+                    },
+                ],
+                "keywords": [],
+            }
+            result = json.dumps(payload)
+            return LLMResponse(content=result[:-2] if truncated else result)
+
+    planner = _make_planner(
+        db, llm=_Referencing(), profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    axes, _, telemetry = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}, {"label": "暗房"}],
+        existing_axes=existing,
+        fresh_evidence=fresh,
+        allocation_targets={name: {"platforms": [_BILI]} for name in ("镜头", "暗房")},
+    )
+    assert len(calls) == 1
+    assert all(link not in calls[0] for link in (bridge, reel, post))
+    assert [axis.evidence_refs for axis in axes] == [(bridge, other, "bilibili#1"), (reel, post)]
+    assert telemetry["parse_salvaged"] is truncated
+    assert existing[0]["evidence_refs"] == ["bilibili#1", bridge]
+    assert fresh[0]["url"] == bridge and "evidence_id" not in fresh[0]
+
+
+async def test_inspiration_keeps_links_with_unique_evidence_intact(db: Database) -> None:
+    link = "https://www.bilibili.com/video/BV1abcDEfg23"
+    fresh = [
+        {"interest": "镜头", "title": " ", "url": link},
+        {"interest": "镜头", "title": "选集", "url": link + "?p=3"},
+        {"interest": "镜头", "title": "署名", "url": link, "evidence_id": "local-id"},
+        {"interest": "镜头", "title": "文章", "url": link + "/about"},
+        {"interest": "镜头", "title": "混合", "url": link.replace(".com", ".com.example")},
+    ]
+    llm = _RawLLM('{"axes":[],"keywords":[]}')
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=fresh,
+        allocation_targets={"镜头": {"platforms": [_BILI]}},
+    )
+    user = llm.calls[0]["user"]
+    assert json.loads(user.split("<fresh_evidence>")[1].split("</fresh_evidence>")[0]) == fresh
+
+
+async def test_inspiration_uses_only_text_terms_and_valid_enums(db: Database) -> None:
+    keyword = {"interest": "镜头", "platform": _BILI, "axis_id_or_label": "构图"}
+    payload = {
+        "axes": [
+            {"interest": "镜头", "axis_label": ["错误"]},
+            {
+                "interest": "镜头",
+                "axis_label": "构图",
+                "axis_kind": "unsupported",
+                "example_terms": [None, "长焦", {"term": "错误"}],
+                "evidence_refs": [True, "https://example.test/photo", ["错误"]],
+            },
+        ],
+        "keywords": [
+            dict(keyword, core_concept=["错误"]),
+            dict(keyword, core_concept="string"),
+            dict(
+                keyword,
+                core_concept="建筑移轴",
+                decoration={"invalid": True},
+                recency_sensitivity="unknown",
+            ),
+        ],
+    }
+    llm = _RawLLM(json.dumps(payload))
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    axes, candidates, _ = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=[],
+        allocation_targets={"镜头": {"platforms": [_BILI]}},
+    )
+    assert len(axes) == 1 and axes[0].axis_kind == "other"
+    assert axes[0].example_terms == ("长焦",)
+    assert axes[0].evidence_refs == ("https://example.test/photo",)
+    assert [item.core_concept for item in candidates] == ["建筑移轴"]
+    assert candidates[0].recency_sensitivity == "low"
+    assert candidates[0].decoration == ""
+
+
+@pytest.mark.parametrize("by_platform", [True, False])
+async def test_inspiration_guides_only_trim_redundant_hints(
+    db: Database, by_platform: bool
+) -> None:
+    llm = _RawLLM('{"axes":[],"keywords":[]}')
+    planner = _make_planner(
+        db, llm=llm, profile=_profile(("镜头", 0.9)), deficit=_FakeDeficitSource()
+    )
+    bili = {
+        "platform": _BILI,
+        "recent_keywords": ["移轴 实拍", "移轴", "移轴 实拍"],
+        "avoid_styles": ["实测"],
+        "avoid_topics": [],
+        "avoid_franchises": [],
+        "prefer_axes": ["夜景"],
+        "supply_hint": [],
+        "cold_start": True,
+        "source_intent": "",
+        "custom_flags": [],
+    }
+    xhs = {
+        "platform": "custom" if by_platform else _XHS,
+        "recent_keywords": [],
+        "avoid_styles": [],
+        "avoid_topics": ["长焦"],
+        "avoid_franchises": ["单反专栏"],
+        "prefer_axes": [],
+        "supply_hint": ["夜景构图"],
+        "cold_start": False,
+    }
+    guides = {_BILI: bili, _XHS: xhs} if by_platform else [bili, xhs]
+    original = json.dumps(guides)
+    _, _, telemetry = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides=guides,
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[],
+        fresh_evidence=[],
+        allocation_targets={"镜头": {"platforms": [_BILI, _XHS]}},
+    )
+
+    user = llm.calls[0]["user"]
+    rendered = json.loads(user.split("<platform_guides>")[1].split("</platform_guides>")[0])
+    assert rendered == {
+        _BILI: {
+            "recent_keywords": ["移轴 实拍", "移轴"],
+            "avoid_styles": ["实测"],
+            "prefer_axes": ["夜景"],
+            "cold_start": True,
+            "source_intent": "",
+            "custom_flags": [],
+        },
+        _XHS: {
+            **({"platform": "custom"} if by_platform else {}),
+            "avoid_topics": ["长焦"],
+            "avoid_franchises": ["单反专栏"],
+            "supply_hint": ["夜景构图"],
+            "cold_start": False,
+        },
+    }
+    assert telemetry["platform_guides_dropped"] == 0
+    assert json.dumps(guides) == original
+
+
 async def test_plan_inspiration_axis_keywords_parses_valid_payload_once(db: Database) -> None:
     payload = {
         "axes": [
@@ -522,6 +846,86 @@ async def test_plan_inspiration_axis_keywords_parses_valid_payload_once(db: Data
     assert llm.calls[0]["caller"] == "discovery.keyword_inspiration"
     assert llm.calls[0]["max_tokens"] == "8192"
     assert "xiaohongshu" not in llm.calls[0]["user"]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_inspiration_recovery_at_every_prefix_and_broken_slot(wrapped: bool) -> None:
+    def dump(row: object) -> str:
+        return json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+
+    def wrap(content: str) -> str:
+        return '{"result":{"data":' + content + "}}" if wrapped else content
+
+    axes = [
+        {"interest": "摄影", "axis_label": f'取景{i}"[,]', "evidence_refs": [f"link-{i}"]}
+        for i in range(4)
+    ]
+    keywords = [
+        {
+            "interest": "摄影",
+            "axis_id_or_label": f'取景{i}"[,]',
+            "platform": _BILI,
+            "core_concept": f"长曝光 {i}",
+        }
+        for i in range(4)
+    ]
+    full = wrap(dump({"axes": axes, "keywords": keywords}))
+
+    def check(raw: str) -> dict[str, object]:
+        actual_axes, actual_keywords, stats = _parse_inspiration_axis_keyword_payload(raw)
+        assert [(row.axis_label, list(row.evidence_refs)) for row in actual_axes] == [
+            (row["axis_label"], row["evidence_refs"]) for row in axes if dump(row) in raw
+        ]
+        assert [(row.core_concept, row.platform, row.axis_label) for row in actual_keywords] == [
+            (row["core_concept"], row["platform"], row["axis_id_or_label"])
+            for row in keywords
+            if dump(row) in raw
+        ]
+        return stats
+
+    for end in range(len(full) + 1):
+        check(full[:end])
+    for rows, field_name in ((axes, "axis_label"), (keywords, "core_concept")):
+        for row in rows:
+            duplicate = dump(row)[:-1] + ',"' + field_name + '":"错配"}'
+            for fault in ("broken", '{"value":}', duplicate):
+                stats = check(full.replace(dump(row), fault))
+                assert stats == {"parse_salvaged": True, "parse_dropped_count": 1}
+
+
+@pytest.mark.parametrize("key", ["axes", "keywords"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_inspiration_recovery_never_treats_metadata_as_a_plan(key: str, wrapped: bool) -> None:
+    example = {
+        "axes": [{"interest": "音乐", "axis_label": "说明文字"}],
+        "keywords": [
+            {
+                "interest": "音乐",
+                "axis_label": "说明文字",
+                "platform": _BILI,
+                "core_concept": "示例",
+            }
+        ],
+    }
+    raw = '{"metadata":' + json.dumps(example) + ',"' + key + '":[broken]}'
+    if wrapped:
+        raw = '{"result":{"data":' + raw + "}}"
+    axes, candidates, stats = _parse_inspiration_axis_keyword_payload(raw)
+    assert not axes and not candidates
+    assert stats == {"parse_salvaged": False, "parse_dropped_count": 1}
+
+
+def test_inspiration_recovers_closed_legacy_expansions_without_promoting_nested_keywords() -> None:
+    raw = (
+        '{"expansions":[{"aspect_id":"photo","text":"角度","keywords":["长曝光"]},'
+        '{"aspect_id":"photo","text":"未完成","keywords":["错配"'
+    )
+    axes, candidates, stats = _parse_inspiration_axis_keyword_payload(
+        raw, selected_interests=[{"interest_id": "photo", "label": "摄影"}], platforms=[_BILI]
+    )
+    assert [row.axis_label for row in axes] == ["角度"]
+    assert [(row.interest, row.core_concept) for row in candidates] == [("摄影", "长曝光")]
+    assert stats == {"parse_salvaged": True, "parse_dropped_count": 1}
 
 
 async def test_plan_inspiration_axis_keywords_salvages_truncated_payload_once(
@@ -815,6 +1219,40 @@ async def test_planner_reuses_generation_when_profile_and_pool_snapshot_match(
     assert _pending(db, _BILI, digest) == ["露营 装备 盘点", "和田玉 鉴别 入门"]
 
 
+async def test_cached_generation_ignores_only_changes_to_hidden_interests(db: Database) -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _profile(("滑雪", 0.9), ("自然观察", 0.8))
+    tag = profile.preferences.interests[0]
+    llm = _FakeLLM(payload={_BILI: ["滑雪入门"]})
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 20})
+    )
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        for state, weight, expected, calls in (
+            ("active", 0.9, "滑雪入门", 1),
+            ("archived", 0.9, "公园观鸟", 2),
+            ("archived", 0.2, "公园观鸟", 2),
+            ("active", 0.2, "雪场记录", 3),
+        ):
+            tag.state = state
+            tag.weight = weight
+            llm.payload = {_BILI: [expected]}
+            assert await planner.run_once() == {_BILI: 1}
+            assert len(llm.calls) == calls
+            assert ("滑雪" in llm.calls[-1]["user"]) == (state == "active")
+            assert _pending(db, _BILI, profile_kw_digest(profile)) == [expected]
+            for row in db.claim_keywords(_BILI, 10):
+                db.mark_keyword_failed(int(row["id"]))
+    finally:
+        set_topic_lifecycle_serialization(previous)
+
+
 async def test_planner_appends_due_explore_domains_to_bili_query_cache(
     db: Database,
 ) -> None:
@@ -854,6 +1292,32 @@ async def test_planner_appends_due_explore_domains_to_bili_query_cache(
     assert deficit.explore_marked == 1
 
 
+async def test_planner_spreads_pending_exploration_queries_across_domains(db: Database) -> None:
+    profile = _profile(("人工智能", 0.9))
+    llm = _FakeLLM(
+        payload={
+            _BILI: ["人工智能 盘点"],
+            "explore_domains": [
+                {"domain": "城市声景", "queries": ["街头采样", "录音教程", "声音地图"]},
+                {"domain": "植物染色", "queries": ["蓝染手帕", "染布入门"]},
+                {"domain": "航海技术", "queries": ["远洋导航"]},
+            ],
+        }
+    )
+    deficit = _FakeDeficitSource(deficits={_BILI: 40}, explore_due_soon=True)
+    planner = _make_planner(db, llm=llm, profile=profile, deficit=deficit)
+    await planner.run_once()
+    assert len(llm.calls) == 1
+    assert _pending(db, _BILI, profile_kw_digest(profile), keyword_kind="explore") == [
+        "街头采样",
+        "蓝染手帕",
+        "远洋导航",
+        "录音教程",
+        "染布入门",
+        "声音地图",
+    ]
+
+
 async def test_planner_does_not_request_explore_domains_when_not_due(
     db: Database,
 ) -> None:
@@ -880,6 +1344,34 @@ async def test_planner_does_not_request_explore_domains_when_not_due(
     assert _pending(db, _BILI, digest) == ["人工智能 盘点"]
     assert ledger[_BILI] == 1
     assert deficit.explore_marked == 0
+
+
+@pytest.mark.parametrize("replace_merged", [False, True])
+async def test_disliked_seed_skips_inspiration_without_vetoing_regular_search(
+    db: Database, replace_merged: bool
+) -> None:
+    profile = _profile(("短视频 营销培训课", 0.9))
+    profile.preferences.disliked_topics = ["短视频营销培训"]
+    digest = profile_kw_digest(profile)
+    provider = _FakeInspirationProvider(previews_by_query={})
+    llm = _FakeLLM(payload={_BILI: ["短片剪辑"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True, inspiration_replace_merged_keywords=replace_merged
+        ),
+        inspiration_provider=provider,
+    )
+
+    await planner.run_once()
+    assert not provider.calls
+    assert [c["caller"] for c in llm.calls] == (
+        [] if replace_merged else ["discovery.keyword_planner"]
+    )
+    assert _pending(db, _BILI, digest) == ([] if replace_merged else ["短片剪辑"])
 
 
 async def test_inspiration_replace_mode_skips_merged_keyword_planner(
@@ -1073,6 +1565,338 @@ async def test_inspiration_stage_uses_deterministic_grounding_probes_without_bra
     assert ledger == {_BILI: 2}
 
 
+@pytest.mark.parametrize("kind", ["regular", "explore"])
+async def test_inspiration_preview_only_shows_history_from_the_target_pool(
+    db: Database, kind: str
+) -> None:
+    profile = _profile(("城市摄影", 0.9))
+    digest = profile_kw_digest(profile)
+    history = {"regular": "城市夜景", "explore": "水下构图"}
+    for pool, term in history.items():
+        db.insert_pending_keywords(_BILI, [term], digest, keyword_kind=pool)
+        [seed] = db.claim_keywords(_BILI, 1, keyword_kind=pool)
+        db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(),
+        discovery=_discovery_cfg(inspiration_search_enabled=True),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    await planner.preview_inspiration_keywords([_BILI], profile=profile, query_kind=kind)
+
+    assert len(llm.calls) == 1
+    for pool, term in history.items():
+        assert (term in llm.calls[0]["user"]) == (pool == kind)
+    assert not _pending(db, _BILI, digest, keyword_kind=kind)
+
+
+async def test_inspiration_exhausted_pool_does_not_inherit_other_pool_coverage(
+    db: Database,
+) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    word = "城市摄影 夜景构图"
+    db.insert_pending_keywords(_BILI, [word], profile_kw_digest(profile), keyword_kind="explore")
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {
+                    "interest": "城市摄影",
+                    "axis_label": "夜景构图",
+                    "axis_kind": "method",
+                    "example_terms": ["夜景构图 教程"],
+                }
+            ],
+            "keywords": [],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(),
+        discovery=_discovery_cfg(inspiration_search_enabled=True),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    skipped = await planner.preview_inspiration_keywords(
+        [_BILI], profile=profile, query_kind="explore"
+    )
+    assert skipped["platform_keywords"] == {_BILI: []}
+    assert skipped["deterministic_fill"] == 0
+    assert skipped["realized_secondary_interests"] == []
+    assert skipped["materialize_telemetry"]["axis_coverage"] == {}
+    assert skipped["coverage_shortfall"]
+
+    regular = await planner.preview_inspiration_keywords([_BILI], profile=profile)
+    assert regular["platform_keywords"] == {_BILI: [f"{word} 教程"]}
+    assert regular["deterministic_fill"] == 1
+
+
+async def test_inspiration_counts_only_the_words_accepted_by_the_queue(db: Database) -> None:
+    profile = _profile(("城市摄影", 0.95), ("胶片冲洗", 0.94))
+    # Simulate the same per-row outcome as INSERT OR IGNORE losing a race.
+    db.conn.executescript(
+        """
+        CREATE TRIGGER skip_one BEFORE INSERT ON discovery_keywords
+        WHEN NEW.keyword LIKE '城市摄影%'
+        BEGIN SELECT RAISE(IGNORE); END;
+        """
+    )
+    topics = {"城市摄影": "夜景", "胶片冲洗": "显影"}
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {"interest": name, "axis_label": label, "axis_kind": "method"}
+                for name, label in topics.items()
+            ],
+            "keywords": [
+                {
+                    "interest": name,
+                    "axis_id_or_label": label,
+                    "platform": _BILI,
+                    "core_concept": f"{name} {label}时间",
+                }
+                for name, label in topics.items()
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_interest_sample_size=2,
+            inspiration_max_keywords_per_platform=2,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == ["胶片冲洗 显影时间"]
+    axes = db.list_inspiration_axes(list(topics), limit=4, now=datetime.now(UTC))
+    assert {axis.interest_label: axis.use_count for axis in axes} == {"城市摄影": 0, "胶片冲洗": 1}
+    selected = db.get_keyword_interest_coverage_snapshot(selection_scope="production")
+    assert selected.get("城市摄影", {}).get("interest_selection_count", 0) == 0
+    assert selected["胶片冲洗"]["interest_selection_count"] == 1
+
+
+async def test_inspiration_reference_is_not_usage_or_a_refresh(db: Database) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    now = datetime.now(UTC)
+    old = (now - timedelta(days=1)).isoformat()
+    saved = [
+        AxisRow(
+            "城市摄影",
+            label,
+            "method",
+            "external_search",
+            time_sensitive=True,
+            freshness_ttl_days=2,
+            last_refreshed_at=old,
+        )
+        for label in ("街头纪实", "霓虹街拍")
+    ]
+    db.upsert_inspiration_axes(saved, bump_usage=False)
+    llm = _FakeLLM(
+        payload={
+            "axes": [{"interest": "城市摄影", "axis_label": "街道俯拍", "axis_kind": "method"}],
+            "keywords": [
+                {
+                    "interest": "城市摄影",
+                    "axis_id_or_label": saved[0].axis_id,
+                    "platform": _BILI,
+                    "core_concept": "城市摄影 早市抓拍",
+                }
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_max_keywords_per_platform=1,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    assert await planner.run_once() == {_BILI: 1}
+
+    rows = {row.axis_label: row for row in db.list_inspiration_axes(["城市摄影"], limit=6, now=now)}
+    assert rows["街头纪实"].use_count == 1
+    assert rows["街头纪实"].last_used_at is not None
+    for name in ("霓虹街拍", "街道俯拍"):
+        assert rows[name].use_count == 0
+        assert rows[name].last_used_at is None
+    assert rows["霓虹街拍"].last_refreshed_at == rows["街头纪实"].last_refreshed_at == old
+    assert rows["街道俯拍"].last_refreshed_at != old
+    assert not planner._inspiration_pipeline._axis_saturation_penalties(["城市摄影"])
+    later = db.list_inspiration_axes(["城市摄影"], limit=6, now=now + timedelta(hours=36))
+    assert [row.axis_label for row in later] == ["街道俯拍"]
+
+
+@pytest.mark.parametrize("reference", ["label", "id", "fill"])
+async def test_inspiration_admission_credits_the_surviving_axis_after_a_merge(
+    db: Database, reference: str
+) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    kept = AxisRow("城市摄影", "霓虹街拍", "method", "external_search")
+    folded = AxisRow("城市摄影", "夜景构图", "method", "llm_axis_keyword")
+    db.upsert_inspiration_axes([kept], bump_usage=False)
+    term = "城市摄影 夜景倒影"
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {
+                    "interest": folded.interest_label,
+                    "axis_label": folded.axis_label,
+                    "axis_kind": folded.axis_kind,
+                    "example_terms": ["夜景倒影"],
+                }
+            ],
+            "keywords": []
+            if reference == "fill"
+            else [
+                {
+                    "interest": folded.interest_label,
+                    "axis_id_or_label": folded.axis_label
+                    if reference == "label"
+                    else folded.axis_id,
+                    "platform": _BILI,
+                    "core_concept": term,
+                }
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_max_keywords_per_platform=1,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    class SameDirection:
+        async def embed(self, text: str) -> list[float]:
+            return [0.0, 1.0]
+
+    planner._inspiration_pipeline._embedding_service = SameDirection()
+    assert await planner.run_once() == {_BILI: 1}
+    [claimed] = db.claim_keywords(_BILI, 1)
+    assert claimed["keyword"] == term
+    key = int(claimed["id"])
+    db.mark_keyword_used(key)
+    assert db.increment_keyword_yield(key, "BVexample")
+    assert not db.increment_keyword_yield(key, "BVexample")
+    db.backfill_inspiration_axis_yield(now=datetime.now(UTC))
+
+    [axis] = db.conn.execute(
+        "SELECT axis_id, window_uses, admissions FROM discovery_inspiration_axis"
+    ).fetchall()
+    assert tuple(axis) == (kept.axis_id, 1, 1)
+    [row] = db.conn.execute("SELECT angle_id, angle_label FROM discovery_keywords").fetchall()
+    assert tuple(row) == (kept.axis_id, kept.axis_label)
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("late_claim", [False, True])
+async def test_inspiration_uses_the_next_answer_before_spending_the_last_slot(
+    db: Database, late_claim: bool
+) -> None:
+    profile = _profile(("城市摄影", 0.95))
+    digest = profile_kw_digest(profile)
+    old = "城市摄影·夜景构图"
+    if late_claim:
+        db.upsert_inspiration_axes(
+            [
+                AxisRow(
+                    interest_label="城市摄影",
+                    axis_label="光影",
+                    axis_kind="method",
+                    source="external_search",
+                )
+            ],
+            bump_usage=False,
+        )
+    else:
+        db.insert_pending_keywords(_BILI, [old], digest)
+        [seed] = db.claim_keywords(_BILI, 1)
+        db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(
+        payload={
+            "axes": [{"interest": "城市摄影", "axis_label": "逆光剪影", "axis_kind": "method"}],
+            "keywords": [
+                {
+                    "interest": "城市摄影",
+                    "axis_id_or_label": label,
+                    "platform": _BILI,
+                    "core_concept": f"城市摄影 {label}",
+                    "decoration": "教程",
+                }
+                for label in ("夜景构图", "逆光剪影")
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_replace_merged_keywords=True,
+            inspiration_max_keywords_per_platform=1,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    expected = "城市摄影 逆光剪影 教程"
+    if late_claim:
+
+        class ConcurrentSearch:
+            async def embed(self, text: str) -> list[float]:
+                if text == "逆光剪影":
+                    db.insert_pending_keywords(_BILI, [old], digest)
+                    db.claim_keywords(_BILI, 1)
+                    return [1.0, 0.0]
+                return [0.0, 1.0]
+
+        planner._inspiration_pipeline._embedding_service = ConcurrentSearch()
+    else:
+        preview = await planner.preview_inspiration_keywords([_BILI], profile=profile)
+        assert preview["platform_keywords"] == {_BILI: [expected]}
+        assert preview["metadata_by_platform"][_BILI][expected]["angle_label"] == "逆光剪影"
+        assert [row["reason"] for row in preview["rejected_reasons"][_BILI]] == ["recent_keyword"]
+        coverage = preview["materialize_telemetry"]["axis_coverage"]
+        assert coverage["城市摄影"]["axes"] == ["逆光剪影"]
+        assert preview["realized_secondary_interests"] == ["城市摄影"]
+        assert preview["deterministic_fill"] == 0
+        assert not _pending(db, _BILI, digest)
+
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, digest) == [expected]
+    if late_claim:
+        assert old in db.inflight_keywords(_BILI)
+    assert [call["caller"] for call in llm.calls] == ["discovery.keyword_inspiration"] * (
+        1 if late_claim else 2
+    )
+
+
 async def test_regular_inspiration_stage_uses_single_axis_keyword_llm_call(
     db: Database,
 ) -> None:
@@ -1137,6 +1961,15 @@ async def test_shared_inspiration_stage_uses_single_axis_keyword_llm_call(
 ) -> None:
     profile = _profile(("独立游戏叙事", 0.93))
     digest = profile_kw_digest(profile)
+    for platform, kind, word in [
+        (_BILI, "regular", "版画"),
+        (_BILI, "explore", "木工"),
+        (_REDDIT, "regular", "sailing"),
+        (_REDDIT, "explore", "gardening"),
+    ]:
+        db.insert_pending_keywords(platform, [word], digest, keyword_kind=kind)
+        [seed] = db.claim_keywords(platform, 1, keyword_kind=kind)
+        db.mark_keyword_used(int(seed["id"]))
     llm = _SequentialLLM(
         payloads=[
             {
@@ -1197,12 +2030,22 @@ async def test_shared_inspiration_stage_uses_single_axis_keyword_llm_call(
     )
 
     assert [call["caller"] for call in llm.calls] == ["discovery.keyword_inspiration"]
+    user = llm.calls[0]["user"]
+    assert "版画" in user and "木工" not in user
+    assert "gardening" in user and "sailing" not in user
     assert _pending(db, _BILI, digest) == ["B站 环境叙事 案例"]
     assert _pending(db, _REDDIT, digest, keyword_kind="explore") == [
         "environmental storytelling game design"
     ]
+    kinds = db.conn.execute(
+        "SELECT platform, query_kind FROM discovery_keywords WHERE status = 'pending'"
+    )
+    assert dict(kinds) == {_BILI: "regular", _REDDIT: "explore"}
     assert ledger == {_BILI: 1, _REDDIT: 1}
     assert explore_inserted == 1
+    [shared] = db.list_inspiration_axes(["独立游戏叙事"], limit=3, now=datetime.now(UTC))
+    assert shared.use_count == 1
+    assert shared.last_used_at is not None
 
 
 async def test_inspiration_llm_failure_uses_deterministic_candidates_without_retry(
@@ -1349,6 +2192,232 @@ async def test_preview_report_surfaces_axis_pipeline_telemetry(db: Database) -> 
     )
 
 
+async def test_inspiration_shortens_storage_ids_only_inside_the_request(db: Database) -> None:
+    photo = AxisRow("城市摄影", "夜景构图", "method", "external_search")
+    manual = AxisRow("城市摄影", "器材调试", "method", "external_search", axis_id="axis:1")
+    clay = AxisRow("陶艺制作", "釉料配比", "method", "external_search")
+    existing = [photo, manual, clay]
+    sent: list[list[dict[str, str]]] = []
+
+    class Echo:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> Any:
+            from openbiliclaw.llm.base import LLMResponse
+
+            rows = json.loads(user_input.split("<existing_axes>")[1].split("</existing_axes>")[0])
+            sent.append(rows)
+            payload = {
+                "axes": [],
+                "keywords": [
+                    {
+                        "interest": name,
+                        "axis_id_or_label": ref,
+                        "platform": _BILI,
+                        "core_concept": concept,
+                    }
+                    for name, ref, concept in [
+                        (photo.interest_label, rows[0]["axis_id"], "倒影拍法"),
+                        (manual.interest_label, rows[1]["axis_id"], "变焦环检修"),
+                        (clay.interest_label, rows[2]["axis_id"], "孔雀釉上色"),
+                        (photo.interest_label, rows[2]["axis_id"], "错误引用"),
+                    ]
+                ],
+            }
+            return LLMResponse(content=json.dumps(payload, ensure_ascii=False), provider="test")
+
+    planner = _make_planner(db, llm=Echo(), profile=_profile(), deficit=_FakeDeficitSource())
+    _, terms, stats = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": a.interest_label} for a in (photo, clay)],
+        existing_axes=existing,
+        fresh_evidence=[
+            {"interest": photo.interest_label, "title": "样片", "evidence_id": "axis:2"}
+        ],
+        allocation_targets={a.interest_label: {"platforms": [_BILI]} for a in existing},
+    )
+
+    [rows] = sent
+    ids = [r["axis_id"] for r in rows]
+    assert len(set(ids)) == 3 and all(len(key) < 10 for key in ids)
+    assert ids[1] == manual.axis_id and "axis:2" not in ids
+    assert [(item.axis_label, item.axis_id) for item in terms] == [
+        (axis.axis_label, axis.axis_id) for axis in existing
+    ]
+    assert stats["unresolved_axis_refs_dropped"] == 1
+    assert stats["shortened_axis_ids"] == 2
+
+
+async def test_inspiration_preserves_id_shaped_labels_already_in_the_library(db: Database) -> None:
+    axis = AxisRow("镜头", "axis:1", "method", "external_search")
+    llm = _FakeLLM(
+        payload={
+            "keywords": [
+                {
+                    "interest": "镜头",
+                    "axis_id_or_label": "axis:1",
+                    "platform": _BILI,
+                    "core_concept": "旋转镜头测试",
+                }
+            ],
+        }
+    )
+    planner = _make_planner(db, llm=llm, profile=_profile(), deficit=_FakeDeficitSource())
+    _, terms, _ = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": "镜头"}],
+        existing_axes=[axis],
+        fresh_evidence=[],
+        allocation_targets={"镜头": {"platforms": [_BILI]}},
+    )
+
+    [row] = json.loads(
+        llm.calls[0]["user"].split("<existing_axes>")[1].split("</existing_axes>")[0]
+    )
+    assert row["axis_id"] != row["axis_label"]
+    assert [(term.axis_label, term.axis_id) for term in terms] == [("axis:1", axis.axis_id)]
+
+
+async def test_temporary_axis_ids_cannot_become_search_terms_or_persistent_evidence(
+    db: Database,
+) -> None:
+    photo = AxisRow("城市摄影", "夜景构图", "method", "external_search")
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {"interest": "城市摄影", "axis_label": "axis:1"},
+                {
+                    "interest": "城市摄影",
+                    "axis_label": "照片显影",
+                    "example_terms": ["暗房 axis:1", "黑白相纸"],
+                    "evidence_refs": ["axis:1", "e1"],
+                },
+            ],
+            "keywords": [
+                {
+                    "interest": "城市摄影",
+                    "axis_id_or_label": "axis:1",
+                    "platform": _BILI,
+                    "core_concept": concept,
+                    "decoration": decoration,
+                }
+                for concept, decoration in [
+                    ("axis:1 夜景拍摄", ""),
+                    ("霓虹招牌", "axis:1"),
+                    ("真实倒影", ""),
+                ]
+            ],
+        }
+    )
+    planner = _make_planner(db, llm=llm, profile=_profile(), deficit=_FakeDeficitSource())
+    axes, terms, _ = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": photo.interest_label}],
+        existing_axes=[photo],
+        fresh_evidence=[{"interest": "城市摄影", "title": "相纸", "evidence_id": "e1"}],
+        allocation_targets={photo.interest_label: {"platforms": [_BILI]}},
+    )
+
+    assert [a.axis_label for a in axes] == ["照片显影"]
+    assert axes[0].example_terms == ("黑白相纸",)
+    assert axes[0].evidence_refs == ("e1",)
+    assert [(k.core_concept, k.decoration, k.axis_id) for k in terms] == [
+        ("霓虹招牌", "", photo.axis_id),
+        ("真实倒影", "", photo.axis_id),
+    ]
+
+
+async def test_inspiration_only_resolves_references_for_their_own_interest(db: Database) -> None:
+    camera = AxisRow("城市摄影", "夜景构图", "method", "external_search")
+    clay = AxisRow("陶艺制作", "釉料配比", "method", "external_search", axis_id="library-14")
+    refs = [
+        (camera.interest_label, clay.axis_id),
+        (clay.interest_label, camera.axis_id),
+        (camera.interest_label, "axis:00000000000000000000"),
+        (camera.interest_label, camera.axis_id),
+        (clay.interest_label, clay.axis_id),
+        (camera.interest_label, "镜头保养"),
+    ]
+    llm = _FakeLLM(
+        payload={
+            "axes": [],
+            "keywords": [
+                {
+                    "interest": name,
+                    "axis_id_or_label": ref,
+                    "platform": _BILI,
+                    "core_concept": f"独立候选 {i}",
+                }
+                for i, (name, ref) in enumerate(refs)
+            ],
+        }
+    )
+    planner = _make_planner(db, llm=llm, profile=_profile(), deficit=_FakeDeficitSource())
+    library = [camera, clay]
+    _, terms, stats = await planner.plan_inspiration_axis_keywords(
+        profile_digest={},
+        platform_guides={},
+        selected_interests=[{"label": a.interest_label} for a in library],
+        existing_axes=library,
+        fresh_evidence=[],
+        allocation_targets={a.interest_label: {"platforms": [_BILI]} for a in library},
+    )
+
+    assert [(x.core_concept, x.axis_label, x.axis_id) for x in terms] == [
+        ("独立候选 3", camera.axis_label, camera.axis_id),
+        ("独立候选 4", clay.axis_label, clay.axis_id),
+        ("独立候选 5", "镜头保养", ""),
+    ]
+    assert stats["unresolved_axis_refs_dropped"] == 3
+    assert not stats["llm_call_failed"]
+
+
+async def test_preview_counts_an_axis_id_and_its_label_as_one_direction(db: Database) -> None:
+    interest = "城市摄影"
+    profile = _profile((interest, 0.95))
+    night = AxisRow(interest, "夜景构图", "method", "external_search")
+    film = AxisRow(interest, "胶片冲洗", "method", "external_search")
+    db.upsert_inspiration_axes([night, film], bump_usage=False)
+    candidates = [
+        (night.axis_id, "雨夜霓虹招牌倒影"),
+        (night.axis_label, "江面灯光长曝光"),
+        (film.axis_label, "暗房显影液温控"),
+    ]
+    llm = _FakeLLM(
+        payload={
+            "axes": [],
+            "keywords": [
+                {
+                    "interest": interest,
+                    "axis_id_or_label": label,
+                    "platform": _BILI,
+                    "core_concept": concept,
+                }
+                for label, concept in candidates
+            ],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 20}),
+        discovery=_discovery_cfg(
+            inspiration_search_enabled=True,
+            inspiration_max_keywords_per_platform=2,
+        ),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    report = await planner.preview_inspiration_keywords([_BILI], profile=profile)
+
+    assert report["platform_keywords"] == {_BILI: [candidates[0][1], candidates[2][1]]}
+    assert set(report["axis_coverage"][interest]["axes"]) == {night.axis_label, film.axis_label}
+    assert report["deterministic_fill"] == 0
+    assert len(llm.calls) == 1
+
+
 async def test_preview_single_axis_llm_response_fills_second_library_axis(
     db: Database,
 ) -> None:
@@ -1415,6 +2484,43 @@ async def test_preview_single_axis_llm_response_fills_second_library_axis(
     }
     assert report["deterministic_fill"] == 1
     assert report["coverage_shortfall"] == []
+
+
+async def test_model_cannot_assign_a_proposal_to_an_unrelated_library_row(db: Database) -> None:
+    saved = AxisRow("陶艺制作", "釉料配比", "method", "external_search")
+    db.upsert_inspiration_axes([saved], bump_usage=False)
+    fresh = AxisRow("城市摄影", "夜景构图", "method", "llm_axis_keyword")
+    profile = _profile((fresh.interest_label, 0.95))
+    planner = _make_planner(
+        db,
+        llm=_FakeLLM(
+            payload={
+                "axes": [
+                    {
+                        "interest": fresh.interest_label,
+                        "axis_label": fresh.axis_label,
+                        "axis_id": saved.axis_id,
+                        "axis_kind": "method",
+                        "example_terms": ["灯光倒影"],
+                    }
+                ],
+                "keywords": [],
+            }
+        ),
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 40}),
+        discovery=_discovery_cfg(inspiration_search_enabled=True),
+        inspiration_provider=_FakeInspirationProvider(previews_by_query={}),
+    )
+
+    await planner.preview_inspiration_keywords([_BILI], profile=profile, persist_axes=True)
+
+    rows = db.conn.execute(
+        "SELECT axis_id, interest_label, axis_label FROM discovery_inspiration_axis"
+    ).fetchall()
+    assert {tuple(row) for row in rows} == {
+        (axis.axis_id, axis.interest_label, axis.axis_label) for axis in (saved, fresh)
+    }
 
 
 async def test_preview_persist_axes_flag_controls_axis_writes(db: Database) -> None:
@@ -2551,6 +3657,229 @@ async def test_missing_platform_in_result_falls_back(db: Database) -> None:
 # ── P2.2 decline vs failure ───────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("bad_payload", [{}, {_BILI: [None, False, {}, []]}])
+async def test_bad_merged_reply_cannot_block_recovery_on_next_cycle(
+    db: Database,
+    bad_payload: dict[str, object],
+) -> None:
+    profile = _profile()
+    llm = _FakeLLM(payload=bad_payload)
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 10})
+    )
+    assert await planner.run_once() == {_BILI: 0}
+    llm.payload = {_BILI: ["桥梁 纪录片"]}
+    assert await planner.run_once() == {_BILI: 1}
+    assert len(llm.calls) == 2
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == ["桥梁 纪录片"]
+
+
+async def test_sole_decline_skips_current_cycle_then_reconsiders(db: Database) -> None:
+    profile = _profile(("园艺", 0.9))
+    llm = _FakeLLM(payload={_BILI: []})
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 10})
+    )
+    assert await planner.run_once() == {_BILI: 0}
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == []
+    llm.payload = {_BILI: ["阳台 盆栽 种植"]}
+    assert await planner.run_once() == {_BILI: 1}
+    assert len(llm.calls) == 2
+    assert _pending(db, _BILI, profile_kw_digest(profile)) == ["阳台 盆栽 种植"]
+
+
+@pytest.mark.parametrize("with_explore", [False, True])
+async def test_merged_search_prefers_alternatives_before_family_and_slot_limits(
+    db: Database, with_explore: bool
+) -> None:
+    profile = _profile(("水下摄影", 0.9), ("城市", 0.8))
+    profile.preferences.disliked_topics = ["摄影盘点", "科普", "营销课程"]
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(
+        payload={
+            _BILI: ["水下摄影 盘点", "城市公园 攻略", "水下摄影", "天文科普", "野鸟"],
+            _XHS: ["营销课程", "城市漫步"],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10, _XHS: 10}, explore_due_soon=with_explore),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=1, gen_batch=2),
+    )
+    assert await planner.run_once() == {_BILI: 2, _XHS: 2}
+    assert len(llm.calls) == 1
+    assert _pending(db, _BILI, digest) == ["水下摄影", "天文科普"]
+    assert _pending(db, _XHS, digest) == ["城市漫步", "营销课程"]
+
+
+async def test_reused_generation_keeps_preferred_family_variants(db: Database) -> None:
+    profile = _profile(("水下摄影", 0.9))
+    profile.preferences.disliked_topics = ["摄影盘点", "营销课程"]
+    digest = profile_kw_digest(profile)
+    llm = _FakeLLM(payload={_BILI: ["水下摄影 盘点", "营销课程", "水下摄影", "野鸟"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=1, gen_batch=2),
+    )
+    for _ in range(2):
+        assert await planner.run_once() == {_BILI: 2}
+        assert len(llm.calls) == 1
+        assert _pending(db, _BILI, digest) == ["水下摄影", "野鸟"]
+        for row in db.claim_keywords(_BILI, 10):
+            db.mark_keyword_failed(int(row["id"]))
+
+
+async def test_merged_reply_fills_real_deficit_after_novelty_filter(db: Database) -> None:
+    profile = _profile(("城市", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市 公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={_BILI: ["城市 公园 盘点", "桥梁 纪录片", "街拍 构图", "额外"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=2, kw_cache_low=1, gen_batch=30),
+    )
+    assert await planner.run_once() == {_BILI: 2}
+    assert '"need": 2' in llm.calls[0]["user"]
+    assert _pending(db, _BILI, digest) == ["桥梁 纪录片", "街拍 构图"]
+
+
+@pytest.mark.parametrize("with_explore", [False, True])
+async def test_recent_and_same_family_terms_do_not_spend_generation_cap(
+    db: Database, with_explore: bool
+) -> None:
+    profile = _profile(("城市", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(
+        payload={
+            _BILI: ["城市 公园 盘点", "桥梁", "桥梁 复盘", "街拍 构图", "超额"],
+            _XHS: ["城市公园", "胶片 色彩", "日落"],
+        }
+    )
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10, _XHS: 10}, explore_due_soon=with_explore),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=1, gen_batch=2),
+    )
+    assert await planner.run_once() == {_BILI: 2, _XHS: 2}
+    assert len(llm.calls) == 1
+    assert ("<explore_domains>" in llm.calls[0]["user"]) == with_explore
+    assert _pending(db, _BILI, digest) == ["桥梁", "街拍 构图"]
+    assert _pending(db, _XHS, digest) == ["城市公园", "胶片 色彩"]
+
+
+@pytest.mark.parametrize("older", ["木刻", "木刻 盘点"])
+async def test_inflight_families_outside_prompt_history_do_not_spend_the_next_slots(
+    db: Database, older: str
+) -> None:
+    profile = _profile(("手工", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, [older, "版画"], digest)
+    llm = _FakeLLM(payload={_BILI: ["木刻", "桥梁", "街拍"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            history_window_size=1, kw_cache_high=5, kw_cache_low=4, gen_batch=2
+        ),
+    )
+
+    assert await planner.run_once() == {_BILI: 2}
+    assert _pending(db, _BILI, digest) == [older, "版画", "桥梁", "街拍"]
+    assert await planner.run_once() == {}
+    assert len(llm.calls) == 1
+    assert "版画" in llm.calls[0]["user"]
+    assert older not in llm.calls[0]["user"]
+
+
+async def test_generation_reuses_spare_terms_without_replaying_inflight_work(db: Database) -> None:
+    profile = _profile(("手工", 0.9))
+    digest = profile_kw_digest(profile)
+    llm = _FakeLLM(payload={_BILI: ["木刻", "桥梁", "木刻 复盘", "街拍", "海鸟"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(
+            keyword_digest_grace_hours=0, kw_cache_high=6, kw_cache_low=5, gen_batch=2
+        ),
+    )
+
+    assert await planner.run_once() == {_BILI: 2}
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁"]
+    llm.payload = {_BILI: ["植染", "远洋"]}
+    assert await planner.run_once() == {_BILI: 2}
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁", "街拍", "海鸟"]
+    assert len(llm.calls) == 1
+    assert await planner.run_once() == {_BILI: 2}
+    assert len(llm.calls) == 2
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁", "街拍", "海鸟", "植染", "远洋"]
+    assert await planner.run_once() == {}
+    assert len(llm.calls) == 2
+
+
+async def test_only_inflight_reply_does_not_block_recovery_outside_prompt_history(
+    db: Database,
+) -> None:
+    profile = _profile(("工艺", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_XHS, ["木刻"], digest)
+    llm = _FakeLLM(payload={_XHS: ["木刻 复盘"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_XHS: 10}),
+        discovery=_discovery_cfg(
+            keyword_digest_grace_hours=0, kw_cache_high=4, kw_cache_low=2, gen_batch=1
+        ),
+    )
+    assert await planner.run_once() == {_XHS: 0}
+    assert _pending(db, _XHS, digest) == ["木刻"]
+    llm.payload = {_XHS: ["漆器"]}
+    assert await planner.run_once() == {_XHS: 1}
+    assert _pending(db, _XHS, digest) == ["木刻", "漆器"]
+    assert len(llm.calls) == 2
+    assert llm.calls[0]["user"] == llm.calls[1]["user"]
+
+
+async def test_only_recent_terms_do_not_poison_next_generation(db: Database) -> None:
+    profile = _profile(("城市", 0.9))
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["城市公园"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={_BILI: ["城市公园 盘点"]})
+    planner = _make_planner(
+        db, llm=llm, profile=profile, deficit=_FakeDeficitSource(deficits={_BILI: 10})
+    )
+    assert await planner.run_once() == {_BILI: 0}
+    llm.payload = {_BILI: ["立交桥 纪录片"]}
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, digest) == ["立交桥 纪录片"]
+    assert len(llm.calls) == 2
+
+
 async def test_explicit_empty_platform_declines_no_fallback(db: Database) -> None:
     """A SUCCESSFUL merged call where a platform returns an explicit ``[]`` is an
     intentional decline (P2.2): that platform gets NO interest-name fallback and
@@ -2597,6 +3926,124 @@ async def test_declined_platform_does_not_recycle(db: Database) -> None:
     # Declined → still empty, the used word was NOT recycled back.
     assert _pending(db, _XHS, digest) == []
     assert ledger[_XHS] == 0
+
+
+async def test_fallback_counts_fresh_interest_families_before_deciding_to_refill(
+    db: Database,
+) -> None:
+    profile = _profile(
+        ("老街 盘点", 0.99),
+        ("木刻", 0.95),
+        ("木刻 复盘", 0.94),
+        ("手帐", 0.8),
+        ("桥梁", 0.75),
+        ("胶片", 0.7),
+    )
+    profile.preferences.disliked_topics = ["手帐"]
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["老街"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    llm = _FakeLLM(payload={})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=2, gen_batch=2),
+    )
+
+    first = await planner.run_once()
+    second = await planner.run_once()
+
+    assert len(llm.calls) == 1
+    assert first == {_BILI: 2}
+    assert second == {}
+    assert _pending(db, _BILI, digest) == ["木刻", "桥梁"]
+
+
+@pytest.mark.parametrize("only_conflict", [True, False])
+async def test_fallback_never_expands_the_disliked_search_budget(
+    db: Database, only_conflict: bool
+) -> None:
+    profile = _profile(("广告", 1.0))
+    if not only_conflict:
+        profile = _profile(("老街", 0.95), ("木刻", 0.90), ("广告", 0.85))
+    profile.preferences.disliked_topics = ["广告"]
+    digest = profile_kw_digest(profile)
+    db.insert_pending_keywords(_BILI, ["老街"], digest)
+    [seed] = db.claim_keywords(_BILI, 1)
+    db.mark_keyword_used(int(seed["id"]))
+    planner = _make_planner(
+        db,
+        llm=_RaisingLLM(),
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 10}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=2, gen_batch=2),
+    )
+    assert await planner.run_once() == {_BILI: 1}
+    assert _pending(db, _BILI, digest) == (["广告"] if only_conflict else ["木刻"])
+
+
+async def test_omitted_platforms_fill_from_their_own_history_while_empty_array_declines(
+    db: Database,
+) -> None:
+    profile = _profile(("版画", 0.99), ("木刻", 0.95), ("油画", 0.9), ("水彩", 0.8))
+    digest = profile_kw_digest(profile)
+    for platform, word in [(_BILI, "版画"), (_XHS, "木刻")]:
+        db.insert_pending_keywords(platform, [word], digest)
+        [used] = db.claim_keywords(platform, 1)
+        db.mark_keyword_used(int(used["id"]))
+    llm = _FakeLLM(payload={_DOUYIN: []})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=profile,
+        deficit=_FakeDeficitSource(deficits={_BILI: 5, _XHS: 5, _DOUYIN: 5}),
+        discovery=_discovery_cfg(kw_cache_high=4, kw_cache_low=2, gen_batch=2),
+    )
+
+    assert await planner.run_once() == {_BILI: 2, _XHS: 2, _DOUYIN: 0}
+    assert _pending(db, _BILI, digest) == ["木刻", "油画"]
+    assert _pending(db, _XHS, digest) == ["版画", "油画"]
+    assert _pending(db, _DOUYIN, digest) == []
+    assert len(llm.calls) == 1
+
+
+async def test_planner_fallback_filters_archived_parents_before_ranking(db: Database) -> None:
+    from openbiliclaw.soul.profile import InterestDomain, InterestSpecific, OnionProfile
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = OnionProfile()
+    profile.interest.likes = [
+        InterestDomain(
+            domain="已归档领域",
+            weight=0.95,
+            state="archived",
+            specifics=[InterestSpecific(name="旧节目", weight=0.98)],
+        ),
+        InterestDomain(domain="古建筑", weight=0.6),
+    ]
+    previous = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        llm = _RaisingLLM()
+        planner = _make_planner(
+            db,
+            llm=llm,
+            profile=profile,
+            deficit=_FakeDeficitSource(deficits={_BILI: 40, _XHS: 33}),
+        )
+        ledger = await planner.run_once()
+        assert llm.calls == ["discovery.keyword_planner"]
+        for platform in (_BILI, _XHS):
+            assert _pending(db, platform, profile_kw_digest(profile)) == ["古建筑"]
+            assert ledger[platform] == 1
+    finally:
+        set_topic_lifecycle_serialization(previous)
 
 
 async def test_call_failure_falls_back_for_all_due_even_with_decline_shape(
@@ -2751,6 +4198,10 @@ def test_generation_cache_key_rotates_with_recent_keyword_history(db: Database) 
 
     assert planner._generation_cache_key("same-digest", [base]) != planner._generation_cache_key(
         "same-digest", [changed]
+    )
+    echo = {**base, "recent_keywords": ["露营 装备", "露营 装备"]}
+    assert planner._generation_cache_key("same-digest", [base]) == planner._generation_cache_key(
+        "same-digest", [echo]
     )
 
 

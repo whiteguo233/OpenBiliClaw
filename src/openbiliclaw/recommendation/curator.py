@@ -12,8 +12,9 @@ import logging
 import math
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from itertools import groupby, pairwise
 from typing import TYPE_CHECKING
 
 from openbiliclaw.discovery.temporal import (
@@ -26,11 +27,16 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     evaluate_publication_preference,
 )
-from openbiliclaw.sources.platforms import source_family
+from openbiliclaw.sources.identity_keys import author_key
+from openbiliclaw.sources.platforms import PLATFORM_BILIBILI, source_family
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+    from typing import Any
+
     from openbiliclaw.discovery.engine import DiscoveredContent
-    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
+    from openbiliclaw.soul.profile import SoulProfile
     from openbiliclaw.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -45,8 +51,8 @@ logger = logging.getLogger(__name__)
 class ScoringWeights:
     """Tuneable weights for the composite rec_score.
 
-    Serendipity is weighted higher (0.20) to ensure cross-domain explore
-    content surfaces in recommendations, not just high-relevance safe picks.
+    Serendipity gives a near-tie to cross-domain exploration. The
+    discovery strategy alone should not outrank a much closer match.
 
     ``topic_fatigue`` was raised from 0.15 to 0.25 after observing that
     high-relevance candidates for "洛克王国"/"动漫"/etc. kept winning the
@@ -64,8 +70,11 @@ class ScoringWeights:
     relevance: float = 0.30
     freshness: float = 0.10
     topic_fatigue: float = 0.25
-    source_monotony: float = 0.15
-    serendipity: float = 0.20
+    # Split #385's five-point relevance margin equally between the two
+    # retrieval effects (0.30 * 0.05 / 2). See the joint sweep in
+    # docs/testing/2026-12-28-recommendation-quality.md. Recheck on scorer change.
+    source_monotony: float = 0.0075
+    serendipity: float = 0.0075
 
 
 @dataclass(frozen=True)
@@ -82,6 +91,19 @@ class FeedbackSignals:
     # it the curator subtracts a soft penalty from any candidate whose
     # title hits the same franchise.
     disliked_franchises: frozenset[str] = field(default_factory=frozenset)
+    # The legacy numeric set is Bilibili-only. Other IDs and display
+    # names must be scoped to their platform, even on a mixed page.
+    disliked_authors: frozenset[tuple[str, int | str]] = field(default_factory=frozenset)
+    # Keep shared coarse labels in the two exact-match sets so the async
+    # scorer does not request extra embeddings to resolve a known conflict.
+    mixed_topic_groups: frozenset[str] = field(default_factory=frozenset)
+    # A category-only vote must not authorize another exposure to a
+    # different card that happens to use that category as its source key.
+    liked_subjects: frozenset[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        aliases = frozenset(normalize_amplification_key(s) for s in self.disliked_franchises)
+        object.__setattr__(self, "disliked_franchises", aliases - {""})
 
 
 @dataclass(frozen=True)
@@ -95,6 +117,31 @@ class ScoringContext:
     newly_confirmed_amplification_keys: frozenset[str] = field(default_factory=frozenset)
     over_budget_amplification_keys: frozenset[str] = field(default_factory=frozenset)
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
+    active_interests: frozenset[str] = field(default_factory=frozenset)
+    strong_interests: frozenset[str] = field(default_factory=frozenset)
+
+    def __post_init__(self) -> None:
+        # Normalize once per page, including for callers constructing a
+        # context directly. Preserve blank slots in the fatigue denominator.
+        for name, labels in (
+            ("recent_topic_keys", self.recent_topic_keys),
+            ("recent_topic_groups", self.recent_topic_groups),
+        ):
+            object.__setattr__(self, name, tuple(normalize_amplification_key(s) for s in labels))
+
+    def with_profile(self, profile: SoulProfile) -> ScoringContext:
+        """Bind active interest names for this ranking, without carrying the profile onward."""
+        from openbiliclaw.soul.profile_views import eligible_content_interests
+
+        active: set[str] = set()
+        strong: set[str] = set()
+        for tag in eligible_content_interests(profile, exclude_disliked=True):
+            name = normalize_amplification_key(tag.name)
+            if name and tag.state == "active":
+                active.add(name)
+                if _STRONG_INTEREST_WEIGHT <= tag.weight <= 1.0:
+                    strong.add(name)
+        return replace(self, active_interests=frozenset(active), strong_interests=frozenset(strong))
 
 
 @dataclass(frozen=True)
@@ -187,6 +234,9 @@ _TEMPORAL_RANKING_SHADOW_POLICY_VERSION = "temporal-ranking-shadow-v1"
 _TEMPORAL_RANKING_SHADOW_TOP_K = (10, 50, 100)
 _TEMPORAL_AUDIT_CLASSES = TEMPORAL_CLASSES
 _FEEDBACK_DISLIKE_UP_PENALTY: float = 0.20
+# A display name is weak evidence. Only reverse ties within the same
+# 5-point relevance margin as #385 (0.30 × 0.05 at the default weights).
+_FEEDBACK_DISLIKE_NAME_PENALTY: float = 0.015
 _FEEDBACK_DISLIKE_TOPIC_PENALTY: float = 0.10
 # Softer than topic penalty — franchise propagation is a heuristic
 # (substring match on title), so we don't want a single 原神 dislike
@@ -195,6 +245,29 @@ _FEEDBACK_DISLIKE_TOPIC_PENALTY: float = 0.10
 # fresh content but doesn't outright suppress.
 _FEEDBACK_DISLIKE_FRANCHISE_PENALTY: float = 0.07
 _FEEDBACK_LIKE_TOPIC_BONUS: float = 0.05
+# Use the same five-point relevance margin as #385. In the paired and
+# random reshuffle replays it kept every screen with a strong new topic
+# while excluding weak follow-ups. Recheck after a scorer change.
+# See docs/testing/2026-12-28-recommendation-quality.md. Also used to
+# restore a higher-ranked alternative after diversification. The 6,800
+# mixed-inventory replays compare gaps of 0, .02, .05 and .10 in
+# docs/testing/2026-12-29-recommendation-value.md. Recheck on scorer changes.
+_FOLLOWUP_RELEVANCE_MARGIN = 0.05
+# Replayed eight confidence margins for already served cards. 0.02 was
+# the largest that kept every observed positive in the first three in
+# both development slices. Revisit with a new scorer or more feedback.
+# See docs/testing/2026-12-28-recommendation-quality.md.
+_SIBLING_DISLIKE_MARGIN = 0.02
+# Among the eight short-history windows replayed on 2026-12-28, 20 was
+# the largest floor preserving every aggregate discovery count on both
+# development slices before diversification. Recheck on scorer changes.
+_SINGLE_GROUP_WINDOW = 20
+# In the 12,600 paired reshuffles, 0.70 was the lowest weight that
+# preserved the adjacent-topic count with a ten-point relevance gap.
+# Recheck both with new profile weights or a new evaluation model.
+# See docs/testing/2026-12-28-recommendation-quality.md.
+_STRONG_INTEREST_WEIGHT = 0.70
+_NEW_SUBJECT_GAP = 0.10
 _AMPLIFICATION_OVER_BUDGET_PENALTY: float = 0.35
 _POOL_LOW_THRESHOLD: int = 50
 _DEFAULT_WEIGHTS = ScoringWeights()
@@ -223,12 +296,344 @@ def candidate_feedback_topics(item: DiscoveredContent) -> frozenset[str]:
     return frozenset(value for value in values if value)
 
 
-def _feedback_row_topics(row: dict[str, object]) -> frozenset[str]:
-    values = (
-        normalize_amplification_key(str(row.get("topic_key", "") or "")),
-        normalize_amplification_key(str(row.get("topic_group", "") or "")),
-    )
-    return frozenset(value for value in values if value)
+def _sibling_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
+    """Only a fine topic, series or platform-scoped numeric creator identifies a repeat."""
+    keys: set[tuple[str, object]] = set()
+    for field_name in ("topic_key", "franchise_key"):
+        label = normalize_amplification_key(str(row.get(field_name) or ""))
+        if label:
+            keys.add((field_name, label))
+    author = author_key(row.get("source_platform"), row.get("up_mid"), None, None)
+    if author:
+        keys.add(("author", author))
+    return keys
+
+
+def _axis_repeats(tags: Sequence[object]) -> tuple[int, int]:
+    """Count adjacent matches and extra copies in the first three on one axis."""
+    head = [tag for tag in tags[:3] if tag]
+    return sum(1 for a, b in pairwise(tags) if a and a == b), len(head) - len(set(head))
+
+
+def _batch_repeats(rows: list[dict[str, Any]]) -> tuple[int, ...]:
+    counts: list[int] = []
+    for key in ("topic_key", "topic_group"):
+        tags = [normalize_amplification_key(str(row.get(key) or "")) for row in rows]
+        counts.extend(_axis_repeats(tags))
+    return tuple(counts)
+
+
+def _within_margin(gap: float, margin: float) -> bool:
+    return math.isfinite(gap) and (gap <= margin or math.isclose(gap, margin))
+
+
+def prioritize_ranked_alternatives(
+    selected: list[DiscoveredContent],
+    ranked: list[DiscoveredContent],
+    feedback: list[dict[str, object]],
+) -> list[DiscoveredContent]:
+    """Keep a direct dislike from winning a front slot solely through diversification."""
+    dislikes = [row for row in feedback if row.get("feedback_type") == "dislike"]
+    if len(selected) < 3 or not dislikes:
+        return selected
+    avoid = {key for row in dislikes for key in _sibling_keys(row)}
+    if not avoid:
+        return selected
+    protect = {
+        key
+        for row in feedback
+        if row.get("feedback_type") in ("like", "save")
+        for key in _sibling_keys(row)
+    }
+    rows = [
+        dict(
+            topic_key=item.topic_key,
+            topic_group=item.topic_group,
+            franchise_key=item.franchise_key,
+            source_platform=item.source_platform,
+            up_mid=item.up_mid,
+        )
+        for item in selected
+    ]
+    keys = [_sibling_keys(row) for row in rows]
+    peers = {i for i, labels in enumerate(keys) if labels & avoid and not labels & protect}
+    if not peers.intersection((1, 2)):
+        return selected
+
+    avoided_topics = {
+        normalize_amplification_key(str(row.get(field) or ""))
+        for row in dislikes
+        for field in ("topic_key", "topic_group")
+    }
+    avoided_authors = {
+        author_key(
+            row.get("source_platform"),
+            row.get("up_mid"),
+            row.get("author_name"),
+            row.get("up_name"),
+        )
+        for row in dislikes
+    } - {None}
+    # Use the actual pre-diversification order, including any side-signal bonuses.
+    position = {item.scoring_key: index for index, item in enumerate(ranked)}
+
+    def repeats(order: list[int]) -> tuple[int, ...]:
+        seen: set[tuple[str, object]] = set()
+        duplicate = 0
+        for i in order[:3]:
+            duplicate += bool(seen & keys[i])
+            seen.update(keys[i])
+        adjacent = sum(bool(keys[a] & keys[b]) for a, b in pairwise(order))
+        return (*_batch_repeats([rows[i] for i in order]), duplicate, adjacent)
+
+    order = list(range(len(selected)))
+    # Preserve the lead and both internal orders. Only cross consecutive peers.
+    for i in (1, 2):
+        if order[i] not in peers:
+            continue
+        j = i + 1
+        while j < len(order) and order[j] in peers:
+            j += 1
+        if j == len(order):
+            break
+        index = order[j]
+        item = selected[index]
+        author = author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
+        if (
+            keys[index] & avoid
+            or author in avoided_authors
+            or candidate_feedback_topics(item) & avoided_topics
+        ):
+            continue
+        if any(
+            position[item.scoring_key] >= position[selected[k].scoring_key]
+            or not _within_margin(
+                selected[k].relevance_score - item.relevance_score, _FOLLOWUP_RELEVANCE_MARGIN
+            )
+            for k in order[i:j]
+        ):
+            continue
+        trial = order[:i] + [index] + order[i:j] + order[j + 1 :]
+        if all(new <= old for new, old in zip(repeats(trial), repeats(order), strict=True)):
+            order = trial
+    return [selected[i] for i in order]
+
+
+def _spacing_keys(row: dict[str, Any]) -> set[tuple[str, object]]:
+    """Protect both topic levels, series and platform-local creator identity."""
+    keys: set[tuple[str, object]] = {
+        ("topic", label)
+        for field in ("topic_key", "topic_group")
+        if (label := normalize_amplification_key(str(row.get(field) or "")))
+    }
+    if series := normalize_amplification_key(str(row.get("franchise_key") or "")):
+        keys.add(("series", series))
+    if author := author_key(
+        row.get("source_platform"), row.get("up_mid"), row.get("author_name"), row.get("up_name")
+    ):
+        keys.add(("author", author))
+    return keys
+
+
+def space_tied_styles(
+    selected: list[DiscoveredContent],
+    *,
+    score: Callable[[DiscoveredContent], float],
+    broad_topic: Callable[[DiscoveredContent], str],
+    feedback: list[dict[str, object]],
+    embeddings: dict[str, PreparedEmbedding],
+    similarities: dict[tuple[str, str], float],
+) -> list[DiscoveredContent]:
+    """Break style runs within the front three or next two, only on exact ties."""
+    from openbiliclaw.discovery.style_keys import normalize_style_key
+
+    def no_closer(left: DiscoveredContent, old: DiscoveredContent, new: DiscoveredContent) -> bool:
+        topic = broad_topic(left)
+        if topic and topic == broad_topic(new):
+            return False
+        if not embeddings:
+            return True
+        anchor = embeddings.get(left.scoring_key)
+        if anchor is None or not anchor.usable:
+            return False
+
+        def similarity(item: DiscoveredContent) -> float:
+            other = embeddings.get(item.scoring_key)
+            if not other or not other.usable or len(other.coordinates) != len(anchor.coordinates):
+                return math.nan
+            pair = (left.scoring_key, item.scoring_key)
+            if pair[::-1] in similarities:
+                return similarities[pair[::-1]]
+            if pair not in similarities:
+                similarities[pair] = anchor.similarity(other)
+            return similarities[pair]
+
+        return similarity(new) <= similarity(old)
+
+    result = selected.copy()
+    for i in (1, 3):
+        if i + 1 >= len(result):
+            break
+        a, b = result[i : i + 2]
+        if (
+            a.candidate_tier != b.candidate_tier
+            or a.source_platform != b.source_platform
+            or a.source_strategy == "explore"
+            or a.relevance_score != b.relevance_score
+            or score(a) != score(b)
+        ):
+            continue
+        first, second = normalize_style_key(a.style_key), normalize_style_key(b.style_key)
+        if not first or not second or first == second:
+            continue
+        left = result[i - 1]
+        right = result[i + 2] if i + 2 < len(result) else None
+        before = normalize_style_key(left.style_key)
+        after = normalize_style_key(right.style_key) if right else ""
+        if before == second or after == first or (before != first and after != second):
+            continue
+        # The middle edge is unchanged. Neither new outer edge may
+        # introduce a related neighbor or increase semantic similarity.
+        a_keys, b_keys = _spacing_keys(vars(a)), _spacing_keys(vars(b))
+        if (
+            b_keys & _spacing_keys(vars(left))
+            or (right and a_keys & _spacing_keys(vars(right)))
+            or any(_spacing_keys(row) & (a_keys | b_keys) for row in feedback)
+            or not no_closer(left, a, b)
+            or (right and not no_closer(right, b, a))
+        ):
+            continue
+        result[i], result[i + 1] = b, a
+    return result
+
+
+def prioritize_batch_alternatives(
+    rows: list[dict[str, Any]], dislikes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Move close alternatives ahead of a disliked card's peers within their original batch."""
+    if not dislikes:
+        return rows
+    batches = {signal["recommendation_id"]: signal["batch_id"] for signal in dislikes}
+    avoided: dict[int, set[tuple[str, object]]] = {}
+    for signal in dislikes:
+        avoided.setdefault(signal["batch_id"], set()).update(_sibling_keys(signal))
+
+    ordered: list[dict[str, Any]] = []
+    for batch, group in groupby(rows, key=lambda row: batches.get(row["id"])):
+        original = list(group)
+        if batch is None or len(original) < 2:
+            ordered.extend(original)
+            continue
+        peers = {row["id"] for row in original if _sibling_keys(row) & avoided[batch]}
+        end = len(ordered) + len(original)
+        moved = _move_batch_alternatives(original, peers, before=ordered, after=rows[end:])
+        ordered.extend(moved)
+    return ordered
+
+
+def _move_batch_alternatives(
+    original: list[dict[str, Any]],
+    peers: set[int],
+    *,
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not peers or len(peers) == len(original):
+        return original
+
+    def repeats(
+        candidate: list[dict[str, Any]],
+        measure: Callable[[list[dict[str, Any]]], tuple[int, ...]] = _batch_repeats,
+    ) -> tuple[int, ...]:
+        # A nearby batch can share a topic, author or series. Protect both
+        # the local order and the visible screen, including its first three.
+        counts = measure(candidate)
+        if before or after:
+            counts += measure(before + candidate + after)
+        return counts
+
+    baseline = repeats(original)
+
+    def preserves_spacing(candidate: list[dict[str, Any]]) -> bool:
+        current = repeats(candidate)
+        return all(a <= b for a, b in zip(current, baseline, strict=True))
+
+    # Moving a block together may be safe when moving its first card alone
+    # would leave matching topics adjacent. Try the complete order first.
+    for check_each in (False, True):
+        result = original
+        for index, row in enumerate(original):
+            if row["id"] in peers:
+                continue
+            # Cross only consecutive peers. Neither set changes its own order.
+            start = index
+            while start and result[start - 1]["id"] in peers:
+                gap = float(result[start - 1]["confidence"]) - float(row["confidence"])
+                if not _within_margin(gap, _SIBLING_DISLIKE_MARGIN):
+                    break
+                start -= 1
+            for position in range(start, index):
+                trial = result[:position] + [row] + result[position:index] + result[index + 1 :]
+                if not check_each or preserves_spacing(trial):
+                    result = trial
+                    break
+        if check_each or preserves_spacing(result):
+            break
+
+    # A peer can be the separator between two cards from the same creator
+    # or series. Never undo the demotion to fix that. Keep the new lead and
+    # each peer's exact position, and try just one adjacent tie instead.
+    if result is original or len(result) < 3:
+        return result
+
+    # Normalize each visible identity once, including across batch boundaries.
+    visible = before + original + after
+    authors = {
+        row["id"]: author_key(
+            row.get("source_platform"),
+            row.get("up_mid"),
+            row.get("author_name"),
+            row.get("up_name"),
+        )
+        for row in visible
+    }
+    series = {
+        row["id"]: normalize_amplification_key(str(row.get("franchise_key") or ""))
+        for row in visible
+    }
+
+    def identities(batch: list[dict[str, Any]]) -> tuple[int, ...]:
+        return (
+            *_axis_repeats([authors[r["id"]] for r in batch]),
+            *_axis_repeats([series[r["id"]] for r in batch]),
+        )
+
+    prior = repeats(original, identities)
+    current = repeats(result, identities)
+    worse = [i for i, n in enumerate(current) if n > prior[i]]
+    if not worse:
+        return result
+    topics = repeats(result)
+    for i in range(1, len(result) - 1):
+        left, right = result[i : i + 2]
+        if left["id"] in peers or right["id"] in peers:
+            continue
+        score = left.get("confidence")
+        if (
+            not isinstance(score, int | float)
+            or not math.isfinite(score)
+            or score != right.get("confidence")
+        ):
+            continue
+        trial = result[:i] + [right, left] + result[i + 2 :]
+        counts = repeats(trial, identities)
+        if (
+            any(counts[j] < current[j] for j in worse)
+            and all(x <= y for x, y in zip(counts, current, strict=True))
+            and all(x <= y for x, y in zip(repeats(trial), topics, strict=True))
+        ):
+            return trial
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -322,25 +727,19 @@ class PoolCurator:
         rolling_window_hours: int = 24,
     ) -> ScoringContext:
         """Build scoring context from a caller-owned consistent DB snapshot."""
-        topic_keys = tuple(
-            str(row.get("topic_key", "")).strip()
-            for row in signals
-            if str(row.get("topic_key", "")).strip()
-        )
-        topic_groups = tuple(
-            str(row.get("topic_group", "")).strip()
-            for row in signals
-            if str(row.get("topic_group", "")).strip()
-        )
-        sources = tuple(
-            str(row.get("source", "")).strip()
-            for row in signals
-            if str(row.get("source", "")).strip()
-        )
+        # Keep one slot per recommendation on each axis. Missing labels
+        # cannot match, but dropping them would turn one repeat in a sparse
+        # 30-card history into a 100% share.
+        topic_keys = tuple(str(row.get("topic_key") or "").strip() for row in signals)
+        topic_groups = tuple(str(row.get("topic_group") or "").strip() for row in signals)
+        sources = tuple(str(row.get("source") or "").strip() for row in signals)
 
         disliked_ups: set[int] = set()
+        disliked_authors: set[tuple[str, int | str]] = set()
         disliked_topics: set[str] = set()
         liked_topics: set[str] = set()
+        liked_subjects: set[str] = set()
+        primary_topics: set[str] = set()
         # ``franchise_key`` is the LLM-tagged IP / franchise / series
         # column on content_cache (added in v0.3.18). When the user
         # dislikes any item, every other candidate sharing the same
@@ -349,17 +748,32 @@ class PoolCurator:
         disliked_franchises: set[str] = set()
         for row in feedback_rows:
             ftype = str(row.get("feedback_type", "")).strip()
-            topics = _feedback_row_topics(row)
+            if ftype not in ("like", "save", "dislike"):
+                continue
+            fine = normalize_amplification_key(str(row.get("topic_key") or ""))
+            group = normalize_amplification_key(str(row.get("topic_group") or ""))
+            primary_topics.add(fine or group)
+            topics = {fine, group} - {""}
             if ftype == "dislike":
-                up_mid = row.get("up_mid")
-                if isinstance(up_mid, int) and up_mid > 0:
-                    disliked_ups.add(up_mid)
+                author = author_key(
+                    row.get("source_platform"),
+                    row.get("up_mid"),
+                    row.get("author_name"),
+                    row.get("up_name"),
+                )
+                if author:
+                    if author[0] == PLATFORM_BILIBILI and isinstance(author[1], int):
+                        disliked_ups.add(author[1])
+                    else:
+                        disliked_authors.add(author)
                 disliked_topics.update(topics)
-                franchise = str(row.get("franchise_key", "")).strip()
+                franchise = str(row.get("franchise_key") or "").strip()
                 if franchise:
                     disliked_franchises.add(franchise)
-            elif ftype in ("like", "save"):
+            else:
                 liked_topics.update(topics)
+                if fine and group and fine != group:
+                    liked_subjects.add(fine)
 
         normalized_amplification_keys = frozenset(
             key
@@ -394,8 +808,11 @@ class PoolCurator:
             recent_sources=sources,
             feedback=FeedbackSignals(
                 disliked_up_mids=frozenset(disliked_ups),
+                disliked_authors=frozenset(disliked_authors),
                 disliked_topic_keys=frozenset(disliked_topics),
                 liked_topic_keys=frozenset(liked_topics),
+                mixed_topic_groups=frozenset((liked_topics & disliked_topics) - primary_topics),
+                liked_subjects=frozenset(liked_subjects),
                 disliked_franchises=frozenset(disliked_franchises),
             ),
             newly_confirmed_amplification_keys=normalized_amplification_keys,
@@ -412,12 +829,27 @@ class PoolCurator:
         The returned dict can be passed as ``score_override`` to the
         engine's diversified batch selector.
         """
+        return self._score(candidates, context)
+
+    def _score(
+        self,
+        candidates: list[DiscoveredContent],
+        context: ScoringContext,
+        aliases: dict[str, set[str]] | None = None,
+    ) -> dict[str, float]:
+        """Apply one scoring policy, optionally recognizing semantic topic aliases."""
         w = self._weights
         scores: dict[str, float] = {}
+        followups: dict[str, tuple[str, float]] = {}
+        best_relevance = (
+            max((item.relevance_score for item in candidates), default=0.0)
+            if context.feedback.liked_subjects
+            else 0.0
+        )
         for item in candidates:
             base = item.relevance_score * w.relevance
             temporal_bonus = self._temporal_bonus_component(item, context.now) * w.freshness
-            fatigue = self._combined_topic_fatigue(item, context) * w.topic_fatigue
+            fatigue = self._combined_topic_fatigue(item, context, aliases) * w.topic_fatigue
             monotony = (
                 self._source_monotony(
                     item.source_strategy,
@@ -430,13 +862,122 @@ class PoolCurator:
             score = base + temporal_bonus - fatigue - monotony + bonus
 
             # Feedback adjustments (additive, outside weight system)
-            score += self._feedback_adjustment(item, context.feedback)
-            if candidate_amplification_keys(item) & context.over_budget_amplification_keys:
+            adjustment = self._feedback_adjustment(item, context.feedback, aliases)
+            score += adjustment
+            over_budget = not context.over_budget_amplification_keys.isdisjoint(
+                candidate_amplification_keys(item)
+            )
+            if over_budget:
                 score -= _AMPLIFICATION_OVER_BUDGET_PENALTY
 
-            date_decision = self.publication_date_decision(item, now=context.now)
-            scores[item.scoring_key] = max(0.0, score * date_decision.score_multiplier)
+            multiplier = self.publication_date_decision(item, now=context.now).score_multiplier
+            scores[item.scoring_key] = max(0.0, score * multiplier)
+            if (
+                not over_budget
+                and adjustment == _FEEDBACK_LIKE_TOPIC_BONUS
+                and fatigue > adjustment
+                and item.relevance_score >= best_relevance - _FOLLOWUP_RELEVANCE_MARGIN
+                and (subject := self._first_liked_followup(item, context, aliases))
+            ):
+                # Cancel the excess first-exposure penalty for one strong
+                # follow-up. Equal alternatives keep their full standing.
+                neutral = (base + temporal_bonus - monotony + bonus) * multiplier
+                if subject not in followups or neutral > followups[subject][1]:
+                    followups[subject] = (item.scoring_key, neutral)
+        for identity, neutral in followups.values():
+            scores[identity] = max(scores[identity], neutral)
+        if len(candidates) > 3 and not context.strong_interests.isdisjoint(
+            context.recent_topic_groups
+        ):
+            self._consider_new_subject(candidates, context, scores, aliases)
         return scores
+
+    def _consider_new_subject(
+        self,
+        candidates: list[DiscoveredContent],
+        context: ScoringContext,
+        scores: dict[str, float],
+        aliases: dict[str, set[str]] | None,
+    ) -> None:
+        """Keep two new directions ahead of one strong alternative to a weak third card."""
+        ranked = sorted(candidates, key=lambda c: scores[c.scoring_key], reverse=True)
+        first, second, third = ranked[:3]
+        if (
+            third.source_strategy == "explore"
+            or candidate_feedback_topics(third) & context.active_interests
+            or self._feedback_adjustment(third, context.feedback, aliases) > 0
+        ):
+            return
+        occupied = set(context.recent_topic_keys) | set(context.recent_topic_groups)
+        for lead in (first, second):
+            labels = candidate_feedback_topics(lead)
+            if (
+                len(labels) < 2
+                or labels & context.active_interests
+                or labels & occupied
+                or (aliases and any(aliases.get(label, set()) & occupied for label in labels))
+                or self._feedback_adjustment(lead, context.feedback, aliases) < 0
+            ):
+                return
+            occupied.update(labels)
+
+        best = max(c.relevance_score for c in candidates)
+        weaker_lead = min(first.relevance_score, second.relevance_score)
+        ceiling = math.nextafter(scores[second.scoring_key], -math.inf)
+        proposal: tuple[str, float] | None = None
+        for item in ranked[3:]:
+            group = normalize_amplification_key(item.topic_group)
+            key = normalize_amplification_key(item.topic_key)
+            if (
+                group not in context.strong_interests
+                or not key
+                or key in occupied
+                or item.relevance_score < best - _FOLLOWUP_RELEVANCE_MARGIN
+                or item.relevance_score > weaker_lead + _FOLLOWUP_RELEVANCE_MARGIN
+                or item.relevance_score < third.relevance_score + _NEW_SUBJECT_GAP
+                or context.recent_topic_groups.count(group) != 1
+                or candidate_feedback_topics(item) & context.feedback.disliked_topic_keys
+                or self._feedback_adjustment(item, context.feedback, aliases) != 0
+                or candidate_amplification_keys(item) & context.over_budget_amplification_keys
+            ):
+                continue
+            previous = context.recent_topic_groups.index(group)
+            history = context.recent_topic_keys
+            if previous >= len(history) or history[previous] in ("", group):
+                continue
+            if aliases and (aliases.get(key, set()) | aliases.get(group, set())) & occupied:
+                continue
+            # Only reduce excess category fatigue. Preserve date, source and
+            # relevance terms, and never let this card pass the two leaders.
+            penalty = (
+                self._combined_topic_fatigue(item, context, aliases) * self._weights.topic_fatigue
+            )
+            relief = penalty - self._weights.relevance * _NEW_SUBJECT_GAP
+            multiplier = self.publication_date_decision(item, now=context.now).score_multiplier
+            score = min(ceiling, scores[item.scoring_key] + relief * multiplier)
+            if score > scores[third.scoring_key] and (proposal is None or score > proposal[1]):
+                proposal = item.scoring_key, score
+        if proposal:
+            scores[proposal[0]] = proposal[1]
+
+    @staticmethod
+    def _first_liked_followup(
+        item: DiscoveredContent,
+        context: ScoringContext,
+        aliases: dict[str, set[str]] | None,
+    ) -> str:
+        """Return the exact positive subject if neither axis has repeated."""
+        key = normalize_amplification_key(item.topic_key or "")
+        group = normalize_amplification_key(item.topic_group or "")
+        if not group or key == group or key not in context.feedback.liked_subjects:
+            return ""
+        if context.recent_topic_keys.count(key) != 1:
+            return ""
+        if aliases and aliases.get(key, set()).intersection(context.recent_topic_keys):
+            return ""
+        groups = context.recent_topic_groups
+        similar = aliases.get(group, set()) if aliases else set()
+        return key if sum(t == group or t in similar for t in groups) <= 1 else ""
 
     def build_temporal_ranking_shadow_audit(
         self,
@@ -649,7 +1190,13 @@ class PoolCurator:
         return dict(sorted(Counter(values[identity] for identity in identities).items()))
 
     @staticmethod
-    def _topic_fatigue(topic: str, recent_topics: tuple[str, ...]) -> float:
+    def _topic_fatigue(
+        topic: str,
+        recent_topics: tuple[str, ...],
+        aliases: dict[str, set[str]] | None = None,
+        *,
+        first_match_window: int = 0,
+    ) -> float:
         """Saturating fatigue from how often *topic* appeared in recent history.
 
         Curve (with the canonical ``len(recent)=30``):
@@ -666,16 +1213,25 @@ class PoolCurator:
         """
         if not topic or not recent_topics:
             return 0.0
-        count = sum(1 for t in recent_topics if t == topic)
+        label = normalize_amplification_key(topic)
+        if not label:
+            return 0.0
+        count = recent_topics.count(label)
+        if aliases and label in aliases:
+            count += sum(t in aliases[label] for t in recent_topics)
         if count == 0:
             return 0.0
-        return float(min(1.0, (count**1.5) / max(1, len(recent_topics)) * 5.0))
+        window = len(recent_topics)
+        if count == 1:
+            window = max(window, first_match_window)
+        return float(min(1.0, (count**1.5) / window * 5.0))
 
     @classmethod
     def _combined_topic_fatigue(
         cls,
         item: DiscoveredContent,
         context: ScoringContext,
+        aliases: dict[str, set[str]] | None = None,
     ) -> float:
         """Fatigue across both topic_key (fine) and topic_group (coarse).
 
@@ -685,13 +1241,31 @@ class PoolCurator:
         动漫解说) keep escaping per-key fatigue but together saturate
         the user's tolerance for one ``topic_group``.
         """
-        key_fatigue = cls._topic_fatigue(
-            (item.topic_key or "").strip(),
-            context.recent_topic_keys,
-        )
+        key = normalize_amplification_key(item.topic_key or "")
+        group = normalize_amplification_key(item.topic_group or "")
+        key_fatigue = cls._topic_fatigue(key, context.recent_topic_keys, aliases)
+        # One earlier photo should not saturate the category on a new
+        # installation. Require a different, known subject on both cards.
+        first_match_window = 0
+        if (
+            key
+            and group
+            and key != group
+            and not key_fatigue
+            and len(context.recent_topic_groups) < _SINGLE_GROUP_WINDOW
+            and any(
+                old_key and old_key != group and old_group == group
+                for old_key, old_group in zip(
+                    context.recent_topic_keys, context.recent_topic_groups, strict=False
+                )
+            )
+        ):
+            first_match_window = _SINGLE_GROUP_WINDOW
         group_fatigue = cls._topic_fatigue(
-            (item.topic_group or "").strip(),
+            group,
             context.recent_topic_groups,
+            aliases,
+            first_match_window=first_match_window,
         )
         return max(key_fatigue, group_fatigue)
 
@@ -720,6 +1294,7 @@ class PoolCurator:
     def _feedback_adjustment(
         item: DiscoveredContent,
         feedback: FeedbackSignals,
+        aliases: dict[str, set[str]] | None = None,
     ) -> float:
         """Additive score adjustment based on recent user feedback.
 
@@ -735,14 +1310,37 @@ class PoolCurator:
         most rows pay zero franchise penalty — only matched IPs do.
         """
         adj = 0.0
-        if item.up_mid and item.up_mid in feedback.disliked_up_mids:
-            adj -= _FEEDBACK_DISLIKE_UP_PENALTY
+        if feedback.disliked_up_mids or feedback.disliked_authors:
+            author = author_key(item.source_platform, item.up_mid, item.author_name, item.up_name)
+            if author and author in feedback.disliked_authors:
+                adj -= (
+                    _FEEDBACK_DISLIKE_UP_PENALTY
+                    if isinstance(author[1], int)
+                    else _FEEDBACK_DISLIKE_NAME_PENALTY
+                )
+            elif (
+                author
+                and author[0] == PLATFORM_BILIBILI
+                and isinstance(author[1], int)
+                and author[1] in feedback.disliked_up_mids
+            ):
+                adj -= _FEEDBACK_DISLIKE_UP_PENALTY
         candidate_topics = candidate_feedback_topics(item)
+        if candidate_topics & feedback.mixed_topic_groups:
+            # A user can like film developing and dislike camera reviews.
+            # Resolve these votes by exact subject, without transferring
+            # either preference to all photography via semantic aliases.
+            candidate_topics -= feedback.mixed_topic_groups
+        elif aliases:
+            candidate_topics = (
+                candidate_topics.union(*(aliases.get(label, set()) for label in candidate_topics))
+                - feedback.mixed_topic_groups
+            )
         if candidate_topics & feedback.disliked_topic_keys:
             adj -= _FEEDBACK_DISLIKE_TOPIC_PENALTY
         if candidate_topics & feedback.liked_topic_keys:
             adj += _FEEDBACK_LIKE_TOPIC_BONUS
-        item_franchise = (getattr(item, "franchise_key", "") or "").strip()
+        item_franchise = normalize_amplification_key(getattr(item, "franchise_key", "") or "")
         if item_franchise and item_franchise in feedback.disliked_franchises:
             adj -= _FEEDBACK_DISLIKE_FRANCHISE_PENALTY
         return adj
@@ -754,112 +1352,65 @@ class PoolCurator:
         *,
         embedding_service: SupportsEmbeddingService | None = None,
     ) -> dict[str, float]:
-        """Async version of score_candidates with embedding-based fatigue/feedback.
+        """Add semantic topic matches to the same policy used for exact ranking.
 
-        Uses embedding cosine similarity instead of exact string match for
-        topic_fatigue and feedback_adjustment when embedding_service is available.
+        Only request vectors for non-exact comparisons. A missing vector leaves
+        the exact matches intact and is eligible for retry on the next page.
         """
-        w = self._weights
-        scores: dict[str, float] = {}
-
-        # Pre-embed recent topics and feedback topics for reuse
-        _recent_vecs: dict[str, list[float]] = {}
-        _disliked_vecs: dict[str, list[float]] = {}
-        _liked_vecs: dict[str, list[float]] = {}
-        if embedding_service is not None:
-            for t in set(context.recent_topic_keys):
-                if t.strip():
-                    vec = await embedding_service.embed(t)
-                    if vec:
-                        _recent_vecs[t] = vec
-            for t in context.feedback.disliked_topic_keys:
-                vec = await embedding_service.embed(t)
-                if vec:
-                    _disliked_vecs[t] = vec
-            for t in context.feedback.liked_topic_keys:
-                vec = await embedding_service.embed(t)
-                if vec:
-                    _liked_vecs[t] = vec
+        if embedding_service is None:
+            return self.score_candidates(candidates, context)
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
+        # Fatigue compares like axes. Feedback can match either topic axis,
+        # and an exact match already accounts for that polarity in full.
+        pairs: set[tuple[str, str]] = set()
         for item in candidates:
-            base = item.relevance_score * w.relevance
-            temporal_bonus = self._temporal_bonus_component(item, context.now) * w.freshness
-            monotony = (
-                self._source_monotony(
-                    item.source_strategy,
-                    context.recent_sources,
-                )
-                * w.source_monotony
-            )
-            bonus = self._serendipity_bonus(item.source_strategy) * w.serendipity
+            topics = candidate_feedback_topics(item)
+            for raw, recent in (
+                (item.topic_key, context.recent_topic_keys),
+                (item.topic_group, context.recent_topic_groups),
+            ):
+                label = normalize_amplification_key(raw or "")
+                if label:
+                    pairs.update((label, ref) for ref in recent if ref and ref != label)
+            for signals in (
+                context.feedback.liked_topic_keys,
+                context.feedback.disliked_topic_keys,
+            ):
+                if not topics & signals:
+                    pairs.update((label, ref) for label in topics for ref in signals if ref)
 
-            # Embedding-based topic fatigue (when available) or the
-            # exact-string fallback. Either path takes both axes (topic_key
-            # for fine, topic_group for coarse) and uses the max — so a
-            # candidate trips fatigue if EITHER its specific topic OR its
-            # broader cluster has been served too often recently.
-            topic_label = (item.topic_group or item.topic_key).strip()
-            if embedding_service is not None and topic_label:
-                topic_vec = await embedding_service.embed(topic_label)
-                if topic_vec and _recent_vecs:
-                    sim_count = sum(
-                        cosine_similarity(topic_vec, rv) >= embedding_service.similarity_threshold
-                        for rv in _recent_vecs.values()
-                    )
-                    fatigue = min(
-                        1.0,
-                        (sim_count**1.5) / max(1, len(context.recent_topic_keys)) * 5.0,
-                    )
-                else:
-                    fatigue = self._combined_topic_fatigue(item, context)
-            else:
-                fatigue = self._combined_topic_fatigue(item, context)
-            fatigue *= w.topic_fatigue
+        # The previous scorer embedded candidate labels, fine history and
+        # feedback. Adding the coarse axis must not expand that provider
+        # budget. Reuse available group vectors or retain exact matches.
+        references = (
+            set(context.recent_topic_keys)
+            | context.feedback.liked_topic_keys
+            | context.feedback.disliked_topic_keys
+        )
+        vectors: dict[str, list[float]] = {}
+        lookup = getattr(embedding_service, "lookup_cached", None)
+        if callable(lookup):
+            for ref in sorted({ref for _, ref in pairs} - references):
+                cached = lookup(ref)
+                if cached:
+                    vectors[ref] = cached
 
-            score = base + temporal_bonus - fatigue - monotony + bonus
+        needed: set[str] = set()
+        for label, ref in pairs:
+            if ref in references or ref in vectors:
+                needed.update((label, ref))
+        for label in sorted(needed - vectors.keys()):
+            vec = await embedding_service.embed(label)
+            if vec:
+                vectors[label] = vec
 
-            # Embedding-based feedback adjustment
-            candidate_topics = candidate_feedback_topics(item)
-            candidate_topic_vecs = []
-            if embedding_service is not None:
-                for candidate_topic in candidate_topics:
-                    vector = await embedding_service.embed(candidate_topic)
-                    if vector:
-                        candidate_topic_vecs.append(vector)
-
-            if embedding_service is not None:
-                adj = 0.0
-                if item.up_mid and item.up_mid in context.feedback.disliked_up_mids:
-                    adj -= _FEEDBACK_DISLIKE_UP_PENALTY
-                disliked_topic_match = bool(
-                    candidate_topics & context.feedback.disliked_topic_keys
-                ) or any(
-                    cosine_similarity(topic_vec, disliked_vec)
-                    >= embedding_service.similarity_threshold
-                    for topic_vec in candidate_topic_vecs
-                    for disliked_vec in _disliked_vecs.values()
-                )
-                if disliked_topic_match:
-                    adj -= _FEEDBACK_DISLIKE_TOPIC_PENALTY
-                liked_topic_match = bool(
-                    candidate_topics & context.feedback.liked_topic_keys
-                ) or any(
-                    cosine_similarity(topic_vec, liked_vec)
-                    >= embedding_service.similarity_threshold
-                    for topic_vec in candidate_topic_vecs
-                    for liked_vec in _liked_vecs.values()
-                )
-                if liked_topic_match:
-                    adj += _FEEDBACK_LIKE_TOPIC_BONUS
-                item_franchise = (getattr(item, "franchise_key", "") or "").strip()
-                if item_franchise and item_franchise in context.feedback.disliked_franchises:
-                    adj -= _FEEDBACK_DISLIKE_FRANCHISE_PENALTY
-                score += adj
-            else:
-                score += self._feedback_adjustment(item, context.feedback)
-
-            date_decision = self.publication_date_decision(item, now=context.now)
-            scores[item.scoring_key] = max(0.0, score * date_decision.score_multiplier)
-        return scores
+        aliases: dict[str, set[str]] = {}
+        for label, ref in pairs:
+            if label not in vectors or ref not in vectors:
+                continue
+            similarity = cosine_similarity(vectors[label], vectors[ref])
+            if similarity >= embedding_service.similarity_threshold:
+                aliases.setdefault(label, set()).add(ref)
+        return self._score(candidates, context, aliases)

@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Set only around one dispatch, never supplied through model arguments. Context
 # isolation keeps simultaneous chat turns from borrowing each other's scope.
 tool_user_message: ContextVar[str] = ContextVar("tool_user_message", default="")
+tool_result_limit: ContextVar[int | None] = ContextVar("tool_result_limit", default=None)
 archived_platforms: ContextVar[frozenset[str]] = ContextVar(
     "archived_platforms", default=frozenset()
 )

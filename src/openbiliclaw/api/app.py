@@ -30,7 +30,7 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from contextlib import aclosing, asynccontextmanager, contextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -223,6 +223,7 @@ from openbiliclaw.api.models import (
     validate_saved_item_key,
 )
 from openbiliclaw.diagnostics_alerts import get_diagnostics_alert_buffer
+from openbiliclaw.discovery.admission import effective_admission_threshold
 from openbiliclaw.discovery.temporal import (
     evaluate_temporal_eligibility,
     is_complete_temporal_evidence_marker,
@@ -778,10 +779,13 @@ _EmbeddingProbeOutcome = Literal["ready", "failed", "timed_out"]
 _LAN_IP_TTL_SECONDS = 30.0
 _AUTO_REPLENISH_DEBOUNCE_SECONDS = 30.0
 _FEEDBACK_BATCH_DEBOUNCE_SECONDS = 5.0
-# GET /api/recommendations serves from the pool when the unprocessed history
+# GET /api/recommendations serves from the pool when the visible history
 # window is thinner than this — a first page of 2-3 cards reads as "broken"
 # even though the pool has stock (issue #81 挤牙膏首载).
 _FIRST_PAGE_TOPUP_FLOOR = 10
+# Retain the original 2x window for adapter compatibility and batch reads.
+_HOME_PAGE_SIZE = 20
+_HOME_HISTORY_WINDOW = 2 * _HOME_PAGE_SIZE
 # The thin-history top-up is a side-effecting write on a GET, so debounce it:
 # if serve() cannot actually raise the row count (all pool items filtered),
 # polling clients must not re-run it every few seconds. An empty history
@@ -795,6 +799,15 @@ _RECOMMENDATION_SNAPSHOT_TTL_SECONDS = 1.0
 # state. A short TTL prevents every mobile poll from paying that full cost.
 _RUNTIME_STATUS_TTL_SECONDS = 1.0
 _ACTIVITY_FEED_TTL_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class _FeedState:
+    """Database inputs that can change a cached home page between requests."""
+
+    newest_id: int | None
+    pending_ids: tuple[int, ...]
+    batch_dislikes: list[dict[str, Any]]
 
 
 def _recommendation_snapshot_rows_and_expiry(
@@ -2170,7 +2183,7 @@ def _cap_by_franchise(
     Why not in SQL: the recommendation pipeline orders by
     ``created_at DESC`` and we want a stable preserve-newest-N filter
     that's clearly testable. SQL window functions could do it, but the
-    in-Python pass is cheap (≤ 40 rows) and easy to audit.
+    in-Python pass is cheap (up to one window and a partial page).
     """
     if max_per_franchise <= 0:
         return list(rows)
@@ -2775,9 +2788,10 @@ def create_app(
     auto_replenishment_started_at = 0.0
     first_page_topup_attempted_at = 0.0
     recommendation_snapshot_cache: RecommendationListResponse | None = None
+    recommendation_snapshot_state: _FeedState | None = None
     recommendation_snapshot_cached_at = 0.0
     recommendation_snapshot_expires_at = 0.0
-    recommendation_snapshot_dislike_digest = ""
+    recommendation_snapshot_policy: tuple[str, object] | None = None
     recommendation_snapshot_lock = asyncio.Lock()
     runtime_status_cache: RuntimeStatusResponse | None = None
     runtime_status_cached_at = 0.0
@@ -2792,11 +2806,12 @@ def create_app(
     def _invalidate_recommendation_snapshot() -> None:
         nonlocal recommendation_snapshot_cache, recommendation_snapshot_cached_at
         nonlocal recommendation_snapshot_expires_at
-        nonlocal recommendation_snapshot_dislike_digest
+        nonlocal recommendation_snapshot_policy, recommendation_snapshot_state
         recommendation_snapshot_cache = None
+        recommendation_snapshot_state = None
         recommendation_snapshot_cached_at = 0.0
         recommendation_snapshot_expires_at = 0.0
-        recommendation_snapshot_dislike_digest = ""
+        recommendation_snapshot_policy = None
 
     def _effective_recommendation_dislikes() -> tuple[list[str], str]:
         """Read the latest output-policy snapshot without waiting for rebuild."""
@@ -9733,30 +9748,10 @@ def create_app(
 
         if not items:
             return []
-        from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+        from openbiliclaw.recommendation.exclusion import filter_recommendation_objects
 
         disliked_topics, _digest = _effective_recommendation_dislikes()
-        if not disliked_topics:
-            return items
-        projected = [
-            {
-                "_item_index": index,
-                "title": str(getattr(getattr(item, "content", None), "title", "")),
-                "topic_label": str(getattr(item, "topic_label", "")),
-                "topic_key": str(getattr(getattr(item, "content", None), "topic_key", "")),
-                "topic_group": str(getattr(getattr(item, "content", None), "topic_group", "")),
-                "pool_topic_label": str(
-                    getattr(getattr(item, "content", None), "pool_topic_label", "")
-                ),
-                "description": str(getattr(getattr(item, "content", None), "description", "")),
-                "body_text": str(getattr(getattr(item, "content", None), "body_text", "")),
-                "up_name": str(getattr(getattr(item, "content", None), "up_name", "")),
-                "tags": getattr(getattr(item, "content", None), "tags", []),
-            }
-            for index, item in enumerate(items)
-        ]
-        allowed = filter_recommendation_rows(projected, disliked_topics)
-        return [items[cast("int", row["_item_index"])] for row in allowed]
+        return filter_recommendation_objects(items, disliked_topics)
 
     @app.websocket("/api/runtime-stream")
     async def runtime_stream(websocket: WebSocket) -> None:
@@ -10696,24 +10691,55 @@ def create_app(
             ],
         )
 
+    def _feed_version(pending_ids: tuple[int, ...] = ()) -> int | None:
+        read_version = getattr(ctx.database, "get_recommendation_feed_version", None)
+        if not callable(read_version):
+            return 0
+        return cast("int | None", read_version(pending_ids))
+
+    def _batch_dislikes(ids: list[int]) -> list[dict[str, Any]]:
+        read = getattr(ctx.database, "get_batch_dislike_signals", None)
+        if len(ids) < 2 or not callable(read):
+            return []
+        return cast("list[dict[str, Any]]", read(ids))
+
+    def _feed_policy() -> tuple[list[str], tuple[str, object]]:
+        """A rolling strict window can change without a settings write."""
+        topics, digest = _effective_recommendation_dislikes()
+        get_window = getattr(ctx.database, "get_recommendation_publication_window", None)
+        window = get_window() if callable(get_window) else None
+        return topics, (digest, window)
+
+    def _cached_recommendations(policy: tuple[str, object]) -> RecommendationListResponse | None:
+        page = recommendation_snapshot_cache
+        state = recommendation_snapshot_state
+        now = time.monotonic()
+        if (
+            page is not None
+            and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
+            and now < recommendation_snapshot_expires_at
+            and recommendation_snapshot_policy == policy
+            and state is not None
+            and state.newest_id is not None
+            and _feed_version(state.pending_ids) == state.newest_id
+            # A vote correction to an already processed sibling can change
+            # the order without changing the pending set.
+            and _batch_dislikes([item.id for item in page.items]) == state.batch_dislikes
+        ):
+            return page.model_copy(deep=True)
+        return None
+
     async def _load_recommendations(
         disliked_topics: list[str] | None = None,
         *,
         allow_top_up: bool = True,
-    ) -> tuple[RecommendationListResponse, float]:
+    ) -> tuple[RecommendationListResponse, float, _FeedState]:
         nonlocal first_page_topup_attempted_at
 
-        def _admission_min_score() -> float:
+        def _filter_low_confidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             runtime_config = getattr(ctx, "config", None) or config
             discovery_config = getattr(runtime_config, "discovery", None)
-            try:
-                threshold = float(getattr(discovery_config, "admission_min_score", 0.60) or 0.60)
-            except (TypeError, ValueError):
-                return 0.60
-            return threshold if 0.0 < threshold <= 1.0 else 0.60
-
-        def _filter_low_confidence(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-            threshold = _admission_min_score()
+            floor = getattr(discovery_config, "admission_min_score", None)
             filtered: list[dict[str, Any]] = []
             for row in rows:
                 if "confidence" not in row:
@@ -10723,18 +10749,58 @@ def create_app(
                     confidence = float(row.get("confidence") or 0.0)
                 except (TypeError, ValueError):
                     confidence = 0.0
-                if confidence >= threshold:
+                if confidence >= effective_admission_threshold(row.get("source_strategy"), floor):
                     filtered.append(row)
             return filtered
 
-        # Pull a 2x window so the per-franchise cap below still has 20
-        # survivors to return after dropping over-represented IPs.
-        # Without the wider pool, capping 原神 at 2 in a 20-row request
-        # would leave gaps that other items further back in time would
-        # have filled.
-        rows = _filter_low_confidence(
-            ctx.database.get_recommendations(limit=40, exclude_processed=True)
-        )
+        def _visible_page(history: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], float]:
+            eligible = _filter_low_confidence(history)
+            if disliked_topics:
+                from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+
+                eligible = filter_recommendation_rows(eligible, disliked_topics)
+            eligible, expires_at = _recommendation_snapshot_rows_and_expiry(eligible)
+            return _cap_by_franchise(eligible)[:_HOME_PAGE_SIZE], expires_at
+
+        def _scan_history(stream: Callable[..., Any]) -> list[dict[str, Any]]:
+            """Look beyond the first window only if filtering leaves a gap."""
+            from openbiliclaw.recommendation.exclusion import DislikeMatcher
+
+            with closing(stream(window_size=_HOME_HISTORY_WINDOW)) as windows:
+                first: list[dict[str, Any]] = next(windows, [])
+                if len(first) < _HOME_HISTORY_WINDOW:
+                    return first
+                matcher = DislikeMatcher(disliked_topics or [])
+                selected: list[dict[str, Any]] = []
+                batch = first
+                while batch:
+                    clean = [r for r in _filter_low_confidence(batch) if not matcher.match(r)]
+                    selected = _cap_by_franchise([*selected, *clean])[:_HOME_PAGE_SIZE]
+                    if len(selected) == _HOME_PAGE_SIZE:
+                        break
+                    batch = next(windows, [])
+                # Preserve hidden head IDs for feedback invalidation and the
+                # original phrase fallback if the entire scan found no alternative.
+                existing = {r["id"] for r in first}
+                return first + [r for r in selected if r["id"] not in existing]
+
+        async def _read_history() -> list[dict[str, Any]]:
+            stream = getattr(ctx.database, "iter_pending_recommendation_windows", None)
+            if callable(stream):
+                # The entire cursor lifetime stays on one SQLite worker connection.
+                return await asyncio.to_thread(_scan_history, stream)
+            return cast(
+                "list[dict[str, Any]]",
+                ctx.database.get_recommendations(
+                    limit=_HOME_HISTORY_WINDOW, exclude_processed=True
+                ),
+            )
+
+        # Capture before each history read so a concurrent write cannot
+        # make an old page appear to belong to a newer version.
+        version = _feed_version()
+        history = await _read_history()
+        rows, snapshot_expires_at = _visible_page(history)
 
         # Fresh-install bootstrap + thin-first-page top-up (issue #81):
         # ``recommendations`` table is the write-only history of items we've
@@ -10762,39 +10828,48 @@ def create_app(
             and ctx.recommendation_engine is not None
             and ctx.soul_engine is not None
             and (
-                not rows
+                # Only a genuinely empty history bypasses the debounce.
+                # Recent dislikes can hide all 40 rows on every poll.
+                not history
                 or time.monotonic() - first_page_topup_attempted_at
                 >= _FIRST_PAGE_TOPUP_DEBOUNCE_SECONDS
             )
         ):
+            pool_count = 0
             with suppress(Exception):
                 pool_count_fn = getattr(ctx.database, "count_pool_candidates", None)
                 pool_count = int(pool_count_fn()) if callable(pool_count_fn) else 0
-                if pool_count > 0:
-                    first_page_topup_attempted_at = time.monotonic()
-                    row_count_before = len(rows)
+            # The lock is local to this app. If another process already served
+            # a batch, leave the read-only refresh to the caller's version check.
+            if pool_count > 0 and _feed_version() == version:
+                first_page_topup_attempted_at = time.monotonic()
+                with suppress(Exception):
+                    row_count_before = len(history)
                     profile = await ctx.soul_engine.get_profile()
-                    await ctx.recommendation_engine.serve(profile, limit=10)
-                    rows = _filter_low_confidence(
-                        ctx.database.get_recommendations(limit=40, exclude_processed=True)
-                    )
-                    await _publish_pool_status_snapshot()
-                    logger.info(
-                        "GET /api/recommendations top-up: history had %d "
-                        "unprocessed row(s) (pool_count=%d → now %d rows)",
-                        row_count_before,
-                        pool_count,
-                        len(rows),
-                    )
+                    if _feed_version() == version:
+                        await ctx.recommendation_engine.serve(profile, limit=10)
+                        version = _feed_version()
+                        history = await _read_history()
+                        await _publish_pool_status_snapshot()
+                        logger.info(
+                            "GET /api/recommendations top-up: history had %d "
+                            "unprocessed row(s) (pool_count=%d → now %d rows)",
+                            row_count_before,
+                            pool_count,
+                            len(history),
+                        )
+            # The inventory read or the serve attempt can cross an expiry
+            # boundary even if the pool was empty or serving failed.
+            rows, snapshot_expires_at = _visible_page(history)
 
-        if disliked_topics:
-            from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+        signals = _batch_dislikes([int(row["id"]) for row in rows])
+        state = _FeedState(version, tuple(int(row["id"]) for row in history), signals)
+        if signals:
+            from openbiliclaw.recommendation.curator import prioritize_batch_alternatives
 
-            rows = filter_recommendation_rows(rows, disliked_topics)
-        rows, snapshot_expires_at = _recommendation_snapshot_rows_and_expiry(rows)
-        rows = _cap_by_franchise(rows, max_per_franchise=2)[:20]
+            rows = prioritize_batch_alternatives(rows, signals)
 
-        return RecommendationListResponse(
+        page = RecommendationListResponse(
             items=[
                 RecommendationOut(
                     id=int(row["id"]),
@@ -10833,7 +10908,8 @@ def create_app(
                 )
                 for row in rows
             ]
-        ), snapshot_expires_at
+        )
+        return page, snapshot_expires_at, state
 
     @app.get("/api/recommendations/preview", response_model=RecommendationListResponse)
     async def preview_recommendations(
@@ -10848,11 +10924,13 @@ def create_app(
             snapshot = await restore_screen(ctx, stream_ref)
         else:
             # Populating the ordinary cache here would suppress the next interactive top-up.
-            topics, digest = _effective_recommendation_dislikes()
-            snapshot, _ = await _load_recommendations(topics, allow_top_up=False)
-            latest, current = _effective_recommendation_dislikes()
-            if current != digest:
-                snapshot, _ = await _load_recommendations(latest, allow_top_up=False)
+            topics, policy = _feed_policy()
+            snapshot, _, state = await _load_recommendations(topics, allow_top_up=False)
+            latest, current = _feed_policy()
+            # Another session can cast a vote or serve a newer batch while
+            # the history cursor is open. Refresh once, still read-only.
+            if current != policy or _feed_version(state.pending_ids) != state.newest_id:
+                snapshot, _, _ = await _load_recommendations(latest, allow_top_up=False)
         platform = source_platform.strip().lower()
         items = [
             item for item in snapshot.items if not platform or item.source_platform == platform
@@ -10868,47 +10946,44 @@ def create_app(
         Restored browser sessions can contain dozens of stale dashboard tabs.
         When the backend comes back, those tabs all issue the same expensive
         history/content join at once. A one-second cache plus single-flight
-        lock turns that burst into one database read while keeping interactive
-        mutations immediately visible through explicit invalidation.
+        lock share the history join. A lightweight version check also sees
+        feedback committed by a separate API process.
         """
         nonlocal recommendation_snapshot_cache, recommendation_snapshot_cached_at
         nonlocal recommendation_snapshot_expires_at
-        nonlocal recommendation_snapshot_dislike_digest
+        nonlocal recommendation_snapshot_policy, recommendation_snapshot_state
 
         if ctx.director_runtime is not None and ctx.director_runtime.enabled:
             from openbiliclaw.api.director import restore_screen
 
             return await restore_screen(ctx, stream_ref)
 
-        now = time.monotonic()
-        disliked_topics, dislike_digest = _effective_recommendation_dislikes()
-        if (
-            recommendation_snapshot_cache is not None
-            and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
-            and now < recommendation_snapshot_expires_at
-            and recommendation_snapshot_dislike_digest == dislike_digest
-        ):
-            return recommendation_snapshot_cache.model_copy(deep=True)
+        _, policy = _feed_policy()
+        cached = _cached_recommendations(policy)
+        if cached is not None:
+            return cached
 
         async with recommendation_snapshot_lock:
-            now = time.monotonic()
-            disliked_topics, dislike_digest = _effective_recommendation_dislikes()
-            if (
-                recommendation_snapshot_cache is not None
-                and now - recommendation_snapshot_cached_at < _RECOMMENDATION_SNAPSHOT_TTL_SECONDS
-                and now < recommendation_snapshot_expires_at
-                and recommendation_snapshot_dislike_digest == dislike_digest
-            ):
-                return recommendation_snapshot_cache.model_copy(deep=True)
-            snapshot, snapshot_expires_at = await _load_recommendations(disliked_topics)
-            latest_topics, latest_digest = _effective_recommendation_dislikes()
-            if latest_digest != dislike_digest:
-                snapshot, snapshot_expires_at = await _load_recommendations(latest_topics)
-                dislike_digest = latest_digest
+            disliked_topics, policy = _feed_policy()
+            cached = _cached_recommendations(policy)
+            if cached is not None:
+                return cached
+            snapshot, snapshot_expires_at, state = await _load_recommendations(disliked_topics)
+            latest_topics, latest_policy = _feed_policy()
+            if latest_policy != policy:
+                snapshot, snapshot_expires_at, state = await _load_recommendations(latest_topics)
+                policy = latest_policy
+            if _feed_version(state.pending_ids) != state.newest_id:
+                # A concurrent feedback/serve committed during a top-up. Read
+                # once without consuming another batch or generating more copy.
+                snapshot, snapshot_expires_at, state = await _load_recommendations(
+                    latest_topics, allow_top_up=False
+                )
             recommendation_snapshot_cache = snapshot.model_copy(deep=True)
+            recommendation_snapshot_state = state
             recommendation_snapshot_cached_at = time.monotonic()
             recommendation_snapshot_expires_at = snapshot_expires_at
-            recommendation_snapshot_dislike_digest = dislike_digest
+            recommendation_snapshot_policy = policy
             return snapshot
 
     def _content_history_item(row: dict[str, Any]) -> ContentHistoryItemOut:
@@ -12366,38 +12441,20 @@ def create_app(
     @app.get("/api/notifications/pending", response_model=PendingNotificationResponse)
     async def pending_notification() -> PendingNotificationResponse:
         get_pending_notification = getattr(ctx.runtime_controller, "get_pending_notification", None)
-        item = get_pending_notification() if callable(get_pending_notification) else None
-        if item is None:
-            get_notification_candidate = getattr(ctx.database, "get_notification_candidate", None)
-            if callable(get_notification_candidate):
-                candidate = get_notification_candidate(min_confidence=0.82)
-                if candidate is not None:
-                    from openbiliclaw.recommendation.exclusion import (
-                        filter_recommendation_rows,
-                    )
+        if callable(get_pending_notification):
+            # An empty controller result also represents cooldown or a policy veto.
+            item = get_pending_notification()
+            if item is not None:
+                from openbiliclaw.recommendation.exclusion import DislikeMatcher
 
-                    disliked_topics, _digest = _effective_recommendation_dislikes()
-                    if filter_recommendation_rows(
-                        [candidate],
-                        disliked_topics,
-                        restore_on_total_fuzzy_match=False,
-                    ):
-                        item = {
-                            "recommendation_id": int(candidate["id"]),
-                            "bvid": str(candidate.get("bvid", "")),
-                            "title": str(candidate.get("title", "")),
-                            "reason": str(candidate.get("expression", "")),
-                        }
-        if item is not None:
-            from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
+                disliked_topics, _digest = _effective_recommendation_dislikes()
+                if DislikeMatcher(disliked_topics).match(item):
+                    item = None
+        else:
+            from openbiliclaw.recommendation.notifications import select_pending_notification
 
             disliked_topics, _digest = _effective_recommendation_dislikes()
-            if not filter_recommendation_rows(
-                [item],
-                disliked_topics,
-                restore_on_total_fuzzy_match=False,
-            ):
-                item = None
+            item = select_pending_notification(ctx.database, disliked_topics=disliked_topics)
         if item is None:
             return PendingNotificationResponse(item=None)
         return PendingNotificationResponse(item=PendingNotificationOut(**item))
@@ -12784,77 +12841,72 @@ def create_app(
                 )
             return JSONResponse(content=content)
 
-        def mark_delight_consumed() -> None:
+        def mark_delight_consumed(key: str) -> None:
             mark_sent = getattr(ctx.runtime_controller, "mark_delight_sent", None)
             if callable(mark_sent):
-                mark_sent(bvid)
+                mark_sent(key)
             else:
-                ctx.database.mark_delight_notified(bvid)
+                ctx.database.mark_delight_notified(key)
 
-        def mark_delight_seen() -> None:
-            mark_seen = getattr(ctx.runtime_controller, "mark_delight_seen", None)
-            if callable(mark_seen):
-                mark_seen(bvid)
-                return
-            mark_seen = getattr(ctx.database, "mark_delight_seen", None)
-            if callable(mark_seen):
-                mark_seen(bvid)
-                return
-            mark_delight_consumed()
-
-        if response_type == "view":
-            # Browsing the content marks the candidate read — mirrors the
-            # recommendation pool, where a served item flips to 'shown' and
-            # is never re-served. The card keeps its in-session "viewed"
-            # treatment; it just stops re-hydrating on the next queue load.
-            # Direct DB mark (not mark_delight_consumed): viewing must not
-            # bump the 4h proactive-push cooldown — engaging with one
-            # surprise shouldn't delay discovery of the next.
+        if response_type in {"view", "dismiss"}:
+            permanent = response_type == "dismiss"
+            action = "dismissed" if permanent else "viewed"
             try:
-                mark_viewed = getattr(ctx.database, "mark_delight_viewed", None)
-                if callable(mark_viewed):
-                    mark_viewed(bvid)
+                resolve = getattr(ctx.database, "resolve_pending_delight_bvid", None)
+                target = (
+                    resolve(bvid=bvid, content_id="", source_platform="", permanent=permanent)
+                    if callable(resolve)
+                    else bvid
+                )
+                if not target:
+                    return reaction_response(action)
+                if permanent:
+                    mark_seen = getattr(ctx.runtime_controller, "mark_delight_seen", None)
+                    if not callable(mark_seen):
+                        mark_seen = getattr(ctx.database, "mark_delight_seen", None)
+                    if callable(mark_seen):
+                        mark_seen(target)
+                    else:
+                        mark_delight_consumed(target)
                 else:
-                    # Backward-compatible fallback for fakes/adapters that
-                    # only expose the older delivered-only marker.
-                    ctx.database.mark_delight_notified(bvid)
+                    # A view advances the queue without resetting the proactive
+                    # cooldown. Delivery alone cannot stand in for a view.
+                    mark_viewed = getattr(ctx.database, "mark_delight_viewed", None)
+                    if callable(mark_viewed):
+                        mark_viewed(target)
+                    else:
+                        ctx.database.mark_delight_notified(target)
             except Exception:
-                logger.exception("Failed to mark viewed delight bvid %s", bvid)
-                return JSONResponse(
-                    status_code=500, content={"ok": False, "error": "persist_failed"}
-                )
+                logger.exception("Failed to persist delight %s for %s", response_type, bvid)
+                failure: dict[str, object] = {"ok": False, "error": "persist_failed"}
+                if permanent:
+                    failure.update(action="dismiss", bvid=bvid)
+                return JSONResponse(status_code=500, content=failure)
             await _refresh_delight_supply()
-            return JSONResponse(content={"ok": True, "action": "viewed", "bvid": bvid})
+            return reaction_response(action)
 
-        if response_type == "dismiss":
-            try:
-                mark_delight_seen()
-            except Exception:
-                logger.exception("Failed to permanently dismiss delight bvid %s", bvid)
-                return JSONResponse(
-                    status_code=500,
-                    content={
-                        "ok": False,
-                        "action": "dismiss",
-                        "bvid": bvid,
-                        "error": "persist_failed",
-                    },
-                )
-            await _refresh_delight_supply()
-            return reaction_response("dismissed")
+        project = getattr(ctx.database, "project_delight_feedback", None)
+        if (
+            response_type in {"like", "dislike"}
+            and callable(project)
+            and project(reaction_receipt.event_id, duplicate=reaction_receipt.duplicate) is None
+        ):
+            # The receipt is valid even after a newer action took effect.
+            return reaction_response("liked" if response_type == "like" else "disliked")
 
         if response_type == "like":
             # User marks this delight as liked WITHOUT having opened the
             # video. Treat as a strong positive feedback signal: boost
             # the row's relevance score and record a cognition update so
             # downstream scoring + UI both reflect the preference.
-            ctx.database._execute_write(
-                "UPDATE content_cache SET feedback_type='like', "
-                "feedback_at=CURRENT_TIMESTAMP, "
-                "relevance_score=MAX(COALESCE(relevance_score, 0.5), 0.65) "
-                "WHERE bvid = ?",
-                (bvid,),
-            )
+            if not callable(project):
+                ctx.database._execute_write(
+                    "UPDATE content_cache SET feedback_type='like', "
+                    "feedback_at=CURRENT_TIMESTAMP, "
+                    "relevance_score=MAX(COALESCE(relevance_score, 0.5), 0.65) "
+                    "WHERE bvid = ?",
+                    (bvid,),
+                )
             label = title or bvid
             if reaction_receipt.inserted:
                 _record_probe_cognition(
@@ -12875,13 +12927,14 @@ def create_app(
             return reaction_response("liked")
 
         if response_type == "dislike":
-            ctx.database._execute_write(
-                "UPDATE content_cache SET pool_status = 'purged_by_dislike', "
-                "feedback_type='dislike', feedback_at=CURRENT_TIMESTAMP "
-                "WHERE bvid = ?",
-                (bvid,),
-            )
-            mark_delight_consumed()
+            if not callable(project):
+                ctx.database._execute_write(
+                    "UPDATE content_cache SET pool_status = 'purged_by_dislike', "
+                    "feedback_type='dislike', feedback_at=CURRENT_TIMESTAMP "
+                    "WHERE bvid = ?",
+                    (bvid,),
+                )
+            mark_delight_consumed(bvid)
             label = title or bvid
             if reaction_receipt.inserted:
                 _record_probe_cognition(

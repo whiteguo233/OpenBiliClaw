@@ -104,18 +104,20 @@ def _note_event_times(
     return times
 
 
-def _is_mbti_evidence(text: str, mbti_type: str) -> bool:
-    """Whether an evidence line is the MBTI label itself.
+def is_mbti_evidence(text: str, mbti_type: str = "") -> bool:
+    """Detect a type label in evidence without matching inside English words.
 
     No "型"/"MBTI" suffix is required: the real corpus also contains
     "ENTP认知风格擅长联想综合…". The four-letter token is unambiguous — the
-    pattern only matches the sixteen type codes, and lowercase text is left
-    alone.
+    pattern only matches the sixteen type codes. Ignore case for a known
+    current type only, even if the profile contains an incomplete label.
     """
-    upper = text.upper()
-    if mbti_type and mbti_type.strip().upper() in upper:
+    if _MBTI_LABEL_RE.search(text):
         return True
-    return bool(_MBTI_LABEL_RE.search(text))
+    current = mbti_type.strip().upper()
+    return bool(_MBTI_LABEL_RE.fullmatch(current)) and any(
+        match.group() == current for match in _MBTI_LABEL_RE.finditer(text.upper())
+    )
 
 
 def _repair_insights(
@@ -134,7 +136,7 @@ def _repair_insights(
             repaired.append(item)
             continue
         evidence = [entry for entry in item.get("evidence") or [] if isinstance(entry, str)]
-        kept = [entry for entry in evidence if not _is_mbti_evidence(entry, mbti_type)]
+        kept = [entry for entry in evidence if not is_mbti_evidence(entry, mbti_type)]
         if len(kept) == len(evidence):
             repaired.append(item)
             continue

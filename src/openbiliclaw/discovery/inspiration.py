@@ -13,14 +13,21 @@ import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
+
+from openbiliclaw.discovery.keyword_families import keyword_family_key
+from openbiliclaw.soul.profile_views import (
+    InterestExclusions,
+    eligible_content_interests,
+    eligible_interest_domains,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-    from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.soul.profile import OnionProfile, SoulProfile
 
 
 _DEFAULT_GENERIC_TERMS = {
@@ -373,10 +380,15 @@ def materialize_platform_keywords(
     allocation: Mapping[str, AllocationTarget],
     *,
     axes: Sequence[AxisRow] = (),
+    recent_keywords_by_platform: Mapping[str, Sequence[str]] | None = None,
     max_keywords_per_platform: int = 12,
     max_keyword_chars: int = 48,
 ) -> tuple[list[RealizedKeyword], dict[str, object]]:
-    """Materialize platform keywords with coverage-first deterministic allocation."""
+    """Allocate distinct search families across interests, breadth before depth.
+
+    History blocks only the matching platform. Rank fresh variants before
+    reserving a family so a weak spelling cannot crowd out a stronger one.
+    """
 
     platform_cap = max(0, int(max_keywords_per_platform))
     char_cap = max(1, int(max_keyword_chars))
@@ -398,7 +410,14 @@ def materialize_platform_keywords(
         for platform in target.platforms
         if _normalize_platform(platform)
     }
-    valid_candidates: list[_ScoredMaterializeCandidate] = []
+    candidates_by_slot: defaultdict[tuple[str, str], list[_ScoredMaterializeCandidate]] = (
+        defaultdict(list)
+    )
+    unavailable_families = {
+        (_normalize_platform(platform), keyword_family_key(word))
+        for platform, words in (recent_keywords_by_platform or {}).items()
+        for word in words
+    }
     seen_keywords: set[tuple[str, str]] = set()
     rejects = _telemetry_list(telemetry, "hard_gate_rejects")
     script_mismatch_slots: dict[tuple[str, str], str] = {}
@@ -413,6 +432,11 @@ def materialize_platform_keywords(
             continue
         keyword = _assemble_materialize_keyword(candidate, max_keyword_chars=char_cap)
         reason = _materialize_hard_gate_reason(keyword, platform)
+        family = keyword_family_key(keyword)
+        if not reason and not family:
+            reason = "empty_keyword"
+        if not reason and (platform, family) in unavailable_families:
+            reason = "recent_keyword"
         keyword_key = (platform, _normalize_match_text(keyword))
         if not reason and keyword_key in seen_keywords:
             reason = "duplicate_keyword"
@@ -424,10 +448,11 @@ def materialize_platform_keywords(
         seen_keywords.add(keyword_key)
         score = platform_style_score(keyword, platform)
         scores.append(score)
-        valid_candidates.append(
+        candidates_by_slot[(interest_key, platform)].append(
             _ScoredMaterializeCandidate(
                 candidate=candidate,
                 keyword=keyword,
+                family=family,
                 platform=platform,
                 interest=interest,
                 interest_key=interest_key,
@@ -438,26 +463,11 @@ def materialize_platform_keywords(
         )
 
     selected: list[_ScoredMaterializeCandidate] = []
-    selected_keys: set[tuple[str, str]] = set()
     platform_counts: defaultdict[str, int] = defaultdict(int)
     coverage: defaultdict[str, dict[str, set[str]]] = defaultdict(
         lambda: {"axes": set(), "platforms": set()}
     )
     slot_coverage: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
-    candidates_by_slot: defaultdict[tuple[str, str], list[_ScoredMaterializeCandidate]] = (
-        defaultdict(list)
-    )
-    for scored in valid_candidates:
-        candidates_by_slot[(scored.interest_key, scored.platform)].append(scored)
-    for slot_candidates in candidates_by_slot.values():
-        slot_candidates.sort(
-            key=lambda item: (
-                _axis_selected(item.axis_label, coverage[item.interest_key]["axes"]),
-                item.score,
-                -item.index,
-            ),
-            reverse=True,
-        )
 
     # Allocate breadth before depth. The previous interest-major loop filled
     # ``min_axes`` for the first interests before visiting later ones, so a
@@ -484,7 +494,7 @@ def materialize_platform_keywords(
             slot_candidates = [
                 item
                 for item in candidates_by_slot.get((interest_key, platform), [])
-                if (item.platform, _normalize_match_text(item.keyword)) not in selected_keys
+                if (item.platform, item.family) not in unavailable_families
             ]
             chosen = _choose_materialize_candidate(
                 slot_candidates,
@@ -498,7 +508,7 @@ def materialize_platform_keywords(
                     allocation=target,
                     axis_lookup=axis_lookup,
                     coverage_axes=slot_axes,
-                    selected_keys=selected_keys,
+                    unavailable_families=unavailable_families,
                     max_keyword_chars=char_cap,
                     rejects=rejects,
                     shortfalls=_telemetry_list(telemetry, "coverage_shortfall"),
@@ -510,7 +520,7 @@ def materialize_platform_keywords(
             _append_materialize_selection(
                 chosen,
                 selected=selected,
-                selected_keys=selected_keys,
+                unavailable_families=unavailable_families,
                 platform_counts=platform_counts,
                 coverage=coverage,
                 slot_coverage=slot_coverage,
@@ -533,6 +543,7 @@ def materialize_platform_keywords(
 class _ScoredMaterializeCandidate:
     candidate: MaterializeCandidate
     keyword: str
+    family: str
     platform: str
     interest: str
     interest_key: str
@@ -626,19 +637,15 @@ def _script_mismatch(keyword: str, platform: str) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", keyword)) and not re.search(r"[A-Za-z]", keyword)
 
 
-def _axis_selected(axis_label: str, selected_axes: set[str]) -> int:
-    return 0 if _normalize_match_text(axis_label) in selected_axes else 1
-
-
 def _choose_materialize_candidate(
     candidates: list[_ScoredMaterializeCandidate],
     selected_axes: set[str],
     *,
     min_axes: int,
 ) -> _ScoredMaterializeCandidate | None:
-    if not candidates:
-        return None
-    candidates.sort(
+    return max(
+        candidates,
+        default=None,
         key=lambda item: (
             len(selected_axes) < min_axes
             and _normalize_match_text(item.axis_label) not in selected_axes,
@@ -646,9 +653,7 @@ def _choose_materialize_candidate(
             item.score,
             -item.index,
         ),
-        reverse=True,
     )
-    return candidates[0]
 
 
 def _deterministic_fill_candidate(
@@ -658,7 +663,7 @@ def _deterministic_fill_candidate(
     allocation: AllocationTarget,
     axis_lookup: Mapping[str, Sequence[AxisRow]],
     coverage_axes: set[str],
-    selected_keys: set[tuple[str, str]],
+    unavailable_families: set[tuple[str, str]],
     max_keyword_chars: int,
     rejects: list[dict[str, object]],
     shortfalls: list[dict[str, object]],
@@ -681,8 +686,8 @@ def _deterministic_fill_candidate(
         for term in terms:
             keyword = _clean_term(f"{axis.interest_label} {term}")
             keyword = _fit_materialize_keyword(keyword, max_keyword_chars=max_keyword_chars)
-            key = (platform, _normalize_match_text(keyword))
-            if key in selected_keys:
+            family = keyword_family_key(keyword)
+            if not family or (platform, family) in unavailable_families:
                 continue
             reason = _materialize_hard_gate_reason(keyword, platform)
             if reason == "script_mismatch":
@@ -703,6 +708,7 @@ def _deterministic_fill_candidate(
                     axis_id=axis.axis_id,
                 ),
                 keyword=keyword,
+                family=family,
                 platform=platform,
                 interest=axis.interest_label,
                 interest_key=interest_key,
@@ -755,13 +761,13 @@ def _append_materialize_selection(
     item: _ScoredMaterializeCandidate,
     *,
     selected: list[_ScoredMaterializeCandidate],
-    selected_keys: set[tuple[str, str]],
+    unavailable_families: set[tuple[str, str]],
     platform_counts: defaultdict[str, int],
     coverage: defaultdict[str, dict[str, set[str]]],
     slot_coverage: defaultdict[tuple[str, str], set[str]],
 ) -> None:
     selected.append(item)
-    selected_keys.add((item.platform, _normalize_match_text(item.keyword)))
+    unavailable_families.add((item.platform, item.family))
     platform_counts[item.platform] += 1
     axis_key = _normalize_match_text(item.axis_label)
     if axis_key:
@@ -1045,7 +1051,7 @@ def _clean_optional_text(value: object) -> str | None:
 
 
 def build_like_secondary_interest_window(
-    profile: SoulProfile,
+    profile: SoulProfile | OnionProfile,
     *,
     coverage_snapshot: dict[str, dict[str, object]] | None = None,
     max_interests: int,
@@ -1060,7 +1066,9 @@ def build_like_secondary_interest_window(
         for key, value in (coverage_snapshot or {}).items()
         if _normalize_match_text(key) and isinstance(value, dict)
     }
-    disliked = _normalized_terms(_profile_disliked_terms(profile))
+    exclusions = InterestExclusions(
+        [_clean_term(term) for term in profile.preferences.disliked_topics]
+    )
     interests = _positive_secondary_interest_candidates(profile)
     result: list[SecondaryInterest] = []
     seen: set[str] = set()
@@ -1068,7 +1076,7 @@ def build_like_secondary_interest_window(
         if not label:
             continue
         norm = _normalize_match_text(label)
-        if norm in seen or norm in disliked:
+        if norm in seen or exclusions.blocks(label):
             continue
         seen.add(norm)
         score_weight = weight * (0.45 if low_specificity else 1.0)
@@ -1088,11 +1096,16 @@ def build_like_secondary_interest_window(
                 low_specificity=low_specificity,
             )
         )
-    return _select_diverse_secondary_interests(result, limit)
+    # Keep sibling groups intact during sampling. A blocked parent may
+    # group topics locally, but must not endorse a child in a model prompt.
+    return [
+        replace(item, parent="") if exclusions.blocks(item.parent) else item
+        for item in _select_diverse_secondary_interests(result, limit)
+    ]
 
 
 def _positive_secondary_interest_candidates(
-    profile: object,
+    profile: SoulProfile | OnionProfile,
 ) -> list[tuple[str, str, float, str, bool]]:
     """Return positive interest candidates as label, parent, weight, source, low-specificity."""
 
@@ -1100,9 +1113,8 @@ def _positive_secondary_interest_candidates(
     if onion_candidates:
         return onion_candidates
 
-    preferences = getattr(profile, "preferences", None)
     result: list[tuple[str, str, float, str, bool]] = []
-    for interest in getattr(preferences, "interests", []) or []:
+    for interest in eligible_content_interests(profile):
         label = _clean_term(getattr(interest, "name", ""))
         if not label:
             continue
@@ -1117,12 +1129,10 @@ def _positive_secondary_interest_candidates(
 
 
 def _onion_like_secondary_interest_candidates(
-    profile: object,
+    profile: SoulProfile | OnionProfile,
 ) -> list[tuple[str, str, float, str, bool]]:
-    interest_layer = getattr(profile, "interest", None)
-    likes = getattr(interest_layer, "likes", []) or []
     result: list[tuple[str, str, float, str, bool]] = []
-    for domain in likes:
+    for domain in eligible_interest_domains(profile):
         parent = _clean_term(getattr(domain, "domain", ""))
         if not parent:
             continue
@@ -1141,22 +1151,6 @@ def _onion_like_secondary_interest_candidates(
             valid_specific_count += 1
         if valid_specific_count <= 0:
             result.append((parent, parent, domain_weight, source, True))
-    return result
-
-
-def _profile_disliked_terms(profile: object) -> list[str]:
-    result: list[str] = list(
-        getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
-    )
-    interest_layer = getattr(profile, "interest", None)
-    for domain in getattr(interest_layer, "dislikes", []) or []:
-        label = _clean_term(getattr(domain, "domain", ""))
-        if label:
-            result.append(label)
-        for specific in getattr(domain, "specifics", []) or []:
-            specific_label = _clean_term(getattr(specific, "name", ""))
-            if specific_label:
-                result.append(specific_label)
     return result
 
 

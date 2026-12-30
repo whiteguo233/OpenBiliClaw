@@ -606,6 +606,73 @@ async def test_notify_at_idle_boundary_is_not_lost() -> None:
 
 
 @pytest.mark.asyncio
+async def test_unanswered_batches_cool_down_until_a_partial_success() -> None:
+    now = [100.0]
+    pipeline = _FakeStagedPipeline(candidate_count=150)
+    coordinator = _coordinator(pipeline, worker_count=1)
+    coordinator.time_fn = lambda: now[0]
+    task = asyncio.create_task(coordinator.run_forever())
+    try:
+        for index, delay in ((0, 15), (1, 30), (3, 15)):
+            await pipeline.wait_for_started(index + 1)
+            pipeline.started[index].future.set_result({"evaluated": 0, "unanswered": 30})
+            async with asyncio.timeout(2):
+                while len(pipeline.completion_limits) <= index:
+                    await asyncio.sleep(0)
+            status = coordinator.status_payload()
+            assert status["candidate_eval_backoff_until"] == now[0] + delay
+            assert "evaluation_response_missing" in status["candidate_eval_last_error"]
+            assert len(pipeline.started) == index + 1
+            assert not pipeline.released_tokens
+
+            now[0] += delay
+            coordinator.notify("presence")
+            if index == 1:
+                await pipeline.wait_for_started(3)
+                pipeline.started[2].future.set_result(
+                    {"evaluated": 1, "cached": 1, "unanswered": 29}
+                )
+                await pipeline.wait_for_started(4)
+                assert coordinator.status_payload()["candidate_eval_last_error"] == ""
+                assert pipeline.available == 1
+    finally:
+        await coordinator.stop()
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate_limited", [False, True])
+async def test_concurrent_omissions_share_one_cooldown_and_respect_retry_after(
+    rate_limited: bool,
+) -> None:
+    pipeline = _FakeStagedPipeline(candidate_count=120)
+    coordinator = _coordinator(pipeline, worker_count=3)
+    coordinator.time_fn = lambda: 100.0
+    task = asyncio.create_task(coordinator.run_forever())
+    try:
+        await pipeline.wait_for_started(3)
+        if rate_limited:
+            error = LLMRateLimitError("rate limited")
+            error.retry_after = 75  # type: ignore[attr-defined]
+            pipeline.fail(0, error)
+        else:
+            pipeline.started[0].future.set_result({"evaluated": 0, "unanswered": 30})
+        for index in (1, 2):
+            pipeline.started[index].future.set_result({"evaluated": 0, "unanswered": 30})
+        async with asyncio.timeout(2):
+            while pipeline.in_flight and len(pipeline.started) == 3:
+                await asyncio.sleep(0)
+        assert len(pipeline.started) == 3
+        status = coordinator.status_payload()
+        assert status["candidate_eval_backoff_until"] == (175.0 if rate_limited else 115.0)
+        if rate_limited:
+            assert status["candidate_eval_last_error"] == "rate limited"
+    finally:
+        await coordinator.stop()
+        await task
+
+
+@pytest.mark.asyncio
 async def test_rate_limit_uses_provider_retry_after() -> None:
     now = [100.0]
     pipeline = _FakeStagedPipeline(candidate_count=30)

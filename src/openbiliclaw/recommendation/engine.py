@@ -10,14 +10,21 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
+from statistics import median
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from openbiliclaw.discovery.eval_payload import (
+    parse_batch_evaluation_payload,
+    parse_evaluation_score,
+    resolve_content_results,
+)
 from openbiliclaw.discovery.strategies._utils import (
     build_profile_summary,
     compact_content_prompt_profile_summary,
@@ -31,16 +38,43 @@ from openbiliclaw.discovery.temporal import (
     parse_temporal_evaluation,
     schedule_temporal_evaluation,
 )
-from openbiliclaw.llm.base import classify_llm_failure_kind, is_reasoning_budget_exhausted
+from openbiliclaw.llm.base import (
+    blocks_structured_repair,
+    classify_llm_failure_kind,
+    is_reasoning_budget_exhausted,
+)
+from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
     extract_llm_json_object,
+    model_text,
     validated_text_field,
 )
 from openbiliclaw.llm.prompt_cache import PromptLayerRenderCache, profile_prompt_layers
-from openbiliclaw.llm.task_options import without_core_memory_kwargs
-from openbiliclaw.recommendation.exclusion import phrase_dislike_terms
+from openbiliclaw.llm.task_options import call_accepts_keyword, without_core_memory_kwargs
+from openbiliclaw.recommendation.copy_validation import (
+    is_model_copy_artifact,
+    mismatched_copy_indices,
+)
+from openbiliclaw.recommendation.exclusion import (
+    PoolServeBackfill,
+    partition_disliked_items,
+    recommendation_dislike_fields,
+    recommendation_row_matches,
+    seen_bvid_matches,
+)
 from openbiliclaw.saved_sync.identity import content_storage_key
+from openbiliclaw.soul.interest_matching import (
+    interest_mentions,
+    prepare_interest_labels,
+    rank_related_interests,
+    unit_embedding,
+)
+from openbiliclaw.soul.profile_views import (
+    content_interest_candidates,
+    omit_empty_content_profile_fields,
+    ranked_content_interests,
+)
 from openbiliclaw.soul.tone import ToneProfile, build_tone_profile
 from openbiliclaw.sources.platforms import (
     CANONICAL_SOURCE_FAMILIES,
@@ -53,16 +87,34 @@ if TYPE_CHECKING:
 
     from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
     from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.llm.embedding import PreparedEmbedding
     from openbiliclaw.recommendation.curator import PoolCurator
     from openbiliclaw.runtime.serve_outbox import ServeOutbox
     from openbiliclaw.runtime.serve_snapshot import ServeSnapshotStore
     from openbiliclaw.runtime.task_registry import BackgroundTaskRegistry
-    from openbiliclaw.soul.profile import InterestTag, SoulProfile
-    from openbiliclaw.storage.database import Database
+    from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.storage.database import Database, PoolCopySnapshot
 
 logger = logging.getLogger(__name__)
 _DEFAULT_EXPRESSION_BATCH_SIZE = 30
+# Preserve the five live-copy slots. The 2026-12-28 pool replay includes
+# a card mentioning five distinct tags. Recheck with new models or providers.
+_LIVE_COPY_INTEREST_CAP = 5
+# The 2026-12-28 two-model calibration retained 28/29 implicit hits and
+# cut unrelated control hints from 35 to 23 at three slots. Recheck both
+# measures when changing models. Direct mentions still get all five slots.
+_LIVE_COPY_FILL_TO = 3
 _DEFAULT_EXPRESSION_BATCH_CONCURRENCY = 2
+_EXPRESSION_TRANSIENT_FAILURES = frozenset(
+    {"rate_limited", "budget_exhausted", "timeout", "connection", "server_error"}
+)
+_EXPRESSION_UNAVAILABLE = frozenset({"auth_failed", "no_provider"})
+
+# Keep the semantic penalty in the same units as relevance. In the 64-window
+# replay (docs/testing/2026-12-28-recommendation-quality.md), a quarter of
+# the relevance scale retained diversity and nearly unbiased cache coverage.
+# Recheck against both coverage and feedback after an embedding/scorer swap.
+_MMR_REDUNDANCY_WEIGHT = 0.25
 
 # Cover visual alignment → delight bonus (opt-in, only when
 # [llm.embedding].multimodal_enabled + a multimodal embedding model are active).
@@ -269,9 +321,41 @@ class ExpressionCopyTransientError(Exception):
     retry_after: float = 0.0
 
 
-def _interests_by_weight(profile: SoulProfile) -> list[InterestTag]:
-    """Interest tags sorted by weight (desc) so truncation keeps the strongest."""
-    return sorted(profile.preferences.interests, key=lambda tag: tag.weight, reverse=True)
+_VisualComparison = tuple[list[list[float]], list[list[float]], set[tuple[int, int]]]
+
+
+def _bilibili_video_id(candidate: DiscoveredContent) -> str:
+    """Only video rows eligible for Bilibili prewarming may use its cached signals."""
+    if normalize_source_platform(candidate.source_platform, default="bilibili") != "bilibili":
+        return ""
+    if (candidate.content_type or "video").strip().lower() != "video":
+        return ""
+    return (candidate.bvid or "").strip()
+
+
+def _usable_ranking_vector(vector: list[float]) -> bool:
+    """Require a real, positive norm using the same arithmetic as cosine similarity."""
+    squared = 0.0
+    for value in vector:
+        if isinstance(value, bool) or not isinstance(value, (float, int)):
+            return False
+        squared += value * value
+    return 0.0 < squared < math.inf
+
+
+def _cached_ranking_vector(
+    lookup: Callable[[str], list[float] | None], key: str
+) -> list[float] | None:
+    """Return [] on a miss. A broken entry returns None to avoid a paid retry."""
+    try:
+        vector = lookup(key)
+        if not vector:
+            return []
+        if isinstance(vector, list) and _usable_ranking_vector(vector):
+            return vector
+    except Exception as exc:
+        logger.debug("Optional ranking vector unavailable (%s)", type(exc).__name__)
+    return None
 
 
 def _profile_style_summary(profile: SoulProfile) -> dict[str, object]:
@@ -298,54 +382,64 @@ def _recommendation_profile_summary(
     one.
     """
     return compact_content_prompt_profile_summary(
-        build_profile_summary(profile, interests=interests)
+        build_profile_summary(profile, interests=interests),
+        preserve_interest_order=interests is not None,
+        effective_dislikes=profile.preferences.disliked_topics,
     )
 
 
-def _content_result_keys(content: DiscoveredContent) -> set[str]:
-    """Stable keys that may identify a content item in batched LLM results."""
-    return {
-        key
-        for key in {
-            str(getattr(content, "bvid", "") or "").strip(),
-            str(getattr(content, "content_id", "") or "").strip(),
-        }
-        if key
+def _expression_request_ids(batch: tuple[DiscoveredContent, ...]) -> list[str]:
+    """Keep the copy wire compact without shadowing a platform ID or legacy alias."""
+    reserved = {str(key).strip() for item in batch for key in (item.bvid, item.content_id)}
+    keys: list[str] = []
+    index = 0
+    while len(keys) < len(batch):
+        key = f"r{index}"
+        if key not in reserved:
+            keys.append(key)
+        index += 1
+    return keys
+
+
+def _expression_content_summary(
+    item: DiscoveredContent, *, batched: bool, realtime: bool = False
+) -> dict[str, object]:
+    """Keep each fact once, including full text and the original evaluation clock."""
+    # Some sources populate an absent description with the entire title.
+    # Compare before the background length cap so a long title also matches.
+    description = "" if item.description == item.title else (item.description or "")
+    if batched and not realtime:
+        description = description[:400]
+    # Several sources derive the teaser from the post itself. Only elide
+    # exact prefixes, never normalize or shorten the primary evidence.
+    if item.body_text and item.body_text.startswith(description):
+        description = ""
+    fields: dict[str, object] = {
+        "title": item.title,
+        "up_name": item.up_name or item.author_name,
+        "description": description,
+        "published_at": item.published_at,
+        "published_label": item.published_label,
+        "evaluated_at": item.temporal_evaluated_at,
+        "source_strategy": item.source_strategy,
+        "style_key": normalize_style_key(item.style_key),
+        "topic_group": item.topic_group,
+        "relevance_score": item.relevance_score,
+        "content_type": item.content_type,
+        "body_text": item.body_text,
     }
+    return {key: value for key, value in fields.items() if value != "" and value is not None}
 
 
-def _batch_results_by_content_key(
-    payload: list[dict[str, Any]],
-    batch: list[DiscoveredContent],
-) -> dict[str, dict[str, Any]] | None:
-    """Return payload entries keyed by content ID when the LLM supplied IDs.
+def _copy_text(value: object) -> str:
+    """Keep displayable text while excluding nested or stringified model answers."""
+    text = model_text(value)
+    return "" if is_model_copy_artifact(text) else text
 
-    ``None`` means no usable IDs were present, so callers may fall back to
-    legacy index matching only when the response length is complete.
-    """
-    valid_keys: set[str] = set()
-    for content in batch:
-        valid_keys.update(_content_result_keys(content))
 
-    matched: dict[str, dict[str, Any]] = {}
-    duplicated_keys: set[str] = set()
-    saw_identifier = False
-    for item in payload:
-        raw_key = str(item.get("bvid") or item.get("content_id") or "").strip()
-        if not raw_key:
-            continue
-        saw_identifier = True
-        if raw_key not in valid_keys:
-            continue
-        if raw_key in duplicated_keys:
-            continue
-        if raw_key in matched:
-            matched.pop(raw_key, None)
-            duplicated_keys.add(raw_key)
-            continue
-        matched[raw_key] = item
-
-    return matched if saw_identifier else None
+def _has_copy_fields(result: dict[str, Any]) -> bool:
+    """Look past invalid templates or nested results before the actual answer."""
+    return bool(_copy_text(result.get("expression")) and _copy_text(result.get("topic_label")))
 
 
 def _validated_expression_fields(
@@ -364,23 +458,12 @@ def _validated_expression_fields(
     """
     if not isinstance(result, dict):
         return None
-    expression = result.get("expression")
-    topic_label = result.get("topic_label")
-    if not isinstance(expression, str) or not isinstance(topic_label, str):
-        logger.warning(
-            "Discarding expression payload with non-string fields for %s "
-            "(expression=%s, topic_label=%s)",
-            content_key,
-            type(expression).__name__,
-            type(topic_label).__name__,
-        )
-        return None
-    expression = expression.strip()
-    topic_label = topic_label.strip()
+    expression = _copy_text(result.get("expression"))
+    topic_label = _copy_text(result.get("topic_label"))
     if not expression or not topic_label:
         logger.warning(
-            "Discarding blank expression payload for %s "
-            "(expression_empty=%s, topic_label_empty=%s)",
+            "Discarding invalid expression payload for %s "
+            "(expression_invalid=%s, topic_label_invalid=%s)",
             content_key,
             not expression,
             not topic_label,
@@ -611,8 +694,12 @@ class RecommendationEngine:
     ) -> list[str]:
         """Render cached profile prompt layers for one recommendation task."""
 
+        for_copy = cache_key in {"batch_expression", "expression"}
+        if for_copy:
+            profile_summary = omit_empty_content_profile_fields(profile_summary)
         return self._profile_prompt_caches[cache_key].render_json_layers(
-            profile_prompt_layers(profile_summary)
+            profile_prompt_layers(profile_summary),
+            compact=for_copy,
         )
 
     def _xhs_self_nickname(self) -> str:
@@ -691,18 +778,17 @@ class RecommendationEngine:
         the legacy drain-to-backlog behavior.
         """
 
-        readiness = self._pool_readiness_counts()
+        snapshot = self._load_copy_snapshot()
+        readiness = snapshot.readiness if snapshot is not None else self._pool_readiness_counts()
         return self._pending_expression_copy_demand(readiness)
 
-    def _expression_copy_drain_limit(self, requested_limit: int) -> int:
-        """Bound one lock-owned drain without weakening legacy behavior."""
-
-        requested = max(0, int(requested_limit))
-        target = self.copy_ready_target_count
-        if requested <= 0 or target <= 0:
-            return requested
-        readiness = self._pool_readiness_counts()
-        return min(requested, self._pending_expression_copy_demand(readiness))
+    def _load_copy_snapshot(self) -> PoolCopySnapshot | None:
+        """Keep the legacy drain when no watermark or isolated reader is configured."""
+        if self.copy_ready_target_count <= 0:
+            return None
+        if not callable(getattr(self._database, "load_pool_copy_snapshot", None)):
+            return None
+        return self._database.load_pool_copy_snapshot(xhs_self_nickname=self._xhs_self_nickname())
 
     async def serve(
         self,
@@ -761,7 +847,7 @@ class RecommendationEngine:
             for card in scoped_items
             if card.item_key not in excluded_keys
             and card.bvid not in excluded_keys
-            and card.bvid not in snapshot.seen_bvids
+            and not seen_bvid_matches(card.bvid, card.source_platform, snapshot.seen_bvids)
         ]
         # Unlike the legacy fuzzy fallback, Director admission never re-adds a
         # candidate excluded by the supplied dislike view just to fill a screen.
@@ -772,6 +858,7 @@ class RecommendationEngine:
             self._score_candidates_with_curator,
             candidates,
             (list(snapshot.curator_signals), list(snapshot.feedback_signals)),
+            profile,
         )
         score_override = score_override or {}
         candidates.sort(
@@ -915,6 +1002,11 @@ class RecommendationEngine:
             }
             if scope:
                 snapshot_kwargs["source_platform"] = scope
+            dislikes = tuple(
+                getattr(getattr(profile, "preferences", None), "disliked_topics", ()) or ()
+            )
+            if (dislikes or excluded_bvids) and call_accepts_keyword(snapshot_loader, "backfill"):
+                snapshot_kwargs["backfill"] = PoolServeBackfill(limit, excluded_bvids, dislikes)
             snapshot = await snapshot_loader(**snapshot_kwargs)
             pool_readiness = dict(snapshot.readiness)
             discovered_rows = self._rows_to_discovered(list(snapshot.candidate_rows))
@@ -936,7 +1028,11 @@ class RecommendationEngine:
             candidates = self._exclude_disliked_topic_candidates_for_serve(candidates, profile)
             after_disliked_count = len(candidates)
             if snapshot.seen_bvids:
-                candidates = [item for item in candidates if item.bvid not in snapshot.seen_bvids]
+                candidates = [
+                    item
+                    for item in candidates
+                    if not seen_bvid_matches(item.bvid, item.source_platform, snapshot.seen_bvids)
+                ]
             after_viewed_count = len(candidates)
             candidates = self._filter_candidates_for_publication_serving(candidates)
             curator_snapshot = (
@@ -1083,6 +1179,7 @@ class RecommendationEngine:
             self._score_candidates_with_curator,
             candidates,
             curator_snapshot,
+            profile,
         )
 
         # v0.3.44+: pre-fetch embeddings for MMR-based diversification.
@@ -1106,7 +1203,8 @@ class RecommendationEngine:
         # ranking toward on-style covers, consistent with the delight surface.
         # Hot-path-safe — lookup-only (never fetches a cover on serve()); empty
         # map when multimodal is off, so the default feed ranking is unchanged.
-        visual_bonus = await self._visual_bonus_map(candidates, profile)
+        page_anchors: dict[str, list[float]] = {}
+        visual_bonus = await self._visual_bonus_map(candidates, profile, page_anchors=page_anchors)
         # User visual-profile bonus (P1, opt-in): cover vs the user's own
         # liked/disliked cover centroids. Independent of the cover↔text bonus
         # above and added on top; empty map when the feature is off or no
@@ -1119,7 +1217,9 @@ class RecommendationEngine:
         # Danmaku bonus (P2, opt-in): the only non-visual signal here — what
         # the audience discusses, which title+description miss entirely on the
         # Bilibili path. Empty map when off.
-        danmaku_bonus = await self._danmaku_bonus_map(candidates, profile)
+        danmaku_bonus = await self._danmaku_bonus_map(
+            candidates, profile, page_anchors=page_anchors
+        )
         combined_bonus: dict[str, float] = dict(visual_bonus)
         for extra in (visual_profile_bonus, keyframe_bonus, danmaku_bonus):
             for scoring_key, bonus in extra.items():
@@ -1156,6 +1256,7 @@ class RecommendationEngine:
             relevance_bonus=combined_bonus,
             batch_platform_cap=self.batch_platform_cap,
             bonus_scale=curator_relevance_weight,
+            recent_feedback=curator_snapshot[1] if curator_snapshot and score_override else None,
         )
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(
@@ -1174,8 +1275,8 @@ class RecommendationEngine:
                 presented=False,
             )
             if expression_mode == "precomputed":
-                rec.expression = item.pool_expression.strip()
-                rec.topic_label = item.pool_topic_label.strip()
+                rec.expression = _copy_text(item.pool_expression)
+                rec.topic_label = _copy_text(item.pool_topic_label)
                 # v0.3.57+: pool gate (get_pool_candidates SQL) now requires
                 # pool_expression / pool_topic_label non-empty before a row
                 # is considered in-pool, so this fallback path should never
@@ -1183,25 +1284,21 @@ class RecommendationEngine:
                 # and log loudly when it does — the warning is the canary.
                 if not rec.expression:
                     logger.warning(
-                        "Pool gate leak: bvid=%s pool_expression empty at "
+                        "Pool gate leak: bvid=%s pool_expression unusable at "
                         "serve time (expected to be filtered out by "
                         "get_pool_candidates SQL). Falling back to template.",
                         item.bvid,
                     )
                     rec.expression = self._fallback_expression(item)
                 if not rec.topic_label:
-                    rec.topic_label = self._fallback_topic_label(profile)
+                    rec.topic_label = self._fallback_topic_label(item)
             recommendations.append(rec)
 
         # Realtime copy is provider I/O and may take seconds. Generate it
         # before the final SQLite eligibility transaction so that transaction
         # remains the last authoritative TTL check before response assembly.
         if expression_mode == "realtime":
-            for rec, item in zip(recommendations, ranked, strict=True):
-                rec.expression, rec.topic_label = await self.generate_expression(
-                    item,
-                    profile,
-                )
+            await self._write_realtime_copy(recommendations, profile)
 
         isolated_persist = getattr(self._database, "persist_pool_serve_async", None)
         if not callable(isolated_persist):
@@ -1426,9 +1523,16 @@ class RecommendationEngine:
         prefix_len: int,
     ) -> dict[str, str]:
         """Build a deterministic union-find map from topic embeddings."""
-        from openbiliclaw.llm.embedding import cosine_similarity
+        from openbiliclaw.llm.embedding import PreparedEmbedding
 
-        labels = list(embeddings.keys())
+        # Different labels can collapse to the exact same coordinates. Do
+        # not let either label join a component, even via a third neighbor:
+        # these merges are written back to the pool and affect future votes.
+        vectors = {label: PreparedEmbedding(vec) for label, vec in embeddings.items()}
+        counts = Counter(vec.coordinates for vec in vectors.values() if vec.usable)
+        labels = [
+            label for label, vec in vectors.items() if vec.usable and counts[vec.coordinates] == 1
+        ]
         parent: dict[str, str] = {label: label for label in labels}
 
         def find(x: str) -> str:
@@ -1447,7 +1551,7 @@ class RecommendationEngine:
 
         for index, first in enumerate(labels):
             for second in labels[index + 1 :]:
-                similarity = cosine_similarity(embeddings[first], embeddings[second])
+                similarity = vectors[first].similarity(vectors[second])
                 shared_prefix = (
                     first[:prefix_len] == second[:prefix_len] and len(first) >= prefix_len
                 )
@@ -1524,53 +1628,83 @@ class RecommendationEngine:
                 ", ".join(f"{src}→{dst}" for src, dst in unique_merges),
             )
 
+    async def _copy_embedding(self, text: str) -> tuple[float, ...]:
+        """Keep a failed optional embedding from cancelling otherwise usable copy."""
+        if self._embedding_service is None or not text:
+            return ()
+        try:
+            return unit_embedding(await self._embedding_service.embed(text))
+        except Exception:
+            logger.debug("Optional live copy embedding failed", exc_info=True)
+            return ()
+
     async def _select_relevant_interests(
         self,
         content: DiscoveredContent,
         profile: SoulProfile,
         *,
-        top_k: int = 5,
+        top_k: int = _LIVE_COPY_INTEREST_CAP,
     ) -> list[dict[str, object]]:
-        """Select interests most relevant to this content via embedding similarity.
+        """Match visible phrases first, then add distinctive semantic evidence."""
+        return (await self._select_copy_interests([content], profile, top_k=top_k))[0]
 
-        Falls back to top-K by weight when embedding service is unavailable.
-        """
-        # Candidate pool aligned with the profile summary's interest cap
-        # (256): a niche interest outside the head ranks should still be
-        # selectable when it's the best semantic match for this content.
-        # top_k (5) still bounds how many actually reach the prompt, so the
-        # wider pool improves coverage without growing prompt size.
-        all_interests = [
-            {"name": item.name, "category": item.category, "weight": item.weight}
-            for item in _interests_by_weight(profile)[:256]
-        ]
-        if not all_interests:
-            return []
-        if self._embedding_service is None:
-            return all_interests[:top_k]
+    async def _select_copy_interests(
+        self,
+        batch: list[DiscoveredContent],
+        profile: SoulProfile,
+        *,
+        top_k: int = _LIVE_COPY_INTEREST_CAP,
+    ) -> list[list[dict[str, object]]]:
+        """Prepare the profile's interest vectors once for these cards only."""
+        if not batch or top_k <= 0:
+            return [[] for _ in batch]
+        interests = content_interest_candidates(profile)
+        by_name: dict[str, dict[str, object]] = {tag["name"]: dict(tag) for tag in interests}
+        if not by_name:
+            return [[] for _ in batch]
 
-        from openbiliclaw.llm.embedding import cosine_similarity
+        service = self._embedding_service if len(interests) > 1 else None
+        texts = [self._mmr_embedding_text(item, service) for item in batch]
+        vectors: dict[str, tuple[float, ...]] = {}
+        requested = dict.fromkeys(texts)
+        if service is not None:
+            for text in requested:
+                if unit := await self._copy_embedding(text):
+                    vectors[text] = unit
 
-        content_text = f"{content.title} {content.description or ''}"
-        content_vec = await self._embedding_service.embed(content_text)
-        if not content_vec:
-            return all_interests[:top_k]
+        # Avoid re-requesting a missing interest for every card. Only
+        # successful results live in this batch; the next batch can retry.
+        dimensions = {len(vector) for vector in vectors.values()}
+        if dimensions:
+            for name in by_name:
+                if name not in requested and (unit := await self._copy_embedding(name)):
+                    vectors[name] = unit
+        units = [vectors.get(name, ()) for name in by_name]
+        labels_by_dimension = {}
+        for dim in dimensions:
+            aligned = [vector if len(vector) == dim else () for vector in units]
+            if any(aligned):
+                labels_by_dimension[dim] = prepare_interest_labels(interests, aligned)
 
-        scored: list[tuple[dict[str, object], float]] = []
-        for interest in all_interests:
-            raw_weight = interest.get("weight", 0.0)
-            weight = float(raw_weight) if isinstance(raw_weight, int | float | str) else 0.0
-            interest_vec = await self._embedding_service.embed(str(interest["name"]))
-            if not interest_vec:
-                scored.append((interest, weight))
-                continue
-            sim = cosine_similarity(content_vec, interest_vec)
-            # Blend embedding similarity with weight for ranking
-            blended = sim * 0.7 + weight * 0.3
-            scored.append((interest, blended))
-
-        scored.sort(key=lambda x: -x[1])
-        return [item for item, _ in scored[:top_k]]
+        names = list(by_name)
+        results = []
+        for item, text in zip(batch, texts, strict=True):
+            unit = vectors.get(text, ())
+            labels = labels_by_dimension.get(len(unit))
+            evidence = (item.title, item.description, item.body_text)
+            if labels is None:
+                mentions = interest_mentions(names, evidence)
+                ranked = [name for name in names if name.casefold() in mentions][:top_k]
+            else:
+                ranked = rank_related_interests(
+                    unit, labels, top_k=top_k, evidence=evidence, fill_to=_LIVE_COPY_FILL_TO
+                )
+            results.append([by_name[name] for name in ranked])
+        if not labels_by_dimension and not any(results):
+            # Use the legacy shared prior only when no card has evidence.
+            fallback = list(by_name.values())[:top_k]
+            return [fallback for _ in batch]
+        return results
 
     async def prewarm_supergroup_embeddings(self) -> int:
         """Compute the supergroup canonical map for use by the popup hot path.
@@ -1826,6 +1960,13 @@ class RecommendationEngine:
         _spawn_delight()
         return completed
 
+    def _supply_pool_dislikes(self, profile: SoulProfile) -> None:
+        """Keep standalone copy and delight in sync with the supplied profile."""
+        set_topics = getattr(self._database, "set_delight_disliked_topics", None)
+        if callable(set_topics):
+            prefs = getattr(profile, "preferences", None)
+            set_topics(getattr(prefs, "disliked_topics", []) or [])
+
     async def _drain_expression_copy(
         self,
         *,
@@ -1846,62 +1987,68 @@ class RecommendationEngine:
         pass so the same items are never double-spent on LLM tokens.
         """
         async with self._expression_lock:
+            self._supply_pool_dislikes(profile)
             # Re-read canonical ready inventory *inside* the expression lock.
             # This is what prevents two queued drains from both observing the
             # same deficit and overfilling the high watermark.
-            effective_limit = self._expression_copy_drain_limit(limit)
-            candidates = self._load_pool_candidates_needing_copy(
-                limit=effective_limit,
-                eligible_available_first=self.copy_ready_target_count > 0,
-            )
+            candidates = self._load_pool_candidates_needing_copy(limit=limit)
             if not candidates:
                 return 0
 
             batches = [
                 candidates[i : i + batch_size] for i in range(0, len(candidates), batch_size)
             ]
-            results: list[int | Exception | None] = [None] * len(batches)
+            progress = [0] * len(batches)
+            failures: dict[int, tuple[Exception, str | None]] = {}
             next_batch_index = 0
             worker_count = min(self._expression_batch_concurrency, len(batches))
+            # Reserve the initial wave together. Keep any progress from those
+            # requests but stop claiming batches and retries on backpressure.
+            stop_requests = asyncio.Event()
 
             async def _worker() -> None:
                 nonlocal next_batch_index
                 while next_batch_index < len(batches):
+                    if stop_requests.is_set() and next_batch_index >= worker_count:
+                        return
                     batch_index = next_batch_index
                     next_batch_index += 1
                     try:
-                        results[batch_index] = await self._precompute_batch_with_split_retry(
-                            batches[batch_index],
+                        batch = batches[batch_index]
+                        if batch_index >= worker_count:
+                            batch = self._still_pending_copy(batch, limit=len(candidates))
+                            if not batch:
+                                continue
+                        progress[batch_index] = await self._precompute_batch_with_split_retry(
+                            batch,
                             profile,
                             max_extra_requests=max_extra_requests,
+                            stop_requests=stop_requests,
+                            pending_limit=len(candidates),
                         )
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        results[batch_index] = exc
+                        kind = getattr(exc, "kind", None) or classify_llm_failure_kind(exc)
+                        failures[batch_index] = exc, kind
+                        progress[batch_index] = int(getattr(exc, "completed", 0) or 0)
+                        if (
+                            kind in _EXPRESSION_TRANSIENT_FAILURES
+                            or kind in _EXPRESSION_UNAVAILABLE
+                        ):
+                            stop_requests.set()
+                            return
 
             await asyncio.gather(*(_worker() for _ in range(worker_count)))
-            completed = 0
-            for r in results:
-                if isinstance(r, Exception):
-                    continue
-                completed += int(r or 0)
+            completed = sum(progress)
             critical: Exception | None = None
             unavailable: Exception | None = None
             transient_kind: str | None = None
             retry_after = 0.0
-            for result in results:
-                if not isinstance(result, Exception):
-                    continue
-                completed += int(getattr(result, "completed", 0) or 0)
-                kind = getattr(result, "kind", None) or classify_llm_failure_kind(result)
-                if kind in {
-                    "rate_limited",
-                    "budget_exhausted",
-                    "timeout",
-                    "connection",
-                    "server_error",
-                }:
+            # Preserve error precedence by batch order, not completion order.
+            for index in sorted(failures):
+                result, kind = failures[index]
+                if kind in _EXPRESSION_TRANSIENT_FAILURES:
                     transient_kind = str(kind)
                     retry_after = max(
                         retry_after,
@@ -1909,11 +2056,12 @@ class RecommendationEngine:
                         float(getattr(result, "retry_after", 0.0) or 0.0),
                     )
                     critical = result
-                elif kind in {"auth_failed", "no_provider"} and unavailable is None:
+                elif kind in _EXPRESSION_UNAVAILABLE and unavailable is None:
                     unavailable = result
                 else:
                     logger.warning("Expression batch failed: %s", result)
             if unavailable is not None:
+                unavailable.completed = completed  # type: ignore[attr-defined]
                 raise unavailable
             if transient_kind is not None:
                 raise ExpressionCopyTransientError(
@@ -1921,8 +2069,6 @@ class RecommendationEngine:
                     completed=completed,
                     retry_after=retry_after,
                 ) from critical
-            if critical is not None:
-                raise critical
         return completed
 
     @staticmethod
@@ -2236,32 +2382,22 @@ class RecommendationEngine:
         depth and an extra-request budget, before letting it fail. Rate
         limits / auth / transport failures propagate unchanged.
         """
-        budget = {"remaining": max(0, int(max_extra_requests))}
-
-        async def run(items: list[DiscoveredContent], depth: int) -> None:
+        attempts = BatchRetryQueue(
+            batch, max_depth=max_split_depth, max_extra_requests=max_extra_requests
+        )
+        for items, depth in attempts:
             try:
                 await self._classify_batch(items, profile)
-                return
             except Exception as exc:
-                if (
-                    not is_reasoning_budget_exhausted(exc)
-                    or len(items) <= 1
-                    or depth >= max_split_depth
-                    or budget["remaining"] <= 0
+                # The caller only persists complete classification batches.
+                if not is_reasoning_budget_exhausted(exc) or not attempts.retry_missing(
+                    items, request_size=len(items), depth=depth, require_all=True
                 ):
                     raise
                 logger.warning(
                     "classify_pool_backlog: batch of %d exhausted the reasoning budget; splitting",
                     len(items),
                 )
-            midpoint = max(1, len(items) // 2)
-            for subset in (items[:midpoint], items[midpoint:]):
-                if not subset or budget["remaining"] <= 0:
-                    break
-                budget["remaining"] -= 1
-                await run(subset, depth + 1)
-
-        await run(batch, 0)
 
     async def _classify_batch(
         self,
@@ -2343,12 +2479,7 @@ class RecommendationEngine:
             **without_core_memory_kwargs(complete_structured),
         )
         raw = str(getattr(response, "content", "")).strip()
-        payload = extract_llm_json_list(
-            raw,
-            wrapper_keys=("results", "items", "evaluations", "scores", "data"),
-            allow_singleton=True,
-            item_predicate=lambda item: "score" in item,
-        )
+        payload = parse_batch_evaluation_payload(raw)
         if payload is None:
             raise ValueError("Expected classification JSON array or compatible wrapper.")
 
@@ -2359,8 +2490,8 @@ class RecommendationEngine:
                 len(batch),
             )
 
-        payload_by_id = _batch_results_by_content_key(payload, batch)
-        if payload_by_id is None and len(payload) != len(batch):
+        keyed_results = resolve_content_results(payload, batch)
+        if keyed_results is None and len(payload) != len(batch):
             logger.warning(
                 "Classification batch result count mismatch without IDs; marking %d items failed",
                 len(batch),
@@ -2371,17 +2502,7 @@ class RecommendationEngine:
             return
 
         for i, content in enumerate(batch):
-            if payload_by_id is None:
-                result = payload[i] if i < len(payload) else None
-            else:
-                result = next(
-                    (
-                        payload_by_id[key]
-                        for key in _content_result_keys(content)
-                        if key in payload_by_id
-                    ),
-                    None,
-                )
+            result = payload[i] if keyed_results is None else keyed_results.get(i)
             if not isinstance(result, dict):
                 # Mark as attempted so get_pool_candidates_needing_evaluation
                 # won't retry this item forever.  A score of 0.01 signals
@@ -2389,10 +2510,12 @@ class RecommendationEngine:
                 content.relevance_score = 0.01
                 content.relevance_reason = "classification_failed"
                 continue
-            score_value = result.get("score", 0.0)
-            if not isinstance(score_value, (int, float, str)):
-                score_value = 0.0
-            score = max(0.0, min(1.0, float(score_value)))
+            score = parse_evaluation_score(result.get("score"))
+            if score is None:
+                logger.warning("Discarding invalid classification score for %s", content.bvid)
+                content.relevance_score = 0.01
+                content.relevance_reason = "classification_failed"
+                continue
             reason = validated_text_field(
                 result.get("reason", ""), field="reason", content_key=content.bvid
             )
@@ -2462,9 +2585,7 @@ class RecommendationEngine:
         from openbiliclaw.recommendation.delight import effective_delight_threshold
 
         prefs = getattr(profile, "preferences", None)
-        set_topics = getattr(self._database, "set_delight_disliked_topics", None)
-        if callable(set_topics):
-            set_topics(getattr(prefs, "disliked_topics", []) or [])
+        self._supply_pool_dislikes(profile)
         exploration_openness = float(getattr(prefs, "exploration_openness", 0.5))
         default_threshold = effective_delight_threshold(exploration_openness)
         dynamic_threshold = getattr(self._database, "dynamic_delight_threshold", None)
@@ -2493,12 +2614,9 @@ class RecommendationEngine:
 
         candidates = self._rows_to_discovered(rows)
 
-        # Cover-visual alignment is opt-in (multimodal embedding). Embed the
-        # profile interest anchors ONCE per run — they're identical across all
-        # candidates — so the per-candidate cost is just a cached image lookup
-        # plus cosines. Empty list => bonus stays 0 for every candidate (the
-        # text-only default path is byte-identical to before).
-        visual_anchor_vecs = await self._visual_anchor_vectors(profile)
+        # Resolve once, on the first eligible cover. An empty result is final
+        # for this run, including when the provider is temporarily unavailable.
+        visual_anchor_vecs: list[list[float]] | None = None
 
         scored_count = 0
         for candidate in candidates:
@@ -2517,11 +2635,16 @@ class RecommendationEngine:
 
             # Keep the existing visual calibration guard; all prepared rows
             # retain formal copy so relative promotions need no model call.
-            visual_bonus = (
-                await self._visual_cover_bonus(candidate, visual_anchor_vecs)
-                if persisted_score >= effective_threshold
-                else 0.0
-            )
+            visual_bonus = 0.0
+            if effective_threshold <= persisted_score < 1.0 and (candidate.cover_url or "").strip():
+                if visual_anchor_vecs is None:
+                    visual_anchor_vecs = (
+                        await self._interest_anchor_vectors(profile)
+                        if self._cover_embedding_active()
+                        else []
+                    )
+                if visual_anchor_vecs:
+                    visual_bonus = await self._visual_cover_bonus(candidate, visual_anchor_vecs)
             final_score = min(1.0, persisted_score + visual_bonus)
 
             persisted = self._database.update_delight_score(
@@ -2651,59 +2774,41 @@ class RecommendationEngine:
             lambda _task: setattr(self, "_visual_profile_rebuild_inflight", False)
         )
 
-    async def _visual_anchor_vectors(self, profile: SoulProfile) -> list[list[float]]:
-        """Embed the profile's top interest names once for cover alignment.
+    async def _interest_anchor_vectors(
+        self,
+        profile: SoulProfile,
+        *,
+        page_anchors: dict[str, list[float]] | None = None,
+    ) -> list[list[float]]:
+        """Reuse successful text vectors across ranking signals on one page.
 
-        Returns ``[]`` (disabling the visual bonus) when image embedding is
-        inactive, there's no embedding service, or the profile has no usable
-        interest anchors — so callers can stay on the zero-cost text-only path.
-
-        Hot-path contract: anchor vectors are resolved cache-first via
-        ``lookup_cached`` (L1 in-memory → L2 SQLite, never a provider API
-        call). Only on a genuine cold miss — a brand-new interest name never
-        embedded in this deployment, or its L2 key evicted — does it fall
-        back to one ``embed()`` per anchor. That cold-start cost is paid at
-        most once per anchor name: ``embed()`` writes L1+L2, and every
-        subsequent ``serve()`` hits L1 (the anchor is re-touched each call,
-        so it stays hot). There is no prewarm hook for interest-anchor names
-        because the engine does not hold the soul profile; the lookup-first
-        path plus L1 stickiness keeps the steady-state hot path network-free
-        without one.
+        Cover and danmaku bonuses use the same text anchors. Keep image
+        capability checks with the caller, since danmaku can be text-only.
         """
         embedding = self._embedding_service
         if embedding is None:
             return []
-        active = getattr(embedding, "image_embedding_active", None)
-        if not (callable(active) and active()):
-            return []
-
-        anchors: list[str] = []
-        seen: set[str] = set()
-        for interest in _interests_by_weight(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
-            name = str(getattr(interest, "name", "") or "").strip()
-            if name and name not in seen:
-                seen.add(name)
-                anchors.append(name)
-        if not anchors:
-            return []
-
+        interests = ranked_content_interests(profile, exclude_disliked=True)[
+            :_VISUAL_COVER_MAX_ANCHORS
+        ]
+        names = dict.fromkeys(name for tag in interests if (name := (tag.name or "").strip()))
         lookup = getattr(embedding, "lookup_cached", None)
         vectors: list[list[float]] = []
-        for anchor in anchors:
-            # Cache-first: L1 → L2, no provider call. Steady state is pure L1.
-            vec: list[float] = []
-            if callable(lookup):
-                vec = lookup(anchor) or []
-            if not vec:
-                # Cold miss only — embed once, then L1/L2 caches it for every
-                # future serve(). Best-effort: a failure just skips this anchor.
+        for name in names:
+            vector = page_anchors.get(name) if page_anchors is not None else None
+            if vector is None:
                 try:
-                    vec = await embedding.embed(anchor)
+                    vector = lookup(name) if callable(lookup) else None
+                    if not vector:
+                        vector = await embedding.embed(name)
+                    if not vector or not _usable_ranking_vector(vector):
+                        continue
                 except Exception:
-                    logger.debug("visual anchor embed failed for %r", anchor, exc_info=True)
+                    logger.debug("Interest anchor lookup failed", exc_info=True)
                     continue
-            if vec:
-                vectors.append(vec)
+                if page_anchors is not None:
+                    page_anchors[name] = vector
+            vectors.append(vector)
         return vectors
 
     async def _visual_cover_bonus(
@@ -2741,7 +2846,10 @@ class RecommendationEngine:
         cover_vec: list[float] = []
         lookup = getattr(embedding, "lookup_cached_image", None)
         if callable(lookup):
-            cover_vec = lookup(cache_key) or []
+            cached = _cached_ranking_vector(lookup, cache_key)
+            if cached is None:
+                return 0.0
+            cover_vec = cached
         if not cover_vec and allow_fetch:
             # Cold miss (warmer hasn't run / cache evicted): fetch + embed once.
             # Only the background path allows this — never on the serve() hot path.
@@ -2757,6 +2865,8 @@ class RecommendationEngine:
                     return 0.0
                 image_bytes, mime_type = prepared
                 cover_vec = await embed_image(image_bytes, mime_type=mime_type, cache_key=cache_key)
+                if not _usable_ranking_vector(cover_vec):
+                    return 0.0
             except Exception:
                 logger.debug("visual cover embed failed for %s", candidate.bvid, exc_info=True)
                 return 0.0
@@ -2788,6 +2898,8 @@ class RecommendationEngine:
         self,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
+        *,
+        page_anchors: dict[str, list[float]] | None = None,
     ) -> dict[str, float]:
         """Per-candidate cover-visual bonus for the serve() ranking (lookup-only).
 
@@ -2797,8 +2909,7 @@ class RecommendationEngine:
         ``_VISUAL_COVER_MIN_COVERAGE``). Never fetches a cover on this hot path:
         a warm miss contributes no bonus and the pool-cover prewarm backfills it.
         """
-        anchor_vecs = await self._visual_anchor_vectors(profile)
-        if not anchor_vecs:
+        if not candidates or not self._cover_embedding_active():
             return {}
         embedding = self._embedding_service
         lookup = getattr(embedding, "lookup_cached_image", None)
@@ -2808,27 +2919,35 @@ class RecommendationEngine:
         from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
 
         with_cover = 0
-        warmed = 0
-        bonuses: dict[str, float] = {}
+        by_dimension: dict[int, list[tuple[str, list[float]]]] = defaultdict(list)
         for candidate in candidates:
             bvid = str(getattr(candidate, "bvid", "") or "")
             cover_url = str(getattr(candidate, "cover_url", "") or "").strip()
             if not bvid or not cover_url:
                 continue
             with_cover += 1
-            cover_vec = lookup(image_embedding_cache_key_for_url(cover_url)) or []
+            cover_vec = _cached_ranking_vector(lookup, image_embedding_cache_key_for_url(cover_url))
             if not cover_vec:
                 continue
-            warmed += 1
-            bonus = self._cover_bonus_from_vec(cover_vec, anchor_vecs)
-            if bonus > 0.0:
-                bonuses[candidate.scoring_key] = bonus
+            by_dimension[len(cover_vec)].append((candidate.scoring_key, cover_vec))
+        # After a provider switch incompatible dimensions cannot jointly
+        # meet the coverage guard. At most one group can cover 60% of cards.
+        warmed = max(by_dimension.values(), key=len, default=[])
         # Fairness guard: withhold the bonus for the whole batch until enough
         # cover-bearing candidates are warmed, so a half-backfilled pool doesn't
         # tilt the ranking toward freshly-discovered items over older ones.
-        if with_cover == 0 or warmed / with_cover < _VISUAL_COVER_MIN_COVERAGE:
+        if with_cover == 0 or len(warmed) / with_cover < _VISUAL_COVER_MIN_COVERAGE:
             return {}
-        return bonuses
+        # A cold interest lookup can call a provider. Only resolve anchors
+        # once the candidate vectors can actually affect this page.
+        anchor_vecs = await self._interest_anchor_vectors(profile, page_anchors=page_anchors)
+        if not anchor_vecs:
+            return {}
+        return {
+            key: bonus
+            for key, cover_vec in warmed
+            if (bonus := self._cover_bonus_from_vec(cover_vec, anchor_vecs)) > 0.0
+        }
 
     def _cover_embedding_active(self) -> bool:
         active = getattr(self._embedding_service, "image_embedding_active", None)
@@ -3272,6 +3391,48 @@ class RecommendationEngine:
             return -_VISUAL_PROFILE_SUPPRESS_MAX * min(1.0, (-net - margin) / span)
         return 0.0
 
+    def _visual_centroids_by_dimension(self) -> dict[int, list[dict[str, Any]]]:
+        """Group only usable centroids before comparing covers or video frames."""
+        # A legacy centroid may lack dimension metadata. Its actual length
+        # still determines which covers it can score.
+        compatible: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        # Freeze the observed dimension before reading any candidate vectors.
+        current_dimension = self._embedding_dimension()
+        for row in self._load_visual_profile_cache():
+            centroid = row.get("centroid")
+            if row.get("polarity") not in ("pos", "neg") or not isinstance(centroid, list):
+                continue
+            if current_dimension and len(centroid) != current_dimension:
+                continue
+            if int(row.get("embedding_dimension") or len(centroid)) != len(centroid):
+                continue
+            if _usable_ranking_vector(centroid):
+                compatible[len(centroid)].append(row)
+        return compatible
+
+    @staticmethod
+    def _visual_comparison(rows: list[dict[str, Any]], *, threshold: float) -> _VisualComparison:
+        """Prepare one dimension without rechecking contested pairs for every card."""
+        from openbiliclaw.recommendation.visual_profile import (
+            VisualCluster,
+            contested_pairs,
+        )
+
+        positive = [r for r in rows if r["polarity"] == "pos"]
+        negative = [r for r in rows if r["polarity"] == "neg"]
+
+        def clusters(group: list[dict[str, Any]]) -> list[VisualCluster]:
+            return [
+                VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
+                for row in group
+            ]
+
+        return (
+            [row["centroid"] for row in positive],
+            [row["centroid"] for row in negative],
+            contested_pairs(clusters(positive), clusters(negative), threshold=threshold),
+        )
+
     async def _visual_profile_bonus_map(
         self,
         candidates: list[DiscoveredContent],
@@ -3292,72 +3453,37 @@ class RecommendationEngine:
             return {}
 
         from openbiliclaw.llm.embedding import image_embedding_cache_key_for_url
-        from openbiliclaw.recommendation.visual_profile import (
-            VisualCluster,
-            contested_pairs,
-        )
 
-        cache = self._load_visual_profile_cache()
-        if not cache:
-            return {}
-        pos_rows = [r for r in cache if r.get("polarity") == "pos"]
-        neg_rows = [r for r in cache if r.get("polarity") == "neg"]
-        if not pos_rows and not neg_rows:
+        compatible = self._visual_centroids_by_dimension()
+        if not compatible:
             return {}
 
         with_cover = 0
-        warmed = 0
-        bonuses: dict[str, float] = {}
+        by_dimension: dict[int, list[tuple[str, list[float]]]] = defaultdict(list)
         for candidate in candidates:
             bvid = str(getattr(candidate, "bvid", "") or "")
             cover_url = str(getattr(candidate, "cover_url", "") or "").strip()
             if not bvid or not cover_url:
                 continue
             with_cover += 1
-            cover_vec = lookup(image_embedding_cache_key_for_url(cover_url)) or []
-            if not cover_vec:
-                continue
-            warmed += 1
-            dimension = len(cover_vec)
-            matching_pos_rows = [
-                row
-                for row in pos_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            matching_neg_rows = [
-                row
-                for row in neg_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            pos_centroids = [row["centroid"] for row in matching_pos_rows]
-            neg_centroids = [row["centroid"] for row in matching_neg_rows]
-            if not pos_centroids and not neg_centroids:
-                continue
-            contested = contested_pairs(
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_pos_rows
-                ],
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_neg_rows
-                ],
-                threshold=_VISUAL_PROFILE_CONTESTED,
-            )
-            bonus = self._visual_profile_bonus_from_vec(
-                cover_vec, pos_centroids, neg_centroids, contested
-            )
-            # Signed: keep both boosts (>0) and suppressions (<0). A zero means
-            # the candidate is in the contested/gray band — no entry, no nudge.
-            if abs(bonus) > 0.0:
-                bonuses[candidate.scoring_key] = bonus
-        # Fairness guard (same rationale as _visual_bonus_map): withhold the
-        # bonus for the whole batch until enough cover-bearing candidates are
-        # warmed, so a half-backfilled pool doesn't tilt toward fresh items.
+            cover_vec = _cached_ranking_vector(lookup, image_embedding_cache_key_for_url(cover_url))
+            if cover_vec and len(cover_vec) in compatible:
+                by_dimension[len(cover_vec)].append((candidate.scoring_key, cover_vec))
+        warmed = sum(len(group) for group in by_dimension.values())
         if with_cover == 0 or warmed / with_cover < _VISUAL_COVER_MIN_COVERAGE:
             return {}
+
+        bonuses: dict[str, float] = {}
+        for dimension, covers in by_dimension.items():
+            pos_centroids, neg_centroids, contested = self._visual_comparison(
+                compatible[dimension], threshold=_VISUAL_PROFILE_CONTESTED
+            )
+            for key, cover_vec in covers:
+                bonus = self._visual_profile_bonus_from_vec(
+                    cover_vec, pos_centroids, neg_centroids, contested
+                )
+                if abs(bonus) > 0.0:  # Keep both boosts and suppressions.
+                    bonuses[key] = bonus
         return bonuses
 
     def _keyframe_active(self) -> bool:
@@ -3561,80 +3687,42 @@ class RecommendationEngine:
         """
         if not self._keyframe_active():
             return {}
+        videos = [(c, bvid) for c in candidates if (bvid := _bilibili_video_id(c))]
+        if not videos:
+            return {}
         embedding = self._embedding_service
         lookup = getattr(embedding, "lookup_cached_image", None)
         if not callable(lookup):
             return {}
 
         from openbiliclaw.llm.embedding import keyframe_embedding_cache_key
-        from openbiliclaw.recommendation.visual_profile import (
-            VisualCluster,
-            contested_pairs,
-        )
 
-        cache = self._load_visual_profile_cache()
-        if not cache:
+        compatible = self._visual_centroids_by_dimension()
+        if not compatible:
             return {}
-        pos_rows = [r for r in cache if r.get("polarity") == "pos"]
-        neg_rows = [r for r in cache if r.get("polarity") == "neg"]
-        if not pos_rows and not neg_rows:
-            return {}
+        comparisons: dict[int, _VisualComparison] = {}
         sampling_signature = self._keyframe_sampling_signature()
         embedding_fingerprint = self._embedding_fingerprint()
 
         bonuses: dict[str, float] = {}
-        for candidate in candidates:
-            bvid = str(getattr(candidate, "bvid", "") or "")
-            if not bvid:
-                continue
+        for candidate, bvid in videos:
             frame_vecs: list[list[float]] = []
             for frame_index in range(self._keyframe_max_frames):
-                vec = (
-                    lookup(
-                        keyframe_embedding_cache_key(
-                            bvid,
-                            frame_index,
-                            sampling_signature,
-                            embedding_fingerprint,
-                        )
-                    )
-                    or []
+                key = keyframe_embedding_cache_key(
+                    bvid, frame_index, sampling_signature, embedding_fingerprint
                 )
-                if vec:
+                vec = _cached_ranking_vector(lookup, key)
+                if vec and len(vec) in compatible:
                     frame_vecs.append(vec)
-            if not frame_vecs:
+            # Do not pool signals from different vector spaces.
+            if len({len(frame) for frame in frame_vecs}) != 1:
                 continue
             dimension = len(frame_vecs[0])
-            matching_pos_rows = [
-                row
-                for row in pos_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            matching_neg_rows = [
-                row
-                for row in neg_rows
-                if not int(row.get("embedding_dimension") or 0)
-                or int(row.get("embedding_dimension") or 0) == dimension
-            ]
-            pos_centroids = [row["centroid"] for row in matching_pos_rows]
-            neg_centroids = [row["centroid"] for row in matching_neg_rows]
-            if not pos_centroids and not neg_centroids:
-                continue
-            contested = contested_pairs(
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_pos_rows
-                ],
-                [
-                    VisualCluster(tuple(row["centroid"]), int(row.get("member_count", 1)))
-                    for row in matching_neg_rows
-                ],
-                threshold=_KEYFRAME_CONTESTED,
-            )
-            bonus = self._keyframe_bonus_from_vecs(
-                frame_vecs, pos_centroids, neg_centroids, contested
-            )
+            if dimension not in comparisons:
+                comparisons[dimension] = self._visual_comparison(
+                    compatible[dimension], threshold=_KEYFRAME_CONTESTED
+                )
+            bonus = self._keyframe_bonus_from_vecs(frame_vecs, *comparisons[dimension])
             if abs(bonus) > 0.0:
                 bonuses[candidate.scoring_key] = bonus
         return bonuses
@@ -3821,6 +3909,8 @@ class RecommendationEngine:
         self,
         candidates: list[DiscoveredContent],
         profile: SoulProfile,
+        *,
+        page_anchors: dict[str, list[float]] | None = None,
     ) -> dict[str, float]:
         """Per-candidate danmaku bonus for serve() (candidate vectors lookup-only).
 
@@ -3829,9 +3919,8 @@ class RecommendationEngine:
         Returns ``{}`` — leaving the ranking byte-identical — when the feature
         is off or nothing is stored yet. Candidate danmaku vectors are
         lookup-only (a cache miss contributes no bonus; the prewarm fills it).
-        Anchor vectors are resolved cache-first too — see
-        ``_danmaku_anchor_vectors`` for the cold-miss fallback (one embed per
-        anchor, paid once then L1-cached).
+        Reuse successful text anchors from this page's cover ranking. No
+        image embedding service is required for the text-only path.
         """
         if not self._danmaku_active():
             return {}
@@ -3847,30 +3936,35 @@ class RecommendationEngine:
         fetch = getattr(self._database, "get_danmaku_texts_for", None)
         if not callable(fetch):
             return {}
-        bvids = [str(getattr(c, "bvid", "") or "") for c in candidates]
+        videos = [(c, bvid) for c in candidates if (bvid := _bilibili_video_id(c))]
+        if not videos:
+            return {}
         try:
-            stored = fetch([b for b in bvids if b])
+            stored = fetch(list(dict.fromkeys(bvid for _, bvid in videos)))
         except Exception:
             logger.debug("danmaku text lookup failed", exc_info=True)
             return {}
         if not stored:
             return {}
 
-        anchor_vecs = await self._danmaku_anchor_vectors(profile)
+        warmed: list[tuple[str, list[float]]] = []
+        for candidate, bvid in videos:
+            text = stored.get(bvid, "")
+            if not text:
+                continue
+            vec = _cached_ranking_vector(lookup, text)
+            if vec:
+                warmed.append((candidate.scoring_key, vec))
+        if not warmed:
+            return {}
+        anchor_vecs = await self._interest_anchor_vectors(profile, page_anchors=page_anchors)
         if not anchor_vecs:
             return {}
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
         bonuses: dict[str, float] = {}
-        for candidate in candidates:
-            bvid = str(getattr(candidate, "bvid", "") or "")
-            text = stored.get(bvid, "")
-            if not bvid or not text:
-                continue
-            vec = lookup(text) or []
-            if not vec:
-                continue
+        for key, vec in warmed:
             max_sim = 0.0
             for anchor_vec in anchor_vecs:
                 sim = cosine_similarity(vec, anchor_vec)
@@ -3882,45 +3976,8 @@ class RecommendationEngine:
             norm = max(0.0, min(1.0, (max_sim - _DANMAKU_SIM_FLOOR) / span))
             bonus = _DANMAKU_BONUS_MAX * norm
             if bonus > 0.0:
-                bonuses[candidate.scoring_key] = bonus
+                bonuses[key] = bonus
         return bonuses
-
-    async def _danmaku_anchor_vectors(self, profile: SoulProfile) -> list[list[float]]:
-        """Embed the profile's top interest names once for danmaku alignment.
-
-        Same anchors as ``_visual_anchor_vectors`` but without the
-        image-embedding gate — danmaku matching is text↔text, so it works on
-        any embedding provider. Same cache-first hot-path contract: L1→L2
-        lookup, cold-miss fallback to one ``embed()`` per anchor (paid once,
-        then L1-cached for every future serve()).
-        """
-        embedding = self._embedding_service
-        if embedding is None:
-            return []
-        anchors: list[str] = []
-        seen: set[str] = set()
-        for interest in _interests_by_weight(profile)[:_VISUAL_COVER_MAX_ANCHORS]:
-            name = str(getattr(interest, "name", "") or "").strip()
-            if name and name not in seen:
-                seen.add(name)
-                anchors.append(name)
-        if not anchors:
-            return []
-        lookup = getattr(embedding, "lookup_cached", None)
-        vectors: list[list[float]] = []
-        for anchor in anchors:
-            vec: list[float] = []
-            if callable(lookup):
-                vec = lookup(anchor) or []
-            if not vec:
-                try:
-                    vec = await embedding.embed(anchor)
-                except Exception:
-                    logger.debug("danmaku anchor embed failed for %r", anchor, exc_info=True)
-                    continue
-            if vec:
-                vectors.append(vec)
-        return vectors
 
     async def prewarm_pool_danmaku(self, *, limit: int = 50) -> int:
         """Fetch, condense, store and embed danmaku for pool rows lacking them.
@@ -4191,11 +4248,11 @@ class RecommendationEngine:
 
     @staticmethod
     def _evo_delight_reason(item: DiscoveredContent) -> str:
-        return (item.pool_expression or "").strip()
+        return _copy_text(item.pool_expression)
 
     @staticmethod
     def _evo_delight_hook(item: DiscoveredContent) -> str:
-        return (item.pool_topic_label or "").strip()
+        return _copy_text(item.pool_topic_label)
 
     async def _precompute_batch(
         self,
@@ -4203,47 +4260,107 @@ class RecommendationEngine:
         profile: SoulProfile,
         *,
         fallback_to_single: bool = True,
+        pending_only: bool = False,
+        original_batch: tuple[DiscoveredContent, ...] = (),
+        reserved_expressions: set[str] | None = None,
     ) -> int:
-        """Generate expressions for a batch via one LLM call."""
+        """Write validated rows to the pool and leave missing rows pending."""
+        generated = await self._generate_batch_expressions(
+            batch, profile, original_batch=original_batch, reserved_expressions=reserved_expressions
+        )
+        persist = getattr(self._database, "persist_pending_pool_copies", None)
+        written: set[str] | None = None
+        if pending_only and callable(persist):
+            originals = {item.bvid: item for item in batch}
+
+            def matches(row: dict[str, Any]) -> bool:
+                current = self._rows_to_discovered([row])[0]
+                return self._same_copy_inputs(originals[current.bvid], current)
+
+            written = persist(
+                {batch[i].bvid: pair for i, pair in generated.items()}, matches=matches
+            )
+        completed = 0
+        for index, (expression, topic_label) in generated.items():
+            item = batch[index]
+            if written is None:
+                self._database.update_pool_copy(
+                    item.bvid, expression=expression, topic_label=topic_label
+                )
+            elif item.bvid not in written:
+                continue
+            item.pool_expression = expression
+            item.pool_topic_label = topic_label
+            completed += 1
+        # A valid response for a superseded card is not a malformed answer.
+        missing = tuple(item for i, item in enumerate(batch) if i not in generated)
+        if missing:
+            raise ExpressionBatchMalformed(missing, completed)
+        return completed
+
+    async def _generate_batch_expressions(
+        self,
+        batch: list[DiscoveredContent],
+        profile: SoulProfile,
+        *,
+        realtime: bool = False,
+        original_batch: tuple[DiscoveredContent, ...] = (),
+        reserved_expressions: set[str] | None = None,
+    ) -> dict[int, tuple[str, str]]:
+        """Return only unambiguous copy indexed by input position, without writing the pool."""
         from openbiliclaw.llm.prompts import build_batch_expression_prompt
 
-        tone_profile = build_tone_profile(
-            profile=profile,
-            preference_summary={
-                "exploration_openness": profile.preferences.exploration_openness,
-            },
-            recent_feedback=[],
-        )
-        content_items: list[dict[str, object]] = [
+        if not batch:
+            return {}
+        platforms = {item.source_platform or "bilibili" for item in batch}
+        platform = next(iter(platforms), "bilibili") if len(platforms) <= 1 else "mixed"
+        # Split requests retain their parent IDs. A late answer for a finished
+        # row must never bind to a different row in a smaller retry.
+        original = original_batch or tuple(batch)
+        request_ids = _expression_request_ids(original)
+        if not original_batch:
+            indices = list(range(len(batch)))
+        else:
+            # BatchRetryQueue keeps the original objects. Use their identity
+            # even if two different cards have identical content fields.
+            positions = {id(item): i for i, item in enumerate(original)}
+            indices = [positions[id(item)] for item in batch]
+        content_items = [
             {
-                "bvid": item.bvid,
-                "content_id": item.content_id or item.bvid,
-                "title": item.title,
-                "up_name": item.up_name,
-                "description": (item.description or "")[:400],
-                # Temporal grounding for copy writing. ``evaluated_at`` is the
-                # exact clock from when this row was evaluated (never the copy
-                # generation time), so a freshly generated reason cannot call
-                # old content "latest" from model-knowledge guesses.
-                "published_at": item.published_at,
-                "published_label": item.published_label,
-                "evaluated_at": item.temporal_evaluated_at,
-                "source_strategy": item.source_strategy,
-                "style_key": normalize_style_key(item.style_key),
-                "topic_group": item.topic_group,
-                "relevance_score": item.relevance_score,
-                "content_type": item.content_type,
-                "body_text": item.body_text,
+                "bvid": request_ids[i],
+                **_expression_content_summary(original[i], batched=True, realtime=realtime),
             }
-            for item in batch
+            for i in indices
         ]
-        profile_summary = _recommendation_profile_summary(profile)
+        if len(platforms) > 1:
+            for fields, item in zip(content_items, batch, strict=True):
+                fields["source_platform"] = item.source_platform or "bilibili"
+        interests = None
+        if realtime:
+            tone_profile = self._expression_tone_profile(profile, batch[0])
+            # Only identical selections belong in the shared prefix.
+            selections = await self._select_copy_interests(batch, profile)
+            interests = selections[0]
+            if any(selection != interests for selection in selections[1:]):
+                interests = []
+                for fields, selection in zip(content_items, selections, strict=True):
+                    if selection:
+                        fields["related_interests"] = selection
+        else:
+            tone_profile = build_tone_profile(
+                profile=profile,
+                preference_summary={
+                    "exploration_openness": profile.preferences.exploration_openness,
+                },
+                recent_feedback=[],
+            )
+        profile_summary = _recommendation_profile_summary(profile, interests=interests)
         messages = build_batch_expression_prompt(
             profile_summary=profile_summary,
             profile_blocks=self._profile_blocks(profile_summary, cache_key="batch_expression"),
             content_items=content_items,
             tone_profile=tone_profile,
-            source_platform=batch[0].source_platform if batch else "bilibili",
+            source_platform=platform,
             reply_style=self._reply_style,
             output_language=self._output_language,
         )
@@ -4254,17 +4371,16 @@ class RecommendationEngine:
                 system_instruction=messages[0]["content"],
                 user_input=messages[1]["content"],
                 max_tokens=8192,
-                # v0.3.51+: expression generation is short copy
-                # writing per item — reasoning chain just bloats
-                # output (write_expression cost ~3x with high reasoning
-                # vs low, no quality difference).
+                # Follow each configured instance's reasoning policy.
                 reasoning_effort=None,
-                caller="recommendation.write_expression",
+                caller="recommendation.expression"
+                if realtime
+                else "recommendation.write_expression",
                 **without_core_memory_kwargs(complete_structured),
             )
         except Exception as exc:
             kind = classify_llm_failure_kind(exc)
-            if kind in {"rate_limited", "timeout", "connection", "server_error"}:
+            if kind is not None and kind in _EXPRESSION_TRANSIENT_FAILURES:
                 raise ExpressionCopyTransientError(
                     kind=kind,
                     retry_after=self._retry_after_seconds(exc),
@@ -4275,45 +4391,27 @@ class RecommendationEngine:
             str(response.content),
             wrapper_keys=("results", "items", "expressions", "data"),
             allow_singleton=True,
-            item_predicate=lambda item: "expression" in item or "topic_label" in item,
+            item_predicate=_has_copy_fields,
+            preserve_invalid_slots=True,
         )
         if payload is None:
-            raise ExpressionBatchMalformed(tuple(batch))
+            return {}
 
-        payload_by_id = _batch_results_by_content_key(payload, batch)
-        if payload_by_id is None and len(batch) > 1:
-            # The prompt requires every entry to echo back its bvid /
-            # content_id (rule 2) and preserve input order (rule 1). When a
-            # *multi-item* response carries no identifiers we cannot verify
-            # alignment: a reordered or repeated array silently attaches each
-            # video the wrong (or an identical) reason. Weak local models
-            # (e.g. qwen:7b under a truncated context window) hit this
-            # constantly, surfacing to users as "every recommendation reason
-            # is the same and doesn't match the video". Regenerate per item
-            # instead — each single call carries exactly one content item and
-            # cannot be misaligned. (A 1-item batch has no ordering ambiguity,
-            # so positional matching below stays safe for it.)
-            raise ExpressionBatchMalformed(tuple(batch))
+        keyed_results = resolve_content_results(payload, original, request_ids=request_ids)
+        if keyed_results is None and (len(batch) != 1 or len(payload) != 1):
+            # Without IDs only one input and one response are unambiguous.
+            # Preserve the existing bounded split and pending-copy policy.
+            return {}
 
         # Gather candidates first (keyed match, or positional for a lone item
         # where order is unambiguous) so we can reject a degenerate batch that
-        # repeats the same expression across distinct videos (violates rule 6;
+        # repeats the same expression across distinct videos (despite the prompt;
         # surfaces as identical 推荐语). Serving duplicate copy for different
         # videos is worse than serving none — the pool gate simply skips the
         # un-copied items until a healthier regeneration fills them.
-        gathered: list[tuple[DiscoveredContent, str, str]] = []
+        gathered: dict[int, tuple[str, str]] = {}
         for i, item in enumerate(batch):
-            if payload_by_id is None:
-                result = payload[i] if i < len(payload) else None
-            else:
-                result = next(
-                    (
-                        payload_by_id[key]
-                        for key in _content_result_keys(item)
-                        if key in payload_by_id
-                    ),
-                    None,
-                )
+            result = payload[i] if keyed_results is None else keyed_results.get(indices[i])
             if not isinstance(result, dict):
                 continue
             validated = _validated_expression_fields(result, content_key=item.bvid)
@@ -4321,15 +4419,15 @@ class RecommendationEngine:
                 # Leave this item missing so the caller retries it rather than
                 # persisting a repr'd payload as card copy.
                 continue
-            expression, topic_label = validated
-            gathered.append((item, expression, topic_label))
+            gathered[i] = validated
 
-        bvids_by_expression: dict[str, set[str]] = defaultdict(set)
-        for item, expression, _ in gathered:
-            bvids_by_expression[expression].add(item.bvid)
-        duplicated = {
-            expression for expression, bvids in bvids_by_expression.items() if len(bvids) > 1
-        }
+        # Rows already have unique input positions. Two non-Bilibili cards
+        # can share an empty bvid while carrying distinct content IDs.
+        counts = Counter(expression for expression, _ in gathered.values())
+        duplicated = {expression for expression, count in counts.items() if count > 1}
+        if reserved_expressions is not None:
+            duplicated.update(reserved_expressions.intersection(counts))
+            reserved_expressions.update(duplicated)
         if duplicated:
             logger.warning(
                 "Batch expression produced %d expression(s) shared across "
@@ -4337,25 +4435,43 @@ class RecommendationEngine:
                 len(duplicated),
             )
 
-        completed = 0
-        for item, expression, topic_label in gathered:
-            if expression in duplicated:
-                continue
-            self._database.update_pool_copy(
-                item.bvid,
-                expression=expression,
-                topic_label=topic_label,
-            )
-            item.pool_expression = expression
-            item.pool_topic_label = topic_label
-            completed += 1
-        completed_keys = {
-            item.bvid for item, expression, _ in gathered if expression not in duplicated
-        }
-        missing_items = tuple(item for item in batch if item.bvid not in completed_keys)
-        if missing_items:
-            raise ExpressionBatchMalformed(missing_items, completed)
-        return completed
+        distinct = {i: pair for i, pair in gathered.items() if pair[0] not in duplicated}
+        # Split retries can repeat the same bad copy even after its source
+        # dropped out of the prompt. Use the original evidence locally only.
+        included = set(indices)
+        evidence = content_items + [
+            _expression_content_summary(item, batched=True)
+            for i, item in enumerate(original)
+            if i not in included
+        ]
+        mismatched = mismatched_copy_indices(evidence, {i: pair[0] for i, pair in distinct.items()})
+        if mismatched:
+            logger.warning("Discarding %d batch expressions quoting another card", len(mismatched))
+            for i in mismatched:
+                del distinct[i]
+        if reserved_expressions is not None:
+            reserved_expressions.update(expression for expression, _ in distinct.values())
+        return distinct
+
+    @staticmethod
+    def _same_copy_inputs(original: DiscoveredContent, current: DiscoveredContent) -> bool:
+        return current.item_key == original.item_key and _expression_content_summary(
+            current, batched=True
+        ) == _expression_content_summary(original, batched=True)
+
+    def _still_pending_copy(
+        self, items: list[DiscoveredContent], *, limit: int
+    ) -> list[DiscoveredContent]:
+        """Recheck the original work after waiting for a provider, without claiming replacements."""
+        pending = {row.bvid: row for row in self._load_pool_candidates_needing_copy(limit=limit)}
+        # Keep the original objects. Retries bind their IDs by identity and
+        # validate the answer against the entire first request's evidence.
+        return [
+            item
+            for item in items
+            if (current := pending.get(item.bvid)) is not None
+            and self._same_copy_inputs(item, current)
+        ]
 
     async def _precompute_batch_with_split_retry(
         self,
@@ -4363,81 +4479,68 @@ class RecommendationEngine:
         profile: SoulProfile,
         max_split_depth: int = 3,
         max_extra_requests: int = 6,
+        *,
+        stop_requests: asyncio.Event | None = None,
+        pending_limit: int = 0,
     ) -> int:
-        """Try a batch, split failed large batches, then fall back to singles.
-
-        Split retries run inside the current expression worker. They do not
-        create nested tasks, so ``expression_batch_concurrency`` remains the
-        single concurrency control point.
-        """
-        budget = {"remaining": max(0, int(max_extra_requests))}
-
-        async def run_subsets(
-            subsets: tuple[list[DiscoveredContent], ...],
-            depth: int,
-            completed: int,
-        ) -> int:
-            total = completed
-            for subset in subsets:
-                if not subset or budget["remaining"] <= 0:
-                    break
-                budget["remaining"] -= 1
-                try:
-                    total += await run(subset, depth + 1)
-                except ExpressionCopyTransientError as downstream:
-                    raise ExpressionCopyTransientError(
-                        kind=downstream.kind,
-                        completed=total + downstream.completed,
-                        retry_after=downstream.retry_after,
-                    ) from downstream
-                except asyncio.CancelledError:
-                    raise
-                except Exception as downstream:
-                    if classify_llm_failure_kind(downstream) in {
-                        "auth_failed",
-                        "no_provider",
-                    }:
-                        prior = max(0, int(getattr(downstream, "completed", 0) or 0))
-                        downstream.completed = total + prior  # type: ignore[attr-defined]
-                    raise
-            return total
-
-        async def run(items: list[DiscoveredContent], depth: int) -> int:
+        """Retry missing subsets within the same worker and request budget."""
+        attempts = BatchRetryQueue(
+            batch, max_depth=max_split_depth, max_extra_requests=max_extra_requests
+        )
+        # A split never resends completed rows. Keep their copy and known
+        # duplicates unavailable to sibling requests, even singleton retries.
+        original = tuple(batch)
+        reserved_expressions: set[str] = set()
+        completed = 0
+        exhausted: Exception | None = None
+        for items, depth in attempts:
+            if depth and stop_requests is not None and stop_requests.is_set():
+                break
+            if depth and pending_limit:
+                items = self._still_pending_copy(items, limit=pending_limit)
+                if not items:
+                    continue
             try:
-                return await self._precompute_batch(items, profile, fallback_to_single=False)
+                completed += await self._precompute_batch(
+                    items,
+                    profile,
+                    fallback_to_single=False,
+                    pending_only=pending_limit > 0,
+                    original_batch=original if depth else (),
+                    reserved_expressions=reserved_expressions,
+                )
             except ExpressionBatchMalformed as exc:
-                completed = exc.completed
-                missing = list(exc.missing_items)
-                if len(missing) <= 1 or depth >= max_split_depth or budget["remaining"] <= 0:
-                    return completed
-                subsets: tuple[list[DiscoveredContent], ...]
-                if completed > 0:
-                    subsets = (missing,)
-                else:
-                    midpoint = max(1, len(missing) // 2)
-                    subsets = (missing[:midpoint], missing[midpoint:])
-                return await run_subsets(subsets, depth, completed)
+                completed += exc.completed
+                # A lone malformed copy stays pending for the next normal
+                # drain. Do not issue a full-profile call for just that row.
+                if len(exc.missing_items) > 1:
+                    attempts.retry_missing(
+                        list(exc.missing_items), request_size=len(items), depth=depth
+                    )
+            except ExpressionCopyTransientError as exc:
+                raise ExpressionCopyTransientError(
+                    kind=exc.kind, completed=completed + exc.completed, retry_after=exc.retry_after
+                ) from exc
             except Exception as exc:
-                # A JSON copy batch can also die because a reasoning-first
-                # model burned the whole output budget on invisible thinking
-                # (no final content, finish_reason=length). That failure is
-                # size-dependent, so halve the batch and retry instead of
-                # failing the whole run; rate limits / auth keep propagating.
-                if (
-                    not is_reasoning_budget_exhausted(exc)
-                    or len(items) <= 1
-                    or depth >= max_split_depth
-                    or budget["remaining"] <= 0
-                ):
+                if classify_llm_failure_kind(exc) in _EXPRESSION_UNAVAILABLE:
+                    prior = max(0, int(getattr(exc, "completed", 0) or 0))
+                    exc.completed = completed + prior  # type: ignore[attr-defined]
                     raise
+                if not is_reasoning_budget_exhausted(exc):
+                    raise
+                if not attempts.retry_missing(items, request_size=len(items), depth=depth):
+                    # This subset cannot shrink any further. Previously
+                    # reserved siblings can still write independent rows.
+                    exhausted = exc
+                    continue
                 logger.warning(
                     "expression batch of %d exhausted the reasoning budget; splitting",
                     len(items),
                 )
-                midpoint = max(1, len(items) // 2)
-                return await run_subsets((items[:midpoint], items[midpoint:]), depth, 0)
-
-        return await run(batch, 0)
+        if exhausted is not None:
+            exhausted.completed = completed  # type: ignore[attr-defined]
+            raise exhausted
+        return completed
 
     async def _precompute_single_fallback(
         self,
@@ -4575,6 +4678,37 @@ class RecommendationEngine:
         # TODO: Use LLM to create a personal topic narrative
         return PersonalTopic()
 
+    async def _write_realtime_copy(
+        self, recommendations: list[Recommendation], profile: SoulProfile
+    ) -> None:
+        """Share one profile per normal copy batch, retaining the final serve-time TTL check."""
+        blocked = False
+        for start in range(0, len(recommendations), _DEFAULT_EXPRESSION_BATCH_SIZE):
+            group = recommendations[start : start + _DEFAULT_EXPRESSION_BATCH_SIZE]
+            if len(group) == 1 and not blocked:
+                rec = group[0]
+                rec.expression, rec.topic_label = await self.generate_expression(
+                    rec.content, profile
+                )
+                continue
+            generated: dict[int, tuple[str, str]] = {}
+            if not blocked:
+                try:
+                    generated = await self._generate_batch_expressions(
+                        [rec.content for rec in group], profile, realtime=True
+                    )
+                except Exception as exc:
+                    blocked = isinstance(
+                        exc, ExpressionCopyTransientError
+                    ) or blocks_structured_repair(exc)
+                    logger.exception("Realtime batch copy failed, using existing card copy")
+            # The normal pool gate requires complete, user-facing copy. One
+            # malformed item must not amplify into N more foreground requests.
+            for i, rec in enumerate(group):
+                rec.expression, rec.topic_label = generated.get(
+                    i
+                ) or self._existing_or_neutral_copy(rec.content)
+
     async def generate_expression(
         self,
         content: DiscoveredContent,
@@ -4596,7 +4730,7 @@ class RecommendationEngine:
         generated = await self._try_generate_expression(content, profile)
         if generated is not None:
             return generated
-        return self._fallback_expression(content), self._fallback_topic_label(profile)
+        return self._existing_or_neutral_copy(content)
 
     async def _try_generate_expression(
         self,
@@ -4617,24 +4751,7 @@ class RecommendationEngine:
         messages = build_recommendation_expression_prompt(
             profile_summary=profile_summary,
             profile_blocks=self._profile_blocks(profile_summary, cache_key="expression"),
-            content_summary={
-                "title": content.title,
-                "up_name": content.up_name,
-                "description": content.description,
-                # Temporal grounding for copy writing. ``evaluated_at`` is the
-                # exact clock from when this row was evaluated (never the copy
-                # generation time), so a freshly generated reason cannot call
-                # old content "latest" from model-knowledge guesses.
-                "published_at": content.published_at,
-                "published_label": content.published_label,
-                "evaluated_at": content.temporal_evaluated_at,
-                "source_strategy": content.source_strategy,
-                "style_key": normalize_style_key(content.style_key),
-                "topic_group": content.topic_group,
-                "relevance_score": content.relevance_score,
-                "content_type": content.content_type,
-                "body_text": content.body_text,
-            },
+            content_summary=_expression_content_summary(content, batched=False),
             tone_profile=tone_profile,
             source_platform=content.source_platform or "bilibili",
             reply_style=self._reply_style,
@@ -4651,7 +4768,7 @@ class RecommendationEngine:
             payload = extract_llm_json_object(
                 str(response.content),
                 wrapper_keys=("result", "item", "expression", "data", "output"),
-                item_predicate=lambda item: "expression" in item or "topic_label" in item,
+                item_predicate=_has_copy_fields,
             )
             if payload is None:
                 raise ValueError("Expression response must be a JSON object.")
@@ -4730,54 +4847,34 @@ class RecommendationEngine:
         except ValueError:
             return 0.0
 
+    @classmethod
+    def _existing_or_neutral_copy(cls, content: DiscoveredContent) -> tuple[str, str]:
+        """Use an intact pair or stick to source metadata, never evaluator diagnostics."""
+        expression = _copy_text(content.pool_expression)
+        label = _copy_text(content.pool_topic_label)
+        if expression and label:
+            return expression, label
+        return cls._fallback_expression(content), cls._fallback_topic_label(content)
+
     @staticmethod
     def _fallback_expression(content: DiscoveredContent) -> str:
-        title = content.title or "这条内容"
-        style_key = normalize_style_key(content.style_key)
-        if style_key == "deep_focus":
-            return f"《{title}》偏需要认真看进去，但会把结构和原理讲清楚。"
-        if style_key == "quick_scan":
-            return f"《{title}》适合快速抓重点，先把发生了什么和关键变化过一遍。"
-        if style_key == "hands_on":
-            return f"《{title}》偏能照着用的实操内容，不只是概念。"
-        if style_key == "decision_support":
-            return f"《{title}》适合用来做判断，能帮你快速比较重点和取舍。"
-        if style_key == "story_immersion":
-            return f"《{title}》更像进入一个故事，信息会跟着人物和事件一起展开。"
-        if style_key == "opinion_sparring":
-            return f"《{title}》偏观点碰撞，适合拿来校准一下自己的判断。"
-        if style_key == "social_chat":
-            return f"《{title}》胜在像有人把话讲开，适合随手点开听一会儿。"
-        if style_key == "daily_wander":
-            return f"《{title}》是低目标的生活流，看起来不费劲，氛围也顺。"
-        if style_key == "mood_release":
-            return f"《{title}》偏轻松释放，拿来换个脑子刚好。"
-        if style_key == "aesthetic_browse":
-            return f"《{title}》更偏审美浏览，适合先让画面和气质带你进去。"
-        if style_key == "ambient_companion":
-            return f"《{title}》适合当背景陪伴，不一定要一直盯着看。"
-        if style_key == "live_pulse":
-            return f"《{title}》偏现场和即时感，节奏会更直接。"
-        if style_key == "curiosity_spark":
-            return f"《{title}》胜在切口新鲜，适合点开看看这个陌生角度。"
-        return f"《{title}》这条切口挺顺的，先丢给你看看，说不定正好能对上你当下的兴趣。"
+        title = content.title.strip()
+        author = (content.up_name or content.author_name).strip()
+        if not title:
+            return f"想和你聊聊{author}的这条内容。" if author else "这条内容，你怎么看？"
+        attribution = f"{author}的" if author else ""
+        return f"{attribution}《{title}》，你怎么看？"
 
     @staticmethod
-    def _fallback_topic_label(profile: SoulProfile) -> str:
-        if profile.core_traits:
-            return f"你最近那股偏{profile.core_traits[0]}的状态"
-        return "想先丢给你的一条"
+    def _fallback_topic_label(content: DiscoveredContent) -> str:
+        return content.topic_group.strip() or content.title.strip() or "聊聊这条"
 
     @staticmethod
-    def _mmr_embedding_text(content: DiscoveredContent) -> str:
-        """Canonical text shape for the MMR embedding cache key.
-
-        Kept as a single source of truth so warm-time and serve-time
-        agree on the cache key — otherwise the warm side fills L2 with
-        one shape while serve() looks up a different one and never hits.
-        """
-        body = (content.description or "").strip() or (content.body_text or "").strip()
-        return (f"{content.title or ''} {body[:160]}").strip()[:200]
+    def _mmr_embedding_text(
+        content: DiscoveredContent, service: SupportsEmbeddingService | None = None
+    ) -> str:
+        """Use the same text as discovery and live interest selection."""
+        return content.embedding_text(lookup_cached=getattr(service, "lookup_cached", None))
 
     async def _fetch_candidate_embeddings(
         self,
@@ -4803,7 +4900,7 @@ class RecommendationEngine:
             return {}
         result: dict[str, list[float]] = {}
         for c in candidates:
-            text = self._mmr_embedding_text(c)
+            text = self._mmr_embedding_text(c, self._embedding_service)
             if not text:
                 continue
             vec = lookup(text)
@@ -4829,7 +4926,7 @@ class RecommendationEngine:
             return 0
 
         async def _warm(c: DiscoveredContent) -> bool:
-            text = self._mmr_embedding_text(c)
+            text = self._mmr_embedding_text(c, embedding_service)
             if not text:
                 return False
             try:
@@ -4888,6 +4985,7 @@ class RecommendationEngine:
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
         batch_platform_cap: int = 0,
+        recent_feedback: list[dict[str, object]] | None = None,
     ) -> tuple[list[DiscoveredContent], float, float]:
         """Return ranking plus worker CPU/wall and loop-resume delay timings."""
 
@@ -4904,6 +5002,7 @@ class RecommendationEngine:
                 relevance_bonus=relevance_bonus,
                 batch_platform_cap=batch_platform_cap,
                 bonus_scale=bonus_scale,
+                recent_feedback=recent_feedback,
             )
             worker_finished = time.perf_counter()
             return selected, (worker_finished - worker_started) * 1000.0, worker_finished
@@ -4934,27 +5033,42 @@ class RecommendationEngine:
         relevance_bonus: dict[str, float] | None = None,
         bonus_scale: float | None = None,
         batch_platform_cap: int = 0,
+        recent_feedback: list[dict[str, object]] | None = None,
     ) -> list[DiscoveredContent]:
         bonus = relevance_bonus or {}
         effective_bonus_scale = (
             float(bonus_scale) if bonus_scale is not None else (0.30 if score_override else 1.0)
         )
-        if score_override:
-            ranked = sorted(
-                candidates,
-                key=lambda item: (
-                    -(
-                        score_override.get(item.scoring_key, 0.0)
-                        + effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
-                    )
-                ),
+
+        def combined_score(item: DiscoveredContent) -> float:
+            base = (
+                score_override.get(item.scoring_key, 0.0)
+                if score_override
+                else item.relevance_score
             )
+            return base + effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
+
+        if score_override:
+            ranked = sorted(candidates, key=combined_score, reverse=True)
         else:
             ranked = sorted(candidates, key=lambda item: cls._ranking_key(item, bonus))
         if limit <= 1 or len(ranked) <= 1:
             return ranked[:limit]
 
+        prepared: dict[str, PreparedEmbedding] = {}
+        if embeddings:
+            from openbiliclaw.llm.embedding import PreparedEmbedding
+
+            # A zero or non-finite vector cannot establish orthogonality.
+            # Check once before both MMR and optional platform exchanges.
+            prepared = {
+                key: PreparedEmbedding(vec)
+                for key, vec in embeddings.items()
+                if 0.0 < math.hypot(*vec) < math.inf
+            }
+
         pair_cache: dict[tuple[str, str], float] = {}
+        guard = cls._normalize_amplification_guard(amplification_guard)
 
         def spread(batch: list[DiscoveredContent]) -> list[DiscoveredContent]:
             if not batch_platform_cap or len(batch) < 2:
@@ -4970,32 +5084,14 @@ class RecommendationEngine:
                 spread_platforms,
             )
 
-            guarded = cls._normalize_amplification_guard(amplification_guard)
-
             def describe(item: DiscoveredContent) -> SpreadCandidate:
-                topic = cls._broad_topic_token(item)
-                style = cls._style_token(item)
-                buckets = {("style", style, cls._style_cap(limit))}
-                if topic:
-                    buckets.add(("broad", topic, cls._broad_topic_cap(limit)))
-                for token in cls._diversity_tokens(item):
-                    buckets.add(("topic", token, cls._topic_cap(limit)))
-                if guarded:
-                    for key in cls._candidate_amplification_keys(item) & guarded:
-                        buckets.add(("guard", key, cls._amplification_cap(limit)))
-                score = (
-                    score_override.get(item.scoring_key, 0.0)
-                    if score_override
-                    else item.relevance_score
-                )
-                score += effective_bonus_scale * bonus.get(item.scoring_key, 0.0)
                 return SpreadCandidate(
                     item=item,
                     platform=normalize_source_platform(item.source_platform),
-                    topic=topic,
-                    score=score,
+                    topic=cls._broad_topic_token(item),
+                    score=combined_score(item),
                     accessible=cls._accessible_style_priority(item) > 0,
-                    buckets=frozenset(buckets),
+                    buckets=cls._exchange_buckets(item, limit, guard),
                 )
 
             return spread_platforms(
@@ -5004,9 +5100,35 @@ class RecommendationEngine:
                 cap=(limit * batch_platform_cap + 9) // 10,
                 relevance_weight=effective_bonus_scale if score_override else 1.0,
                 describe=describe,
-                embeddings=embeddings,
+                embeddings=prepared,
                 similarities=pair_cache,
             )
+
+        def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
+            items = cls._ensure_accessible_entry(
+                ranked=ranked,
+                selected=items[:limit],
+                limit=limit,
+                score_override=score_override,
+                guard=guard,
+            )
+            items = cls._interleave_by_topic(items)
+            if recent_feedback:
+                from openbiliclaw.recommendation.curator import prioritize_ranked_alternatives
+
+                items = prioritize_ranked_alternatives(items, ranked, recent_feedback)
+            if score_override and len(items) >= 3:
+                from openbiliclaw.recommendation.curator import space_tied_styles
+
+                items = space_tied_styles(
+                    items,
+                    score=combined_score,
+                    broad_topic=cls._broad_topic_token,
+                    feedback=recent_feedback or [],
+                    embeddings=prepared,
+                    similarities=pair_cache,
+                )
+            return spread(items)
 
         # MMR path (v0.3.44+): when embeddings are available, replace the
         # simple relevance-ordered greedy selection with Maximum Marginal
@@ -5016,36 +5138,26 @@ class RecommendationEngine:
         # that the topic_group / style_key string caps miss (e.g. three
         # rows tagged "人工智能" / "AI 趋势" / "AI 应用" that are
         # semantically the same content tier).
-        if embeddings:
+        if prepared:
             batch = cls._select_with_mmr(
                 ranked,
                 limit=limit,
                 score_override=score_override,
-                embeddings=embeddings,
-                amplification_guard=amplification_guard,
+                embeddings=prepared,
+                guard=guard,
                 alpha=mmr_alpha,
                 beta=mmr_beta,
                 relevance_bonus=relevance_bonus,
                 bonus_scale=effective_bonus_scale,
                 pair_similarity=pair_cache,
             )
-            return spread(batch)
-
-        def _finalize(items: list[DiscoveredContent]) -> list[DiscoveredContent]:
-            items = cls._ensure_accessible_entry(
-                ranked=ranked,
-                selected=items[:limit],
-                limit=limit,
-                score_override=score_override,
-            )
-            return spread(cls._interleave_by_topic(items[:limit]))
+            return _finalize(batch)
 
         per_topic_cap = cls._topic_cap(limit)
         soft_topic_cap = cls._soft_topic_cap(limit)
         per_style_cap = cls._style_cap(limit)
         broad_cap = cls._broad_topic_cap(limit)
         amplification_cap = cls._amplification_cap(limit)
-        guard = cls._normalize_amplification_guard(amplification_guard)
         selected: list[DiscoveredContent] = []
         deferred: list[DiscoveredContent] = []
         topic_counts: dict[str, int] = {}
@@ -5168,8 +5280,6 @@ class RecommendationEngine:
 
     @staticmethod
     def _amplification_cap(limit: int) -> int:
-        import math
-
         return max(1, math.floor(limit * 0.25))
 
     @staticmethod
@@ -5199,8 +5309,8 @@ class RecommendationEngine:
         *,
         limit: int,
         score_override: dict[str, float] | None,
-        embeddings: dict[str, list[float]],
-        amplification_guard: set[str] | frozenset[str] | None,
+        embeddings: dict[str, PreparedEmbedding],
+        guard: frozenset[str],
         alpha: float,
         beta: float,
         relevance_bonus: dict[str, float] | None = None,
@@ -5209,8 +5319,8 @@ class RecommendationEngine:
     ) -> list[DiscoveredContent]:
         """Greedy Maximum Marginal Relevance pick with existing string caps.
 
-        At each step, choose the candidate maximising
-        ``alpha * relevance - beta * max_cosine_to_picked``.
+        At each step choose the candidate maximizing relevance less a
+        cosine redundancy cost expressed in the same units.
 
         ``alpha = beta = 0.5`` (default) gives a balanced relevance /
         diversity trade-off. Bumping ``beta`` up (or ``alpha`` down)
@@ -5220,14 +5330,11 @@ class RecommendationEngine:
         pick — items violating them go to ``deferred`` and are only
         reconsidered if MMR ran out of compliant candidates.
         """
-        from openbiliclaw.llm.embedding import cosine_similarity
-
         per_topic_cap = cls._topic_cap(limit)
         soft_topic_cap = cls._soft_topic_cap(limit)
         per_style_cap = cls._style_cap(limit)
         broad_cap = cls._broad_topic_cap(limit)
         amplification_cap = cls._amplification_cap(limit)
-        guard = cls._normalize_amplification_guard(amplification_guard)
         topic_counts: dict[str, int] = {}
         broad_topic_counts: dict[str, int] = {}
         style_counts: dict[str, int] = {}
@@ -5281,53 +5388,55 @@ class RecommendationEngine:
         # Caps, relevance weights, tie order and fallback passes stay intact.
         if pair_similarity is None:
             pair_similarity = {}
-
-        def _max_cos_to_picked(
-            cand: DiscoveredContent,
-            picked: list[DiscoveredContent],
-        ) -> float:
-            cand_vec = embeddings.get(cand.scoring_key)
-            if not cand_vec or not picked:
-                return 0.0
-            best = 0.0
-            for p in picked:
-                p_vec = embeddings.get(p.scoring_key)
-                if not p_vec:
-                    continue
-                pair = (cand.scoring_key, p.scoring_key)
-                sim = pair_similarity.get(pair)
-                if sim is None:
-                    sim = cosine_similarity(cand_vec, p_vec)
-                    pair_similarity[pair] = sim
-                if sim > best:
-                    best = sim
-            return best
+        redundancy_weight = beta * _MMR_REDUNDANCY_WEIGHT * effective_bonus_scale
 
         selected: list[DiscoveredContent] = []
         deferred: list[DiscoveredContent] = []
-        remaining = list(ranked)
+        remaining = list(range(len(ranked)))
+        relevance = [_relevance(item) for item in ranked]
+        keys = [item.scoring_key for item in ranked]
+        penalties: list[float | None] = [None] * len(ranked)
 
-        # First pick: highest-relevance compliant item (MMR's "anchor"
-        # — no penalty since picked is empty).
-        # Subsequent picks: argmax(alpha*relevance - beta*max_cos_to_picked).
+        # Keep stable indices into ranked. Deferring a card changes the
+        # imputation population but never makes that card an MMR anchor.
         while len(selected) < limit and remaining:
-            best_idx = -1
+            best_position = -1
             best_score = -1e9
-            for idx, cand in enumerate(remaining):
-                rel = _relevance(cand)
-                penalty = _max_cos_to_picked(cand, selected)
-                mmr = alpha * rel - beta * penalty
+            known = [p for idx in remaining if (p := penalties[idx]) is not None]
+            neutral = median(known) if known and len(known) != len(remaining) else 0.0
+            for position, idx in enumerate(remaining):
+                penalty = penalties[idx]
+                if penalty is None:
+                    penalty = neutral
+                mmr = alpha * relevance[idx] - redundancy_weight * penalty
                 if mmr > best_score:
                     best_score = mmr
-                    best_idx = idx
-            if best_idx < 0:
+                    best_position = position
+            if best_position < 0:
                 break
-            cand = remaining.pop(best_idx)
+            winner = remaining.pop(best_position)
+            cand = ranked[winner]
             if _violates_caps(cand, topic_cap=per_topic_cap):
                 deferred.append(cand)
                 continue
             selected.append(cand)
             _track(cand)
+
+            # Only the newly selected card can increase a remaining maximum.
+            # None means missing evidence. A measured zero stays in the median.
+            anchor = embeddings.get(keys[winner])
+            if anchor is None or len(selected) == limit:
+                continue
+            for idx in remaining:
+                other = embeddings.get(keys[idx])
+                if other is None or len(other.coordinates) != len(anchor.coordinates):
+                    continue
+                pair = (keys[idx], keys[winner])
+                sim = pair_similarity.get(pair)
+                if sim is None:
+                    sim = other.similarity(anchor)
+                    pair_similarity[pair] = sim
+                penalties[idx] = max(penalties[idx] or 0.0, sim)
 
         # Re-fill from deferred if we ran out of compliant items —
         # progressively relax the topic cap, then drop style cap last,
@@ -5375,14 +5484,23 @@ class RecommendationEngine:
                 top_share * 100,
             )
 
-        # Reuse legacy finalization (accessible_entry + interleave).
-        finalized = cls._ensure_accessible_entry(
-            ranked=ranked,
-            selected=selected[:limit],
-            limit=limit,
-            score_override=score_override,
-        )
-        return cls._interleave_by_topic(finalized[:limit])
+        return selected
+
+    @classmethod
+    def _exchange_buckets(
+        cls, item: DiscoveredContent, limit: int, guard: frozenset[str]
+    ) -> frozenset[tuple[str, str, int]]:
+        """Apply the same quotas to accessible-entry and platform exchanges."""
+        buckets = {("style", cls._style_token(item), cls._style_cap(limit))}
+        topic = cls._broad_topic_token(item)
+        if topic:
+            buckets.add(("broad", topic, cls._broad_topic_cap(limit)))
+        for token in cls._diversity_tokens(item):
+            buckets.add(("topic", token, cls._topic_cap(limit)))
+        if guard:
+            for key in cls._candidate_amplification_keys(item) & guard:
+                buckets.add(("guard", key, cls._amplification_cap(limit)))
+        return frozenset(buckets)
 
     @classmethod
     def _ensure_accessible_entry(
@@ -5392,6 +5510,7 @@ class RecommendationEngine:
         selected: list[DiscoveredContent],
         limit: int,
         score_override: dict[str, float] | None,
+        guard: frozenset[str],
     ) -> list[DiscoveredContent]:
         """Inject one easier-entry item when a full batch is uniformly hard.
 
@@ -5403,18 +5522,17 @@ class RecommendationEngine:
         if any(cls._accessible_style_priority(item) > 0 for item in selected):
             return selected
 
-        selected_ids = {item.bvid for item in selected}
-        selected_topic_counts: Counter[str] = Counter()
-        for item in selected:
-            selected_topic_counts.update(cls._diversity_tokens(item))
-
+        selected_ids = {item.scoring_key for item in selected}
+        # Keep the original allowance on the actual swap. Account for rounding
+        # at decimal boundaries such as 0.8 - 0.7.
+        max_loss = 0.10 + 1e-12
         weakest_score = min(cls._effective_score(item, score_override) for item in selected)
-        min_candidate_score = max(0.0, weakest_score - 0.10)
+        min_candidate_score = max(0.0, weakest_score - max_loss)
 
         candidates = [
             item
             for item in ranked
-            if item.bvid not in selected_ids
+            if item.scoring_key not in selected_ids
             and cls._accessible_style_priority(item) > 0
             and cls._effective_score(item, score_override) >= min_candidate_score
         ]
@@ -5426,25 +5544,24 @@ class RecommendationEngine:
             ),
         )
 
-        topic_cap = cls._topic_cap(limit)
+        if not candidates:
+            return selected
+        occupied = [cls._exchange_buckets(item, limit, guard) for item in selected]
+        counts = Counter(bucket for buckets in occupied for bucket in buckets)
         for candidate in candidates:
-            candidate_tokens = cls._diversity_tokens(candidate)
-            replacement_idx: int | None = None
-            for idx in range(len(selected) - 1, -1, -1):
+            incoming = cls._exchange_buckets(candidate, limit, guard)
+            score = cls._effective_score(candidate, score_override)
+            # Preserve the leading pick. Only newly occupied buckets can grow.
+            for idx in range(len(selected) - 1, 0, -1):
                 current = selected[idx]
-                if cls._accessible_style_priority(current) > 0:
+                if candidate.relevance_score < current.relevance_score - max_loss:
                     continue
-                remaining_topics = Counter(selected_topic_counts)
-                remaining_topics.subtract(cls._diversity_tokens(current))
-                if candidate_tokens and any(
-                    remaining_topics.get(token, 0) >= topic_cap for token in candidate_tokens
-                ):
+                if score < cls._effective_score(current, score_override) - max_loss:
                     continue
-                replacement_idx = idx
-                break
-            if replacement_idx is not None:
+                if any(counts[bucket] >= bucket[2] for bucket in incoming - occupied[idx]):
+                    continue
                 swapped = list(selected)
-                swapped[replacement_idx] = candidate
+                swapped[idx] = candidate
                 return swapped
         return selected
 
@@ -5555,24 +5672,36 @@ class RecommendationEngine:
         cls,
         items: list[DiscoveredContent],
     ) -> list[DiscoveredContent]:
-        """Reorder items so same-topic content is maximally spread apart.
-
-        Uses round-robin from groups sorted by size (largest first).
-        """
+        """Keep the leading pick, then space repeats in selection order."""
         if len(items) <= 2:
             return items
-        groups: dict[str, list[DiscoveredContent]] = {}
-        for item in items:
-            key = cls._broad_topic_token(item) or item.bvid
-            groups.setdefault(key, []).append(item)
-        buckets = sorted(groups.values(), key=len, reverse=True)
-        result: list[DiscoveredContent] = []
-        while buckets:
-            for bucket in buckets:
-                if bucket:
-                    result.append(bucket.pop(0))
-            buckets = [b for b in buckets if b]
-        return result
+        # Unclassified cards have no evidence of sharing a topic.
+        topics = [cls._broad_topic_token(item) or i for i, item in enumerate(items)]
+        if len(set(topics)) in (1, len(items)):
+            return items
+
+        order = [0]
+        pending = list(range(1, len(items)))
+        remaining = Counter(topics[1:])
+        shown = Counter(topics[:1])
+
+        def priority(index: int) -> tuple[bool, bool, int]:
+            topic = topics[index]
+            # If one topic occupies over half the remaining slots, delaying
+            # it costs a separator. Otherwise give less-seen topics a turn.
+            return (
+                topic == topics[order[-1]],
+                2 * remaining[topic] <= len(pending),
+                shown[topic],
+            )
+
+        while pending:
+            pick = min(pending, key=priority)  # stable for equally eligible cards
+            pending.remove(pick)
+            order.append(pick)
+            remaining[topics[pick]] -= 1
+            shown[topics[pick]] += 1
+        return [items[i] for i in order]
 
     @staticmethod
     def _normalize_topic_token(value: str) -> str:
@@ -5769,6 +5898,7 @@ class RecommendationEngine:
             list[dict[str, object]],
         ]
         | None = None,
+        profile: SoulProfile | None = None,
     ) -> tuple[dict[str, float] | None, frozenset[str]]:
         """Build curator context and scores outside the asyncio event loop."""
         if self._curator is None:
@@ -5778,6 +5908,11 @@ class RecommendationEngine:
             context = build_from_rows(*curator_snapshot)
         else:
             context = self._curator.build_context()
+        if profile is not None and len(candidates) > 3:
+            from openbiliclaw.recommendation.curator import ScoringContext
+
+            if isinstance(context, ScoringContext) and context.recent_topic_groups:
+                context = context.with_profile(profile)
         scores = self._curator.score_candidates(candidates, context)
         record_temporal_shadow = getattr(
             self._curator,
@@ -5858,12 +5993,21 @@ class RecommendationEngine:
         self,
         *,
         limit: int,
-        eligible_available_first: bool = False,
     ) -> list[DiscoveredContent]:
+        if limit <= 0:
+            return []
+        snapshot = self._load_copy_snapshot()
+        if snapshot is not None:
+            limit = min(limit, self._pending_expression_copy_demand(snapshot.readiness))
+            return self._rows_to_discovered(list(snapshot.candidate_rows[:limit]))
+
+        prioritize_available = self.copy_ready_target_count > 0
+        if prioritize_available:
+            limit = min(limit, self._pending_expression_copy_demand(self._pool_readiness_counts()))
         rows = self._database.get_pool_candidates_needing_copy(
             limit=limit,
             xhs_self_nickname=self._xhs_self_nickname(),
-            eligible_available_first=eligible_available_first,
+            eligible_available_first=prioritize_available,
         )
         return self._rows_to_discovered(rows)
 
@@ -5904,110 +6048,48 @@ class RecommendationEngine:
         viewed_bvids = get_seen()
         if not viewed_bvids:
             return candidates
-        return [item for item in candidates if item.bvid not in viewed_bvids]
-
-    @classmethod
-    def _exclude_disliked_topic_candidates(
-        cls,
-        candidates: list[DiscoveredContent],
-        profile: SoulProfile,
-    ) -> list[DiscoveredContent]:
-        terms = cls._normalized_disliked_topics(profile)
-        if not terms:
-            return candidates
-        return [item for item in candidates if not cls._matches_disliked_topic(item, terms)]
-
-    @classmethod
-    def _exclude_disliked_topic_candidates_for_serve(
-        cls,
-        candidates: list[DiscoveredContent],
-        profile: SoulProfile,
-    ) -> list[DiscoveredContent]:
-        """Keep exact topic bans when fuzzy dislike matching starves a serve window.
-
-        Preference analysis stores natural-language avoid phrases. Matching those
-        phrases against titles, descriptions, authors, tags, and body text is a
-        useful purge-race guard, but a generic phrase such as ``视频`` or ``内容``
-        can otherwise remove every candidate indefinitely. Only a total fuzzy
-        wipeout activates this fail-safe; structured topic fields remain hard
-        exclusions, so confirmed category-level dislikes are never restored.
-        """
-        filtered = cls._exclude_disliked_topic_candidates(candidates, profile)
-        if not candidates or filtered:
-            return filtered
-
-        terms = cls._normalized_disliked_topics(profile)
-        exact_only = [
-            item for item in candidates if not cls._matches_disliked_topic_exact(item, terms)
+        return [
+            item
+            for item in candidates
+            if not seen_bvid_matches(item.bvid, item.source_platform, viewed_bvids)
         ]
-        if not exact_only:
-            return filtered
+
+    @staticmethod
+    def _exclude_disliked_topic_candidates(
+        candidates: list[DiscoveredContent],
+        profile: SoulProfile,
+    ) -> list[DiscoveredContent]:
+        topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
+        safe, _ = partition_disliked_items(candidates, topics, fields=recommendation_dislike_fields)
+        return safe
+
+    @staticmethod
+    def _exclude_disliked_topic_candidates_for_serve(
+        candidates: list[DiscoveredContent],
+        profile: SoulProfile,
+    ) -> list[DiscoveredContent]:
+        """Allow phrase-only matches if the entire serve window would be empty."""
+        topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
+        safe, fuzzy = partition_disliked_items(
+            candidates, topics, fields=recommendation_dislike_fields
+        )
+        if safe or not fuzzy:
+            return safe
 
         logger.warning(
             "serve dislike fail-safe restored %d/%d candidate(s) after fuzzy "
             "disliked_topics matched the entire window; exact topic bans remain active",
-            len(exact_only),
+            len(fuzzy),
             len(candidates),
         )
-        return exact_only
-
-    @classmethod
-    def _normalized_disliked_topics(cls, profile: SoulProfile) -> list[str]:
-        raw_topics = getattr(getattr(profile, "preferences", None), "disliked_topics", []) or []
-        result: list[str] = []
-        seen: set[str] = set()
-        for topic in raw_topics:
-            term = cls._normalize_dislike_match_text(topic)
-            if len(term) < 2 or term in seen:
-                continue
-            seen.add(term)
-            result.append(term)
-        return result
-
-    @classmethod
-    def _matches_disliked_topic(
-        cls,
-        item: DiscoveredContent,
-        disliked_terms: list[str],
-    ) -> bool:
-        if cls._matches_disliked_topic_exact(item, disliked_terms):
-            return True
-        search_fields = [
-            cls._normalize_dislike_match_text(item.title),
-            cls._normalize_dislike_match_text(item.pool_topic_label),
-            cls._normalize_dislike_match_text(item.description),
-            cls._normalize_dislike_match_text(item.up_name),
-            cls._normalize_dislike_match_text(item.body_text or ""),
-            *[cls._normalize_dislike_match_text(tag) for tag in item.tags],
-        ]
-        # Scope parity with recommendation.exclusion: only phrase terms may
-        # substring-match prose; a bare category label ("科普" / "崩坏") is a
-        # structured-topic exclusion, never a site-wide title filter.
-        for term in phrase_dislike_terms(disliked_terms):
-            if any(term in field for field in search_fields if field):
-                return True
-        return False
-
-    @classmethod
-    def _matches_disliked_topic_exact(
-        cls,
-        item: DiscoveredContent,
-        disliked_terms: list[str],
-    ) -> bool:
-        exact_fields = {
-            cls._normalize_dislike_match_text(item.topic_key),
-            cls._normalize_dislike_match_text(item.topic_group),
-            cls._normalize_dislike_match_text(item.pool_topic_label),
-        }
-        exact_fields.discard("")
-        return any(term in exact_fields for term in disliked_terms)
+        return fuzzy
 
     @staticmethod
-    def _normalize_dislike_match_text(value: object) -> str:
-        text = str(value or "").strip().lower()
-        if not text:
-            return ""
-        return re.sub(r"\s+", "", text)
+    def _matches_disliked_topic(
+        item: DiscoveredContent,
+        disliked_terms: list[str],
+    ) -> bool:
+        return recommendation_row_matches(recommendation_dislike_fields(item), disliked_terms)
 
     @staticmethod
     def _parse_tags(value: object) -> list[str]:

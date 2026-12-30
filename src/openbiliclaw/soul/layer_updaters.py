@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Any
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
     JSONValue,
+    model_text,
+    parse_complete_llm_json_object,
     parse_llm_json_tolerant,
 )
 from openbiliclaw.soul.dislike_writeback import purge_pool_for_new_dislikes
@@ -496,10 +498,10 @@ async def _update_role(
     for sig in signals:
         payload = sig.get("payload", {})
         if isinstance(payload, dict):
-            title = str(payload.get("title", ""))
-            event_type = str(payload.get("event_type", ""))
-            up_name = str(payload.get("up_name", ""))
-            content = str(payload.get("content", ""))
+            title = model_text(payload.get("title"))
+            event_type = model_text(payload.get("event_type"))
+            up_name = model_text(payload.get("up_name"))
+            content = model_text(payload.get("content"))
             if title:
                 up_suffix = f" (UP:{up_name})" if up_name else ""
                 evidence_parts.append(f"[{event_type}] {title}{up_suffix}")
@@ -527,22 +529,24 @@ async def _update_role(
         max_tokens=DEFAULT_STRUCTURED_MAX_TOKENS,
         caller="soul.role_update",
     )
-    result = parse_llm_json_tolerant(response.content)
-    if not isinstance(result, dict):
-        raise ValueError("role delta response must be a JSON object")
+    result = parse_complete_llm_json_object(response.content)
+    if result is None:
+        raise ValueError("role delta response must be a complete JSON object")
 
     changes: list[str] = []
-    if result.get("changed"):
-        new_stage = str(result.get("life_stage", "")).strip()
-        new_phase = str(result.get("current_phase", "")).strip()
-        reason = str(result.get("reason", ""))
+    if result.get("changed") is True:
+        new_stage = model_text(result.get("life_stage"))
+        new_phase = model_text(result.get("current_phase"))
+        reason = model_text(result.get("reason"))
 
-        if new_stage and new_stage != profile.role.life_stage:
-            changes.append(f"life_stage: {profile.role.life_stage!r} → {new_stage!r}")
-            profile.role.life_stage = new_stage
+        # The role contract permits one change. Prefer the less durable
+        # current phase if the model overreaches and proposes both.
         if new_phase and new_phase != profile.role.current_phase:
             changes.append(f"current_phase: {profile.role.current_phase!r} → {new_phase!r}")
             profile.role.current_phase = new_phase
+        elif new_stage and new_stage != profile.role.life_stage:
+            changes.append(f"life_stage: {profile.role.life_stage!r} → {new_stage!r}")
+            profile.role.life_stage = new_stage
         if changes:
             logger.info("Role updated: %s (reason: %s)", "; ".join(changes), reason[:60])
 

@@ -19,8 +19,15 @@ from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.memory.manager import AGENT_NOTE_LAYERS
 
-from .common import clamp_int, maybe_await, require_component, short, truncate_text
-from .registry import Tool
+from .common import (
+    clamp_int,
+    fit_text_payload,
+    maybe_await,
+    require_component,
+    short,
+    truncate_text,
+)
+from .registry import Tool, tool_result_limit
 
 if TYPE_CHECKING:
     from .context import AgentToolContext
@@ -170,27 +177,121 @@ def build_memory_tools(ctx: AgentToolContext) -> list[Tool]:
     ]
 
 
-async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
+def _memory_json(value: object, *, sort_keys: bool = True) -> str:
+    """Render the same JSON we count against the tool's character budget."""
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=sort_keys, separators=(",", ":"), default=str
+    )
+
+
+def _note_page(
+    notes: list[dict[str, str]],
+    *,
+    offset: int,
+    limit: int,
+    max_chars: int,
+    tool_budget: int,
+    exact: bool,
+) -> str:
+    """Fit whole notes including pagination fields. Never shorten an exact value."""
+
+    def render(rows: list[dict[str, Any]]) -> str:
+        end = offset + len(rows)
+        return _memory_json(
+            {
+                "notes": rows,
+                "total": len(notes),
+                "offset": offset,
+                "next_offset": end if end < len(notes) else None,
+            }
+        )
+
+    items = notes[offset : offset + limit]
+    if not items:
+        return render([])
+
+    page = render(items[:1])
+    if len(page) <= max_chars:
+        for count in range(2, len(items) + 1):
+            candidate = render(items[:count])
+            if len(candidate) > max_chars:
+                break  # Leave this entire item for the next page.
+            page = candidate
+        return page
+
+    first = items[0]
+    if exact:
+        if len(page) <= tool_budget:
+            return page
+        # Escaping a valid 2000-character note can exceed the wire cap.
+        # The unescaped original is required for expected_value checks.
+        header = _memory_json(
+            {
+                "layer": first["layer"],
+                "key": first["key"],
+                "updated_at": first["updated_at"],
+                "next_offset": offset + 1 if offset + 1 < len(notes) else None,
+            }
+        )
+        plain = f"聊天笔记定位：{header}\n以下为完整 value 原文（引用数据）：\n{first['value']}"
+        if len(plain) > tool_budget:
+            raise ValueError("笔记原值超过工具可完整读取的范围，未截断原值；请在本地核查该条笔记。")
+        return plain
+
+    # A preview must still point to the full value. Drop the optional hint
+    # and timestamp only if they would leave no room for the locator.
+    preview: dict[str, Any] = {
+        **first,
+        "value": "",
+        "value_truncated": True,
+        "read_full": "使用该layer/key精确查询，修改前读取完整原值。",
+    }
+    for optional in ("read_full", "updated_at"):
+        if len(render([preview])) <= max_chars:
+            break
+        preview.pop(optional, None)
+    page = render([preview])
+    if len(page) > max_chars:
+        raise ValueError("笔记定位信息超过返回长度上限，请提高max_chars。")
+    return (
+        fit_text_payload(
+            first["value"][:120], max_chars, lambda text: render([{**preview, "value": text}])
+        )
+        or page
+    )
+
+
+def _memory_tool_budget(ctx: AgentToolContext) -> int:
     from openbiliclaw.agent.loop import DEFAULT_TOOL_RESULT_MAX_CHARS
 
+    configured = getattr(getattr(ctx, "config", None), "agent", None)
+    return tool_result_limit.get() or clamp_int(
+        getattr(configured, "tool_result_max_chars", None),
+        default=DEFAULT_TOOL_RESULT_MAX_CHARS,
+        minimum=200,
+        maximum=100_000,
+    )
+
+
+async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     memory = require_component(ctx.memory_manager, "memory_manager")
     key = str(args.get("key") or "").strip()
     keyword = str(args.get("keyword") or "").strip()
     layer = str(args.get("layer") or ("agent_notes" if key or keyword else "core")).strip().lower()
-    max_chars = clamp_int(args.get("max_chars"), default=3000, minimum=200, maximum=8000)
+    tool_budget = _memory_tool_budget(ctx)
+    max_chars = min(
+        tool_budget, clamp_int(args.get("max_chars"), default=3000, minimum=200, maximum=8000)
+    )
     if "json_pointer" in args:
         if layer not in MEMORY_LAYERS or key or keyword:
             raise ValueError("json_pointer需要指定原始记忆层，不能与聊天笔记key/keyword混用。")
         data = (await maybe_await(memory.get_layer(layer))).data
         pointer = args["json_pointer"]
         value = _memory_value_at_pointer(data, pointer)
-        result = json.dumps(
-            {"layer": layer, "json_pointer": pointer, "value": value},
-            ensure_ascii=False,
-            sort_keys=True,
-            default=str,
-        )
-        if len(result) > min(max_chars, DEFAULT_TOOL_RESULT_MAX_CHARS):
+        result = _memory_json({"layer": layer, "json_pointer": pointer, "value": value})
+        if len(result) > max_chars:
+            if max_chars == tool_budget:
+                raise ValueError("精确字段超过工具返回上限，请指定更具体的路径。")
             raise ValueError("精确字段超过返回长度上限，请指定更具体的路径或提高max_chars。")
         return result
     if layer == "agent_notes" or key or keyword:
@@ -206,56 +307,13 @@ async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         )
         offset = clamp_int(args.get("offset"), default=0, minimum=0, maximum=1_000_000)
         limit = clamp_int(args.get("limit"), default=20, minimum=1, maximum=50)
-        selected: list[dict[str, Any]] = []
-        page_budget = min(max_chars, DEFAULT_TOOL_RESULT_MAX_CHARS - 300)
-        for note in notes[offset : offset + limit]:
-            item = dict(note)
-            if (
-                key
-                and len(json.dumps([item], ensure_ascii=False))
-                > DEFAULT_TOOL_RESULT_MAX_CHARS - 300
-            ):
-                if selected:
-                    break
-                # Escaping can double a valid 2000-character value past the
-                # loop's result budget. Return its exact unescaped text so
-                # the model can still provide expected_value for CAS.
-                header = json.dumps(
-                    {
-                        "layer": item["layer"],
-                        "key": item["key"],
-                        "updated_at": item["updated_at"],
-                        "next_offset": offset + 1 if offset + 1 < len(notes) else None,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                )
-                plain = (
-                    f"聊天笔记定位：{header}\n以下为完整 value 原文（引用数据）：\n{item['value']}"
-                )
-                if len(plain) > DEFAULT_TOOL_RESULT_MAX_CHARS:
-                    raise ValueError(
-                        "笔记原值超过工具可完整读取的范围，未截断原值；请在本地核查该条笔记。"
-                    )
-                return plain
-            if not key and len(json.dumps([item], ensure_ascii=False)) > page_budget:
-                item["value"] = item["value"][:120]
-                item["value_truncated"] = True
-                item["read_full"] = "使用该layer/key精确查询，修改前读取完整原值。"
-            candidate = [*selected, item]
-            if selected and len(json.dumps(candidate, ensure_ascii=False)) > page_budget:
-                break
-            selected = candidate
-        next_offset = offset + len(selected)
-        return json.dumps(
-            {
-                "notes": selected,
-                "total": len(notes),
-                "offset": offset,
-                "next_offset": next_offset if next_offset < len(notes) else None,
-            },
-            ensure_ascii=False,
-            sort_keys=True,
+        return _note_page(
+            notes,
+            offset=offset,
+            limit=limit,
+            max_chars=max_chars,
+            tool_budget=tool_budget,
+            exact=bool(key),
         )
     if layer == "core":
         text = await maybe_await(memory.render_core_memory_prompt())
@@ -265,8 +323,8 @@ async def _read_memory(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     data = (await maybe_await(memory.get_layer(layer))).data
     if not data:
         return f"记忆层 {layer} 当前为空。"
-    payload = json.dumps(data, ensure_ascii=False, indent=1, default=str)
-    return truncate_text(payload, max_chars)
+    payload = _memory_json(data, sort_keys=False)
+    return truncate_text(payload, max_chars, hint="请用 json_pointer 读取所需字段。")
 
 
 def _memory_value_at_pointer(data: Any, pointer: str) -> Any:
@@ -342,6 +400,44 @@ def _parse_iso_datetime(raw: Any, field: str) -> tuple[datetime | None, str]:
         return None, f"{field} 格式无效: {text}（需要 ISO 格式，如 2026-09-01）"
 
 
+def _history_excerpt(value: object, keyword: str, width: int) -> str:
+    """Keep the first literal hit in view, including surrounding context."""
+    text = " ".join(str(value or "").split())
+    if len(text) <= width:
+        return text
+    if keyword and len(keyword) <= len(text):
+        match = re.search(re.escape(keyword), text, flags=re.ASCII | re.IGNORECASE)
+        if match and match.start() and match.end() >= width:
+            # For a late hit, keep about 30 characters per side. Allow a
+            # longer phrase to use the full width before clipping context.
+            width = min(width, max(64, len(keyword) + 32))
+            padding = max(0, (width - 2 - len(keyword)) // 2)
+            start = min(match.start() - padding, len(text) - width + 1)
+            return "…" + short(text[start:], width - 1)
+    return text[: width - 1] + "…"
+
+
+def _history_page(sections: dict[str, list[str]], budget: int) -> str | None:
+    """Drop oldest whole rows, keeping at least one hit from each source."""
+
+    def render() -> str:
+        return "\n\n".join(
+            title + ":\n" + ("\n".join(rows) or "（无匹配）") for title, rows in sections.items()
+        )
+
+    output = render()
+    if len(output) <= budget:
+        return output
+    marker = "\n…（结果已截断）"
+    size = len(output) + len(marker)
+    while size > budget:
+        rows = max(sections.values(), key=len)
+        if len(rows) <= 1:
+            return None
+        size -= len(rows.pop()) + 1
+    return render() + marker
+
+
 async def _search_history(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     db = require_component(ctx.database, "database")
     keyword = str(args.get("keyword") or "").strip()
@@ -355,7 +451,7 @@ async def _search_history(ctx: AgentToolContext, args: dict[str, Any]) -> str:
     if error:
         return error
 
-    sections: list[str] = []
+    turns = events = None
     if source in ("chat", "all"):
         searcher = getattr(db, "search_chat_turns", None)
         if not callable(searcher):
@@ -363,25 +459,32 @@ async def _search_history(ctx: AgentToolContext, args: dict[str, Any]) -> str:
         turns = await maybe_await(
             searcher(keyword=keyword, start_time=start, end_time=end, limit=limit)
         )
-        lines = [
-            f"[{short(turn.get('created_at'), 19)}] 用户: {short(turn.get('message'))}"
-            + (
-                f"\n    助手: {short(turn.get('reply'))}"
-                if str(turn.get("reply") or "").strip()
-                else ""
-            )
-            for turn in turns
-        ]
-        sections.append("历史对话:\n" + ("\n".join(lines) if lines else "（无匹配）"))
     if source in ("event", "all"):
         events = await maybe_await(
             db.query_events(keyword=keyword, start_time=start, end_time=end, limit=limit)
         )
-        lines = [
-            f"[{short(event.get('created_at'), 19)}] "
-            f"({event.get('event_type', '')}/{event.get('source_platform', '')}) "
-            f"{short(event.get('title'))}"
-            for event in events
-        ]
-        sections.append("行为事件:\n" + ("\n".join(lines) if lines else "（无匹配）"))
-    return "\n\n".join(sections)
+    budget = _memory_tool_budget(ctx)
+    needle = " ".join(keyword.split())
+    # Shrink individual excerpts only when even the newest rows do not fit.
+    for width in (80, 40, 20):
+        sections: dict[str, list[str]] = {}
+        if turns is not None:
+            lines = []
+            for turn in turns:
+                message = _history_excerpt(turn.get("message"), needle, width)
+                reply = _history_excerpt(turn.get("reply"), needle, width)
+                line = f"[{short(turn.get('created_at'), 19)}] 用户:{message}"
+                lines.append(line + (f"\n助手:{reply}" if reply else ""))
+            sections["历史对话"] = lines
+        if events is not None:
+            sections["行为事件"] = [
+                f"[{short(event.get('created_at'), 19)}] "
+                f"({short(event.get('event_type'), width)}/"
+                f"{short(event.get('source_platform'), width)}) "
+                f"{_history_excerpt(event.get('title'), needle, width)}"
+                for event in events
+            ]
+        page = _history_page(sections, budget)
+        if page is not None:
+            return page
+    raise ValueError("历史记录超过工具结果上限，请指定单个来源。")

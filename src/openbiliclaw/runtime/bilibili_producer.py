@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -14,8 +13,7 @@ from openbiliclaw.discovery.strategies._utils import (
     search_cooldown_remaining,
 )
 from openbiliclaw.discovery.strategies.search import RECENT_SUPPLY_LANE_PAGE_SIZE
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
-from openbiliclaw.llm.prompts import build_search_queries_prompt
+from openbiliclaw.llm.prompts import build_search_queries_prompt, parse_search_queries
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.recommendation.publication_preference import (
     PRESET_ALL,
@@ -24,6 +22,7 @@ from openbiliclaw.recommendation.publication_preference import (
 )
 from openbiliclaw.runtime.keyword_fetch import PLATFORM_BILIBILI as _PLATFORM_BILIBILI
 from openbiliclaw.runtime.pool_gate import candidate_pool_full_for_source
+from openbiliclaw.soul.profile_views import query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.service import LLMService
@@ -43,9 +42,11 @@ async def generate_bili_search_keywords(
 ) -> list[str]:
     """Generate Bilibili search queries for extension fallback tasks."""
 
+    if count <= 0:
+        return []
     try:
         messages = build_search_queries_prompt(
-            profile_summary=build_query_generation_profile_summary(profile)
+            profile_summary=build_query_generation_profile_summary(profile), query_count=count
         )
         complete_structured = llm_service.complete_structured_task
         response = await complete_structured(
@@ -55,12 +56,18 @@ async def generate_bili_search_keywords(
             max_tokens=512,
             **without_core_memory_kwargs(complete_structured),
         )
-        queries = _parse_queries(str(getattr(response, "content", "")), limit=count)
+        queries = parse_search_queries(
+            str(getattr(response, "content", "")), limit=count, profile=profile
+        )
         if queries:
             return queries
     except Exception:
         logger.exception("bili extension search keyword generation failed")
-    return _fallback_queries(profile, count)
+    try:
+        return query_interest_names(profile, count)
+    except (AttributeError, TypeError, ValueError):
+        logger.warning("bili extension search: invalid fallback preferences")
+        return []
 
 
 @dataclass
@@ -287,35 +294,6 @@ class BilibiliExtensionSearchProducer:
             logger.info("bili extension producer skip: reason=%s", reason)
         self._last_skip_reason = reason
         return {"enqueued": 0, "attempted": 0, "reason": reason}
-
-
-def _parse_queries(content: str, *, limit: int) -> list[str]:
-    text = content.strip()
-    if not text:
-        return []
-    payload = parse_llm_json_tolerant(text)
-    if payload is None:
-        try:
-            payload = json.loads(text)
-        except (json.JSONDecodeError, TypeError):
-            return []
-    if not isinstance(payload, dict):
-        return []
-    raw = payload.get("queries")
-    if not isinstance(raw, list):
-        return []
-    return _dedupe_keywords([str(item) for item in raw])[: max(1, int(limit))]
-
-
-def _fallback_queries(profile: Any, count: int) -> list[str]:
-    preferences = getattr(profile, "preferences", None)
-    interests = getattr(preferences, "interests", []) if preferences is not None else []
-    out: list[str] = []
-    for item in interests:
-        name = str(getattr(item, "name", "") or "").strip()
-        if name:
-            out.append(name)
-    return _dedupe_keywords(out)[: max(1, int(count))]
 
 
 def _dedupe_keywords(keywords: list[str]) -> list[str]:

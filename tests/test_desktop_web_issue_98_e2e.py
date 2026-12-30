@@ -627,6 +627,55 @@ def test_existing_custom_hue_migrates_to_modern_without_classic_notice(
     assert chromium_page.evaluate("localStorage.getItem('obc.accentStyle')") == "modern"
 
 
+def test_delight_actions_wait_for_the_first_real_recommendation(
+    issue_98_server: tuple[str, Issue98Stub],
+    chromium_page: Page,
+) -> None:
+    base_url, stub = issue_98_server
+    chromium_page.add_init_script(
+        """
+        const realFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const url = typeof input === "string" ? input : input.url;
+          if (url.includes("/api/delight/pending-batch")) {
+            await new Promise(resolve => { window.__releaseDelights = resolve; });
+          }
+          return realFetch(input, init);
+        };
+        """
+    )
+    chromium_page.goto(f"{base_url}/web/", wait_until="domcontentloaded")
+    chromium_page.wait_for_function("() => typeof window.__releaseDelights === 'function'")
+    like = chromium_page.locator('[data-delight="like"]')
+    expect(like).to_be_disabled()
+    expect(chromium_page.locator("[data-delight]:enabled")).to_have_count(0)
+    expect(chromium_page.locator("#delightCount")).to_have_text("0/0")
+    expect(chromium_page.locator("#delightReason")).to_have_text("")
+    expect(chromium_page.locator("#delightThumb:is([href], [tabindex], [role])")).to_have_count(0)
+    assert not stub.delight_response_received.is_set()
+
+    chromium_page.evaluate("window.__releaseDelights()")
+    expect(chromium_page.locator("#delightTitle")).to_have_text(stub.delights[0]["title"])
+    expect(like).to_be_enabled()
+    with chromium_page.expect_request("**/api/delight/respond") as request:
+        like.click()
+    payload = request.value.post_data_json
+    assert payload["bvid"] == stub.delights[0]["bvid"]
+    assert payload["response"] == "like"
+
+
+def test_empty_delight_queue_keeps_controls_inactive(
+    issue_98_server: tuple[str, Issue98Stub],
+    chromium_page: Page,
+) -> None:
+    base_url, stub = issue_98_server
+    stub.delights = []
+    chromium_page.goto(f"{base_url}/web/")
+    expect(chromium_page.locator("#delightTitle")).to_have_text("暂无惊喜队列")
+    expect(chromium_page.locator("[data-delight]:enabled")).to_have_count(0)
+    expect(chromium_page.locator("#delightThumb:is([href], [tabindex], [role])")).to_have_count(0)
+
+
 def test_liked_delight_keeps_nonduplicate_desktop_actions_available(
     issue_98_server: tuple[str, Issue98Stub],
     chromium_page: Page,

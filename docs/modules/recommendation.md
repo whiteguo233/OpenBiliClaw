@@ -71,11 +71,57 @@ HTTPS URL。
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 同批负反馈 | 已实现 | 已生成卡片按最近一次有效反馈调整，批次边界、数量和历史保持不变。只在置信度接近时减少细主题、系列和同平台作者的重复。[回放与边界](../testing/2026-12-28-recommendation-quality.md#已生成卡片如何响应不感兴趣) |
+| 反馈后的作者与系列间距 | 已实现 | 如降权导致同作者或同系列集中，尝试交换一对同分相邻替代项。首条和降权项保持在原调整结果的位置。[分组验证](../testing/2026-12-29-recommendation-value.md#208-点踩后尽量隔开同作者和同系列) |
+| 新批次前三条 | 已实现 | 经典选片后复核第二、三条与近期点踩的直接关系，保护同时命中喜欢或收藏的内容。只恢复原本排在前面的近分替代项，不改首条和入选名单。[对照回放](../testing/2026-12-29-recommendation-value.md#125-混排后复核前三条) |
+| 同分卡片错开风格 | 已实现 | 仅在第二与第三条、第四与第五条之间尝试。保留首条、前三条名单和每个位置的相关分及综合分，保护近期反馈和已有的主题间隔。[回放](../testing/2026-12-29-recommendation-value.md#128-只交换完全同分的相邻卡片) |
+| 离线推荐回放 | 已实现 | `python -m scripts.benchmark_recommendation_quality` 在临时库轮换四种来源，分别报告首页、换批、负反馈和相邻兴趣的结果。[样本与口径](../testing/2026-12-28-recommendation-quality.md#可复用的离线推荐回放) |
+| 历史推荐回放 | 已实现 | `python -m scripts.benchmark_recommendation_history path/to/openbiliclaw.db` 只读已返回的列表，单独统计首位、前三、相似负反馈与新题材。只输出汇总数字。[历史样本、局限和对照](../testing/2026-12-29-recommendation-value.md#155-按后续操作检查历史排序) |
+| 主题上限后的历史回放 | 已实现 | 回放允许新排序少选卡片。原列表中这次未选的卡片仍计后续反馈和打开总数，不能贡献首位或前三命中。 |
+| 历史搜索词参与回放 | 已实现 | 按入队与缓存的共同来源补齐旧记录中缺失的细主题。创建或使用时间在入库后的搜索词不参与。只读复用选卡规则。 |
+| 推荐全流程用量 | 已实现 | `python -m scripts.benchmark_token_inputs --recommendation-workload` 从排队到换批，同时核对两页张数、避雷、重复、文案归属和模型文本量。[四组对照](../testing/2026-12-29-recommendation-value.md) |
+| 轻松内容补位 | 已实现 | 贪心和 MMR 走同一套补位规则。保留第一张，检查具体被换卡片的分差，沿用平台替换时的主题、大类、风格和新兴趣限额。[边界回放](../testing/2026-12-28-recommendation-quality.md#轻松内容补位) |
+| 排序与展示避雷 | 已实现 | 一批只整理一次避雷词。主题改写后仍检查原标签，转义标签按原文逐个匹配。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。 |
+| 换批前后的避雷词 | 已实现 | 经典推荐在返回给 HTTP 或 OpenClaw 前，按原卡片复查最新偏好。保留最终主题与原始标签、简介，以及不同的站内和通用作者名供匹配。 |
+| 作者与备货名额 | 已实现 | 仅在设置了具体避雷短语时，为已有文案的候选额外核对通用作者名。存在可用项时，命中短语的记录不占写作目标名额。 |
+| 搜索顺序共用避雷规则 | 已实现 | 兴趣名和分站自动搜索词走单主题检查，识别井号别名、整词与限定短语。搜索检查只改变顺序，最终推荐仍按整张卡片核对。 |
+| 推荐向量复用 | 已实现 | 预热、实时兴趣排序和多样性共用发现预筛的文本。重复标题可命中旧向量，缺失时只计算单份标题。单一兴趣无需请求向量，短简介可以用正文补充主题。 |
+| 封面与弹幕按需取向量 | 已实现 | 换批先读取候选素材缓存。封面命中不足 60% 或弹幕没有可比较的向量时，对应加分路径不发起兴趣向量请求。惊喜备货只在遇到可加分的正式卡片后解析兴趣。 |
+| 同页复用兴趣向量 | 已实现 | 每次取新卡为封面和弹幕共用一个临时表。只保留本页已取到的有限非零文本向量。没有图像服务时弹幕仍可独立加分。 |
+| 可比较的素材 | 已实现 | 封面与文字兴趣的比较要求同一维度的可用封面达到 60%。历史视觉偏好只统计有相应维度有效中心向量的封面。弹幕缓存损坏时保留原分。 |
+| 视频专属信号 | 已实现 | 候选先按平台与内容类型选出 B 站视频，再查弹幕和视频关键帧。不适用的候选仍可获得通用封面加分。 |
+| 逐帧校验 | 已实现 | 视频画面逐条核对向量和可用的视觉偏好。只要同一维度还有相符的画面，单帧异常不会让其余正负信号失效。 |
+| 正向加分先核对避雷 | 已实现 | 细主题排序以及封面、弹幕、惊喜封面加分跳过被当前避雷命中的兴趣。短类目按整项匹配，限定短语也检查更具体的兴趣。 |
+| 文案画像 | 已实现 | 单卡和批量生成保留原有画像层顺序、真实日期、来源与权重，跳过未填写的可选字段。 |
+| 实时推荐合并请求 | 已实现 | 默认预计算模式不变。实时多卡每批最多 30 条，复用画像前缀，逐条保留兴趣排序与完整简介，缺项不触发前台逐卡重发。免费组件明确拒绝时跳过本轮剩余请求。 |
+| 评分及文案的共享兴趣 | 已实现 | 先按完整避雷表核对兴趣名与分类，再取足可用项。实时补充和共享摘要都保留与大类避雷词不同的细分兴趣。 |
+| 文案输入与身份核对 | 已实现 | 单条和批量保留完整正文，省略空字段和逐字重复的简介。混合批次逐条指定平台。批量发送短编号，回答里的多个标识必须共同指向原批次中唯一一张卡。 |
+| 补写重试复核 | 已实现 | 后台补写遇到漏答或需要拆批时，重新检查原批仍待写的卡片、库存缺口和原始输入。已看、已写、已不符合条件或素材变动的卡不按旧内容重试。 |
+| 补写排队复核 | 已实现 | 同一轮的首批并发请求保持原样。尚未发出的后续批次在轮到时再看一遍待办，跳过已完成或已经不合适的卡片。 |
+| 补写结果核验 | 已实现 | 回复有效时还会复核原卡和模型看到的材料。跳过已看、已推荐、已写、直接点过不感兴趣、新命中明确排除主题或已超时的内容，不覆盖较新的文案。 |
+| 文案输出与回显处理 | 已实现 | 提示词只说明字段要求。批量支持含 `items` 的对象和原有数组，单条和批量均会跳过空模板，继续找有效文案和标签。 |
+| 语气设置回显 | 已实现 | 推荐语或主题标签包含两个不同的有效语气设置时跳过该条。允许正常讨论写作语气或单独提及一个参数。实时保留本卡文案，后台沿用原有补缺预算。 |
+| 文案可用性 | 已实现 | 拒绝被写进单一字段的整组回答。按已核对的候选位置识别重复文案，即使多条内容都没有 B 站编号也能分别处理。 |
+| 批量文案原文核对 | 已实现 | 能识别编号正确却引用另一卡独有细节的文案，包括仅共有系列名或片头的情况。保留本卡有独立证据的文案。实时沿用本卡已有文案，后台按原预算仅补缺项。 |
+| 批量署名核对 | 已实现 | 对开头明确署名且与另一张卡作者完整匹配的文案检查归属。保留本卡来源中出现的人名，不因普通提及、短称呼或缺失作者而拒绝。 |
+| 部分有效的模型回答 | 已实现 | 一条异常结果不阻塞同批可验证文案。补分类可接收编号映射，遇到无效分数标记该条失败，不会把非有限值钳成高分或丢弃同批有效评分。 |
+| 批次失败隔离 | 已实现 | 文案与补分类按层拆批，先给同层候选机会。文案记录已成功条数，补分类无法完整拆分时保留错误，避免把未处理的条目算作完成。 |
 | 自定义网站来源显示与独立库存 | ✅ | 普通推荐、惊喜单条/批量及手动/后台推送均保留 `source_id/source_name` 与 canonical `web` 身份；内部实例份额独立，公开 Web 平台库存与定向续页合并各实例，重复 URL 只计一次库存，收藏/稍后再看继续共用原内容键。 |
 
 | 推荐导演三策略 | ✅ 默认关闭 | `DirectorRuntime` 接通逐对 Jev、Agent+Jev 局部修补和纯 Agent 多屏计划；屏原子提交、真实曝光反馈及配置换代 fencing，详见[模块合同](director.md) |
 | v0.3.191 视觉 embedding pipeline 完整契约 | ✅ | P1/P3 共享质心但与 P1 cover bonus 分开开关；质心、关键帧、弹幕状态绑定 embedding fingerprint / 维度，关键帧再绑定采样签名；瞬时失败保持可重试，成功空结果才推进完成状态。预热使用配置 limit 和当前 servable pool，跨平台 bonus 以 0 为固定点分段归一化，离线 A/B 脚本复用生产公式 |
 | 6.1 推荐排序 | ✅ | 从 `content_cache` 选未推荐内容、按分数排序、以 canonical `item_key` 写入推荐历史 |
+| 首页排序 | ✅ | 内置 SQLite 的经典推荐新批次在首页与预览中保留引擎顺序。点踩、时效或系列上限过滤后，留下的卡片相对顺序不变。 |
+| 首页日期 | ✅ | 已推荐但未处理的 B 站卡片在日期调整后重新筛选，包含按本地日历变化的滚动范围。预览和首页一致，历史保留。 |
+| 首页候补 | ✅ | 已推荐但未处理的记录优先补位。近期记录均命中避雷短语时，先向后找可用项，再判断是否需要兜底。 |
+| 跨入口不喜欢 | ✅ | 经典待展示推荐、未读数和通知都跳过在惊喜或同内容另一张卡上点过不喜欢的内容。外站同编号独立判断。 |
+| 跨入口已看去重 | ✅ | 经典待展示历史也排除已看账本中的内容。账号同步、明确消费事件和惊喜的永久叉掉都可触发。单独给惊喜点喜欢仍可稍后打开。 |
+| 同号候选隔离 | ✅ | 经典出卡、导演候选和补位都区分平台。外站旧库存使用 BV 形式的编号时，不会被同号的 B 站已看记录误删。 |
+| 同分作者覆盖 | ✅ | 经典混排和发现阶段使用同一作者身份规则，避免匿名占位名虚增覆盖。经典混排的排序规则保持不变。 |
+| 惊喜卡影响后续推荐 | ✅ | 惊喜卡的喜欢和不感兴趣与普通卡共用近期偏好窗口。对同一内容改回喜欢后，同批其他卡不再为旧点踩降权。 |
+| 经典出卡前复核 | ✅ | 推荐历史写入前，按库存里的站内身份排除刚看过的卡，跳过刚被点不感兴趣的内容。其余卡保留原相对顺序。 |
+| 发布日期解析 | ✅ | 对同一遍历中的 B 站候选只计算一次严格日期边界。按同一规范解析秒、毫秒、ISO 时间与无效值。 |
+| 提交前日期复核 | ✅ | 快照与保存之间调整了日期时，按新范围跳过暂不可见的卡片。用户放宽范围后可继续选择。未读和通知排除已有反馈的推荐。 |
 | 6.2 朋友式推荐表达 | ✅ | 用 LLM 生成朋友式推荐理由和个性化 topic，并在 CLI 中真实展示；`recommendation.*` 的分类和短文案调用在未显式指定时统一用 `reasoning_effort=""`，避免 DeepSeek thinking 拉长文案回填 |
 | 6.3 推荐持久化 | ✅ | 推荐记录已补齐展示状态、结构化反馈字段和反馈更新时间 |
 | 候选排序统一 | ✅ | freshly discovered 与 cache backfill 现在共享同一套 tier / relevance / recency 排序口径 |
@@ -85,6 +131,7 @@ HTTPS URL。
 | GitHub repository 文字卡 | 🧪 接线；验收见 ledger | `source_platform="github"` / `content_type="repository"` 使用无封面文字卡。当前三端卡片可见的是 owner/name、description，以及由 `stargazers_count` 映射的收藏计数；topics、language、license、forks、issues、watchers 会在 source metadata 链路保留，但现有前端尚未消费 `source_metadata`，因此不宣称已展示。forks / issues / watchers 也不会冒充其它互动。三端真实操作证据以 GitHub 验收 ledger 为准 |
 | 微博文字卡与真实互动 | ✅ | `source_platform="weibo"` / `content_type="post"` 使用无封面文字卡；DTO 透传真实 `reads_count → view_count`、点赞、评论和 `reposts_count → share_count`。没有 favorite / danmaku 字段时保持 0 并隐藏，不用热搜热度或转发数冒充阅读量 |
 | Issue #91 卡片反馈双轴匹配 | ✅ | 卡片 like/dislike 会在 Pool Curator 中同时匹配候选的细粒度 `topic_key` 与粗粒度 `topic_group`；任一轴命中即施加一次软调整，两轴同时命中不会重复加权 |
+| 旧搜索的反馈匹配 | ✅ | 旧 B 站搜索结果缺失细主题时，候选、近期历史、反馈及待处理卡片共用只读核对结果。可以沿相同查询匹配不同评分大类下的候选，无需重新打分。 |
 | 体验优化：画像驱动“老B友”语气 | ✅ | 推荐文案不再固定套模板，而是根据画像 tone profile 调整信息密度、温度、梗感与直给程度；`style_key` 只影响内容切入角度，不再改写用户语气 |
 | M106 候选池即时换一批 | ✅ | `content_cache` 现已作为 discovery pool 使用，popup 可秒级从池子里换一批新推荐 |
 | M107 候选池容量与状态展示 | ✅ | runtime 会按 `pool_target_count` 持续补货，popup 会展示可换数量、最近补货数量和补货方向。`pool_target_count` 表示前端真实可换目标：`count_pool_candidates()` 达标后 refresh（含 force_refresh）返回 `pool_at_cap`，raw 素材库存允许高于目标并由独立 raw ceiling 控制 |
@@ -105,6 +152,8 @@ HTTPS URL。
 | M124 generate 路径丰富度修正 | ✅ | `generate_recommendations()` 现在也会先对缓存候选做来源均衡，再分阶段放宽 `topic/style/source` 约束，避免高分 `related_chain` 长时间吃掉整批名额 |
 | M125 pool 预生成推荐文案 | ✅ | discovery pool 现在会异步批量预生成 `expression/topic_label`，`reshuffle/append` 只消费预生成结果，缺失时返回空而不是写统一兜底 |
 | M126 源无关内容分类 | ✅ | `classify_pool_backlog()` 在 `precompute_pool_copy` 前为 legacy / recovery 未分类内容补上 `style_key` / `topic_group` / `relevance_score`，并在批量评估 prompt 中带上近期 `negative_examples`。正常来源 ingest 已改为先走 `discovery_candidates` 统一评估，推荐层不再承担外站原始候选的首评估。COALESCE 保护已分类字段不被重复入库覆盖。`_diversity_tokens` 不再 fallback `source_strategy`——推荐层只看内容特征，来源完全透明。v0.3.162+：`_rows_to_discovered` 回读全部互动字段与 `author_name`，backlog 重写不再把 favorite/comment 等七个计数清零（往返保真有回归测试）。 |
+| 补分类的近期负例 | ✅ | 事件时间可带不同时区，按实际经过的时间计算负例天数。 |
+| 补分类的编号匹配 | ✅ | 旧式补分类接受唯一且一致的 `id`、`bvid`、`content_id`，倒序回复仍按各自编号写回。 |
 | 推荐评估预算下限与分批自愈（未发布） | ✅ | `recommendation.evaluate_batch` 上限 8192→16384；`classify_pool_backlog` 改走 `_classify_batch_with_split_retry`：推理实例耗尽输出预算（reasoning-only + `finish_reason=length`）时把批减半递归重试（深度 3 / 额外请求 6），限流 / 鉴权 / 超时仍直接上抛；`_precompute_batch_with_split_retry` 的表达式批量同样按该签名拆分，未完成的成员继续走既有单条兜底。`LLMService` 对结构化调用统一 `MIN_STRUCTURED_MAX_TOKENS=4096` 下限 |
 | M127 兴趣探针用户确认 | ✅ | WebSocket 推送 `interest.probe` → Chrome 通知 → popup 卡片（确认喜欢 / 暂时搁置 / 确认不喜欢 / 多聊聊）→ `POST /api/interest-probes/respond` → speculator confirm/defer/reject/chat。4h 去重冷却。推送从 `_run_refresh_plan` 移到 `run_forever` 主循环 |
 | M127b 避雷探针用户确认 | ✅ | WebSocket 推送 `avoidance.probe` → popup / Web / OpenClaw 卡片（确认避雷 / 搁置避雷 / 不是雷点 / 多聊聊）→ `POST /api/avoidance-probes/respond`；确认后写入 `disliked_topics` 并清理候选池，未确认时不参与过滤 |
@@ -123,16 +172,31 @@ HTTPS URL。
 | 惊喜推送不打断输入（v0.3.157+） | ✅ | 桌面 Web：用户在惊喜卡聊天框互动中（composer 展开 / 输入框有焦点 / 有未发送草稿）时，`delight.candidate` 后台推送只静默入队并更新计数、不切当前卡（此前会 `setActiveDelight` 收起输入框，随后的发送还会把反馈串到换上来的新卡上）；`delight.refreshed` 队列刷新同样只同步数据，当前卡即使已被后端消费也保留引用，发送始终落在用户正对着的卡上；空闲时保持自动切到最新候选的原行为。无惊喜候选时 `renderDelightCover(null)` 只清空旧封面和背景后返回，不读取空候选或打断首页 hydration；有效但无封面的候选仍显示来源平台徽章。移动 Web：输入框聚焦时跳过推送触发的 DOM 重建（textarea 失焦 = 手机键盘收起），草稿本就实时存 state |
 | issue #79 桌面惊喜文字卡收尾 | ✅ | 桌面 Web 惊喜卡保留 `body_text` 并显示最多 5 行正文预览，仅在实际溢出时提供可访问的展开/收起；无封面或封面加载失败时，左侧媒体区以正文和来源徽章渲染毛玻璃文字卡。候选切换与空队列重置折叠态，不改变标题兜底、互动指标、聊天输入保护和反馈语义。 |
 | issue #126 移动惊喜卡整卡点击 | ✅ | 移动 Web 惊喜卡支持整卡点击打开内容，与下方信息流普通卡片一致；位移 <10px（`DELIGHT_DRAG_DEAD_ZONE`）视为点击，≥50px（`DELIGHT_SWIPE_THRESHOLD`）仍是左右切卡，中间区间不触发任何动作以防误触。反馈按钮 / 输入框在 `pointerdown` 阶段 stopPropagation，不会被整卡点击吸收；已反馈（`show_actions=false`）、聊天输入展开或无可用 URL 时不接管点击。桌面 Web 的普通卡片本就只有动作按钮、惊喜卡另有封面点击区，自身已一致，不在本次改动范围；插件无惊喜卡片，CLI 无此交互 |
-| v0.3.0 在线 supergroup 合并 | ✅ | `_merge_topic_supergroups` serve 时基于 embedding 把 `动漫杂谈/补番/解说` 等近义 topic 合并为同一聚类，让多样化器把它们当作一个桶 |
-| v0.3.0 reshuffle 性能优化 | ✅ | 三段并发：embedding `asyncio.gather` 并行（替代顺序 await）+ embedding cache key 改为 label-only（命中率 ~0% → ~100%）+ `batch_insert_recommendations` 单 transaction 插入 10 条（10 次 fsync → 1 次）。换一批 2.6s → 0.6s |
-| v0.3.0 supergroup embedding 预热 | ✅ | `prewarm_supergroup_embeddings` 在每次 refresh tick 后台并行预热所有池中 topic_group 的 embedding，让 reshuffle 跑全 cache hit |
+| 主题近义归组 | ✅ | 后台使用主题名和样本标题计算近义组。若不同主题返回完全相同的向量，两者都保留原名，避免经其他主题间接合并。首页和换批只查已生成的映射。 |
+| 换批的向量复用 | ✅ | 候选多样性只读取已有的内容向量，快照内批量写推荐。主题归组不在换批时发远程请求，缺少映射时沿用原主题。 |
+| 主题向量预热 | ✅ | 常驻刷新默认取池中最多 60 组，每组最多 5 条样本标题。每个可用向量的模长只算一次，同一次预热的两两比较复用。 |
+| 来源与兴趣匹配的取舍 | ✅ | 默认 `PoolCurator` 将来源重复扣分与探索加分合计限制在相当于 0.05 的相关性差距内，首页、换批和追加共用。[回放依据](../testing/2026-12-28-recommendation-quality.md#来源权重) |
+| 排序反馈窗口 | ✅ | `PoolCurator.build_context()` 和首页、换批使用的快照均取最近 30 条有效偏好。每条内容只学习最新明确选择，与封面画像一致。评论、关闭和系统隐藏不占名额。详见[存储查询](storage.md#推荐评分信号)。 |
+| 稀疏主题与系列名 | ✅ | 按全部近期记录计算主题和来源占比，缺失字段不触发匹配。主题和系列名忽略大小写和多余空白，保留标点及编号。 |
+| 短历史的大类重复 | 已实现 | 大类只出现一次且双方都有不同细主题时，大类重复度按至少 20 条历史折算。无细主题、明确重复和多次出现维持原值。[参数回放](../testing/2026-12-28-recommendation-quality.md#短历史的大类重复) |
+| 熟悉大类的新细主题 | 已实现 | 经典推荐与 Director 候选排序读取本次有效兴趣。前三条都在活跃兴趣之外、前两条是不同的新方向且第三条偏弱时，最多给一个未重复的高权重兴趣细主题减免部分大类扣分。 |
+| 点赞主题的后续内容 | 已实现 | 近期仅展示一次、明确点赞或收藏的细主题，允许一条高分候选抵消超出正反馈加分的重复惩罚。保留同等分数新方向的竞争机会。 |
+| 按平台识别点踩作者 | ✅ | 同平台优先匹配数字作者 ID。双方都缺 ID 时，仅用有效显示名做轻度降权。跨平台同名或同号互不影响。 |
+| 同类中的相反反馈 | 已实现 | 同一大类收到正负两种反馈且每条都有更具体的主题时，只对明确命中的细主题调整。作者、系列和重复度仍独立计算。[回放](../testing/2026-12-28-recommendation-quality.md#同一大类中的相反反馈) |
+| 可选语义评分 | ✅ | 异步评分复用同步的曝光上限、反馈与日期逻辑。每个有必要比较的标签最多调用一次 `embed`，单独存在于历史粗分类的标签只查已有缓存。 |
 | v0.3.1 双轴 fatigue + 陡曲线 | ✅ | `PoolCurator` 同时基于 `recent_topic_keys`（细）和 `recent_topic_groups`（粗）算 fatigue 取 max，避免 `动漫杂谈/补番/解说` 等子 topic 各自不触发 fatigue。曲线 `count^1.5/len*5` 让 count=2 即触发 0.47 强抑制；`topic_fatigue` 权重 0.15 → 0.25 |
 | v0.3.1 SQL per-group 候选窗口 cap | ✅ | `get_pool_candidates` 用 `ROW_NUMBER() OVER (PARTITION BY topic_group)` 把候选窗口里每个 topic_group 限到 ≤3 条；600 池子 270 个 group 的长尾真正进入候选，distinct 主题数从 ~12-15 提升到 ~18-22 |
-| v0.3.44 MMR 多样化 | ✅ | `_select_diversified_batch` 引入 Maximum Marginal Relevance：`score = α*relevance - β*max_cos_to_picked`，靠 embedding 余弦把 LLM 误聚到同一 `topic_label` 伞标签下的硬核内容真正打散。每轮 unique_topics=10/10、top_topic_share≤10% |
+| MMR 多样化 | ✅ | `_select_diversified_batch` 用语义冗余惩罚分散相似内容。按相关性权重换算分值。无法比较的卡片按本轮已知惩罚的中位数处理，避免向量缺失反而抢占前排。[遮挡回放](../testing/2026-12-28-recommendation-quality.md#向量覆盖与前排相关性) |
+| 主题交错 | ✅ | 保留已选首条，优先用不同主题隔开重复内容。同一主题内保持原有顺序。[组合检查](../testing/2026-12-28-recommendation-quality.md#主题交错) |
+| 归档兴趣过滤 | ✅ | 实时文案、封面和弹幕等可选兴趣匹配按画像的归档开关取标签。 |
+| 逐卡兴趣 | ✅ | 实时文案优先匹配可见的完整短语。每批只查询一次相同兴趣，维度冲突或缺失的向量不会以高权重挤占健康匹配的位置。[对照数据](../testing/2026-12-28-recommendation-quality.md#实时逐卡兴趣) |
+| 实时兴趣数量 | ✅ | 每张卡直接提到的兴趣最多留五个，语义匹配只负责补到三个。[校准与留出](../testing/2026-12-28-recommendation-quality.md#实时兴趣数量) |
+| 实时正向兴趣过滤 | ✅ | 避雷规则也应用到向量缺失时的原文匹配与整批备用兴趣。没有安全标签时允许留空。 |
+| 无向量时的实时匹配 | ✅ | 无可用向量时仍优先使用本条标题、简介和正文里的兴趣。整批均无匹配依据时保留共享偏好。[无向量回放](../testing/2026-12-28-recommendation-quality.md#无向量的实时文案) |
 | v0.3.45 MMR embedding 提前 warm | ✅ | `warm_mmr_embeddings` 在 discovery 入池 + `classify_pool_backlog` 落库后立即并行 warm L2 SQLite embedding cache（cache key 文本由 `_mmr_embedding_text` 静态方法做 single source of truth），serve() 用 `asyncio.gather` 并行兜底,新增 `MMR embedding fetch: coverage=N/M elapsed=Xms` 埋点。换一批 P50 双峰（0.7s / 6-10s）收敛到稳定 <1s。v0.3.124+（lever 4）：冷启动伴侣 `prewarm_pool_mmr_embeddings()` 返回 `-1`＝没东西可暖(无 embedding service / 空池，良性)、`0`＝有候选但全嵌入失败(后端不可达)、`>0`＝已暖,供启动包装器区分良性冷启动与真故障 |
 | 换批默认硬去重 + 批次事件 | ✅ | 桌面 Web、移动 Web 与扩展 side panel 调用 `POST /api/recommendations/reshuffle` 时都会携带当前卡片 ID；桌面平台 Tab 还会排除该平台本会话已加载卡片。API/引擎把 `excluded_bvids` 贯穿到最终过滤，并把候选读取窗口扩大为基础窗口加排除数，避免旧卡因平台保底或 top-40 截断回流。成功换批只写一条 satisfaction-neutral、强度 `0.1` 的 `reshuffle` 批次事件，不再把整屏逐条伪装成 `dismiss`；误导性的“换一批时忽略当前”开关已移除。空响应或失败仍保留当前列表；CLI 是无持久卡片状态的单次输出，不适用列表保留语义。 |
 | issue #98 CPU 排序脱离事件循环 | ✅ | `_select_diversified_batch_async()` 与 `_build_supergroup_canonical_map_async()` 通过 `asyncio.to_thread()` 执行 MMR/多样性选择和 supergroup 两两 union-find；同步纯函数仍是唯一算法实现，异步包装保持完全相同的确定性输出。MMR 日志拆分 `selector_worker_ms` 与 `event_loop_resume_delay_ms`，不再把 worker 已完成后主协程迟迟未恢复的停顿误算成算法 CPU 时间。线程主要用于保持 asyncio 响应，不承诺绕过 Python GIL 提升吞吐。 |
-| 事务与批次内重复计算复用 | ✅ | MMR 在单次选择中复用原余弦函数对同一向量对的精确结果；每轮排序、上限、补满与交错顺序不变。存储原始查询复用只在当前只读事务生效，时效、已看与 topic window 仍逐次执行。固定历史与 48 组边界输入对照见 [性能验证](../verification/2026-09-08-recommendation-reuse.md) |
+| 事务与批次内重复计算复用 | ✅ | 在一次选卡内为有效向量准备 `PreparedEmbedding`，与跨平台近分替换共享余弦结果。MMR 只用新选中的卡更新每个剩余候选的最大相似度，继续逐轮计算缺失值中位数。存储原始查询复用只在当前只读事务生效，时效、已看与话题窗口仍逐次检查。[早期性能验证](../verification/2026-09-08-recommendation-reuse.md) · [增量计算回放](../testing/2026-12-28-recommendation-quality.md#78--增量计算批内相似度) |
 | issue #98 SQLite 换批热路径 | ✅ | `PoolServeSnapshot` 在独立 serve DB worker 上先把 temporal `review_due` 的 `fresh` 行转为 `temporal_review_hold`、把 `expired` 行转为 `stale`，再用短生命周期连接、单个读事务统一读取 readiness、候选窗口、平台补位、`seen_items` 和 curator 信号；两类行都不展示、不计 canonical 库存。API 不再前置重复扫描库存。推荐历史写入与 `pool_status='shown'` 在同一独立短事务中原子提交，并在事务内对最终选中行重读完整证据组，避免 snapshot→persist 竞态把刚到复审点或刚确定过期的内容返回给用户。它和后台 maintenance worker/连接彻底分离；读取、维护或精确状态收敛期间 `/api/ping` / runtime stream 仍可响应。`recommendation_request_timing` 记录 profile/snapshot/embedding/selector/resume/persist/total 阶段，详细候选与 MMR 摘要只在 DEBUG 输出；`scripts/benchmark_reshuffle_latency.py` 使用独立预热的 health 连接并发验证尾延迟，避免 HTTP/1 客户端连接池串行化污染结果。 |
 | v0.3.57 pool gate on precomputed copy | ✅ | `get_pool_candidates` / `count_pool_candidates` SQL 加 `AND COALESCE(pool_expression, '') != '' AND COALESCE(pool_topic_label, '') != ''` —— 未 precompute 的 row 对 serve() 不可见,消除"discovery 完成→precompute 完成"60–90s 窗口内 popup 显示占位模板的旧 bug。`engine.py:320` 的 `_fallback_expression` 路径变成 race-window 安全网,触发即 `logger.warning("Pool gate leak: ...")` |
 | v0.3.66 pool gate on classification | ✅ | `get_pool_candidates` / `count_pool_candidates` 现在同样要求 `style_key` 与 `topic_group` 非空；`get_pool_candidates_needing_copy` 也只挑已分类但缺文案的候选，避免未分类跨源内容先生成 copy 后绕过 serve 分类口径 |
@@ -148,12 +212,18 @@ HTTPS URL。
 | Canonical 保存身份 | ✅ | 推荐、append 与 delight 输出保留同一个 `item_key/source_platform/content_id/content_url/content_type`；插件、桌面和移动保存按钮把这五项交给平台中立 `/api/saved/*`。本地保存失败才回滚按钮；平台同步失败保留本地已保存态并展示逐项状态。 |
 | v0.3.91 新兴趣放大保护 | ✅ | 新确认兴趣会生成 amplification key，`PoolCurator` 用最近 24h 推荐历史计算滚动占比，超过 25% 的方向会被降权；最终批量选择还会硬限制同一新方向最多 `max(1, floor(limit * 0.25))` 条，避免刚确认的兴趣短期刷屏 |
 | v0.3.91 推荐读取索引 | ✅ | `recommendations(created_at, id)`、`recommendations(bvid)`、`events(event_type, id)`、`seen_items(source_platform, content_id)` 与 `content_cache(content_id)` 在数据库初始化时自动创建索引；推荐列表 / activity feed、候选池 `NOT EXISTS` 历史排除和已看账本读取不再退化为事件全表扫描。 |
-| v0.3.x 统一 admission 分数防线 | ✅ | `get_pool_candidates()` / `count_pool_candidates()` / `/api/recommendations` 历史读取都会过滤低于 `[discovery].admission_min_score` 的内容；旧低分推荐会标记为 `suppressed_low_score`，防止 observed / 插件来源脏数据继续展示。 |
+| 推荐池与首页分数准入 | 已实现 | 推荐池、经典首页与预览共用策略门槛。精确的 `explore` 按 `0.58` 复核，普通来源按 `[discovery].admission_min_score` 复核。保留历史 `suppressed_low_score` 屏蔽标记。 |
 | v0.3.74 recommendation JSON 容错统一 | ✅ | `RecommendationEngine` 的内容分类、单条表达和批量表达解析都改用 `llm.json_utils`。MiMo / OpenAI-compatible provider 返回 object wrapper、fenced JSON、JSONL、schema echo、pretty-printed singleton object 或 malformed `{ [ ... ] }` 时会优先提取满足字段 predicate 的真实结果；单候选推荐词请求不再因模型返回合法多行 root object 而误判 `ExpressionBatchMalformed`。Delight 预计算当前复用 Evo 结果，不再走独立 batch scorer |
-| v0.3.81 批量结果按内容 ID 绑定 | ✅ | 批量推荐文案和源无关内容分类的 prompt 都带 `bvid/content_id`，解析时优先按返回 ID 写回。模型乱序、漏项或只返回部分条目时不再按数组下标把原因写到错误视频；无 ID 且数量不完整的文案批次会降级单条生成，分类批次会标记失败避免错写 |
-| v0.3.x 批量文案限流保护 | ✅ | `_precompute_batch()` 遇到 LLM provider rate limit / cooldown / quota 时不再进入逐条 `_try_generate_expression()` fallback；本轮预生成计为 0，保留空 `pool_expression/topic_label` 等后续调度重试 |
-| v0.3.x 批量文案错位 / 重复防护 | ✅ | 强化 v0.3.81：**多条**候选缺 `bvid/content_id` 时（不止数量不完整）一律降级逐条生成——位置匹配只对无歧义的单条批次保留，杜绝弱模型乱序导致的文案张冠李戴；新增去重闸，同一句文案被分配给多个不同 bvid 时整组丢弃（宁可不发也不发重复），根治本地小模型上下文截断时「每条理由都一样且对不上视频」 |
+| v0.3.81 批量结果按内容 ID 绑定 | ✅ | 批量推荐文案在 `bvid` 字段发送本批短编号，旧池内容补分类沿用站点编号。按编号写回乱序和部分结果。缺少编号的多条文案不按位置绑定，后台仅在原预算内补缺。 |
+| 批量文案遇到限流 | 已实现 | 先按并发数保留首批。任一任务遇到限流、预算耗尽、超时、连接或服务故障、鉴权失败或无可用服务时，当轮不再领取下一批或重发缺项。已开始的请求可以完成，成功条目仍写入并计入总进度。 |
+| 批量文案错位与重复防护 | 已实现 | 多条结果要有可匹配的编号。位置匹配仅用于单条请求与单条回答。同一次响应里的重复文案全部拒收。后台拆批重试时，也拒收已判重或已为另一张卡写入的相同句子。其他合格条目照常写入。 |
 | v0.3.x 负反馈表达避让 | ✅ | `_recommendation_profile_summary()` 会把 `preferences.disliked_topics` 带入推荐画像摘要；单条和批量推荐表达 prompt 都要求避开这些主题 / 话术模式，候选明显命中时只能保守说明差异化理由，不得热情背书或把避雷项包装成用户偏好 |
+| 排除后补位 | ✅ | 经典推荐首页、追加与换一批的候选被本次排除项或避雷项挡住时，在原读事务内先排除再取每类前三。没有替代项才沿用短语全命中时的兜底。 |
+| 日期与补写 | ✅ | B 站严格日期范围内的可用卡优先获得文案。超出范围或没有日期的卡片暂缓，软偏好与其他站点沿用既有策略。 |
+| 主题与补写 | ✅ | 可用主题优先取得文案预算。按当前避雷表完全匹配结构化主题，普通短类别词不会屏蔽仅在标题中提及它的内容。 |
+| 用户避雷后补位 | ✅ | 设有补写目标时，先排除精确避雷项。如有替代内容，暂缓标题、正文、作者、标签等命中避雷短语的卡片，按差额补写。 |
+| 避雷短语匹配 | ✅ | 遍历候选时复用规范化词表，逐字段区分主题和正文。短语不会跨标题、正文或多个标签拼接命中。 |
+| 推荐通知 | ✅ | `notifications.select_pending_notification()` 统一读取和转换单张候选，始终排除精确主题和短语命中。 |
 | v0.3.x 推荐出口避雷兜底 | ✅ | `serve()` 从 discovery pool 读出候选后，会按当前 `profile.preferences.disliked_topics` 再做一次过滤：`topic_key/topic_group/pool_topic_label` 精确命中始终硬丢弃，标题、标签、简介、作者名和短正文包含 dislike term 时用于覆盖异步清池尚未完成或清池失败的窗口。若自然语言子串过滤把整个 serve 窗口杀空，则只对该窗口降级为精确 topic 硬禁用并记录 WARNING，避免“视频/内容”等泛化画像项让推荐永久为空；只要模糊过滤仍留下任一候选，原硬过滤行为完全不变。**2026-11-04 起加粒度闸**：子串匹配只对「短语级」避雷词生效（≥4 字符或带「的/类/内容/教程/标题…」等限定词），2–3 字的裸类别词（科普 / 崩坏 / 综艺）只按结构化 topic 字段精确匹配——此前一条标题就叫《科普》的视频被点踩一次，就删掉了 198 条缓存行，其中包括同一画像仍标为兴趣的天文科普。 |
 | v0.3.x dislike 即时输出一致性 | ✅ | 单卡 dislike 继续同步标记 processed；已确认主题写入后，历史推荐、1 秒 API snapshot、reshuffle/append、OpenClaw fallback/新生成结果和主动通知都会在最终边界读取最新 effective dislikes。snapshot 命中同时要求 dislike digest 一致；多卡模糊全灭沿用 exact-safe 恢复，单条 push 禁止恢复。普通 dislike 不阻断 discovery 搜索，异步语义清池只优化库存。 |
 | v0.3.x 画像输入上限放宽 | ✅ | `_recommendation_profile_summary()` 兴趣 tag 上限 10 → 30 → 64 → 256 且按 weight 降序排序后截断；`disliked_topics` 5 → 16 → 64 → 128（与存储上限对齐，避雷项不再截断）；`_select_relevant_interests()` 的 embedding 候选池按 weight 排序取前 256（与画像兴趣上限对齐，让头部之外的小众兴趣在语义最匹配时也能被选中；`top_k=5` 不变，故注入 prompt 的数量不变；fallback「top-K by weight」语义与实现一致） |
@@ -176,7 +246,95 @@ cover bonus 仍由前者单独控制。
 
 ## 公开 API
 
+`RecommendationEngine.prewarm_supergroup_embeddings()` 保持计数接口。各标签单独生成含样本的输入。归组排除无效向量和不同标签间完全重合的坐标，其他标签沿用原相似度、前缀规则和规范名称选择。只把有效映射用于内存和数据库归组。未追溯拆分以前的合并记录。
+
+`serve()` 与换批在选满至少 5 张且整批缺少可识别的观看风格时，会尝试从现有候选中换入一张易读内容。
+按 `scoring_key` 区分跨平台条目，原始相关度和当前排序分与被换卡片的差距均不得超过 0.10。
+批首保留，已经达到配额的方向不能再增加。此规则仅约束选满后的补位。
+
+`recommendation.exclusion.partition_disliked_items(items, disliked_topics, fields=...)` 按输入顺序返回未命中项与仅命中短语的项。完全命中结构化主题的记录从两个列表中移除。每批只规范化一次避雷词，结构化主题包括 `topic`、`topic_label`、`topic_key`、`topic_group` 和 `pool_topic_label`。短语还可命中原始及改写后的展示标签、标题、作者、简介、正文和各个标签。JSON 数组按单个标签解码，互不拼接。
+
+`recommendation_dislike_fields(content, topic_label=...)` 提取原卡片的结构化主题和文本。`filter_recommendation_objects(items, disliked_topics)` 对生成后的推荐按原顺序检查，再交给界面转换。两个作者名分别匹配，避免跨字段拼成短语。没有合适候选时允许恢复仅命中短语的卡，精确主题禁用始终生效。
+
+`profile_views.prioritize_automatic_search_terms` 复用第一组结果安排优先级，其余词在后面保持原次序。推荐出口的过滤及空窗回退策略独立生效。
+
+`filter_recommendation_rows(rows, disliked_topics, *, restore_on_total_fuzzy_match=True)` 与推荐引擎共用该判断。整批没有安全候选时，普通列表可以保留仅命中短语的卡片。单条推送传 `False`，禁用这项回退。详见[推荐出口回放](../testing/2026-12-28-recommendation-quality.md#避雷词与原始标签)。
+
+`recommendation.copy_validation.is_model_copy_artifact(value)` 同时检查误填入展示字段的整段模型回答和语气设置。仅当同一字段出现至少两种不同的语气项目且各自取值符合 `soul.tone` 的词表时，才按语气回显处理。
+
+`recommendation.copy_validation.mismatched_copy_indices(items, expressions)` 在本地比较推荐语和每条标题、简介、正文的不同连续四字片段，忽略大小写、空白、标点。本卡有独有片段或作者、主题命中时保留。否则，至少七个不同片段须来自同一张其他卡且为其独有。若还有与本卡共有的片段，须全在该卡中出现，且其独有片段须占推荐语不同片段的六分之一以上。不同卡的证据不累加。命中时整对文案和标签作废。短改写和混入少量错误细节可能无法检出。[回放与限制](../testing/2026-12-28-recommendation-quality.md#文案与原文归属)。
+
+该函数也独立检查明确的开头署名，例如“作者名：正文”。本卡与其他卡作者均已知，署名包含至少四个有效字符，与另一作者全名一致且本卡无相关证据时才拒绝。核对项包括本卡署名、标题、简介、正文和主题。普通句中提及和未署名文案仍按原文核对规则处理。
+
+`serve(expression_mode="realtime")` 回退到该卡的完整既有文案和标签，两者不齐时按已有中性规则处理。`drain_pending_expression_copy()` 在重试时保留原批候选做本地检查，只有缺项进入新提示。有效文案立即写入，单个剩余缺项等待正常下一轮。
+
+`drain_pending_expression_copy()` 和 `precompute_pool_copy()` 仅在同一原始批次内记住已判重或已写入的理由。前者可以用新理由修复，后者不会被后续的重复回复撤销。按文本清理后的完整字符串比较，标签可复用。集合只在本地参与校验，独立批次和下一轮补写各自重新开始。
+
+`drain_pending_expression_copy()` 与 `precompute_pool_copy()` 的批次共享本轮的停止标记。调度器调用时首轮至多并行两批，每批 30 条。临时故障按原类别和最长等待时间返回 `ExpressionCopyTransientError`，鉴权失败与无服务保留原异常类型。两条路径的 `completed` 都累计所有批次的实际进度。下一轮从持久待办重新取数。单纯回复缺项仍按原请求预算修复。
+
+经典模式下，CLI 的 `recommend` 和 API 都在候选选择时使用 `PoolCurator`。独立 CLI 先把来源发布日期偏好写入当前数据库实例，再向排序器传入 B 站偏好。实时文案只为选出的候选生成。参见[命令行验证](../testing/2026-12-28-recommendation-quality.md#命令行推荐)。
+
+`PoolCurator.build_context()`、`build_context_from_rows()` 和两种候选评分方式共享按平台区分的作者反馈。数字 ID 相同且平台一致时减 0.20。双方都缺数字 ID 时，读取 `author_name`，空值再取 `up_name`，忽略大小写和多余空白。匹配仅减 0.015，相当于默认相关性相差 0.05。未知来源、跨站网页、条目目录和匿名占位名不做昵称匹配。保留原有的主题与系列反馈，作者规则不直接过滤内容。参见[回放验证](../testing/2026-12-28-recommendation-quality.md#作者反馈)。
+
+`PoolCurator.build_context_from_rows()` 还会记录同时收到两种相反反馈的大类。该标签若在任何有效反馈中也是细主题，或是那条反馈唯一的标签，则保留原有反馈分。其余冲突大类只看候选的明确细主题。异步评分沿用相同规则，无须为已知冲突额外生成向量。
+
+`PoolCurator.score_candidates()` 与 `score_candidates_async()` 会检查仅展示过一次的获赞或收藏主题。细主题精确相同、双方都有不同于细主题的大类、两个维度都没有多次出现且候选距最高相关性不超过 0.05 时，每个细主题最多一条候选按去掉点赞加分和重复扣分的分数参与竞争。原本的分数若更高则保留。该候选仍受来源、时效和发布日期影响。命中作者、主题或系列的负反馈以及新兴趣超额限制时不放宽。阈值沿用已有的 5 个百分点取舍，见[回放](../testing/2026-12-28-recommendation-quality.md#57--短历史中的点赞和收藏)。
+
+`ScoringContext.with_profile(profile)` 返回新的评分上下文，保留符合归档设置的活跃兴趣名及其中权重在 0.70 至 1.0 的子集。无需模型、向量或数据库请求。没有画像时仍按原有历史与反馈评分。
+
+原前三条的细主题或大类中只要有一项命中活跃兴趣，就保留原排序分数，避免把唯一的探索机会换成另一项熟悉的内容。
+
+只有前两条有互不重叠且近期未出现的明确大类和细主题，第三条也不是探索、已有兴趣或有正向加分的内容时，才考虑一个候选。候选大类须与高权重兴趣同名，在历史中只出现过一次，两次均有独立细主题。候选细主题与近期和前两条不能重复。负反馈、混合大类中的点踩、已重复或超出放大预算均不能靠本规则抬高分数。候选距全池最高相关性至多 0.05，相对前两条中较低者的优势不超过 0.05，且比第三条至少高 0.10。只减免超过 0.10 相关性差值的大类扣分，所得分数仍低于第二条。此处是多样性选批前的评分，MMR、日期与平台约束仍生效。
+
 `RecommendationEngine(..., batch_platform_cap=0)` 接受每十张卡片的同平台软上限，配置入口为 [scheduler.batch_platform_cap](config.md#推荐批次的平台分散待发布)。零值和单平台候选沿用旧选择器。此选项仅影响经典推荐的新批次，Director、历史展示、反馈键、`serve` / `reshuffle` / `append` 的参数与返回结构均保持原样。
+
+`serve()` 和 `serve_with_result()` 的素材加分沿用原公式。只统计有内容编号和封面地址的候选，缓存覆盖率恰好达到 60% 时可参与加分。弹幕要求至少一条已缓存的摘要向量。`precompute_delight_scores()` 在文案齐全、有封面且相关分达到本次加分门槛、低于满分时才首次请求兴趣向量，同轮共用结果。其他卡片照常同步推荐语、标签和原分数。候选图片的后台准备流程不变。
+
+同页的 `serve_with_result()` 两种加分按完整兴趣名共用成功结果。临时表离开本次调用即丢弃，原有向量服务缓存继续生效。单个兴趣的读取异常、空值或无效向量不进入临时表，下一条加分路径可以再次读取。失败日志不包含兴趣名。
+
+`serve()` 和 `serve_with_result()` 只把数值有效、平方和有限且大于零的向量计入素材覆盖。历史视觉偏好按维度核对喜欢与不喜欢的中心向量，每种维度只计算一次正负中心的重叠情况，保留原有加分与扣分。`precompute_delight_scores()` 区分正常未命中和异常结果，只有前者可按原规则补取封面。单条封面异常不影响其他卡片的备货。
+
+`ScoringContext.with_profile()` 仍只给有效的活跃兴趣提供细主题扶持。`serve_with_result()` 与 `precompute_delight_scores()` 先按完整避雷列表筛选兴趣，再取最多八个作为向量匹配目标。全部冲突时保留候选原分，不请求这些兴趣向量。推荐卡片本身的准入检查照常执行。
+
+`serve()` 和 `serve_with_result()` 只收集 B 站视频的有效编号用于弹幕与关键帧。查询弹幕时先按编号去重，命中后的加分仍按平台与内容身份记录。整页没有 B 站视频时跳过这两种查找。
+
+历史视觉偏好与关键帧都按中心向量的实际长度分组。当前维度已知时只使用相同维度，未知时仍可使用唯一可比较的组。`serve_with_result()` 的关键帧路径对每个视频逐帧查缓存，忽略错误和不可比较帧。同一视频若仍有多个可用维度，跳过本次关键帧加减分。每种维度在同次关键帧计算中只比较一遍正负中心，最大相似度和分差门槛不变。
+
+### 推荐文案与补分类
+
+`generate_expression()`、`drain_pending_expression_copy()` 和 `classify_pool_backlog()` 共用已核对冲突的正向列表。实时文案的逐卡兴趣也会清空命中避雷的分类名，保留合适的细分标签及其权重。入参、输出、重试和库存规则不变。
+
+实时文案通过 `content_interest_candidates()` 选择标签，并与发现评分共用 `soul.interest_matching`。两者都优先使用本卡可见的原文明示词。实时文案按向量维度分开匹配，本批相同文本只发起一次向量查询，仅复用成功结果。下一批可重新尝试失败的查询。只配置一个兴趣或未启用向量时不做向量请求。单卡 `generate_expression()` 与实时多卡共用此入口。后台预生成沿用原有画像。
+
+当一张卡或一整批卡的兴趣排名相同时，`profile_interests` 保留已选顺序。分卡的 `related_interests` 也保持该顺序。这样批量合并不会让通用权重较高的旧兴趣挤到内容匹配项前面。
+
+`generate_expression()` 和 `serve(expression_mode="realtime")` 会保留最多五个原文明示兴趣。启用向量匹配且明示词不足三个时，只用通过相似度校验的兴趣补到三个。缺少证据时允许留空。
+
+未配置向量服务、服务暂不可用、兴趣向量维度不兼容时，先在每条内容里做完整短语匹配。同一批只有一部分卡片命中时，未命中的卡片省略 `related_interests`。都无法用向量判断且没有直接命中时，继续共享原来按权重排序的最多五个兴趣。这个回退同样适用于单卡。只配置一个兴趣时无需查询向量。
+
+`generate_expression()` 和 `serve(expression_mode="realtime")` 通过 `content_interest_candidates()` 读取按权重排列的正向提示。开启归档过滤后，旧领域与子兴趣均不进入匹配。命中当前避雷表的兴趣名也从原文、向量和备用提示中排除。原始画像和历史记录保持不变。
+
+生成文案时，`_profile_blocks()` 在计算各层缓存键之前调用 `omit_empty_content_profile_fields()`。从空字段变为已填写时，对应层会重新生成。补分类保留原有画像格式。
+
+`serve(expression_mode="realtime")` 和 `generate_recommendations()` 仍走 `recommendation.expression`。单条请求沿用单条格式，多条按后台已有的 30 条上限分组，复用同批成功的兴趣向量。候选各自保留最相关的五项兴趣和原有顺序。乱序答案按唯一 ID 校验，不能定位、文案重复或服务不可用时复用该条已有的完整文案和标签。缺少完整配对时仅引用标题、作者或主题，不把内部评分理由、推测的用户状态或未见内容当事实。限流、免费组件明确拒绝任务或服务中断后，本轮剩余组沿用各自的已有文案。最终时效检查仍在模型调用之后。实时结果只进入本次推荐历史，后台文案生成仍独立写池。
+
+`classify_pool_backlog()` 按行验证分数，布尔值、非有限值、范围外的数或无法解析的字符串沿用已有的 `classification_failed` 标记与 0.01 占位分。批量文案出现非对象行时仍核对并写入其它候选。
+
+`classify_pool_backlog()` 所用的旧式补分类在回复含 `id` 时也按编号绑定。无法识别的编号以及多个标识无法指向同一条时，相关行沿用分类失败处理。整批都缺少标识且条数吻合时保留原先的顺序兼容。
+
+`generate_expression()` 与批量生成都会在应用后台简介长度上限之前比较完整标题和简介。两者完全相同时只传标题，不改缓存。只要简介和标题不同，就不会基于两者的相似性省略简介。
+
+单条和批量写回同时要求非空字符串 `topic_label`、`expression`。模型先回显空模板再输出结果时，解析器可在同一回复中找到有效答案。批量输出要求使用含 `items` 的 JSON 对象，仍接受直接返回的数组。两种格式都按 ID 核对，即使顺序改变也不按位置猜配。
+
+生成与 `Database.update_pool_copy()` 共用整段回答检测。把完整模型结果塞进单个字段的行不计入生成成功数。`serve()` 对历史池里的此类文案或主题使用已有回退逻辑，不回写原始记录，惊喜候选也不会把这类字段当作展示理由。
+
+`drain_pending_expression_copy(..., max_extra_requests=6)` 的预算在每个原始批次内独立生效，设为 0 时只做首次尝试。已成功的文案不再重发，单条推理耗尽不会取消已排定的其它子批。鉴权失败、限流和取消仍直接传播。
+
+`generate_expression()` 和 `drain_pending_expression_copy()` 的参数与返回值不变。文案请求保留原发布时间和评估时间，缺失时不补当前时间。后台批量简介仍最多 400 字符，正文不截断，零分照常传递。单条和批量共用画像层缓存的紧凑渲染模式。
+
+补分类与发现评分共用 `eval_payload.parse_batch_evaluation_payload()`。完整的编号映射无需重发，重复字段、截断分数或映射编号冲突的行不能作为有效成绩写回。仍按补分类自己的失败标记和批次策略处理。
+
+批量文案用 `r0` 起的短编号，跳过原批中所有已有 `bvid` 与 `content_id`。短编号仅用于这批请求和它的拆分重试，不改变对外 ID、链接、缓存键或推荐历史。重试只发送缺项，但仍按原批核对编号与证据。已完成条目的编号不能重新分配，同一站内编号在拆批后也不能突然变成唯一匹配。只对单条请求的唯一回答容许省略标识。相同候选收到两份回答会被排除。可核对的同批文案照常写入，其余沿用有界拆批或留待后续处理。旧池补分类保留全无 ID 且数量相符时的顺序兼容逻辑。
 
 ### 自定义网站归属
 
@@ -194,9 +352,17 @@ cover bonus 仍由前者单独控制。
 
 2026-09-08：公开方法签名、候选窗口和返回协议不变；批次选择内部仅复用同一候选对的精确余弦值，下一批重新计算，完整多样性规则与补满流程保持不变。
 
+`spread_platforms` 的 `embeddings` 可传入原始列表或已准备向量的只读映射。推荐接口仍接收原始列表。复用范围限于一次批次选择，退让到候补区的卡不参与更新。
+
 桌面 Web 的后台恢复、配置应用和状态水合在本地已有推荐卡片时只同步 runtime / 库存，跳过可能触发首屏 `serve()` 补池的 `GET /api/recommendations`；空列表首屏与用户明确手动刷新仍读取推荐快照。该边界不改变 `reshuffle` / `append` 的显式消费契约。
 
 ### RecommendationEngine
+
+`serve()`、换批和追加在选片与补位后保留首条。其余位置避开上一条的粗主题，优先展示本批出现次数少的主题，同等条件下保持选片顺序。若某一主题超过剩余位置的一半，先用掉一个该主题的名额才能留足间隔。此步只调整批内顺序，缺少主题的卡片分开处理。可选的平台分散仍在交错后执行。
+
+`serve()`、`reshuffle_recommendations()`、`append_recommendations()` 对入选窗口使用同一算法。部分向量可用时，MMR 取每个候选与已选集合的最大非负余弦相似度 `s`。无有效配对时用当前剩余候选已测到的 `s` 中位数，均无可比向量时惩罚为零。空、零范数、非有限向量或维度不符的配对不作比较。有效且正交的向量保留实测零。分数为 `α × 排序分 − β × 0.25 × 相关性权重 × s`，默认 `α = β = 0.5`，有默认 Curator 时相关性权重为 0.30，直接使用原始相关性时为 1。没有有效向量时仍使用主题与风格约束。此步骤无模型调用。
+
+`await engine.warm_mmr_embeddings(items) -> int` 对有内容的候选预热普通文本向量，返回已有缓存或获取成功的条数。实时兴趣匹配与换一批均取 `item.embedding_text(lookup_cached=...)`。整条内容只含重复标题时，已有向量在原键下复用，缺失时后台按一份标题预热。换一批只查缓存，缺失的候选仍可按文字规则参与。旧版仅按 160 字简介预热的键可能需在下次后台预热时补齐。
 
 `record_feedback(..., event_id=...)` 可接收已写入的反馈事件 ID。CLI 传入该 ID，供存储层区分重试和用户后续选择。直接调用者仍可省略。
 
@@ -281,10 +447,25 @@ zhihu_only = await engine.reshuffle_recommendations(
 - 如果候选缺少 `topic_key`，才退回 `tags` 和标题/来源兜底做软限流
 - 快路径现在不会现场调用 LLM，也不会再给整批卡片写同一个 fallback topic；只消费 pool 里已经预生成好的 `expression/topic_label`
 - 真实引擎路径不再由 API 单独预查库存；`PoolServeSnapshot` 在同一读事务内判断空池并返回 `items=[]`，随后按 30 秒 debounce 触发后台补货。没有 `*_with_result()` 的兼容 adapter 仍使用旧 API 前置短路
+- `serve()` 参数不变。支持 `backfill` 的存储适配器收到 `PoolServeBackfill(target, excluded_bvids, disliked_topics)`，按本页所需条数判断缺口。补位时只选尚未出现在窗口中的安全候选，与原候选一起排序。最终仍按最新画像复核。旧签名适配器继续使用原窗口。
+- `seen_bvid_matches(bvid, source_platform, seen_bvids)` 只将 BV 裸编号视为 B 站或缺少平台的旧卡别名。`PoolServeBackfill.eligible` 对请求明确指定的 `excluded_bvids` 仍按传入标识排除。
+- 经典选卡使用 `sources.identity_keys.author_key()` 比较作者。编号优先，署名只在同一平台内比较。
+- `PoolCurator.build_context()` 和选卡快照纳入有时间记录的惊喜卡偏好。两处操作同一内容时只计最新选择。历史页保留普通卡当时的反馈，视觉画像仍按原开关和更新周期读取封面。
+- 经典 `serve()` 只返回 SQLite 实际提交的卡。若等待过程中内容被看过或收到直接差评，本次可能少于请求条数，已发出的实时文案请求仍产生用量。
+- `drain_pending_expression_copy()` 签名不变。给定写作预算时，按日期筛选后的实际待写项占用名额。取消限制即可重新选出此前跳过的卡片。
+- `drain_pending_expression_copy()` 在写作锁内同步独立引擎的画像快照，后台优先使用实时偏好。`recommendation_row_matches_exact()` 接受已规范化的词集合，可在遍历时复用。
+- `DislikeMatcher(disliked_topics).match(row)` 以本次遍历的偏好快照判断一条内容，返回 `exact`、`phrase` 或 `None`。精确主题优先于短语。整批分组与逐条读取共用判定。
+- `DislikeMatcher.match_topic(label)` 针对一条纯文本主题，核对原词及开头带井号时的别名。限定短语按原词判断，`C#` 末尾的符号保留。省去空卡片字段的规范化。
+- 首页和只读预览的分段扫描共用 `DislikeMatcher`。同系列上限按整页累计，继续读取不会另开名额。合适的历史足够时不再触发额外的取画像与推荐流程。
+- `select_pending_notification(database, *, disliked_topics, min_confidence=0.82)` 以当前偏好请求一条可用通知。旧适配器只返回一条时对原行做检查，命中即返回空。输出仅包含推荐 ID、内容 ID、标题和推荐理由。
+- `count_pending_expression_copy_demand()` 和 `drain_pending_expression_copy()` 分别读取最新的 `PoolCopySnapshot`。持锁补写时根据同一份库存计算差额并选出候选。无补写目标时保留原有按批领取方式，旧适配器仍可沿用独立计数和读取。
+- 有其他合适卡片时，短语命中项不产生待办。若库存只剩短语命中，可按原规则补写。短类别词仍只比较结构化主题，临时跳过不改变原记录。
 - 若引擎内部发现可用池为 0，或候选被持久化已看账本过滤到 0，会直接返回空数组，跳过 curator scoring、MMR embedding 和推荐历史写入
 - 候选读取必须满足统一 admission 分数门：`content_cache.relevance_score >= [discovery].admission_min_score`。API 读取历史推荐时也会过滤 `recommendations.confidence` 低于同一阈值的旧行
 - 如果某条候选暂时还没预生成好推荐文案，这两个字段会保持为空，交给前端直接隐藏
 - 命中候选后会在 serve DB worker 的同一独立短事务中写入 `recommendations` 并把对应池子项标为 `shown`；只有原子 commit 成功后才调 inventory callback
+- `serve()` 和 `serve_with_result()` 仅返回最终写入成功的卡片。内置 SQLite 写入会再次检查严格发布日期，日期不符时保留卡片的备货状态。
+- `PublicationDateWindow.contains_value(value, now=...)` 复用发布时间规范化并用闭区间判断，缺失或无效时返回 `False`。`evaluate_publication_preference()` 和存储层使用这一方法。
 - API 仅在返回非空新批次时记录一条 `reshuffle` 事件，metadata 保留有界的排除 ID、返回 ID、批次大小与平台作用域；它是中性的批次导航动作，不触发逐内容 `dismiss` 或批量画像负反馈
 - API 先用 `ServeResult.pool_counts_after` 发布无需扫描的扣减库存，再在响应关键路径外读取精确 runtime pool 字段并发布收敛快照；其它客户端只同步库存提示，不得因此替换当前推荐列表
 - runtime 会把 discovery pool 持续补到 `pool_target_count` 个“真实可换”候选，默认目标现在是 `300`（允许配置到 `600`）；达到目标后停止 discover，等可换数掉回目标以下再补货。raw 素材库存不是 `pool_target_count` 的硬上限：当 topic window、预生成、分类或 XHS token 让 raw 与 available 之间存在折损时，raw 可增长到 `max(pool_target_count * 2, pool_target_count + 120)`，再由 raw ceiling trim 控制成本。补货和 trim 会按 `[scheduler.pool_source_shares]` 做平台级配比：B 站默认为 5，GitHub 等其余十一个 canonical source 默认均为 1，但除 B 站外默认关闭；显式启用某个平台后才会按保存 share 获得配额。少量补货时 discovery 会收缩 LLM 评估窗口，只评估可被当前平台可换缺口和 raw headroom 吸收的过采样候选
@@ -353,9 +534,12 @@ count = await engine.precompute_pool_copy(
 - 批量池文案与单条表达 prompt 保留完整 `body_text`；200+100 head/tail 方案在真实 Reddit 质量门中造成明显排序与准入回归，不能用 token 节省覆盖内容语义
 - 批量表达对每条候选单独带上 `published_at` / `published_label` 与该条自己的评估时刻 `evaluated_at`（同批候选可能在不同轮次完成评估，不能共用一个生成时挂钟）；文案只能据此判断时效，字段缺失时禁止写“最新 / 刚发布 / 近期”，也不得猜年龄
 - 批量调用若命中 provider 限流 / cooldown / quota，不会再逐条调用 LLM；这些候选继续保持文案空值，等待下一轮后台预生成
-- 批量响应解析失败、缺少可验证 ID 或产生跨视频重复文案时，后台 drain 会在当前 worker 内递归拆半重试；只有拆到单条仍失败时才走单条表达兜底，因此默认 30 条 batch 不会因为一次弱模型输出异常直接放大成 30 个并发请求
+- 批量响应解析失败、缺少可验证 ID 或跨视频文案重复时，当前工作协程只给缺失项安排更小的子批，同层优先。仅余一条异常文案时保持待处理，等下次正常领取，避免再发整份画像。
 - 批量文案和推荐池分类调用复用 prompt 内 compact profile，并在兼容的 LLMService 路径上跳过额外 core memory 注入；这些调用还会复用共享画像分层缓存，画像核心 / 兴趣不变时保持前置 prompt block 完全相同。这只改变 token / prompt-cache 形态，不改变排序、入池 gate、评分 rubric 或文案策略。Delight score 预计算已改为零 LLM 的 Evo 结果复用路径
 - 批量文案并发由 `_expression_lock + expression_batch_concurrency(default=2)` 控制：多入口不会抢同一批候选，同一次 drain 内也只会有两个文案 batch 同时打 LLM；拆半重试在 worker 内串行执行，不额外创建嵌套并发任务
+- `drain_pending_expression_copy()` 的拆批请求发送前按本轮领取量重新读取待办，只保留仍在目标范围内、内容身份及模型可见素材与首轮相同的原卡。继续使用首轮编号、归属检查与总请求预算，无新卡加入。素材变动后可由下一轮重新读取。首轮已发出的请求不受此检查影响。
+- 最初一组按 `expression_batch_concurrency` 并发派发。初始并发名额以外的批次也在发送前复核，整批都不需要补写时直接跳过。
+- `drain_pending_expression_copy` 用实际写入数汇报进度。每批写入前复查原卡的主题，实时偏好为空时同样有效。对已经失效的原卡，即使返回有效文案也不计入进度、不视为漏答，其余缺失项继续按原规则重试。仅提供 `update_pool_copy` 的外部适配器保留逐条写入语义。
 - `copy_ready_target_count > 0` 时，每次 drain 都在 expression lock 内按 `max(copy_ready 水位缺口, min(公开 available 缺口, admitted_pending_available))` 重新钳制领取量，并先领取补齐后能进入 topic 展示窗口的行；只有 copy-ready 水位本身不足时才继续领取深层 backlog。API、CLI 和 OpenClaw 在构造引擎时同时注入钳制后的 copy 水位与 `pool_target_count`。`copy_ready_target_count = 0` 保留旧版排空全部 pending backlog 的显式回滚语义
 - 成功后把结果回写到 `content_cache.pool_expression / content_cache.pool_topic_label`
 - 生成失败时不会写 profile 级统一 fallback，而是保留空值，交给 popup 隐藏
@@ -519,7 +703,27 @@ Content-Type: application/json
 
 惊喜与普通推荐互斥：被惊喜通道认领的内容（已作为惊喜送达过，或 delight 分数达动态阈值、正式 `pool_expression / pool_topic_label` 已就绪，且 `delight_reason / delight_hook` 已同步为它们的精确快照）会被 `get_pool_candidates` / `count_pool_candidates` 的 servable 闸门排除，普通推荐 serve 与「还有 N 条」计数都不会再出同一条内容。认领不接受可能来自旧版的任意非空 `reason/hook`；尚未生成正式文案或快照尚未同步的行不会被认领，前者仍可进入 expression-copy backlog，后者等待 profile-aware scorer 决定是否进入惊喜。
 
+### 离线检查
+
+`scripts.benchmark_recommendation_quality.run_quality_benchmark()` 异步返回 `QualityReport`。它调用正式的 `serve()`、`reshuffle_recommendations()` 和待展示历史读取接口。样本手工标注与虚构画像的关系，不读取本机用户数据。模型计数器只记录尝试，不发送请求。该工具用于版本间回归检查。
+
+`scripts.benchmark_recommendation_history.replay_history(path)` 同步返回 `HistoryReport`。给定已存在的 SQLite 文件，按 `serve_batch_start_id` 分组。缺少编号时按同秒近似分组，`inferred_windows` 标出近似批数。仅把 3 至 10 条、分数与原记录一致、生成前完成评分且无隐藏项的完整列表用于排名对照。最近 30 条推荐信号和最近 30 个有明确反馈的内容只取生成前可用的记录。未读取当前画像或向量，未调用模型。`opened` 为 24 小时内按推荐编号和 BVID 同时匹配的点击，同一条只计一次。`fresh_strong_top3` 用标签、分差和过去反馈近似，无法判断用户实际兴趣。
+
+`HistoryReport.slots` 计原始合格候选数，`unranked` 单列本次重排未选中的数量。`Positions.total` 包括未选中的卡片上发生的后续操作。首位、前三与新题材指标只计真正有名次的卡。
+
+`replay_history(path)` 的历史信号、反馈和当前候选一起使用 `Database._with_search_topics_on`。旧快照缺失检索台账或必要列时沿用存储主题。无法确认使用时间的搜索词不补入，不改变原库。
+
+`scripts.benchmark_token_inputs.run_recommendation_workload()` 在队列准备完毕后应用日期设置，在评分完成后改变避雷词。`usable` 是已写文案中符合预先标记条件的卡数。`blocked_shown` 是两页中命中预标记日期或避雷限制的卡数。`restored` 计放宽日期后待评的数量。两页合计十张，回放不联系 B 站或模型供应商。
+
 ### PoolCurator
+
+`prioritize_batch_alternatives(rows, dislikes)` 处理经典首页与预览的可见卡片。用户点「不感兴趣」后，下次读取可让同批其他内容提前。命中信号限规范化后的相同细主题、同一系列或同平台数字作者 ID。大类和显示名不能单独触发。替代项的置信度可以更高或持平，较低时与每张被越过卡片的差值不得超过 0.02。先保留两组各自顺序，尝试整组调整，若重复增加再尝试逐项移动。批内和全屏都检查细主题和大类的相邻重复与前三重复，不增加任何一项。无反馈、无替代、改票成喜欢都保留原序。
+
+如果上述移动增加了作者或系列重复，保留调整后的首条和所有命中项的位置，仅尝试交换一对相邻、置信度完全相同的替代项。作者间距按平台识别，可用有效显示名补足。交换须减少至少一处新增重复，且相较交换前，批内和全屏的作者、系列、细主题和大类四组指标逐项不增加。没有合适的交换就保留降权结果。
+
+`prioritize_ranked_alternatives(selected, ranked, feedback)` 复用经典选片的近期反馈快照，放在贪心或增量 MMR 的主题交错之后、可选跨平台调整之前。首条固定。第二、三条若命中点踩的具体主题、系列或同平台数字作者 ID，且没有命中喜欢或收藏，才尝试把连续关联项之后的第一张卡提前。替代卡不得关联点踩的主题、系列或作者，混排前须比它越过的每张卡都靠前，原始相关分最多低 0.05。检查前三条和全批相邻的主题、作者与系列重复，允许前三条观看风格更集中。复用预排序与本批名单，在选片线程内执行。
+
+`space_tied_styles(selected, *, score, broad_topic, feedback, embeddings, similarities)` 在经典策展混排中复核同分卡片，位于点踩复核之后和可选跨平台调整之前。只尝试交换同平台、同层、相关分与综合分都相等的第 2、3 条或第 4、5 条。两项都须有确定且不同的风格，不把探索卡后移，不移动关联近期反馈的内容。只消除已有风格重复，不产生新的同风格或关联主题、系列与作者相邻。批内有向量时，新旧外侧相邻关系都须有同维可用向量，逐边保证余弦相似度不升。沿用本批相似度缓存，未引入模型调用。
 
 ```python
 from openbiliclaw.recommendation.curator import PoolCurator
@@ -550,10 +754,12 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 | `relevance` | 0.30 |
 | `freshness` | 0.10 |
 | `topic_fatigue` | 0.25 |
-| `source_monotony` | 0.15 |
-| `serendipity` | 0.20 |
+| `source_monotony` | 0.0075 |
+| `serendipity` | 0.0075 |
 
-`serendipity` 加分只对 `explore` 来源发放（满额 1.0）。其余任何 strategy —— 包括 `trending` —— 一律为 0.0：来源只是上下文，不能凭发现路径白拿 rec_score（issue #90）。
+`PoolCurator.score_candidates()` 与 `score_candidates_async()` 都按上表取默认值。仅 `explore` 获得探索加分（#90）。当一张卡来自近期反复使用的策略、另一张来自未出现的 `explore` 时，二者的来源分差最多为 0.015，等于默认相关性权重乘以 0.05。题材、时效、反馈和后续多样化仍能独立影响排序。显式传入的 `ScoringWeights` 保留自定义取值。
+
+两个评分入口均取细主题和大类重复度的较大值。若历史不足 20 条，候选大类恰好出现一次，前后两条均有不同于大类的细主题，且本条细主题从未命中近期历史，则只对这一次大类重复用 20 作分母。默认权重下仍扣 0.0625 分。两个细主题相同、缺失、语义匹配，或大类多次出现时继续使用原公式。反馈分、兴趣放大保护和批内分散规则独立生效。
 
 `freshness` 现在表示 publication-time temporal bonus，不再读取 `discovered_at`。只有 `breaking/current/versioned`、有效 `published_at` 且分类置信度至少 `0.60` 的候选参与：半衰期分别为 1 / 14 / 60 天，类别权重为 0.85 / 0.60 / 0.30；置信度 `>=0.80` 使用完整权重，`>=0.60 且 <0.80` 使用半量，低于 0.60 为 0。`evergreen/historical/unknown`、缺失/无效/明显未来时间全部保持中性，不会把发现时间冒充发布时间。
 
@@ -570,14 +776,17 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 #### 关键数据结构
 
 **FeedbackSignals**：追踪用户反馈信号，包含以下字段：
-- `disliked_up_mids` — 被 dislike 的 UP 主 mid 集合
+- `disliked_up_mids` 保留 B 站点踩作者的数字 mid，兼容只传这个字段的调用方。
+- `disliked_authors` 保存其他平台的数字作者编号及无编号时的有效显示名，每个键都含平台。
 - `disliked_topic_keys` — 被 dislike 的话题键集合；每条反馈同时收集候选的
   `topic_key` 与 `topic_group`
 - `disliked_franchises` — 被 dislike 内容所属 franchise / IP 集合，用于同 IP 软降权
-- `liked_topic_keys` — 被 like 的话题键集合；同样同时收集 `topic_key` 与 `topic_group`
+- `liked_topic_keys` 保存点赞和收藏内容的 `topic_key` 与 `topic_group`。
+- `liked_subjects` 只记录点赞或收藏内容中明确且不同于大类的细主题，用来判断首次后续推荐。
+- `mixed_topic_groups` 保存由明确细主题区分的正负反馈共同指向的大类。这些标签仍参与精确命中检查，避免额外的向量调用。
 
 候选评分会在细粒度 `topic_key` 和粗粒度 `topic_group` 两个轴上匹配这些反馈集合。
-任一轴命中就施加一次对应的 like/dislike 软调整；两个轴同时命中仍只调整一次。
+通常任一轴命中就施加一次对应的软调整，两个轴同时命中仍只调整一次。命中 `mixed_topic_groups` 时只按其余标签的精确匹配调整。
 
 **ScoringContext**：评分时的上下文快照，包含：
 - `recent_topic_keys` — 近期已推荐话题键列表
@@ -618,10 +827,17 @@ B 站候选池打分保留历史 `weight` 语义：范围外候选的最终分�
 
 ```python
 # 从当前数据库状态构建评分上下文
+# recent_topic_keys、recent_topic_groups、recent_sources 各行对齐，缺失时保留空串。
+# 两条主题轴与 disliked_franchises 都折叠多余空白并统一为小写。
 context: ScoringContext = curator.build_context()
 
 # 对候选列表评分，返回 scoring_key → rec_score 的映射（不修改输入）
 scores: dict[str, float] = curator.score_candidates(candidates, context)
+
+# 供显式选择语义匹配的异步调用方使用，常规首页仍使用上面的同步评分。
+semantic_scores = await curator.score_candidates_async(
+    candidates, context, embedding_service=service
+)
 
 # 聚合比较含 bonus 排序与 no-bonus 反事实；不改变 scores/serving
 audit = curator.build_temporal_ranking_shadow_audit(candidates, scores, context)
@@ -691,6 +907,8 @@ report: PoolHealthReport = curator.check_pool_health()
 如果候选内容明显命中 `disliked_topics`，prompt 不允许把该避雷项包装成“你一直喜欢这个”。表达层最多保守说明它与已知雷点的差异化理由，避免在已经被用户明确排斥的方向上热情背书。
 
 `classify_pool_backlog()` 对旧版本遗留、人工导入或异常恢复后已经在 `content_cache` 里但尚未分类的内容做 batch 评估时，也会从事件层读取近期 negative exemplars 并作为 `negative_examples` 传给同一个 evaluator prompt，默认 batch size 为 30。正常 XHS / 抖音 / YouTube ingest 现在先进入 `discovery_candidates`，由 discovery pipeline 统一评估后才 admission 到推荐池；这条分类路径保留为 recovery 安全网。
+
+该入口与发现评分共用 `recent_negative_exemplars`。无时区的 SQLite 事件按 UTC 处理，混入带时区的事件时保留其余有效示例。
 
 ### 第四层影响：反馈回流到下一轮推荐
 

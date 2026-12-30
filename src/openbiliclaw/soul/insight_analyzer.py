@@ -12,9 +12,12 @@ from typing import Protocol
 from openbiliclaw.llm.base import LLMBudgetExhaustedError, LLMProviderError, LLMResponse
 from openbiliclaw.llm.json_utils import (
     DEFAULT_STRUCTURED_MAX_TOKENS,
+    extract_llm_json_groups_with_stats,
     extract_llm_json_list,
+    finite_model_number,
     format_parse_failure,
-    parse_llm_json_tolerant,
+    model_text,
+    model_text_items,
 )
 from openbiliclaw.llm.prompts import build_insight_prompt
 from openbiliclaw.llm.service import LLMServiceError
@@ -22,6 +25,7 @@ from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.soul.event_prompt_views import normalize_cognition_input_view
 
 from .profile import AwarenessNote, InsightHypothesis
+from .provenance_repair import is_mbti_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,22 @@ logger = logging.getLogger(__name__)
 # variants without merging distinct directions; can be tuned if users want
 # even tighter integration.
 _INSIGHT_DEDUP_SIMILARITY_THRESHOLD = 0.65
+# A bare status message is not evidence about the user. Match the entire
+# field, never a negative phrase inside an observation or a user quote.
+_NO_UPDATE = re.compile(
+    r"(?:本次|本批次?|本轮)?(?:暂无|没有|无)(?:新(?:增)?的?)?(?:数据|记录|更新(?:记录)?)[。.!！]?"
+)
+_DATE_ONLY = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\d{4}年\d{1,2}月\d{1,2}日)[。.]?")
+_INSIGHT_ARRAY_KEYS = (
+    "results",
+    "items",
+    "insights",
+    "hypotheses",
+    "data",
+    "output",
+    "list",
+    "array",
+)
 
 
 class SupportsCoreMemoryTask(Protocol):
@@ -70,6 +90,16 @@ class InsightAnalyzer:
         existing_insights: list[InsightHypothesis] | None = None,
         max_tokens: int = DEFAULT_STRUCTURED_MAX_TOKENS,
     ) -> list[InsightHypothesis]:
+        if awareness_notes:
+            awareness_notes = [
+                note
+                for note in awareness_notes
+                if note.trend.strip()
+                or note.emotion_guess.strip()
+                or not _NO_UPDATE.fullmatch(note.observation.strip())
+            ]
+            if not awareness_notes:
+                return []
         messages = build_insight_prompt(
             awareness_notes=[self._note_to_dict(note) for note in awareness_notes],
             preference_summary=preference,
@@ -94,7 +124,30 @@ class InsightAnalyzer:
         except (LLMProviderError, LLMServiceError) as exc:
             raise InsightGenerationError(str(exc)) from exc
         payload = self._parse_response(response.content)
-        return [self._build_hypothesis(item) for item in payload if isinstance(item, dict)]
+        core = soul_profile.get("core")
+        mbti = core.get("mbti") if isinstance(core, dict) else soul_profile.get("mbti")
+        label = model_text(mbti.get("type")) if isinstance(mbti, dict) else ""
+        hypotheses = [
+            self._build_hypothesis(item, mbti_type=label)
+            for item in payload
+            if isinstance(item, dict) and model_text(item.get("hypothesis"))
+        ]
+        # A model can quote a rejected claim or cite its own answer. Only
+        # exempt a verbatim observation, never a substring of a user denial.
+        claims = {self._normalize_text(row.hypothesis) for row in existing_insights or ()}
+        claims.update(self._normalize_text(row.hypothesis) for row in hypotheses)
+        claims.difference_update(self._normalize_text(row.observation) for row in awareness_notes)
+        for item in hypotheses:
+            item.evidence = [
+                line for line in item.evidence if self._normalize_text(line) not in claims
+            ]
+        # Normalization can discard every evidence element, e.g. when a model
+        # copies note objects or emits only placeholders. Do not promote a
+        # guess or consume the batch if it produced no supported hypotheses.
+        supported = [item for item in hypotheses if item.evidence]
+        if payload and not supported:
+            raise InsightGenerationError("LLM returned no hypothesis with text evidence.")
+        return supported
 
     @staticmethod
     def _merge_confidence(
@@ -253,46 +306,45 @@ class InsightAnalyzer:
         return merged
 
     def _parse_response(self, content: str) -> list[object]:
-        if not content.strip():
-            return []
         payload = extract_llm_json_list(
             content,
-            wrapper_keys=(
-                "results",
-                "items",
-                "insights",
-                "hypotheses",
-                "data",
-                "output",
-                "list",
-                "array",
-            ),
+            wrapper_keys=_INSIGHT_ARRAY_KEYS,
             allow_singleton=True,
-            item_predicate=lambda item: "hypothesis" in item or "evidence" in item,
+            item_predicate=lambda item: bool(model_text(item.get("hypothesis"))),
+            preserve_invalid_slots=True,
         )
         if payload is not None:
             return list(payload)
 
-        parsed = parse_llm_json_tolerant(content)
-        if parsed is None:
-            exc = ValueError("unrecoverable JSON")
-            logger.error(
-                "%s",
-                format_parse_failure(content, exc, label="insight generation"),
-            )
-            raise InsightGenerationError(
-                f"LLM returned invalid JSON for insight generation (raw_len={len(content.strip())})"
-            )
-        if not isinstance(parsed, list):
-            raise InsightGenerationError("LLM insight response must be a JSON array.")
-        return list(parsed)
+        # An explicit [] consumes the note batch. Repairing a truncated root
+        # here would silently advance the durable cursor or invent a claim.
+        empty = extract_llm_json_groups_with_stats(
+            content,
+            group_keys=_INSIGHT_ARRAY_KEYS,
+            root_list_key="hypotheses",
+            item_predicate=lambda obj: [obj[k] for k in _INSIGHT_ARRAY_KEYS if k in obj] == [[]],
+        )
+        if empty.payload is not None and not empty.salvaged:
+            return []
+        exc = ValueError("no complete hypotheses or explicit empty array")
+        logger.error("%s", format_parse_failure(content, exc, label="insight generation"))
+        raise InsightGenerationError(
+            f"LLM returned invalid JSON for insight generation (raw_len={len(content.strip())})"
+        )
 
     @staticmethod
-    def _build_hypothesis(raw_item: dict[str, object]) -> InsightHypothesis:
+    def _build_hypothesis(raw_item: dict[str, object], *, mbti_type: str = "") -> InsightHypothesis:
         today = datetime.now().date().isoformat()
+        evidence = dict.fromkeys(model_text_items(raw_item.get("evidence")))
         return InsightHypothesis(
-            hypothesis=str(raw_item.get("hypothesis", "")).strip(),
-            evidence=InsightAnalyzer._as_str_list(raw_item.get("evidence")),
+            hypothesis=model_text(raw_item.get("hypothesis")),
+            evidence=[
+                line
+                for line in evidence
+                if not _DATE_ONLY.fullmatch(line)
+                and not _NO_UPDATE.fullmatch(line)
+                and not is_mbti_evidence(line, mbti_type)
+            ],
             confidence=InsightAnalyzer._clamp_confidence(raw_item.get("confidence")),
             validated=False,
             created_at=today,
@@ -323,24 +375,10 @@ class InsightAnalyzer:
         }
 
     @staticmethod
-    def _as_str_list(raw_value: object) -> list[str]:
-        if not isinstance(raw_value, list):
-            return []
-        return [str(item).strip() for item in raw_value if str(item).strip()]
-
-    @staticmethod
     def _normalize_text(value: str) -> str:
-        return "".join(value.split())
+        return " ".join(value.split()).rstrip("。.!！?？ ")
 
     @staticmethod
     def _clamp_confidence(raw_value: object) -> float:
-        if isinstance(raw_value, bool | int | float):
-            value = float(raw_value)
-        elif isinstance(raw_value, str):
-            try:
-                value = float(raw_value)
-            except ValueError:
-                value = 0.5
-        else:
-            value = 0.5
-        return max(0.0, min(1.0, round(value, 4)))
+        value = finite_model_number(raw_value)
+        return max(0.0, min(1.0, round(value, 4))) if value is not None else 0.5

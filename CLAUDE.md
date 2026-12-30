@@ -117,9 +117,37 @@ byte-identical across calls**. So:
 3. JSON serialization MUST be deterministic: normally pass
    `ensure_ascii=False, indent=2, sort_keys=True` to `json.dumps`. A
    dict-key reordering is enough to break the cache prefix. The production
-   batch-evaluator candidate block is the deliberate exception: it must use
+   batch-evaluator candidate block must use
    `render_sparse_evaluation_json()` (canonical sorted compact JSON) and must
-   never be reserialized ad hoc at the prompt call site.
+   never be reserialized ad hoc at the prompt call site. Dialogue learning
+   uses `_compact_task_json()` for memory, inventory, anchor and turn.
+   Keep each hash, hypothesis, string and array order intact. Both insight
+   views and the compact-v1 awareness-with-confusions builder use this rendering
+   for stable profile sections and `_compact_task_rows()` for one complete
+   record per line. Use the same helpers for posture and role decisions,
+   keeping the ledger and the first 20 role signals in order. Leave legacy
+   awareness and plain awareness inputs unchanged.
+   Sponsored awareness renders `<current_evidence_ids>` as a compact array
+   of unique current IDs in first-seen order, separate from read-only history.
+   For single and batch recommendation copy, render the existing profile
+   layers with `PromptLayerRenderCache.render_json_layers(..., compact=True)`.
+   The unified keyword planner uses the same compact layer renderer. Bilibili
+   search, explore, merged and inspiration keyword data use `_query_json()` to keep sorted
+   keys and intact string arrays without indentation. Standalone Xiaohongshu,
+   X, Douyin, YouTube and TikTok search and hashtag generation use
+   `render_platform_query_json()` for the same named query view or its count
+   envelope, preserving every field and array position. The evaluation
+   prompts keep their own serialization contracts.
+   Ordinary soul profile builds use `_compact_task_json()` for preferences,
+   `_compact_task_rows()` for awareness and insights, and sorted JSON with
+   `indent=0` for history so each title and action keeps its line.
+   For grounded portraits keep each `sources` record on one line with
+   `_compact_task_rows()`. Use `_compact_task_json()` for `user_confirmed`
+   and `user_statements` in that order. Preserve all source indices.
+   Both preference views use `_compact_task_json` for stable preference and
+   `_compact_task_rows` for notes, insights and events. Pass `render=_query_json`
+   for events to retain the space after keys. Measure the actual rendering
+   when fitting independent chunks.
 4. Reference the system prompt's "see user message for X / Y / Z"
    contract explicitly so the LLM knows where to find each variable.
 5. Any prompt that carries the user profile MUST serialize it through a

@@ -32,6 +32,7 @@ snapshot diff rather than using regeneration to hide an accidental relocation ch
 from __future__ import annotations
 
 import ast
+import copy
 import json
 from pathlib import Path
 
@@ -354,6 +355,130 @@ def _render_speculation() -> dict[str, str]:
     return out
 
 
+def test_content_prompt_skips_optional_placeholders_without_losing_zero_or_empty_bans() -> None:
+    from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
+
+    summary = {
+        "interests": [],
+        "interest_domains": [],
+        "disliked_topics": [],
+        "core_traits": [],
+        "motivational_drivers": ["分享"],
+        "current_phase": "",
+        "context": {"session_type": "", "weekday_patterns": "通勤"},
+        "style": {"preferred_pace": "", "humor_preference": 0, "extra": False},
+        "exploration_openness": 0.0,
+        "active_insights": [],
+        "recent_awareness": [],
+        "source_platform_mix": {},
+        "custom": [],
+    }
+    before = copy.deepcopy(summary)
+    view = omit_empty_content_profile_fields(summary)
+    assert view == {
+        "interests": [],
+        "interest_domains": [],
+        "disliked_topics": [],
+        "motivational_drivers": ["分享"],
+        "context": {"weekday_patterns": "通勤"},
+        "style": {"humor_preference": 0, "extra": False},
+        "exploration_openness": 0.0,
+        "custom": [],
+    }
+    assert summary == before
+    assert omit_empty_content_profile_fields(view) == view
+    assert omit_empty_content_profile_fields({"context": {"session_type": ""}}) == {}
+
+
+def test_content_prompt_omits_only_empty_interest_dates_without_mutating_views() -> None:
+    from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
+
+    summary = {
+        "interests": [
+            {"name": "入门", "weight": 0, "source": "user", "first_seen": "", "last_seen": "2025"},
+            {
+                "name": "街拍",
+                "weight": 1,
+                "source": "inferred",
+                "first_seen": "2026",
+                "last_seen": "",
+            },
+            "旧条目",
+        ],
+        "interest_domains": [
+            {"domain": "旅行", "specifics": ["骑行"], "first_seen": "", "last_seen": ""},
+        ],
+        "disliked_topics": ["荐股", "喊单"],
+        "recent_awareness": [{"observation": "近期记录", "first_seen": ""}],
+    }
+    original = copy.deepcopy(summary)
+    view = omit_empty_content_profile_fields(summary)
+    assert summary == original
+    assert view == {
+        "interests": [
+            {"name": "入门", "weight": 0, "source": "user", "last_seen": "2025"},
+            {"name": "街拍", "weight": 1, "source": "inferred", "first_seen": "2026"},
+            "旧条目",
+        ],
+        "interest_domains": [{"domain": "旅行", "specifics": ["骑行"]}],
+        "disliked_topics": summary["disliked_topics"],
+        "recent_awareness": summary["recent_awareness"],
+    }
+    assert omit_empty_content_profile_fields(view) == view
+    assert omit_empty_content_profile_fields({}) == {}
+
+
+def test_positive_context_omits_rejected_hypotheses_before_taking_recent_window() -> None:
+    from openbiliclaw.soul import profile_views
+
+    for profile in (mature_profile(), legacy_flat_profile()):
+        confirmed = InsightHypothesis(
+            hypothesis="保留已确认判断", confidence=0.9, validated=True, user_verdict="confirmed"
+        )
+        denied = InsightHypothesis(
+            hypothesis="用户否定的旧假设",
+            confidence=1.0,
+            validated=True,
+            evidence=["不该作为偏好的证据"],
+            user_verdict="rejected",
+        )
+        profile.active_insights = [
+            confirmed,
+            *(InsightHypothesis(hypothesis=f"保留候选{i}") for i in range(29)),
+            denied,
+        ]
+        before = copy.deepcopy(profile)
+        summary = profile_views.build_profile_summary(profile)
+        assert len(summary["active_insights"]) == 30
+        assert "保留已确认判断" in _canonical(summary)
+        for rendered in (_canonical(summary), profile_views.speculation(profile)):
+            assert "用户否定的旧假设" not in rendered
+            assert "不该作为偏好的证据" not in rendered
+            assert "保留候选28" in rendered
+        if isinstance(profile, OnionProfile):
+            assert "猜测领域-0" in profile_views.speculation(profile)
+        assert before == profile
+
+
+def test_rejected_entries_cannot_be_reintroduced_by_prebuilt_context() -> None:
+    from openbiliclaw.soul import profile_views
+
+    core = {
+        "active_insights": [
+            {"hypothesis": "可用假设", "confidence": 0.8},
+            {"hypothesis": "已否定假设", "user_verdict": "rejected", "confidence": 1.0},
+        ]
+    }
+    for rendered in (
+        profile_views.chat_core_memory(core).volatile_block,
+        _canonical(profile_views.structured_core_memory(core)),
+        _canonical(profile_views.compact_content_prompt_profile_summary(core)),
+    ):
+        assert "可用假设" in rendered
+        assert "已否定假设" not in rendered
+    assert len(core["active_insights"]) == 2
+
+
 def test_speculation_view_matches_pre_move_golden() -> None:
     """The ``speculation`` view reproduces the pre-move prompt block byte-for-byte.
 
@@ -397,6 +522,136 @@ def _module_defines(path: Path, names: set[str]) -> set[str]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:
             found.add(node.name)
     return found
+
+
+def test_profile_summary_flattens_once_and_reads_edits_on_the_next_call() -> None:
+    from openbiliclaw.soul.profile_views import build_profile_summary
+
+    class _CountedOnion(OnionProfile):
+        reads = 0
+
+        @property
+        def preferences(self) -> PreferenceLayer:
+            self.reads += 1
+            return super().preferences
+
+    profile = _CountedOnion()
+    first = build_profile_summary(profile)
+    assert profile.reads == 1
+    profile.interest.dislikes.append(InterestDomain(domain="抽奖直播", weight=1))
+    profile.surface.exploration_openness = 0.75
+    second = build_profile_summary(profile)
+    assert profile.reads == 2
+    assert first["disliked_topics"] == []
+    assert second["disliked_topics"] == ["抽奖直播"]
+    assert second["exploration_openness"] == 0.75
+
+
+def test_compact_content_backfills_after_current_dislikes_without_changing_search() -> None:
+    from openbiliclaw.soul import profile_views as views
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name=name, category="节目", weight=1 - i / 100)
+                for i, name in enumerate(
+                    ["科 普", "#AI#", "购物抽奖直播剪辑", "X", "天文科普"]
+                    + [f"记录片{i}" for i in range(48)]
+                )
+            ],
+            disliked_topics=["科普", "ai", "抽奖直播", "x"],
+        )
+    )
+    full = views.build_profile_summary(profile)
+    original = copy.deepcopy(full)
+    compact = views.compact_content_prompt_profile_summary(full)
+    assert full == original
+    assert compact["disliked_topics"] == ["科普", "ai", "抽奖直播", "x"]
+    assert [r["name"] for r in compact["interests"]] == [
+        "天文科普",
+        *(f"记录片{i}" for i in range(47)),
+    ]
+    assert [r["name"] for r in views.content_interest_candidates(profile, skip_visible=True)] == [
+        "记录片47"
+    ]
+
+
+def test_compact_domains_keep_compatible_specifics_without_advertising_a_disliked_parent() -> None:
+    from openbiliclaw.soul import profile_views as views
+
+    summary: dict[str, object] = {
+        "interests": [
+            {"name": "科普", "weight": 1.0},
+            {"name": "天文科普", "category": "科普", "weight": 0.5},
+            {"name": "现场录音", "category": "音乐", "weight": 0.9},
+        ],
+        "interest_domains": [
+            {"domain": "科普", "specifics": ["天文科普"]},
+            {
+                "domain": "音乐",
+                "specifics": [
+                    {"name": "现场录音", "weight": 0.5},
+                    {"name": "琴行抽奖直播", "weight": 0.7},
+                    "#AI#",
+                    "唱片",
+                ],
+            },
+        ],
+        "disliked_topics": ["科普", "ai", "抽奖直播"],
+    }
+    before = copy.deepcopy(summary)
+    compact = views.compact_content_prompt_profile_summary(summary, preserve_interest_order=True)
+    assert compact["interest_domains"] == [
+        {"domain": "音乐", "specifics": [{"name": "现场录音", "weight": 0.5}, "唱片"]},
+    ]
+    assert compact["interests"] == [
+        {"name": "天文科普", "category": "", "weight": 0.5},
+        {"name": "现场录音", "category": "音乐", "weight": 0.9},
+    ]
+    assert summary == before
+
+
+def test_presorted_copy_interests_keep_the_same_cap_without_reordering_other_views() -> None:
+    from openbiliclaw.soul.profile_views import compact_content_prompt_profile_summary
+
+    ranked = [{"name": str(i), "weight": i / 50} for i in range(50)]
+    summary: dict[str, object] = {"interests": ranked, "disliked_topics": ["跳过这些"]}
+    for_copy = compact_content_prompt_profile_summary(summary, preserve_interest_order=True)
+    for_eval = compact_content_prompt_profile_summary(summary)
+
+    assert for_copy["interests"] == ranked[:48]
+    assert for_eval["interests"] == list(reversed(ranked))[:48]
+    assert for_copy["disliked_topics"] == for_eval["disliked_topics"] == ["跳过这些"]
+    assert ranked[0]["name"] == "0"
+
+
+def test_compact_speculations_skip_a_new_dislike_but_keep_adjacent_probes_in_order() -> None:
+    from openbiliclaw.soul import profile_views as views
+
+    profile = OnionProfile(
+        interest=InterestLayer(
+            likes=[
+                InterestDomain(
+                    domain="科普",
+                    weight=0.9,
+                    specifics=[InterestSpecific(name="天文科普", weight=0.8)],
+                )
+            ],
+            dislikes=[InterestDomain(domain="科普", weight=0.9)],
+        )
+    )
+    probes = [
+        {"domain": "科普", "reason": "来自旧兴趣"},
+        *[{"domain": f"观星{i}", "reason": "相邻兴趣"} for i in range(12)],
+    ]
+    profile._active_speculations = probes  # type: ignore[attr-defined]
+    full = views.build_profile_summary(profile)
+    compact = views.compact_content_prompt_profile_summary(full)
+    assert compact["speculative_interests"] == probes[1:]
+    assert full["speculative_interests"] == probes
+    assert views.content_interest_candidates(profile) == [
+        {"name": "天文科普", "category": "", "weight": 0.8}
+    ]
 
 
 def test_serializers_defined_only_in_profile_views() -> None:

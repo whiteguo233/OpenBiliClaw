@@ -133,8 +133,42 @@ def test_source_metadata_projection_rejects_unknown_or_invalid_values() -> None:
 def test_sparse_system_prompt_matches_reviewed_golden() -> None:
     from openbiliclaw.llm.prompts import _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
 
-    golden = Path(__file__).parent / "golden/evaluation/sparse-system-v7.txt"
+    golden = Path(__file__).parent / "golden/evaluation/sparse-system-v9.txt"
     assert golden.read_text() == _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
+
+
+def test_sparse_rubric_keeps_taxonomies_without_example_predictions() -> None:
+    from openbiliclaw.discovery.style_keys import VALID_STYLE_KEYS
+    from openbiliclaw.discovery.temporal import TEMPORAL_CLASSES, TEMPORAL_VALIDITY_MODES
+    from openbiliclaw.llm.prompts import _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
+
+    system = _SPARSE_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT
+    previous = Path(__file__).parent / "golden/evaluation/sparse-system-v7.txt"
+    assert len(system.encode()) * 2 < previous.stat().st_size
+    for key in VALID_STYLE_KEYS | TEMPORAL_CLASSES | TEMPORAL_VALIDITY_MODES:
+        assert key in system
+    for hint in ("disliked_topics", "negative_examples", "mode=explore", "mode=normal"):
+        assert hint in system
+    schema = system.split("<output_schema>")[1].split("</output_schema>")[0]
+    # Demonstration scores, evidence or IDs can leak into the actual batch.
+    assert '"score":' not in system and '"id":' not in system
+    assert '"temporal_evidence":' not in system
+    assert set(schema.strip().splitlines()[-1].split(", ")) == {
+        "id",
+        "score",
+        "reason",
+        "topic_group",
+        "style_key",
+        "franchise_key",
+        "temporal_class",
+        "temporal_confidence",
+        "temporal_reason",
+        "temporal_validity_mode",
+        "temporal_valid_until",
+        "temporal_scope",
+        "temporal_evidence",
+        "temporal_state",
+    }
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -221,19 +255,28 @@ async def test_unsplittable_input_keeps_actionable_error(count, limits) -> None:
 
 
 @pytest.mark.asyncio
-async def test_input_split_budget_cannot_silently_drop_an_unattempted_member() -> None:
+@pytest.mark.parametrize("extra_requests", [1, 2])
+async def test_input_split_budget_cannot_silently_drop_an_unattempted_member(
+    extra_requests,
+) -> None:
     from unittest.mock import AsyncMock
 
     from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
 
     engine = ContentDiscoveryEngine(llm_service=SimpleNamespace())
     engine._evaluate_batch_once = AsyncMock(
-        side_effect=[SponsoredRequestTooLargeError("too large"), [0.73]],
+        side_effect=[SponsoredRequestTooLargeError("too large"), [0.73], [0.47]],
     )
-    with pytest.raises(SponsoredRequestTooLargeError):
-        await engine._evaluate_batch(
-            [DiscoveredContent(bvid=f"note-{i}", title="long source") for i in range(2)],
-            _build_profile(),
-            max_extra_requests=1,
-        )
-    assert engine._evaluate_batch_once.await_count == 2
+    items = [DiscoveredContent(bvid=f"note-{i}", title="long source") for i in range(2)]
+    evaluation = engine._evaluate_batch(
+        items, _build_profile(), max_extra_requests=extra_requests, apply_batch_caps=False
+    )
+    if extra_requests == 1:
+        # If both halves cannot run, even a successful first request would
+        # be thrown away. Preserve the error without spending that request.
+        with pytest.raises(SponsoredRequestTooLargeError, match="too large"):
+            await evaluation
+        assert engine._evaluate_batch_once.await_count == 1
+    else:
+        assert await evaluation == [0.73, 0.47]
+        assert engine._evaluate_batch_once.await_count == 3

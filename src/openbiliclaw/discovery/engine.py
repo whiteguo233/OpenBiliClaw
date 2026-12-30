@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from collections import Counter, OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 
 from openbiliclaw.discovery.admission import effective_admission_threshold
@@ -28,8 +29,13 @@ from openbiliclaw.discovery.eval_payload import (
     InputBudgetFailure,
     InvalidEvaluationEvidence,
     build_canonical_evaluation_batch,
+    parse_evaluation_score,
     render_sparse_evaluation_json,
+    resolve_content_results,
     resolve_local_evaluation_results,
+)
+from openbiliclaw.discovery.eval_payload import (
+    parse_batch_evaluation_payload as _parse_batch_evaluation_payload,
 )
 from openbiliclaw.discovery.eval_reason import normalize_evaluation_reason
 from openbiliclaw.discovery.eval_scorer_audit import (
@@ -53,7 +59,6 @@ from openbiliclaw.discovery.prefilter_audit import (
 from openbiliclaw.discovery.semantic_filter import JevSemanticFilter, SemanticFilterBatch
 from openbiliclaw.discovery.strategies._utils import (
     _CONTENT_PROMPT_DOMAIN_CAP,
-    _CONTENT_PROMPT_INTEREST_CAP,
     build_profile_summary,
     compact_content_prompt_profile_summary,
 )
@@ -68,14 +73,16 @@ from openbiliclaw.discovery.temporal import (
     parse_temporal_evaluation,
     schedule_temporal_evaluation,
 )
+from openbiliclaw.discovery.topic_labels import TopicLabel
 from openbiliclaw.llm.base import is_reasoning_budget_exhausted
+from openbiliclaw.llm.batch_retry import BatchRetryQueue
 from openbiliclaw.llm.evaluation_wire import (
     encode_evaluation_row_wire,
     project_evaluation_source_metadata,
 )
 from openbiliclaw.llm.json_utils import (
     extract_llm_json_list,
-    parse_llm_json_tolerant,
+    parse_complete_llm_json_object,
     validated_text_field,
 )
 from openbiliclaw.llm.prompt_cache import (
@@ -84,20 +91,36 @@ from openbiliclaw.llm.prompt_cache import (
     stable_json_digest,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.runtime.keyword_fetch import BilibiliSearchBatch
 from openbiliclaw.saved_sync.identity import (
     canonical_source_platform,
     content_storage_key,
     make_item_key,
 )
-from openbiliclaw.soul.profile_views import PROFILE_CONTEXT_VERSION, build_profile_catalog
+from openbiliclaw.soul.interest_matching import (
+    INTEREST_MIN_SIMILARITY,
+    INTEREST_WEIGHT_BONUS,
+    prepare_interest_labels,
+    rank_related_interests,
+    unit_embedding,
+)
+from openbiliclaw.soul.profile_views import (
+    CONTENT_INTEREST_POOL_CAP,
+    PROFILE_CONTEXT_VERSION,
+    build_profile_catalog,
+    content_interest_candidates,
+    omit_empty_content_profile_fields,
+)
+from openbiliclaw.sources.identity_keys import author_key
 from openbiliclaw.sources.platforms import CANONICAL_SOURCE_FAMILIES, normalize_source_platform
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from openbiliclaw.discovery.jev_evaluator import JevContentEvaluator
-    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
     from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.soul.profile_views import ContentInterest
     from openbiliclaw.storage.database import Database
 
 logger = logging.getLogger(__name__)
@@ -174,7 +197,8 @@ _RAW_CANDIDATE_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "openbiliclaw_discovery_raw_candidate_mode",
     default=False,
 )
-_EVAL_BATCH_CACHE_VERSION = "content-eval-v7"
+_EVAL_BATCH_CACHE_VERSION = "content-eval-v9"
+_SPARSE_EVAL_CACHE_VERSION = "content-eval-v10"
 _EMBEDDING_PREFILTER_DEFAULT_MODE = "shadow"
 _EMBEDDING_PREFILTER_MODES = {"off", "shadow", "enforce"}
 _EVAL_SCORER_DEFAULT = "llm"
@@ -185,8 +209,7 @@ _EVALUATION_CANDIDATE_TRANSPORTS = frozenset({"production", "row-wire-v1", "spar
 _EMBEDDING_PREFILTER_MIN_SIMILARITY = 0.2
 _EMBEDDING_PREFILTER_REASON = "embedding 预过滤: 与所有兴趣相似度极低"
 _NEGATIVE_EXAMPLES_UNSET = object()
-_EVAL_RECALL_POOL_CAP = 256
-_EVAL_RECALL_MIN_SIMILARITY = 0.45
+_BATCH_DESCRIPTION_LIMIT = 400
 compact_evaluation_profile_summary = compact_content_prompt_profile_summary
 
 
@@ -202,6 +225,23 @@ class _BatchRelatedInterestRecall:
     complete_indices: frozenset[int]
 
 
+_BatchReply = tuple[str, bool]
+_BatchRequestKey = tuple[tuple[int, ...], int, tuple[str, ...]]
+
+
+@dataclass(frozen=True)
+class _SharedBatchReply:
+    reply: _BatchReply
+    required_slots: int
+
+
+@dataclass
+class _BatchRetryReplies:
+    """Only readers of the same first reply can reuse its verified repairs."""
+
+    completed: dict[_BatchRequestKey, _BatchReply] | None = None
+
+
 def discovery_raw_candidate_mode_enabled() -> bool:
     """Return whether the current coroutine should fetch without LLM evaluation."""
 
@@ -215,60 +255,19 @@ def evaluation_profile_prompt_layers(
     return profile_prompt_layers(profile_summary)
 
 
-def _profile_interest_weight(interest: object) -> float:
-    return _coerce_recall_weight(getattr(interest, "weight", 0.0))
-
-
-def _coerce_recall_weight(value: object) -> float:
-    if isinstance(value, bool):
-        return float(value)
-    if isinstance(value, int | float | str):
-        try:
-            return float(value or 0.0)
-        except ValueError:
-            return 0.0
-    return 0.0
-
-
-def _profile_interests_by_weight(profile: SoulProfile) -> list[object]:
-    preferences = getattr(profile, "preferences", None)
-    raw_interests = getattr(preferences, "interests", []) if preferences is not None else []
-    if not isinstance(raw_interests, list):
-        return []
-    return sorted(raw_interests, key=_profile_interest_weight, reverse=True)
-
-
-def _evaluation_recall_interests(profile: SoulProfile) -> list[dict[str, object]]:
+def _evaluation_recall_interests(profile: SoulProfile) -> list[ContentInterest]:
     """Tail interests only: ranks beyond the compact block's top-48.
 
     Interests inside the compact profile block are already visible to the
     model; recalling them per item would duplicate tokens for nothing. On a
     young profile (<= 48 interests) this list is empty and recall costs zero.
     """
-    interests: list[dict[str, object]] = []
-    tail = _profile_interests_by_weight(profile)[_CONTENT_PROMPT_INTEREST_CAP:_EVAL_RECALL_POOL_CAP]
-    for interest in tail:
-        name = str(getattr(interest, "name", "") or "").strip()
-        if not name:
-            continue
-        category = str(getattr(interest, "category", "") or "").strip()
-        interests.append(
-            {
-                "name": name,
-                "category": category,
-                "weight": _profile_interest_weight(interest),
-            }
-        )
-    return interests
+    return content_interest_candidates(profile, skip_visible=True)
 
 
 def _evaluation_recall_pool_digest_payload(profile: SoulProfile) -> list[tuple[str, str, float]]:
     return [
-        (
-            str(interest["name"]),
-            str(interest["category"]),
-            _coerce_recall_weight(interest["weight"]),
-        )
+        (interest["name"], interest["category"], interest["weight"])
         for interest in _evaluation_recall_interests(profile)
     ]
 
@@ -335,24 +334,38 @@ class DiscoveryConcurrencyController:
     protection on deepseek.
     """
 
-    async def run_llm(self, awaitable: Awaitable[_T]) -> _T:
+    async def run_llm(
+        self, awaitable: Awaitable[_T], *, stop_requests: asyncio.Event | None = None
+    ) -> _T:
         """Run one LLM-facing awaitable within the evaluation limit.
 
         When ``chat_active`` is True (a user dialogue is in progress),
         discovery LLM calls yield until the dialogue finishes.  This
         prevents discovery from saturating the LLM API's RPM quota and
         starving interactive chat requests.
+
+        A batch failure can stop queued requests without interrupting a
+        model response that has already started.
         """
-        while self.chat_active:
-            await asyncio.sleep(0.5)
-        self._ensure_loop_bound()
-        assert self._llm_semaphore is not None
-        async with self._llm_semaphore:
-            result = await awaitable
-            # Throttle: space out discovery LLM calls to avoid RPM exhaustion
-            if self.llm_throttle_seconds > 0:
-                await asyncio.sleep(self.llm_throttle_seconds)
-            return result
+        started = False
+        try:
+            while self.chat_active:
+                if stop_requests is not None and stop_requests.is_set():
+                    raise asyncio.CancelledError
+                await asyncio.sleep(0.5)
+            self._ensure_loop_bound()
+            assert self._llm_semaphore is not None
+            async with self._llm_semaphore:
+                if stop_requests is not None and stop_requests.is_set():
+                    raise asyncio.CancelledError
+                started = True
+                result = await awaitable
+                if self.llm_throttle_seconds > 0:
+                    await asyncio.sleep(self.llm_throttle_seconds)
+                return result
+        finally:
+            if not started and inspect.iscoroutine(awaitable):
+                awaitable.close()
 
 
 class SupportsStructuredTask(Protocol):
@@ -436,35 +449,6 @@ def _stored_json_object(value: object) -> dict[str, object]:
         except json.JSONDecodeError:
             return {}
     return dict(payload) if isinstance(payload, dict) else {}
-
-
-def _parse_batch_evaluation_payload(raw: str) -> list[dict[str, Any]] | None:
-    """Extract the scored result array from a provider response."""
-    payload = extract_llm_json_list(
-        raw,
-        wrapper_keys=("results", "items", "evaluations", "scores", "data"),
-        allow_singleton=True,
-        item_predicate=lambda item: "score" in item,
-    )
-    if payload is None:
-        parsed = parse_llm_json_tolerant(raw)
-        if isinstance(parsed, dict):
-            mapped_payload: list[dict[str, Any]] = []
-            for key, value in parsed.items():
-                if not isinstance(value, dict) or "score" not in value:
-                    continue
-                item = dict(value)
-                identifier = str(key).strip()
-                if identifier:
-                    item.setdefault("id", identifier)
-                    item.setdefault("content_id", identifier)
-                    if identifier.startswith("BV"):
-                        item.setdefault("bvid", identifier)
-                mapped_payload.append(item)
-            if mapped_payload:
-                return mapped_payload
-        return None
-    return [dict(item) for item in payload]
 
 
 def _apply_temporal_evaluation(
@@ -616,18 +600,6 @@ def _temporal_evidence_text_from_prompt_item(item: Mapping[str, object]) -> str:
     )
 
 
-def _content_result_keys(content: DiscoveredContent) -> set[str]:
-    """Stable keys that may identify a content item in batched LLM results."""
-    return {
-        key
-        for key in {
-            str(getattr(content, "bvid", "") or "").strip(),
-            str(getattr(content, "content_id", "") or "").strip(),
-        }
-        if key
-    }
-
-
 _PROMPT_VISIBLE_METRIC_FIELDS: tuple[str, ...] = (
     "view_count",
     "like_count",
@@ -736,11 +708,19 @@ def _batch_evaluation_content_item(
     content: DiscoveredContent,
     *,
     source_context: str,
-    description_limit: int | None = 400,
+    description_limit: int | None = _BATCH_DESCRIPTION_LIMIT,
+    sparse: bool = False,
 ) -> dict[str, object]:
     """Build batch input; Jev owns source excerpting and must receive full text."""
 
     platform = _batch_evaluation_platform(content)
+    if sparse:
+        # Preserve word boundaries. The canonical renderer compares exact
+        # sanitized fields, including prefixes after the usual excerpt cap.
+        description = "" if content.description == content.title else content.description
+        description = (description or "")[:description_limit]
+    else:
+        description = _prompt_description_for_content(content, limit=description_limit)
     return {
         "bvid": content.bvid,
         "content_id": content.content_id or content.bvid,
@@ -753,43 +733,13 @@ def _batch_evaluation_content_item(
         "title": content.title,
         "up_name": content.up_name,
         "author_name": content.author_name or content.up_name,
-        "description": _prompt_description_for_content(content, limit=description_limit),
+        "description": description,
         "published_at": content.published_at,
         "published_label": content.published_label,
         "cover_url": content.cover_url,
         "duration": content.duration,
         **_prompt_visible_content_fields(content),
     }
-
-
-def _batch_results_by_content_key(
-    payload: list[dict[str, Any]],
-    batch: list[DiscoveredContent],
-) -> dict[str, dict[str, Any]] | None:
-    """Return payload entries keyed by content ID when the LLM supplied IDs."""
-    valid_keys: set[str] = set()
-    for content in batch:
-        valid_keys.update(_content_result_keys(content))
-
-    matched: dict[str, dict[str, Any]] = {}
-    duplicated_keys: set[str] = set()
-    saw_identifier = False
-    for item in payload:
-        raw_key = str(item.get("bvid") or item.get("content_id") or "").strip()
-        if not raw_key:
-            continue
-        saw_identifier = True
-        if raw_key not in valid_keys:
-            continue
-        if raw_key in duplicated_keys:
-            continue
-        if raw_key in matched:
-            matched.pop(raw_key, None)
-            duplicated_keys.add(raw_key)
-            continue
-        matched[raw_key] = item
-
-    return matched if saw_identifier else None
 
 
 @dataclass
@@ -941,6 +891,32 @@ class DiscoveredContent:
         """
         return self.item_key or self.bvid
 
+    def embedding_text(self, *, lookup_cached: Callable[[str], list[float]] | None = None) -> str:
+        """Share one vector input across scoring, diversity and live copy.
+
+        An exact title copied into otherwise empty fields is one piece of
+        evidence. Keep using an existing vector for the old repeated input
+        when available, without storing it under another text's key.
+
+        Leave the 200-character limit to EmbeddingService, which strips and
+        lowercases before slicing. Pre-slicing can change the last character
+        of an existing cache key, e.g. when it is a space between fields.
+        """
+        title = (self.title or "").strip()
+        description = (self.description or "").strip()
+        body = (self.body_text or "").strip()
+        if title and (not description or description == title) and (not body or body == title):
+            if (description or body) and lookup_cached is not None:
+                legacy = f"{title} {title}"
+                try:
+                    if lookup_cached(legacy):
+                        return legacy
+                except Exception:
+                    logger.debug("Repeated-title vector lookup unavailable", exc_info=True)
+            return title
+        parts = (title, description, body if body != description else "")
+        return " ".join(part for part in parts if part)
+
     def to_cache_kwargs(self) -> dict[str, object]:
         """Build the kwargs dict for ``Database.cache_content()``.
 
@@ -1004,6 +980,9 @@ class DiscoveredContent:
             "source_name": self.source_name,
             "source_keyword_id": self.source_keyword_id,
         }
+
+
+_BatchAssessment = tuple[list[float | None], list[tuple[int, DiscoveredContent, dict[str, object]]]]
 
 
 @dataclass(frozen=True)
@@ -1250,6 +1229,81 @@ async def _call_strategy_discover(
     return cast("list[DiscoveredContent]", await discover_fn(profile, **kwargs))
 
 
+def _style_cap_exclusions(
+    batch: Sequence[DiscoveredContent],
+    scores: Sequence[float | None],
+    buckets: dict[str, list[int]],
+    cap: int,
+) -> set[int]:
+    """Break style ties without losing topics, reducing creator variety or lowering scores."""
+    excluded: set[int] = set()
+    ties: list[list[int]] = []
+    for indices in buckets.values():
+        if len(indices) <= cap:
+            continue
+        indices.sort(key=lambda i: scores[i] or 0.0, reverse=True)
+        excluded.update(indices[cap:])
+        if scores[indices[cap]] == scores[indices[cap - 1]]:
+            ties.append(indices)
+    if not ties:
+        return excluded
+
+    # Count the whole retained batch, including uncapped styles. Topics are
+    # plain strings and creators are platform-qualified tuples, so they never collide.
+    fields = {
+        i: (
+            "".join((item.topic_group or item.topic_key).casefold().split()),
+            author_key(item.source_platform, item.up_mid, item.author_name, item.up_name),
+        )
+        for i, (item, score) in enumerate(zip(batch, scores, strict=False))
+        if score is not None and score >= 0.5
+    }
+    all_counts = Counter(key for i, keys in fields.items() if i not in excluded for key in keys)
+    for ranked in ties:
+        cutoff = scores[ranked[cap - 1]] or 0.0
+        # Lower-scoring rows might not pass admission. They cannot be the
+        # only remaining evidence for a topic or creator at this score.
+        counts = Counter(
+            key
+            for i, keys in fields.items()
+            if i not in excluded and (scores[i] or 0.0) >= cutoff
+            for key in keys
+        )
+        for i in range(cap, len(ranked)):
+            new = ranked[i]
+            if scores[new] != cutoff:
+                break
+            if not any(key and not counts[key] for key in fields[new]):
+                continue
+            topic, author = fields[new]
+            # A new topic may replace a unique author with another new author.
+            # Repeated or anonymous authors do not preserve that coverage.
+            adds_both = bool(topic and not counts[topic] and author and not all_counts[author])
+            for j in range(cap - 1, -1, -1):
+                old = ranked[j]
+                if scores[old] != cutoff:
+                    break
+                old_topic, old_author = fields[old]
+                if old_topic and (not topic or (counts[old_topic] == 1 and old_topic != topic)):
+                    continue
+                if (
+                    old_author
+                    and counts[old_author] == 1
+                    and old_author != author
+                    and not adds_both
+                ):
+                    continue
+                all_counts.subtract(fields[old])
+                all_counts.update(fields[new])
+                counts.subtract(fields[old])
+                counts.update(fields[new])
+                excluded.remove(new)
+                excluded.add(old)
+                ranked[j], ranked[i] = new, old
+                break
+    return excluded
+
+
 class ContentDiscoveryEngine:
     """Orchestrates multiple discovery strategies.
 
@@ -1389,18 +1443,14 @@ class ContentDiscoveryEngine:
         return _EVAL_SCORER_DEFAULT
 
     @staticmethod
-    def _embedding_prefilter_content_text(content: DiscoveredContent) -> str:
-        title = (content.title or "").strip()
-        description = (content.description or "").strip()
-        body_text = (content.body_text or "").strip()
-        parts = [title]
-        if description:
-            parts.append(description)
-        if body_text and body_text != description:
-            parts.append(body_text)
-        return " ".join(part for part in parts if part).strip()
+    def _embedding_prefilter_content_text(
+        content: DiscoveredContent, service: SupportsEmbeddingService | None = None
+    ) -> str:
+        return content.embedding_text(lookup_cached=getattr(service, "lookup_cached", None))
 
-    def _embedding_prefilter_interest_labels(self, profile: SoulProfile) -> list[str]:
+    def _embedding_prefilter_interest_labels(
+        self, profile: SoulProfile, required: list[str]
+    ) -> list[str]:
         labels: list[str] = []
         seen: set[str] = set()
 
@@ -1411,20 +1461,10 @@ class ContentDiscoveryEngine:
             labels.append(label)
             seen.add(label)
 
-        ranked_interests = sorted(
-            profile.preferences.interests,
-            key=_profile_interest_weight,
-            reverse=True,
-        )
-        # Enforce must see every interest that the downstream long-tail recall
-        # can surface. Restricting this to the compact prompt's visible block
-        # would reject candidates matching ranks 49..256 before recall ran.
-        for interest in ranked_interests[:_EVAL_RECALL_POOL_CAP]:
-            append_label(interest.name)
+        for name in required:
+            append_label(name)
 
-        compact_profile = compact_evaluation_profile_summary(
-            self._evaluation_profile_summary(profile)
-        )
+        compact_profile = self._evaluation_profile_summary(profile)
         raw_domains = compact_profile.get("interest_domains")
         if isinstance(raw_domains, list):
             for domain in raw_domains[:_CONTENT_PROMPT_DOMAIN_CAP]:
@@ -1568,10 +1608,6 @@ class ContentDiscoveryEngine:
         if embedding_service is None:
             return record_batch_failure("embedding_service_missing")
 
-        preferences = getattr(profile, "preferences", None)
-        interests = getattr(preferences, "interests", None)
-        if not interests:
-            return record_batch_failure(PREFILTER_NO_INTERESTS_STATUS)
         if not any(
             classify_prefilter_context(source_context, content.source_strategy) != "explore"
             for content in contents
@@ -1579,7 +1615,12 @@ class ContentDiscoveryEngine:
             return record_batch_failure(PREFILTER_EXPLORE_EXEMPT_STATUS)
 
         try:
-            labels = self._embedding_prefilter_interest_labels(profile)
+            # Use the same fixed window as recall, including visible names.
+            # A conflicting interest cannot turn into positive evidence here.
+            required = [item["name"] for item in content_interest_candidates(profile)]
+            if not required:
+                return record_batch_failure(PREFILTER_NO_INTERESTS_STATUS)
+            labels = self._embedding_prefilter_interest_labels(profile, required)
         except Exception:
             logger.warning(
                 "embedding prefilter: interest labels unavailable; failing open", exc_info=True
@@ -1590,16 +1631,7 @@ class ContentDiscoveryEngine:
 
         from openbiliclaw.llm.embedding import cosine_similarity
 
-        ranked_required_interests = sorted(
-            interests,
-            key=_profile_interest_weight,
-            reverse=True,
-        )
-        required_labels = {
-            str(getattr(interest, "name", "") or "").strip()
-            for interest in ranked_required_interests[:_EVAL_RECALL_POOL_CAP]
-            if str(getattr(interest, "name", "") or "").strip()
-        }
+        required_labels = set(required)
 
         def valid_vector(
             raw_vector: object,
@@ -1667,7 +1699,7 @@ class ContentDiscoveryEngine:
                     fail_open=False,
                 )
                 continue
-            content_text = self._embedding_prefilter_content_text(content)
+            content_text = self._embedding_prefilter_content_text(content, embedding_service)
             if not content_text:
                 record(
                     index,
@@ -1993,6 +2025,23 @@ class ContentDiscoveryEngine:
             self._adapter_registry = AdapterRegistry()
         return self._adapter_registry
 
+    def _select_strategies(
+        self,
+        strategies: list[str] | None,
+        ephemeral: Sequence[DiscoveryStrategy] | None,
+        keyword_ids: dict[str, int] | None,
+        strategy_limits: dict[str, int] | None,
+    ) -> list[DiscoveryStrategy]:
+        pool = list(ephemeral) if ephemeral is not None else self._strategies
+        active = [s for s in pool if s.name in strategies] if strategies else pool
+        if isinstance(keyword_ids, BilibiliSearchBatch) and not any(
+            s.name == "search" and self._strategy_run_limit(s, 1, strategy_limits) > 0
+            for s in active
+        ):
+            # Other strategies may still produce hits when search is unavailable.
+            keyword_ids.use_page_outcomes()
+        return active
+
     async def discover(
         self,
         profile: SoulProfile,
@@ -2039,13 +2088,9 @@ class ContentDiscoveryEngine:
         Returns:
             Combined, deduplicated, and scored list of discovered content.
         """
-        pool_strategies = (
-            list(ephemeral_strategies) if ephemeral_strategies is not None else self._strategies
+        active = self._select_strategies(
+            strategies, ephemeral_strategies, keyword_ids, strategy_limits
         )
-        active = pool_strategies
-        if strategies:
-            active = [s for s in pool_strategies if s.name in strategies]
-
         if not active:
             return []
 
@@ -2060,14 +2105,9 @@ class ContentDiscoveryEngine:
             keywords=keywords,
             keyword_ids=keyword_ids,
         )
-        # Normalize topic_group using embeddings before dedup
-        merged_primary = self._merge_and_rank(primary_results)
-        await self._normalize_topic_groups(merged_primary)
-        await self._normalize_topic_keys(merged_primary)
-        merged_primary = self._apply_pool_snapshot_rerank(merged_primary, pool_snapshot)
-        final_results = self._compress_topic_repeats(
-            merged_primary,
-            limit=effective_limit,
+        topic_vectors: dict[str, PreparedEmbedding] = {}
+        final_results = await self._select_discovery_batch(
+            primary_results, effective_limit, pool_snapshot, topic_vectors
         )
 
         primary_target = min(self._target_primary_count, effective_limit)
@@ -2079,13 +2119,8 @@ class ContentDiscoveryEngine:
                 existing=final_results,
                 pool_snapshot=pool_snapshot,
             )
-            all_results = self._merge_and_rank([*final_results, *backfill_results])
-            await self._normalize_topic_groups(all_results)
-            await self._normalize_topic_keys(all_results)
-            all_results = self._apply_pool_snapshot_rerank(all_results, pool_snapshot)
-            final_results = self._compress_topic_repeats(
-                all_results,
-                limit=effective_limit,
+            final_results = await self._select_discovery_batch(
+                [*final_results, *backfill_results], effective_limit, pool_snapshot, topic_vectors
             )
 
         self._cache_results(final_results)
@@ -2106,12 +2141,9 @@ class ContentDiscoveryEngine:
     ) -> list[DiscoveredContent]:
         """Fetch raw candidates without LLM evaluation or content_cache writes."""
 
-        pool_strategies = (
-            list(ephemeral_strategies) if ephemeral_strategies is not None else self._strategies
+        active = self._select_strategies(
+            strategies, ephemeral_strategies, keyword_ids, strategy_limits
         )
-        active = pool_strategies
-        if strategies:
-            active = [s for s in pool_strategies if s.name in strategies]
         if not active:
             return []
 
@@ -2154,167 +2186,156 @@ class ContentDiscoveryEngine:
             if item_threshold is not None:
                 item.score_threshold = item_threshold
 
+    async def _select_discovery_batch(
+        self,
+        results: list[DiscoveredContent],
+        limit: int,
+        pool_snapshot: Any | None,
+        vectors: dict[str, PreparedEmbedding],
+    ) -> list[DiscoveredContent]:
+        """Use temporary aliases for selection and return the original source items."""
+        merged = self._merge_and_rank(results)
+        await self._normalize_topic_groups(merged, vectors)
+        aliases = await self._selection_topic_aliases(merged, vectors)
+        originals: dict[str, DiscoveredContent] = {}
+        if aliases:
+            for i, item in enumerate(merged):
+                if item.topic_group.strip():
+                    continue
+                alias = aliases.get(item.topic_key.strip().lower())
+                if alias:
+                    originals[self._content_identity(item)] = item
+                    merged[i] = replace(item, topic_key=alias)
+        ranked = self._apply_pool_snapshot_rerank(merged, pool_snapshot)
+        selected = self._compress_topic_repeats(ranked, limit=limit)
+        if not originals:
+            return selected
+        return [originals.get(self._content_identity(item), item) for item in selected]
+
+    async def _topic_vector(
+        self, label: str, vectors: dict[str, PreparedEmbedding], attempted: set[str]
+    ) -> PreparedEmbedding | None:
+        """Share usable vectors only within this discovery and its backfill."""
+        from openbiliclaw.llm.embedding import PreparedEmbedding
+
+        if label in vectors:
+            return vectors[label]
+        if label in attempted or self._embedding_service is None:
+            return None
+        attempted.add(label)
+        values = await self._embedding_service.embed(label)
+        if values:
+            vector = PreparedEmbedding(values)
+            if vector.usable:
+                vectors[label] = vector
+                return vector
+        return None
+
+    async def _match_topic_label(
+        self,
+        key: str,
+        labels: dict[str, TopicLabel],
+        vectors: dict[str, PreparedEmbedding],
+        attempted: set[str],
+        *,
+        for_group: bool,
+    ) -> str | None:
+        """Compare eligible labels once per pass, abstaining on a tied best score."""
+        if not labels or self._embedding_service is None:
+            return None
+        terms = TopicLabel(key)
+        threshold = self._embedding_service.similarity_threshold
+        best: str | None = None
+        best_score = 0.0
+        for label, candidate in labels.items():
+            cutoff = terms.threshold(candidate, threshold, for_group=for_group)
+            if cutoff is None:
+                continue
+            centroid = await self._topic_vector(label, vectors, attempted)
+            if centroid is None:
+                continue
+            vec = await self._topic_vector(key, vectors, attempted)
+            if vec is None:
+                return None
+            score = vec.similarity(centroid)
+            if score < cutoff:
+                continue
+            if score > best_score:
+                best = label
+                best_score = score
+            elif score == best_score:
+                best = None
+        return best
+
     async def _normalize_topic_groups(
         self,
         results: list[DiscoveredContent],
+        vectors: dict[str, PreparedEmbedding] | None = None,
     ) -> None:
-        """Assign topic_group to items that lack one via embedding similarity.
-
-        Items that already have a topic_group are trusted as-is — they were
-        set by LLM evaluation or strategy-level inference and are already
-        coarse labels.  Re-merging short Chinese labels via embedding produces
-        false positives (e.g. "国际史实" → "人工智能" at threshold 0.82)
-        because short text embeddings are deceptively close in cosine space.
-
-        This method only operates on items WITHOUT a topic_group, attempting
-        to assign them to an existing cluster from items that do have one.
-        """
+        """Keep supplied groups and require text plus vector evidence for new matches."""
         if getattr(self, "_eval_scorer", "llm") == "jev":
-            # Unknown is an explicit controlled-classification outcome, not a
-            # request for another scorer to guess a replacement topic.
+            # An unknown controlled topic must stay unknown.
             return
+        await self.normalize_evaluated_results(results)
         if self._embedding_service is None or not results:
             return
 
-        from openbiliclaw.llm.embedding import cosine_similarity
-
-        # Build cluster centroids from items that already have a topic_group
-        clusters: dict[str, list[float]] = {}
+        groups: dict[str, str] = {}
+        ungrouped: dict[str, list[DiscoveredContent]] = {}
         for item in results:
-            group = (item.topic_group or "").strip().lower()
-            if not group or group in clusters:
-                continue
-            vec = await self._embedding_service.embed(group)
-            if vec:
-                clusters[group] = vec
-
-        if not clusters:
+            group = (item.topic_group or "").strip()
+            if group:
+                groups.setdefault(group.lower(), group)
+            elif key := (item.topic_key or "").strip().lower():
+                ungrouped.setdefault(key, []).append(item)
+        if not groups or not ungrouped:
             return
 
-        # Only try to assign topic_group to items that don't have one
-        # Use a stricter threshold for short-label merging
-        threshold = min(0.92, self._embedding_service.similarity_threshold + 0.10)
-        for item in results:
-            if (item.topic_group or "").strip():
-                continue
-            topic = (item.topic_key or "").strip().lower()
-            if not topic:
-                continue
-            vec = await self._embedding_service.embed(topic)
-            if not vec:
-                continue
+        if vectors is None:
+            vectors = {}
+        attempted: set[str] = set()
+        labels = {key: TopicLabel(key) for key in groups}
+        for key, items in ungrouped.items():
+            match = await self._match_topic_label(key, labels, vectors, attempted, for_group=True)
+            if match is not None:
+                for item in items:
+                    item.topic_group = groups[match]
 
-            best_label: str | None = None
-            best_sim = 0.0
-            for label, centroid in clusters.items():
-                sim = cosine_similarity(vec, centroid)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_label = label
-
-            if best_label is not None and best_sim >= threshold:
-                item.topic_group = best_label
-                logger.debug(
-                    "Topic assigned: %r → %r (sim=%.3f)",
-                    topic,
-                    best_label,
-                    best_sim,
-                )
-
-    async def _normalize_topic_keys(
+    async def _selection_topic_aliases(
         self,
         results: list[DiscoveredContent],
-    ) -> None:
-        """Normalize topic_keys across strategies via embedding-based clustering.
+        vectors: dict[str, PreparedEmbedding],
+    ) -> dict[str, str]:
+        """Cluster unclassified source words for this selection only."""
+        if self._embedding_service is None:
+            return {}
+        keys = dict.fromkeys(
+            key
+            for item in results
+            if not (item.topic_group or "").strip()
+            and (key := (item.topic_key or "").strip().lower())
+        )
+        if len(keys) < 2:
+            return {}
 
-        Different strategies produce topic_keys at different granularities:
-        - search: fine-grained LLM phrases ("moba经济曲线动态博弈")
-        - trending/related_chain: B站 tname categories ("网络游戏")
-        - explore: domain labels ("精密机械钟表修复与微观结构")
-
-        This method clusters semantically similar keys and reassigns them
-        to a canonical representative, so downstream diversity logic in
-        _compress_topic_repeats correctly recognizes same-topic items.
-        """
-        if self._embedding_service is None or not results:
-            return
-
-        from openbiliclaw.llm.embedding import cosine_similarity
-
-        # Step 1: Collect unique topic_keys and embed them
-        unique_keys: list[str] = []
-        seen: set[str] = set()
-        for item in results:
-            key = (item.topic_key or "").strip().lower()
-            if key and key not in seen:
-                seen.add(key)
-                unique_keys.append(key)
-
-        if len(unique_keys) <= 1:
-            return
-
-        # Embed all unique keys
-        key_vectors: dict[str, list[float]] = {}
-        for key in unique_keys:
-            vec = await self._embedding_service.embed(key)
-            if vec:
-                key_vectors[key] = vec
-
-        if len(key_vectors) <= 1:
-            return
-
-        # Step 2: Greedy agglomerative clustering
-        threshold = self._embedding_service.similarity_threshold  # ~0.82
-        clusters: list[tuple[str, list[str]]] = []
-
-        for key, vec in key_vectors.items():
-            best_cluster_idx: int | None = None
-            best_sim = 0.0
-            for idx, (canonical, _members) in enumerate(clusters):
-                centroid = key_vectors.get(canonical)
-                if centroid is None:
-                    continue
-                sim = cosine_similarity(vec, centroid)
-                if sim > best_sim:
-                    best_sim = sim
-                    best_cluster_idx = idx
-
-            if best_cluster_idx is not None and best_sim >= threshold:
-                clusters[best_cluster_idx][1].append(key)
+        # Keep the first member as the centroid, as in the original greedy pass.
+        labels: dict[str, TopicLabel] = {}
+        clusters: dict[str, list[str]] = {}
+        attempted: set[str] = set()
+        for key in keys:
+            match = await self._match_topic_label(key, labels, vectors, attempted, for_group=False)
+            if match is None:
+                labels[key] = TopicLabel(key)
+                clusters[key] = [key]
             else:
-                clusters.append((key, [key]))
+                clusters[match].append(key)
 
-        # Step 3: For each cluster, pick canonical label (medium-length preferred)
-        canonical_map: dict[str, str] = {}  # original_key → canonical_key
-        for _canonical, members in clusters:
-            if len(members) <= 1:
-                continue
-            best_label = members[0]
-            best_score = self._label_quality_score(members[0])
-            for member in members[1:]:
-                score = self._label_quality_score(member)
-                if score > best_score:
-                    best_score = score
-                    best_label = member
-            for member in members:
-                if member != best_label:
-                    canonical_map[member] = best_label
-
-        if not canonical_map:
-            return
-
-        # Step 4: Reassign topic_key on items
-        for item in results:
-            key = (item.topic_key or "").strip().lower()
-            canonical_key = canonical_map.get(key)
-            if canonical_key:
-                logger.debug(
-                    "Topic key normalized: %r → %r (strategy=%s)",
-                    item.topic_key,
-                    canonical_key,
-                    item.source_strategy,
-                )
-                item.topic_key = canonical_key
+        aliases: dict[str, str] = {}
+        for members in clusters.values():
+            if len(members) > 1:
+                best = max(members, key=self._label_quality_score)
+                aliases.update((name, best) for name in members if name != best)
+        return aliases
 
     @staticmethod
     def _label_quality_score(label: str) -> float:
@@ -2409,6 +2430,9 @@ class ContentDiscoveryEngine:
                 )
                 return score
 
+        # Freeze the same input that owns the cache miss before an embedding
+        # request gives concurrent feedback a chance to edit the live profile.
+        profile = copy.deepcopy(profile)
         prefilter_mode = self._normalize_eval_prefilter_mode(
             getattr(self, "eval_prefilter_mode", _EMBEDDING_PREFILTER_DEFAULT_MODE)
         )
@@ -2488,9 +2512,11 @@ class ContentDiscoveryEngine:
                 response = await self._concurrency.run_llm(llm_call)
             else:
                 response = await llm_call
-            payload = parse_llm_json_tolerant(str(getattr(response, "content", "")).strip())
-            if not isinstance(payload, dict):
-                raise ValueError("Expected JSON object from content evaluation")
+            # A cached score includes the decision's reason and time bounds.
+            # A prefix ending at the score cannot stand in for the whole row.
+            payload = parse_complete_llm_json_object(str(getattr(response, "content", "")))
+            if payload is None:
+                raise ValueError("Expected one complete JSON object from content evaluation")
             validated_score = self._validated_model_score(payload.get("score"))
             if validated_score is None:
                 raise ValueError("Expected finite content evaluation score in [0, 1]")
@@ -2586,9 +2612,9 @@ class ContentDiscoveryEngine:
     ) -> list[float]:
         """Evaluate multiple content items with batched LLM calls.
 
-        Groups items into batches of ``batch_size`` and sends one LLM
-        call per batch instead of one per item.  Falls back to single
-        evaluation for items that fail in a batch.
+        Group items into batches, with bounded retries for missing scores.
+        A provider error stops new work while already dispatched scores
+        can still populate the normal cache. Cancellation stops all workers.
 
         The default text batch size is 45, with a hard cap of 90 and two
         worker slots by default. This keeps multimodal evaluation on its
@@ -2601,11 +2627,6 @@ class ContentDiscoveryEngine:
             self._llm_service is None and getattr(self, "_eval_scorer", "llm") != "jev"
         ) or not contents:
             return [0.0] * len(contents)
-        if getattr(self, "_eval_scorer", "llm") == "jev":
-            # One source snapshot owns cache lookup, on-demand selection and
-            # cache write even if feedback updates the caller's profile in flight.
-            profile = copy.deepcopy(profile)
-
         from openbiliclaw.llm.prompts import content_evaluation_clock
 
         evaluated_at, evaluation_bucket = content_evaluation_clock()
@@ -2621,7 +2642,7 @@ class ContentDiscoveryEngine:
             contents = contents[: self._EVALUATE_BATCH_HARD_CAP]
 
         scores: list[float] = [0.0] * len(contents)
-        viewed_content_keys = self._recent_viewed_content_keys()
+        viewed_content_keys = self._recent_viewed_content_keys(contents)
         if viewed_content_keys:
             eval_pairs = [
                 (index, content)
@@ -2693,19 +2714,22 @@ class ContentDiscoveryEngine:
         negative_examples = self._get_negative_exemplars()
         if not negative_examples:
             negative_examples = None
-        profile_digest = self._evaluation_profile_digest(profile)
-        negative_digest = self._negative_examples_digest(negative_examples)
-        uncached_indices: list[int] = []
-        cache_hit_count = 0
-        for i, content in enumerate(eval_contents):
-            cache_key = self._batch_eval_cache_key(
-                content,
+        profile_digest = self._evaluation_profile_digest(profile) if normal_cache_enabled else None
+        lookup_keys = (
+            self._batch_eval_cache_keys(
+                eval_contents,
                 profile_digest=profile_digest,
-                negative_digest=negative_digest,
+                negative_examples=negative_examples,
                 evaluation_bucket=evaluation_bucket,
                 source_context=source_context,
             )
-            cached = self._get_eval_cache_entry(cache_key) if normal_cache_enabled else None
+            if profile_digest is not None
+            else {}
+        )
+        uncached_indices: list[int] = []
+        cache_hit_count = 0
+        for i, content in enumerate(eval_contents):
+            cached = self._get_eval_cache_entry(lookup_keys[i]) if i in lookup_keys else None
             if cached is not None:
                 # The cache tuple grew first to carry franchise_key and now
                 # temporal semantics. Keep both legacy 4/5-field shapes safe
@@ -2741,6 +2765,9 @@ class ContentDiscoveryEngine:
                 apply_cached_caps=cache_hit_count > 0,
             )
 
+        # Lookup above is synchronous. From the first await through split
+        # retries, the scorer and its cache writes must see that same profile.
+        profile = copy.deepcopy(profile)
         prefilter_mode = self._normalize_eval_prefilter_mode(
             getattr(self, "eval_prefilter_mode", _EMBEDDING_PREFILTER_DEFAULT_MODE)
         )
@@ -2780,7 +2807,7 @@ class ContentDiscoveryEngine:
                 prefilter_contents,
                 profile,
                 source_context=source_context,
-                profile_digest=profile_digest,
+                profile_digest=profile_digest or self._evaluation_profile_digest(profile),
             )
             shadow_contents = prefilter_contents
             shadow_eval_indices = tuple(uncached_indices)
@@ -2858,16 +2885,9 @@ class ContentDiscoveryEngine:
                             evidence_text=_temporal_evidence_text(content),
                         )
                         scores[eval_indices[eval_content_index]] = prefilter_score
-                        if normal_cache_enabled:
-                            cache_key = self._batch_eval_cache_key(
-                                content,
-                                profile_digest=profile_digest,
-                                negative_digest=negative_digest,
-                                evaluation_bucket=evaluation_bucket,
-                                source_context=source_context,
-                            )
+                        if eval_content_index in lookup_keys:
                             self._set_eval_cache_entry(
-                                cache_key,
+                                lookup_keys[eval_content_index],
                                 _eval_cache_entry_for_content(content),
                             )
                     uncached_indices = [
@@ -2998,6 +3018,7 @@ class ContentDiscoveryEngine:
         # worker cap prevents one large eval job from creating unbounded
         # child tasks or occupying every global LLM slot.
         raw_model_scores: dict[int, float] = {}
+        stop_requests = asyncio.Event()
 
         async def _run_batch(
             batch_idx: int,
@@ -3015,7 +3036,9 @@ class ContentDiscoveryEngine:
                 evaluation_bucket=evaluation_bucket,
                 normal_cache_enabled=normal_cache_enabled,
                 apply_batch_caps=False,
+                recheck_seen=True,
                 valid_score_indices=valid_batch_score_indices,
+                stop_requests=stop_requests,
             )
             for batch_local_index, (eval_content_index, raw_score) in enumerate(
                 zip(batch_indices, batch_scores, strict=True)
@@ -3088,16 +3111,34 @@ class ContentDiscoveryEngine:
         results: list[tuple[list[int], list[float]] | None] = [None] * len(batch_jobs)
         next_job_index = 0
         worker_count = min(eval_batch_concurrency, len(batch_jobs))
+        workers: list[asyncio.Task[None]] = []
+        failure: Exception | asyncio.CancelledError | None = None
 
         async def _worker() -> None:
-            nonlocal next_job_index
-            while next_job_index < len(batch_jobs):
+            nonlocal next_job_index, failure
+            while failure is None and next_job_index < len(batch_jobs):
                 job_index = next_job_index
                 next_job_index += 1
                 batch_idx, batch_indices = batch_jobs[job_index]
-                results[job_index] = await _run_batch(batch_idx, batch_indices)
+                try:
+                    results[job_index] = await _run_batch(batch_idx, batch_indices)
+                except (Exception, asyncio.CancelledError) as exc:
+                    # Retain scores already sent for evaluation, but never
+                    # start a sibling retry after a provider error.
+                    if failure is None:
+                        failure = exc
+                        stop_requests.set()
+                        if isinstance(exc, asyncio.CancelledError):
+                            for peer in workers:
+                                if peer is not asyncio.current_task() and not peer.cancelling():
+                                    peer.cancel()
+                    return
 
-        await asyncio.gather(*(_worker() for _ in range(worker_count)))
+        async with asyncio.TaskGroup() as group:
+            workers.extend(group.create_task(_worker()) for _ in range(worker_count))
+        if failure is not None:
+            # Callers distinguish provider errors from caller cancellation.
+            raise failure
 
         for result in results:
             if result is None:
@@ -3167,27 +3208,12 @@ class ContentDiscoveryEngine:
             )
         return final_scores
 
-    def _recent_viewed_content_keys(self) -> set[str]:
-        database = getattr(self, "_database", None)
-        get_recent = getattr(database, "get_seen_content_keys", None)
-        log_name = "get_seen_content_keys"
-        if not callable(get_recent):
-            get_recent = getattr(database, "get_recent_viewed_content_keys", None)
-            log_name = "get_recent_viewed_content_keys"
-        if not callable(get_recent):
-            get_recent = getattr(database, "get_seen_bvids", None)
-            log_name = "get_seen_bvids"
-        if not callable(get_recent):
-            get_recent = getattr(database, "get_recent_viewed_bvids", None)
-            log_name = "get_recent_viewed_bvids"
-        if not callable(get_recent):
-            return set()
-        try:
-            raw = get_recent()
-        except Exception:
-            logger.debug("%s failed", log_name, exc_info=True)
-            return set()
-        return {str(item).strip() for item in raw if str(item).strip()}
+    def _recent_viewed_content_keys(self, contents: Sequence[DiscoveredContent]) -> set[str]:
+        from openbiliclaw.discovery.candidate_pool import seen_keys_for_candidates
+
+        return seen_keys_for_candidates(
+            getattr(self, "_database", None), contents, self._candidate_view_keys
+        )
 
     @staticmethod
     def _candidate_view_keys(content: DiscoveredContent) -> set[str]:
@@ -3196,14 +3222,17 @@ class ContentDiscoveryEngine:
             default="bilibili" if content.bvid else "",
         )
 
-        keys: set[str] = set()
+        # item_key also covers URL-only pages. A namespaced storage BVID
+        # is not another native ID: prefixing it twice can hide an unrelated post.
+        keys = {content.item_key} if content.item_key else set()
+        if platform and platform != "bilibili":
+            return keys
+        # Legacy Bilibili ledgers also expose raw video IDs. Neither a
+        # storage key nor a colon-bearing native ID is a bare BVID.
         for value in {content.bvid, content.content_id}:
-            content_id = str(value or "").strip()
-            if not content_id:
-                continue
-            keys.add(content_id)
-            if platform:
-                keys.add(f"{platform}:{content_id}")
+            raw_id = str(value or "").strip()
+            if raw_id and ":" not in raw_id:
+                keys.update((raw_id, f"bilibili:{raw_id}"))
         return keys
 
     def _negative_exemplar_revision(self) -> int | None:
@@ -3304,7 +3333,9 @@ class ContentDiscoveryEngine:
 
     @staticmethod
     def _evaluation_profile_summary(profile: SoulProfile) -> dict[str, object]:
-        return compact_evaluation_profile_summary(build_profile_summary(profile))
+        return compact_evaluation_profile_summary(
+            build_profile_summary(profile), effective_dislikes=profile.preferences.disliked_topics
+        )
 
     async def _related_interests_for_content(
         self,
@@ -3331,42 +3362,12 @@ class ContentDiscoveryEngine:
     ) -> _RelatedInterestRecall:
         """Return recalled labels plus whether recall completed without degradation."""
 
-        embedding_service = getattr(self, "_embedding_service", None)
-        if embedding_service is None:
-            return _RelatedInterestRecall([], True)
-        interests = _evaluation_recall_interests(profile)
-        if not interests:
-            return _RelatedInterestRecall([], True)
-        try:
-            interest_vectors = await self._embed_related_interest_vectors(
-                embedding_service,
-                interests,
-            )
-            interest_dimension = self._complete_embedding_vector_dimension(
-                interest_vectors,
-                expected_count=len(interests),
-            )
-            if interest_dimension == 0:
-                return _RelatedInterestRecall([], False)
-            content_vec = await embedding_service.embed(
-                self._embedding_prefilter_content_text(content)
-            )
-        except Exception:
-            logger.debug("related_interests: embedding failed", exc_info=True)
-            return _RelatedInterestRecall([], False)
-        if self._embedding_vector_dimension(content_vec) != interest_dimension:
-            return _RelatedInterestRecall([], False)
-        try:
-            related = self._score_related_interests(
-                content_vec,
-                interests,
-                interest_vectors,
-                top_k=top_k,
-            )
-        except Exception:
-            logger.debug("related_interests: scoring failed", exc_info=True)
-            return _RelatedInterestRecall([], False)
-        return _RelatedInterestRecall(related, True)
+        result = await self._recall_candidate_interests(
+            [content], profile, top_k=top_k, description_limit=None
+        )
+        return _RelatedInterestRecall(
+            result.related_by_index.get(0, []), 0 in result.complete_indices
+        )
 
     async def _related_interests_for_batch(
         self,
@@ -3391,6 +3392,19 @@ class ContentDiscoveryEngine:
     ) -> _BatchRelatedInterestRecall:
         """Return per-item recalls and indexes safe to store in the normal cache."""
 
+        return await self._recall_candidate_interests(
+            contents, profile, top_k=top_k, description_limit=_BATCH_DESCRIPTION_LIMIT
+        )
+
+    async def _recall_candidate_interests(
+        self,
+        contents: Sequence[DiscoveredContent],
+        profile: SoulProfile,
+        *,
+        top_k: int,
+        description_limit: int | None,
+    ) -> _BatchRelatedInterestRecall:
+        """Share matching without routing a single evaluation through batch audit hooks."""
         all_indices = frozenset(range(len(contents)))
         embedding_service = getattr(self, "_embedding_service", None)
         if embedding_service is None or not contents:
@@ -3413,12 +3427,17 @@ class ContentDiscoveryEngine:
         if interest_dimension == 0:
             return _BatchRelatedInterestRecall({}, frozenset())
 
+        units = [unit_embedding(vector) for vector in interest_vectors]
+        if not all(units):
+            return _BatchRelatedInterestRecall({}, frozenset())
+        labels = prepare_interest_labels(interests, units)
+
         related_by_index: dict[int, list[str]] = {}
         complete_indices: set[int] = set()
         for index, content in enumerate(contents):
             try:
                 content_vec = await embedding_service.embed(
-                    self._embedding_prefilter_content_text(content)
+                    self._embedding_prefilter_content_text(content, embedding_service)
                 )
             except Exception:
                 logger.debug(
@@ -3430,11 +3449,18 @@ class ContentDiscoveryEngine:
             if self._embedding_vector_dimension(content_vec) != interest_dimension:
                 continue
             try:
-                related = self._score_related_interests(
-                    content_vec,
-                    interests,
-                    interest_vectors,
+                unit = unit_embedding(content_vec)
+                if not unit:
+                    continue
+                related = rank_related_interests(
+                    unit,
+                    labels,
                     top_k=top_k,
+                    evidence=(
+                        content.title,
+                        (content.description or "")[:description_limit],
+                        content.body_text,
+                    ),
                 )
             except Exception:
                 logger.debug(
@@ -3480,42 +3506,13 @@ class ContentDiscoveryEngine:
     @staticmethod
     async def _embed_related_interest_vectors(
         embedding_service: SupportsEmbeddingService,
-        interests: list[dict[str, object]],
+        interests: list[ContentInterest],
     ) -> list[list[float]]:
         vectors: list[list[float]] = []
         for interest in interests:
             vector = await embedding_service.embed(str(interest["name"]))
             vectors.append(vector)
         return vectors
-
-    @staticmethod
-    def _score_related_interests(
-        content_vec: list[float],
-        interests: list[dict[str, object]],
-        interest_vectors: list[list[float]],
-        *,
-        top_k: int,
-    ) -> list[str]:
-        from openbiliclaw.llm.embedding import cosine_similarity
-
-        scored: list[tuple[dict[str, object], float]] = []
-        for interest, interest_vec in zip(interests, interest_vectors, strict=False):
-            if not interest_vec:
-                continue
-            weight = _coerce_recall_weight(interest.get("weight", 0.0))
-            sim = cosine_similarity(content_vec, interest_vec)
-            if sim < _EVAL_RECALL_MIN_SIMILARITY:
-                # Recall is a targeted hint, not a mandatory tag: an item
-                # unrelated to every tail interest gets no entries at all.
-                continue
-            scored.append((interest, sim * 0.7 + weight * 0.3))
-
-        scored.sort(key=lambda item: -item[1])
-        limit = max(0, int(top_k))
-        # Plain name strings: ~30 chars per entry in the indent=2 prompt JSON
-        # versus ~300 for {name, category} objects — the field must stay far
-        # cheaper than the profile tokens it recalls.
-        return [str(interest["name"]) for interest, _score in scored[:limit]]
 
     def _evaluation_profile_prompt_cache_obj(self) -> PromptLayerRenderCache:
         """Return eval profile prompt cache, creating it for lightweight tests."""
@@ -3550,8 +3547,11 @@ class ContentDiscoveryEngine:
         service_type = type(embedding_service)
         identity: dict[str, object] = {
             "service_type": f"{service_type.__module__}.{service_type.__qualname__}",
-            "recall_pool_cap": _EVAL_RECALL_POOL_CAP,
-            "recall_min_similarity": _EVAL_RECALL_MIN_SIMILARITY,
+            "recall_pool_cap": CONTENT_INTEREST_POOL_CAP,
+            "recall_min_similarity": INTEREST_MIN_SIMILARITY,
+            "recall_policy": "centered-v5",
+            "prefilter_interest_policy": "effective-positive-v1",
+            "recall_weight_bonus": INTEREST_WEIGHT_BONUS,
         }
         for attribute in (
             "embedding_fingerprint",
@@ -3618,6 +3618,19 @@ class ContentDiscoveryEngine:
         )
         return same_platform and stable_content_type and stable_context and not multimodal_attempted
 
+    def _recall_cache_inputs(self, content: DiscoveredContent) -> dict[str, str]:
+        """Include the source of both vector text and literal interest matches."""
+        if (
+            getattr(self, "_embedding_service", None) is None
+            or getattr(self, "_eval_scorer", "llm") == "jev"
+        ):
+            return {}
+        # A teaser may be absent on the wire yet change the vector or a
+        # word boundary. Preserve all three fields separately, including
+        # malformed source characters that sparse JSON sanitizes later.
+        fields = (content.title, content.description, content.body_text)
+        return {"recall_text": json.dumps(fields, ensure_ascii=True, separators=(",", ":"))}
+
     def _single_eval_cache_key(
         self,
         content: DiscoveredContent,
@@ -3634,6 +3647,7 @@ class ContentDiscoveryEngine:
         prompt_digest = stable_json_digest(
             {
                 "content_summary": _single_evaluation_content_summary(content),
+                **self._recall_cache_inputs(content),
                 "source_context": effective_source_context,
                 "source_platform": content.source_platform or "bilibili",
             }
@@ -3657,6 +3671,7 @@ class ContentDiscoveryEngine:
         negative_digest: str,
         evaluation_bucket: str = "",
         source_context: str = "",
+        embedding_namespace: str = "",
     ) -> str:
         if not evaluation_bucket:
             from openbiliclaw.llm.prompts import content_evaluation_clock
@@ -3675,14 +3690,17 @@ class ContentDiscoveryEngine:
             .strip()
             .lower()
         )
+        is_jev = getattr(self, "_eval_scorer", "llm") == "jev"
+        sparse = candidate_transport != "production" and not is_jev
         production_content_item = _batch_evaluation_content_item(
             content,
             source_context=source_context,
-            description_limit=None if getattr(self, "_eval_scorer", "llm") == "jev" else 400,
+            description_limit=None if is_jev else _BATCH_DESCRIPTION_LIMIT,
+            sparse=sparse,
         )
         prompt_visible_content: object = production_content_item
         cache_content_identity = self._content_identity(content)
-        if candidate_transport != "production" and getattr(self, "_eval_scorer", "llm") != "jev":
+        if sparse:
             prompt_visible_content = build_canonical_evaluation_batch(
                 [production_content_item]
             ).as_payload()
@@ -3690,6 +3708,7 @@ class ContentDiscoveryEngine:
         prompt_digest = stable_json_digest(
             {
                 "content_item": prompt_visible_content,
+                **self._recall_cache_inputs(content),
                 "batch_source_context": effective_batch_context,
                 "batch_source_platform": effective_batch_platform,
                 "multimodal_enabled": bool(getattr(self, "multimodal_evaluation_enabled", False)),
@@ -3701,18 +3720,126 @@ class ContentDiscoveryEngine:
         transport_suffix = (
             "" if candidate_transport == "production" else f":transport:{candidate_transport}"
         )
-        if getattr(self, "_eval_scorer", "llm") == "jev":
+        if is_jev:
             evaluator = self._jev_evaluator
             assert evaluator is not None
             transport_suffix += f":evaluator:{evaluator.cache_namespace}"
+        elif getattr(self, "compact_evaluation_json", False):
+            # The replay-only rendering changes the actual user message.
+            # Do not let a warm control arm stand in for the experiment.
+            transport_suffix += ":compact-json"
+        version = _SPARSE_EVAL_CACHE_VERSION if sparse else _EVAL_BATCH_CACHE_VERSION
         return (
-            f"{_EVAL_BATCH_CACHE_VERSION}:batch:"
+            f"{version}:batch:"
             f"{cache_content_identity}:content:{prompt_digest}:"
             f"evaluation_bucket:{evaluation_bucket}:"
             f"profile:{profile_digest}:neg:{negative_digest}:"
-            f"embed:{self._evaluation_embedding_namespace()}:"
+            f"embed:{embedding_namespace or self._evaluation_embedding_namespace()}:"
             f"prefilter:{prefilter_mode}{transport_suffix}"
         )
+
+    def _batch_eval_cache_keys(
+        self,
+        batch: Sequence[DiscoveredContent],
+        *,
+        profile_digest: str,
+        negative_examples: list[dict[str, object]] | None,
+        evaluation_bucket: str,
+        source_context: str,
+        indices: set[int] | frozenset[int] | None = None,
+    ) -> dict[int, str]:
+        """Bind results to the inputs observed before the provider can yield."""
+        negative_digest = self._negative_examples_digest(negative_examples)
+        embedding_namespace = self._evaluation_embedding_namespace()
+        return {
+            index: self._batch_eval_cache_key(
+                content,
+                profile_digest=profile_digest,
+                negative_digest=negative_digest,
+                evaluation_bucket=evaluation_bucket,
+                source_context=source_context,
+                embedding_namespace=embedding_namespace,
+            )
+            for index, content in enumerate(batch)
+            if indices is None or index in indices
+        }
+
+    @cached_property
+    def _pending_batch_replies(
+        self,
+    ) -> dict[
+        tuple[asyncio.AbstractEventLoop, _BatchRequestKey],
+        tuple[asyncio.Future[_SharedBatchReply | None], _BatchRetryReplies | None],
+    ]:
+        """Allocate the registry only when this engine evaluates cacheable text."""
+        return {}
+
+    async def _batch_reply(
+        self,
+        dispatch: Callable[[], Awaitable[object]],
+        *,
+        stop_requests: asyncio.Event | None,
+        bind: Callable[[_BatchReply], _BatchAssessment],
+        identity: _BatchRequestKey | None = None,
+        root: _BatchRetryReplies | None = None,
+        retry_slots: int = 0,
+    ) -> _BatchAssessment:
+        """Share a partial reply only when this reader can still retry every missing row."""
+
+        async def send() -> _BatchReply:
+            if stop_requests is not None and stop_requests.is_set():
+                raise asyncio.CancelledError
+            call = dispatch()
+            if self._concurrency is None:
+                reply = await call
+            else:
+                reply = await self._concurrency.run_llm(call, stop_requests=stop_requests)
+            raw = str(getattr(reply, "content", "")).strip()
+            return raw, getattr(reply, "provider", "") == "sponsored"
+
+        if identity is None:
+            return bind(await send())
+        loop = asyncio.get_running_loop()
+        key = loop, identity
+        # A reply the reader cannot repair leaves its own dispatch available.
+        # Join at most one replacement so repeated failures cannot serialize
+        # an unbounded number of readers behind one provider timeout.
+        for _ in range(2):
+            active = self._pending_batch_replies.get(key)
+            if active is None:
+                break
+            pending, owner = active
+            if root is not None and owner is not None and owner.completed is None:
+                owner.completed = {}
+            shared = await asyncio.shield(pending)
+            if shared is None:
+                return bind(await send())
+            # One total miss can be size-related. If a smaller retry also
+            # failed completely, let a reader try that request independently
+            # before it spends the rest of its own budget on even smaller calls.
+            if shared.required_slots > retry_slots or (root is None and shared.required_slots == 2):
+                continue
+            if root is not None and owner is not None:
+                root.completed = owner.completed
+            return bind(shared.reply)
+        else:
+            return bind(await send())
+
+        pending = loop.create_future()
+        self._pending_batch_replies[key] = pending, root
+        publish = None
+        try:
+            reply = await send()
+            scores, repairs = bind(reply)
+            # A partial miss needs one subset request. A total miss needs
+            # both halves. Each reader has its own queue and reservations.
+            missing = scores.count(None)
+            required = 0 if not missing else 2 if missing == len(scores) else 1
+            publish = _SharedBatchReply(reply, required)
+            return scores, repairs
+        finally:
+            del self._pending_batch_replies[key]
+            pending.set_result(publish)
 
     async def _evaluate_batch_once(
         self,
@@ -3724,8 +3851,12 @@ class ContentDiscoveryEngine:
         evaluated_at: str = "",
         evaluation_bucket: str = "",
         normal_cache_enabled: bool = True,
+        stop_requests: asyncio.Event | None = None,
+        retries: _BatchRetryReplies | None = None,
+        retry_indices: tuple[int, ...] = (),
+        retry_slots: int = 0,
     ) -> list[float | None]:
-        """Send one LLM call for a batch of items."""
+        """Evaluate one request, retaining local ID and temporal checks on reuse."""
         from openbiliclaw.llm.prompts import (
             build_batch_content_evaluation_prompt,
             content_evaluation_clock,
@@ -3756,9 +3887,10 @@ class ContentDiscoveryEngine:
             batch,
             source_context=source_context,
         )
+        is_jev = getattr(self, "_eval_scorer", "llm") == "jev"
         recall = (
             _BatchRelatedInterestRecall({}, frozenset(range(len(batch))))
-            if getattr(self, "_eval_scorer", "llm") == "jev"
+            if is_jev
             else await self._related_interests_for_batch_result(batch, profile)
         )
         content_items: list[dict[str, object]] = []
@@ -3766,13 +3898,14 @@ class ContentDiscoveryEngine:
             item = _batch_evaluation_content_item(
                 c,
                 source_context=source_context,
-                description_limit=None if getattr(self, "_eval_scorer", "llm") == "jev" else 400,
+                description_limit=None if is_jev else _BATCH_DESCRIPTION_LIMIT,
+                sparse=candidate_transport != "production" and not is_jev,
             )
             related_interests = recall.related_by_index.get(index)
             if related_interests:
                 item["related_interests"] = related_interests
             content_items.append(item)
-        if getattr(self, "_eval_scorer", "llm") == "jev":
+        if is_jev:
             return await self._evaluate_jev_batch_once(
                 batch,
                 profile,
@@ -3861,9 +3994,21 @@ class ContentDiscoveryEngine:
         if not negative_examples:
             negative_examples = None
         negative_examples_for_prompt = cast("list[dict[str, object]] | None", negative_examples)
-        profile_digest = self._evaluation_profile_digest(profile)
-        negative_digest = self._negative_examples_digest(negative_examples_for_prompt)
+        cache_keys = (
+            self._batch_eval_cache_keys(
+                batch,
+                profile_digest=self._evaluation_profile_digest(profile),
+                negative_examples=negative_examples_for_prompt,
+                evaluation_bucket=evaluation_bucket,
+                source_context=source_context,
+                indices=recall.complete_indices,
+            )
+            if normal_cache_enabled and recall.complete_indices
+            else {}
+        )
         compact_json = bool(getattr(self, "compact_evaluation_json", False))
+        if canonical_batch is not None:
+            profile_data = omit_empty_content_profile_fields(profile_data)
         profile_blocks = self._evaluation_profile_prompt_cache_obj().render_json_layers(
             evaluation_profile_prompt_layers(profile_data),
             compact=compact_json,
@@ -3882,74 +4027,144 @@ class ContentDiscoveryEngine:
         )
 
         assert self._llm_service is not None
-        try:
-            multimodal_call = getattr(
-                self._llm_service,
-                "complete_multimodal_structured_task",
-                None,
+        if stop_requests is not None and stop_requests.is_set():
+            raise asyncio.CancelledError
+        multimodal_call = getattr(
+            self._llm_service,
+            "complete_multimodal_structured_task",
+            None,
+        )
+        identity: _BatchRequestKey | None = None
+        completed = retries.completed if retries is not None and retry_indices else None
+
+        def bind(reply: _BatchReply) -> _BatchAssessment:
+            scores, repairs = self._bind_batch_reply(
+                reply,
+                batch=batch,
+                content_items=content_items,
+                canonical_batch=canonical_batch,
+                local_content_by_id=local_content_by_id,
+                evaluated_at=evaluated_at,
             )
-            if image_inputs and callable(multimodal_call):
-                kwargs: dict[str, Any] = {
-                    "system_instruction": messages[0]["content"],
-                    "user_input": messages[1]["content"],
-                    "image_inputs": image_inputs,
-                    "max_tokens": 8192,
-                    "reasoning_effort": None,
-                    "caller": "discovery.evaluate_batch",
-                }
-                kwargs.update(without_core_memory_kwargs(multimodal_call))
-                llm_call = multimodal_call(**kwargs)
-            else:
-                kwargs = {
-                    "system_instruction": messages[0]["content"],
-                    "user_input": messages[1]["content"],
-                    # Structured scoring is a JSON-returning task, not open-ended
-                    # reasoning. Disable thinking where the adapter supports it and
-                    # give the structured output enough budget to avoid
-                    # "reasoning but no final content (finish_reason=length)".
-                    "max_tokens": 16384,
-                    "caller": "discovery.evaluate_batch",
-                }
-                from openbiliclaw.llm.task_options import call_accepts_keyword
+            if (
+                completed is not None
+                and identity is not None
+                and not repairs
+                and all(score is not None for score in scores)
+            ):
+                completed[identity] = reply
+            return scores, repairs
 
-                complete_structured = self._llm_service.complete_structured_task
-                if call_accepts_keyword(complete_structured, "reasoning_effort"):
-                    kwargs["reasoning_effort"] = ""
-                kwargs.update(without_core_memory_kwargs(complete_structured))
-                llm_call = complete_structured(**kwargs)
-            if self._concurrency is not None:
-                response = await self._concurrency.run_llm(llm_call)
-            else:
-                response = await llm_call
-        except Exception:
-            raise
+        if image_inputs and callable(multimodal_call):
+            kwargs: dict[str, Any] = {
+                "system_instruction": messages[0]["content"],
+                "user_input": messages[1]["content"],
+                "image_inputs": image_inputs,
+                "max_tokens": 8192,
+                "reasoning_effort": None,
+                "caller": "discovery.evaluate_batch",
+            }
+            kwargs.update(without_core_memory_kwargs(multimodal_call))
+            results, temporal_repairs = await self._batch_reply(
+                lambda: multimodal_call(**kwargs), stop_requests=stop_requests, bind=bind
+            )
+        else:
+            kwargs = {
+                "system_instruction": messages[0]["content"],
+                "user_input": messages[1]["content"],
+                # Structured scoring is a JSON-returning task, not open-ended
+                # reasoning. Disable thinking where the adapter supports it and
+                # give the structured output enough budget to avoid
+                # "reasoning but no final content (finish_reason=length)".
+                "max_tokens": 16384,
+                "caller": "discovery.evaluate_batch",
+            }
+            from openbiliclaw.llm.task_options import call_accepts_keyword
 
-        raw = str(getattr(response, "content", "")).strip()
+            complete_structured = self._llm_service.complete_structured_task
+            if call_accepts_keyword(complete_structured, "reasoning_effort"):
+                kwargs["reasoning_effort"] = ""
+            kwargs.update(without_core_memory_kwargs(complete_structured))
+            # Per-item keys protect cache namespaces and incomplete recall.
+            # Exact text also binds seconds, related interests and request-local IDs.
+            if batch and len(cache_keys) == len(batch):
+                identity = (
+                    retry_indices,
+                    id(self._llm_service),
+                    (*cache_keys.values(), messages[0]["content"], messages[1]["content"]),
+                )
+            # A fast retry can finish before another reader even wakes up.
+            # Different halves can have identical sparse prompts, so bind
+            # both pending and completed replies to the original positions.
+            repaired = (
+                completed.get(identity) if completed is not None and identity is not None else None
+            )
+            if repaired is not None:
+                results, temporal_repairs = bind(repaired)
+            else:
+                results, temporal_repairs = await self._batch_reply(
+                    lambda: complete_structured(**kwargs),
+                    stop_requests=stop_requests,
+                    bind=bind,
+                    identity=identity,
+                    root=None if retry_indices else retries,
+                    retry_slots=retry_slots,
+                )
+
+        # A queued correction can be cancelled while waiting for an LLM
+        # slot. Save verified siblings first and defer only the affected IDs.
+        pending_indices = {index for index, _, _ in temporal_repairs}
+        for index, cache_key in cache_keys.items():
+            if results[index] is not None and index not in pending_indices:
+                self._set_eval_cache_entry(cache_key, _eval_cache_entry_for_content(batch[index]))
+        if temporal_repairs and (stop_requests is None or not stop_requests.is_set()):
+            await self._repair_sponsored_temporal_results(
+                temporal_repairs, evaluated_at=evaluated_at, stop_requests=stop_requests
+            )
+            for index, content, _ in temporal_repairs:
+                if index in cache_keys:
+                    self._set_eval_cache_entry(
+                        cache_keys[index], _eval_cache_entry_for_content(content)
+                    )
+        return results
+
+    def _bind_batch_reply(
+        self,
+        reply: _BatchReply,
+        *,
+        batch: list[DiscoveredContent],
+        content_items: list[dict[str, object]],
+        canonical_batch: CanonicalEvaluationBatch | None,
+        local_content_by_id: dict[str, DiscoveredContent],
+        evaluated_at: str,
+    ) -> _BatchAssessment:
+        """Validate the wire reply against the receiving caller's own candidates."""
+        raw, sponsored = reply
         payload = _parse_batch_evaluation_payload(raw)
         if payload is None:
-            return [None] * len(batch)
+            return [None] * len(batch), []
 
         local_payload: list[dict[str, Any] | None] | None = None
-        payload_by_id: dict[str, dict[str, Any]] | None = None
+        payload_by_index: dict[int, dict[str, Any]] | None = None
         if canonical_batch is not None:
             local_payload = resolve_local_evaluation_results(
                 payload,
                 canonical_batch.local_ids,
+                local_content_by_id=local_content_by_id,
             )
         else:
-            payload_by_id = _batch_results_by_content_key(payload, batch)
-            if payload_by_id is None and len(payload) != len(batch):
+            payload_by_index = resolve_content_results(payload, batch)
+            if payload_by_index is None and len(payload) != len(batch):
                 logger.warning(
                     "Batch evaluation result count mismatch without IDs (%d results for %d items), "
                     "falling back to single eval",
                     len(payload),
                     len(batch),
                 )
-                return [None] * len(batch)
+                return [None] * len(batch), []
 
         results: list[float | None] = []
         temporal_repairs: list[tuple[int, DiscoveredContent, dict[str, object]]] = []
-        pending_cache: list[tuple[str, DiscoveredContent]] = []
         for i, content in enumerate(batch):
             if canonical_batch is not None:
                 local_id = canonical_batch.local_ids[i]
@@ -3957,66 +4172,44 @@ class ContentDiscoveryEngine:
                     raise RuntimeError("request-local evaluation identity map is inconsistent")
                 assert local_payload is not None
                 raw_item = local_payload[i]
-            elif payload_by_id is None:
+            elif payload_by_index is None:
                 raw_item = payload[i] if i < len(payload) else None
             else:
-                raw_item = next(
-                    (
-                        payload_by_id[key]
-                        for key in _content_result_keys(content)
-                        if key in payload_by_id
-                    ),
-                    None,
-                )
+                raw_item = payload_by_index.get(i)
             if raw_item is None:
                 results.append(None)
                 continue
             if not isinstance(raw_item, dict):
                 results.append(None)
                 continue
-            if getattr(response, "provider", "") == "sponsored":
+            if sponsored:
                 raw_item = canonicalize_deadline_state(raw_item)
+            visible_item = (
+                canonical_batch.items[i] if canonical_batch is not None else content_items[i]
+            )
             score = self._apply_evaluator_result(
                 content,
                 raw_item,
                 evaluated_at=evaluated_at,
-                evidence_text=_temporal_evidence_text_from_prompt_item(
-                    canonical_batch.items[i] if canonical_batch is not None else content_items[i]
-                ),
+                evidence_text=_temporal_evidence_text_from_prompt_item(visible_item),
             )
             if score is None:
                 results.append(None)
                 continue
 
-            if getattr(
-                response, "provider", ""
-            ) == "sponsored" and _needs_sponsored_temporal_repair(content, content_items[i]):
-                temporal_repairs.append((i, content, content_items[i]))
+            if sponsored and _needs_sponsored_temporal_repair(content, visible_item):
+                temporal_repairs.append((i, content, visible_item))
 
-            cache_key = self._batch_eval_cache_key(
-                content,
-                profile_digest=profile_digest,
-                negative_digest=negative_digest,
-                evaluation_bucket=evaluation_bucket,
-                source_context=source_context,
-            )
-            if normal_cache_enabled and i in recall.complete_indices:
-                pending_cache.append((cache_key, content))
             results.append(score)
 
-        if temporal_repairs:
-            await self._repair_sponsored_temporal_results(
-                temporal_repairs, evaluated_at=evaluated_at
-            )
-        for cache_key, content in pending_cache:
-            self._set_eval_cache_entry(cache_key, _eval_cache_entry_for_content(content))
-        return results
+        return results, temporal_repairs
 
     async def _repair_sponsored_temporal_results(
         self,
         pending: list[tuple[int, DiscoveredContent, dict[str, object]]],
         *,
         evaluated_at: str,
+        stop_requests: asyncio.Event | None = None,
     ) -> None:
         """Try one narrow correction; never modify relevance or relax grounding."""
         from openbiliclaw.llm.prompts import build_temporal_repair_prompt
@@ -4031,8 +4224,9 @@ class ContentDiscoveryEngine:
                         "title",
                         "description",
                         "body_text",
+                        "published_label",
                     )
-                    if key in source
+                    if source.get(key)
                 },
             }
             for index, _content, source in pending
@@ -4053,7 +4247,7 @@ class ContentDiscoveryEngine:
         try:
             call = complete(**kwargs)
             response = (
-                await self._concurrency.run_llm(call)
+                await self._concurrency.run_llm(call, stop_requests=stop_requests)
                 if self._concurrency is not None
                 else await call
             )
@@ -4062,6 +4256,7 @@ class ContentDiscoveryEngine:
                 wrapper_keys=("results",),
                 allow_singleton=True,
                 item_predicate=lambda item: "id" in item,
+                preserve_invalid_slots=True,
             )
         except Exception:
             logger.warning(
@@ -4141,21 +4336,18 @@ class ContentDiscoveryEngine:
         negatives = cast("list[dict[str, object]] | None", negative_examples or None)
         profile_catalog = build_profile_catalog(profile)
         recovery_fingerprint = self.evaluation_context_fingerprint(profile)
-        profile_digest = self._evaluation_profile_digest(profile)
-        negative_digest = self._negative_examples_digest(negatives)
-        # Keys are frozen before awaiting the provider; later item mutation
-        # cannot write an old result under a new content/profile identity.
-        cache_keys = {
-            index: self._batch_eval_cache_key(
-                content,
-                profile_digest=profile_digest,
-                negative_digest=negative_digest,
+        cache_keys = (
+            self._batch_eval_cache_keys(
+                batch,
+                profile_digest=self._evaluation_profile_digest(profile),
+                negative_examples=negatives,
                 evaluation_bucket=evaluation_bucket,
                 source_context=source_context,
+                indices=cache_indices,
             )
-            for index, content in enumerate(batch)
-            if index in cache_indices
-        }
+            if cache_indices
+            else {}
+        )
         payload = await evaluator.evaluate(
             profile_summary=profile_catalog,
             content_items=content_items,
@@ -4283,20 +4475,15 @@ class ContentDiscoveryEngine:
                 if not style_key:
                     continue
                 style_buckets.setdefault(style_key, []).append(i)
-            style_dropped = 0
-            for _style_key, indices in style_buckets.items():
-                if len(indices) <= style_cap:
-                    continue
-                indices.sort(key=lambda idx: results[idx] or 0.0, reverse=True)
-                for idx in indices[style_cap:]:
-                    results[idx] = 0.0
-                    batch[idx].relevance_score = 0.0
-                    batch[idx].relevance_reason = ""
-                    style_dropped += 1
-            if style_dropped:
+            excluded = _style_cap_exclusions(batch, results, style_buckets, style_cap)
+            for idx in excluded:
+                results[idx] = 0.0
+                batch[idx].relevance_score = 0.0
+                batch[idx].relevance_reason = ""
+            if excluded:
                 logger.info(
                     "eval_batch style cap: dropped %d item(s) (cap=%d/style; offenders=%s)",
-                    style_dropped,
+                    len(excluded),
                     style_cap,
                     ", ".join(
                         f"{k}×{len(v)}" for k, v in style_buckets.items() if len(v) > style_cap
@@ -4314,9 +4501,11 @@ class ContentDiscoveryEngine:
         evaluation_bucket: str = "",
         normal_cache_enabled: bool = True,
         apply_batch_caps: bool = True,
+        recheck_seen: bool = False,
         max_split_depth: int = 3,
         max_extra_requests: int = 6,
         valid_score_indices: set[int] | None = None,
+        stop_requests: asyncio.Event | None = None,
     ) -> list[float]:
         """Bound retries for missing output and size-dependent free-model failures."""
         from openbiliclaw.llm.prompts import content_evaluation_clock
@@ -4328,11 +4517,10 @@ class ContentDiscoveryEngine:
         results: list[float | None] = [None] * len(batch)
         if valid_score_indices is not None:
             valid_score_indices.clear()
-        budget = {"remaining": max(0, int(max_extra_requests))}
         if getattr(self, "_eval_scorer", "llm") == "jev":
             # Jev owns its splitting and total deadline. Outer malformed-output
             # retries would reset that budget and repeat permanently oversized inputs.
-            budget["remaining"] = 0
+            max_extra_requests = 0
             profile = copy.deepcopy(profile)
         for content in batch:
             content.evaluation_failure = None
@@ -4341,9 +4529,30 @@ class ContentDiscoveryEngine:
             source_context=source_context,
         )
 
-        async def run(indices: list[int], depth: int) -> None:
+        attempts = BatchRetryQueue(
+            list(range(len(batch))),
+            max_depth=max_split_depth,
+            max_extra_requests=max_extra_requests,
+        )
+        viewed: set[int] = set()
+        retries = _BatchRetryReplies() if normal_cache_enabled else None
+        for indices, depth in attempts:
+            if stop_requests is not None and stop_requests.is_set():
+                break
+            if recheck_seen:
+                # Even the first worker may wait behind an async prefilter.
+                # Preserve positions without claiming a zero model score.
+                seen = self._recent_viewed_content_keys([batch[i] for i in indices])
+                if seen:
+                    viewed.update(
+                        i
+                        for i in indices
+                        if not self._candidate_view_keys(batch[i]).isdisjoint(seen)
+                    )
+                    indices = [i for i in indices if i not in viewed]
+                    if not indices:
+                        continue
             subset = [batch[index] for index in indices]
-            input_limit_error: Exception | None = None
             try:
                 subset_results = await self._evaluate_batch_once(
                     subset,
@@ -4353,64 +4562,50 @@ class ContentDiscoveryEngine:
                     evaluated_at=evaluated_at,
                     evaluation_bucket=evaluation_bucket,
                     normal_cache_enabled=normal_cache_enabled,
+                    stop_requests=stop_requests,
+                    retries=retries,
+                    retry_indices=tuple(indices) if depth else (),
+                    retry_slots=attempts.retry_slots(request_size=len(indices), depth=depth),
                 )
             except Exception as exc:
                 oversized = _is_sponsored_input_too_large(exc)
-                if oversized and (
-                    len(subset) <= 1 or depth >= max_split_depth or budget["remaining"] <= 0
-                ):
-                    # A single item / exhausted split budget cannot be repaired
-                    # by repeating identical input. Preserve the actionable error.
-                    raise
                 if not oversized and not is_reasoning_budget_exhausted(exc):
                     raise
-                if oversized:
-                    input_limit_error = exc
-                # A reasoning-first model burned the whole output budget on
-                # invisible thinking, or full source text exceeded the model's
-                # input guard. Split the same members without clipping their
-                # bodies; retain the existing depth / extra-request limits.
-                # Rate limits / auth / transport failures keep propagating.
+                # Retain the full body. An unrepairable sponsored input bound
+                # must reach the caller instead of becoming a missing score.
+                queued = attempts.retry_missing(
+                    indices, request_size=len(indices), depth=depth, require_all=oversized
+                )
+                if not queued and oversized:
+                    raise
                 logger.warning(
-                    "Batch evaluation exceeded its %s budget on %d item(s); splitting the batch",
+                    "Batch evaluation exceeded its %s budget on %d item(s); split queued=%s",
                     "input" if oversized else "output",
                     len(subset),
+                    queued,
                 )
-                subset_results = [None] * len(subset)
+                continue
+
             missing: list[int] = []
             for index, score in zip(indices, subset_results, strict=True):
                 results[index] = score
                 if score is None:
                     missing.append(index)
-            if not missing or depth >= max_split_depth or budget["remaining"] <= 0:
-                return
-            children: tuple[list[int], ...]
-            if len(missing) < len(indices):
-                children = (missing,)
-            else:
-                midpoint = max(1, len(missing) // 2)
-                children = (missing[:midpoint], missing[midpoint:])
-            for child in children:
-                if not child:
-                    continue
-                if budget["remaining"] <= 0:
-                    if input_limit_error is not None:
-                        raise input_limit_error
-                    break
-                budget["remaining"] -= 1
-                await run(child, depth + 1)
+            attempts.retry_missing(missing, request_size=len(indices), depth=depth)
 
-        await run(list(range(len(batch))), 0)
         final: list[float] = []
         for index, (content, score) in enumerate(zip(batch, results, strict=True)):
-            if score is None:
+            if index in viewed:
+                content.relevance_reason = "recently_viewed"
+                content.relevance_score = 0.0
+                final.append(0.0)
+            elif score is None:
                 content.relevance_reason = (
                     content.evaluation_failure.storage_reason.split(":", 1)[0]
                     if content.evaluation_failure
                     else "evaluation_response_missing"
                 )
-                if getattr(self, "_eval_scorer", "llm") == "jev":
-                    content.relevance_score = 0.0
+                content.relevance_score = 0.0
                 final.append(0.0)
             else:
                 if valid_score_indices is not None:
@@ -4437,20 +4632,8 @@ class ContentDiscoveryEngine:
     def _validated_model_score(cls, raw_value: object) -> float | None:
         """Return a production-valid evaluator score without inventing zero."""
 
-        if isinstance(raw_value, bool):
-            return None
-        if isinstance(raw_value, int | float):
-            value = float(raw_value)
-        elif isinstance(raw_value, str):
-            try:
-                value = float(raw_value)
-            except ValueError:
-                return None
-        else:
-            return None
-        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-            return None
-        return cls._clamp_score(value)
+        value = parse_evaluation_score(raw_value)
+        return cls._clamp_score(value) if value is not None else None
 
     @staticmethod
     def _merge_duplicates(results: list[DiscoveredContent]) -> list[DiscoveredContent]:
@@ -5287,10 +5470,24 @@ class ContentDiscoveryEngine:
         return self.cache_evaluated_results_detailed(results).newly_cached
 
     async def normalize_evaluated_results(self, results: list[DiscoveredContent]) -> None:
-        """Apply discovery topic normalization before evaluated candidates are cached."""
+        """Preserve source topics across claims and fill only exact missing groups.
 
-        await self._normalize_topic_groups(results)
-        await self._normalize_topic_keys(results)
+        The queue uses the same key for fatigue and feedback across batches.
+        Clustering short search terms with arbitrary neighbours can change that
+        key or assign an unrelated group. Keep those terms local to the queue.
+        """
+        if getattr(self, "_eval_scorer", "llm") == "jev":
+            # An unknown controlled topic must stay unknown.
+            return
+        groups: dict[str, str] = {}
+        for item in results:
+            label = (item.topic_group or "").strip()
+            if label:
+                groups.setdefault(label.casefold(), label)
+        for item in results:
+            if not (item.topic_group or "").strip():
+                key = (item.topic_key or "").strip().casefold()
+                item.topic_group = groups.get(key, "")
 
     def cache_admission_block_reason(self, item: DiscoveredContent) -> str:
         """Return why an evaluated item should not be written to ``content_cache``."""
@@ -5316,7 +5513,7 @@ class ContentDiscoveryEngine:
 
         if self._database is None:
             return ""
-        viewed_content_keys = self._recent_viewed_content_keys()
+        viewed_content_keys = self._recent_viewed_content_keys([item])
         if viewed_content_keys and not self._candidate_view_keys(item).isdisjoint(
             viewed_content_keys
         ):
@@ -5377,7 +5574,7 @@ class ContentDiscoveryEngine:
         skipped_temporal_stale = 0
         outcomes: list[CacheEvaluatedItemOutcome] = []
         round_franchise_counts: dict[str, int] = {}
-        viewed_content_keys = self._recent_viewed_content_keys()
+        viewed_content_keys = self._recent_viewed_content_keys(results)
         for item in results:
             if item.semantic_filter_deferred:
                 outcomes.append(
@@ -5601,8 +5798,7 @@ class ContentDiscoveryEngine:
         embedding_service = self._embedding_service
 
         async def _warm(item: DiscoveredContent) -> None:
-            body = (item.description or "").strip() or (item.body_text or "").strip()
-            text = (f"{item.title or ''} {body[:160]}").strip()[:200]
+            text = self._embedding_prefilter_content_text(item, embedding_service)
             if not text:
                 return
             try:

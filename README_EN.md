@@ -445,13 +445,35 @@ Free-model release lock → private build → five signed archives → Core veri
 │ 5-Layer Profiling │ Layered Networked │  15-Source Pool   │ Mix · Diversity   │
 │  & Probe Dialogue │   Memory Store    │  & Jev/LLM Eval   │ & Warm Reasons    │
 ├───────────────────┴───────────────────┴───────────────────┴───────────────────┤
-│  Classic feed · Optional near-tie platform swaps → temporal check → save      │
+│  Classic feed · topic map → greedy/MMR → votes, styles, sites → save          │
 │  Blue Fish (opt-in): isolated previews · durable intents · no blind retries   │
 │  Zhihu / Reddit: browser slot → read-only lease / ACK → pending evaluation   │
 │  Web discovery: HTTP feeds · managed Ego Lite on macOS and Windows Beta       │
 │  LLM & Embedding Routing (Free SiliconFlow Qwen/BGE-M3 · Ollama · Failover)   │
-│  LLM Costing: catalog · daily CNY cap/reserve · peak windows · routing        │
-│  Chat · posts, captions & speech → citations & gaps; archives unverified      │
+│  LLM costs · pricing → daily cap & reserve → retries → usage per attempt      │
+│  Preferences & awareness · keep user words and feedback → check sources       │
+│  Interest and avoidance probes · fill open slots → validate → ask the user    │
+│  Awareness · deduplicate previews → cite current events → save each batch     │
+│  Portrait & awareness · keep subsecond ties → check votes and citations       │
+│  Discovery · check views → track missed scores → back off on empty batches    │
+│  Scoring · mark exploration per item → series cap → topic and creator ties    │
+│  Negative examples · check later likes per item & platform → UTC age → score  │
+│  Scoring · check retries by position and budget → share, bind or requeue      │
+│  Discovery + backfill check text before vectors → keep source terms           │
+│  Dislikes · match creator IDs by platform → lower weight for names alone      │
+│  Classic CLI & API · rank → copy → check batches & votes → demote, space ties │
+│  Feed + surprise cards → site + read state → ranking and refill checks        │
+│  Scope seen IDs by site · Check dislikes on read & commit · Filter authors    │
+│  Classic feed · check dates, topics and phrases → fill usable copy gaps       │
+│  Active interests → chat with manual dislikes, search, explore, rank, copy    │
+│  Search · check dislikes, history & active jobs → reuse terms within caps     │
+│  Prefilter, score & copy · check dislikes → fill interests → verify aliases   │
+│  Explore · check names & vectors → use compatible interests for probes        │
+│  Vectors · dedupe → check finite nonzero vectors → verify Bili frames         │
+│  Live copy · skip echoed settings → check IDs, text and expiry → history      │
+│  Check queue & IDs → recheck topics & cards → finish sent work on 429         │
+│  Search · dedupe → short IDs & retry limits → merge, select, reuse & learn    │
+│  Chat · desktop checks mode/session → paged posts & captions → sources & gaps │
 │  Buying advice · compare specs, independent reviews and current prices        │
 │  Local SQLite Store (Events · Profile · Pool · Seen Ledger · Chat · Library)  │
 │  Bilibili library: review and confirm two-way sync of selected lists          │

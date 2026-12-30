@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 
 import pytest
@@ -207,6 +208,67 @@ def test_query_generation_profile_summary_is_compact_and_stable() -> None:
     assert "source" not in json.dumps(summary, ensure_ascii=False)
 
 
+@pytest.mark.parametrize(("interest_count", "dislike_count"), [(2, 3), (64, 64), (0, 1)])
+def test_query_summary_skips_embeddings_when_every_topic_fits(
+    interest_count: int, dislike_count: int
+) -> None:
+    from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
+
+    calls: list[str] = []
+
+    def lookup(text: str) -> list[float]:
+        calls.append(text)
+        return [1.0]
+
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[
+                InterestTag(name=f"偏好{i}", category="旅行") for i in range(interest_count)
+            ],
+            disliked_topics=[f"避雷{i}" for i in range(dislike_count)],
+        )
+    )
+    summary = build_query_generation_profile_summary(profile, embedding_lookup=lookup)
+
+    assert summary == build_query_generation_profile_summary(profile)
+    assert len(summary["interests"]) == interest_count
+    assert len(summary["disliked_topics"]) == dislike_count
+    assert calls == []
+
+
+def test_query_summary_reuses_only_valid_embeddings_within_one_build() -> None:
+    from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
+
+    interests = [InterestTag(name=f"偏好{i}", category="摄影") for i in range(65)]
+    dislikes = [f"避雷{i}" for i in range(65)]
+    profile = SoulProfile(
+        preferences=PreferenceLayer(interests=interests, disliked_topics=dislikes)
+    )
+    calls: Counter[str] = Counter()
+
+    def lookup(text: str) -> list[float] | None:
+        calls[text] += 1
+        if calls[text] == 1:
+            if text == "避雷0":
+                return None
+            if text == "避雷1":
+                return [float("nan")]
+            if text == "避雷2":
+                raise RuntimeError("temporary miss")
+            if text == "避雷3":
+                return []
+            if text == "避雷4":
+                return [0.0, 0.0]
+        return [1.0, 0.0]
+
+    distinct = Counter([tag.name for tag in interests] + dislikes)
+    for _ in range(2):
+        calls.clear()
+        summary = build_query_generation_profile_summary(profile, embedding_lookup=lookup)
+        assert len(summary["interests"]) == len(summary["disliked_topics"]) == 64
+        assert calls == distinct + Counter(dislikes[:5])
+
+
 def test_query_generation_profile_summary_uses_embedding_to_keep_interest_variety() -> None:
     from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 
@@ -298,18 +360,17 @@ def test_query_generation_profile_summary_embedding_selector_avoids_repeated_cos
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import openbiliclaw.discovery.strategies._utils as utils
-    from openbiliclaw.soul import profile_views
+    from openbiliclaw.llm.embedding import PreparedEmbedding
 
     calls = 0
+    similarity = PreparedEmbedding.similarity
 
-    def count_cosine(left: list[float], right: list[float]) -> float:
+    def count_cosine(left: PreparedEmbedding, right: PreparedEmbedding) -> float:
         nonlocal calls
         calls += 1
-        return 1.0 if left == right else 0.0
+        return similarity(left, right)
 
-    # ``_cosine_similarity_safe`` now lives in ``soul/profile_views`` (Task 5
-    # move); patch it there so the re-exported serializer picks it up.
-    monkeypatch.setattr(profile_views, "_cosine_similarity_safe", count_cosine)
+    monkeypatch.setattr(PreparedEmbedding, "similarity", count_cosine)
 
     profile = SoulProfile(
         preferences=PreferenceLayer(
@@ -333,10 +394,16 @@ def test_query_generation_profile_summary_embedding_selector_avoids_repeated_cos
 
     assert len(summary["interests"]) == 64
     assert len(summary["disliked_topics"]) == 64
-    assert calls < 40_000
+    assert 0 < calls < 40_000
 
 
-def test_query_generation_profile_summary_without_embedding_keeps_weight_order() -> None:
+@pytest.mark.parametrize(
+    "unusable",
+    [[], [0.0, 0.0], [1e308], [1e-250], [float("nan")], [float("inf")]],
+)
+def test_query_generation_profile_summary_without_embedding_keeps_weight_order(
+    unusable: list[float],
+) -> None:
     from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 
     profile = SoulProfile(
@@ -353,10 +420,13 @@ def test_query_generation_profile_summary_without_embedding_keeps_weight_order()
         )
     )
 
-    summary = build_query_generation_profile_summary(profile, embedding_lookup=lambda _text: [])
+    summary = build_query_generation_profile_summary(
+        profile, embedding_lookup=lambda _text: unusable
+    )
 
     assert [item["name"] for item in summary["interests"]] == [f"兴趣-{i}" for i in range(64)]
     assert summary["disliked_topics"] == [f"不喜欢-{i}" for i in range(64)]
+    assert summary == build_query_generation_profile_summary(profile)
 
 
 @pytest.mark.asyncio
@@ -424,6 +494,51 @@ async def test_search_strategy_reuses_queries_for_same_profile_and_pool_hints() 
     assert first == ["纪录片 深度 解析", "摄影 作品 盘点"]
     assert second == first
     assert len(llm_service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_search_honors_limit_and_recovers_usable_queries_from_fenced_json() -> None:
+    from openbiliclaw.discovery.strategies.strategies import SearchStrategy
+
+    llm = FakeLLMService(
+        '```json\n{"queries":[null,{},true,["坏词"]," 镜头 选择 ","镜头 选择","街拍","灯光"]}\n```'
+    )
+    strategy = SearchStrategy(
+        llm_service=llm, bilibili_client=FakeBilibiliClient({}), queries_per_run=2
+    )
+    assert await strategy._generate_queries(_build_profile()) == ["镜头 选择", "街拍"]
+    assert "<query_count>\n\n2\n\n</query_count>" in str(llm.calls[0]["user_input"])
+    strategy.queries_per_run = 1
+    assert await strategy._generate_queries(_build_profile()) == ["镜头 选择"]
+    assert len(llm.calls) == 2
+    assert llm.calls[0]["system_instruction"] == llm.calls[1]["system_instruction"]
+    strategy.queries_per_run = 0
+    assert await strategy._generate_queries(_build_profile()) == []
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_search_reuses_equivalent_prompt_hints_but_respects_changed_topics() -> None:
+    from openbiliclaw.discovery.strategies.strategies import SearchStrategy
+
+    class Snapshot:
+        def __init__(self, **hints: object) -> None:
+            self.hints = hints
+
+        def to_prompt_hints(self) -> dict[str, object]:
+            return self.hints
+
+    llm = FakeLLMService('{"queries":["城市夜景"]}')
+    strategy = SearchStrategy(llm_service=llm, bilibili_client=FakeBilibiliClient({}))
+    profile = _build_profile()
+    first = Snapshot(avoid_styles=["lifestyle"], avoid_topics=[])
+    equivalent = Snapshot(avoid_styles=["daily_wander"], prefer_axes=None)
+    assert await strategy._generate_queries(profile, pool_snapshot=first) == ["城市夜景"]
+    assert await strategy._generate_queries(profile, pool_snapshot=equivalent) == ["城市夜景"]
+    assert len(llm.calls) == 1
+    changed = Snapshot(avoid_styles=["daily_wander"], avoid_topics=["城市夜景"])
+    await strategy._generate_queries(profile, pool_snapshot=changed)
+    assert len(llm.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -700,6 +815,141 @@ async def test_search_strategy_uses_llm_queries_and_searches_each_query() -> Non
     await strategy.discover(_build_profile(), limit=20)
 
     assert bilibili_client.calls == ["纪录片 原理", "摄影 构图"]
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_a_first_page_when_the_budget_cannot_fit_a_second() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient({"摄影": [{"bvid": "BV1", "title": "城市街拍"}]})
+    llm = FakeLLMService('{"queries":["摄影","历史"]}')
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=3),
+        max_pages=2,
+        recent_lane_queries_per_run=1,
+        llm_evaluation=False,
+    )
+    hits = await strategy.discover(_build_profile())
+    assert client.calls == ["摄影"]
+    assert [hit.bvid for hit in hits] == ["BV1"]
+    assert client.call_details[0]["page"] == 1
+    assert client.call_details[0]["order"] == "totalrank"
+    assert "<query_count>\n\n1\n\n</query_count>" in str(llm.calls[0]["user_input"])
+
+
+@pytest.mark.asyncio
+async def test_search_trades_followup_pages_for_first_pages_without_more_requests() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient(
+        {word: [{"bvid": f"BV{i}", "title": word}] for i, word in enumerate(["摄影", "历史"])}
+    )
+    llm = FakeLLMService("{}")
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=12),
+        max_pages=2,
+        recent_lane_queries_per_run=1,
+        llm_evaluation=False,
+    )
+    hits = await strategy.discover(
+        _build_profile(),
+        queries=["摄影", "历史", "建筑"],
+        keyword_ids={"摄影": 10, "历史": 20, "建筑": 30},
+    )
+    assert len(client.calls) == 3
+    assert client.calls == ["摄影", "历史", "摄影"]
+    assert [call["page"] for call in client.call_details] == [1, 1, 1]
+    assert [call["order"] for call in client.call_details] == ["totalrank", "totalrank", "pubdate"]
+    assert [hit.source_keyword_id for hit in hits] == [10, 20]
+    assert not llm.calls
+
+
+@pytest.mark.asyncio
+async def test_search_applies_dislikes_before_trimming_only_generated_keywords() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    profile = _build_profile()
+    profile.preferences.disliked_topics = ["短视频营销培训"]
+    llm = FakeLLMService('{"queries":["短视频营销培训 课程","摄影","摄影","版画"]}')
+    client = FakeBilibiliClient({})
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=6),
+        llm_evaluation=False,
+    )
+    await strategy.discover(profile)
+    await strategy.discover(profile)
+    assert client.calls == ["摄影", "版画"] * 2
+    assert len(llm.calls) == 1
+    supplied = ["短视频营销培训 课程", "摄影"]
+    await strategy.discover(profile, queries=supplied)
+    assert client.calls[-2:] == supplied
+    assert len(llm.calls) == 1
+    profile.preferences.disliked_topics = []
+    await strategy.discover(profile)
+    assert client.calls[-2:] == supplied
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_query_cache_tracks_executable_count_and_skips_zero_result_requests() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient({})
+    llm = FakeLLMService('{"queries":["摄影","历史","音乐"]}')
+    budget = DiscoveryConcurrencyController(search_budget_total=3)
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=budget,
+        llm_evaluation=False,
+    )
+    profile = _build_profile()
+    await strategy.discover(profile, limit=0)
+    assert not llm.calls and not client.calls
+    await strategy.discover(profile)
+    strategy.queries_per_run = 9
+    await strategy.discover(profile)
+    assert len(llm.calls) == 1
+    assert client.calls == ["摄影", "摄影"]
+
+    budget.search_budget_total = 6
+    await strategy.discover(profile)
+    assert len(llm.calls) == 2
+    assert "<query_count>\n\n2\n\n</query_count>" in str(llm.calls[-1]["user_input"])
+    assert client.calls == ["摄影", "摄影", "摄影", "历史"]
+
+
+@pytest.mark.asyncio
+async def test_search_shares_a_large_recent_reservation_with_a_short_reply() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    client = FakeBilibiliClient(
+        {word: [{"bvid": f"BV{i}", "title": word}] for i, word in enumerate(["摄影", "历史"])}
+    )
+    llm = FakeLLMService('{"queries":["摄影","历史"]}')
+    strategy = SearchStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=18),
+        queries_per_run=3,
+        max_pages=2,
+        recent_lane_queries_per_run=4,
+        llm_evaluation=False,
+    )
+    await strategy.discover(_build_profile())
+    recent = [
+        word
+        for word, details in zip(client.calls, client.call_details, strict=True)
+        if details["order"] == "pubdate"
+    ]
+    assert recent == ["摄影", "历史"]
+    assert len(client.calls) <= 6
 
 
 @pytest.mark.asyncio
@@ -1006,6 +1256,32 @@ async def test_search_strategy_boosts_high_weight_interest_matches() -> None:
 
 
 @pytest.mark.asyncio
+async def test_search_fallback_scans_beyond_the_first_interests_without_losing_backups() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    profile = _build_profile()
+    profile.preferences.disliked_topics = ["纪录片"]
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="摄影", category="创作"),
+            InterestTag(name="木刻", category="艺术", weight=1.0),
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = SearchStrategy(
+        llm_service=FakeLLMService("{}"),
+        bilibili_client=client,
+        queries_per_run=2,
+        llm_evaluation=False,
+    )
+    await strategy.discover(profile)
+    assert client.calls == ["摄影", "木刻"]
+    profile.preferences.disliked_topics = ["摄影", "纪录片", "木刻"]
+    await strategy.discover(profile)
+    assert client.calls[-2:] == ["纪录片", "摄影"]
+
+
+@pytest.mark.asyncio
 async def test_search_strategy_falls_back_when_llm_returns_invalid_json() -> None:
     from openbiliclaw.discovery.strategies.strategies import SearchStrategy
 
@@ -1026,6 +1302,92 @@ async def test_search_strategy_falls_back_when_llm_returns_invalid_json() -> Non
 
     assert bilibili_client.calls[:2] == ["纪录片", "摄影"]
     assert [item.bvid for item in results] == ["BV1A", "BV1B"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_archived", [False, True])
+async def test_search_fallback_and_scoring_follow_active_interests(filter_archived: bool) -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _build_profile()
+    profile.preferences.interests[0].state = "archived"
+    client = FakeBilibiliClient(
+        {"创作": [{"bvid": "BV1A", "title": "纪录片"}, {"bvid": "BV1B", "title": "普通"}]}
+    )
+    strategy = SearchStrategy(
+        llm_service=FakeLLMService("{}"),
+        bilibili_client=client,
+        llm_evaluation=False,
+        queries_per_run=1,
+    )
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(filter_archived)
+        await strategy.discover(profile)
+        assert client.calls == ["摄影" if filter_archived else "纪录片"]
+        hits = await strategy.discover(profile, queries=["创作"])
+        scores = {hit.bvid: hit.relevance_score for hit in hits}
+        assert (scores["BV1A"] > scores["BV1B"]) is (not filter_archived)
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
+async def test_search_only_boosts_compatible_interests_and_their_aliases() -> None:
+    from openbiliclaw.discovery.strategies.search import SearchStrategy
+
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name=name, category="创作", weight=0.9)
+        for name in ("桥梁", "摄影/广告", "历史", "天文", "地理", "木作")
+    ]
+    profile.preferences.disliked_topics = ["桥梁", "广告"]
+    llm = FakeLLMService("{}")
+    client = FakeBilibiliClient(
+        {
+            "设计": [
+                {"bvid": name, "title": name} for name in ("桥梁", "广告", "摄影", "木作", "花艺")
+            ]
+        }
+    )
+    strategy = SearchStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+
+    hits = await strategy.discover(profile, queries=["设计"])
+    scores = {hit.bvid: hit.relevance_score for hit in hits}
+    assert scores["桥梁"] == scores["广告"] == scores["花艺"]
+    assert scores["摄影"] == scores["木作"] > scores["花艺"]
+    profile.preferences.disliked_topics = []
+    hits = await strategy.discover(profile, queries=["设计"])
+    scores = {hit.bvid: hit.relevance_score for hit in hits}
+    assert scores["桥梁"] == scores["广告"] > scores["花艺"] == scores["木作"]
+    assert client.calls == ["设计", "设计"]
+    assert not llm.calls
+
+
+@pytest.mark.asyncio
+async def test_search_retries_after_ambiguous_plans_then_caches_a_valid_reply() -> None:
+    from openbiliclaw.discovery.strategies.strategies import SearchStrategy
+
+    llm = FakeLLMService('[{"queries":["任一"]},{"queries":["任二"]}]')
+    client = FakeBilibiliClient({})
+    strategy = SearchStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+    profile = _build_profile()
+
+    await strategy.discover(profile)
+    assert client.calls[:2] == ["纪录片", "摄影"]
+    assert not {"任一", "任二"}.intersection(client.calls)
+    assert len(llm.calls) == 1
+
+    client.calls.clear()
+    llm.content = '{"data":{"queries":["微距摄影", "半'
+    await strategy.discover(profile)
+    await strategy.discover(profile)
+    assert client.calls == ["微距摄影", "微距摄影"]
+    assert len(llm.calls) == 2
 
 
 @pytest.mark.asyncio

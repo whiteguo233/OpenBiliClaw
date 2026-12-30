@@ -108,6 +108,105 @@ async def test_enforce_parse_failure_downgrades() -> None:
     assert decision.is_error is True
 
 
+async def test_only_complete_unambiguous_posture_decisions_can_permit_a_write() -> None:
+    for raw in [
+        '{"verdict":"accept"',
+        '{"verdict":"accept","reason":"用户已',
+        '{"verdict":"reject","verdict":"accept"}',
+        '{"verdict":"accept","reason":{"unexpected":"object"}}',
+        '{"verdict":"accept"}{"verdict":"reject"}',
+    ]:
+        registry = _FakeRegistry(raw)
+        gate = PostureGate(mode="enforce", registry=registry)
+        decision = await gate.evaluate(write_point="wp", change={"k": 1})
+        assert decision.verdict == DOWNGRADE and decision.is_error, raw
+        assert len(registry.calls) == 1
+
+    ledger = _FakeLedger()
+    gate = PostureGate(mode="shadow", registry=_FakeRegistry('{"verdict":"accept"'), ledger=ledger)
+    response = await gate.evaluate(write_point="wp", change={"k": 1})
+    assert not response.enforced
+    await gate.drain_shadow()
+    assert ledger.rows[0]["gate_verdict"] == "shadow_error"
+
+
+def test_posture_gate_inputs_preserve_every_proposed_change_and_ledger_entry() -> None:
+    rows = [{"write_point": f"候选 {i}", "after": {"值": "同一  句\n“原话”"}} for i in range(18)]
+    change = {"new": {"name": "春游  攻略"}, "old": None}
+    memory = {"recent_awareness": [{"observation": "临时  证据"}]}
+    system, user = build_posture_gate_prompt(change=change, core_memory=memory, ledger_digest=rows)
+    assert "春游" not in system["content"]
+    text = user["content"]
+    for tag, expected in [
+        ("core_memory", memory),
+        ("proposed_change", change),
+        ("ledger_digest", rows),
+    ]:
+        block = text.split(f"<{tag}>")[1].split(f"</{tag}>")[0].strip()
+        assert json.loads(block) == expected
+        assert len(block.splitlines()) == (len(rows) if tag == "ledger_digest" else 1)
+    assert (
+        user
+        == build_posture_gate_prompt(
+            change=dict(reversed(change.items())), core_memory=memory, ledger_digest=rows
+        )[1]
+    )
+
+
+def test_posture_gate_counts_only_consecutive_identical_digest_rows_in_order() -> None:
+    entry: dict[str, object] = {
+        "write_point": "dialogue_deep_candidate",
+        "source": "posture_gate",
+        "outcome": "success",
+        "gate_verdict": "shadow_accept",
+    }
+    changed = {**entry, "gate_verdict": "shadow_reject"}
+    rows = [entry, dict(reversed(entry.items())), changed, entry, entry, entry]
+    original = json.dumps(rows)
+    system, user = build_posture_gate_prompt(change={}, core_memory={}, ledger_digest=rows)
+    plain_system, _ = build_posture_gate_prompt(change={}, core_memory={})
+    assert system == plain_system
+    text = user["content"]
+    block = text.split("<ledger_digest>")[1].split("</ledger_digest>")[0].strip()
+    records = json.loads(block)
+    assert records == [
+        {**entry, "consecutive_rows": 2},
+        changed,
+        {**entry, "consecutive_rows": 3},
+    ]
+    assert len(block.splitlines()) == 3
+    assert "consecutive_rows" in text.split("<ledger_digest>")[0]
+    restored = []
+    for record in records:
+        count = record.pop("consecutive_rows", 1)
+        restored.extend([record] * count)
+    assert restored == rows
+    assert json.dumps(rows) == original
+
+
+def test_posture_gate_keeps_short_runs_and_unrecognized_rows_verbatim() -> None:
+    entry: dict[str, object] = {
+        "write_point": "profile",
+        "source": "dialogue",
+        "outcome": "applied",
+        "gate_verdict": "",
+    }
+    for rows in (
+        [entry, entry],
+        [entry, entry, entry, {"write_point": "fallback"}],
+        [{**entry, "consecutive_rows": 9}] * 8,
+        [{**entry, "extra": "原样保留"}] * 4,
+        [{**entry, "outcome": value} for value in (True, 1, 1.0, True)],
+        [entry, {**entry, "source": "other"}, entry, {**entry, "source": "other"}],
+    ):
+        _, user = build_posture_gate_prompt(change={}, core_memory={}, ledger_digest=rows)
+        text = user["content"]
+        assert "consecutive_rows" not in text.split("<ledger_digest>")[0]
+        block = text.split("<ledger_digest>")[1].split("</ledger_digest>")[0].strip()
+        assert json.dumps(json.loads(block), sort_keys=True) == json.dumps(rows, sort_keys=True)
+        assert len(block.splitlines()) == len(rows)
+
+
 async def test_enforce_bad_verdict_downgrades() -> None:
     gate = PostureGate(mode="enforce", registry=_FakeRegistry('{"verdict": "explode"}'))
     decision = await gate.evaluate(write_point="wp", change={"k": 1})

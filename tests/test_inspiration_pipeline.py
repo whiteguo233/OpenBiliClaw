@@ -19,6 +19,14 @@ import pytest
 
 from openbiliclaw.config import DiscoveryConfig, derive_inspiration_breadth_params
 from openbiliclaw.discovery.inspiration import AxisRow, ExaPreviewItem, SecondaryInterest
+from openbiliclaw.llm.base import (
+    LLMAuthError,
+    LLMBudgetExhaustedError,
+    LLMInvalidRequestError,
+    LLMRateLimitError,
+    LLMResponseError,
+    LLMTimeoutError,
+)
 from openbiliclaw.runtime.inspiration_pipeline import InspirationKeywordPipeline
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
@@ -70,23 +78,15 @@ class _FakeHost:
     inserted: list[tuple[str, list[str]]] = field(default_factory=list)
     insert_kinds: list[tuple[str, str]] = field(default_factory=list)
 
-    def _history(self, platform: str) -> list[str]:
+    def _history(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
         return []
+
+    def _selection_history(self, platform: str, *, keyword_kind: str) -> list[str]:
+        return self._history(platform, keyword_kind=keyword_kind)
 
     def _platform_context(self, platform: str) -> dict[str, object]:
         """Canonical platforms have no dynamic source registry context."""
         return {}
-
-    def _novel_keywords(
-        self,
-        platform: str,
-        words: list[str],
-        *,
-        keyword_kind: str = "regular",
-    ) -> list[str]:
-        """Mirror the planner seam; rotation behaviour has dedicated tests."""
-        del platform, keyword_kind
-        return list(words)
 
     def _insert(
         self,
@@ -96,7 +96,10 @@ class _FakeHost:
         *,
         keyword_kind: str = "regular",
         metadata_by_keyword: dict[str, dict[str, object]] | None = None,
+        inserted_words: set[str] | None = None,
     ) -> int:
+        if inserted_words is not None:
+            inserted_words.update(words)
         self.inserted.append((platform, list(words)))
         if words:
             self.insert_kinds.append((platform, keyword_kind))
@@ -360,6 +363,34 @@ async def test_pipeline_llm_failure_falls_back_deterministically(db: Database) -
     assert host.inserted == [(_BILI, ["Switch 独立游戏"])]
 
 
+async def test_preview_skips_probes_and_model_when_only_blocked_positive_seeds_remain(
+    db: Database,
+) -> None:
+    searches: list[str] = []
+
+    class RecordingProvider(_FakeProvider):
+        async def search(self, query: str, *, limit: int) -> list[ExaPreviewItem]:
+            searches.append(query)
+            return await super().search(query, limit=limit)
+
+    profile = _profile()
+    profile.preferences.disliked_topics = ["独立游戏"]
+    host = _FakeHost(profile=profile)
+    llm = _FakeLLM(payload=_axis_payload())
+    provider = RecordingProvider(previews_by_query={})
+    pipeline = _make_pipeline(db, llm=llm, host=host, provider=provider)
+
+    report = await pipeline.preview_inspiration_keywords([_BILI], profile=profile)
+    assert report["selected_secondary_interests"] == []
+    assert not searches and not llm.calls and not host.inserted
+
+    profile.preferences.disliked_topics = []
+    report = await pipeline.preview_inspiration_keywords([_BILI], profile=profile)
+    assert searches
+    assert llm.calls == ["discovery.keyword_inspiration"]
+    assert report["platform_keywords"] == {_BILI: ["Switch 独立游戏 冷门佳作 盘点"]}
+
+
 async def test_pipeline_preview_does_not_persist_keywords_or_run_backfill(db: Database) -> None:
     profile = _profile()
     host = _FakeHost(profile=profile)
@@ -479,6 +510,22 @@ async def test_axis_merge_folds_near_duplicate_into_existing_row(db: Database) -
     assert set(resolved[0].example_terms) == {"拆机", "自己修"}
 
 
+async def test_existing_axis_keeps_its_identity_without_embedding_again(db: Database) -> None:
+    saved = _axis("维修与DIY", terms=("拆机",))
+    neighbor = _axis("更换零件")
+    proposed = dataclasses.replace(saved, example_terms=("焊接",), source="explore")
+    service = _FakeEmbeddingService(vectors={"维修与DIY": [1.0, 0.0], "更换零件": [1.0, 0.0]})
+    pipeline = await _pipeline_with_embeddings(db, service)
+
+    [resolved], degraded = await pipeline._resolve_axis_merges([proposed], [neighbor, saved])
+
+    assert not degraded
+    assert resolved.axis_id == saved.axis_id
+    assert resolved.source == saved.source
+    assert set(resolved.example_terms) == {"拆机", "焊接"}
+    assert service.calls == []
+
+
 async def test_axis_merge_below_threshold_keeps_new_row(db: Database) -> None:
     existing = _axis("维修与DIY")
     new = _axis("剧情解析")
@@ -554,6 +601,46 @@ async def test_axis_merge_no_service_passes_through_without_degrade(db: Database
 
     assert degraded is False  # absence is not degradation
     assert len(resolved) == 1
+
+
+async def test_many_proposals_can_enrich_one_saved_axis_in_a_single_request(db: Database) -> None:
+    profile = _profile()
+    interest = "Switch 独立游戏"
+    original = _axis("冷门佳作", interest=interest, terms=("冷门精选",))
+    db.upsert_inspiration_axes([original], bump_usage=False)
+    payload = {
+        "axes": [
+            {
+                "interest": interest,
+                "axis_label": label,
+                "axis_kind": "community_vocab",
+                "example_terms": [term],
+                "evidence_refs": [url],
+            }
+            for label, term, url in (
+                ("小众神作", "冒险解谜", "https://example.test/first"),
+                ("宝藏小品", "独立策略", "https://example.test/second"),
+            )
+        ],
+        "keywords": [],
+    }
+    pipeline = _make_pipeline(
+        db,
+        llm=_FakeLLM(payload=payload),
+        host=_FakeHost(profile=profile),
+        provider=_FakeProvider(previews_by_query={}),
+    )
+    pipeline._embedding_service = _FakeEmbeddingService(
+        vectors={key: [1.0, 0.0] for key in ("冷门佳作", "小众神作", "宝藏小品")}
+    )
+
+    await pipeline.preview_inspiration_keywords([_BILI], profile=profile, persist_axes=True)
+
+    [stored] = db.list_inspiration_axes([interest], limit=5, now=_CLOCK)
+    assert stored.axis_id == original.axis_id
+    assert stored.example_terms == ("冷门精选", "冒险解谜", "独立策略")
+    assert stored.evidence_refs == ("https://example.test/first", "https://example.test/second")
+    assert stored.use_count == 0
 
 
 async def test_stage_embedding_merge_writes_single_row_and_flags_clean(db: Database) -> None:
@@ -739,6 +826,98 @@ async def test_axis_keyword_retry_only_once_then_deterministic_fallback(db: Data
     assert axes == [] and candidates == []
 
 
+@pytest.mark.parametrize(
+    "rejection",
+    [
+        LLMAuthError("invalid api key"),
+        LLMBudgetExhaustedError("daily allowance reached"),
+        LLMRateLimitError("too many tokens per minute"),
+        LLMTimeoutError("deadline exceeded"),
+        ConnectionError("connection reset"),
+        RuntimeError("HTTP 503 service unavailable"),
+        LLMResponseError("returned reasoning but no final content (finish_reason=length)"),
+        RuntimeError("content_filter"),
+        RuntimeError("HTTP 402: context_length_exceeded"),
+        RuntimeError("HTTP 429: too many tokens requested"),
+        RuntimeError("错误码：10013, max_tokens too large"),
+    ],
+)
+async def test_axis_keyword_does_not_retry_terminal_causes_with_token_hints(
+    db: Database, rejection: Exception
+) -> None:
+    wrapper = RuntimeError("upstream failed for max_tokens=16384")
+    wrapper.__cause__ = rejection
+    llm = _MaxTokensLLM(payload=_valid_axis_payload(), errors=[wrapper])
+
+    axes, _, telemetry = await _run_axis_call(
+        _axis_call_pipeline(db, llm), interests=8, platforms=6
+    )
+
+    assert llm.max_tokens_seen == [16384]
+    assert not axes
+    assert telemetry["llm_call_failed"] and not telemetry["max_tokens_retry"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "max_tokens is an unsupported parameter",
+        "invalid JSON schema (max_tokens=16384)",
+        "max_completion_tokens must be positive",
+        "max_tokens must be greater than 0",
+        "max_tokens=16384; image count exceeds the maximum allowed",
+        "too many tokens per minute for max_tokens=16384",
+        "max_tokens=16384, too many image attachments",
+        "max_tokens expired: finish_reason=length, increase max_tokens",
+        "image count exceeds the maximum",
+        "reduce the length of the tool name",
+        "too many tokens per minute",
+        "invalid choice for context length mode",
+        "invalid_request: input tokens exceed the maximum input length",
+    ],
+)
+async def test_axis_keyword_ignores_incidental_length_references(
+    db: Database, message: str
+) -> None:
+    llm = _MaxTokensLLM(errors=[LLMInvalidRequestError(message)])
+
+    _, _, telemetry = await _run_axis_call(_axis_call_pipeline(db, llm), interests=8, platforms=6)
+
+    assert llm.max_tokens_seen == [16384]
+    assert telemetry["llm_call_failed"] and not telemetry["max_tokens_retry"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "HTTP 400: context_length_exceeded",
+        "Requested 14290 tokens, maximum context length is 12288",
+        "maximum context length exceeded by 10013 tokens",
+        "Requested 19000 tokens, maximum context length is 16384 tokens",
+        "Your request exceeds the context window",
+        "Error code: 400 - max_tokens: too large for this model",
+        "max_completion_tokens must be less than or equal to 8192",
+        "max_tokens must be in [1,8192]",
+        "max_tokens 超出模型上限",
+        "max_tokens不能超过8192",
+        "max_tokens cannot be greater than 8192",
+        "context budget exceeded; split the task or shorten history",
+        "too many tokens requested",
+    ],
+)
+async def test_axis_keyword_recovers_a_wrapped_size_rejection(db: Database, message: str) -> None:
+    wrapper = RuntimeError("request rejected")
+    wrapper.__cause__ = LLMInvalidRequestError(message)
+    llm = _MaxTokensLLM(payload=_valid_axis_payload(), errors=[wrapper])
+
+    axes, _, telemetry = await _run_axis_call(
+        _axis_call_pipeline(db, llm), interests=8, platforms=6
+    )
+
+    assert llm.max_tokens_seen == [16384, 8192]
+    assert axes and telemetry["max_tokens_retry"] and not telemetry["llm_call_failed"]
+
+
 async def test_non_max_tokens_error_does_not_retry(db: Database) -> None:
     llm = _MaxTokensLLM(errors=[RuntimeError("network connection reset by peer")])
     pipeline = _axis_call_pipeline(db, llm)
@@ -815,6 +994,96 @@ async def _run_production_pipeline(
         selection_scope="production",
         **params,
     )
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_merged_proposal_leaves_a_slot_for_a_different_direction(
+    db: Database, by_id: bool
+) -> None:
+    topic = "Switch 独立游戏"
+    saved = _axis("冷门佳作", interest=topic)
+    different = _axis("关卡设计", interest=topic)
+    near = _axis("小众佳作", interest=topic)
+    db.upsert_inspiration_axes([saved, different], bump_usage=False)
+    terms = ["巴拉特罗卡牌组合", "动物井隐藏要素", "蔚蓝跳跃路线"]
+    refs = [saved.axis_label, near.axis_id if by_id else near.axis_label, different.axis_label]
+    llm = _FakeLLM(
+        payload={
+            "axes": [{"interest": topic, "axis_label": near.axis_label}],
+            "keywords": [
+                {
+                    "interest": topic,
+                    "axis_id_or_label": ref,
+                    "platform": _BILI,
+                    "core_concept": term,
+                }
+                for ref, term in zip(refs, terms, strict=True)
+            ],
+        }
+    )
+    profile = _profile()
+    pipeline = _make_pipeline(
+        db, llm=llm, host=_FakeHost(profile), provider=_FakeProvider(previews_by_query={})
+    )
+    params = dataclasses.replace(
+        derive_inspiration_breadth_params("medium"), max_keywords_per_platform=2
+    )
+    pipeline._inspiration_params_getter = lambda: params
+    pipeline._embedding_service = _FakeEmbeddingService(
+        vectors={
+            saved.axis_label: [1.0, 0.0],
+            near.axis_label: [1.0, 0.01],
+            different.axis_label: [0.0, 1.0],
+        }
+    )
+
+    ledger, report = await _run_production_pipeline(pipeline, profile=profile)
+
+    assert ledger == {_BILI: 2}
+    assert report["platform_keywords"][_BILI] == [terms[0], terms[2]]
+    assert set(report["axis_coverage"][topic.casefold()]["axes"]) == {
+        saved.axis_label,
+        different.axis_label,
+    }
+    assert {m["angle_id"] for m in report["metadata_by_platform"][_BILI].values()} == {
+        saved.axis_id,
+        different.axis_id,
+    }
+    assert len(llm.calls) == 1
+
+
+async def test_merged_fallback_prefers_current_examples_but_credits_the_saved_direction(
+    db: Database,
+) -> None:
+    topic = "Switch 独立游戏"
+    saved = _axis("冷门佳作", interest=topic, terms=("早期作品",))
+    db.upsert_inspiration_axes([saved], bump_usage=False)
+    llm = _FakeLLM(
+        payload={
+            "axes": [
+                {"interest": topic, "axis_label": "佳作推荐", "example_terms": ["动物井隐藏要素"]}
+            ],
+            "keywords": [],
+        }
+    )
+    profile = _profile()
+    pipeline = _make_pipeline(
+        db, llm=llm, host=_FakeHost(profile), provider=_FakeProvider(previews_by_query={})
+    )
+    pipeline._embedding_service = _FakeEmbeddingService(
+        vectors={
+            saved.axis_label: [1.0, 0.0],
+            "佳作推荐": [1.0, 0.01],
+        }
+    )
+
+    _, report = await _run_production_pipeline(pipeline, profile=profile)
+
+    keyword = f"{topic} 动物井隐藏要素"
+    assert report["platform_keywords"][_BILI] == [keyword]
+    assert report["metadata_by_platform"][_BILI][keyword]["angle_id"] == saved.axis_id
+    assert report["axis_coverage"][topic.casefold()]["axes"] == [saved.axis_label]
+    assert report["deterministic_fill"] == 1
 
 
 async def test_pipeline_defaults_reproduce_regular_output_byte_stable(db: Database) -> None:

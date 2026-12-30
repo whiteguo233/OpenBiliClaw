@@ -5,13 +5,12 @@ content cache, and recommendation history.
 """
 
 # [INPUT]: SQLite 数据库、规范化事件与推荐/来源持久化请求
-# [OUTPUT]: Database facade、事件写入与查询/迁移；惊喜与普通库存共享精确 Top-K 占位
+# [OUTPUT]: 事件读写与迁移、推荐时效与日期筛选、回显拦截、惊喜与普通库存共享精确 Top-K 占位
 # [POS]: 所有 durable 事件字段的最终存储边界，负责兼容迁移而不推断未知来源
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import hashlib
 import json
@@ -26,7 +25,7 @@ import time
 import unicodedata
 import weakref
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -73,6 +72,7 @@ from openbiliclaw.discovery.temporal import (
 )
 from openbiliclaw.local_day import local_day_window
 from openbiliclaw.published_time import normalize_published_time
+from openbiliclaw.recommendation.copy_validation import is_model_copy_artifact
 from openbiliclaw.saved_sync.identity import (
     canonical_source_platform,
     content_storage_key,
@@ -120,7 +120,8 @@ from openbiliclaw.sources.platforms import (
 )
 
 if TYPE_CHECKING:
-    from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
+    from openbiliclaw.recommendation.exclusion import PoolServeBackfill
+    from openbiliclaw.recommendation.publication_preference import PublicationDateWindow
     from openbiliclaw.saved_sync.extension_broker import ExtensionNativeSaveJob
 
 logger = logging.getLogger(__name__)
@@ -191,11 +192,6 @@ class EventInsertResult:
         return not self.inserted
 
 
-# Cap the probe so a long legitimate blurb never costs a full parse. Real
-# copy is a sentence or two; a serialized batch payload is far longer than
-# this, but the prefix alone is enough to identify one.
-_LLM_PAYLOAD_PROBE_MAX_CHARS = 512
-_LLM_PAYLOAD_MARKERS = ("expression", "topic_label", "reason", "topic_group")
 _CARD_SETTLEMENT_REF_MAX_CHARS = 1024
 _CARD_SETTLEMENT_EFFECT_NAMES = frozenset({"event"})
 _CARD_SETTLEMENT_EFFECT_KEY_RE = re.compile(r"\Adialogue:[0-9a-f]{64}:[a-z_]+\Z")
@@ -246,29 +242,6 @@ def _validated_profile_ledger_effect_key(effect_key: object) -> str:
     if normalized and not _PROFILE_LEDGER_EFFECT_KEY_RE.fullmatch(normalized):
         raise ValueError("Profile ledger effect key is invalid")
     return normalized
-
-
-def _looks_like_serialized_llm_payload(value: str) -> bool:
-    """True when ``value`` is a serialized dict/list of LLM result fields.
-
-    Prefix matching alone both over- and under-fires: legitimate copy may open
-    with a code snippet, while a poisoned value may carry leading whitespace or
-    use JSON rather than Python repr. Parse instead, and only reject when the
-    result is a container carrying the fields the pipeline emits.
-    """
-    probe = value.strip()[:_LLM_PAYLOAD_PROBE_MAX_CHARS]
-    if not probe.startswith(("{", "[")):
-        return False
-    for parse in (json.loads, ast.literal_eval):
-        try:
-            parsed = parse(probe)
-        except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
-            continue
-        items = parsed if isinstance(parsed, list) else [parsed]
-        for item in items:
-            if isinstance(item, dict) and any(marker in item for marker in _LLM_PAYLOAD_MARKERS):
-                return True
-    return False
 
 
 @dataclass(frozen=True)
@@ -337,6 +310,14 @@ class PoolMaintenanceDeferredError(PoolMaintenanceSnapshotUnavailableError):
 
 
 @dataclass(frozen=True)
+class PoolCopySnapshot:
+    """Copy-specific readiness and prioritized rows from one pool read."""
+
+    readiness: dict[str, int]
+    candidate_rows: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
 class PoolServeSnapshot:
     """One consistent, connection-isolated read for the recommendation hot path."""
 
@@ -362,6 +343,45 @@ class PoolPlatformAvailability:
 
     total_available: int
     by_platform: dict[str, int]
+
+
+@dataclass(frozen=True)
+class _DiscoveryDates:
+    """Current strict publication ranges for one pass over the discovery queue."""
+
+    now: datetime
+    windows: dict[str, PublicationDateWindow]
+
+    def allows(self, source_platform: str, published_at: object) -> bool:
+        window = self.windows.get(source_platform)
+        return window is None or window.contains_value(published_at, now=self.now)
+
+
+@dataclass(frozen=True)
+class _PoolTimeFilter:
+    """One calendar snapshot per scan. Keep review eligibility separate."""
+
+    now: datetime
+    window: PublicationDateWindow | None
+
+    def allows_publication(self, row: Mapping[str, Any]) -> bool:
+        """Check the strict date only, even for a row awaiting temporal review."""
+        if self.window is None:
+            return True
+        # Pending cards project source as source_strategy. Legacy rows can
+        # lack a platform in either projection.
+        platform = row.get("source_platform") or _pool_row_source_family(
+            row, strategy_key="source" if "source" in row else "source_strategy"
+        )
+        if normalize_source_platform(platform) != _BILIBILI_SOURCE_FAMILY:
+            return True
+        return self.window.contains_value(row.get("published_at"), now=self.now)
+
+    def allows(self, row: Mapping[str, Any]) -> bool:
+        """Check both gates for serving, never for retiring stored rows."""
+        return self.allows_publication(row) and Database._temporal_eligibility_for_row(
+            row, now=self.now
+        )
 
 
 @dataclass(frozen=True)
@@ -453,6 +473,15 @@ _MAINTENANCE_DB_BUSY_TIMEOUT_MS = 75
 # while bounding every write transaction; the async runner releases the lock
 # and yields the loop between batches.
 _POOL_MAINTENANCE_BATCH_SIZE = 50
+# Same cap for inventory, serving and replacement slots. Inherited from
+# get_pool_candidates' 600-row / 270-group calibration; see its docstring.
+_POOL_TOPIC_LIMIT = 3
+# Recheck this predicate at completion as well as selection. A fetch can
+# outlive the Bilibili video that previously occupied a legacy cache key.
+_BILIBILI_VIDEO_SQL = (
+    "COALESCE(NULLIF(source_platform, ''), 'bilibili') = 'bilibili' "
+    "AND COALESCE(NULLIF(content_type, ''), 'video') = 'video'"
+)
 # failed_eval dead-letter revival: one resume event re-queues at most this
 # many rows, and each row can be resurrected at most this many times ever
 # (persisted in ``eval_revive_count``) so a process restarting against a
@@ -999,6 +1028,19 @@ def _delight_ready_copy_sql() -> str:
     """
 
 
+def _delight_synced_pool_sql() -> str:
+    """Keep the partial index and the live query on the same static predicates."""
+    return f"""
+        COALESCE(pool_status, 'fresh') IN ('fresh', 'shown')
+        AND COALESCE(feedback_type, '') IN ('', 'like')
+        AND COALESCE(delight_seen, 0) = 0
+        AND COALESCE(delight_score, 0.0) > 0.0
+        {_delight_ready_copy_sql()}
+        AND TRIM(COALESCE(delight_reason, '')) = TRIM(COALESCE(pool_expression, ''))
+        AND TRIM(COALESCE(delight_hook, '')) = TRIM(COALESCE(pool_topic_label, ''))
+    """
+
+
 def _delight_unseen_guard_sql() -> str:
     """Exclude canonical identities already present in the durable seen ledger."""
     return """
@@ -1094,6 +1136,18 @@ _EXPLORE_HIGH_RISK_CLUSTERS: tuple[tuple[str, tuple[str, ...]], ...] = (
 # durable background task center (agent_tasks).
 _SCHEMA_VERSION = 8
 
+# Repeated supply attempts can see their own candidates before evaluation
+# credits the keyword. Share the predicate with the partial index below.
+_ACTIVE_KEYWORD_CANDIDATE = (
+    "source_keyword_id IS NOT NULL AND status IN ('pending_eval', 'evaluating', 'evaluated')"
+)
+_NO_ACTIVE_KEYWORD_CANDIDATES = f"""
+    NOT EXISTS (
+        SELECT 1 FROM discovery_candidates
+        WHERE source_keyword_id = discovery_keywords.id AND {_ACTIVE_KEYWORD_CANDIDATE}
+    )
+"""
+
 # Well-known chat session that owns every legacy chat turn whose session_id
 # stayed ''.  It can be renamed but never archived.
 DEFAULT_CHAT_SESSION_ID = "default"
@@ -1136,6 +1190,108 @@ _CHAT_SESSION_TURN_MEMBERSHIP_SQL = (
     f"OR (s.session_id <> '{DEFAULT_CHAT_SESSION_ID}' "
     "AND t.session_id = s.session_id)"
 )
+
+# Use the same identity for recommendation history, feedback and fatigue
+# (recommendations aliased r). A legacy native ID is only safe if unique.
+_RECOMMENDATION_ITEM_KEY_SQL = """
+    COALESCE(
+        NULLIF(r.item_key, ''),
+        (SELECT NULLIF(item_key, '') FROM content_cache WHERE bvid = r.bvid),
+        (SELECT CASE WHEN COUNT(*) = 1 THEN NULLIF(MIN(item_key), '') END
+         FROM content_cache WHERE content_id = r.bvid)
+    )
+"""
+
+# A dislike can arrive on another recommendation or on a delight card.
+# The item-level projection follows later corrections. A positive delight
+# reaction intentionally keeps the unopened card available.
+_PENDING_RECOMMENDATION_SQL = """
+    COALESCE(r.feedback_type, '') = '' AND COALESCE(c.feedback_type, '') != 'dislike'
+    AND NOT EXISTS (
+        SELECT 1 FROM seen_items AS seen
+        WHERE seen.item_key = COALESCE(NULLIF(r.item_key, ''), c.item_key)
+    )
+"""
+
+_UNREAD_CARD_TIME_SQL = """
+    c.source, c.source_platform, c.source_id,
+    COALESCE(c.published_at, '') AS published_at,
+    COALESCE(c.temporal_class, 'unknown') AS temporal_class,
+    COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
+    COALESCE(c.temporal_policy_version, 'v1') AS temporal_policy_version,
+    COALESCE(c.temporal_validity_mode, 'none') AS temporal_validity_mode,
+    COALESCE(c.temporal_valid_until, '') AS temporal_valid_until,
+    COALESCE(c.temporal_scope, 'none') AS temporal_scope,
+    COALESCE(c.temporal_state, 'unknown') AS temporal_state,
+    COALESCE(c.temporal_evidence, '') AS temporal_evidence,
+    COALESCE(c.temporal_next_review_at, '') AS temporal_next_review_at,
+    COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
+    COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete
+"""
+
+
+# Project only the lookup identity. The ranking reader removes this field
+# before returning signals or visible cards to callers.
+_SEARCH_ITEM_KEY_SQL = """
+    CASE WHEN c.source = 'search' AND c.source_platform = 'bilibili'
+        AND c.source_keyword_id IS NOT NULL AND COALESCE(c.topic_key, '') = ''
+        THEN c.item_key END AS _search_item_key
+"""
+
+# Only expose the existing public card fields, not internal feed ordering.
+_RECOMMENDATION_DETAIL_SQL = f"""
+    SELECT
+        r.id, r.bvid, r.item_key, r.expression, r.topic, r.confidence, r.presented,
+        r.feedback, r.feedback_type, r.feedback_note, r.created_at, r.presented_at, r.feedback_at,
+        r.topic AS topic_label,
+        c.title AS title,
+        c.up_name AS up_name,
+        COALESCE(c.content_id, r.bvid) AS content_id,
+        COALESCE(c.content_url, '') AS content_url,
+        COALESCE(c.source_platform, '') AS source_platform,
+        COALESCE(c.source_id, '') AS source_id,
+        COALESCE(c.source_name, '') AS source_name
+    FROM recommendations AS r
+    LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+"""
+
+# Keep individual card actions in history, but learn only once per content
+# identity. For second-resolution ties use the last action projected onto
+# the cache under the writer lock. A user can revisit an older card last.
+_LATEST_VOTE_ORDER = "r.feedback_at DESC, (r.feedback_type = c.feedback_type) DESC, r.id DESC"
+# Surprise actions can be the only explicit vote on an item. Read just
+# the dated projections, using the partial index rather than scanning the pool.
+_CACHED_PREFERENCE_SQL = """
+    feedback_type IN ('like', 'save', 'dislike') AND feedback_at IS NOT NULL
+    AND feedback_at != '' AND item_key != ''
+"""
+_RANKED_PREFERENCE_SIGNALS_SQL = f"""
+    WITH choices AS (
+        SELECT r.id, r.feedback_type, r.feedback_at, c.item_key,
+               (r.feedback_type = c.feedback_type) AS current_choice
+        FROM recommendations AS r
+        JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+        WHERE r.feedback_type IN ('like', 'save', 'dislike')
+        UNION ALL
+        SELECT 0, feedback_type, feedback_at, item_key, 1
+        FROM content_cache AS history WHERE {_CACHED_PREFERENCE_SQL}
+          -- An ordinary card usually owns both rows. Keep its real ID,
+          -- and let legacy aliases fall through to the canonical ranking.
+          AND NOT EXISTS (
+              SELECT 1 FROM recommendations AS prior
+              WHERE prior.item_key = history.item_key
+                AND prior.feedback_type = history.feedback_type
+                AND prior.feedback_at = history.feedback_at
+          )
+    ), votes AS (
+        SELECT id, feedback_type, feedback_at, item_key,
+               ROW_NUMBER() OVER (
+                   PARTITION BY item_key
+                   ORDER BY feedback_at DESC, current_choice DESC, id DESC
+               ) AS vote_rank
+        FROM choices
+    )
+"""
 
 _SCHEMA_SQL = """
 -- Event log (behavioral data from browser extension)
@@ -1374,6 +1530,7 @@ CREATE TABLE IF NOT EXISTS recommendations (
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     presented_at TIMESTAMP,
     feedback_at TIMESTAMP,
+    serve_batch_start_id INTEGER,    -- First ranked row, NULL on the first row or legacy writes
     FOREIGN KEY (bvid) REFERENCES content_cache(bvid)
 );
 
@@ -1463,9 +1620,8 @@ CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY
 );
 
--- Per-call LLM usage ledger. Populated by ``UsageRecorder`` after every
--- successful provider response. Used by ``openbiliclaw cost`` to print
--- daily spend summaries and by future per-module attribution work.
+-- Per-call usage ledger for successful responses and reported tokens from
+-- discarded provider attempts. Both contribute to cost and daily spend.
 CREATE TABLE IF NOT EXISTS llm_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -2262,22 +2418,48 @@ class Database:
         self._admission_min_score = _normalize_admission_min_score(value)
 
     def set_delight_dislikes_provider(self, provider: Callable[[], Sequence[str]]) -> None:
-        """Resolve current dislikes before ranking, including after hot reload."""
+        """Resolve current dislikes for copy and delight, including after hot reload."""
         self._delight_dislikes_provider = provider
 
     def set_delight_disliked_topics(self, topics: Sequence[str]) -> None:
         """Supply a profile snapshot for standalone engines without a provider."""
         self._delight_disliked_topics = tuple(topics)
 
+    def _effective_pool_dislikes(self) -> Sequence[str]:
+        """A live override, including an empty list, supersedes a saved snapshot."""
+        if self._delight_dislikes_provider is not None:
+            return self._delight_dislikes_provider()
+        return self._delight_disliked_topics
+
     def set_publication_date_preference(self, preference: object | None) -> None:
         """Set the current Bilibili publication policy used by pool reads."""
         self._publication_date_preference = preference
+
+    def get_recommendation_publication_window(self) -> PublicationDateWindow | None:
+        """Return the current strict window for validating cached pending cards."""
+        return self._pool_time_filter().window
+
+    def _pool_time_filter(self, now: datetime | None = None) -> _PoolTimeFilter:
+        effective_now = now or datetime.now(UTC)
+        preference = self._publication_date_preference
+        if preference is None:
+            return _PoolTimeFilter(effective_now, None)
+        from openbiliclaw.recommendation.publication_preference import (
+            PublicationDatePreference,
+            resolve_publication_window,
+        )
+
+        if not isinstance(preference, PublicationDatePreference) or preference.weight < 1.0:
+            return _PoolTimeFilter(effective_now, None)
+        return _PoolTimeFilter(
+            effective_now, resolve_publication_window(preference, now=effective_now)
+        )
 
     def set_source_publication_date_preferences(
         self,
         preferences: dict[str, Any] | None,
     ) -> None:
-        """Set the per-source publication policy used by raw candidate enqueue."""
+        """Set per-source publication policy for new and queued discovery rows."""
         if preferences is None:
             self._source_publication_date_preferences = None
         elif isinstance(preferences, dict):
@@ -2289,42 +2471,26 @@ class Database:
         with self._publication_date_filter_stats_lock:
             self._publication_date_filter_warned_at.clear()
 
-    def _source_publication_date_candidate_is_eligible(
-        self,
-        source_platform: str,
-        published_at: object,
-    ) -> bool:
-        """Apply a source date preference before a raw candidate is enqueued.
+    def _discovery_dates(self, now: datetime | None = None) -> _DiscoveryDates:
+        """Resolve each strict source once, including rolling local calendar boundaries."""
+        from openbiliclaw.recommendation.publication_preference import (
+            PublicationDatePreference,
+            resolve_publication_window,
+        )
 
-        ``PublicationDateDecision.eligible`` is the admission contract: strict
-        mode (``weight == 1``) excludes out-of-window and unparseable
-        timestamps here, while soft mode keeps them (the ``1 - weight``
-        multiplier is a Bilibili pool-scoring behavior and is not applied to
-        other sources).  Missing timestamps therefore do not block enqueue for
-        a soft preference (multi-platform publication metadata contract); only
-        an explicit strict preference excludes them.
-        """
-        preferences = self._source_publication_date_preferences
-        if not preferences:
-            return True
-        preference = preferences.get(source_platform)
-        if preference is None:
-            return True
-        try:
-            from openbiliclaw.recommendation.publication_preference import (
-                evaluate_source_publication_preference,
-            )
-
-            return evaluate_source_publication_preference(
-                published_at=published_at,
-                preference=preference,
-            ).eligible
-        except (TypeError, ValueError):
-            logger.warning(
-                "Ignoring invalid publication preference during candidate enqueue",
-                exc_info=True,
-            )
-            return True
+        current = now or datetime.now(UTC)
+        windows: dict[str, PublicationDateWindow] = {}
+        for source, pref in (self._source_publication_date_preferences or {}).items():
+            if not isinstance(pref, PublicationDatePreference) or pref.weight < 1.0:
+                continue
+            try:
+                window = resolve_publication_window(pref, now=current)
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid discovery date preference", exc_info=True)
+                continue
+            if window is not None:
+                windows[source] = window
+        return _DiscoveryDates(current, windows)
 
     def _record_publication_date_filter_batch(
         self,
@@ -2401,34 +2567,6 @@ class Database:
                 source: dict(stats) for source, stats in self._publication_date_filter_stats.items()
             }
 
-    def _publication_date_row_is_eligible(
-        self,
-        row: Mapping[str, Any],
-        *,
-        now: datetime | None = None,
-    ) -> bool:
-        """Apply strict Bilibili date preference without deleting stored rows."""
-        preference = self._publication_date_preference
-        if preference is None:
-            return True
-        try:
-            from openbiliclaw.recommendation.publication_preference import (
-                evaluate_publication_preference,
-            )
-
-            decision = evaluate_publication_preference(
-                # Older pool rows may have an empty platform column; derive
-                # their canonical family from the persisted source strategy.
-                source_platform=(row.get("source_platform") or _pool_row_source_family(row)),
-                published_at=row.get("published_at", ""),
-                preference=cast("PublicationDatePreference", preference),
-                now=now,
-            )
-        except (TypeError, ValueError):
-            logger.warning("Ignoring invalid publication preference in pool read", exc_info=True)
-            return True
-        return decision.eligible
-
     def _read_schema_version(self) -> int:
         """Return the highest persisted schema_version, or 0 if not yet initialized."""
         if self._conn is None:
@@ -2471,6 +2609,7 @@ class Database:
             self._ensure_content_cache_topic_columns()
             self._ensure_content_cache_pool_copy_columns()
             self._ensure_content_cache_delight_columns()
+            self._ensure_pool_read_indexes()
             self._ensure_content_cache_keyframe_columns()
             self._ensure_content_cache_danmaku_columns()
             self._ensure_content_cache_multisource_columns()
@@ -2685,6 +2824,7 @@ class Database:
         *,
         score_expr: str = "COALESCE(relevance_score, 0.0)",
         source_expr: str = "source",
+        defer_source_lookup: bool = False,
     ) -> tuple[str, tuple[Any, ...]]:
         """Return a SQL predicate and params for the shared admission policy."""
         predicate = f"""
@@ -2693,10 +2833,20 @@ class Database:
                 ELSE ?
             END
         """
-        return predicate, (
-            EXPLORE_STRATEGY,
-            EXPLORE_ADMISSION_MIN_SCORE,
-            self._pool_admission_min_score(),
+        floor = self._pool_admission_min_score()
+        params = (EXPLORE_STRATEGY, EXPLORE_ADMISSION_MIN_SCORE, floor)
+        if not defer_source_lookup:
+            return predicate, params
+
+        # Startup resolves the strategy through a correlated history lookup.
+        # Only scores between the two policy floors depend on that lookup.
+        # CASE guarantees lazy evaluation even when the configured floor is
+        # below the exploration floor, or the two coincide.
+        low, high = sorted((floor, EXPLORE_ADMISSION_MIN_SCORE))
+        return (
+            f"CASE WHEN {score_expr} >= ? THEN 1 WHEN {score_expr} < ? THEN 0 "
+            f"ELSE ({predicate}) END",
+            (high, low, *params),
         )
 
     def open_connection(self) -> sqlite3.Connection:
@@ -2742,6 +2892,7 @@ class Database:
         xhs_self_nickname: str = "",
         curator_history_limit: int = 30,
         source_platform: str = "",
+        backfill: PoolServeBackfill | None = None,
     ) -> PoolServeSnapshot:
         """Load a recommendation snapshot on the interactive SQLite worker."""
         loop = asyncio.get_running_loop()
@@ -2754,6 +2905,7 @@ class Database:
                 xhs_self_nickname=xhs_self_nickname,
                 curator_history_limit=curator_history_limit,
                 source_platform=source_platform,
+                backfill=backfill,
             ),
         )
 
@@ -2817,6 +2969,7 @@ class Database:
         xhs_self_nickname: str = "",
         curator_history_limit: int = 30,
         source_platform: str = "",
+        backfill: PoolServeBackfill | None = None,
     ) -> PoolServeSnapshot:
         """Load all hot-path pool state through one isolated read snapshot.
 
@@ -2827,6 +2980,8 @@ class Database:
         shown-commit step is shared with the cross-platform path. Strict mode
         also skips the platform floor — topping a scoped batch up with another
         platform is exactly the leak the scope exists to prevent.
+        A request-local backfill policy can look past excluded rows in
+        this same snapshot. Readiness retains its global inventory meaning.
         """
         scope = normalize_source_platform(source_platform)
         isolated = self._isolated_database(busy_timeout_ms=_INTERACTIVE_DB_BUSY_TIMEOUT_MS)
@@ -2927,6 +3082,19 @@ class Database:
                         if added:
                             topups.append((token, added))
 
+            if backfill and (missing_slots := backfill.shortfall(rows, seen_bvids)):
+                extra = isolated._pool_serve_alternatives(
+                    rows,
+                    backfill,
+                    limit=missing_slots,
+                    scope=scope,
+                    xhs_self_nickname=xhs_self_nickname,
+                    viewed_content_keys=viewed_content_keys,
+                    seen_bvids=seen_bvids,
+                )
+                # The engine identifies the platform floor by its position at the end.
+                rows[loaded_count:loaded_count] = extra
+                loaded_count += len(extra)
             viewed = frozenset(seen_bvids)
             history_limit = max(1, int(curator_history_limit))
             curator_signals = isolated.get_recent_recommendation_signals(limit=history_limit)
@@ -2972,15 +3140,20 @@ class Database:
         xhs_self_nickname: str = "",
     ) -> dict[str, int]:
         """Read exact inventory using a short-lived connection."""
+        with self._inventory_read() as isolated:
+            return isolated.count_pool_readiness(xhs_self_nickname=xhs_self_nickname)
+
+    @contextmanager
+    def _inventory_read(self) -> Iterator[Database]:
+        """Share read-only caches within one short transaction, including on failure."""
         isolated = self._isolated_database(busy_timeout_ms=_INTERACTIVE_DB_BUSY_TIMEOUT_MS)
         isolated._preserve_read_transaction = True
         try:
             isolated.conn.execute("BEGIN")
             isolated._snapshot_delight_thresholds = {}
             isolated._snapshot_available_query_rows = {}
-            counts = isolated.count_pool_readiness(xhs_self_nickname=xhs_self_nickname)
+            yield isolated
             isolated.conn.commit()
-            return counts
         except Exception:
             isolated.conn.rollback()
             raise
@@ -2994,7 +3167,7 @@ class Database:
     def load_pool_platform_availability(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
     ) -> PoolPlatformAvailability:
         """Read total and per-platform servable inventory in one transaction.
@@ -3005,12 +3178,7 @@ class Database:
         could observe different WAL states. Runs on a short-lived connection
         so a tab-count refresh never contends with the process-shared one.
         """
-        isolated = self._isolated_database(busy_timeout_ms=_INTERACTIVE_DB_BUSY_TIMEOUT_MS)
-        isolated._preserve_read_transaction = True
-        try:
-            isolated.conn.execute("BEGIN")
-            isolated._snapshot_delight_thresholds = {}
-            isolated._snapshot_available_query_rows = {}
+        with self._inventory_read() as isolated:
             viewed_content_keys, _ = isolated._seen_state_on(isolated.conn)
             rows = isolated._load_available_pool_candidate_rows_on(
                 isolated.conn,
@@ -3018,16 +3186,6 @@ class Database:
                 xhs_self_nickname=xhs_self_nickname,
                 _viewed_content_keys=viewed_content_keys,
             )
-            isolated.conn.commit()
-        except Exception:
-            isolated.conn.rollback()
-            raise
-        finally:
-            isolated._snapshot_delight_thresholds = None
-            isolated._snapshot_delight_rows = None
-            isolated._snapshot_available_query_rows = None
-            isolated._preserve_read_transaction = False
-            isolated.close()
         counts: dict[str, int] = defaultdict(int)
         for row in rows:
             counts[_pool_row_content_family(row)] += 1
@@ -3039,7 +3197,7 @@ class Database:
     async def load_pool_platform_availability_async(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
     ) -> PoolPlatformAvailability:
         """Read platform inventory on the interactive SQLite worker."""
@@ -5510,6 +5668,9 @@ class Database:
     ) -> int:
         """Append one LLM-call usage record.
 
+        A discarded response with reported tokens uses ``success=False``.
+        Its cost and token counts still contribute to usage summaries.
+
         ``cached_input_tokens`` (v0.3.28+) is the portion of
         ``prompt_tokens`` served from provider-side prompt cache —
         always ``<= prompt_tokens``. 0 means no cache use. Used by
@@ -6236,6 +6397,42 @@ class Database:
             "total": total,
             "by_caller": [dict(row) for row in caller_cursor.fetchall()],
         }
+
+    def query_negative_exemplar_events(self, *, limit: int) -> list[dict[str, Any]]:
+        """Read active negative examples, skipping those superseded by a like.
+
+        Only an explicit correction for the same identified item can cancel
+        an example. Comments are classified as engagement too, but don't
+        express that choice. The event history itself stays intact.
+        """
+        rows = self.conn.execute(
+            """
+            SELECT n.title, n.satisfaction_reason, n.created_at
+            FROM events AS n
+            WHERE n.inferred_satisfaction = 'negative'
+              AND CASE WHEN json_valid(n.metadata)
+                       THEN COALESCE(json_extract(n.metadata, '$.profile_inactive'), 0)
+                       ELSE 0 END <> 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM events AS p
+                  WHERE n.source_platform NOT IN ('', 'unknown') AND n.content_id <> ''
+                    AND p.source_platform = n.source_platform AND p.content_id = n.content_id
+                    AND (p.created_at, p.id) > (n.created_at, n.id)
+                    AND p.inferred_satisfaction = 'positive'
+                    -- Test the feedback kind with its payload after the
+                    -- indexed item lookup. A separate event_type predicate
+                    -- can make SQLite scan all later feedback for each row.
+                    AND CASE WHEN p.event_type = 'feedback' AND json_valid(p.metadata) THEN
+                        lower(trim(json_extract(p.metadata, '$.feedback_type'))) = 'like'
+                        AND COALESCE(json_extract(p.metadata, '$.profile_inactive'), 0) <> 1
+                        AND COALESCE(json_extract(p.metadata, '$.retracted'), 0) <> 1
+                    END
+              )
+            ORDER BY n.created_at DESC, n.id DESC LIMIT ?
+            """,
+            (limit,),
+        )
+        return [dict(row) for row in rows]
 
     def query_events(
         self,
@@ -7176,12 +7373,24 @@ class Database:
         This uses the same date gate as ``enqueue_discovery_candidates`` and
         never treats queue pressure or a missing row as a policy exclusion.
         """
-        source_platform = str(self._candidate_value(candidate, "source_platform", "") or "")
-        if not self._source_publication_date_candidate_is_eligible(
-            source_platform, self._candidate_value(candidate, "published_at", "")
-        ):
+        return self._discovery_exclusion_reason(candidate, self._discovery_dates())
+
+    def _discovery_exclusion_reason(self, candidate: object, dates: _DiscoveryDates) -> str:
+        source = str(self._candidate_value(candidate, "source_platform", "") or "")
+        if not dates.allows(source, self._candidate_value(candidate, "published_at", "")):
             return "publication_date"
         return ""
+
+    def get_date_excluded_discovery_ids(self, rows: Sequence[Mapping[str, Any]]) -> set[int]:
+        """Check a claimed or newly scored batch against current source dates without writing."""
+        dates = self._discovery_dates()
+        if not dates.windows:
+            return set()
+        return {
+            int(row["id"])
+            for row in rows
+            if not dates.allows(str(row.get("source_platform") or ""), row.get("published_at"))
+        }
 
     def enqueue_discovery_candidates(
         self,
@@ -7196,6 +7405,7 @@ class Database:
         sources do not look stale.
         """
 
+        dates = self._discovery_dates()
         inserted = 0
         filtered_by_date = 0
         touched_sources: set[str] = set()
@@ -7212,7 +7422,7 @@ class Database:
             )
             stats_source = source_platform or "unknown"
             input_by_source[stats_source] += 1
-            if self.discovery_candidate_policy_exclusion_reason(candidate):
+            if self._discovery_exclusion_reason(candidate, dates):
                 filtered_by_date += 1
                 filtered_by_source[stats_source] += 1
                 continue
@@ -7280,11 +7490,12 @@ class Database:
                     source_keyword_id,
                     rating_score,
                     rating_count,
-                    source_rank
+                    source_rank,
+                    topic_key
                 )
                 VALUES (
                     ?, 'pending_eval', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -7328,6 +7539,7 @@ class Database:
                     float(self._candidate_value(candidate, "rating_score", 0.0) or 0.0),
                     max(0, int(self._candidate_value(candidate, "rating_count", 0) or 0)),
                     max(0, int(self._candidate_value(candidate, "source_rank", 0) or 0)),
+                    str(self._candidate_value(candidate, "topic_key", "") or "").strip(),
                 ),
             )
             if source_platform:
@@ -7600,13 +7812,14 @@ class Database:
                 f"CASE WHEN COALESCE(NULLIF(source_id, ''), source_platform) "
                 f"IN ({placeholders}) THEN 0 ELSE 1 END, "
             )
-            window_params: tuple[Any, ...] = (*platforms, window_limit)
         else:
             order_prefix = ""
-            window_params = (window_limit,)
+        dates = self._discovery_dates()
+        # The fairness window counts claimable rows. Keep skipped rows untouched
+        # and fetch their potentially large payloads only if actually claimed.
         cursor = self.conn.execute(
             f"""
-            SELECT *
+            SELECT id, source_id, source_platform, published_at
             FROM discovery_candidates
             WHERE status = 'pending_eval'
               AND (
@@ -7616,9 +7829,15 @@ class Database:
             ORDER BY {order_prefix}last_seen_at ASC, id ASC
             LIMIT ?
             """,
-            window_params,
+            (*platforms, -1 if dates.windows else window_limit),
         )
-        pending = [dict(row) for row in cursor.fetchall()]
+        pending = []
+        with closing(cursor):
+            for row in cursor:
+                if dates.allows(row["source_platform"], row["published_at"]):
+                    pending.append(dict(row))
+                    if len(pending) == window_limit:
+                        break
         if not pending:
             return []
 
@@ -7759,15 +7978,18 @@ class Database:
             """,
             params,
         )
-        temporal_now = datetime.now(UTC)
+        dates = self._discovery_dates()
         eligible: list[dict[str, Any]] = []
-        for row in cursor:
-            item = dict(row)
-            if not self._temporal_eligibility_for_row(item, now=temporal_now):
-                continue
-            eligible.append(item)
-            if len(eligible) >= admission_limit:
-                break
+        with closing(cursor):
+            for row in cursor:
+                if not dates.allows(row["source_platform"], row["published_at"]):
+                    continue
+                item = dict(row)
+                if not self._temporal_eligibility_for_row(item, now=dates.now):
+                    continue
+                eligible.append(item)
+                if len(eligible) >= admission_limit:
+                    break
         return eligible
 
     def get_discovery_candidates_by_ids(
@@ -8098,6 +8320,26 @@ class Database:
             last_seen_at=CURRENT_TIMESTAMP
             WHERE id IN ({placeholders}) AND status='evaluating' AND claim_token=?""",
             (*ids, str(claim_token)),
+        )
+        return int(cursor.rowcount)
+
+    def cancel_discovery_evaluation_claim(
+        self, candidate_ids: Sequence[int], *, claim_token: str
+    ) -> int:
+        """Return interrupted work to the queue without recording a failed evaluation.
+
+        Keep the queue order, semantic review marker and any existing
+        temporal review backoff. A replacement claim owns its own outcome.
+        """
+        ids = [int(value) for value in candidate_ids if int(value) > 0]
+        if not ids or not claim_token:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        cursor = self._execute_write(
+            f"""UPDATE discovery_candidates
+                SET status = 'pending_eval', claimed_at = NULL, claim_token = NULL
+                WHERE id IN ({placeholders}) AND status = 'evaluating' AND claim_token = ?""",
+            (*ids, claim_token),
         )
         return int(cursor.rowcount)
 
@@ -8528,7 +8770,7 @@ class Database:
         return int(cursor.rowcount)
 
     def count_discovery_candidates_by_status(self) -> dict[str, int]:
-        """Return lifecycle totals plus the currently claimable pending count."""
+        """Return raw totals, claimable work and in-range scores including expired ones."""
 
         self._ensure_fresh_read()
         cursor = self.conn.execute(
@@ -8540,18 +8782,36 @@ class Database:
             """
         )
         counts = {str(row["status"]): int(row["count"]) for row in cursor.fetchall()}
-        ready_row = self.conn.execute(
-            """
-            SELECT COUNT(*) AS count
+        dates = self._discovery_dates()
+        projection = (
+            "status, source_platform, published_at" if dates.windows else "COUNT(*) AS count"
+        )
+        include_evaluated = "OR status = 'evaluated'" if dates.windows else ""
+        ready = self.conn.execute(
+            f"""
+            SELECT {projection}
             FROM discovery_candidates
-            WHERE status = 'pending_eval'
-              AND (
+            WHERE (status = 'pending_eval' AND (
                     COALESCE(temporal_review_retry_at, '') = ''
                     OR julianday(temporal_review_retry_at) <= julianday('now')
-              )
+                  ))
+              {include_evaluated}
             """
-        ).fetchone()
-        counts["pending_eval_ready"] = int(ready_row["count"] if ready_row is not None else 0)
+        )
+        with closing(ready):
+            if dates.windows:
+                counts["pending_eval_ready"] = counts["evaluated_in_date_range"] = 0
+                for row in ready:
+                    if dates.allows(row["source_platform"], row["published_at"]):
+                        key = (
+                            "pending_eval_ready"
+                            if row["status"] == "pending_eval"
+                            else "evaluated_in_date_range"
+                        )
+                        counts[key] += 1
+            else:
+                counts["pending_eval_ready"] = int(ready.fetchone()["count"])
+                counts["evaluated_in_date_range"] = counts.get("evaluated", 0)
         return counts
 
     def get_existing_discovery_candidate_keys(self, candidate_keys: Sequence[str]) -> set[str]:
@@ -8605,6 +8865,14 @@ class Database:
 
     def get_existing_content_cache_item_keys(self, item_keys: Sequence[str]) -> set[str]:
         """Return canonical identities already present in the evaluated content cache."""
+        return self._lookup_item_keys(item_keys, seen=False)
+
+    def find_seen_item_keys(self, item_keys: Sequence[str]) -> set[str]:
+        """Return the requested canonical keys present in the durable seen ledger."""
+        return self._lookup_item_keys(item_keys, seen=True)
+
+    def _lookup_item_keys(self, item_keys: Sequence[str], *, seen: bool) -> set[str]:
+        table = "seen_items" if seen else "content_cache"
         clean = _unique_clean_strings(item_keys)
         if not clean:
             return set()
@@ -8613,7 +8881,7 @@ class Database:
         for chunk in _chunks(clean, 900):
             placeholders = ", ".join("?" for _ in chunk)
             cursor = self.conn.execute(
-                f"SELECT item_key FROM content_cache WHERE item_key IN ({placeholders})",
+                f"SELECT item_key FROM {table} WHERE item_key IN ({placeholders})",
                 chunk,
             )
             existing.update(str(row["item_key"]) for row in cursor.fetchall())
@@ -8648,8 +8916,9 @@ class Database:
     ) -> list[dict[str, Any]]:
         """Return non-terminal discovery rows that still count as supply.
 
-        ``pending_eval`` and ``evaluating`` have not received an Agent class,
-        so they remain fail-open. ``evaluated`` rows can cross a temporal TTL
+        Strict source dates apply to every stage. ``pending_eval`` and
+        ``evaluating`` have no temporal class yet, so skip the TTL check
+        for them. ``evaluated`` rows can cross a temporal TTL
         while waiting for pool headroom and are rechecked here before they
         influence readiness, raw ceilings, or source-share rebalancing.
 
@@ -8682,12 +8951,14 @@ class Database:
             """,
             (source,) if source else (),
         )
-        temporal_now = _now or datetime.now(UTC)
+        dates = self._discovery_dates(_now)
         rows: list[dict[str, Any]] = []
-        for row in cursor.fetchall():
+        for row in cursor:
+            if not dates.allows(row["source_platform"], row["published_at"]):
+                continue
             item = dict(row)
             if str(item.get("status", "")) == "evaluated" and not (
-                self._temporal_eligibility_for_row(item, now=temporal_now)
+                self._temporal_eligibility_for_row(item, now=dates.now)
             ):
                 continue
             rows.append(item)
@@ -8699,7 +8970,7 @@ class Database:
         limit: int = 500,
         now: datetime | None = None,
     ) -> int:
-        """Terminalize candidates that expired while waiting for admission.
+        """Expire or requeue in-range candidates that are waiting for admission.
 
         Acquire the writer lock before the read so rediscovery cannot refresh
         a candidate between its temporal decision and terminal status update.
@@ -8721,8 +8992,8 @@ class Database:
                 try:
                     rows = cursor.execute(
                         """
-                        SELECT id, published_at, temporal_class, temporal_confidence,
-                               temporal_policy_version, temporal_validity_mode,
+                        SELECT id, source_platform, published_at, temporal_class,
+                               temporal_confidence, temporal_policy_version, temporal_validity_mode,
                                temporal_valid_until, temporal_scope, temporal_state,
                                temporal_evidence,
                                temporal_next_review_at, temporal_evaluated_at,
@@ -8734,9 +9005,12 @@ class Database:
                         """
                     )
                     effective_now = explicit_now or datetime.now(UTC)
+                    dates = self._discovery_dates(effective_now)
                     stale: list[tuple[str, int]] = []
                     review_due: list[tuple[str, int]] = []
                     for row in rows:
+                        if not dates.allows(row["source_platform"], row["published_at"]):
+                            continue
                         decision = self._temporal_decision_for_row(
                             dict(row),
                             now=effective_now,
@@ -8886,12 +9160,8 @@ class Database:
             """,
             (*admission_params, *platform_params),
         )
-        temporal_now = datetime.now(UTC)
-        rows = [
-            dict(row)
-            for row in cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-        ]
+        time_filter = self._pool_time_filter()
+        rows = [item for item in map(dict, cursor) if time_filter.allows(item)]
         rows = self._exclude_viewed_rows(
             rows,
             self.get_recent_viewed_content_keys(),
@@ -8918,24 +9188,26 @@ class Database:
         return int(cursor.rowcount or 0)
 
     def suppress_low_confidence_recommendations(self, min_score: float | None = None) -> int:
-        """Mark old low-confidence recommendation rows as suppressed."""
+        """Apply the feed's per-item floor unless a uniform override was supplied."""
+        score_expr = "COALESCE(r.confidence, 0.0)"
         if min_score is None:
             admission_sql, admission_params = self._pool_admission_sql(
-                score_expr="COALESCE(recommendations.confidence, 0.0)",
+                score_expr=score_expr,
+                defer_source_lookup=True,
                 source_expr=(
-                    "(SELECT source FROM content_cache "
-                    "WHERE content_cache.bvid = recommendations.bvid LIMIT 1)"
+                    "(SELECT c.source FROM content_cache AS c "
+                    f"WHERE c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL})"
                 ),
             )
         else:
-            admission_sql = "COALESCE(recommendations.confidence, 0.0) >= ?"
+            admission_sql = f"{score_expr} >= ?"
             admission_params = (_normalize_admission_min_score(min_score),)
         cursor = self._execute_write(
             f"""
-            UPDATE recommendations
+            UPDATE recommendations AS r
             SET feedback_type = 'suppressed_low_score'
             WHERE NOT ({admission_sql})
-              AND COALESCE(feedback_type, '') = ''
+              AND COALESCE(r.feedback_type, '') = ''
             """,
             admission_params,
         )
@@ -9097,11 +9369,43 @@ class Database:
             )
         return len(transitions), has_more
 
+    def _pool_serve_alternatives(
+        self,
+        window: list[dict[str, Any]],
+        backfill: PoolServeBackfill,
+        *,
+        limit: int,
+        scope: str,
+        xhs_self_nickname: str,
+        viewed_content_keys: set[str],
+        seen_bvids: set[str],
+    ) -> list[dict[str, Any]]:
+        """Apply request exclusions before the usual topic cap when the head falls short."""
+        rows = self._load_available_pool_candidate_rows_on(
+            self.conn,
+            max_per_topic_group=0,
+            xhs_self_nickname=xhs_self_nickname,
+            _viewed_content_keys=viewed_content_keys,
+            full_rows=True,
+        )
+        if scope:
+            rows = self._available_platform_rows_on(self.conn, scope, _available_rows=rows)
+        else:
+            rows = self._with_search_topics_on(self.conn, rows)
+        eligible = backfill.eligible(rows, seen_bvids)
+        # Count existing safe cards in their original groups so they do not
+        # gain a second quota when we look past excluded higher-scoring rows.
+        capped = self._apply_pool_topic_window(eligible)
+        present = {row["bvid"] for row in window}
+        return self._balance_pool_rows(
+            [row for row in capped if row["bvid"] not in present], limit=limit
+        )
+
     def get_pool_candidates(
         self,
         limit: int = 20,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
@@ -9150,7 +9454,64 @@ class Database:
         )
         head_bvids = [str(row["bvid"]) for row in canonical_rows[:fetch_limit]]
         rows = self._load_content_cache_rows_by_bvid_on(self.conn, head_bvids)
-        return self._balance_pool_rows(rows, limit=limit)
+        return self._with_search_topics_on(self.conn, self._balance_pool_rows(rows, limit=limit))
+
+    @staticmethod
+    def _with_search_topics_on(
+        conn: sqlite3.Connection, rows: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Resolve missing legacy search topics without rewriting stored or shared rows."""
+        missing: dict[str, list[int]] = defaultdict(list)
+        for index, row in enumerate(rows):
+            if "_search_item_key" in row:
+                item_key = row.pop("_search_item_key")
+                if item_key:
+                    missing[item_key].append(index)
+            elif (
+                not row.get("topic_key")
+                and row.get("source") == "search"
+                and row.get("source_platform") == "bilibili"
+                and row.get("source_keyword_id")
+                and row.get("item_key")
+            ):
+                missing[row["item_key"]].append(index)
+        if not missing:
+            return rows
+
+        from openbiliclaw.soul.profile_views import normalize_match_text
+
+        # Require agreement between the original queued source and admission.
+        # A later rediscovery may have credited a different keyword.
+        # CROSS JOIN keeps the small visible key set first. On a populated
+        # archive SQLite otherwise scans every cached Bilibili candidate.
+        keys = list(missing)
+        for offset in range(0, len(keys), 500):
+            chunk = keys[offset : offset + 500]
+            placeholders = ", ".join("?" for _ in chunk)
+            cursor = conn.execute(
+                f"""SELECT c.item_key, k.keyword
+                    FROM content_cache AS c
+                    CROSS JOIN discovery_candidates AS d ON d.candidate_key = c.item_key
+                        AND d.bvid = c.bvid AND d.source_keyword_id = c.source_keyword_id
+                        AND d.source_platform = c.source_platform AND d.source_strategy = c.source
+                    CROSS JOIN discovery_keywords AS k ON k.id = c.source_keyword_id
+                        AND k.platform = c.source_platform AND k.keyword_kind = 'regular'
+                    WHERE c.item_key IN ({placeholders})
+                        AND c.source_platform = 'bilibili' AND c.source = 'search'
+                        AND d.status = 'cached' AND COALESCE(d.topic_key, '') = ''
+                        AND COALESCE(c.topic_key, '') = ''
+                        AND julianday(k.created_at) <= julianday(d.created_at)
+                        AND julianday(d.created_at) <= julianday(c.discovered_at)
+                        AND julianday(k.created_at) <= julianday(k.used_at)
+                        AND julianday(k.used_at) <= julianday(c.discovered_at)""",
+                chunk,
+            )
+            for item_key, query in cursor:
+                topic = normalize_match_text(query) if isinstance(query, str) else ""
+                if topic:
+                    for index in missing[item_key]:
+                        rows[index] = {**rows[index], "topic_key": topic}
+        return rows
 
     @staticmethod
     def _load_content_cache_rows_by_bvid_on(
@@ -9228,7 +9589,7 @@ class Database:
         platform: str,
         *,
         limit: int | None = None,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
         _available_rows: list[dict[str, Any]] | None = None,
@@ -9270,7 +9631,7 @@ class Database:
             selected.append(row)
             if limit is not None and len(selected) >= limit:
                 break
-        return selected
+        return self._with_search_topics_on(conn, selected)
 
     def get_pool_candidates_for_platform(
         self,
@@ -9342,7 +9703,7 @@ class Database:
     def count_pool_candidates(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
     ) -> int:
@@ -9372,7 +9733,7 @@ class Database:
     def _load_available_pool_candidate_rows(
         self,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
     ) -> list[dict[str, Any]]:
@@ -9389,12 +9750,14 @@ class Database:
         self,
         conn: sqlite3.Connection,
         *,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         xhs_self_nickname: str = "",
         _viewed_content_keys: set[str] | None = None,
         _now: datetime | None = None,
         _delight_threshold: float | _DelightReservation | None = None,
         full_rows: bool = False,
+        _exclude_topics: frozenset[str] = frozenset(),
+        _include_prose: bool = False,
     ) -> list[dict[str, Any]]:
         """Load rows counted by the frontend-visible pool availability gate.
 
@@ -9432,6 +9795,10 @@ class Database:
                 "temporal_evidence_complete"
             )
         )
+        if _exclude_topics and not full_rows:
+            projection += ", topic_key, pool_topic_label"
+        if _include_prose and not full_rows:
+            projection += ", title, description, body_text, up_name, author_name, tags"
         sql = f"""
             SELECT {projection}
             FROM content_cache
@@ -9481,7 +9848,10 @@ class Database:
             rows,
             viewed_content_keys=viewed_content_keys,
             now=_now,
+            exclude_topics=_exclude_topics,
         )
+        if max_per_topic_group <= 0:
+            return filtered
         return self._apply_pool_topic_window(
             filtered,
             max_per_topic_group=max_per_topic_group,
@@ -9489,9 +9859,11 @@ class Database:
 
     def _filter_available_pool_candidate_rows(
         self,
-        rows: Sequence[Mapping[str, Any]],
+        rows: Iterable[Mapping[str, Any]],
         *,
         viewed_content_keys: set[str],
+        limit: int | None = None,
+        exclude_topics: frozenset[str] = frozenset(),
         now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Apply the Python half of the canonical availability gate.
@@ -9501,15 +9873,19 @@ class Database:
         cannot disagree about rows sitting on a temporal boundary.
         """
 
+        from openbiliclaw.recommendation.exclusion import recommendation_row_matches_exact
+
+        if limit is not None and limit <= 0:
+            return []
         filtered: list[dict[str, Any]] = []
-        effective_now = now or datetime.now(UTC)
+        time_filter = self._pool_time_filter(now)
         for row in rows:
             row_dict = dict(row)
             if not str(row_dict.get("bvid", "")).strip():
                 continue
-            if not Database._temporal_eligibility_for_row(row_dict, now=effective_now):
+            if exclude_topics and recommendation_row_matches_exact(row_dict, exclude_topics):
                 continue
-            if not self._publication_date_row_is_eligible(row_dict, now=effective_now):
+            if not time_filter.allows(row_dict):
                 continue
             if Database._is_viewed_row(row_dict, viewed_content_keys):
                 continue
@@ -9520,6 +9896,8 @@ class Database:
             ):
                 continue
             filtered.append(row_dict)
+            if limit is not None and len(filtered) >= limit:
+                break
         return filtered
 
     @staticmethod
@@ -9562,7 +9940,7 @@ class Database:
     def _apply_pool_topic_window(
         rows: Sequence[Mapping[str, Any]],
         *,
-        max_per_topic_group: int,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
     ) -> list[dict[str, Any]]:
         """Apply topic rank after canonical seen/linkability filtering.
 
@@ -9595,7 +9973,7 @@ class Database:
         return [row for row in materialized if str(row.get("bvid") or "") in selected_bvids]
 
     def count_pool_available_candidates_by_source(
-        self, *, max_per_topic_group: int = 3, xhs_self_nickname: str = ""
+        self, *, max_per_topic_group: int = _POOL_TOPIC_LIMIT, xhs_self_nickname: str = ""
     ) -> dict[str, int]:
         """Return frontend-visible pool availability grouped by source family."""
         rows = self._load_available_pool_candidate_rows(
@@ -9860,13 +10238,8 @@ class Database:
             """,
             (*admission_params, *guard_params),
         )
-        temporal_now = datetime.now(UTC)
-        raw_count = sum(
-            1
-            for row in raw_cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-            and self._publication_date_row_is_eligible(dict(row))
-        )
+        time_filter = self._pool_time_filter()
+        raw_count = sum(1 for row in raw_cursor.fetchall() if time_filter.allows(dict(row)))
         pending_cursor = self.conn.execute(
             f"""
             SELECT
@@ -9912,9 +10285,7 @@ class Database:
         pending_count = 0
         for row in pending_cursor.fetchall():
             item = dict(row)
-            if not self._temporal_eligibility_for_row(item, now=temporal_now):
-                continue
-            if not self._publication_date_row_is_eligible(item):
+            if not time_filter.allows(item):
                 continue
             if self._is_viewed_row(item, viewed_content_keys):
                 continue
@@ -9977,8 +10348,9 @@ class Database:
         xhs_self_nickname: str = "",
         limit: int | None = None,
         _viewed_content_keys: set[str] | None = None,
+        _now: datetime | None = None,
     ) -> list[dict[str, Any]]:
-        """Load admitted, classified rows whose recommendation copy is incomplete."""
+        """Load classified rows that can enter the pool after copy generation."""
 
         admission_sql, admission_params = self._pool_admission_sql()
         guard_sql = _xhs_self_author_guard_sql()
@@ -10026,33 +10398,24 @@ class Database:
             if _viewed_content_keys is None
             else _viewed_content_keys
         )
-        rows: list[dict[str, Any]] = []
-        temporal_now = datetime.now(UTC)
-        for row in cursor.fetchall():
-            item = dict(row)
-            if not str(item.get("bvid", "")).strip():
-                continue
-            if not self._temporal_eligibility_for_row(item, now=temporal_now):
-                continue
-            if self._is_viewed_row(item, viewed_content_keys):
-                continue
-            if not _is_linkable_pool_source(
-                item.get("source"),
-                item.get("source_platform"),
-                item.get("content_url"),
-            ):
-                continue
-            rows.append(item)
-            if max_rows is not None and len(rows) >= max_rows:
-                break
-        return rows
+        with closing(cursor):
+            from openbiliclaw.recommendation.exclusion import normalize_disliked_topics
+
+            terms = normalize_disliked_topics(self._effective_pool_dislikes())
+            return self._filter_available_pool_candidate_rows(
+                cursor,
+                viewed_content_keys=viewed_content_keys,
+                limit=max_rows,
+                exclude_topics=frozenset(terms),
+                now=_now,
+            )
 
     @staticmethod
     def _select_admitted_pending_available_rows(
         pending_copy_rows: Sequence[Mapping[str, Any]],
         *,
         copy_ready_rows: Sequence[Mapping[str, Any]],
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
     ) -> list[dict[str, Any]]:
         """Return pending-copy rows that can increase public availability.
 
@@ -11009,7 +11372,7 @@ class Database:
         raw_ceiling: int,
         source_share_quotas: Mapping[str, int],
         raw_source_share_quotas: Mapping[str, int] | None = None,
-        max_per_topic_group: int = 3,
+        max_per_topic_group: int = _POOL_TOPIC_LIMIT,
         max_per_explore_cluster: int = 3,
         stale_max_age_days: int = 14,
         xhs_self_nickname: str = "",
@@ -12173,21 +12536,22 @@ class Database:
             cached_keys, cached_bvids = cached
             return set(cached_keys), set(cached_bvids)
 
-        rows = conn.execute(
-            """
-            SELECT item_key, source_platform, content_id
-            FROM seen_items
-            ORDER BY item_key
-            """
-        ).fetchall()
-        seen_keys = {str(row["item_key"]) for row in rows if str(row["item_key"] or "")}
-        seen_bvids = {
-            str(row["content_id"])
-            for row in rows
-            if canonical_source_platform(str(row["source_platform"] or ""))
-            == _BILIBILI_SOURCE_FAMILY
-            and str(row["content_id"] or "").startswith("BV")
-        }
+        # The all-time ledger is unbounded. Build both sets in one scan
+        # without sorting or retaining a second copy as sqlite3.Row objects.
+        seen_keys: set[str] = set()
+        seen_bvids: set[str] = set()
+        with closing(conn.cursor()) as cursor:
+            cursor.row_factory = None
+            cursor.execute("SELECT item_key, source_platform, content_id FROM seen_items")
+            for item_key, platform, content_id in cursor:
+                if item_key:
+                    seen_keys.add(str(item_key))
+                raw_id = str(content_id or "")
+                if raw_id.startswith("BV") and (
+                    platform == _BILIBILI_SOURCE_FAMILY
+                    or canonical_source_platform(str(platform or "")) == _BILIBILI_SOURCE_FAMILY
+                ):
+                    seen_bvids.add(raw_id)
         seen_keys.update(seen_bvids)
         with self._seen_state_lock:
             self._seen_state_cache.clear()
@@ -12482,6 +12846,7 @@ class Database:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
                     effective_now = explicit_now or datetime.now(UTC)
+                    time_filter = self._pool_time_filter(effective_now)
                     now_text = effective_now.astimezone(UTC).isoformat().replace("+00:00", "Z")
                     rows = [
                         dict(row)
@@ -12526,11 +12891,19 @@ class Database:
                             (now_text, *guard_params),
                         ).fetchall()
                     ]
-                    selected = self._exclude_viewed_rows(
-                        rows,
-                        self._recent_viewed_content_keys_on(connection),
-                        limit=max_rows,
-                    )[:max_rows]
+                    # Apply both checks before taking slots or advancing
+                    # review leases. A date change can make a hold usable
+                    # again without waiting for an unearned backoff.
+                    viewed = self._recent_viewed_content_keys_on(connection)
+                    selected = []
+                    for row in rows:
+                        if self._is_viewed_row(row, viewed):
+                            continue
+                        if not time_filter.allows_publication(row):
+                            continue
+                        selected.append(row)
+                        if len(selected) >= max_rows:
+                            break
                     leases: list[tuple[str, str]] = []
                     for row in selected:
                         if str(row.get("pool_status") or "fresh") != "temporal_review_hold":
@@ -12594,21 +12967,56 @@ class Database:
         max_rows = max(0, int(limit))
         if max_rows == 0:
             return []
-        viewed_content_keys = self.get_recent_viewed_content_keys()
-        pending_rows = self._load_admitted_pending_copy_rows_on(
+        if eligible_available_first:
+            snapshot = self.load_pool_copy_snapshot(xhs_self_nickname=xhs_self_nickname)
+            return list(snapshot.candidate_rows[:max_rows])
+        return self._load_admitted_pending_copy_rows_on(
             self.conn,
             xhs_self_nickname=xhs_self_nickname,
-            _viewed_content_keys=viewed_content_keys,
+            limit=max_rows,
         )
-        if not eligible_available_first:
-            return pending_rows[:max_rows]
 
-        copy_ready_rows = self._load_available_pool_candidate_rows_on(
-            self.conn,
-            max_per_topic_group=0,
-            xhs_self_nickname=xhs_self_nickname,
-            _viewed_content_keys=viewed_content_keys,
+    def load_pool_copy_snapshot(self, *, xhs_self_nickname: str = "") -> PoolCopySnapshot:
+        """Measure the copy deficit and its replacements with the same live policy."""
+        from openbiliclaw.recommendation.exclusion import (
+            filter_recommendation_rows,
+            normalize_disliked_topics,
+            phrase_dislike_terms,
         )
+
+        topics = normalize_disliked_topics(self._effective_pool_dislikes())
+        phrases = phrase_dislike_terms(topics)
+        with self._inventory_read() as isolated:
+            isolated._delight_dislikes_provider = None
+            isolated.set_delight_disliked_topics(topics)
+            viewed = isolated.get_recent_viewed_content_keys()
+            now = datetime.now(UTC)
+            pending_rows = isolated._load_admitted_pending_copy_rows_on(
+                isolated.conn,
+                xhs_self_nickname=xhs_self_nickname,
+                _viewed_content_keys=viewed,
+                _now=now,
+            )
+            copy_ready_rows = isolated._load_available_pool_candidate_rows_on(
+                isolated.conn,
+                max_per_topic_group=0,
+                xhs_self_nickname=xhs_self_nickname,
+                _viewed_content_keys=viewed,
+                _now=now,
+                _exclude_topics=frozenset(topics),
+                _include_prose=bool(phrases),
+            )
+        if phrases:
+            # Ready and pending are one display window. Both queries already
+            # removed hard exclusions. Only a wholly fuzzy window can fall back.
+            safe_ready = filter_recommendation_rows(
+                copy_ready_rows, phrases, restore_on_total_fuzzy_match=False
+            )
+            safe_pending = filter_recommendation_rows(
+                pending_rows, phrases, restore_on_total_fuzzy_match=False
+            )
+            if safe_ready or safe_pending:
+                copy_ready_rows, pending_rows = safe_ready, safe_pending
         eligible_rows = self._select_admitted_pending_available_rows(
             pending_rows,
             copy_ready_rows=copy_ready_rows,
@@ -12618,7 +13026,74 @@ class Database:
             *eligible_rows,
             *(row for row in pending_rows if str(row.get("bvid") or "") not in eligible_ids),
         ]
-        return ordered[:max_rows]
+        return PoolCopySnapshot(
+            readiness={
+                "available": len(self._apply_pool_topic_window(copy_ready_rows)),
+                "copy_ready": len(copy_ready_rows),
+                "admitted_pending_copy": len(pending_rows),
+                "admitted_pending_available": len(eligible_rows),
+            },
+            candidate_rows=tuple(ordered),
+        )
+
+    def persist_pending_pool_copies(
+        self,
+        copies: Mapping[str, tuple[str, str]],
+        *,
+        matches: Callable[[dict[str, Any]], bool],
+    ) -> set[str]:
+        """Write only unfinished, unchanged cards under one writer lock.
+
+        Keys are storage BVIDs and values are (expression, topic label).
+        The caller checks the prompt evidence synchronously against each row.
+        """
+        valid = {
+            key: pair
+            for key, pair in copies.items()
+            if key and all(value.strip() and not is_model_copy_artifact(value) for value in pair)
+        }
+        if not valid:
+            return set()
+        from openbiliclaw.recommendation.exclusion import (
+            normalize_disliked_topics,
+            recommendation_row_matches_exact,
+        )
+
+        # Resolve the live policy once per response, outside the SQLite write
+        # lock. Phrase exclusions depend on the entire display window.
+        excluded = frozenset(normalize_disliked_topics(self._effective_pool_dislikes()))
+        written: set[str] = set()
+        # A private in-memory database cannot use a second connection.
+        transaction = self.conn if str(self._db_path) == ":memory:" else self.write_tx()
+        with transaction as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            time_filter = self._pool_time_filter()
+            placeholders = ",".join("?" for _ in valid)
+            rows = conn.execute(
+                f"""
+                SELECT * FROM content_cache AS c
+                WHERE c.bvid IN ({placeholders})
+                  AND COALESCE(c.pool_status, 'fresh') = 'fresh'
+                  AND COALESCE(c.feedback_type, '') != 'dislike'
+                  AND (COALESCE(c.pool_expression, '') = ''
+                       OR COALESCE(c.pool_topic_label, '') = '')
+                  AND NOT EXISTS (SELECT 1 FROM seen_items WHERE item_key = c.item_key)
+                  AND NOT EXISTS (SELECT 1 FROM recommendations WHERE bvid = c.bvid)
+                """,
+                tuple(valid),
+            ).fetchall()
+            for row in rows:
+                current = dict(row)
+                if excluded and recommendation_row_matches_exact(current, excluded):
+                    continue
+                if time_filter.allows(current) and matches(current):
+                    written.add(str(current["bvid"]))
+            conn.executemany(
+                "UPDATE content_cache SET pool_expression = ?, pool_topic_label = ? WHERE bvid = ?",
+                [(*pair, key) for key, pair in valid.items() if key in written],
+            )
+        return written
 
     def update_pool_copy(
         self,
@@ -12628,11 +13103,9 @@ class Database:
         topic_label: str,
     ) -> None:
         """Persist precomputed popup copy for one pooled candidate."""
-        if _looks_like_serialized_llm_payload(expression):
-            # Sink defense only — the upstream validators are what actually
-            # keep repr'd payloads out. This exists so a future parsing
-            # regression cannot silently reach users as card copy again.
-            logger.error("Refusing to persist serialized LLM payload as pool copy for %s", bvid)
+        if is_model_copy_artifact(expression) or is_model_copy_artifact(topic_label):
+            # Preserve both fields if an alternate writer bypasses generation checks.
+            logger.error("Refusing to persist a model artifact as pool copy for %s", bvid)
             return
         self._execute_write(
             """
@@ -12772,12 +13245,15 @@ class Database:
         *,
         now: datetime | None = None,
     ) -> PoolServePersistResult:
-        """Commit only candidates still fresh and temporally eligible.
+        """Commit only eligible cards still fresh, unseen and not rejected.
 
         This is the final recommendation eligibility boundary.  It re-reads
-        temporal metadata under the same ``BEGIN IMMEDIATE`` that inserts
-        history and marks rows shown, closing the snapshot-to-commit race in
-        which an item could expire or be consumed by another process.
+        temporal metadata, direct feedback, and the seen ledger under the
+        same ``BEGIN IMMEDIATE`` that inserts history and marks rows shown.
+        A card can expire or be consumed while the response is prepared.
+
+        Link later rows to the first committed ID. Only the actionable
+        feed needs this order. History and feedback keep insertion order.
         """
 
         if not items:
@@ -12800,11 +13276,16 @@ class Database:
                     # carry a candidate across its TTL on a stale timestamp.
                     # Tests may inject ``now`` for deterministic boundaries.
                     effective_now = explicit_now or datetime.now(UTC)
+                    time_filter = self._pool_time_filter(effective_now)
                     ids: list[int] = []
                     committed_bvids: list[str] = []
                     temporally_stale_bvids: list[str] = []
                     skipped_bvids: list[str] = []
                     processed_bvids: set[str] = set()
+                    # One SQLite timestamp keeps the batch together across
+                    # a second boundary. The first accepted ID separates
+                    # different batches committed during the same second.
+                    batch_time = cursor.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
                     for item in items:
                         bvid = str(item.get("bvid", "")).strip()
                         if not bvid or bvid in processed_bvids:
@@ -12814,16 +13295,22 @@ class Database:
                         processed_bvids.add(bvid)
                         row = cursor.execute(
                             """
-                            SELECT bvid, pool_status, published_at,
-                                   temporal_class, temporal_confidence,
+                            SELECT bvid, pool_status, source, source_platform, source_id,
+                                   published_at, temporal_class, temporal_confidence,
                                    temporal_policy_version, temporal_validity_mode,
                                    temporal_valid_until, temporal_scope,
                                    temporal_state, temporal_evidence,
                                    temporal_next_review_at,
                                    temporal_evaluated_at,
-                                   temporal_evidence_complete
-                            FROM content_cache
-                            WHERE bvid = ?
+                                   temporal_evidence_complete, feedback_type,
+                                   EXISTS (
+                                       SELECT 1 FROM seen_items WHERE item_key = c.item_key
+                                   ) AS already_seen,
+                                   EXISTS (
+                                       SELECT 1 FROM recommendations WHERE bvid = c.bvid
+                                   ) AS already_recommended
+                            FROM content_cache AS c
+                            WHERE c.bvid = ?
                             LIMIT 1
                             """,
                             (bvid,),
@@ -12831,10 +13318,8 @@ class Database:
                         if row is None or str(row["pool_status"] or "fresh") != "fresh":
                             skipped_bvids.append(bvid)
                             continue
-                        temporal = self._temporal_decision_for_row(
-                            dict(row),
-                            now=effective_now,
-                        )
+                        stored = dict(row)
+                        temporal = self._temporal_decision_for_row(stored, now=effective_now)
                         disposition = _temporal_decision_disposition(temporal)
                         if disposition != "eligible":
                             target_status = (
@@ -12854,17 +13339,23 @@ class Database:
                             else:
                                 skipped_bvids.append(bvid)
                             continue
-                        already_recommended = cursor.execute(
-                            "SELECT 1 FROM recommendations WHERE bvid = ? LIMIT 1",
-                            (bvid,),
-                        ).fetchone()
-                        if already_recommended is not None:
+                        # A changed date preference can hide a card between
+                        # read and write. Keep it fresh for a later window.
+                        if not time_filter.allows_publication(stored):
+                            skipped_bvids.append(bvid)
+                            continue
+                        if (
+                            stored["already_seen"]
+                            or stored["already_recommended"]
+                            or stored["feedback_type"] == "dislike"
+                        ):
                             skipped_bvids.append(bvid)
                             continue
                         cursor.execute(
                             """
                             INSERT INTO recommendations
-                                (bvid, item_key, expression, topic, confidence, presented)
+                                (bvid, item_key, expression, topic, confidence, presented,
+                                 created_at, serve_batch_start_id)
                             VALUES (
                                 ?,
                                 COALESCE(
@@ -12872,7 +13363,7 @@ class Database:
                                     (SELECT item_key FROM content_cache WHERE bvid = ?),
                                     ?
                                 ),
-                                ?, ?, ?, ?
+                                ?, ?, ?, ?, ?, ?
                             )
                             """,
                             (
@@ -12884,6 +13375,8 @@ class Database:
                                 str(item.get("topic", "")),
                                 float(item.get("confidence", 0.0) or 0.0),
                                 int(item.get("presented", 0) or 0),
+                                batch_time,
+                                ids[0] if ids else None,
                             ),
                         )
                         ids.append(cursor.lastrowid or 0)
@@ -13004,19 +13497,17 @@ class Database:
         per-key fatigue never fires across them.
         """
         cursor = self.conn.execute(
-            """
-            SELECT r.bvid, c.topic_key, c.topic_group, c.source, r.created_at
+            f"""
+            SELECT r.bvid, c.topic_key, c.topic_group, c.source, r.created_at,
+                   {_SEARCH_ITEM_KEY_SQL}
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             ORDER BY r.created_at DESC, r.id DESC
             LIMIT ?
             """,
             (limit,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_recent_recommendation_signals_since(
         self,
@@ -13027,28 +13518,28 @@ class Database:
         self._ensure_fresh_read()
         since_text = since.isoformat(sep=" ")
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT r.bvid,
                    c.topic_key,
                    c.topic_group,
                    c.source,
                    r.created_at,
-                   r.presented_at
+                   r.presented_at,
+                   {_SEARCH_ITEM_KEY_SQL}
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE COALESCE(r.presented_at, r.created_at) >= ?
             ORDER BY COALESCE(r.presented_at, r.created_at) DESC, r.id DESC
             """,
             (since_text,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_feedback_signals(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Return recent feedback with UP/topic/franchise info for score
-        adjustment.
+        """Return the most recent explicit preference per item, up to ``limit``.
+
+        Comments, dismissals and automatic suppression stay in history,
+        but must not displace a like, save or dislike in the curator window.
 
         ``franchise_key`` is the LLM-tagged IP / series column (added in
         v0.3.18). Disliking one 原神 video used to only block its exact
@@ -13057,21 +13548,95 @@ class Database:
         matches — without relying on title-string heuristics.
         """
         cursor = self.conn.execute(
-            """
-            SELECT r.feedback_type, c.up_mid, c.up_name, c.topic_key,
-                   c.topic_group, c.source, c.title, c.franchise_key
-            FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
-            WHERE r.feedback_type IS NOT NULL
-            ORDER BY r.feedback_at DESC
+            f"""
+            {_RANKED_PREFERENCE_SIGNALS_SQL}
+            SELECT r.feedback_type, c.up_mid, c.up_name, c.source_platform, c.author_name,
+                   c.topic_key, c.topic_group, c.source, c.title, c.franchise_key,
+                   {_SEARCH_ITEM_KEY_SQL}
+            FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
+            WHERE r.vote_rank = 1
+            ORDER BY r.feedback_at DESC, r.id DESC, r.item_key
             LIMIT ?
             """,
             (limit,),
         )
-        return [dict(row) for row in cursor.fetchall()]
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
+
+    def get_recommendation_feed_version(self, pending_ids: Sequence[int] = ()) -> int | None:
+        """Return the newest serve ID if the entire history window is still pending.
+
+        Feedback intake and projection can commit separately. Check the
+        projected cards themselves, including rows hidden by a display cap.
+        """
+        self._ensure_fresh_read()
+        ids = tuple(dict.fromkeys(pending_ids))
+        check = ""
+        if ids:
+            placeholders = ",".join("?" for _ in ids)
+            check = f"""
+                WHERE (SELECT COUNT(*) FROM recommendations AS r
+                       LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
+                       WHERE r.id IN ({placeholders}) AND {_PENDING_RECOMMENDATION_SQL}) = ?
+            """
+        row = self.conn.execute(
+            f"""
+            SELECT COALESCE((SELECT MAX(id) FROM recommendations), 0)
+            {check}
+            """,
+            (*ids, len(ids)) if ids else (),
+        ).fetchone()
+        return None if row is None else int(row[0])
+
+    def get_batch_dislike_signals(self, recommendation_ids: Sequence[int]) -> list[dict[str, Any]]:
+        """Match visible cards to current dislikes from the same serving transaction.
+
+        A legacy single insert has no siblings. Timestamps cannot identify
+        a batch because multiple serves can complete in the same second.
+        """
+        ids = tuple(dict.fromkeys(recommendation_ids))
+        if len(ids) < 2:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        # Probe only the visible batch anchors, then resolve conflicting
+        # votes by canonical key and legacy identifiers. NOT INDEXED keeps
+        # the inner lookup on the small set of integer primary keys instead
+        # of scanning the full feedback index for each visible sibling.
+        disliked_key = _RECOMMENDATION_ITEM_KEY_SQL.replace("r.", "d.")
+        cursor = self.conn.execute(
+            f"""
+            SELECT t.id AS recommendation_id, COALESCE(t.serve_batch_start_id, t.id) AS batch_id,
+                   item.topic_key, item.franchise_key, item.source_platform, item.up_mid,
+                   {_SEARCH_ITEM_KEY_SQL.replace("c.", "item.")}
+            FROM recommendations AS t
+            CROSS JOIN recommendations AS d
+              ON COALESCE(d.serve_batch_start_id, d.id) = COALESCE(t.serve_batch_start_id, t.id)
+            JOIN content_cache AS item ON item.item_key = {disliked_key}
+            WHERE t.id IN ({placeholders}) AND COALESCE(t.feedback_type, '') = ''
+              AND d.feedback_type = 'dislike'
+              AND NOT (
+                  COALESCE(item.feedback_type, '') IN ('like', 'save')
+                  AND COALESCE(item.feedback_at, '') != ''
+                  AND item.feedback_at >= COALESCE(d.feedback_at, '')
+              )
+              AND d.id = (
+                  SELECT r.id FROM recommendations AS r NOT INDEXED
+                  JOIN content_cache AS c ON c.item_key = item.item_key
+                  WHERE r.id IN (
+                      SELECT id FROM recommendations WHERE item_key = item.item_key
+                      UNION ALL SELECT id FROM recommendations WHERE bvid = item.bvid
+                      UNION ALL SELECT id FROM recommendations
+                          WHERE bvid = item.content_id AND item.content_id != ''
+                  )
+                    AND r.feedback_type IN ('like', 'save', 'dislike')
+                    AND {_RECOMMENDATION_ITEM_KEY_SQL} = c.item_key
+                  ORDER BY {_LATEST_VOTE_ORDER}
+                  LIMIT 1
+              )
+            ORDER BY t.id, d.id
+            """,
+            ids,
+        )
+        return self._with_search_topics_on(self.conn, [dict(row) for row in cursor])
 
     def get_recommendations(
         self,
@@ -13084,36 +13649,100 @@ class Database:
         xhs rows whose cached ``content_url`` is missing ``xsec_token``
         are filtered out — clicking them hits xhs's 300031 login wall.
 
-        When *exclude_processed* is True, rows that have already been
-        acted upon (liked / disliked / dismissed / commented) are
-        omitted so the API only returns actionable items.
+        With *exclude_processed*, omit processed cards and any items
+        disliked through another card or already in the seen ledger.
+        Show newest batches first while preserving the order
+        within each ranked serve. Unmarked history stays newest-first.
+        Only actionable rows include ``source_strategy`` and ``author_name``
+        for admission and dislike checks before display.
 
         ``franchise_key`` (v0.3.18) is exposed so /api/recommendations
         can apply a final per-IP cap before returning to the client —
         otherwise five 原神 / 提瓦特 items can land in one popup view.
         """
+        if exclude_processed:
+            with closing(self.iter_pending_recommendation_windows(window_size=limit)) as windows:
+                return next(windows, [])
+        with closing(self._recommendation_history_cursor(limit, exclude_processed=False)) as cursor:
+            return [dict(row) for row in cursor]
+
+    def iter_pending_recommendation_windows(
+        self, *, window_size: int = 40, source_platform: str = ""
+    ) -> Generator[list[dict[str, Any]], None, None]:
+        """Stream pending rows in rank order within an optional platform or custom source.
+
+        A source ID takes precedence over its platform. Close before awaiting other work.
+        """
+        size = int(window_size)
+        if size <= 0:
+            return
+        with closing(
+            self._recommendation_history_cursor(
+                size, exclude_processed=True, source_platform=source_platform
+            )
+        ) as cursor:
+            time_filter = self._pool_time_filter()
+            eligible = []
+            for stored in cursor:
+                row = dict(stored)
+                if not time_filter.allows(row):
+                    continue
+                eligible.append(row)
+                if len(eligible) == size:
+                    yield self._with_search_topics_on(self.conn, eligible)
+                    eligible = []
+            if eligible:
+                yield self._with_search_topics_on(self.conn, eligible)
+
+    def _recommendation_history_cursor(
+        self, limit: int, *, exclude_processed: bool, source_platform: str = ""
+    ) -> sqlite3.Cursor:
+        """Stream actionable rows for filtering, or limit the ordinary history query in SQL."""
         self._ensure_fresh_read()
         admission_sql, admission_params = self._pool_admission_sql(
             score_expr="COALESCE(r.confidence, 0.0)",
             source_expr="c.source",
         )
-        processed_clause = (
-            "AND (r.feedback_type IS NULL OR r.feedback_type = '')" if exclude_processed else ""
+        # Coalesce legacy NULL and blank actions in one predicate. Splitting
+        # them with OR can make SQLite sort both feedback-index scans before
+        # returning a single row, even though a newest-first index exists.
+        processed_clause = f"AND {_PENDING_RECOMMENDATION_SQL}" if exclude_processed else ""
+        scope = normalize_source_platform(source_platform)
+        source_clause = ""
+        if scope:
+            # Match the bridge's source ID precedence and legacy platform aliases.
+            # Avoid materializing descriptions and bodies for unrelated sources.
+            source_clause = (
+                "AND COALESCE(NULLIF(c.source_id, ''), "
+                "normalize_source_platform(c.source_platform)) = ?"
+            )
+            admission_params = (*admission_params, scope)
+        pending_columns = (
+            f"COALESCE(c.source, '') AS source_strategy, {_SEARCH_ITEM_KEY_SQL}, "
+            "COALESCE(c.author_name, '') AS author_name,"
+            if exclude_processed
+            else ""
         )
-        # Actionable rows can age out after their recommendation history row
-        # was created. Fetch the complete actionable set so temporal filtering
-        # happens before the caller's limit; immutable history reads keep the
-        # existing bounded SQL path and retain expired entries for audit.
+        # The batch anchor remains valid when its first row is filtered out.
+        # Do not infer batches from timestamps: unrelated writes can tie.
+        order_by = (
+            "r.created_at DESC, COALESCE(r.serve_batch_start_id, r.id) DESC, r.id ASC"
+            if exclude_processed
+            else "r.created_at DESC, r.id DESC"
+        )
+        # A fixed SQL LIMIT could leave holes after a publication window
+        # change or when a new row expires ahead of an eligible one.
         limit_clause = "" if exclude_processed else "LIMIT ?"
         query_params: tuple[Any, ...] = (
             (*admission_params,) if exclude_processed else (*admission_params, limit)
         )
-        cursor = self.conn.execute(
+        return self.conn.execute(
             f"""
             SELECT
                 r.id,
                 r.bvid,
                 COALESCE(NULLIF(r.item_key, ''), c.item_key, '') AS item_key,
+                {pending_columns}
                 r.expression,
                 r.topic,
                 r.confidence,
@@ -13167,34 +13796,19 @@ class Database:
                 COALESCE(c.source_rank, 0) AS source_rank,
                 COALESCE(c.up_mid, 0) AS up_mid
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.item_key = COALESCE(
-                NULLIF(r.item_key, ''),
-                (SELECT item_key FROM content_cache WHERE bvid = r.bvid),
-                (
-                    SELECT CASE WHEN COUNT(*) = 1 THEN MIN(item_key) END
-                    FROM content_cache
-                    WHERE content_id = r.bvid
-                )
-            )
+            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE (
                 COALESCE(c.source_platform, '') != 'xiaohongshu'
                 OR COALESCE(c.content_url, '') LIKE '%xsec_token=%'
             )
             AND {admission_sql}
             {processed_clause}
-            ORDER BY r.created_at DESC, r.id DESC
+            {source_clause}
+            ORDER BY {order_by}
             {limit_clause}
             """,
             query_params,
         )
-        rows = [dict(row) for row in cursor.fetchall()]
-        if not exclude_processed:
-            return rows
-        temporal_now = datetime.now(UTC)
-        eligible = [
-            row for row in rows if self._temporal_eligibility_for_row(row, now=temporal_now)
-        ]
-        return eligible[: max(0, int(limit))]
 
     def count_recommendations(self) -> int:
         """Return the total number of stored recommendations."""
@@ -13225,41 +13839,19 @@ class Database:
         return row is not None
 
     def count_unread_recommendations(self) -> int:
-        """Return temporally eligible recommendations not yet presented."""
+        """Count unseen pending recommendations inside both time windows before presentation."""
         self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
-            SELECT COALESCE(c.published_at, '') AS published_at,
-                   COALESCE(c.temporal_class, 'unknown') AS temporal_class,
-                   COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
-                   COALESCE(c.temporal_policy_version, 'v1') AS temporal_policy_version,
-                   COALESCE(c.temporal_validity_mode, 'none') AS temporal_validity_mode,
-                   COALESCE(c.temporal_valid_until, '') AS temporal_valid_until,
-                   COALESCE(c.temporal_scope, 'none') AS temporal_scope,
-                   COALESCE(c.temporal_state, 'unknown') AS temporal_state,
-                   COALESCE(c.temporal_evidence, '') AS temporal_evidence,
-                   COALESCE(c.temporal_next_review_at, '') AS temporal_next_review_at,
-                   COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
-                   COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete
+            f"""
+            SELECT {_UNREAD_CARD_TIME_SQL}
             FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.item_key = COALESCE(
-                NULLIF(r.item_key, ''),
-                (SELECT item_key FROM content_cache WHERE bvid = r.bvid),
-                (
-                    SELECT CASE WHEN COUNT(*) = 1 THEN MIN(item_key) END
-                    FROM content_cache
-                    WHERE content_id = r.bvid
-                )
-            )
+            LEFT JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
+              AND {_PENDING_RECOMMENDATION_SQL}
             """
         )
-        temporal_now = datetime.now(UTC)
-        return sum(
-            1
-            for row in cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-        )
+        time_filter = self._pool_time_filter()
+        return sum(1 for row in cursor if time_filter.allows(dict(row)))
 
     def get_notification_candidate(
         self,
@@ -13267,11 +13859,27 @@ class Database:
         min_confidence: float = 0.82,
     ) -> dict[str, Any] | None:
         """Return one recommendation worth notifying the user about."""
+        return self.get_eligible_notification_candidate(
+            disliked_topics=self._effective_pool_dislikes(),
+            min_confidence=min_confidence,
+        )
+
+    def get_eligible_notification_candidate(
+        self,
+        *,
+        disliked_topics: Sequence[str],
+        min_confidence: float = 0.82,
+    ) -> dict[str, Any] | None:
+        """Select the first date-eligible, non-disliked alert without consuming skipped rows."""
+        from openbiliclaw.recommendation.exclusion import DislikeMatcher
+
+        matcher = DislikeMatcher(disliked_topics)
+        self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
+            f"""
             SELECT
                 r.id,
-                r.bvid,
+                c.bvid,
                 r.expression,
                 r.confidence,
                 r.topic,
@@ -13279,45 +13887,33 @@ class Database:
                 COALESCE(c.description, '') AS description,
                 COALESCE(c.body_text, '') AS body_text,
                 COALESCE(c.up_name, '') AS up_name,
+                COALESCE(c.author_name, '') AS author_name,
                 COALESCE(c.tags, '[]') AS tags,
                 COALESCE(c.topic_key, '') AS topic_key,
                 COALESCE(c.topic_group, '') AS topic_group,
                 COALESCE(c.pool_topic_label, '') AS pool_topic_label,
-                COALESCE(c.published_at, '') AS published_at,
-                COALESCE(c.temporal_class, 'unknown') AS temporal_class,
-                COALESCE(c.temporal_confidence, 0.0) AS temporal_confidence,
-                COALESCE(c.temporal_policy_version, 'v1') AS temporal_policy_version,
-                COALESCE(c.temporal_validity_mode, 'none') AS temporal_validity_mode,
-                COALESCE(c.temporal_valid_until, '') AS temporal_valid_until,
-                COALESCE(c.temporal_scope, 'none') AS temporal_scope,
-                COALESCE(c.temporal_state, 'unknown') AS temporal_state,
-                COALESCE(c.temporal_evidence, '') AS temporal_evidence,
-                COALESCE(c.temporal_next_review_at, '') AS temporal_next_review_at,
-                COALESCE(c.temporal_evaluated_at, '') AS temporal_evaluated_at,
-                COALESCE(c.temporal_evidence_complete, 0) AS temporal_evidence_complete,
+                {_UNREAD_CARD_TIME_SQL},
                 c.notification_sent,
                 c.notified_at
             FROM recommendations AS r
-            JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            JOIN content_cache AS c ON c.item_key = {_RECOMMENDATION_ITEM_KEY_SQL}
             WHERE r.presented = 0
+              AND {_PENDING_RECOMMENDATION_SQL}
               AND c.notification_sent = 0
               AND r.confidence >= ?
             ORDER BY r.confidence DESC, r.created_at DESC, r.id DESC
             """,
             (min_confidence,),
         )
-        temporal_now = datetime.now(UTC)
-        return next(
-            (
-                dict(row)
-                for row in cursor.fetchall()
-                if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-            ),
-            None,
-        )
+        time_filter = self._pool_time_filter()
+        with closing(cursor):
+            for row in cursor:
+                item = dict(row)
+                if time_filter.allows(item) and not matcher.match(item):
+                    for field in ("source", "source_platform", "source_id", "author_name"):
+                        del item[field]
+                    return item
+        return None
 
     def mark_notification_sent(self, bvid: str) -> None:
         """Mark one cached item as already notified."""
@@ -13352,22 +13948,8 @@ class Database:
         """Return a single recommendation row by primary key."""
         self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
-            SELECT
-                r.*,
-                r.topic AS topic_label,
-                c.title AS title,
-                c.up_name AS up_name,
-                COALESCE(c.content_id, r.bvid) AS content_id,
-                COALESCE(c.content_url, '') AS content_url,
-                COALESCE(c.source_platform, '') AS source_platform,
-                COALESCE(c.source_id, '') AS source_id,
-                COALESCE(c.source_name, '') AS source_name
-            FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
+            f"""
+            {_RECOMMENDATION_DETAIL_SQL}
             WHERE r.id = ?
             """,
             (recommendation_id,),
@@ -13387,34 +13969,32 @@ class Database:
 
         Used as a feedback fallback when a client holds a stale history row id
         after backend restarts/migrations but still knows the content bvid or
-        item key.
+        item key. An explicit key takes priority over a raw native ID.
+        With only a native ID, do not guess between multiple platforms.
         """
-        if not bvid.strip() and not item_key.strip():
+        if item_key.strip():
+            predicate = "r.item_key = ? OR (r.item_key = '' AND c.item_key = ?)"
+            params: tuple[str, ...] = (item_key.strip(), item_key.strip())
+        elif bvid.strip():
+            predicate = f"""
+                r.bvid = ? AND (r.item_key != '' OR c.item_key IS NOT NULL)
+                AND (
+                    SELECT COUNT(DISTINCT {_RECOMMENDATION_ITEM_KEY_SQL})
+                    FROM recommendations AS r WHERE r.bvid = ?
+                ) = 1
+            """
+            params = (bvid.strip(), bvid.strip())
+        else:
             return None
         self._ensure_fresh_read()
         cursor = self.conn.execute(
-            """
-            SELECT
-                r.*,
-                r.topic AS topic_label,
-                c.title AS title,
-                c.up_name AS up_name,
-                COALESCE(c.content_id, r.bvid) AS content_id,
-                COALESCE(c.content_url, '') AS content_url,
-                COALESCE(c.source_platform, '') AS source_platform,
-                COALESCE(c.source_id, '') AS source_id,
-                COALESCE(c.source_name, '') AS source_name
-            FROM recommendations AS r
-            LEFT JOIN content_cache AS c ON c.bvid = COALESCE(
-                (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-            )
-            WHERE (? != '' AND r.bvid = ?)
-               OR (? != '' AND r.item_key = ?)
+            f"""
+            {_RECOMMENDATION_DETAIL_SQL}
+            WHERE {predicate}
             ORDER BY r.created_at DESC, r.id DESC
             LIMIT 1
             """,
-            (bvid.strip(), bvid.strip(), item_key.strip(), item_key.strip()),
+            params,
         )
         row = cursor.fetchone()
         if row is None:
@@ -13445,19 +14025,170 @@ class Database:
             (feedback_type, feedback_type, feedback_note, recommendation_id),
         )
         self._execute_write(
-            """
+            f"""
             UPDATE content_cache
             SET pool_status = 'feedbacked',
                 feedback_type = ?,
                 feedback_at = CURRENT_TIMESTAMP
-            WHERE bvid = (
-                SELECT bvid
-                FROM recommendations
-                WHERE id = ?
+            WHERE item_key = (
+                SELECT {_RECOMMENDATION_ITEM_KEY_SQL}
+                FROM recommendations AS r
+                WHERE r.id = ?
             )
             """,
             (feedback_type, recommendation_id),
         )
+
+    @classmethod
+    def _delight_feedback_target_on(
+        cls, conn: sqlite3.Connection, metadata: dict[str, Any]
+    ) -> sqlite3.Row | None:
+        """Resolve a surprise event to one cached item, never by a bare cross-site ID."""
+        if (
+            metadata.get("event_namespace") != "recommendation"
+            or metadata.get("source") != "delight_response"
+            or metadata.get("feedback_type") not in ("like", "dislike")
+        ):
+            return None
+        bvid = str(metadata.get("bvid") or "").strip()
+        content_id = str(metadata.get("content_id") or "").strip()
+        platform = normalize_source_platform(metadata.get("source_platform"))
+        if platform == "web" and metadata.get("delight_target_platform") != "web":
+            # The web endpoint and unscoped legacy clients use "web" for the producer.
+            platform = ""
+        return cls._delight_target_on(conn, bvid=bvid, content_id=content_id, platform=platform)
+
+    @staticmethod
+    def _delight_target_on(
+        conn: sqlite3.Connection, *, bvid: str, content_id: str, platform: str
+    ) -> sqlite3.Row | None:
+        """Match one storage key or a complete native ID within its requested family."""
+        if platform and not _normalize_content_history_source_platform(platform):
+            return None
+        fields = """
+            SELECT item_key, bvid, source_platform, feedback_type, feedback_at,
+                   delight_notified, delight_seen
+            FROM content_cache
+        """
+        if bvid:
+            row: sqlite3.Row | None = conn.execute(fields + " WHERE bvid = ?", (bvid,)).fetchone()
+            if row is not None:
+                if platform and platform != normalize_source_platform(row["source_platform"]):
+                    return None
+                return row
+        identifier = bvid or content_id
+        if not identifier:
+            return None
+        item_key = _normalize_content_history_item_key(identifier)
+        if platform and item_key.partition(":")[0] != platform:
+            # e.g. GitHub's native "repository:123" is one opaque ID.
+            item_key = _normalize_content_history_item_key(f"{platform}:{identifier}")
+        elif not platform and ":" not in identifier:
+            item_key = _normalize_content_history_item_key(f"bilibili:{identifier}")
+        if not item_key:
+            return None
+        row = conn.execute(
+            fields + " WHERE item_key != '' AND item_key = ?", (item_key,)
+        ).fetchone()
+        return row
+
+    @classmethod
+    def _newer_feedback_on(
+        cls,
+        conn: sqlite3.Connection,
+        *,
+        event_id: int,
+        item_key: str | None,
+        recommendation_id: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Check the individual card and the shared content within the same writer lock."""
+        # idx_events_type_id bounds both checks to actions after this event.
+        newer = conn.execute(
+            f"""
+            WITH later AS (
+                SELECT CASE WHEN json_valid(metadata) THEN metadata END AS meta
+                FROM events WHERE event_type = 'feedback' AND id > ?
+            )
+            SELECT count(*) AS for_content, max(r.id = ?) AS for_card
+            FROM later CROSS JOIN recommendations r
+            WHERE r.id = json_extract(meta, '$.recommendation_id')
+              AND (r.id = ? OR {_RECOMMENDATION_ITEM_KEY_SQL} = ?)
+              AND json_extract(meta, '$.feedback_type')
+                  IN ('like', 'dislike', 'comment', 'dismiss', 'skip', 'explicit_request')
+              AND (
+                  json_extract(meta, '$.event_namespace') = 'recommendation'
+                  OR (json_extract(meta, '$.event_namespace') IS NULL AND (
+                      json_extract(meta, '$.bvid') = r.bvid
+                      OR json_extract(meta, '$.batch_ref') IS NOT NULL
+                  ))
+              )
+            """,
+            (event_id, recommendation_id, recommendation_id, item_key),
+        ).fetchone()
+        if newer["for_content"] or not item_key:
+            return bool(newer["for_card"]), bool(newer["for_content"])
+        rows = conn.execute(
+            """
+            SELECT metadata FROM events
+            WHERE event_type = 'feedback' AND id > ?
+              AND json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.source')
+                  = 'delight_response'
+            ORDER BY id DESC
+            """,
+            (event_id,),
+        )
+        for row in rows:
+            target = cls._delight_feedback_target_on(conn, cls._decode_event_metadata(dict(row)))
+            if target is not None and target["item_key"] == item_key:
+                return False, True
+        return False, False
+
+    def project_delight_feedback(self, event_id: int, *, duplicate: bool = False) -> str | None:
+        """Return the BVID when the committed vote still needs its follow-up actions."""
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT metadata, created_at FROM events WHERE id = ? AND event_type = 'feedback'",
+                (event_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("Missing delight feedback event")
+            metadata = self._decode_event_metadata(dict(row))
+            target = self._delight_feedback_target_on(conn, metadata)
+            if target is None or not target["item_key"]:
+                return None
+            if (
+                duplicate
+                and target["feedback_at"] == row["created_at"]
+                and target["feedback_type"] == metadata["feedback_type"]
+                and (metadata["feedback_type"] == "like" or target["delight_notified"])
+            ):
+                # A completed retry must not restart the proactive cooldown
+                # or wake another refill. An interrupted write can still repair.
+                return None
+            _, newer = self._newer_feedback_on(conn, event_id=event_id, item_key=target["item_key"])
+            if newer:
+                return None
+            if metadata["feedback_type"] == "like":
+                # Keep the existing surprise-like floor and leave unopened
+                # items available. A retry must retain the original event time.
+                conn.execute(
+                    """
+                    UPDATE content_cache SET feedback_type = 'like', feedback_at = ?,
+                        relevance_score = MAX(COALESCE(relevance_score, 0.5), 0.65)
+                    WHERE bvid = ?
+                    """,
+                    (row["created_at"], target["bvid"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE content_cache SET pool_status = 'purged_by_dislike',
+                        feedback_type = 'dislike', feedback_at = ?
+                    WHERE bvid = ?
+                    """,
+                    (row["created_at"], target["bvid"]),
+                )
+            return str(target["bvid"] or "")
 
     def _project_feedback_event(
         self, recommendation_id: int, event_id: int, kind: str, note: str
@@ -13465,8 +14196,8 @@ class Database:
         """Repair a committed event without letting a delayed retry win over newer feedback."""
         with self.write_tx() as conn:
             event = conn.execute(
-                """
-                SELECT e.created_at, r.bvid
+                f"""
+                SELECT e.created_at, {_RECOMMENDATION_ITEM_KEY_SQL} AS item_key
                 FROM events e JOIN recommendations r ON r.id = ?
                 WHERE e.id = ? AND e.event_type = 'feedback' AND json_valid(e.metadata)
                   AND json_extract(e.metadata, '$.recommendation_id') = r.id
@@ -13478,31 +14209,13 @@ class Database:
             if event is None:
                 raise ValueError("Mismatched recommendation feedback event")
 
-            # Resolve both scopes under the same writer lock. The cache is
-            # shared across cards, whereas each recommendation owns its note.
-            # idx_events_type_id bounds the scan to feedback after this event.
-            newer = conn.execute(
-                """
-                WITH later AS (
-                    SELECT CASE WHEN json_valid(metadata) THEN metadata END AS meta
-                    FROM events WHERE event_type = 'feedback' AND id > ?
-                )
-                SELECT count(*) AS for_content, max(r.id = ?) AS for_card
-                FROM later CROSS JOIN recommendations r
-                WHERE r.id = json_extract(meta, '$.recommendation_id') AND r.bvid = ?
-                  AND json_extract(meta, '$.feedback_type')
-                      IN ('like', 'dislike', 'comment', 'dismiss', 'skip', 'explicit_request')
-                  AND (
-                      json_extract(meta, '$.event_namespace') = 'recommendation'
-                      OR (json_extract(meta, '$.event_namespace') IS NULL AND (
-                          json_extract(meta, '$.bvid') = r.bvid
-                          OR json_extract(meta, '$.batch_ref') IS NOT NULL
-                      ))
-                  )
-                """,
-                (event_id, recommendation_id, event["bvid"]),
-            ).fetchone()
-            if newer["for_card"]:
+            for_card, for_content = self._newer_feedback_on(
+                conn,
+                event_id=event_id,
+                item_key=event["item_key"],
+                recommendation_id=recommendation_id,
+            )
+            if for_card:
                 return
             conn.execute(
                 """
@@ -13512,14 +14225,14 @@ class Database:
                 """,
                 (kind, kind, note, event["created_at"], recommendation_id),
             )
-            if not newer["for_content"]:
+            if not for_content:
                 conn.execute(
                     """
                     UPDATE content_cache
                     SET pool_status = 'feedbacked', feedback_type = ?, feedback_at = ?
-                    WHERE bvid = ?
+                    WHERE item_key = ?
                     """,
-                    (kind, event["created_at"], event["bvid"]),
+                    (kind, event["created_at"], event["item_key"]),
                 )
 
     def mark_recommendations_presented(self, recommendation_ids: list[int]) -> None:
@@ -14640,6 +15353,12 @@ class Database:
             if column_name in existing_columns:
                 continue
             self.conn.execute(f"ALTER TABLE events ADD COLUMN {column_name} {column_type}")
+        # Negative examples are rare. Avoid scanning all view events every
+        # time a new event invalidates discovery's exemplar cache.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_negative_recent "
+            "ON events(created_at DESC, id DESC) WHERE inferred_satisfaction = 'negative'"
+        )
 
     def _ensure_event_ingest_key_column(self) -> None:
         """Add the producer idempotency key and repeatable partial unique index."""
@@ -14656,7 +15375,7 @@ class Database:
         )
 
     def _ensure_recommendation_feedback_columns(self) -> None:
-        """Backfill recommendation feedback columns for existing databases."""
+        """Ensure feedback and actionable-feed columns on existing databases."""
         existing_columns = {
             str(row["name"])
             for row in self.conn.execute("PRAGMA table_info(recommendations)").fetchall()
@@ -14665,6 +15384,7 @@ class Database:
             "feedback_type": "TEXT",
             "feedback_note": "TEXT",
             "feedback_at": "TIMESTAMP",
+            "serve_batch_start_id": "INTEGER",
         }
         for column_name, column_type in required_columns.items():
             if column_name in existing_columns:
@@ -14799,6 +15519,20 @@ class Database:
                 continue
             self.conn.execute(f"ALTER TABLE content_cache ADD COLUMN {column_name} {column_type}")
 
+    def _ensure_pool_read_indexes(self) -> None:
+        """Index small active populations after upgrading legacy content columns."""
+        # Fresh queries treat legacy NULL as fresh. A constant expression key
+        # keeps both in rowid order while leaving the archived majority out.
+        self.conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_content_cache_pool_fresh
+               ON content_cache(COALESCE(pool_status, 'fresh'))
+               WHERE COALESCE(pool_status, 'fresh') = 'fresh'"""
+        )
+        self.conn.execute(
+            f"""CREATE INDEX IF NOT EXISTS idx_content_cache_pool_delight
+                ON content_cache(bvid) WHERE {_delight_synced_pool_sql()}"""
+        )
+
     def _ensure_content_cache_keyframe_columns(self) -> None:
         """Add video-keyframe prewarm bookkeeping for existing databases.
 
@@ -14886,8 +15620,7 @@ class Database:
             WHERE {clause}
               AND {provenance_sql}
               AND COALESCE(bvid, '') != ''
-              AND COALESCE(NULLIF(source_platform, ''), 'bilibili') = 'bilibili'
-              AND COALESCE(NULLIF(content_type, ''), 'video') = 'video'
+              AND {_BILIBILI_VIDEO_SQL}
             ORDER BY COALESCE(relevance_score, 0) DESC
             """,
             params,
@@ -14915,14 +15648,14 @@ class Database:
             return
         with self.write_tx() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE content_cache
                 SET keyframes_fetched_at = CURRENT_TIMESTAMP,
                     keyframe_count = ?,
                     keyframe_embedding_fingerprint = ?,
                     keyframe_embedding_dimension = ?,
                     keyframe_sampling_signature = ?
-                WHERE bvid = ?
+                WHERE bvid = ? AND {_BILIBILI_VIDEO_SQL}
                 """,
                 (
                     max(0, int(keyframe_count)),
@@ -15014,8 +15747,7 @@ class Database:
             WHERE {clause}
               AND {provenance_sql}
               AND COALESCE(bvid, '') != ''
-              AND COALESCE(NULLIF(source_platform, ''), 'bilibili') = 'bilibili'
-              AND COALESCE(NULLIF(content_type, ''), 'video') = 'video'
+              AND {_BILIBILI_VIDEO_SQL}
             ORDER BY COALESCE(relevance_score, 0) DESC
             """,
             params,
@@ -15042,13 +15774,13 @@ class Database:
             return
         with self.write_tx() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE content_cache
                 SET danmaku_text = ?,
                     danmaku_fetched_at = CURRENT_TIMESTAMP,
                     danmaku_embedding_fingerprint = ?,
                     danmaku_embedding_dimension = ?
-                WHERE bvid = ?
+                WHERE bvid = ? AND {_BILIBILI_VIDEO_SQL}
                 """,
                 (
                     danmaku_text or "",
@@ -15071,11 +15803,12 @@ class Database:
             return
         with self.write_tx() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE content_cache
                 SET danmaku_embedding_fingerprint = ?,
                     danmaku_embedding_dimension = ?
                 WHERE bvid = ? AND COALESCE(danmaku_text, '') != ''
+                  AND {_BILIBILI_VIDEO_SQL}
                 """,
                 (
                     str(embedding_fingerprint or "").strip(),
@@ -15099,6 +15832,7 @@ class Database:
                 SELECT bvid, COALESCE(danmaku_text, '') AS danmaku_text
                 FROM content_cache
                 WHERE bvid IN ({placeholders})
+                  AND {_BILIBILI_VIDEO_SQL}
                 """,
                 tuple(chunk),
             )
@@ -15726,6 +16460,10 @@ class Database:
             "CREATE INDEX IF NOT EXISTS idx_discovery_candidates_temporal_retry "
             "ON discovery_candidates(status, temporal_review_retry_at, id)"
         )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_discovery_candidates_active_keyword "
+            f"ON discovery_candidates(source_keyword_id) WHERE {_ACTIVE_KEYWORD_CANDIDATE}"
+        )
 
     def _normalize_legacy_style_keys(self) -> None:
         """Rewrite known legacy content-form style keys to viewing-mode keys."""
@@ -15758,6 +16496,9 @@ class Database:
         self.conn.executescript("""
             CREATE INDEX IF NOT EXISTS idx_recommendations_created_id
                 ON recommendations (created_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_recommendations_batch_dislikes
+                ON recommendations (COALESCE(serve_batch_start_id, id))
+                WHERE feedback_type = 'dislike';
             CREATE INDEX IF NOT EXISTS idx_recommendations_bvid
                 ON recommendations (bvid);
             CREATE INDEX IF NOT EXISTS idx_events_type_id
@@ -16411,6 +17152,7 @@ class Database:
         *,
         keyword_kind: str = "regular",
         metadata_by_keyword: Mapping[str, Mapping[str, object]] | None = None,
+        inserted_words: set[str] | None = None,
     ) -> int:
         """Batch-insert ``pending`` keywords, ignoring in-flight duplicates.
 
@@ -16422,7 +17164,8 @@ class Database:
         **not** conflict, so the same word can be regenerated. Blank /
         duplicate words within ``keywords`` are de-duplicated up front.
 
-        Returns the number of rows actually inserted.
+        Returns the number of rows actually inserted. When supplied,
+        ``inserted_words`` receives only committed words for attribution.
         """
         platform_key = platform.strip()
         digest = profile_kw_digest.strip()
@@ -16464,9 +17207,7 @@ class Database:
             )
         if not rows:
             return 0
-        before = self.conn.total_changes
-        self._execute_many_write(
-            """
+        sql = """
             INSERT OR IGNORE INTO discovery_keywords
                 (
                     platform, keyword, keyword_kind, profile_kw_digest,
@@ -16476,10 +17217,18 @@ class Database:
                     grounding_source, status
                 )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
-            """,
-            rows,
-        )
-        return self.conn.total_changes - before
+            """
+        if inserted_words is None:
+            return self._execute_many_write(sql, rows).rowcount
+        # executemany reports only a total. An ignored row can appear anywhere
+        # in the batch, including before an accepted word on a different axis.
+        accepted: set[str] = set()
+        with self.write_tx() as conn:
+            for row in rows:
+                if conn.execute(sql, row).rowcount == 1:
+                    accepted.add(str(row[1]))
+        inserted_words.update(accepted)
+        return len(accepted)
 
     def record_source_producer_run(self, platform: str, discovered: int) -> None:
         """Stamp one producer round on the shared cadence ledger.
@@ -16744,6 +17493,25 @@ class Database:
             (claimed_cutoff, executing_cutoff),
         )
         return int(cursor.rowcount or 0)
+
+    def inflight_keywords(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
+        """List all active work in one pool for local deduplication across profile changes.
+
+        Unlike prompt history, these rows still occupy real search slots even
+        outside the rolling time or size window.
+        """
+        self._ensure_fresh_read()
+        rows = self.conn.execute(
+            """
+            SELECT keyword
+            FROM discovery_keywords
+            WHERE platform = ?
+              AND keyword_kind = ?
+              AND status IN ('pending', 'claimed', 'executing')
+            """,
+            (platform.strip(), _normalize_keyword_kind(keyword_kind)),
+        ).fetchall()
+        return [str(row["keyword"]) for row in rows]
 
     def history_keywords(
         self,
@@ -17741,6 +18509,21 @@ class Database:
             for interest_label in sorted(affected_interests):
                 self._enforce_inspiration_axis_active_cap(interest_label, conn=conn)
 
+    def record_inspiration_axis_usage(self, axis_ids: Sequence[str], *, now: datetime) -> None:
+        """Count each productive axis once per pass without renewing its evidence."""
+        distinct = _unique_clean_strings(axis_ids)
+        if not distinct:
+            return
+        used_at = _axis_now_utc(now).isoformat()
+        self._execute_many_write(
+            """
+            UPDATE discovery_inspiration_axis
+            SET use_count = use_count + 1, last_used_at = ?
+            WHERE axis_id = ?
+            """,
+            [(used_at, axis_id) for axis_id in distinct],
+        )
+
     def backfill_inspiration_axis_yield(
         self,
         *,
@@ -18402,7 +19185,8 @@ class Database:
         whose admit is still pending: inline-admit credits yield synchronously,
         but fetch-only (X / YouTube) and async (XHS) words are marked ``used`` at
         handoff and only accrue yield once the shared pipeline admits — minutes
-        later. ``min_age_minutes`` must comfortably exceed that admit latency.
+        later. Candidates still awaiting scoring or admission also protect
+        their originating keyword if the queue outlasts the age floor.
         Only ``used`` rows are touched; in-flight / pending / already-expired
         rows are left alone. Returns the number of rows retired.
         """
@@ -18412,7 +19196,7 @@ class Database:
             "%Y-%m-%d %H:%M:%S"
         )
         cursor = self._execute_write(
-            """
+            f"""
             UPDATE discovery_keywords
             SET status = 'expired'
             WHERE platform = ?
@@ -18420,6 +19204,7 @@ class Database:
               AND yield_count = 0
               AND used_at IS NOT NULL
               AND used_at <= ?
+              AND {_NO_ACTIVE_KEYWORD_CANDIDATES}
             """,
             (platform.strip(), cutoff),
         )
@@ -18430,7 +19215,7 @@ class Database:
 
         Candidate prefiltering is the earliest point where the system knows a
         successful platform fetch added no new identity. Persist that signal
-        immediately instead of waiting for the generic zero-yield age floor.
+        immediately unless a previous attempt still has a candidate in flight.
         ``used_at`` is retained/filled so the word stays in cooldown history and
         cannot be regenerated by the same stable-profile plan.
         """
@@ -18446,6 +19231,7 @@ class Database:
             WHERE id IN ({placeholders})
               AND status IN ('claimed', 'executing', 'used')
               AND yield_count = 0
+              AND {_NO_ACTIVE_KEYWORD_CANDIDATES}
             """,
             ids,
         )
@@ -18831,19 +19617,25 @@ class Database:
         self.conn.commit()
 
     def latest_feedback_at(self) -> str:
-        """Newest ``feedback_at`` across recommendations, or '' if none.
+        """Newest feedback time across cards and projected preferences, or '' if none.
 
         Used to throttle visual-profile rebuilds: only rebuild when feedback
         is newer than the last centroid ``updated_at``.
         """
         row = self.conn.execute(
-            "SELECT MAX(feedback_at) AS latest FROM recommendations WHERE feedback_at IS NOT NULL"
+            f"""
+            SELECT MAX(ts) AS latest FROM (
+                SELECT MAX(feedback_at) AS ts FROM recommendations WHERE feedback_at IS NOT NULL
+                UNION ALL
+                SELECT MAX(feedback_at) FROM content_cache WHERE {_CACHED_PREFERENCE_SQL}
+            )
+            """
         ).fetchone()
         latest = row["latest"] if row is not None else None
         return str(latest) if latest is not None else ""
 
     def get_feedback_covers(self, *, limit: int = 500) -> list[dict[str, Any]]:
-        """All feedback rows with a joinable cover_url, regardless of score.
+        """Latest explicit preference per item with a cover, regardless of score.
 
         ``rebuild_visual_profile`` needs EVERY liked/disliked cover to build
         taste centroids — including feedback on low-relevance items the user
@@ -18855,19 +19647,13 @@ class Database:
         by feedback time so the most recent reactions win deduplication.
         """
         cursor = self.conn.execute(
-            """
-            SELECT r.feedback_type, r.bvid,
+            f"""
+            {_RANKED_PREFERENCE_SIGNALS_SQL}
+            SELECT r.feedback_type, c.bvid,
                    COALESCE(c.cover_url, '') AS cover_url
-            FROM recommendations AS r
-            LEFT JOIN content_cache AS c
-                   ON c.bvid = COALESCE(
-                        (SELECT bvid FROM content_cache WHERE bvid = r.bvid),
-                        (SELECT bvid FROM content_cache WHERE content_id = r.bvid LIMIT 1)
-                   )
-            WHERE r.feedback_type IS NOT NULL
-              AND r.feedback_type != ''
-              AND COALESCE(c.cover_url, '') != ''
-            ORDER BY r.feedback_at DESC
+            FROM votes AS r JOIN content_cache AS c ON c.item_key = r.item_key
+            WHERE r.vote_rank = 1 AND COALESCE(c.cover_url, '') != ''
+            ORDER BY r.feedback_at DESC, r.id DESC, r.item_key
             LIMIT ?
             """,
             (max(1, int(limit)),),
@@ -18905,7 +19691,14 @@ class Database:
                 ON events (event_type, created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_recommendations_feedback_created
                 ON recommendations (feedback_type, feedback_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_recommendations_last_feedback
+                ON recommendations (feedback_at DESC) WHERE feedback_at IS NOT NULL;
         """)
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_content_cache_preferences "
+            "ON content_cache (feedback_at DESC, item_key, feedback_type) "
+            f"WHERE {_CACHED_PREFERENCE_SQL}"
+        )
         self.prune_content_history()
 
     def _ensure_saved_sync_tables(self) -> None:
@@ -22906,14 +23699,8 @@ class Database:
         cursor = conn.execute(
             f"""
             SELECT * FROM content_cache
-            WHERE COALESCE(pool_status, 'fresh') IN ('fresh', 'shown')
-              AND COALESCE(feedback_type, '') IN ('', 'like')
-              AND COALESCE(delight_seen, 0) = 0
-              AND COALESCE(delight_score, 0.0) > 0.0
+            WHERE {_delight_synced_pool_sql()}
               AND {admission_sql}
-              {_delight_ready_copy_sql()}
-              AND TRIM(COALESCE(delight_reason, '')) = TRIM(COALESCE(pool_expression, ''))
-              AND TRIM(COALESCE(delight_hook, '')) = TRIM(COALESCE(pool_topic_label, ''))
               AND (COALESCE(feedback_type, '') = 'like' OR NOT EXISTS (
                 SELECT 1 FROM recommendations AS r WHERE r.bvid = content_cache.bvid
               ))
@@ -22922,7 +23709,7 @@ class Database:
             """,
             admission_params,
         )
-        now = datetime.now(UTC)
+        time_filter = self._pool_time_filter()
         rows: list[dict[str, Any]] = []
         for stored in cursor.fetchall():
             row = dict(stored)
@@ -22935,9 +23722,7 @@ class Database:
                 continue
             if not (math.isfinite(relevance) and 0.0 <= relevance <= 1.0):
                 continue
-            if not self._temporal_eligibility_for_row(row, now=now):
-                continue
-            if not self._publication_date_row_is_eligible(row, now=now):
+            if not time_filter.allows(row):
                 continue
             if not _is_linkable_pool_source(
                 row["source"], row["source_platform"], row["content_url"]
@@ -22962,12 +23747,9 @@ class Database:
         """Apply the same live output policy before scoring or selecting a quota."""
         from openbiliclaw.recommendation.exclusion import filter_recommendation_rows
 
-        topics = (
-            self._delight_dislikes_provider()
-            if self._delight_dislikes_provider is not None
-            else self._delight_disliked_topics
+        return filter_recommendation_rows(
+            rows, self._effective_pool_dislikes(), restore_on_total_fuzzy_match=False
         )
-        return filter_recommendation_rows(rows, topics, restore_on_total_fuzzy_match=False)
 
     def _selected_delight_rows_on(self, conn: sqlite3.Connection) -> list[dict[str, Any]]:
         """Reserve exact identities; a score boundary alone over-selects ties."""
@@ -22988,9 +23770,10 @@ class Database:
         if isinstance(boundary, _DelightReservation):
             identities = boundary.bvids
         else:
-            # Keep the diagnostic threshold in the same transaction-local cache
-            # as readiness reads. The reservation itself is identity-based.
-            self._dynamic_delight_threshold_on(conn, default_threshold=_DELIGHT_CLAIM_MIN_SCORE)
+            # Only snapshots keep the diagnostic threshold. Outside one, a
+            # discarded threshold would read the entire live policy twice.
+            if self._snapshot_delight_thresholds is not None:
+                self._dynamic_delight_threshold_on(conn, default_threshold=_DELIGHT_CLAIM_MIN_SCORE)
             rows = self._selected_delight_rows_on(conn)
             identities = tuple(
                 str(row["bvid"])
@@ -23116,6 +23899,27 @@ class Database:
             if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
         ]
         return rows[: max(1, int(limit))]
+
+    def resolve_pending_delight_bvid(
+        self, *, bvid: str, content_id: str, source_platform: str, permanent: bool = False
+    ) -> str | None:
+        """Return the storage key if a surprise still needs a view or a permanent dismissal."""
+        self._ensure_fresh_read()
+        target = self._delight_target_on(
+            self.conn,
+            bvid=bvid.strip(),
+            content_id=content_id.strip(),
+            platform=normalize_source_platform(source_platform),
+        )
+        if target is None:
+            return None
+        # A prior view alone must not prevent a later dismissal. Repair
+        # a half-finished dismissal until both writes are visible.
+        if target["delight_seen"] and (
+            not permanent or self.find_seen_item_keys([target["item_key"]])
+        ):
+            return None
+        return str(target["bvid"] or "") or None
 
     def mark_delight_notified(self, bvid: str) -> None:
         """Mark one content item as delight-notified."""
@@ -23378,12 +24182,8 @@ class Database:
                     *guard_params,
                 ),
             )
-        temporal_now = datetime.now(UTC)
-        rows = [
-            dict(row)
-            for row in cursor.fetchall()
-            if self._temporal_eligibility_for_row(dict(row), now=temporal_now)
-        ]
+        time_filter = self._pool_time_filter()
+        rows = [item for item in map(dict, cursor) if time_filter.allows(item)]
         return self._filter_delight_dislikes(rows)[:max_rows]
 
     @staticmethod
@@ -23540,7 +24340,7 @@ class Database:
         for value in {raw_bvid, content_id}:
             if not value:
                 continue
-            if value.startswith("BV"):
+            if value.startswith("BV") and (not platform or platform == _BILIBILI_SOURCE_FAMILY):
                 keys.add(value)
             if platform:
                 keys.add(f"{platform}:{value}")

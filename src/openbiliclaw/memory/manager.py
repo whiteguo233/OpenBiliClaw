@@ -5,7 +5,7 @@ cross-layer updates, bidirectional corrections, and self-editing.
 """
 
 # [INPUT]: 行为事件 payload 与 Database durable writer
-# [OUTPUT]: 事件落库、记忆层与画像状态管理、带并发校验的聊天笔记及有界上下文
+# [OUTPUT]: 事件落库、记忆层与画像状态管理、带并发校验的聊天笔记及按生效兴趣裁剪的上下文
 # [POS]: 记忆层入口；只负责落事实，不隐式触发画像重建
 # [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 
@@ -942,8 +942,8 @@ class MemoryManager:
 
     # --- Core Memory (always in context) ---
 
-    def _effective_soul_data(self) -> dict[str, Any]:
-        """Soul layer with user overrides applied (AI ⊕ ``profile_overrides.json``).
+    def _effective_soul_data(self) -> tuple[dict[str, Any], frozenset[str]]:
+        """Return the effective soul layer and surviving manual dislikes.
 
         Chat core memory must speak from the *effective* profile, exactly like
         ``SoulEngine.get_profile()`` (``soul/engine.py``) does for every other
@@ -965,15 +965,17 @@ class MemoryManager:
         """
         soul_data = self._layers["soul"].data
         if not soul_data:
-            return soul_data
+            return soul_data, frozenset()
         overrides = self.load_profile_overrides()
         if overrides.is_empty():
-            return soul_data
+            return soul_data, frozenset()
         from openbiliclaw.soul.overrides import apply_overrides
         from openbiliclaw.soul.profile import OnionProfile
 
         effective = apply_overrides(OnionProfile.from_dict(soul_data), overrides)
-        return effective.to_dict()
+        # The merge marks surviving edits only on the live object. Keep these
+        # keys separate from persisted data and reuse the same override read.
+        return effective.to_dict(), frozenset(getattr(effective, "_manual_dislikes", ()))
 
     def get_core_memory(self) -> dict[str, Any]:
         """Get core memory for LLM context injection.
@@ -985,7 +987,9 @@ class MemoryManager:
         edits (``profile_overrides.json``) are honoured, matching every other
         profile consumer.
         """
-        soul = self._effective_soul_data()
+        from openbiliclaw.soul.profile_views import core_preference_summary
+
+        soul, manual_dislikes = self._effective_soul_data()
         preference = self._layers["preference"].data
         awareness = self._layers["awareness"].data.get("notes", [])
         insights = self._layers["insight"].data.get("hypotheses", [])
@@ -996,7 +1000,6 @@ class MemoryManager:
             core_data = soul.get("core", {})
             values_data = soul.get("values_layer", {})
             role_data = soul.get("role", {})
-            interest_data = soul.get("interest", {})
             mbti_data = core_data.get("mbti", {})
             soul_summary: dict[str, Any] = {
                 "personality_portrait": soul.get("personality_portrait", ""),
@@ -1009,37 +1012,6 @@ class MemoryManager:
                     values_data.get("motivational_drivers", [])
                 ),
             }
-            # Flatten interest tree for preference summary
-            flat_interests: list[dict[str, object]] = []
-            for dom in self._as_dict_list(interest_data.get("likes", [])):
-                for spec in self._as_dict_list(dom.get("specifics", [])):
-                    flat_interests.append(
-                        {
-                            "name": spec.get("name", ""),
-                            "category": dom.get("domain", ""),
-                            "weight": self._to_float(spec.get("weight", 0.0)),
-                        }
-                    )
-                if not dom.get("specifics"):
-                    flat_interests.append(
-                        {
-                            "name": dom.get("domain", ""),
-                            "category": dom.get("domain", ""),
-                            "weight": self._to_float(dom.get("weight", 0.0)),
-                        }
-                    )
-            flat_disliked: list[str] = []
-            for dom in self._as_dict_list(interest_data.get("dislikes", [])):
-                flat_disliked.append(str(dom.get("domain", "")))
-            preference_summary: dict[str, Any] = {
-                "top_interests": self._top_interests(flat_interests),
-                "style": preference.get("style", {}),
-                "exploration_openness": preference.get("exploration_openness", 0.5),
-                "disliked_topics": flat_disliked[:5],
-                "favorite_up_users": self._as_str_list(interest_data.get("favorite_up_users", []))[
-                    :5
-                ],
-            }
         else:
             soul_summary = {
                 "personality_portrait": soul.get("personality_portrait", ""),
@@ -1048,17 +1020,14 @@ class MemoryManager:
                 "life_stage": str(soul.get("life_stage", "")),
                 "deep_needs": self._as_str_list(soul.get("deep_needs", [])),
             }
-            preference_summary = {
-                "top_interests": self._top_interests(preference.get("interests", [])),
-                "style": preference.get("style", {}),
-                "exploration_openness": preference.get("exploration_openness", 0.5),
-                "disliked_topics": self._as_str_list(preference.get("disliked_topics", []))[:5],
-                "favorite_up_users": self._as_str_list(preference.get("favorite_up_users", []))[:5],
-            }
 
         return {
             "soul_summary": soul_summary,
-            "preference_summary": preference_summary,
+            "preference_summary": core_preference_summary(
+                preference,
+                onion_interest=soul.get("interest", {}) if is_onion else None,
+                manual_dislikes=manual_dislikes,
+            ),
             "recent_awareness": self._recent_awareness(awareness),
             "active_insights": self._active_insights(insights),
         }
@@ -1123,20 +1092,29 @@ class MemoryManager:
         # 3000 characters avoid growing every simple chat with the full store.
         # Values are shortened individually, never by cutting serialized JSON.
         selected: list[dict[str, Any]] = []
-        payload: dict[str, Any] = {"notes": selected, "total": len(notes), "more_available": True}
+
+        def render(items: list[dict[str, Any]]) -> str:
+            payload = {
+                "notes": items,
+                "total": len(notes),
+                "more_available": len(items) < len(notes),
+            }
+            return prefix + json.dumps(
+                payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            )
+
+        result = render(selected)
         for note in notes[:8]:
             candidate: dict[str, Any] = dict(note)
             if len(note["value"]) > 240:
                 candidate["value"] = note["value"][:240]
                 candidate["value_truncated"] = True
-            payload["notes"] = [*selected, candidate]
-            rendered = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            if len(prefix) + len(rendered) > 3000:
+            rendered = render([*selected, candidate])
+            if len(rendered) > 3000:
                 break
             selected.append(candidate)
-        payload["notes"] = selected
-        payload["more_available"] = len(selected) < len(notes)
-        return prefix + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            result = rendered
+        return result
 
     def render_core_memory_blocks(self) -> tuple[str, str]:
         """Render core memory into a ``(stable_block, volatile_block)`` pair.
@@ -1232,30 +1210,39 @@ class MemoryManager:
                 return 0
         return 0
 
-    def _top_interests(self, raw_value: object) -> list[dict[str, object]]:
-        if not isinstance(raw_value, list):
-            return []
-        interests = [item for item in raw_value if isinstance(item, dict)]
-        return sorted(
-            interests,
-            key=lambda item: self._to_float(item.get("weight", 0.0)),
-            reverse=True,
-        )[:5]
-
     @staticmethod
     def _recent_awareness(raw_value: object) -> list[dict[str, object]]:
         if not isinstance(raw_value, list):
             return []
-        notes = [item for item in raw_value if isinstance(item, dict)]
-        return notes[:5]
+        # merge_notes appends in ledger order. Keep the existing five-note
+        # prompt budget but read its newest end, without sorting undated rows.
+        notes = []
+        for item in reversed(raw_value):
+            if isinstance(item, dict) and str(item.get("observation") or "").strip():
+                notes.append(item)
+                if len(notes) == 5:
+                    break
+        notes.reverse()
+        return notes
 
     def _active_insights(self, raw_value: object) -> list[dict[str, object]]:
         if not isinstance(raw_value, list):
             return []
-        insights = [item for item in raw_value if isinstance(item, dict)]
+        # A user rejection overrides even a high legacy confidence. Keep the
+        # original confidence ranking, preferring confirmations on a tie.
+        insights = [
+            item
+            for item in raw_value
+            if isinstance(item, dict)
+            and str(item.get("hypothesis") or "").strip()
+            and str(item.get("user_verdict") or "").strip().lower() != "rejected"
+        ]
         return sorted(
             insights,
-            key=lambda item: self._to_float(item.get("confidence", 0.0)),
+            key=lambda item: (
+                self._to_float(item.get("confidence", 0.0)),
+                item.get("user_verdict") == "confirmed",
+            ),
             reverse=True,
         )[:5]
 

@@ -214,6 +214,83 @@ def test_like_secondary_interest_window_prefers_positive_and_downweights_covered
     assert all("AI 焦虑贩卖" not in item.label for item in interests)
 
 
+@pytest.mark.parametrize("layered", [False, True])
+def test_inspiration_ignores_archived_interests_before_sampling_and_never_revives_a_child(
+    layered: bool,
+) -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    def profile(include_active: bool) -> SoulProfile | OnionProfile:
+        if layered:
+            domains = [
+                InterestDomain(
+                    domain="摄影",
+                    state="archived",
+                    weight=1,
+                    specifics=[InterestSpecific(name="胶片", weight=1)],
+                )
+            ]
+            if include_active:
+                domains.append(InterestDomain(domain="版画", weight=0.6))
+            return OnionProfile(interest=InterestLayer(likes=domains))
+        tags = [InterestTag(name="胶片", category="摄影", state="archived", weight=1)]
+        if include_active:
+            tags.append(InterestTag(name="版画", category="艺术", weight=0.6))
+        return SoulProfile(preferences=PreferenceLayer(interests=tags))
+
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        selected = build_like_secondary_interest_window(profile(True), max_interests=1)
+        assert [item.label for item in selected] == ["版画"]
+        assert not build_like_secondary_interest_window(profile(False), max_interests=1)
+        set_topic_lifecycle_serialization(False)
+        restored = build_like_secondary_interest_window(profile(True), max_interests=1)
+        assert [item.label for item in restored] == ["胶片"]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+def test_inspiration_checks_phrases_and_hides_disliked_parents_after_diversifying() -> None:
+    profile = OnionProfile(
+        interest=InterestLayer(
+            likes=[
+                InterestDomain(
+                    domain="广告",
+                    weight=0.95,
+                    specifics=[
+                        InterestSpecific(name="短视频 营销培训课", weight=1.0),
+                        InterestSpecific(name="＃广告", weight=1.0),
+                        InterestSpecific(name="广告设计", weight=0.95),
+                        InterestSpecific(name="海报字体", weight=0.9),
+                    ],
+                ),
+                InterestDomain(
+                    domain="手工",
+                    weight=0.8,
+                    specifics=[InterestSpecific(name="版画", weight=0.8)],
+                ),
+            ],
+            dislikes=[
+                InterestDomain(domain="广告"),
+                InterestDomain(domain="短视频营销培训"),
+            ],
+        )
+    )
+
+    selected = build_like_secondary_interest_window(profile, max_interests=3)
+
+    assert [(item.label, item.parent) for item in selected] == [
+        ("广告设计", ""),
+        ("版画", "手工"),
+        ("海报字体", ""),
+    ]
+    assert profile.interest.likes[0].domain == "广告"
+
+
 def test_like_secondary_interest_window_uses_onion_like_specifics_before_domains() -> None:
     profile = OnionProfile(
         interest=InterestLayer(
@@ -1314,6 +1391,50 @@ def test_materialize_platform_keywords_selects_coverage_before_soft_score() -> N
         "platforms": [_BILI, "reddit"],
     }
     assert telemetry["soft_score_distribution"]["count"] == 5
+
+
+def test_inspiration_allocates_once_per_family_after_ranking_variants() -> None:
+    candidates = [
+        MaterializeCandidate("摄影", axis, _BILI, core, style, "low", "llm")
+        for axis, core, style in (
+            ("首个写法", "摄影 夜景构图", "教程"),
+            ("最佳写法", "摄影・夜景构图", "解析"),
+            ("其他方向", "摄影 逆光剪影", ""),
+        )
+    ]
+
+    words, telemetry = materialize_platform_keywords(
+        candidates,
+        {"摄影": AllocationTarget(platforms=(_BILI,), min_axes=2)},
+        max_keywords_per_platform=2,
+    )
+
+    assert [word.keyword for word in words] == ["摄影・夜景构图 解析", "摄影 逆光剪影"]
+    assert set(telemetry["axis_coverage"]["摄影"]["axes"]) == {"最佳写法", "其他方向"}
+
+
+def test_inspiration_fill_skips_only_the_target_platforms_recent_families() -> None:
+    axis = inspiration_module.AxisRow(
+        interest_label="Film",
+        axis_label="Light",
+        axis_kind="method",
+        source="test",
+        example_terms=("night shots tutorial", "window light"),
+    )
+    words, telemetry = materialize_platform_keywords(
+        [],
+        {"Film": AllocationTarget(platforms=("x", "reddit"), min_axes=1)},
+        axes=[axis],
+        recent_keywords_by_platform={"twitter": ["FILM: Night shots"]},
+        max_keywords_per_platform=1,
+    )
+
+    assert {item.metadata["source_domain"]: item.keyword for item in words} == {
+        "x": "Film window light",
+        "reddit": "Film night shots tutorial",
+    }
+    assert telemetry["deterministic_fill_count"] == 2
+    assert telemetry["coverage_shortfall"] == []
 
 
 def test_materialize_platform_keywords_deterministically_fills_thin_pool_from_axes() -> None:

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+from itertools import islice
 from typing import TYPE_CHECKING, Protocol, TypeVar, cast
+
+import httpx
 
 # Profile→prompt serializers were moved to ``soul/profile_views.py`` verbatim
 # (Task 5, Wave B of the profile-views plan) so every profile serialization
@@ -23,6 +26,7 @@ from openbiliclaw.soul.profile_views import (
 from openbiliclaw.soul.profile_views import (
     _CONTENT_PROMPT_INTEREST_CAP as _CONTENT_PROMPT_INTEREST_CAP,
 )
+from openbiliclaw.soul.profile_views import InterestExclusions, eligible_content_interests
 from openbiliclaw.soul.profile_views import (
     _coerce_query_embedding_vector as _coerce_query_embedding_vector,
 )
@@ -52,6 +56,16 @@ if TYPE_CHECKING:
     from openbiliclaw.soul.profile import SoulProfile
 
 _T = TypeVar("_T")
+
+
+def interleave_buckets(buckets: list[list[_T]]) -> list[_T]:
+    """Take one entry per bucket each round, preserving order within and across buckets."""
+    return [
+        bucket[depth]
+        for depth in range(max(map(len, buckets), default=0))
+        for bucket in buckets
+        if depth < len(bucket)
+    ]
 
 
 async def _gather_bounded(
@@ -101,6 +115,14 @@ def search_cooldown_remaining(client: object) -> float:
         return max(0.0, float(remaining()))
     except Exception:
         return 0.0
+
+
+def search_timed_out(outcome: object) -> bool:
+    """Include the original HTTP error when the Bilibili client wraps a timeout."""
+    return isinstance(outcome, BaseException) and any(
+        isinstance(error, TimeoutError | httpx.TimeoutException)
+        for error in (outcome, outcome.__cause__)
+    )
 
 
 class SupportsRankingClient(Protocol):
@@ -222,13 +244,19 @@ def interest_aliases(name: str) -> set[str]:
 
 
 def interest_anchors(profile: SoulProfile) -> list[tuple[str, float]]:
-    """Build weighted interest anchor pairs from the top profile interests."""
+    """Keep the first five compatible interests and only their compatible aliases."""
     anchors: dict[str, float] = {}
-    for interest_item in profile.preferences.interests[:5]:
+    exclusions = InterestExclusions(profile.preferences.disliked_topics)
+    interests = (
+        tag for tag in eligible_content_interests(profile) if not exclusions.blocks(tag.name)
+    )
+    for interest_item in islice(interests, 5):
         raw_name = str(interest_item.name).strip()
         if not raw_name:
             continue
         weight = max(0.0, min(1.0, float(interest_item.weight)))
         for alias in interest_aliases(raw_name):
+            if exclusions.blocks(alias):
+                continue
             anchors[alias] = max(anchors.get(alias, 0.0), weight)
     return list(anchors.items())

@@ -103,25 +103,42 @@ class _CapturingLLM:
         self.user_input = user_input
         raise RuntimeError("stop-after-capture")
 
+    async def search(self, query: str, *, product: str, limit: int) -> list[object]:
+        return []
 
-def test_x_keyword_prompt_uses_query_trimmed_profile() -> None:
-    from openbiliclaw.discovery.strategies.x import _build_keyword_user_prompt
+    async def search_aweme(self, keyword: str, *, limit: int) -> list[object]:
+        return []
 
-    _assert_query_trimmed(_extract_profile_json(_build_keyword_user_prompt(_maxed_profile(), 5)))
-
-
-def test_douyin_keyword_prompt_uses_query_trimmed_profile() -> None:
-    from openbiliclaw.discovery.strategies.douyin_direct import _build_douyin_keyword_user_prompt
-
-    _assert_query_trimmed(
-        _extract_profile_json(_build_douyin_keyword_user_prompt(_maxed_profile(), 5))
-    )
+    async def search_videos(self, query: str, *, limit: int) -> list[object]:
+        return []
 
 
-def test_xhs_keyword_prompt_uses_query_trimmed_profile() -> None:
-    from openbiliclaw.sources.xhs_keyword_gen import _build_user_prompt
+@pytest.mark.asyncio
+async def test_x_keyword_prompt_uses_query_trimmed_profile() -> None:
+    from openbiliclaw.discovery.strategies.x import XSearchStrategy
 
-    _assert_query_trimmed(_extract_profile_json(_build_user_prompt(_maxed_profile(), 5)))
+    llm = _CapturingLLM()
+    await XSearchStrategy(llm, llm, keywords_per_run=5).discover(_maxed_profile())
+    _assert_query_trimmed(_extract_profile_json(llm.user_input))
+
+
+@pytest.mark.asyncio
+async def test_douyin_keyword_prompt_uses_query_trimmed_profile() -> None:
+    from openbiliclaw.discovery.strategies.douyin_direct import DouyinDirectStrategy
+
+    llm = _CapturingLLM()
+    strategy = DouyinDirectStrategy(llm, llm, sources=("search",), keywords_per_run=5)
+    await strategy.discover(_maxed_profile())
+    _assert_query_trimmed(_extract_profile_json(llm.user_input))
+
+
+@pytest.mark.asyncio
+async def test_xhs_keyword_prompt_uses_query_trimmed_profile() -> None:
+    from openbiliclaw.sources.xhs_keyword_gen import generate_xhs_keywords
+
+    llm = _CapturingLLM()
+    await generate_xhs_keywords(llm, _maxed_profile(), count=5)  # type: ignore[arg-type]
+    _assert_query_trimmed(_extract_profile_json(llm.user_input))
 
 
 @pytest.mark.asyncio
@@ -137,8 +154,6 @@ async def test_bilibili_extension_keywords_use_query_trimmed_profile() -> None:
 async def test_youtube_queries_use_query_trimmed_profile() -> None:
     from openbiliclaw.discovery.strategies.youtube import YoutubeSearchStrategy
 
-    strategy = YoutubeSearchStrategy.__new__(YoutubeSearchStrategy)
-    strategy.llm_service = _CapturingLLM()  # type: ignore[attr-defined]
-    strategy.queries_per_run = 5  # type: ignore[attr-defined]
-    await strategy._generate_queries(_maxed_profile())
-    _assert_query_trimmed(_extract_profile_json(strategy.llm_service.user_input))  # type: ignore[union-attr]
+    llm = _CapturingLLM()
+    await YoutubeSearchStrategy(llm, llm, queries_per_run=5).discover(_maxed_profile())
+    _assert_query_trimmed(_extract_profile_json(llm.user_input))

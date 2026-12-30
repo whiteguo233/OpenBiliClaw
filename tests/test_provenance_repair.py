@@ -234,6 +234,14 @@ def test_mbti_evidence_is_detected_next_to_chinese_text() -> None:
     assert plan.summary["insights_invalidated"] == 1
 
 
+def test_mbti_repair_never_matches_inside_words_or_treats_blank_type_as_evidence() -> None:
+    entry = {"hypothesis": "正在学版画", "evidence": ["回看 PRINTPRO 教程", "读到新版本说明"]}
+    for label in ("INTP", " ", "I"):
+        plan = _plan(insights={"hypotheses": [entry]}, mbti_type=label)
+        assert not plan.changed
+        assert plan.insights["hypotheses"] == [entry]
+
+
 def test_approximate_event_ids_never_cause_quarantine() -> None:
     """Approximate ids may be a superset; their span cannot refute the claim."""
     note = _note("同一天内刷了很多领域。", [1, 2])

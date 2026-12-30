@@ -9,8 +9,8 @@ It holds injected dependencies (db, llm, inspiration provider, discovery-config
 planner infra helpers shared with the merged-keyword path (``_history`` /
 ``_insert`` / ``_avoid_hints`` / ``_supply_hints`` / ``_load_profile``).
 
-Behaviour is byte-for-byte identical to the pre-extraction planner; the planner
-keeps thin compatibility delegates that forward here.
+The planner provides the current keyword history and rechecks the queue
+before insertion. This pipeline spends platform slots on usable terms only.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.discovery.inspiration import (
@@ -39,11 +40,17 @@ from openbiliclaw.discovery.inspiration import (
     materialize_platform_keywords,
 )
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
+from openbiliclaw.llm.base import (
+    classify_llm_failure_kind,
+    is_llm_moderation_error,
+    is_reasoning_budget_exhausted,
+)
 from openbiliclaw.llm.embedding import cosine_similarity
 from openbiliclaw.llm.prompts import (
     build_inspiration_axis_keyword_prompt,
     platform_supply_advantage,
 )
+from openbiliclaw.llm.sponsored_errors import blocks_sponsored_repair
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.runtime.keyword_planner import (
     _AXIS_BACKFILL_MIN_INTERVAL_HOURS,
@@ -56,8 +63,13 @@ from openbiliclaw.runtime.keyword_planner import (
     _PLATFORM_QUERY_STYLES,
     _allocation_target_platforms,
     _as_str_list,
+    _as_text,
+    _axis_interest_label,
     _cap_inspiration_axis_keyword_inputs,
+    _evidence_interest_label,
+    _interest_match_key,
     _ledger_int,
+    _mapping_get,
     _parse_inspiration_axis_keyword_payload,
 )
 from openbiliclaw.storage.database import _parse_axis_datetime
@@ -76,28 +88,211 @@ logger = logging.getLogger(__name__)
 _AXIS_EMBEDDING_MERGE_THRESHOLD = 0.92
 _AXIS_EMBEDDING_TIMEOUT_SECONDS = 4.0
 
-# Substrings that identify a max_tokens / context-length rejection surfaced by
-# the provider as a generic API error (there is no dedicated exception type —
-# openai_compatible passes max_tokens verbatim and the gateway returns a 400).
-# Only these errors trigger the bounded floor-retry (F2, Codex R1 S2); every
-# other exception falls straight through to the deterministic fallback.
-_MAX_TOKENS_ERROR_MARKERS: tuple[str, ...] = (
-    "max_tokens",
-    "max tokens",
-    "maximum tokens",
-    "max_completion_tokens",
-    "maximum context length",
-    "context length",
-    "context_length_exceeded",
-    "too many tokens",
-    "reduce the length",
-    "exceeds the maximum",
+# Some gateways echo the entire request, including max_tokens, in unrelated
+# errors. Require an upper-bound violation, not just the parameter name.
+_OUTPUT_TOO_LARGE = re.compile(
+    r"\bmax(?:imum)?(?:[_ ]completion)?[_ ]tokens?\b"
+    r"(?:\s*[:=]\s*\d+)?[: ]*(?:value )?"
+    r"(?:(?:is |was )?(?:too (?:large|high|long)|greater than)|"
+    r"(?:must not |cannot )?(?:be greater than|exceed)|"
+    r"(?:must|should) be (?:less than|at most|between|in \[|<=)|"
+    r"(?:不能|不得)?(?:超出|超过|过大|过长))",
+    flags=re.ASCII,
+)
+_CONTEXT_OVERFLOW = re.compile(
+    r"context_length_exceeded|maximum context length|"
+    r"exceed(?:s|ed)? (?:the )?context (?:length|window|budget)|"
+    r"context (?:length|window|budget) (?:is )?(?:exceed|too (?:large|long))|"
+    r"too many tokens requested"
 )
 
 
 def _is_max_tokens_error(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return any(marker in text for marker in _MAX_TOKENS_ERROR_MARKERS)
+    """Can a smaller output allowance recover this request?"""
+    if (
+        classify_llm_failure_kind(exc) is not None
+        or blocks_sponsored_repair(exc)
+        or is_llm_moderation_error(exc)
+        or is_reasoning_budget_exhausted(exc)
+    ):
+        return False
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current).lower()
+        if _CONTEXT_OVERFLOW.search(text) or _OUTPUT_TOO_LARGE.search(text):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _evidence_source(url: str) -> str:
+    """Shorten only opaque post IDs. Keep author names, slugs and subpage links."""
+    if re.fullmatch(r"https://(?:www\.)?bilibili\.com/video/BV[A-Za-z0-9]{10}/?", url):
+        return "bilibili"
+    if re.fullmatch(r"https://(?:www\.)?douyin\.com/video/[0-9]{12,20}/?", url):
+        return "douyin"
+    post = re.fullmatch(r"https://x\.com/([A-Za-z0-9_]{1,15})/status/[0-9]{12,20}/?", url)
+    return f"x/{post[1]}" if post else ""
+
+
+def _compact_evidence_links(
+    axes: list[dict[str, object]], evidence: list[dict[str, object]]
+) -> dict[str, dict[str, str]]:
+    """Edit only capped prompt copies and return this request's per-interest lookup.
+
+    The prompt accepts either URLs or evidence IDs. Reserve existing IDs before
+    assigning new ones, even if their rows appear later in the request. Keep
+    explicit caller-supplied IDs and title-less sources in their original form.
+    """
+    references: dict[str, dict[str, str]] = {}
+    for row in (*axes, *evidence):
+        key = _interest_match_key(_evidence_interest_label(row))
+        known = references.setdefault(key, {})
+        for field in ("url", "evidence_id", "id", "evidence_refs"):
+            for ref in _as_str_list(row.get(field)):
+                known[ref] = ref
+    reserved = {ref for known in references.values() for ref in known}
+    assigned: dict[tuple[str, str], str] = {}
+    numbers = count(1)
+
+    def shorten(row: dict[str, object], url: str) -> str:
+        source = _evidence_source(url)
+        if not source:
+            return url
+        key = _interest_match_key(_evidence_interest_label(row))
+        if (key, url) in assigned:
+            return assigned[key, url]
+        ref = f"{source}#{next(numbers)}"
+        while ref in reserved:
+            ref = f"{source}#{next(numbers)}"
+        assigned[key, url] = ref
+        references[key][ref] = url
+        return ref
+
+    for axis in axes:
+        axis["evidence_refs"] = [
+            shorten(axis, url) for url in _as_str_list(axis.get("evidence_refs"))
+        ]
+    for row in evidence:
+        if not _as_text(row.get("title")) or "evidence_id" in row or "id" in row:
+            continue
+        url = _as_text(row.get("url"))
+        ref = shorten(row, url)
+        if ref != url:
+            del row["url"]
+            row["evidence_id"] = ref
+    return references if assigned else {}
+
+
+_SHORT_AXIS_ID = re.compile(r"axis:[0-9]+(?![a-z0-9])", re.IGNORECASE | re.ASCII)
+
+
+def _contains_axis_alias(value: str, aliases: dict[str, str]) -> bool:
+    return bool(aliases) and any(ref.lower() in aliases for ref in _SHORT_AXIS_ID.findall(value))
+
+
+def _compact_axis_ids(
+    axes: list[dict[str, object]],
+    evidence: list[dict[str, object]],
+    library: Sequence[object],
+) -> dict[str, str]:
+    """Shorten opaque IDs in the capped prompt copies, reserving existing references."""
+    if not axes:
+        return {}
+    reserved: set[str] = set()
+    for row in (*library, *evidence):
+        for key in (
+            "axis_id",
+            "axis_label",
+            "example_terms",
+            "evidence_refs",
+            "evidence_id",
+            "id",
+            "url",
+        ):
+            for value in _as_str_list(_mapping_get(row, key)):
+                reserved.update(ref.lower() for ref in _SHORT_AXIS_ID.findall(value))
+
+    assigned: dict[str, str] = {}
+    numbers = count(1)
+    for row in axes:
+        real = _as_text(row.get("axis_id"))
+        if not re.fullmatch(r"axis:[0-9a-f]{20}", real):
+            continue
+        if real not in assigned:
+            alias = f"axis:{next(numbers)}"
+            while alias in reserved:
+                alias = f"axis:{next(numbers)}"
+            assigned[real] = alias
+        row["axis_id"] = assigned[real]
+    return {alias: real for real, alias in assigned.items()}
+
+
+def _resolve_keyword_axes(
+    existing: Sequence[object],
+    proposed: Sequence[AxisRow],
+    candidates: list[MaterializeCandidate],
+    aliases: dict[str, str],
+) -> list[MaterializeCandidate]:
+    """Count a library direction once, whether the reply echoes its ID or label."""
+    labels: dict[str, tuple[str, str]] = {}
+    for row in existing:
+        ref = _as_text(_mapping_get(row, "axis_id"))
+        if ref:
+            labels[ref] = (
+                _interest_match_key(_axis_interest_label(row)),
+                _as_text(_mapping_get(row, "axis_label")),
+            )
+    # A legacy library can have a literal label such as "axis:1". Preserve
+    # it without allowing a new, unresolved ID to create a direction.
+    by_name: dict[tuple[str, str], str] = {}
+    for real, key in labels.items():
+        by_name.setdefault(key, real)
+    for axis in proposed:
+        labels.setdefault(axis.axis_id, (_interest_match_key(axis.interest_label), axis.axis_label))
+
+    result: list[MaterializeCandidate] = []
+    for item in candidates:
+        if _contains_axis_alias(item.core_concept, aliases):
+            continue
+        if _contains_axis_alias(item.decoration, aliases):
+            item = replace(item, decoration="")
+        ref = aliases.get(item.axis_label, item.axis_label)
+        interest = _interest_match_key(item.interest)
+        if ref not in labels:
+            ref = by_name.get((interest, ref), ref)
+        if ref in labels:
+            owner, label = labels[ref]
+            if not label or owner != interest:
+                continue
+            item = replace(item, axis_id=ref, axis_label=label)
+        elif ref.casefold().startswith("axis:") or _contains_axis_alias(ref, aliases):
+            # A missing library reference is not a new human-readable direction.
+            continue
+        result.append(item)
+    return result
+
+
+def _restore_evidence_links(
+    axis: AxisRow, references: dict[str, dict[str, str]], aliases: dict[str, str]
+) -> AxisRow:
+    """Resolve exact IDs before merge and storage, never across interests."""
+    if aliases:
+        axis = replace(
+            axis,
+            example_terms=tuple(
+                t for t in axis.example_terms if not _contains_axis_alias(t, aliases)
+            ),
+            evidence_refs=tuple(
+                r for r in axis.evidence_refs if not _contains_axis_alias(r, aliases)
+            ),
+        )
+    if not references or not axis.evidence_refs:
+        return axis
+    known = references.get(_interest_match_key(axis.interest_label), {})
+    return replace(axis, evidence_refs=tuple(known[r] for r in axis.evidence_refs if r in known))
 
 
 class InspirationKeywordPipeline:
@@ -169,6 +364,7 @@ class InspirationKeywordPipeline:
             capped_interests,
             capped_axes,
             capped_evidence,
+            capped_targets,
             cap_telemetry,
         ) = _cap_inspiration_axis_keyword_inputs(
             platform_guides=platform_guides,
@@ -183,19 +379,24 @@ class InspirationKeywordPipeline:
             "parse_salvaged": False,
             "parse_dropped_count": 0,
         }
+        target_platforms = _allocation_target_platforms(capped_targets)
+        if not target_platforms:
+            return [], [], telemetry
+        references = _compact_evidence_links(capped_axes, capped_evidence)
+        aliases = _compact_axis_ids(capped_axes, capped_evidence, existing_axes)
+        telemetry["shortened_axis_ids"] = len(aliases)
         messages = build_inspiration_axis_keyword_prompt(
             profile_digest=profile_digest,
             platform_guides=capped_guides,
             selected_interests=capped_interests,
             existing_axes=capped_axes,
             fresh_evidence=capped_evidence,
-            allocation_targets=allocation_targets,
+            allocation_targets=capped_targets,
             explore_request=explore_request,
         )
         # F2: scale max_tokens with the slot count so high-platform runs (longer
         # core_concepts) don't clip the output. slots use the pre-cap counts the
         # formula names; the value is recorded on telemetry.
-        target_platforms = _allocation_target_platforms(allocation_targets)
         slots = len(list(selected_interests)) * len(target_platforms)
         requested_max_tokens = self._axis_keyword_max_tokens(slots)
         telemetry["max_tokens_requested"] = requested_max_tokens
@@ -233,9 +434,23 @@ class InspirationKeywordPipeline:
         axes, candidates, parse_telemetry = _parse_inspiration_axis_keyword_payload(
             str(getattr(response, "content", "") or ""),
             selected_interests=capped_interests,
-            platforms=list(_allocation_target_platforms(allocation_targets)),
+            platforms=sorted(target_platforms),
         )
         telemetry.update(parse_telemetry)
+        # The candidate drift gate runs later. Apply the same scope to
+        # axes here, before materialization, embedding or persistent upsert.
+        selected_keys = {self._match_text(row["label"]) for row in capped_interests}
+        scoped_axes = [a for a in axes if self._match_text(a.interest_label) in selected_keys]
+        telemetry["unselected_axes_dropped"] = len(axes) - len(scoped_axes)
+        axes = [
+            _restore_evidence_links(axis, references, aliases)
+            for axis in scoped_axes
+            if not _contains_axis_alias(axis.axis_label, aliases)
+        ]
+        telemetry["misplaced_axis_ids_dropped"] = len(scoped_axes) - len(axes)
+        resolved = _resolve_keyword_axes(existing_axes, axes, candidates, aliases)
+        telemetry["unresolved_axis_refs_dropped"] = len(candidates) - len(resolved)
+        candidates = resolved
         if not axes and not candidates:
             telemetry["llm_call_failed"] = True
         return axes, candidates, telemetry
@@ -423,49 +638,74 @@ class InspirationKeywordPipeline:
             return derive_inspiration_axis_id(source_interest, axis_label)
         return ""
 
-    @staticmethod
-    def _axes_for_upsert(axes: Sequence[AxisRow], *, bump_usage: bool) -> list[AxisRow]:
-        now = datetime.now(UTC).isoformat()
-        result: list[AxisRow] = []
-        seen: set[str] = set()
+    @classmethod
+    def _unique_axes(cls, axes: Sequence[AxisRow]) -> list[AxisRow]:
+        """Union examples and evidence under the surviving direction's identity."""
+        by_id: dict[str, AxisRow] = {}
         for axis in axes:
-            if not axis.axis_id or axis.axis_id in seen:
+            if not axis.axis_id:
                 continue
-            seen.add(axis.axis_id)
-            result.append(
-                AxisRow(
-                    interest_label=axis.interest_label,
-                    axis_label=axis.axis_label,
-                    axis_kind=axis.axis_kind,
-                    source=axis.source,
-                    axis_id=axis.axis_id,
-                    interest_id=axis.interest_id,
-                    example_terms=axis.example_terms,
-                    evidence_refs=axis.evidence_refs,
-                    time_sensitive=axis.time_sensitive,
-                    freshness_ttl_days=axis.freshness_ttl_days,
-                    yield_score=axis.yield_score,
-                    admissions=axis.admissions,
-                    use_count=axis.use_count,
-                    status=axis.status,
-                    created_at=axis.created_at or now,
-                    last_used_at=now if bump_usage else axis.last_used_at,
-                    last_refreshed_at=now,
-                )
-            )
-        return result
+            stored = by_id.get(axis.axis_id)
+            if stored is not None:
+                if cls._match_text(axis.interest_label) == cls._match_text(stored.interest_label):
+                    by_id[axis.axis_id] = cls._merge_axis_into(axis, stored)
+                continue
+            by_id[axis.axis_id] = axis
+        return list(by_id.values())
 
-    def _upsert_inspiration_axes(
-        self,
-        axes: Sequence[AxisRow],
-        *,
-        bump_usage: bool,
-    ) -> None:
+    @classmethod
+    def _axes_for_upsert(cls, axes: Sequence[AxisRow], *, now: str) -> list[AxisRow]:
+        """Update timestamps only on directions with new evidence."""
+        return [
+            replace(axis, created_at=axis.created_at or now, last_refreshed_at=now)
+            for axis in cls._unique_axes(axes)
+        ]
+
+    @classmethod
+    def _align_merged_directions(
+        cls,
+        candidates: list[MaterializeCandidate],
+        existing: list[AxisRow],
+        proposals: list[AxisRow],
+        resolved: list[AxisRow],
+    ) -> tuple[list[MaterializeCandidate], list[AxisRow]]:
+        """Count coverage and choose fallback examples from the same rows we credit."""
+        replacements = {
+            (cls._match_text(new.interest_label), new.axis_id): stored
+            for new, stored in zip(proposals, resolved, strict=True)
+            if new.axis_id != stored.axis_id or new.axis_label != stored.axis_label
+        }
+        if not replacements:
+            return candidates, [*existing, *proposals]
+
+        index = cls._build_axis_id_index([*existing, *proposals])
+        aligned: list[MaterializeCandidate] = []
+        for item in candidates:
+            ref = cls._resolve_realized_axis_id(
+                raw_axis_id=item.axis_id,
+                source_interest=item.interest,
+                axis_label=item.axis_label,
+                axis_id_index=index,
+            )
+            survivor = replacements.get((cls._match_text(item.interest), ref))
+            if survivor is not None:
+                item = replace(item, axis_id=survivor.axis_id, axis_label=survivor.axis_label)
+            aligned.append(item)
+        # Try examples from this reply before older examples of the same
+        # direction. The durable rows keep their own evidence order.
+        current = [
+            replace(stored, example_terms=new.example_terms)
+            for new, stored in zip(proposals, resolved, strict=True)
+        ]
+        return aligned, cls._unique_axes([*current, *existing])
+
+    def _upsert_inspiration_axes(self, axes: Sequence[AxisRow]) -> None:
         upserter = getattr(self._db, "upsert_inspiration_axes", None)
         if not callable(upserter) or not axes:
             return
         try:
-            upserter(self._axes_for_upsert(axes, bump_usage=bump_usage), bump_usage=bump_usage)
+            proposals = self._axes_for_upsert(axes, now=self._clock().isoformat())
+            upserter(proposals, bump_usage=False)
         except Exception:
             logger.debug("keyword inspiration axis upsert failed", exc_info=True)
 
@@ -518,6 +758,12 @@ class InspirationKeywordPipeline:
                 if not candidates or not axis.axis_label:
                     resolved.append(axis)
                     continue
+                # A re-proposed library row already has an owner. A similar
+                # neighbor must not take its feedback, even at cosine 1.
+                known = next((row for row in candidates if row.axis_id == axis.axis_id), None)
+                if known is not None:
+                    resolved.append(self._merge_axis_into(axis, known))
+                    continue
                 new_vec = await _vector(axis.axis_label)
                 if not new_vec:
                     resolved.append(axis)
@@ -525,7 +771,7 @@ class InspirationKeywordPipeline:
                 best: AxisRow | None = None
                 best_sim = _AXIS_EMBEDDING_MERGE_THRESHOLD
                 for candidate in candidates:
-                    if candidate.axis_id == axis.axis_id or not candidate.axis_label:
+                    if not candidate.axis_label:
                         continue
                     candidate_vec = await _vector(candidate.axis_label)
                     if not candidate_vec:
@@ -552,24 +798,10 @@ class InspirationKeywordPipeline:
         only a genuinely new cross-domain axis stays ``source='explore'``.
         """
 
-        return AxisRow(
-            interest_label=existing.interest_label,
-            axis_label=existing.axis_label,
-            axis_kind=existing.axis_kind,
-            source=existing.source,
-            axis_id=existing.axis_id,
-            interest_id=existing.interest_id,
+        return replace(
+            existing,
             example_terms=(*existing.example_terms, *new_axis.example_terms),
             evidence_refs=(*existing.evidence_refs, *new_axis.evidence_refs),
-            time_sensitive=existing.time_sensitive,
-            freshness_ttl_days=existing.freshness_ttl_days,
-            yield_score=existing.yield_score,
-            admissions=existing.admissions,
-            use_count=existing.use_count,
-            status=existing.status,
-            created_at=existing.created_at,
-            last_used_at=existing.last_used_at,
-            last_refreshed_at=existing.last_refreshed_at,
         )
 
     def _axis_backfill_last_run(self) -> datetime | None:
@@ -786,8 +1018,14 @@ class InspirationKeywordPipeline:
         ]
 
         allocation = self._inspiration_allocation_targets(selected_interests, platforms)
+        # A shared pass can feed different pools. The model should avoid
+        # the same history that local selection and insertion will check.
+        pools = dict.fromkeys(platforms, query_kind)
+        if keyword_kind_by_platform:
+            pools.update(keyword_kind_by_platform)
         recent_by_platform = {
-            platform: self._host._history(platform)[:30] for platform in platforms
+            platform: self._host._history(platform, keyword_kind=pools[platform])[:30]
+            for platform in platforms
         }
         platform_guides = self._inspiration_platform_guides(
             platforms,
@@ -836,11 +1074,37 @@ class InspirationKeywordPipeline:
             candidates,
         )
 
+        # Snapshot the active word families after the last await. A search may
+        # claim a term while the model is replying or the axes are embedding.
+        axes_to_upsert = new_axes
+        if persist_axes:
+            # Retag freshly-generated axes with the caller's source (explore →
+            # ``source='explore'``) so the axis library records them under that
+            # source and Phase-2 backfill + ``list_inspiration_axes_by_source``
+            # can surface them as the explore lane's own reusable axes (E5).
+            # axis_id is derived from (interest, label), so retagging is stable.
+            if new_axis_source is not None:
+                new_axes = [replace(axis, source=new_axis_source) for axis in new_axes]
+            # ⑥ Embedding near-dup axis merge (Spec Part E), resolved here in the
+            # async layer so the synchronous upsert DAO stays zero-I/O. Preview
+            # (persist_axes=False) never embeds — observation stays read-only.
+            axes_to_upsert, embedding_degraded = await self._resolve_axis_merges(
+                new_axes, existing_axes
+            )
+            report["axis_embedding_degraded"] = embedding_degraded
+
+        candidates, selection_axes = self._align_merged_directions(
+            candidates, existing_axes, new_axes, axes_to_upsert
+        )
         max_keywords = int(self._inspiration_params.max_keywords_per_platform)
         materialized, materialize_telemetry = materialize_platform_keywords(
             candidates,
             allocation,
-            axes=[*existing_axes, *new_axes],
+            axes=selection_axes,
+            recent_keywords_by_platform={
+                platform: self._host._selection_history(platform, keyword_kind=pools[platform])
+                for platform in platforms
+            },
             max_keywords_per_platform=max_keywords,
         )
         hard_gate_rejects = materialize_telemetry.get("hard_gate_rejects")
@@ -898,23 +1162,8 @@ class InspirationKeywordPipeline:
                     )
             report["coverage_shortfall"] = shortfalls
         if persist_axes:
-            # Retag freshly-generated axes with the caller's source (explore →
-            # ``source='explore'``) so the axis library records them under that
-            # source and Phase-2 backfill + ``list_inspiration_axes_by_source``
-            # can surface them as the explore lane's own reusable axes (E5).
-            # axis_id is derived from (interest, label), so retagging is stable.
-            if new_axis_source is not None:
-                new_axes = [replace(axis, source=new_axis_source) for axis in new_axes]
-            # ⑥ Embedding near-dup axis merge (Spec Part E), resolved here in the
-            # async layer so the synchronous upsert DAO stays zero-I/O. Preview
-            # (persist_axes=False) never embeds — observation stays read-only.
-            axes_to_upsert, embedding_degraded = await self._resolve_axis_merges(
-                new_axes, existing_axes
-            )
-            report["axis_embedding_degraded"] = embedding_degraded
-            self._upsert_inspiration_axes(
-                [*axes_to_upsert, *existing_axes], bump_usage=bump_axis_usage
-            )
+            # Reading a direction is neither a use nor fresh evidence for its TTL.
+            self._upsert_inspiration_axes(axes_to_upsert)
 
         keywords_by_platform: dict[str, list[str]] = {platform: [] for platform in platforms}
         metadata_by_platform: dict[str, dict[str, dict[str, object]]] = {
@@ -928,7 +1177,7 @@ class InspirationKeywordPipeline:
                     record.secondary_interest,
                     record.grounding_source,
                 )
-        axis_id_index = self._build_axis_id_index([*existing_axes, *new_axes])
+        axis_id_index = self._build_axis_id_index(selection_axes)
         for item in materialized:
             platform = self._storage_platform_from_materialized(item.metadata.get("source_domain"))
             if platform not in platform_set:
@@ -958,39 +1207,43 @@ class InspirationKeywordPipeline:
                 "grounding_source",
                 grounding_source_by_interest.get(source_interest, ""),
             )
-            metadata["query_kind"] = (
-                keyword_kind_by_platform.get(platform, query_kind)
-                if (keyword_kind_by_platform is not None)
-                else query_kind
-            )
+            metadata["query_kind"] = pools[platform]
             metadata_by_platform[platform][item.keyword] = metadata
 
-        # Apply the same recent-query family guard used by persistence before
-        # reporting or recording realized interests. Preview and production
-        # therefore agree, and a suffix-only replay does not falsely cool down
-        # an interest that produced no usable keyword this round.
-        for platform, words in keywords_by_platform.items():
-            keyword_kind = (
-                keyword_kind_by_platform.get(platform, query_kind)
-                if keyword_kind_by_platform is not None
-                else query_kind
-            )
-            novel_words = self._host._novel_keywords(
-                platform,
-                words,
-                keyword_kind=keyword_kind,
-            )
-            keywords_by_platform[platform] = novel_words
-            metadata_by_platform[platform] = {
-                word: metadata_by_platform[platform][word]
-                for word in novel_words
-                if word in metadata_by_platform[platform]
-            }
+        ledger: dict[str, int] = {}
+        if persist_keywords:
+            for platform, words in keywords_by_platform.items():
+                accepted: set[str] = set()
+                metadata_for_words = metadata_by_platform[platform]
+                inserted = self._host._insert(
+                    platform,
+                    words,
+                    digest,
+                    keyword_kind=pools[platform],
+                    metadata_by_keyword=metadata_for_words,
+                    inserted_words=accepted,
+                )
+                if inserted > 0:
+                    ledger[platform] = inserted
+                keywords_by_platform[platform] = [word for word in words if word in accepted]
+                metadata_by_platform[platform] = {
+                    word: metadata_for_words[word] for word in keywords_by_platform[platform]
+                }
 
+        # Preview tracks the displayed terms. Production credits only rows
+        # accepted by the queue, including when a concurrent insert won a race.
+        realized_metadata = [
+            item for by_keyword in metadata_by_platform.values() for item in by_keyword.values()
+        ]
+        if persist_axes and bump_axis_usage and persist_keywords and realized_metadata:
+            used = [str(item["angle_id"]) for item in realized_metadata if item.get("angle_id")]
+            try:
+                self._db.record_inspiration_axis_usage(used, now=self._clock())
+            except Exception:
+                logger.debug("keyword inspiration axis usage write failed", exc_info=True)
         realized_interest_keys = {
             self._match_text(metadata.get("source_interest"))
-            for platform_metadata in metadata_by_platform.values()
-            for metadata in platform_metadata.values()
+            for metadata in realized_metadata
             if self._match_text(metadata.get("source_interest"))
         }
         realized_interests = [
@@ -1018,30 +1271,9 @@ class InspirationKeywordPipeline:
             ]
             for platform in platforms
         }
-        # F3 (Codex R1 S2): expose the per-keyword metadata (incl. core_concept /
-        # decoration) on the report explicitly. ``metadata_by_platform`` is
-        # otherwise built only for the insert call, and preview returns BEFORE
-        # inserting — so without this the preview path would never surface it.
+        # Include the original concepts and decorations in dry runs as well.
         report["metadata_by_platform"] = metadata_by_platform
 
-        ledger: dict[str, int] = {}
-        if not persist_keywords:
-            return ledger, report
-        for platform, words in keywords_by_platform.items():
-            keyword_kind = (
-                keyword_kind_by_platform.get(platform, query_kind)
-                if keyword_kind_by_platform is not None
-                else query_kind
-            )
-            inserted = self._host._insert(
-                platform,
-                words,
-                digest,
-                keyword_kind=keyword_kind,
-                metadata_by_keyword=metadata_by_platform[platform],
-            )
-            if inserted > 0:
-                ledger[platform] = inserted
         return ledger, report
 
     @classmethod

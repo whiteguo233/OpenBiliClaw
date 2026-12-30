@@ -206,7 +206,9 @@ class JevSemanticFilter:
             )
             for index, content in enumerate(contents)
         ]
-        profile_view = compact_content_prompt_profile_summary(build_profile_summary(profile))
+        profile_view = compact_content_prompt_profile_summary(
+            build_profile_summary(profile), effective_dislikes=profile.preferences.disliked_topics
+        )
         deadline = time.monotonic() + self.config.decision_budget_seconds
         eligible = [index for index, row in enumerate(decisions) if not row.exploration]
         eligible = eligible[: self.config.max_candidates_per_cycle]

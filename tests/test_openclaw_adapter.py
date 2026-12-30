@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -46,6 +48,10 @@ from openbiliclaw.recommendation.engine import Recommendation
 from openbiliclaw.runtime.douyin_producer import DouyinDiscoveryProducer
 from openbiliclaw.soul.profile import InterestTag, PreferenceLayer, SoulProfile
 from openbiliclaw.storage.database import Database
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
+    from typing import Any
 
 
 def test_profile_response_serializes_only_public_fields() -> None:
@@ -817,6 +823,73 @@ async def test_recommend_without_refresh_generates_new_recommendations() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["recommend", "reshuffle", "append_recommendations"])
+async def test_live_bridge_rechecks_unabridged_cards_after_serving(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, soul, *_, engine = _build_adapter()
+    dislikes: list[str] = []
+    monkeypatch.setattr(
+        soul, "get_effective_disliked_topics", lambda: list(dislikes), raising=False
+    )
+    items = [
+        Recommendation(content=DiscoveredContent(bvid="BVgroup", topic_group="综艺")),
+        Recommendation(content=DiscoveredContent(bvid="BVkey", topic_key="综艺")),
+        Recommendation(content=DiscoveredContent(bvid="BVpool", pool_topic_label="综艺")),
+        Recommendation(content=DiscoveredContent(bvid="BVdesc", description="低价速成课程预告")),
+        Recommendation(content=DiscoveredContent(bvid="BVtag", tags=["预售", "低价速成课程"])),
+        Recommendation(content=DiscoveredContent(bvid="BVlabel"), topic_label="综艺"),
+        Recommendation(content=DiscoveredContent(bvid="BVhost", author_name="低价速成课程组")),
+        Recommendation(content=DiscoveredContent(bvid="BVsafe", title="舞台综艺灯光设计")),
+    ]
+
+    async def serve(*_args: object, **_kwargs: object) -> SimpleNamespace:
+        dislikes.extend(["综艺", "低价速成课程"])
+        return SimpleNamespace(items=items)
+
+    for name in (
+        "serve",
+        "reshuffle_recommendations_with_result",
+        "append_recommendations_with_result",
+    ):
+        monkeypatch.setattr(engine, name, serve, raising=False)
+    page = await getattr(adapter, method)(limit=10)
+    assert [card.bvid for card in page.items] == ["BVsafe"]
+    assert "tags" not in asdict(page.items[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["reshuffle", "append_recommendations"])
+@pytest.mark.parametrize("read", ["missing", "fails", "cleared"])
+async def test_legacy_bridge_keeps_profile_dislikes_until_a_newer_read_succeeds(
+    method: str, read: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter, soul, *_, engine = _build_adapter()
+    soul.profile.preferences.disliked_topics = ["综艺", "低价速成课程"]
+
+    def current() -> list[str]:
+        if read == "fails":
+            raise OSError("preference store unavailable")
+        return []
+
+    if read != "missing":
+        monkeypatch.setattr(soul, "get_effective_disliked_topics", current, raising=False)
+
+    async def generate(**_kwargs: object) -> list[Recommendation]:
+        soul.profile.preferences.disliked_topics.clear()
+        return [
+            Recommendation(content=DiscoveredContent(bvid="BVexact", topic_key="综艺")),
+            Recommendation(content=DiscoveredContent(bvid="BVsoft", title="低价速成课程预告")),
+        ]
+
+    legacy = "reshuffle_recommendations" if method == "reshuffle" else method
+    monkeypatch.setattr(engine, legacy, generate, raising=False)
+    page = await getattr(adapter, method)(limit=3)
+    expected = ["BVexact", "BVsoft"] if read == "cleared" else ["BVsoft"]
+    assert [card.bvid for card in page.items] == expected
+
+
+@pytest.mark.asyncio
 async def test_recommend_falls_back_to_cached_rows_when_refresh_times_out() -> None:
     adapter, _, _, database, runtime_controller, _, recommendation_engine = _build_adapter()
     adapter = OpenClawAdapter(
@@ -835,6 +908,195 @@ async def test_recommend_falls_back_to_cached_rows_when_refresh_times_out() -> N
     assert result.items[0].recommendation_id == 31
     assert database.recommendation_list_calls == [3]
     assert recommendation_engine.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_by", ["excluded", "source", "topic", "phrase"])
+async def test_recommend_reaches_cached_cards_beyond_head_before_new_serve(
+    tmp_path: Path, blocked_by: str
+) -> None:
+    adapter, soul, _, _, _, _, engine = _build_adapter()
+    soul.get_effective_disliked_topics = lambda: ["剧透", "带货广告"]  # type: ignore[attr-defined]
+    with closing(Database(tmp_path / "cached.db")) as db:
+        adapter.services.database = db
+        db.initialize()
+        for i in range(8):
+            hidden = i >= 3
+            key = f"BVpast{i}"
+            db.cache_content(
+                key,
+                title=key,
+                source_platform="youtube" if hidden and blocked_by == "source" else "bilibili",
+                topic_group="剧透" if hidden and blocked_by == "topic" else "天文",
+                description="含带货广告" if hidden and blocked_by == "phrase" else "",
+                pool_status="shown",
+                relevance_score=0.9,
+            )
+            db.insert_recommendation(key, expression=f"看看{key}", confidence=0.9)
+        result = await adapter.recommend(
+            limit=2,
+            refresh_if_needed=True,
+            source_platform="bilibili",
+            excluded_item_ids=[f"BVpast{i}" for i in range(3, 8)]
+            if blocked_by == "excluded"
+            else [],
+        )
+        assert [item.bvid for item in result.items] == ["BVpast2", "BVpast1"]
+        assert engine.calls == []
+        assert db.count_recommendations() == 8
+
+
+@pytest.mark.asyncio
+async def test_cached_bridge_history_closes_after_one_full_window_off_event_loop() -> None:
+    from threading import get_ident
+
+    adapter, _, _, db, _, _, engine = _build_adapter()
+    caller = get_ident()
+    readers: list[int] = []
+    closed: list[int] = []
+
+    def windows(*, window_size: int):
+        readers.append(get_ident())
+        try:
+            yield [{"id": i, "bvid": f"BV{i}"} for i in range(1, window_size + 1)]
+            pytest.fail("one full page needs no extra history")
+        finally:
+            closed.append(get_ident())
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=3, refresh_if_needed=True)
+    assert [item.recommendation_id for item in result.items] == [1, 2, 3]
+    assert len(readers) == 1 and closed == readers
+    assert caller != readers[0]
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cached_bridge_history_rechecks_dislikes_changed_while_reading() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    topics: list[str] = []
+    soul.get_effective_disliked_topics = lambda: topics.copy()  # type: ignore[attr-defined]
+    reads: list[int] = []
+
+    def windows(*, window_size: int):
+        reads.append(window_size)
+        if len(reads) == 1:
+            topics.append("剧透")
+        yield [{"id": 1, "bvid": "BV1", "topic_key": "剧透"}]
+        yield [{"id": 2, "bvid": "BV2", "topic_key": "天文"}]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=1, refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV2"]
+    assert len(reads) == 2
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cached_history_keeps_first_page_phrase_fallback_and_never_restores_topics() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    soul.get_effective_disliked_topics = lambda: ["剧透", "带货广告"]  # type: ignore[attr-defined]
+
+    def windows(*, window_size: int):
+        yield [
+            {"id": 1, "bvid": "BV1", "description": "含带货广告"},
+            {"id": 2, "bvid": "BV2", "topic": "剧透"},
+        ]
+        yield [{"id": 3, "bvid": "BV3", "tags": ["带货广告"]}]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=2, refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV1"]
+    assert engine.calls == []
+
+
+@pytest.mark.asyncio
+async def test_cached_history_does_not_keep_rescanning_while_dislikes_change() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    reads: list[int] = []
+    topics: list[str] = []
+    soul.get_effective_disliked_topics = lambda: topics.copy()  # type: ignore[attr-defined]
+
+    def windows(*, window_size: int):
+        reads.append(window_size)
+        assert len(reads) <= 2
+        topics.append("剧透" if len(reads) == 1 else "带货广告")
+        yield [
+            {"id": 1, "bvid": "BV1", "topic": "剧透"},
+            {"id": 2, "bvid": "BV2", "description": "含带货广告"},
+        ]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=1, refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV1REC"]
+    assert reads == [1, 1]
+    assert engine.calls == [(None, 1)]
+
+
+@pytest.mark.asyncio
+async def test_realtime_refresh_keeps_the_existing_history_boundary() -> None:
+    adapter, _, _, db, _, _, engine = _build_adapter()
+
+    def windows(*, window_size: int):
+        pytest.fail("explicit live writing must not scan older pages")
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(
+        limit=1, refresh_if_needed=True, realtime=True, excluded_item_ids=["BV1DB"]
+    )
+    assert [item.bvid for item in result.items] == ["BV1REC"]
+    assert engine.calls == [(None, 1)]
+
+
+@pytest.mark.asyncio
+async def test_bridge_asks_storage_for_only_the_scoped_platform(tmp_path: Path) -> None:
+    delivered: list[str] = []
+
+    class Reader(Database):
+        def iter_pending_recommendation_windows(
+            self, *, window_size: int = 40, source_platform: str = ""
+        ) -> Generator[list[dict[str, Any]], None, None]:
+            with closing(
+                super().iter_pending_recommendation_windows(
+                    window_size=window_size, source_platform=source_platform
+                )
+            ) as pages:
+                for page in pages:
+                    delivered.extend(row["title"] for row in page)
+                    yield page
+
+    adapter, *_ = _build_adapter()
+    with closing(Reader(tmp_path / "platform.db")) as db:
+        adapter.services.database = db
+        db.initialize()
+        for i in range(10):
+            key = f"BV{10 + i}"
+            db.cache_content(
+                key,
+                title=key,
+                source_platform="twitter" if i < 2 else "bilibili",
+                relevance_score=0.9,
+            )
+            db.insert_recommendation(key, confidence=0.9)
+        result = await adapter.recommend(limit=2, source_platform="x", refresh_if_needed=True)
+        assert [item.title for item in result.items] == ["BV11", "BV10"]
+        assert delivered == ["BV11", "BV10"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_history_cannot_restore_a_phrase_outside_the_original_window() -> None:
+    adapter, soul, _, db, _, _, engine = _build_adapter()
+    soul.get_effective_disliked_topics = lambda: ["带货广告"]  # type: ignore[attr-defined]
+
+    def windows(*, window_size: int, source_platform: str = ""):
+        if not source_platform:
+            yield [{"id": 1, "bvid": "yt:1", "source_platform": "youtube"}]
+        yield [{"id": 2, "bvid": "BV2", "source_platform": "bilibili", "description": "含带货广告"}]
+
+    db.iter_pending_recommendation_windows = windows  # type: ignore[attr-defined]
+    result = await adapter.recommend(limit=1, source_platform="bilibili", refresh_if_needed=True)
+    assert [item.bvid for item in result.items] == ["BV1REC"]
+    assert engine.calls == [(None, 1)]
 
 
 @pytest.mark.asyncio
@@ -1736,6 +1998,8 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
     class BootstrapLLM:
         expression_calls = 0
         expression_batch_sizes: list[int] = []
+        expression_ids: list[str] = []
+        expression_titles: list[str] = []
 
         def __init__(self, **_kwargs: object) -> None:
             pass
@@ -1752,13 +2016,20 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
             batch = json.loads(payload)
             type(self).expression_calls += 1
             type(self).expression_batch_sizes.append(len(batch))
+            # All four Douyin IDs in this fixture equal their bvid. The
+            # prompt carries this identity once, even on a non-Bilibili card.
+            assert all("content_id" not in item for item in batch)
+            type(self).expression_ids.extend(item["bvid"] for item in batch)
+            type(self).expression_titles.extend(item["title"] for item in batch)
             return SimpleNamespace(
                 content=json.dumps(
                     [
                         {
-                            "content_id": str(item["content_id"]),
+                            # Exercise the legacy response alias against the
+                            # one identifier the prompt actually sent.
+                            "content_id": item["bvid"],
                             "expression": (
-                                f"{item['content_id']} 把并发补货讲得很具体，"
+                                f"{item['title']} 把并发补货讲得很具体，"
                                 "正好接住你想把系统跑稳的劲头。"
                             ),
                             "topic_label": "把补货链路跑稳",
@@ -1767,7 +2038,7 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
                         # bridge must make this completed subset servable,
                         # rather than spend its interaction budget recursively
                         # split-retrying the remaining durable rows.
-                        for item in batch[:2]
+                        for item in reversed(batch[:2])
                     ],
                     ensure_ascii=False,
                 )
@@ -1975,6 +2246,8 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
     assert callback_calls == 1
     assert BootstrapLLM.expression_calls == 1
     assert BootstrapLLM.expression_batch_sizes == [4]
+    assert BootstrapLLM.expression_ids == [f"r{i}" for i in range(4)]
+    assert set(BootstrapLLM.expression_titles) == {f"连续补货的并发控制 {i}" for i in range(4)}
     assert copy_drain_calls == [(4, 0)]
 
     adapter = OpenClawAdapter(services=services)
@@ -1983,6 +2256,8 @@ async def test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_sp
     assert len(response.items) == 1
     assert response.items[0].bvid.startswith("dy-openclaw-copy-")
     assert response.items[0].reason
+    original_index = response.items[0].bvid.removeprefix("dy-openclaw-copy-")
+    assert response.items[0].reason.startswith(f"连续补货的并发控制 {original_index} ")
     assert BootstrapLLM.expression_calls == 1
     await asyncio.sleep(0)
     assert not [
@@ -2338,6 +2613,205 @@ async def test_delight_feedback_is_durable_and_idempotent() -> None:
     assert first.duplicate is False
     assert second.duplicate is True
     assert first.event_id == second.event_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("platform", "native_id"),
+    [("github", "repository:123"), ("instagram", "user:123"), ("web", "123")],
+)
+async def test_surprise_votes_resolve_the_full_native_id(
+    tmp_path: Path, platform: str, native_id: str
+) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.event_ingress import EventIngressService
+
+    with closing(Database(tmp_path / "native.db")) as db:
+        memory = MemoryManager(tmp_path / "data", database=db)
+        memory.initialize()
+        target = f"{platform}:{native_id}"
+        db.cache_content(target, source_platform=platform, content_id=native_id, title="预期项")
+        db.cache_content(
+            native_id, source_platform="bilibili", content_id=native_id, title="同号项"
+        )
+        sent: list[str] = []
+        adapter = OpenClawAdapter(
+            services=SimpleNamespace(
+                database=db,
+                event_ingress=EventIngressService(memory),
+                runtime_controller=SimpleNamespace(mark_delight_sent=sent.append),
+                soul_engine=object(),
+            )
+        )
+        request = DelightFeedbackRequest(
+            source_platform=platform,
+            content_id=native_id,
+            response="dislike",
+            request_id="original",
+        )
+        first = await adapter.respond_delight(request)
+        assert sent == [target]
+        assert dict(db.conn.execute("SELECT bvid, feedback_type FROM content_cache")) == {
+            native_id: None,
+            target: "dislike",
+        }
+        await adapter.respond_delight(
+            DelightFeedbackRequest(
+                source_platform=platform, content_id=target, response="like", request_id="change"
+            )
+        )
+        assert (await adapter.respond_delight(request)).event_id == first.event_id
+        assert dict(db.conn.execute("SELECT bvid, feedback_type FROM content_cache")) == {
+            native_id: None,
+            target: "like",
+        }
+        assert sent == [target]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [True, False], ids=["native-id", "storage-key"])
+async def test_surprise_view_advances_queue_without_hiding_same_number_elsewhere(
+    tmp_path: Path, native: bool
+) -> None:
+    with closing(Database(tmp_path / "view.db")) as db:
+        db.initialize()
+        key = "zhihu:123"
+        for bvid, platform, score in [(key, "zhihu", 0.97), ("123", "bilibili", 0.82)]:
+            db.cache_content(
+                bvid,
+                title="测试",
+                source_platform=platform,
+                content_id="123",
+                relevance_score=score,
+                style_key="deep_focus",
+                topic_group=bvid,
+            )
+            db.update_pool_copy(bvid, expression="推荐文案", topic_label=bvid)
+            db.update_delight_score(
+                bvid, delight_score=score, delight_reason="推荐文案", delight_hook=bvid
+            )
+        db.mark_delight_notified(key)
+
+        def visible() -> list[str]:
+            return [row["bvid"] for row in db.get_ranked_delight_candidates(include_delivered=True)]
+
+        adapter = OpenClawAdapter(services=SimpleNamespace(database=db))
+        assert visible() == [key]
+        request = DelightFeedbackRequest(
+            bvid="" if native else key, content_id="123", source_platform="zhihu", response="view"
+        )
+        assert (await adapter.respond_delight(request)).action == "viewed"
+        assert visible() == ["123"]
+        assert db.get_seen_content_keys() == set()
+        assert dict(db.conn.execute("SELECT bvid, pool_status FROM content_cache")) == {
+            key: "shown",
+            "123": "fresh",
+        }
+        changes = db.conn.total_changes
+        await adapter.respond_delight(request)
+        assert db.conn.total_changes == changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["view", "none", "ledger-only"])
+async def test_surprise_dismiss_commits_the_selected_platform_once(
+    tmp_path: Path, first: str
+) -> None:
+    with closing(Database(tmp_path / "dismiss.db")) as db:
+        db.initialize()
+        target = "github:repository:23"
+        native = "repository:23"
+        db.cache_content(target, source_platform="github", content_id=native, title="目标")
+        db.cache_content(native, source_platform="bilibili", content_id=native, title="同号")
+        removed: list[str] = []
+
+        def consume(key: str) -> None:
+            removed.append(key)
+            db.mark_delight_seen(key)
+
+        adapter = OpenClawAdapter(
+            services=SimpleNamespace(
+                database=db, runtime_controller=SimpleNamespace(mark_delight_seen=consume)
+            )
+        )
+        if first == "view":
+            db.mark_delight_viewed(target)
+        elif first == "ledger-only":
+            db.mark_items_seen("github", [native])
+        request = DelightFeedbackRequest(
+            source_platform="github", content_id=native, response="dismiss", request_id="remove"
+        )
+        for _ in range(2):
+            assert (await adapter.respond_delight(request)).action == "dismissed"
+        assert removed == [target]
+        assert db.get_seen_content_keys() == {target}
+        assert dict(db.conn.execute("SELECT bvid, delight_seen FROM content_cache")) == {
+            target: 1,
+            native: 0,
+        }
+        assert db.get_feedback_signals() == []
+
+
+def test_surprise_platform_cannot_include_part_of_the_native_id(tmp_path: Path) -> None:
+    with closing(Database(tmp_path / "scope.db")) as db:
+        db.initialize()
+        db.cache_content(
+            "github:repository:123", source_platform="github", content_id="repository:123"
+        )
+        event_id = db.insert_event(
+            "feedback",
+            title="仓库",
+            metadata={
+                "source": "delight_response",
+                "event_namespace": "recommendation",
+                "source_platform": "github:repository",
+                "content_id": "123",
+                "feedback_type": "dislike",
+            },
+        )
+        assert db.project_delight_feedback(event_id) is None
+        assert db.get_feedback_signals() == []
+
+
+@pytest.mark.asyncio
+async def test_surprise_retry_uses_the_committed_platform_and_latest_vote(tmp_path: Path) -> None:
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.runtime.event_ingress import EventIngressService
+
+    with closing(Database(tmp_path / "surprise.db")) as db:
+        memory = MemoryManager(tmp_path / "data", database=db)
+        memory.initialize()
+        for platform in ("zhihu", "v2ex"):
+            db.cache_content(
+                f"{platform}:123", source_platform=platform, content_id="123", title="主题"
+            )
+        sent: list[str] = []
+        adapter = OpenClawAdapter(
+            services=SimpleNamespace(
+                database=db,
+                event_ingress=EventIngressService(memory),
+                runtime_controller=SimpleNamespace(mark_delight_sent=sent.append),
+                soul_engine=object(),
+            )
+        )
+
+        def vote(platform: str, kind: str) -> DelightFeedbackRequest:
+            return DelightFeedbackRequest(
+                source_platform=platform, content_id="123", response=kind, request_id=f"vote-{kind}"
+            )
+
+        first = await adapter.respond_delight(vote("zhihu", "dislike"))
+        await adapter.respond_delight(vote("zhihu", "like"))
+        delayed = await adapter.respond_delight(vote("zhihu", "dislike"))
+        assert delayed.duplicate and delayed.event_id == first.event_id
+        assert dict(db.conn.execute("SELECT item_key, feedback_type FROM content_cache")) == {
+            "zhihu:123": "like",
+            "v2ex:123": None,
+        }
+        assert sent == ["zhihu:123"]
+        with pytest.raises(AdapterValidationError):
+            await adapter.respond_delight(vote("v2ex", "dislike"))
+        assert len(memory.query_events(event_types=["feedback"], limit=5)) == 2
 
 
 class _DurableChatDatabase(_FakeDatabase):

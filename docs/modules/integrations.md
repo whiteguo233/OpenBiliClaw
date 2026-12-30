@@ -38,12 +38,18 @@ OpenClaw bootstrap 与 API/CLI production composition 使用同一组近期供�
 | 任务 | 状态 | 说明 |
 |------|------|------|
 | 经典推荐的平台分散 | ✅ | `build_openclaw_adapter_services()` 把 `scheduler.batch_platform_cap` 传给推荐引擎，缺省为 0。 |
+| 经典推荐的刷新与补位 | ✅ | `refresh_if_needed=True` 时，非实时请求沿用未处理历史的批内顺序，交给存储层先筛来源，再按排除标识和最新避雷项向后补齐。没有合适记录时才尝试从库存取卡。 |
+| 新卡返回前检查 | ✅ | 经典推荐、换批和追加在裁剪字段前用最新偏好检查原卡。旧版本没有读取入口或当次读取失败时，使用请求开始时的偏好副本。 |
+| OpenClaw 单次文案补充 | ✅ | 抖音候选的两个标识相等时模型只收到一个标识。一次请求返回部分文案，已完成的卡可立即使用，其余保留待补，接口不发起拆批重试。 |
 | OpenClaw bootstrap | ✅ | `build_openclaw_adapter_services()` 初始化 database/memory 后立刻用 canonical available 配置共享 LLM gate，再构造任何可调用 provider 的 service；构造 `SoulEngine` 时与 API runtime 一样透传 canonical `database`、`[soul.preference].satisfaction_filter_enabled`，以及 task-scoped `preference_prompt_view / awareness_prompt_view / insight_prompt_view`（默认 `legacy / compact-v1 / legacy`）；其中 Awareness 值只控制 `soul.awareness_confusions`，普通 `soul.awareness` 固定 `legacy`，避免 integration 面使用分裂的持久化、满意度过滤或 cognition rollout 语义；暴露 adapter 前同步调用 controller 的幂等 `run_startup_maintenance()`。OpenClaw direct adapter 不启动 daemon `run_forever()`，因此不 attach `CandidateEvalCoordinator` 或 `ExpressionCopyCoordinator`、不把 producer 标为 coordinator-owned；`recommend(refresh_if_needed=True)` 专用 controller 把首轮 source supply 与 inline claim 固定限制为 4（fetch oversample=1、min eval batch=4、inline evaluator=1），后续调用再继续补货。每次 durable admission 会在同一请求内 await `RecommendationEngine.drain_pending_expression_copy(profile, limit=4, max_extra_requests=0)`：首 batch 的有效 subset 立刻成为 canonical available，未完成行保持 pending 由下一请求续补，避免在 45 秒交互窗口内递归拆分；若该 subset 非空且推荐历史为空，`recommend(refresh_if_needed=True)` 会直接 serve 已复制 pool。若首 batch 全部无效，本次仍可能返回空池并由后续请求重试。该首批限制是 bootstrap 内部策略，不新增 `config.toml` 字段，API daemon 的 coordinator、每轮 60 条 copy drain 与 4× supply oversample 保持不变。 |
 | OpenClaw 价格 / 预算 / 峰谷接线（issue #353） | ✅ | `build_openclaw_adapter_services()` 用 `catalog_for_runtime(config)` 构造 `UsageRecorder(catalog=...)`，让 direct adapter 的 `llm_usage` 也用同一份 provider/model 价目与峰谷窗口；`peak_predicate_for_config(config)` 注入 controller 的 `peak_tariff_predicate`；`llm.cost_aware_routing=true` 时给 registry 挂 `build_cost_ranker(...)`。这些路径与 API runtime 共用 canonical 配置，不新增宿主参数。 |
 | OpenClaw 近期供给接线 | ✅ | bootstrap 构造 `SearchStrategy` 时显式注入共享 `RECENT_SUPPLY_LANE_QUERIES=1` 与 `RECENT_SUPPLY_LANE_PAGE_SIZE=5`；与 API/CLI 使用同一有界 `pubdate` lane，避免 direct adapter 因 composition 漏接而失去近期供给。 |
 | OpenClaw 外部检索配置 | ✅ | 构造灵感供给时使用 `InspirationGroundingKeys.from_discovery_config()` 统一传递当前检索凭据，保持与 API/CLI 的参数协议一致；不增加宿主参数或公开凭据。 |
 | OpenClaw 视觉预热配置 | ✅ | bootstrap 构造 `RecommendationEngine` 时透传视觉画像、关键帧 / 弹幕开关、采样帧数、两个 fetch limit、摘要长度和共享 `BilibiliAPIClient`；默认关闭路径保持 no-op，配置模型切换后的 provenance 重建仍由引擎负责 |
 | Agent Bridge adapter operations | ✅ | 已提供 `sync_account / get_profile / recommend / reshuffle / append_recommendations / submit_feedback / get_delight / respond_delight / get_runtime_status / get_activity_feed / get_platform_availability / chat / get_chat_history / profile edit / probe feedback / saved-list operations`；chat 仍显式固定为 `legacy_direct`，但新增 durable `turn_id`，不提交 API runtime 的 queue、也不持有 worker guard permit。失败转为携带安全 LLM 分类文案的 `AdapterOperationError`，不暴露原始上游细节。 |
+| 惊喜反馈重试 | ✅ | 同一请求跨平台复用会被拒绝。库存更新按持久事件的实际目标执行，过期重试不发送消费通知。 |
+| 惊喜反馈按原站编号定位 | ✅ | 明确指定平台时允许原生编号内含冒号，例如 GitHub 的 `repository:123`。显式 `web` 与通过网页提交的反馈分别处理。 |
+| 浏览和移除惊喜卡 | ✅ | 按平台和完整编号定位目标，浏览推进下次弹窗的候选，永久移除还写入已看账本。重复提交已完成的操作时跳过更新。 |
 | 推荐消费后的 durable inventory 同步 | ✅ | API 与 OpenClaw composition 都给真实 `RecommendationEngine` 注入 post-commit callback；独立 serve DB worker 把 recommendation + shown 在同一短事务提交成功后，callback 直接携带 `pool_counts_after` 更新共享 gate，不再同步重读共享连接。写失败不触发 callback，callback 失败也不改写 durable 提交结果；API 另在响应关键路径外读取精确 canonical snapshot 收敛广播。 |
 | Agent capability manifest | ✅ | `get_capabilities` / `capabilities` 返回 `agent-bridge/v2`、宿主兼容名和完整 skill 名称；`skill.py` 是唯一注册表，防止核心功能只进 HTTP/UI 而漏进 Agent |
 | Agent skill descriptors | ✅ | 已提供协议中立的 26 个 descriptor 与 async handler；OpenClaw 前缀保留为兼容命名 |
@@ -57,6 +63,15 @@ OpenClaw bootstrap 与 API/CLI production composition 使用同一组近期供�
 | Native-save platform adapter contract | ✅ | `saved_sync` 已有 B 站直连实现和六个平台扩展代理；Agent 侧先写本地 membership，只有显式 `allow_state_changing=true` 才运行 native sync，目标和错误状态由后端 adapter 统一归一化。 |
 
 ## 公开 API
+
+`OpenClawAdapter.recommend()` 的输出字段不变。批量文案提示以 `bvid` 标识候选，`content_id` 相同时不重复发送。回归用例 `test_openclaw_bootstrap_one_shot_keeps_partial_copy_durable_without_split_retry` 验证取回的推荐语与原候选标识对应。
+
+`OpenClawAdapter.recommend(refresh_if_needed=True, realtime=False)` 在刷新后分段读取尚未处理的历史推荐。文件库的游标在同一工作线程内打开、筛选和关闭。满页即停，有合适的结果时可返回不足一页的清单。整体都没有干净候选时，只恢复原始首段中仅命中短语的项，精确避雷始终排除。读取中避雷表变化时重读一次，再变化只过滤。显式实时写作及仅有单页接口的旧库不扩读。导演模式保留独立的整屏选择与恢复流程。
+
+指定 `source_platform` 时优先使用支持来源筛选的历史游标。适配器仍检查返回值。仅余短语候选时，再读一次全平台首段核对编号，避免把更早的短语命中当成原始首段。旧游标沿用逐行筛选。
+使用内置存储时，待展示记录还提供 `author_name`。两种作者名分别参与短语检查，返回卡片优先使用通用作者名。
+
+`recommend()`、`reshuffle()` 与 `append_recommendations()` 返回新卡前会重新取避雷表。即使读到空列表也以本次读取为准。原始主题、标签、简介和两种作者名参与检查，返回结构不变。平台和调用方提供的排除名单仍在输出前核对。
 
 ### Native-save 平台集成边界
 
@@ -124,12 +139,15 @@ skills = build_openclaw_skills(adapter)
   serializer 一律排除画像；详见 [画像使用登记表](../profile-usage.md)。
 - `recommend(limit=5, refresh_if_needed=False, source_platform="", excluded_item_ids=[])`：
   输出同时携带 Bilibili 兼容别名和 `item_key/content_id/source_platform/content_type/body_text`
-  等多源字段。经典模式选取新批次时沿用 API 和 CLI 的同平台软上限。读取历史推荐时保持原顺序。
+  等多源字段。经典模式选取新批次时沿用 API 和 CLI 的同平台软上限。历史保持原顺序，刷新后可向后找符合本次条件的卡片。
 - `reshuffle(...)` / `append_recommendations(...)`：对应当前 UI 的换一批和追加分页能力
 - `restore_recommendations(stream_ref="openclaw", batch_ref="", source_platform="")`：导演开启时只恢复已提交整屏，不重新选择候选。
 - `present_recommendations(batch_ref, ack_id, item_keys)`：宿主确认真实可见子集，稳定 `ack_id` 保证重试不重复曝光。工具返回或 Agent 读取内容不构成曝光证据。
 - `submit_feedback(request)`：trim 后非空、最长 400 字符的 `request_id` 必填，并在 `openclaw` producer namespace 内唯一；adapter 不生成默认值。durable event 首写与 recommendation 投影提交后 operation 即成功，后续认知记录、内容反馈 owner drain 和摘要刷新只决定 `processing=completed/queued`，失败不会撤销或误报已经提交的反馈。相同 ID 携带不同 recommendation/type/note 会返回 validation conflict，绝不覆盖第一份 payload。同一请求重发时，适配器按原事件 ID 修复未完成的卡片写入。已经记录的后续选择优先，反馈时间取自事件。
 - `get_delight()` / `respond_delight(request)`：支持 `view/like/dislike/dismiss/chat`；like/dislike/dismiss 要求稳定 `request_id`
+- `respond_delight(request)` 的点赞和点踩按原事件中的平台与编号更新唯一内容。消费通知使用库存中的 BVID。客户端收到重复回执时，内容可能已有更晚的反馈。
+- 只传 `content_id` 时，建议同时传 `source_platform`。可传完整内容键或原站编号。点赞、点踩事件的 `delight_target_platform` 记录调用方声明的平台，未指定时为空。旧事件保持原有解析方式。
+- `respond_delight(request)` 的 `view` 将卡设为已读并释放新候选名额，`dismiss` 还阻止同一内容返回普通推荐。成功响应沿用原格式。对同号内容，请明确传来源平台或库存键。
 - `get_runtime_status()`
 - `get_activity_feed()` / `get_platform_availability()`：复用当前 API 的活动流和平台库存快照
 - `chat(request)` / `get_chat_history()`：成功返回 `ChatResponse`，并通过显式 `legacy_direct` 保持原有

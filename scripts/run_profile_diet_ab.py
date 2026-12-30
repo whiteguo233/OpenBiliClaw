@@ -61,8 +61,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+
+if TYPE_CHECKING:
+    from openbiliclaw.soul.profile import SoulProfile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -3638,6 +3641,17 @@ def _build_engine(
         _RelatedInterestRecall,
     )
     from openbiliclaw.discovery.strategies._utils import build_profile_summary
+    from openbiliclaw.soul.profile_views import omit_empty_content_profile_fields
+
+    # Candidate transport comparisons hold non-candidate context constant.
+    # Send the same profile to the control arm (including to a real provider)
+    # instead of normalizing the audit digests after the fact. Ordinary legacy
+    # replay and the application's production rollback keep their old bytes.
+    align_control_profile = (
+        evaluation_candidate_transport == "production"
+        and isinstance(llm_service, _DeterministicLLMService)
+        and llm_service._candidate_transport_audit_enabled
+    )
 
     class ReplayDiscoveryEngine(ContentDiscoveryEngine):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -3688,15 +3702,19 @@ def _build_engine(
                 return None
             return [dict(item) for item in examples]
 
-        def _recent_viewed_content_keys(self) -> set[str]:
+        def _recent_viewed_content_keys(self, contents: Sequence[object]) -> set[str]:
+            # Pair both arms on the fixed replay sample, including repair calls.
             return set()
 
-        def _evaluation_profile_summary(self, profile: object) -> dict[str, object]:
+        def _evaluation_profile_summary(self, profile: SoulProfile) -> dict[str, object]:
             if bool(getattr(self, "_replay_legacy_profile", False)):
                 return build_profile_summary(profile)
             # Production owns the compact view. Applying the transform again
             # would let replay drift if it ever stops being idempotent.
-            return ContentDiscoveryEngine._evaluation_profile_summary(profile)
+            summary: dict[str, object] = ContentDiscoveryEngine._evaluation_profile_summary(profile)
+            if align_control_profile:
+                summary = omit_empty_content_profile_fields(summary)
+            return summary
 
         async def _related_interests_for_content(
             self,

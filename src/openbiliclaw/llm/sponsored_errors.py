@@ -176,6 +176,28 @@ def find_sponsored_error(error: BaseException) -> SponsoredError | None:
     return None
 
 
+def blocks_sponsored_repair(error: BaseException) -> bool:
+    """Recognize typed rejections that cannot be fixed by editing one prompt.
+
+    The provider has already applied its own wait and fallback policies.
+    Leave input size, content and transient transport failures to the caller.
+    """
+    return isinstance(
+        find_sponsored_error(error),
+        (
+            SponsoredAuthError,
+            SponsoredBalanceLowError,
+            SponsoredContractMismatchError,
+            SponsoredKeychainInteractionError,
+            SponsoredLedgerTamperedError,
+            SponsoredPolicyInvalidError,
+            SponsoredQuotaExceededError,
+            SponsoredRateLimitedError,
+            SponsoredUnsupportedTaskError,
+        ),
+    )
+
+
 def sponsored_budget_failure(exc: BaseException) -> tuple[str, str] | None:
     """Return a safe message and stable code only for a confirmed shared budget failure."""
     from openbiliclaw.sponsored_status import GUIDANCE

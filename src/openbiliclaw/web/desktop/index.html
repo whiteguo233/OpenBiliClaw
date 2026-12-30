@@ -153,54 +153,54 @@
     <main class="layout" id="home">
       <section class="main-col" id="homePage" aria-label="推荐首页" data-od-id="recommendation-home">
         <section class="delight" id="delightBanner" data-od-id="delight-banner">
-          <div class="thumb" id="delightThumb" role="button" tabindex="0" aria-label="打开当前惊喜推荐"></div>
+          <div class="thumb" id="delightThumb" aria-label="打开当前惊喜推荐"></div>
           <div class="delight-body">
             <div class="delight-meta">
               <p class="eyebrow">惊喜推荐</p>
               <div class="delight-queue-tools" aria-label="惊喜推荐队列管理">
                 <div class="delight-nav" aria-label="惊喜推荐队列导航">
-                  <button class="icon-btn" data-delight="prev" type="button" aria-label="上一条惊喜推荐">‹</button>
-                  <span id="delightCount">1/1</span>
-                  <button class="icon-btn" data-delight="next" type="button" aria-label="下一条惊喜推荐">›</button>
+                  <button class="icon-btn" data-delight="prev" type="button" aria-label="上一条惊喜推荐" disabled>‹</button>
+                  <span id="delightCount">0/0</span>
+                  <button class="icon-btn" data-delight="next" type="button" aria-label="下一条惊喜推荐" disabled>›</button>
                 </div>
-                <button class="delight-dismiss-btn" data-delight="dismiss" type="button" aria-label="看过了，不再推荐" title="看过了，不再推荐">
+                <button class="delight-dismiss-btn" data-delight="dismiss" type="button" aria-label="看过了，不再推荐" title="看过了，不再推荐" disabled>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
                 </button>
               </div>
             </div>
             <div class="delight-copy">
-              <h3 id="delightTitle">你可能会意外喜欢：县域经济的债务齿轮</h3>
+              <h3 id="delightTitle">暂无惊喜推荐</h3>
               <p id="delightStats" class="video-stats" hidden></p>
               <p id="delightPublished" class="published-time" hidden></p>
               <div id="delightExcerpt" class="delight-excerpt" hidden>
                 <p id="delightExcerptText" class="delight-excerpt-text"></p>
                 <button id="delightExcerptToggle" class="delight-excerpt-toggle" type="button" aria-expanded="false" aria-controls="delightExcerptText" hidden>展开正文</button>
               </div>
-              <p id="delightReason">你最近的轨迹同时出现了宏观债务、地方财政和长叙事内容，这条把它们咬合得很清楚。</p>
+              <p id="delightReason"></p>
               <div class="delight-chat-turns" id="delightTurns" hidden></div>
             </div>
           </div>
           <div class="delight-actions" aria-label="惊喜推荐操作">
             <div class="delight-main-actions" aria-label="打开或讨论这条推荐">
-                <button class="small-btn" data-delight="view" type="button">去看看</button>
+                <button class="small-btn" data-delight="view" type="button" disabled>去看看</button>
                 <div class="comment-field"><input id="delightCommentInput" placeholder="想围绕这条聊什么？" aria-label="想围绕这条聊什么？"></div>
-                <button class="small-btn composer-cancel" data-delight="cancel-comment" type="button" aria-label="返回" title="返回">‹</button>
-                <button class="small-btn chat-action" data-delight="chat" type="button">聊一聊</button>
+                <button class="small-btn composer-cancel" data-delight="cancel-comment" type="button" aria-label="返回" title="返回" disabled>‹</button>
+                <button class="small-btn chat-action" data-delight="chat" type="button" disabled>聊一聊</button>
               </div>
               <div class="delight-feedback-actions card-feedback-icons" aria-label="反馈这条推荐">
-                <button class="feedback-icon-btn" data-delight="like" type="button" aria-label="喜欢" title="喜欢" aria-pressed="false">
+                <button class="feedback-icon-btn" data-delight="like" type="button" aria-label="喜欢" title="喜欢" aria-pressed="false" disabled>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M7 10v10"/><path d="M15 5.2 14 10h5.4a1.8 1.8 0 0 1 1.7 2.2l-1.5 6A2.4 2.4 0 0 1 17.3 20H7"/><path d="M7 10l4.5-5.3A2 2 0 0 1 15 6v4"/></svg>
                 </button>
                 <span class="feedback-separator" aria-hidden="true">/</span>
-                <button class="feedback-icon-btn" data-delight="dislike" type="button" aria-label="不感兴趣" title="不感兴趣">
+                <button class="feedback-icon-btn" data-delight="dislike" type="button" aria-label="不感兴趣" title="不感兴趣" disabled>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="M17 14V4"/><path d="M9 18.8 10 14H4.6a1.8 1.8 0 0 1-1.7-2.2l1.5-6A2.4 2.4 0 0 1 6.7 4H17"/><path d="M17 14l-4.5 5.3A2 2 0 0 1 9 18v-4"/></svg>
                 </button>
                 <span class="feedback-separator" aria-hidden="true">/</span>
-                <button class="feedback-icon-btn watch-later-btn" data-delight="watch-later" type="button" aria-label="稍后再看" title="稍后再看" aria-pressed="false">
+                <button class="feedback-icon-btn watch-later-btn" data-delight="watch-later" type="button" aria-label="稍后再看" title="稍后再看" aria-pressed="false" disabled>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3.2 1.9"/></svg>
                 </button>
                 <span class="feedback-separator" aria-hidden="true">/</span>
-                <button class="feedback-icon-btn favorite-btn" data-delight="favorite" type="button" aria-label="收藏" title="收藏" aria-pressed="false">
+                <button class="feedback-icon-btn favorite-btn" data-delight="favorite" type="button" aria-label="收藏" title="收藏" aria-pressed="false" disabled>
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.6l2.65 5.37 5.93.86-4.29 4.18 1.01 5.9L12 17.1l-5.31 2.8 1.01-5.9L3.41 9.83l5.93-.86z"/></svg>
                 </button>
               </div>

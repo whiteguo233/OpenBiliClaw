@@ -43,6 +43,7 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 历史搜索 | ✅ | 长文本优先显示关键词附近的原话，保留用户与助手角色。空间不足时整行省略较旧记录，两类来源都能显示最近的命中。 |
 | M1 JSON Schema 工具注册表 | ✅ | `agent/tools/registry.py`：`Tool`（name / description / JSON Schema parameters / permission_level / handler）+ `ToolRegistry`（注册、按 skill 白名单 `subset()`、按权限 `filter_by_permission()`、`llm_schemas()` 渲染 OpenAI 格式、`legacy_schemas()` 渲染旧扁平格式、参数校验 + 同步/异步 dispatch） |
 | M1 SOURCE_TOOLS 迁移 | ✅ | `agent/tools/source_tools.py` 是 probe_web_source / create_source / list_sources / toggle_source 的唯一事实来源（JSON Schema + 权限级：probe/list=read，create/toggle=hard_write）；`sources/tools.py` 保留 `SOURCE_TOOLS` 旧扁平结构与 `SourceToolDispatcher` 同步接口。读取沿用原处理器，写入仍需审批 |
 | M1 原生 function calling | ✅ | 见 [llm 模块](llm.md)：OpenAI 系 chat-completions flavor 原生 FC，其余 provider 走 prompt 模拟兜底 |
@@ -63,6 +64,8 @@ M9 交付移动 Web（`web/js/views/chat.js`）与插件 popup（`extension/popu
 | 指定原文与结论归属 | ✅ | 引用的 URL 通过核对后，再按所引片段核对明确标识、逐字引文、版本和条件。可识别的不符改为说明缺口，不额外请求模型。 |
 | 深度搜索的证据核对 | ✅ | 区分单站深读与跨站核对。仅限指定链接的研究逐条检查引用，原文齐全时只纠正回答，不重复取材。[回归与边界](../verification/2026-12-14-chat-depth.md) |
 | 多平台内容研究 | ✅ | 明确要求列全时跟随游标，要求打开第一条或逐条打开时按实际 URL 调用阅读工具，两者共用回合步数预算。空页会保留实际平台筛选。跟进有序清单时复核对应原链接，逐字引用直接使用读取结果。明确询问材料层级时补上实际取得的简介、标题等。用户点名 owner/repo 并要求对照本地与线上材料时，读对应的本地身份与原仓库链接，都会出现在工具轨迹中。默认口味伙伴在当前回合组合本地检索、平台搜索、原文阅读和按引用追问；[用户场景](../plans/2026-12-03-chat-content-research-spec.md) |
+| 公开来源与长文分页 | ✅ | 搜索、网页和内容读取按本轮工具上限保留完整来源。使用实际 JSON 长度决定正文与下次续读位置。 |
+| 记忆读取预算 | ✅ | `read_memory` 使用紧凑 JSON，分页预留定位信息和下一页偏移量。外层工具截断标记也计入字符上限。 |
 | 公开网页与聊天笔记 | ✅ | search_web/read_webpage 按需联网并保留来源；agent_notes 可检索、CAS 更正和审批删除，后续聊天按权限注入有界引用 |
 | 选购核对 | ✅ | 在本轮已读材料中核对完整型号、规格、独立实测和在售报价；预算或报价有缺口时给带来源的候选。 |
 | 对话收敛 | ✅ | 所有角色共享需求优先规则；口味探寻师只在用户主动探索时访谈，信息够用即总结，连续两轮提问后先收敛。详见下文 Skill 体系 |
@@ -326,7 +329,7 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 | `read_content(item_key 或 url, scope?, offset?, chars?)` | read | 本地按身份分段读取；指定 scope 和 URL 可在本地按原链接复核。仅传 URL 时可读取公开网页，B 站指定分集及 YouTube 的字幕、GitHub 公开 README、Bangumi 分集资料、V2EX 正文和本轮平台原帖。用 next_offset 续读。 |
 | `search_web` | read | 按公开 query 搜索网页，返回标题、完整 URL、摘要与来源，失败不伪装成无结果 |
 | `read_webpage` | read | 阅读 HTTP(S) 公开 HTML/文本，逐跳校验并绑定公开 IP，返回最终 URL、标题、正文和截断状态 |
-| `search_history` | read | 历史对话（`chat_turns` 新增 `Database.search_chat_turns()`）+ 行为事件（`query_events`）关键词/时间范围检索 |
+| `search_history` | read | 按关键词和时间范围查询对话（`Database.search_chat_turns()`）和行为事件（`query_events`），按本轮字符上限分配空间 |
 | `get_recommendations` | read | 推荐池头部只读预览（`get_pool_candidates` / `get_pool_candidates_for_platform`），返回内容身份与完整链接供保存使用，不消耗池、不标记已展示 |
 | `get_watch_history` | read | 本地内容历史（clicked/shown/removed 投影）与收藏/稍后再看清单，返回内容身份及实际推荐记录 ID（如有），不触发真实抓取 |
 | `query_discovery_pool` | read | discovery 候选池库存：可服务数、待处理数、有货平台、可选抽样 |
@@ -342,6 +345,14 @@ result = registry.dispatch_sync("save_note", {...})  # 旧同步调用方
 | `update_config` | hard_write | 配置修改（M7 起真写入）：白名单内已存在标量键（文本/数字/布尔），密钥类与路径/存储类一律拒绝；批准后经 API `config_update_hook` 提交单字段补丁，复用设置页保存锁、应用队列与 last-good 回滚；实际热重载失败会返回失败并结束审批为 failed |
 
 默认口味伙伴通过既有 Agent 聊天 API 向桌面 Web、移动 Web 与浏览器扩展提供研究工具。独立 CLI 的旧版单轮对话不接入这组工具。用户明确限定只用收藏时，可用范围收紧到本地清单；用户取得的材料与研究检索动作不会被标记为推荐已展示。
+
+`AgentLoop` 派发调用时只在当前异步上下文传递工具结果上限，并行检索沿用本轮值。`search_web` 和 `read_webpage` 不读取本地配置或用户上下文，最多返回 3,500 字符，外层预算更小时按较小值。搜索摘要超限时缩短，整条链接放不下时尝试后面的完整来源。网页可省略末尾商品线索并标记 `truncated`，保留完整来源和引用说明。必需信息或报价条件放不下时明确失败。
+
+`read_content` 续读按返回正文的原始字符数推进 `next_offset`，引号、换行和控制字符的 JSON 转义只计入结果预算。分页、网页正文和笔记预览共用 `fit_text_payload`，完整内容优先，超限时才按实际渲染结果查找可用前缀。工具内的 `truncated` 描述资料是否完整，外层事件的同名标记表示 AgentLoop 是否另行裁切。
+
+`search_history` 默认每类查 10 条，`limit` 上限仍为 50。查询与排序不变。工具按本轮 `tool_result_max_chars` 返回完整的对话行与事件行，优先从较多的一类减去最旧整条，并标记截断。仅剩最新记录仍超限时，单字段的 80 字符上限可缩至 40 或 20。用户消息、助手回复和事件标题分别摘录。关键词在前缀以外时，短词取至多 64 字符的上下文，长词可用满单字段上限，按字面匹配并忽略 ASCII 大小写。只匹配 URL、元数据或数据库通配符时不补出隐藏字段。见[历史搜索回放](../testing/2026-12-27-token-quality.md#历史搜索)。
+
+`read_memory` 的 `max_chars` 默认 3,000，上限 8,000，同时受 `agent.tool_result_max_chars` 限制。整层原始 JSON 放不下时会提示用 `json_pointer` 缩小范围。精确字段超限直接返回错误。按笔记键读取时优先保证原值完整，可超过本次请求的 `max_chars`，仍须符合工具上限。超大笔记列表按 `next_offset` 继续，遇到 `value_truncated` 时先按层和键读原文，再使用 `expected_value`。
 
 大体量画像/历史由工具按需查询，结果有长度上限。少量显式保存的聊天笔记
 通过 `render_agent_notes_prompt()` 作为有界 JSON 引用进入当前用户上下文；只有

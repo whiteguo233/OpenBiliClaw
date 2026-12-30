@@ -31,7 +31,7 @@ from openbiliclaw.llm.service import LLMServiceError
 from .research_followups import ordinal_sentence_request
 from .research_turn import ResearchTurn
 from .tool_text import ToolTextGuard, explicit_tool_requests, preserves_tool_text
-from .tools.registry import tool_user_message, validate_tool_arguments
+from .tools.registry import tool_result_limit, tool_user_message, validate_tool_arguments
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
@@ -617,6 +617,7 @@ class AgentLoop:
                 for i, call in enumerate(calls):
                     yield _call_event(call, step + i)
                 message_token = tool_user_message.set(raw_request)
+                limit_token = tool_result_limit.set(self._tool_result_max_chars)
                 try:
                     async with asyncio.TaskGroup() as group:
                         pending = [
@@ -624,6 +625,7 @@ class AgentLoop:
                             for c in calls
                         ]
                 finally:
+                    tool_result_limit.reset(limit_token)
                     tool_user_message.reset(message_token)
             for i, call in enumerate(calls):
                 if parallel:
@@ -761,6 +763,7 @@ class AgentLoop:
                     remaining_total = max(0.01, deadline - time.monotonic())
                     call_timeout = min(self._tool_timeout_seconds, remaining_total)
                     message_token = tool_user_message.set(raw_request)
+                    limit_token = tool_result_limit.set(self._tool_result_max_chars)
                     try:
                         result = await asyncio.wait_for(
                             research.dispatch(call.name, call.arguments),
@@ -778,6 +781,7 @@ class AgentLoop:
                             error="tool_timeout",
                         )
                     finally:
+                        tool_result_limit.reset(limit_token)
                         tool_user_message.reset(message_token)
                 content, truncated = self._truncate_result(result.content)
                 ordered_titles = research.observe(
@@ -1063,7 +1067,8 @@ class AgentLoop:
     def _truncate_result(self, content: str) -> tuple[str, bool]:
         if len(content) <= self._tool_result_max_chars:
             return content, False
-        return content[: self._tool_result_max_chars] + "…（结果已截断）", True
+        marker = "…（结果已截断）"
+        return content[: self._tool_result_max_chars - len(marker)] + marker, True
 
 
 def _summarize_tool_call(name: str, arguments: dict[str, Any], *, max_chars: int = 120) -> str:

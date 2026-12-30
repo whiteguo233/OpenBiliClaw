@@ -1,5 +1,6 @@
 """Tests for embedding cache and service helpers."""
 
+import random
 import sqlite3
 from pathlib import Path
 
@@ -18,6 +19,24 @@ from openbiliclaw.llm.embedding import (
     split_l2_model_namespace,
 )
 from openbiliclaw.llm.gemini_provider import GeminiProvider
+
+
+def test_prepared_embeddings_keep_pairwise_scores_exact_after_source_mutation() -> None:
+    from openbiliclaw.llm.embedding import PreparedEmbedding
+
+    rng = random.Random(441)
+    vectors = [[rng.uniform(-1, 1) for _ in range(37)] for _ in range(19)]
+    vectors.extend([[1.0], [-1.0], [2.0, 3.0], [], [0.0], [1e308], [1e-250], [float("nan")]])
+    prepared = [PreparedEmbedding(vector) for vector in vectors]
+    coordinates = tuple(vectors[0])
+    expected = [[cosine_similarity(a, b) for b in vectors] for a in vectors]
+    for vector in vectors:
+        vector.clear()
+
+    assert all(entry.usable for entry in prepared[:-5])
+    assert prepared[0].coordinates == coordinates
+    assert not any(entry.usable for entry in prepared[-5:])
+    assert [[a.similarity(b) for b in prepared] for a in prepared] == expected
 
 
 class _FakeEmbedProvider:
@@ -163,6 +182,17 @@ async def test_probe_true_when_provider_returns_vector() -> None:
     assert provider.calls  # the provider was actually hit
 
 
+async def test_probe_counts_unusable_vectors_as_failures_without_reporting_ready() -> None:
+    provider = _ScriptedEmbedProvider([[0.0], [float("nan")], [1.0]])
+    service = EmbeddingService(
+        provider, model="probe", breaker_failure_threshold=2, breaker_cooldown_seconds=60
+    )
+    assert not await service.probe()
+    assert not await service.probe(raise_on_error=True)
+    assert not await service.probe()
+    assert len(provider.calls) == 2
+
+
 async def test_probe_false_when_provider_returns_empty() -> None:
     # Empty vector = transient/upstream failure (e.g. bge-m3 not pulled).
     provider = _FakeEmbedProvider(vector=[])
@@ -188,6 +218,27 @@ async def test_probe_bypasses_cache_and_hits_provider_each_call() -> None:
     await service.probe()
 
     assert len(provider.calls) == 2
+
+
+@pytest.mark.parametrize("bad", [[0.0, -0.0], [1e-60], [1e60], [10**400]])
+async def test_unusable_embedding_cannot_poison_text_or_persistent_cache(
+    tmp_path: Path, bad: list[float]
+) -> None:
+    cache = EmbeddingCache(tmp_path / "vectors.db")
+    cache.initialize()
+    try:
+        provider = _ScriptedEmbedProvider([bad, [0.0, 1.0]])
+        service = EmbeddingService(provider, model="text-v1", persistent_cache=cache)
+        assert await service.embed("海洋观测") == []
+        assert not service.lookup_cached("海洋观测")
+        assert service.embedding_dimension == 0
+        assert cache.get("海洋观测", model=service.cache_model_namespace) is None
+        assert await service.embed("海洋观测") == [0.0, 1.0]
+        assert await service.embed("海洋观测") == [0.0, 1.0]
+        assert len(provider.calls) == 2
+        assert cache.get("海洋观测", model=service.cache_model_namespace) == [0.0, 1.0]
+    finally:
+        cache.close()
 
 
 def test_embedding_cache_get_rejects_non_list_payload(tmp_path: Path) -> None:
@@ -317,6 +368,49 @@ async def test_embed_image_caches_and_reuses_vector(tmp_path: Path) -> None:
     assert cache.get(key, model="gemini-embedding-2#dim=1024") == pytest.approx(first, rel=1e-6)
 
 
+async def test_zero_images_and_documents_do_not_populate_the_cache(tmp_path: Path) -> None:
+    cache = EmbeddingCache(tmp_path / "media.db")
+    cache.initialize()
+    try:
+        provider = _FakeImageEmbedProvider(vector=[0.0], image_vector=[-0.0, 0.0])
+        service = EmbeddingService(
+            provider, model="gemini-embedding-2", persistent_cache=cache, multimodal_enabled=True
+        )
+        assert await service.embed_document("观众的弹幕") == []
+        assert await service.embed_image(b"fake") == []
+        assert not service.lookup_cached_document("观众的弹幕")
+        assert not service.lookup_cached_image(image_embedding_cache_key(b"fake"))
+        assert cache.count() == 0
+        assert len(provider.calls) == len(provider.image_calls) == 1
+    finally:
+        cache.close()
+
+
+def test_float32_cache_checks_direction_after_rounding(tmp_path: Path) -> None:
+    cache = EmbeddingCache(tmp_path / "bounds.db")
+    cache.initialize()
+    try:
+        tie = 2.0**-150
+        largest = float.fromhex("0x1.fffffep+127")
+        with pytest.raises(ValueError):
+            cache.put("tie", [-tie, tie], model="m")
+        cache.put_many(
+            [
+                ("tie", [tie], "m"),
+                ("tiny", [2.0**-149], "m"),
+                ("max", [largest, -largest], "m"),
+                ("huge", [2.0**128], "m"),
+                ("keep", [tie, 1.0], "m"),
+            ]
+        )
+        assert cache.count() == 3
+        assert cache.get("tiny", model="m") == [2.0**-149]
+        assert cache.get("max", model="m") == [largest, -largest]
+        assert cache.get("keep", model="m") == [0.0, 1.0]
+    finally:
+        cache.close()
+
+
 async def test_embed_image_skips_cache_on_empty_vector() -> None:
     provider = _FakeImageEmbedProvider(image_vector=[])
     service = EmbeddingService(
@@ -407,6 +501,30 @@ def test_blob_vector_rejects_malformed_payloads() -> None:
     assert decode_embedding_vector_blob("not bytes") is None
 
 
+@pytest.mark.parametrize("bad", [[0.0, -0.0], [float("nan"), 1.0], [float("inf")]])
+async def test_bad_blob_is_a_miss_and_healthy_result_replaces_it(
+    tmp_path: Path, bad: list[float]
+) -> None:
+    cache = EmbeddingCache(tmp_path / "legacy.db")
+    cache.initialize()
+    try:
+        provider = _FakeEmbedProvider(vector=[1.0, 0.0])
+        service = EmbeddingService(provider, model="demo", persistent_cache=cache)
+        blob = encode_embedding_vector_blob(bad)
+        cache.conn.execute(
+            "INSERT INTO embedding_cache (text_key, model, vector, encoding, dimension) "
+            "VALUES (?, ?, ?, 1, ?)",
+            ("纸艺", service.cache_model_namespace, blob, len(bad)),
+        )
+        cache.conn.commit()
+        assert not service.lookup_cached("纸艺")
+        assert await service.embed("纸艺") == [1.0, 0.0]
+        assert provider.calls == ["纸艺"]
+        assert cache.get("纸艺", model=service.cache_model_namespace) == [1.0, 0.0]
+    finally:
+        cache.close()
+
+
 def test_payload_decode_handles_json_and_blob_and_mixed() -> None:
     json_payload = "[0.1, 0.2, 0.3]"
     blob_payload = encode_embedding_vector_blob([0.1, 0.2, 0.3])
@@ -419,6 +537,33 @@ def test_payload_decode_handles_json_and_blob_and_mixed() -> None:
     )
     assert decode_embedding_vector_payload(b"\x00\x01not-a-vector") is None
     assert decode_embedding_vector_payload('[1, "oops", 3]') is None
+
+
+def test_embedding_migration_skips_unreadable_numbers_and_keeps_following_rows(
+    tmp_path: Path,
+) -> None:
+    cache = EmbeddingCache(tmp_path / "migration.db")
+    cache.initialize()
+    try:
+        cache.conn.executemany(
+            "INSERT INTO embedding_cache (text_key, vector, model, encoding) VALUES (?, ?, 'v', 0)",
+            [
+                ("huge", "[" + "1" * 5000 + "]"),
+                ("nested", "[" * 2500 + "1" + "]" * 2500),
+                ("zero", "[0.0, 0.0]"),
+                ("underflow", "[1e-60]"),
+                ("ok", "[1.0, 0.0]"),
+            ],
+        )
+        cache.conn.commit()
+        result = cache.migrate_encoding(batch_size=2)
+        assert result["skipped_corrupt"] == 4
+        assert result["migrated"] == 1
+        assert cache.get("ok", model="v") == [1.0, 0.0]
+        for key in ("huge", "nested", "zero", "underflow"):
+            assert cache.get(key, model="v") is None
+    finally:
+        cache.close()
 
 
 def test_split_l2_model_namespace_marks_legacy_rows() -> None:

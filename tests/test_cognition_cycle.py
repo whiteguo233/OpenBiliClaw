@@ -17,14 +17,18 @@ day. The tests here lock in two behaviors:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from openbiliclaw.llm.base import LLMResponse
+from openbiliclaw.llm.service import LLMProviderExecutionError
+from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError
 from openbiliclaw.memory.manager import MemoryManager
-from openbiliclaw.soul.awareness_analyzer import AwarenessGenerationError
+from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer, AwarenessGenerationError
 from openbiliclaw.soul.cognition_cycle import CognitionCycle
 
 if TYPE_CHECKING:
@@ -135,6 +139,49 @@ _SAMPLE_NOTE_PAYLOAD = [
         "emotion_guess": "专注吸收信息。",
     }
 ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["auth", "rate_limit", "missing_model"])
+async def test_awareness_defers_unavailable_provider_without_losing_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    from openbiliclaw.llm.base import LLMAuthError, LLMRateLimitError
+    from openbiliclaw.soul import cognition_cycle
+
+    failures = {
+        "auth": LLMAuthError("credential rejected"),
+        "rate_limit": LLMRateLimitError("cooldown required"),
+        "missing_model": LLMProviderExecutionError("model not found"),
+    }
+
+    class _Unavailable(_FlakyAwarenessAnalyzer):
+        disabled = True
+
+        async def analyze_with_confusions(self, **kwargs: Any) -> tuple[list[Any], list[Any]]:
+            if self.disabled:
+                self.call_count += 1
+                raise AwarenessGenerationError("provider error") from failures[failure]
+            return await super().analyze_with_confusions(**kwargs)
+
+    monkeypatch.setattr(cognition_cycle, "_AWARENESS_RETRY_BACKOFF_SECONDS", 0)
+    analyzer = _Unavailable(fail_first_n=0, succeed_payload=_SAMPLE_NOTE_PAYLOAD)
+    cycle = CognitionCycle(
+        memory=_seed_memory(tmp_path),
+        awareness_analyzer=analyzer,
+        insight_analyzer=_NoopInsightAnalyzer(),
+        min_interval_seconds=60,
+    )
+    now = datetime(2026, 5, 16, 12)
+    failed = await cycle.run_if_due(now=now)
+    assert failed.errors and analyzer.call_count == 1
+    assert not cycle._load_state().get("last_awareness_event_id")
+    assert not cycle._load_state().get("last_awareness_at")
+
+    analyzer.disabled = False
+    recovered = await cycle.run_if_due(now=now)
+    assert recovered.awareness_generated == 1 and analyzer.call_count == 2
+    assert cycle._load_state()["last_awareness_event_id"] > 0
 
 
 @pytest.mark.asyncio
@@ -400,6 +447,191 @@ def _event_ids(call_events: list[dict[str, Any]]) -> set[int]:
     return {int(e["id"]) for e in call_events}
 
 
+class _LimitedAwarenessService:
+    """Simulate the direct free provider and its registry-wrapped form."""
+
+    def __init__(self, limit: int, *, wrapped: bool) -> None:
+        self.limit = limit
+        self.wrapped = wrapped
+        self.attempts: list[list[int]] = []
+        self.lookback: list[int] = []
+        self.blocked_id: int | None = None
+
+    async def complete_structured_task(self, *, user_input: str, **kwargs: Any) -> LLMResponse:
+        section = user_input.partition("<recent_events>")[2].partition("</recent_events>")[0]
+        ids = [int(event["id"]) for event in json.loads(section)]
+        self.attempts.append(ids)
+        previous = user_input.partition("<read_only_lookback>")[2].partition(
+            "</read_only_lookback>"
+        )[0]
+        self.lookback.append(len(json.loads(previous)) if previous else 0)
+        if len(ids) + self.lookback[-1] > self.limit or self.blocked_id in ids:
+            exc = SponsoredRequestTooLargeError("context budget exceeded")
+            if self.wrapped:
+                raise LLMProviderExecutionError("completion failed") from exc
+            raise exc
+        note = {"observation": f"观察 {ids}", "source_event_ids": ids}
+        return LLMResponse(
+            provider="test",
+            content=json.dumps({"notes": [note], "confusions": []}),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_awareness_splits_only_the_oversized_batch_and_keeps_citations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrapped: bool
+) -> None:
+    monkeypatch.setattr("openbiliclaw.soul.cognition_cycle._AWARENESS_RETRY_BACKOFF_SECONDS", 0)
+    memory = _seed_memory(tmp_path, event_count=8)
+    service = _LimitedAwarenessService(2, wrapped=wrapped)
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=AwarenessAnalyzer(service),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        awareness_event_batch_size=6,
+    )
+    result = await cycle.run_if_due(now=datetime(2026, 12, 28, 3))
+    assert result.errors == []
+    assert service.attempts == [
+        [1, 2, 3, 4, 5, 6],
+        [1, 2, 3],
+        [1, 2],
+        [3],
+        [4, 5, 6],
+        [4, 5],
+        [6],
+        [7, 8],
+    ]
+    notes = cycle._load_awareness_notes()  # noqa: SLF001
+    assert [note.source_event_ids for note in notes] == [[1, 2], [3], [4, 5], [6], [7, 8]]
+    assert all(not note.source_event_ids_approximate for note in notes)
+    assert result.awareness_generated == 5
+    assert cycle._load_state()["last_awareness_event_id"] == 8  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_oversized_awareness_omits_only_read_only_history_before_splitting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    memory = _seed_memory(tmp_path, event_count=1)
+    service = _LimitedAwarenessService(2, wrapped=False)
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=AwarenessAnalyzer(service, confusions_prompt_view="compact-v1"),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+    )
+    now = datetime(2026, 12, 28, 3)
+    assert not (await cycle.run_if_due(now=now)).errors
+    _add_events(memory, 2, prefix="近期")
+    result = await cycle.run_if_due(now=now + timedelta(days=1))
+    assert not result.errors
+    assert service.attempts == [[1], [2, 3], [2, 3]]
+    assert service.lookback == [0, 1, 0]
+    notes = cycle._load_awareness_notes()  # noqa: SLF001
+    assert [note.source_event_ids for note in notes] == [[1], [2, 3]]
+
+
+@pytest.mark.asyncio
+async def test_irreducible_event_resumes_after_the_last_successful_half(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("openbiliclaw.llm.sponsored_router.sponsored_enabled", lambda: True)
+    memory = _seed_memory(tmp_path, event_count=4)
+    last = memory._database.insert_event("scroll")  # noqa: SLF001
+    service = _LimitedAwarenessService(4, wrapped=True)
+    service.blocked_id = 3
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=AwarenessAnalyzer(service),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+    )
+    now = datetime(2026, 12, 28, 3)
+    assert (await cycle.run_if_due(now=now)).errors
+    assert service.attempts == [[1, 2, 3, 4], [1, 2], [3, 4], [3]]
+    state = cycle._load_state()  # noqa: SLF001
+    assert state["last_awareness_event_id"] == 2 and not state.get("last_awareness_at")
+
+    service.blocked_id = None
+    assert not (await cycle.run_if_due(now=now + timedelta(minutes=1))).errors
+    assert service.attempts[4:] == [[3, 4]]
+    assert service.lookback[-1] == 2
+    notes = cycle._load_awareness_notes()  # noqa: SLF001
+    assert [note.source_event_ids for note in notes] == [[1, 2], [3, 4]]
+    assert cycle._load_state()["last_awareness_event_id"] == last  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["output", "rate_limit"])
+async def test_smaller_awareness_cannot_repair_output_ceiling_or_later_throttle(
+    tmp_path: Path, blocked: str
+) -> None:
+    from openbiliclaw.llm.base import LLMRateLimitError
+
+    class RejectedService:
+        attempts = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> LLMResponse:
+            self.attempts += 1
+            size = SponsoredRequestTooLargeError("too large")
+            if blocked == "rate_limit":
+                raise LLMRateLimitError("retry later") from size
+            raise LLMProviderExecutionError("completion failed") from size
+
+    service = RejectedService()
+    cycle = CognitionCycle(
+        memory=_seed_memory(tmp_path),
+        awareness_analyzer=AwarenessAnalyzer(service),
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        cognition_max_tokens=64000 if blocked == "output" else 8192,
+    )
+    assert (await cycle.run_if_due(now=datetime(2026, 12, 28, 3))).errors
+    assert service.attempts == 1
+    state = cycle._load_state()  # noqa: SLF001
+    assert not state.get("last_awareness_at") and not state.get("last_awareness_event_id")
+
+
+@pytest.mark.asyncio
+async def test_awareness_budgets_only_real_evidence_and_retires_trailing_ui(
+    tmp_path: Path,
+) -> None:
+    memory = _seed_memory(tmp_path, event_count=0)
+    insert = memory._database.insert_event  # noqa: SLF001
+    insert("scroll")
+    query = insert("search", metadata={"query": "铅笔素描"})
+    insert("feedback", metadata={"event_namespace": "probe", "signal": "reject"})
+    insert("hover")
+    dislike = insert("feedback", title="带货", metadata={"feedback_type": "dislike"})
+    insert(
+        "click",
+        source_platform="douyin",
+        url="https://www.douyin.com/jingxuan",
+        metadata={"tagName": "BUTTON", "text": "搜索"},
+    )
+    last = insert("reshuffle")
+    recorder = _RecordingAwarenessAnalyzer()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=recorder,  # type: ignore[arg-type]
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        awareness_event_batch_size=2,
+        min_interval_seconds=60,
+    )
+    now = datetime(2026, 12, 27, 10)
+    result = await cycle.run_if_due(now=now)
+    assert not result.errors
+    assert recorder.source_event_ids_seen == [[query, dislike]]
+    assert [_event_ids(rows) for rows in recorder.calls] == [{query, dislike}]
+    assert cycle._load_state()["last_awareness_event_id"] == last  # noqa: SLF001
+
+    later = insert("favorite", title="人体速写")
+    await cycle.run_if_due(now=now + timedelta(minutes=2))
+    assert recorder.source_event_ids_seen == [[query, dislike], [later]]
+    assert _event_ids(recorder.calls[1]) == {query, dislike, later}
+    assert len(memory.query_events()) == 8
+
+
 @pytest.mark.asyncio
 async def test_awareness_cursor_covers_backlog_and_batches(tmp_path: Path) -> None:
     """A backlog larger than one batch is fully covered across batches.
@@ -587,6 +819,68 @@ async def test_awareness_skips_when_no_new_events(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("batch_size", "expected_sizes"), [(6, [4, 3]), (3, [3, 2, 2]), (7, [7])])
+async def test_awareness_balances_filtered_evidence_without_extra_calls(
+    tmp_path: Path, batch_size: int, expected_sizes: list[int]
+) -> None:
+    memory = _seed_memory(tmp_path, event_count=0)
+    rows = [
+        {"event_type": kind, "title": f"条目{i}"} for i in range(7) for kind in ("view", "scroll")
+    ]
+    receipts = memory._database.insert_events_with_receipts(rows)  # noqa: SLF001
+    recorder = _RecordingAwarenessAnalyzer()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=recorder,  # type: ignore[arg-type]
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        awareness_event_batch_size=batch_size,
+    )
+    result = await cycle.run_if_due(now=datetime(2026, 12, 27, 10))
+    assert not result.errors
+    assert [len(batch) for batch in recorder.calls] == expected_sizes
+    assert [i for ids in recorder.source_event_ids_seen for i in ids or []] == [
+        row.event_id for row in receipts[::2]
+    ]
+    assert cycle._load_state()["last_awareness_event_id"] == receipts[-1].event_id  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_awareness_retry_resumes_unprocessed_ids_after_a_backdated_vote(
+    tmp_path: Path,
+) -> None:
+    memory = _seed_memory(tmp_path, event_count=0)
+    db = memory._database  # noqa: SLF001
+    first = db.insert_event("view", title="基础")
+    db.insert_event("snapshot")
+    second = db.insert_event("search", metadata={"query": "进阶"})
+    db.insert_event("pause")
+    vote = db.insert_event("feedback", metadata={"feedback_type": "dislike"})
+    last = db.insert_event("seek")
+    db.conn.execute("UPDATE events SET created_at = '2001-01-01' WHERE id = ?", (vote,))
+    db.conn.commit()
+
+    def runner(analyzer: _RecordingAwarenessAnalyzer) -> CognitionCycle:
+        return CognitionCycle(
+            memory=memory,
+            awareness_analyzer=analyzer,  # type: ignore[arg-type]
+            insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+            awareness_event_batch_size=2,
+        )
+
+    now = datetime(2026, 12, 27, 10)
+    failing = _RecordingAwarenessAnalyzer(fail_after_success=1)
+    cycle = runner(failing)
+    assert (await cycle.run_if_due(now=now)).errors
+    assert failing.source_event_ids_seen == [[first, second], [vote], [vote]]
+    assert cycle._load_state()["last_awareness_event_id"] == second  # noqa: SLF001
+    resumed = _RecordingAwarenessAnalyzer()
+    cycle = runner(resumed)
+    assert not (await cycle.run_if_due(now=now + timedelta(minutes=1))).errors
+    assert resumed.source_event_ids_seen == [[vote]]
+    assert cycle._load_state()["last_awareness_event_id"] == last  # noqa: SLF001
+
+
+@pytest.mark.asyncio
 async def test_awareness_partial_progress_survives_midbatch_failure(tmp_path: Path) -> None:
     """First batch's watermark persists even when a later batch fails twice."""
     from openbiliclaw.soul.cognition_cycle import _AWARENESS_EVENT_BATCH_SIZE
@@ -621,6 +915,40 @@ def _set_awareness_notes(memory: MemoryManager, count: int) -> None:
         for i in range(count)
     ]
     memory.get_layer("awareness").update("notes", notes)
+
+
+@pytest.mark.asyncio
+async def test_insight_retry_keeps_cursor_until_a_complete_answer(tmp_path: Path) -> None:
+    from openbiliclaw.llm.base import LLMResponse
+    from openbiliclaw.soul.insight_analyzer import InsightAnalyzer, InsightGenerationError
+
+    class Service:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **_: object) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(content='[{"hypothesis":"只写了一半","confidence":0.')
+            return LLMResponse(content='{"hypotheses":[]}')
+
+    memory = _seed_memory(tmp_path, event_count=0)
+    _set_awareness_notes(memory, 2)
+    service = Service()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=_FlakyAwarenessAnalyzer(fail_first_n=0, succeed_payload=[]),  # type: ignore[arg-type]
+        insight_analyzer=InsightAnalyzer(service),
+    )
+    state: dict[str, Any] = {"last_insight_awareness_index": 1}
+    with pytest.raises(InsightGenerationError):
+        await cycle._run_insight(state)
+    assert state["last_insight_awareness_index"] == 1
+    assert not memory.get_layer("insight").data.get("hypotheses")
+    assert await cycle._run_insight(state) == 0
+    assert state["last_insight_awareness_index"] == 2
+    assert await cycle._run_insight(state) == 0
+    assert service.calls == 2
 
 
 @pytest.mark.asyncio
@@ -960,6 +1288,62 @@ def _insert_comment(memory: MemoryManager, text: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_empty_awareness_window_retires_ui_without_spending_an_early_trigger(
+    tmp_path: Path,
+) -> None:
+    memory = _seed_memory(tmp_path, event_count=0)
+    recorder = _RecordingAwarenessAnalyzer()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=recorder,  # type: ignore[arg-type]
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        min_interval_seconds=12 * 3600,
+    )
+    now = datetime(2026, 12, 27, 10)
+    await cycle.run_if_due(now=now)
+    insert = memory._database.insert_event  # noqa: SLF001
+    for _ in range(30):
+        insert("hover")
+    last = insert("feedback", metadata={"hypothesis": "职业", "signal": "confirm"})
+    result = await cycle.run_if_due(now=now + timedelta(minutes=1))
+    assert result.throttled and not result.ran
+    assert not cycle._load_state().get("early_trigger_count")  # noqa: SLF001
+    await cycle.run_if_due(now=now + timedelta(hours=13))
+    assert recorder.calls == []
+    assert cycle._load_state()["last_awareness_event_id"] == last  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("signal", ["feedback", "views"])
+async def test_awareness_early_probe_can_see_through_recent_navigation(
+    tmp_path: Path, signal: str
+) -> None:
+    memory = _seed_memory(tmp_path, event_count=0)
+    recorder = _RecordingAwarenessAnalyzer()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=recorder,  # type: ignore[arg-type]
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+        min_interval_seconds=12 * 3600,
+    )
+    now = datetime(2026, 12, 27, 10)
+    await cycle.run_if_due(now=now)
+    if signal == "feedback":
+        events = [{"event_type": "feedback", "metadata": {"feedback_type": "dislike"}}]
+    else:
+        events = [{"event_type": "view", "title": f"新内容{i}"} for i in range(30)]
+    receipts = memory._database.insert_events_with_receipts(  # noqa: SLF001
+        events + [{"event_type": "scroll"} for _ in range(31)]
+    )
+    result = await cycle.run_if_due(now=now + timedelta(minutes=1))
+    assert result.ran and not result.errors
+    assert recorder.source_event_ids_seen == [[r.event_id for r in receipts[: len(events)]]]
+    state = cycle._load_state()  # noqa: SLF001
+    assert state["last_awareness_event_id"] == receipts[-1].event_id
+    assert state["early_trigger_count"] == 1
+
+
+@pytest.mark.asyncio
 async def test_early_trigger_on_event_backlog(tmp_path: Path) -> None:
     """>=30 unrefined events pull awareness ahead of the 12h throttle."""
     memory = _seed_memory(tmp_path, event_count=0)
@@ -980,6 +1364,35 @@ async def test_early_trigger_on_event_backlog(tmp_path: Path) -> None:
     result = await cycle.run_if_due(now=now)
     assert result.ran is True
     assert len(rec.calls) >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "metadata"),
+    [
+        ("dislike", {}),
+        ("comment", {"comment_text": "我想看更多实操示范"}),
+        ("danmaku", {"comment_text": "图解有用"}),
+    ],
+)
+async def test_explicit_dislike_or_stored_comment_can_trigger_awareness_without_a_title(
+    tmp_path: Path, action: str, metadata: dict[str, str]
+) -> None:
+    memory = _seed_memory(tmp_path, event_count=0)
+    recorder = _RecordingAwarenessAnalyzer()
+    cycle = CognitionCycle(
+        memory=memory,
+        awareness_analyzer=recorder,  # type: ignore[arg-type]
+        insight_analyzer=_NoopInsightAnalyzer(),  # type: ignore[arg-type]
+    )
+    now = datetime(2026, 12, 27, 10)
+    await cycle.run_if_due(now=now)
+    event_id = memory._database.insert_event(  # noqa: SLF001
+        action, content_id="article-7", metadata=metadata
+    )
+    result = await cycle.run_if_due(now=now + timedelta(minutes=1))
+    assert result.ran and not result.errors
+    assert recorder.source_event_ids_seen == [[event_id]]
 
 
 @pytest.mark.asyncio

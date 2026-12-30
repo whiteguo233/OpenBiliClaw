@@ -114,6 +114,7 @@ Docker 认证提示（2026-11-06）：bootstrap 等待扩展 Cookie 时明确提
 | 能力 / 公共接口 | 合同 |
 |---|---|
 | `CandidateEvalCoordinator` 唤醒/安全扫描 | 在 work-allowed 门控后、claim 前交由 pipeline 检查有效上下文；画像/负例/所选模型容量或 scorer 改变后有界恢复预算停放项 |
+| `CandidateEvalCoordinator.stop()` | 回收中断的评估时调用 `pipeline.cancel_claim`，若任务已报异常则仍调用 `release_claim`。旧管线可继续只提供后者。 |
 | `status_payload().candidate_eval_input_budget_blocked` | 从 durable `failed_eval` 预算原因读取数量，coordinator 重建/重启后仍可观察 |
 | `status_payload().candidate_eval_last_error` | 预算停放显示 `input_budget_exhausted` 及扩大容量/减少必需输入建议；不是远端故障熔断 |
 
@@ -156,10 +157,32 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 
 | 本轮修复 | 行为 |
 |---|---|
+| 关键词备用词 | 合并调用失败或缺少某个来源的结果时，按有效兴趣权重取词。先取没有命中避雷的词，数量不足再按原顺序补入其余词。模型明确返回空数组时沿用原有弃权逻辑。 |
+| 合并搜索排序 | 逐平台优先选择没有命中完整避雷表的常规词，再执行历史冷却、同族去重及配额限制。缓存与首次写入采用相同顺序。 |
+| 规划器备用词补位 | 模型漏答或调用失败时，同轮只整理一次备用兴趣，各站分别排除冷却词及同族词，再按原上限写入。 |
+| 在途词和缓存 | 合并回复按平台保留可用的不同词族。同一输入能复用仍未排队的备选词。缓存和入队都检查当前在途任务。 |
+| B 站探索待用词 | 直接使用合并回复的探索词时，各方向轮流入队，保留方向内部顺序。成功生成的灵感搜索结果仍使用自身排序，普通搜索与探索队列继续独立。 |
+| B 站探索词归还 | `ExploreStrategy` 在每次请求结束后通知 `KeywordFetchCoordinator`。已完成的请求保留各自结果，未完成的同步查询用 `rollback` 归还，继续遵守平台冷却。 |
+| B 站普通搜索词 | `ContinuousRefreshController` 将同次领取的词放进兼容 `dict[str, int]` 的 `BilibiliSearchBatch`。`use_page_outcomes()` 启用逐词结算，`record()` 记录每次请求，`settle()` 在刷新退出时调用。搜索缺席、实际补货次数为零、派发前取消时归还原词。只提供整批结果的旧适配器保留整批结算。 |
+| B 站扩展自动生成词 | 优先未命中当前避雷的词，备用兴趣遵守归档设置。明确给出的搜索词与领到的任务保持原序。 |
+| 复用本次搜索结果 | `BilibiliSearchBatch.pages_for(client)` 只服务本次领取的原始候选补货，客户端改变后重新取页。空结果、缺少有效视频编号和失败请求不保存。结算释放引用，不持久化，不跨刷新。 |
+| 追踪 B 站探索词 | `KeywordFetchCoordinator.claim` 交出的行号随探索候选进入评估。已用词、入选条数和后续方向得分各有独立的统计时点。 |
 | GitHub 显式初始化补池 | 与 Instagram 共用来源 producer → 同步 flush 评估 → 推荐文案的完成边界；不以未选择的 B站替代。 |
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
+| 按缺口补词 | 已实现 | 统一规划保留各平台的历史搜索词和完整画像字段，按近期词族过滤后再应用平台缺口。扩展搜索与直接搜索共用同一结构化解析。 |
+| 灵感方向及关键词解析 | 已实现 | 读取同一答复中的方向、关键词或旧式扩展。损坏项之后完整的方向和词仍可用，说明区中的示例不作为候选。 |
+| 灵感来源引用 | 已实现 | 有标题且只有作品编号的标准视频和帖子链接可用短标识。保留平台、作者名和所有来源词，按本轮兴趣核对后还原。 |
+| 灵感素材分配 | 已实现 | 4 个兴趣轮流使用 24 个名额，每个仍最多 8 条。完全重复的记录不占名额，同来源同次搜索的多个词共用一份元数据。无匹配平台不请求模型。 |
+| 灵感来源筛选 | 已实现 | 生产与预览共用归档、兴趣和避雷规则。没有可用兴趣时停止兴趣探测和模型生成，普通搜索独立进行。 |
+| 灵感词池 | 已实现 | 常规、探索和混合请求按各平台的目标词池提供历史词，沿用同一选择核对新词、标记来源并入队。 |
+| 灵感词补位 | 已实现 | 等模型和方向向量处理完，读取同池近期、待用和已领取的词。先去重后分配，预览与写入只记录可用结果。 |
+| 搜索方向引用 | 已实现 | 同兴趣的方向编号还原为名称后再分配名额。丢弃引用其他兴趣或无效存储编号的词，普通新名称可用。模型提案由本机按兴趣与方向名生成编号。 |
+| 请求中的方向短编号 | 已实现 | 只替换已有方向的 20 位十六进制存储摘要，避开已有的编号、方向名、示例和证据标识。还原与核对只在本次请求内完成。 |
+| 合并后的方向反馈 | 已实现 | 同一编号直接沿用。合并近似方向后，再按保留的方向选择不同题材、补词并归属反馈。示例与证据按方向合并写入。 |
+| 搜索方向冷却 | 已实现 | 入队成功才计入生产兴趣和方向使用。跨平台共享的方向每轮计一次。仅供模型参考的方向保留原时效。 |
+| 灵感生成的上限重试 | 已实现 | 检查整条异常链。只有降低输出上限可修复的超限才重试一次。鉴权、限流、超时、服务不可用及思考耗尽输出预算等情况不重复发送。 |
 | 免费模型组件安装/升级 | 已实现，SDK组件已发布 | Core固定信任根、验签后自检、版本目录原子激活，Git/Docker/桌面共用；失败保留原组件。 |
 | 抖音 partial 失败与共享冷却 | ✅ | 有有效视频也保留 failed / timeout，不能清掉退避。`produce_if_due()` 在关键词领取前读取同一 `dy_tasks` 冷却，进程重启和 `min_interval_minutes=0` 都不会消耗新关键词后才发现暂停。 |
 | 抖音正式入口热词轮换 | ✅ | `build_douyin_discovery_producer()` 每轮仍安全重建 direct/plugin client，但新 client 会读取既有 hot 任务选择记录，6 小时轮换不再仅依赖单个 transport 对象。 |
@@ -198,21 +221,35 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | 扩展原生保存共享 runtime | ✅（6/6 executor + 真实账号验证） | 扩展已定义与后端一致的 `native_save` task/result allow-list、canonical HTTPS URL 规则、`NATIVE_SAVE_EXECUTE` / `NATIVE_SAVE_RESULT` 消息契约和 active-tab runner，并统一经过共享 MV3 recovery barrier。一般 runner 与 legacy dispatcher 共用 `globalThis` mutex 保护 tab 创建/加载，加载完成即释放；XHS 手动 native-save 使用 exact tokenized route + identity/control fence，可在没有精确复用页时越过后台 discovery mutex，且 alarm/runtime wake poll single-flight。执行中的任务按 task/tab 独立分桶，仍各自在单一绝对 deadline 内严格校验 final tab 与 sender URL、tab/ID/item/platform。`chrome.storage.session` 可同时记录多个 runner-owned tab，MV3 recovery 只关闭这些 ID；content 用 256 项 bounded outcome-promise cache。YouTube duplicate exact playlist 优先 checked proof，否则稳定复用一个；知乎 typed `question/answer/article` identity 绑定当前全局 `收藏 / 已收藏` 控件，初始已收藏和 verification 均零点击；小红书适配 current `noteContainer/collect-wrapper`。 |
 | 扩展原生保存 broker 与 adapter 注册 | ✅（6/6 executor + 真实账号验证） | `RuntimeContext.extension_native_save_broker` 是热重载不替换的 test-injectable 稳定实例；local/degraded construction 与 config rebuild 都注册六平台 adapter，service/router 会替换而 broker 不变。wake best-effort 发布 `<slug>_task_available`。broker poll/lease、native task/item heartbeat 与 terminal persistence 使用线程卸载的独立短连接并有界重试 SQLite lock；durable terminal state 在 heartbeat completion race 中优先。开发用 `/api/extension/reload` 返回 `delivered`，可确认至少一个 runtime-stream 订阅者收到热重载事件。 |
 | 统一补货请求入口 | ✅ | `ContinuousRefreshController.request_replenishment(reason, force=False)` 收束补货触发：普通事件和反馈只排队 reason；初始化完成、用户手动刷新或推荐刷新后低库存用 `force=True` 进入手动补货。 |
+| 补货启动与完成状态 | ✅ | 手动刷新和初始化触发的补货异步完成。回归测试分别检查已受理与最终成功，避免在后台任务还没得到调度时误报。 |
 | 后台 LLM 自设预算（issue #188） | ✅ | `ContinuousRefreshController._llm_budget_allowed()` 叠加在共享 presence gate 之上：`LLMConcurrencyGate` 统计后台 LLM 请求，`[scheduler].llm_budget_max_calls / llm_budget_window_seconds` 达到上限后暂停所有自动 LLM 循环并打一条 WARNING；窗口滚动自动恢复，`0` 可关闭。手动 CLI / API 请求不计入、不受限。 |
 | 花费预留与同模型选价（issue #353 后续 P5） | ✅ | `LLMConcurrencyGate` 在每日上限准入时按 `daily_budget_reserve_cny` 预留 worst-case 金额并在 `slot()` 退出时释放；`llm.cost_aware_routing=true` 时 `LLMRouteRanker` 仅重排相同 model 的实例，未知价格排最后、异常回退配置顺序。 |
 | 峰谷调度（issue #353 后续 / PR #191） | ✅ | `background_llm_work_allowed()` 增加 `pool_available` / `peak_active`：控制器把 catalog 的 `is_peak()` 结果（或手动 `peak_hours`）传入；`defer` 高峰暂停维护、补货低于 `peak_refill_floor` 时放行，`prefer` 只暂停维护。交互对话永不错峰；策略默认 `off`，不改变现有费用曲线。 |
 | 每日 LLM 花费上限（issue #353） | ✅ | `_llm_budget_allowed()` 现在同时要求 `_call_budget_allowed()` 与 `_daily_budget_allowed()`。后者读 gate 的 `daily_budget_snapshot()`：`[scheduler].daily_budget_cny` 与 `llm_usage.estimated_cost_cny` 的本地日历日累计比较，超限时 `pause` 暂停自动循环、`stop` 连交互调用一并拒绝、`warn` 只告警；`0` 关闭。金额是本地估算，`llm.cost_multiplier` 用于校准；`/api/runtime-status` 暴露 `llm_today_cost_cny` 等字段供桌面/插件显示。 |
 | 后台刷新控制 | ✅ | `ContinuousRefreshController` 按 scheduler 配置补充候选池，并通过 source policy 计算各平台有效配比；后台定时 refresh 使用约 90% 的可换池低水位，库存只是略低于 `pool_target_count` 时不跑 discovery。async refresh / force-refresh / post-refresh 的库存维护统一进入 database-owned 专属单线程 maintenance worker，并使用独立短生命周期连接；每个事务最多修改 50 行、每 tick 最多 8 批，批间提交释放写锁并 `await asyncio.sleep(0)`。后台连接只等写锁 75ms，碰到交互写入就延后，不继承进程共享连接的 30 秒等待。普通定时 tick 的 readiness fingerprint 未变化时跳过 ranked 重维护，但每 10 分钟仍强制安全巡检；手动 refresh 和 post-refresh 永远强制扫描。注入 `DiscoveryCandidatePipeline` 后，B 站主补货会在现有 `_refresh_lock` 内按 `pending_eval + evaluating` 水位循环生产 raw candidates，直到待评估供给接近目标 batch 或达到预算；小缺口阶段先给 `search + related_chain` 配额，延后 `trending/explore`。统一关键词 planner 开启但 B 站关键词 store 暂空时，本轮只剔除 `search` 子策略，保留其它 B 站策略，避免回落到旧 `discovery.search.queries` LLM 生成。v0.3.149+ 当 `explore_refresh_minutes` 到期或距到期不足一个 refresh tick，且 B 站平台族仍有补货空间时，controller 会允许 `KeywordPlanner` 在同一轮 merged keyword LLM 调用里请求 `explore_domains`，成功写入 B 站 `keyword_kind="explore"` query cache 后同步推进 `last_explore_refresh_at`；后续 `ExploreStrategy` 从该 explore 池 claim query。空计划全量诊断按 `pool_available` 指纹节流：首次、指纹变化或距上次满 300 秒输出 INFO 并执行 source/readiness 重统计，其余调用只输出带累计抑制数的单行 DEBUG；300 秒与补货冷却封顶同数量级，保证每个枯竭事件至少有一条完整诊断。**份额公平（v0.3.181+，spec 2026-07-20）**：`_source_requested_count` 的生产缺口按各源自身份额口径计算——全局池满不再把欠份额来源的缺口清零（旧 `min(自身缺口, 全局缺口)` 会让 reddit 等超份额来源顶满全局池后饿死 bangumi），缺口只受各源 raw ceiling 钳制；入池经 `DiscoveryCandidatePipeline` 两轮录取（欠份额行先入、超份额行仅作可用性兜底，见 discovery.md）；drain tick 在 admission 前调用 `_rebalance_pool_shares()`，当全局池满且欠份额来源有 `evaluated` 供给等待时，从最超份额来源退坑每 tick ≤3 行（最低分最老、置 `pool_status='stale'`），空闲 tick 无退坑；每源 `available/target/deficit` 摘要仅在变化时打一条 INFO。退坑候选集含**不在份额表里的来源族**（用户禁用某来源后其存量行，按 target=0 计为全额超额，`available_by_source` 各 key 先经 `source_family` 归族后再算超额），否则这些「无主占坑者」会永久挤占其他来源份额（D8）。退坑触发所看的「欠份额来源等待供给」（`_waiting_supply_by_family` → `count_admission_waiting_discovery_candidates_by_source`）计入 `pending_eval`+`evaluating`+`evaluated` 全部非终态,而非仅 `evaluated`——否则占坑者钉满池、coordinator 空转不评估、欠份额来源永远到不了 `evaluated`,退坑永不触发(D9 第三层鸡生蛋);demote 后即使该行评估失败,第二轮兜底 admission 也会补回坑,全局 ≤target 不破。评估 claim(`claim_discovery_candidates_for_eval`)也份额感知:pipeline `claim_batch` 传 `_under_share_platforms()`,欠份额在册来源的 pending 行优先 claim(窗口 `CASE` 前置 + 两层 round-robin),避免把评估算力烧在 admission 注定不收的超份额积压上。**Producer 内部闸份额感知（Phase 5，E2E 发现的死结）**：`bilibili/douyin/youtube/zhihu/bangumi/reddit` 六个 producer 的 `_candidate_pool_full()` 原本调全局 `pool_full()`——全局满时欠份额来源永不生产 → 无 `evaluated` 供给 → rebalance 永不触发 → 池永远满（`reason=pool_full` 冤枉 bangumi）。现统一经 `runtime/pool_gate.candidate_pool_full_for_source(pipeline, family, …)` 调 pipeline 新增的 `pool_full_for_source(family)`：欠份额来源即使全局满也返回 False（放行生产），已达/超份额或旧 pipeline 无该方法时保守回退全局 `pool_full()`。`xhs`/`x` 为 fetch-only 无此内部闸。**再平衡/摘要挂载点（D7）**：`_rebalance_pool_shares()` 与 `_log_source_deficit_summary()` 原挂在 `_drain_discovery_candidates_and_precompute`（由 `_loop_candidate_eval` 驱动），但生产装配用 `CandidateEvalCoordinator.run_forever()` 替换了该 loop，导致其成为死代码。现两者收敛到 controller 的 `run_pool_share_maintenance()` 单入口：legacy drain 调它一次，`CandidateEvalCoordinator` 经新增 `pre_admit_hook`（`run_forever` 每 tick 在 `_admit_evaluated` 前调用、`runtime_context` 以 `getattr` 守卫注入 `controller.run_pool_share_maintenance`）调它一次。两装配互斥（`run_forever()` XOR `_loop_candidate_eval()`；manual/inline drain 在 coordinator 存在时提前 notify 返回），故单轮至多一次退坑。 |
 | 扩展在线账号信号周期回拉 | ✅ | `runtime.source_incremental_sync.SourceIncrementalSync.tick()` 是 `ContinuousRefreshController` 内独立的 60 秒决策 loop。`scheduler.source_incremental_enabled` 默认 `false`，且每个来源的 `sources.<slug>.incremental_enabled` 也默认 `false`；总开关关闭时在 presence 前返回，因而不会自动创建任务或触碰浏览器；旧配置缺字段也按关闭处理。显式开启总开关后，仍只对 `incremental_enabled=true` 的来源继续要求 `scheduler.enabled`、完整画像、guided init 非活跃和 `PresenceTracker.is_present()`，再按持久 round-robin 在 XHS / 抖音 / YouTube / 知乎 / Reddit / Linux.do / V2EX 复用现有 bootstrap scope；全局周期默认 24 小时，抖音逐源仍默认 `0`。七表 `pending/in_progress` 是全局 active 权威，进程内 decision lock 覆盖热重载旧 `to_thread`，SQLite `BEGIN IMMEDIATE` admission transaction 则把七表扫描与 insert 原子串行到跨 facade / 进程。崩溃收养按任务 `created_at` 补齐 attempt/cursor；只有新建且非空 task id 才写 `last_attempt_at/cursor/active_task` 并经当前 `EventHub` 唤醒扩展。预算耗尽会在同 tick 安全尝试下一到期源，异常/复用不推进时间；只有 evidence-backed `ok/empty` 完整终态写 `last_success_at` 并推进 cadence，failed/degraded 清理 active 后立即可重试。guided init 成功会同时种下首次 attempt/success，避免初始化后立刻重复拉取；失败不种。手动 init / fetch 和 discovery 不受该开关影响。GitHub 明确不加入扩展任务或该周期回拉。已停用来源（discovery 或周期回拉开关关闭）的 `pending/in_progress` 任务不会占用全局 active 槽，避免卡住其它来源；scheduler-owned 增量任务会在对应 `/next-task` 领取前被清理，手动任务保持 `pending` 等待重新启用。 |
+| 补货并发回归 | ✅ | 离线和可选真实服务测试按请求中的候选批次与上下文字段区分评分和文案。覆盖连续 50 轮补货、60 条文案分两批并发以及不同用户的库存隔离。 |
+| 跨平台搜索词补充 | ✅ | 合并请求按平台保留不同的历史词。先排除已搜和同主题后缀变体，再按缺口及 `gen_batch` 截取。只给旧词的回复不进生成缓存。 |
 | 跨 digest 关键词库存整理 | ✅ | `KeywordPlanner.run_once()` 在计算平台缺口前，只把由当前库存饱和度产生的平台 `avoid_topics` 交给 storage 原子整理 `regular/pending`；普通 user dislike 不参与关键词撤销。默认 24 小时内的安全旧 digest 行可继续计入水位和被 producer claim，原 digest/生成溯源不改；过龄、供给饱和、重复和超过动态高水位的行过期。整理或 all-digest count 能力缺失、抛错或返回畸形账本时，该平台立即退回旧的硬过期 + exact-digest count，不能因部分升级错误压住生成。`keyword_digest_grace_hours=0` 是独立回滚。 |
 | 启动优先的有界库存维护 | ✅ | `run_startup_maintenance()` 是每个 controller 幂等的 host 启动钩子：API daemon 的 `run_forever()` 与 OpenClaw direct bootstrap 都先调用它，才允许暴露 LLM operation 或启动后台 loop。启动前同步路径也按最多 50 行一批循环、单 tick 最多 8 批；更大积压由后续 tick 继续收敛。每批先零 LLM 恢复历史 `suppressed` 结果，再统一其它维护；storage 只保留能净增 canonical available 的恢复，故 `has_more` 不会因同一批恢复/裁剪状态振荡而永久为真。 |
 | Canonical 库存驱动的补货 admission | ✅ | `ContinuousRefreshController._pool_readiness_counts()`、原子维护结果、文案完成后的池状态和 API/OpenClaw candidate snapshot 都把 durable available 同步到共享 gate。低库存且 refill 排队时新 admission 保证两个 refill 后台槽并可借满三个；无 refill 时 maintenance 借用空槽；库存为零只 park 新 maintenance，不抢占已在 provider 中的请求。 |
 | B 站扩展搜索兜底 producer | ✅ | `BilibiliExtensionSearchProducer` 在 B 站平台族低于 quota、`BilibiliAPIClient.search_cooldown_remaining()>0`、扩展 presence 在线且候选池未满时入队 `bili_tasks(type="search")`；扩展回传后仍进入 `DiscoveryCandidatePipeline` 统一评估。兜底关键词生成 prompt 已携带结构化画像，调用 `LLMService` 时会在支持路径上关闭额外 core memory 注入，且 `runtime.bilibili_extension_search.*` 未指定 effort 时默认关闭 thinking；统一关键词 planner 会把画像按 core / life / interests / style / recent 分层渲染，保护 prompt-cache 前缀。 |
 | 连续候选评估协调器 | ✅ | API daemon 的 `CandidateEvalCoordinator` 是 live runtime 内唯一 claim owner：配置与构造器均硬限制为最多 3 个、每批最多 30 条，即最多 90 条 raw 在途；任一 worker 完成即补位。主协调任务串行持久化 token-owned 评分与整组 temporal v2 证据，再按 copy-aware headroom admission。B 站 refresh、抖音、YouTube、知乎、X、Reddit、Bangumi 和 GitHub 都通过共享 `DiscoveryCandidatePipeline` enqueue；其单次 `on_candidates_enqueued` 回调立即唤醒协调器，managed refresh / producer 绝不再同步 `drain_pending()` 另领 claim。OpenClaw direct adapter 不启动 daemon loop，因此不挂接 dormant candidate / expression coordinator；其 `recommend(refresh_if_needed=True)` 的 controller refresh 专用首轮 source/evaluation wave 固定为 4（fetch oversample=1、min eval batch=4、inline evaluator=1），随后请求再补下一批。其 `on_candidates_admitted` callback 在 admission 的 DB commit 后 await `expression-copy(limit=4, max_extra_requests=0)`：首 batch 的有效 subset 先成为 canonical available，剩余行 durable pending 给下一请求，避免在 45 秒交互窗口内递归拆分。pipeline 把 callback ownership 作为 receipt 随 drain result 返回，controller 只有没有 owner 时才做 refresh 收尾 copy，故同一 admission 不会重复回调。独立/CLI 与 API daemon 保留原兼容路径（包括默认 split retry 与 API 的 60 条 copy drain）。projected 等于 `available + admitted_pending_available + evaluated_pending_admission`：admitted 只计当前 topic 展示窗口有空位、补齐文案后能净增公开库存的行，evaluated 只计 disposition 为 `eligible` 的子集；raw `evaluated_waiting_total` 另行触发 no-headroom 生命周期清扫，全部 pending-copy 仍保留给表达水位诊断；raw pending/evaluating 不计入。这样同 topic 深层 backlog 不会把池子虚报为已满，coordinator 会继续寻找新 topic；超出 headroom 的达标结果保留为 durable `evaluated`。有效 worker 为 `min(candidate_eval_concurrency, max(1, llm.concurrency-1))`，60 秒 safety wake 同时复检等待行：`review_due` 回到 `pending_eval`，`expired` 才终态拒绝。raw 断供时 quota-aware `supply_candidates_once()` 会即时 tick 全部欠份额 producer 并再跑 B 站 refresh；同平台周期 / 即时 tick 由 per-source lock 去重。确认无产出的补货按 30/60/120/300/600 秒冷却并进入 `supply_cooldown`；30 秒约为空转实测 0.3–0.5 秒的 60–100 倍，600 秒封顶保证源恢复后十分钟内自愈。生产性优先读取 `supply_productive` / 真实新增计数，`refreshed=True` 只作旧 callback fallback；全部 duplicate 不会清零退避。任意 `notify()` 可穿透当前窗口一次，`startup`、`manual_*`、`config_*` 和真实 `candidate_enqueued:*` 重置供给阶梯；候选入队不会误解除 provider pause。首次登顶每个枯竭事件只记一条 WARNING。`runtime_context` 以 `getattr` 守卫注入 `revive_failed_eval_callback`（pipeline 死信复活委托），恢复信号到达时把 `failed_eval` 候选有界拉回评估队列，避免 provider 修好后死信候选永久损失。**失败可观测（fix/expression-copy-backoff-observability）**：rate-limit 退避（含时长与 streak）、no_provider/auth_failed 暂停、退避后首个成功 batch（recovered）、唤醒解除暂停（resumed）各打一条 WARNING/INFO，与文案协调器同一风格。**Delegated 状态聚合**：`openbiliclaw start` 下两个协调器都跑在 discovery worker 进程，API 进程内实例从不启动、runtime-status 恒显 idle；现 discovery worker 以既有 `WorkerStatusStore` 通道每 10s 发布 `runtime/discovery_worker_status.json`（`extra.coordinators` 携带两个协调器的 `status_payload()`），API 侧 controller 的 `get_runtime_status()` 经 `delegated_coordinator_status_reader`（runtime_context 装配、心跳 45s 内新鲜才生效）把 worker 真实 state/pending/backoff 覆盖到本地 idle 值上，文件缺失或过期时保持本地值（单进程部署语义不变）。 |
+| 整批评分漏答后退避 | ✅ | 在有限次拆批后，若本租约处理了漏项，且没有已评估、入库或因输入证据问题暂停的条目，按短暂故障节奏等待。并发漏答共用已有等待期。保留更长的服务商限流时间。 |
+| 后台评估取消 | ✅ | 停止服务、取消单个评估或取消提交时，按领取令牌归还未提交的候选。重复回收无效。真实批次错误继续消耗重试次数。 |
 | temporal v2 复审生命周期 | ✅ | `breaking/current/versioned` 的 1 / 14 / 60 天只生成 code-owned `next_review_at`，不是死亡线；旧 v1 3 / 60 天同样只触发 `review_due`，`versioned` v1 行另有 120 天准入 TTL。候选队列复用现有 evaluator 重新 claim，正式池的 `temporal_review_hold` 也由既有 backlog drain 复审；DB 对两类失败复审均使用逐行 1 / 2 / 4 / 8 / 16 / 24 小时有界 not-before 租约，候选租约未到时不 claim、也不计 raw/projected/source cap，避免每分钟轮询放大 provider 故障或饿死后续行。评估提交后 admission 重读 durable row，仅最终状态仍为 `evaluated` 才能入池。hold 不展示、不计 canonical 库存，完整新证据可恢复 `fresh` 并清零租约。明确 grounded deadline 或 terminal state 才进入 `expired`，最终 serve 与 API 快照再次复核。 |
 | B 站扩展搜索兜底 producer | ✅ | `BilibiliExtensionSearchProducer` 在 B 站平台族低于 quota、`BilibiliAPIClient.search_cooldown_remaining()>0`、扩展 presence 在线且候选池未满时入队 `bili_tasks(type="search")`；扩展回传后仍进入 `DiscoveryCandidatePipeline` 统一评估。每轮第 1 个任务使用有界 `order="pubdate" / discovery_lane="recent" / page_size=5`，其余任务保持普通相关性排序；同一个关键词只建一个任务，不复制 keyword lifecycle。兜底关键词生成 prompt 已携带结构化画像，调用 `LLMService` 时会在支持路径上关闭额外 core memory 注入，且 `runtime.bilibili_extension_search.*` 未指定 effort 时默认关闭 thinking；统一关键词 planner 会把画像按 core / life / interests / style / recent 分层渲染，保护 prompt-cache 前缀。 |
 | 候选池文案预计算状态同步 | ✅ | 独立 `_loop_pool_precompute()` 将 fresh 候选补齐 `pool_expression` / `pool_topic_label` 后，会同步更新 `last_replenished_count` 并推送 `refresh.pool_updated`；推荐文案 batch 默认 30 条、2 个 worker 并发生成，但仍受 `_expression_lock` 串行化多入口，避免重复消费同一批候选。推荐消费通过专属 serve DB worker 的独立短事务把推荐历史与 `pool_status='shown'` 原子提交；提交后 callback 直接携带 `pool_counts_after` 更新 gate 和事件订阅者，不再在响应关键路径同步重读共享连接。多次热重载后旧 engine 的迟到 callback 仍解析当前 controller/target；写或 subscriber 失败不伪报提交成功。 |
 | Copy-ready 高水位补货 | ✅ | API runtime 的 `ExpressionCopyCoordinator.pending_count_provider` 读取推荐引擎的持久化双缺口：正数 `copy_ready_target_count` 补 `max(copy_ready 水位缺口, min(pool available 缺口, admitted_pending_available))`，并优先领取能进入每 topic 三条展示窗口的 pending；公开目标达到后仍只维持 copy 水位，不排空同 topic 深层 backlog。`0` 保留 legacy drain-all。serve 消费或暂无 ready 卡、feedback、delight 消费与 maintenance mutation 只同步发送唤醒，provider 工作继续由后台 coordinator 执行；引擎在 `_expression_lock` 内再读缺口，避免并发通知过量回填。**退避可观测（fix/expression-copy-backoff-observability）**：transient 失败进入 15/30/60/120/300s 退避、no_provider/auth_failed 暂停、零进展重试、退避后恢复、config/manual 唤醒恢复各打一条 WARNING/INFO（含退避时长、pending 数、失败摘要）——此前这些分支完全静默，provider 429 后出现「十分钟无文案进展且零日志」的排查盲区；干净 drain 不刷日志。 |
+| 补写与即时偏好 | ✅ | `ExpressionCopyCoordinator` 读取待办与实际补写时，按当前偏好跳过精确命中的避雷主题。热重载和用户移除避雷词后重新计算。 |
+| 画像加载与候选评分 | ✅ | 画像加载结束时重新检查已领候选的日期。队列中仍属于原批次的暂缓行安全归还，不占模型失败次数。 |
+| 评分清理触发条件 | ✅ | 库存已满时，只有日期合格的已评分数量超过可入库数，才需要额外检查时效。 |
+| 补写目标 | ✅ | 排除精确避雷项，已有或待写库存中有未命中短语的卡片时只为这些卡片补写。持锁后重算差额，避免排队期间已补齐仍重复领取。 |
+| 补写漏答 | ✅ | 等待期间库存或偏好可能改变。拆批重试前重新读取同一范围内尚需补写的卡片，跳过已完成项和失效项。 |
+| 顺序补写 | ✅ | 即使前一批完整返回，只要本轮还有排队的批次，在其发出前也会核对库存和素材。单批成功时只按原流程读取。 |
+| 后台写入计数 | ✅ | 同批回复中，等待时已处理、命中新增的明确主题限制或已过期的记录不占成功数。不会为这些有效回复再发一轮修复请求。 |
+| 普通推荐通知 | ✅ | `get_pending_notification()` 先检查上次送达时间。冷却期间跳过候选查询，结束后按当前偏好选择第一条合适内容。 |
+| 推荐语中断后的进度 | 已实现 | `ExpressionCopyCoordinator` 收到临时故障、鉴权失败或无可用服务时，`expression_last_completed` 包括同轮其他批次成功写入的文案数量。待办仍按持久化缺口重读。 |
 | 候选池真实可换计数 | ✅ | `pool_available_count` 现在只表示后端当前可立即 `serve()` 的候选，并按默认每 `topic_group` 最多 3 条的候选窗口计数；runtime status / runtime stream 另带 `pool_raw_count`、`pool_pending_count`、`pool_pending_eval_count`、`pool_evaluated_pending_count` 区分素材库存、待评估和已评估待入池内容。换批先广播 `ServeResult.pool_counts_after`，精确 canonical 状态再由独立 serve worker 后台读取并收敛；runtime status 查询和 pool-status 发布同样不触碰维护连接，成熟库扫描不会同步阻塞事件循环。维护 INFO 日志只保留批次汇总，阶段明细与候选摘要下沉到 DEBUG，避免大对象格式化和终端日志锁放大尾延迟。 |
 | embedding 后台预热 | ✅ | refresh 完成前只保证候选入池与文案可用；`prewarm_supergroup_embeddings()` / `prewarm_pool_mmr_embeddings()` 作为后台 task 运行，慢本地 embedding 后端不会占住 refresh lock 或让界面长时间停在“正在补货”。v0.3.124+（lever 4）：`prewarm_pool_mmr_embeddings()` 返回值区分良性冷启动与真故障——`-1`（无 embedding service / 空池，没东西可暖）让启动重试包装器 `_safe_prewarm_pool_mmr_embeddings` 平静跳过(不再每次装机刷 5 行 `warmed=0 — retry`)，`0`（有候选但全嵌入失败＝后端不可达）才重试到底并在放弃时打 WARNING 点名 embedding 后端不可达、MMR 降级。v0.3.148+ search / trending / explore / `KeywordPlanner` 的 query profile summary 也只通过 `EmbeddingService.lookup_cached()` 读取已缓存向量来保持 interest / dislike 多样性；缺缓存时按权重顺序降级，绝不在查询生成热路径新发 embedding 请求。 |
 | 视觉 / 弹幕 prewarm wiring | ✅ | `RecommendationEngine`、CLI、RuntimeContext 和 OpenClaw 均透传 `keyframe_fetch_limit` / `danmaku_fetch_limit`；prewarm 只领取当前可服务池，结果区分成功空与瞬时失败，provenance 或 sampling 变化自动重建/重嵌入 |
@@ -293,6 +330,57 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 后新 embedding provenance 会重新筛选待处理池。
 
 ## 公开 API
+
+`CandidateEvalSnapshot.evaluated_waiting_total` 表示当前日期内等待入库的评分，包含需要时效复核的条目。旧版存储未区分日期时保留总数回退。
+
+`CandidateEvalCoordinator` 保留原领取令牌处理取消和回收。`DiscoveryCandidatePipeline.evaluate_claim()` 返回的有效子集与对应分数交由 `complete_claim()` 保存，暂缓候选不消耗入库名额。
+
+`ContinuousRefreshController.get_pending_notification()` 仍返回单条通知或空值。冷却中、没有合适候选、候选触发避雷均可返回空值。API 不再绕过本轮决定查库。
+
+`KeywordPlanner.run_once()` 在调用失败或模型漏掉平台时，从 `query_interest_name_groups(profile, rank_by_weight=True)` 获取本轮备用词。与 X 和小红书共用权重、去重和避雷顺序。额外候选只来自相容组，原先因替代项不足才可使用的同主题词名额不增加。各平台根据自己的历史去掉冷却中的词族，只写入缺口和 `gen_batch` 允许的数量。显式 `[]` 仍跳过本轮。
+
+`KeywordPlanner.run_once()` 解析合并回答后，每个平台的常规词先经一次 `prioritize_automatic_search_terms` 排序，再写入生成缓存和本轮队列。`profile_kw_digest` 已纳入全部避雷词。探索领域、用户指定词、旧词回收与主动弃权逻辑维持原有规则。
+
+兴趣备用词在数量限制前按完整画像调整顺序，优先选择未命中避雷的词。普通 dislike 保留同主题搜索机会，不撤销已入队的任务。
+归档过滤打开时，已归档的领域与子兴趣都不能成为主动生成备用词的依据。不删除历史搜索记录，库存宽限期和旧词循环规则保持不变。
+
+补货接口不变。`tests/refill_prompts.py` 仅供测试端的并发与重试计量使用。它检查用户消息候选批次之前的 `tone_profile` 或 `source_context` 分区，不依赖系统指令是否提及输出字段，也不把候选正文当作任务标记。
+
+`KeywordPlanner.run_once()` 的接口与缺口上限不变。每平台的生成缓存依据实际发送的提示字段和历史判断是否可复用。候选全在该平台冷却期内时，本轮仍可按原规则回收较旧的词，下一轮重新生成。只有模型明确给空数组才视为弃权。入库时再核对实时历史，避免请求期间刚用过的词被重复使用。见[多平台补词回放](../testing/2026-12-27-token-quality.md#多平台补词)。
+
+常规生成缓存按原输入匹配。`inflight_keywords` 仅用于本地查重，不扩大 `recent_keywords`。入队时仍核对当前词池。一次答复中超出名额的不同词可留在内存缓存中供同一输入再用，写入新记录时清理过期条目。若某个先前有答复的平台只剩在途词，允许本次重新生成。明确的空数组继续表示放弃。旧存储适配器缺少在途清单时仍用历史窗口。
+
+### 搜索词回填
+
+`InspirationKeywordPipeline.plan_inspiration_axis_keywords()` 解析 `axes` 和 `keywords`，兼容旧式 `expansions`。只读根对象或指定包装下的数组。语法恢复后有非空数组时记录 `parse_salvaged`，`parse_dropped_count` 记录语法恢复时跳过的数组成员数。后续的兴趣、平台与证据校验独立执行。见[坏行和截断回放](../testing/2026-12-27-token-quality.md#检索方向与关键词的恢复)。
+
+`InspirationKeywordPipeline.preview_inspiration_keywords` 与生产模式对来自用户偏好的起点使用 `build_like_secondary_interest_window`。无相容兴趣时，该阶段不发探测请求，也不调用 `discovery.keyword_inspiration`。探索阶段明确传入的新领域仍走原路径。
+
+`preview_inspiration_keywords(..., query_kind=...)` 的每个平台最多提供所选词池的 30 个近期词。生产请求可按平台指定词池。未指定的平台使用整次请求的 `query_kind`，同时有常规与探索任务时沿用原有的入队归属。
+
+`KeywordPlanner.run_once()` 和预览在装配灵感词之前重读完整去重窗口及当前活跃词，额外内容仅在本机比对。替代词沿用自己的方向、兴趣、来源与平台信息，入队前再检查一次库存。
+
+`plan_inspiration_axis_keywords()` 用本轮库和提案解析 `axis_id_or_label`。引用有效时 `MaterializeCandidate.axis_id` 保留真实编号，`axis_label` 供具体性判断和覆盖统计。`unresolved_axis_refs_dropped` 记录跨兴趣或无法解析的编号。模型无权为提案指定写入行。
+
+`shortened_axis_ids` 为本轮缩短的不同方向编号数，`misplaced_axis_ids_dropped` 为方向名中混入短编号而被丢弃的提案数。示例和引用逐条清理，核心搜索词误含编号时弃用该候选，仅修饰语误含编号时移除修饰语。重试沿用同一份提示及映射。
+
+`InspirationKeywordPipeline` 持久化方向时先核对同兴趣的有效编号，再对新方向比较向量。选词之前按合并结果还原名称，`axis_coverage`、`angle_id` 与 `angle_label` 使用相同归属。合并方向补词时先试本轮新例，再试库内例子，持久化时保留证据原有顺序。无写入预览不做向量合并，向量服务故障按原名称选词。
+
+`InspirationKeywordPipeline` 正式生成时，`platform_keywords`、`metadata_by_platform` 和 `realized_secondary_interests` 按实际入队结果汇总。数据库忽略的重复行不会触发冷却。预览仍按展示的词记录独立兴趣统计。显式持久化预览提案也不增加方向使用次数。
+
+`InspirationKeywordPipeline.plan_inspiration_axis_keywords` 仍通过 `max_tokens_retry` 和 `max_tokens_requested` 报告重试及上限。初次上限高于 8,192 且异常链明确指向输出上限过大或上下文超限时，才把上限降为 8,192 重发一次。其余失败按该入口原有规则处理。
+
+`InspirationKeywordPipeline.plan_inspiration_axis_keywords()` 在数量、兴趣和去重筛选后只改写提示副本。已有方向的 `evidence_refs` 和有标题的本轮素材可共用请求内的链接编号。B 站 BV、抖音视频与 X 状态页必须匹配完整的标准链接。X 保留账号名，分集参数、项目路径、无标题素材或自带标识的记录保留原链接。
+
+编号仅在本次调用的相应兴趣中有效，避开已有标识。启用编号的批次在解析完整回复或恢复截断前缀后，逐方向核对 `evidence_refs`，仅保留能从该兴趣原料还原的引用。未知或跨兴趣的引用不进入合并和存储。无编号的旧批次直接保留原始引用。见[链接回放](../testing/2026-12-27-token-quality.md#检索素材链接回放)。
+
+`InspirationKeywordPipeline.plan_inspiration_axis_keywords()` 沿用现有参数和三元组结果。截取兴趣后同步过滤已有方向、证据、平台与分配目标，超出当前兴趣的模型新方向不参与向量合并和写库。遥测 `fresh_evidence_truncated` 计入未选记录，`fresh_evidence_grouped` 另记合并展示的记录数，`unselected_axes_dropped` 记录无关方向。检索词只接受文本，跳过结构占位符，枚举非法时回到 `other` 或 `low`。
+
+`KeywordPlanner.run_once()` 保留原有返回结构。非空数组只有包含有效字符串才算答复，明确的 `[]` 仍代表本轮弃权。全空、遗漏平台或格式无效的批次不会复用到下一轮。本轮能使用的结果照常处理，缺失平台仍有本地兴趣名称兜底。对常规词按近期词族去重后，单平台最多插入本轮展示给模型的 `need` 个新词，原有库存复用策略不变。
+
+`generate_bili_search_keywords(..., count=5)` 将数量传给模型，非正数直接返回空列表。模型回复和普通 B 站搜索共用 `parse_search_queries()`。
+
+返回有效搜索词时先按完整生效偏好排序，保留限定短语以外的相邻词。生成失败时复用 `query_interest_names(profile, count)`，本地选择已有兴趣，无第二次模型调用。
 
 `resolve_public_addresses(host, *, proxy=None, use_public_dns=False)` 的新增开关仅供已识别
 合成 DNS 的调用方显式使用。它使 DNS 验证走固定 Cloudflare DoH；`proxy` 仍控制此查询
@@ -432,6 +520,7 @@ controller.candidate_eval_coordinator.notify("candidate_enqueued:bilibili")
 核心调用：
 
 - `request_replenishment(reason=..., force=False)`：补货请求的统一入口。`force=False` 只记录触发原因，等待定时 `refresh_if_needed()` 统一检查池子缺口；`force=True` 用于初始化完成、用户手动刷新和推荐刷新后低库存路径，会启动手动补货并消费已排队的 reason。
+- `trigger_manual_refresh()` 与 `refresh_after_init()` 返回的 `running` 表示任务已受理。后续用 `get_runtime_status()["manual_refresh_state"]` 区分进行中、完成与失败。回归测试最多等待 2 秒，这个保护只约束测试用的模拟补货。
 - `supply_candidates_once(reason=...)`：候选评估器没有 raw work 时的需求驱动入口。它按平台族缺口并行 tick B 站扩展兜底、小红书、抖音、YouTube、X、知乎、Reddit、Bangumi、Linux.do、V2EX、微博、GitHub producer，再执行既有 B 站 refresh plan；同平台周期 tick 与即时 tick 共用 per-source lock，避免重复 fetch。返回 `producer_results`、`supply_progress_count` 和 `supply_productive`，其中候选 pipeline 的 `inserted/enqueued` 是权威生产性，全部 durable duplicate 即使策略执行过也仍为无产出。
 - `notify_expression_copy_pending(reason)`：向 runtime-owned `ExpressionCopyCoordinator` 发送同步、best-effort 唤醒；方法本身不调 LLM。coordinator 的 pending provider 读取 `RecommendationEngine.count_pending_expression_copy_demand()`，所以唤醒只会消费当前 copy-ready 水位缺口。
 - `refresh_if_needed()` / `force_refresh()`：按 pool available 缺口、source share 和 raw-material headroom 构建补货计划；如果正式可换池已经达到 `pool_target_count`，返回 `pool_at_cap` 并跳过 discovery。后台 `refresh_if_needed()` 还会应用约 90% 的 replenishment low-watermark：略低于 target 时只维护状态，不触发 discovery；`force_refresh()` 是显式用户动作，仍按 source 缺口尝试补货。注入 `DiscoveryCandidatePipeline` 后，refresh 会优先调用 `ensure_pending_supply()`，按实际新增 `pending_eval` 数补足 Evo 供给，而不是只跑一次 discover；API daemon 已有 coordinator 时，pipeline 的一次 enqueue callback 立即唤醒唯一 owner，refresh 不会再同步 `drain_pending()`，从而保持 durable `evaluating <= 3×30`。没有 coordinator 的 composition 可选 `one_shot_inline_eval_limit`；OpenClaw bootstrap 将它固定为 4，使这次 refresh 的 source supply 与 inline drain 都不超过 4，fetch oversample=1、min eval batch=4、inline evaluator=1，后续 OpenClaw 请求再补下一批。该值是 integration 内部策略，不是 `config.toml` 字段；API runtime 不设置它，仍保持 4× supply oversample 与 coordinator worker 波次。完整 B 站四策略补货在小缺口阶段只给 `search + related_chain` 配额，`trending/explore` 到更深缺口再跑。当待评估水位已足够时不会再 claim B 站搜索关键词，避免空跑关键词被误标失败；当统一关键词 planner 已启用但 B 站关键词 store 暂空时，会从本轮策略组移除 `search`，而不是传 `queries=None` 触发旧 `discovery.search.queries`。池子低于 target、`_build_source_replenishment_plan()` 为空、但 candidate 管线没有 `pending_eval/evaluating` 在途工作时，`_build_refresh_plan` 会回落到按 `trending_refresh_minutes` / `explore_refresh_minutes` 的 B 站周期计划，让健康超份额来源在其它来源不可用或节流时继续补全局库存；仍为空时才按 `pool_available` 指纹节流输出完整诊断（首次、指纹变化或距上次完整诊断至少 300 秒打 INFO，包含 `pool_available/raw/pending/suppressed/source_available/source_raw/source_targets/raw_targets/requested_by_source`；窗口内重复调用只打带累计抑制数的 DEBUG，且不再执行三组重统计）。
@@ -451,6 +540,7 @@ controller.candidate_eval_coordinator.notify("candidate_enqueued:bilibili")
 - `run_forever()` / `stop()`：管理 claim owner、worker task map、串行完成 lane、退避和取消清理；停止时按 token 释放所有未完成 claim。补货 mapping 优先读取显式 `supply_productive` / `supply_progress_count` / `supply_inserted_count`，再兼容通用 `inserted/enqueued/cached/discovered`；只要显式计数为 0，即使 `refreshed=True` 也进入 30/60/120/300/600 秒阶梯。只有没有新字段的旧 mapping 才回退 `refreshed`，非 mapping 兼容结果仍保守视为有产出。冷却全部复用主循环的 activity wait，不新增常驻定时任务。
 - `post_commit_callback`：首次成功缓存后立即启动，后续完成批次在任务运行期间只标记一次 rerun；它与 worker 并行，不阻塞第四批即时补位，停止时由 coordinator 统一取消并 gather。
 - `status_payload()`：返回 `candidate_eval_state/workers/in_flight/pending/backoff_until/supply_streak/supply_cooldown_until/last_error/last_batch_seconds/last_cached/last_rejected`，由 runtime status 与 pool event 合并发布；真实键名均带 `candidate_eval_` 前缀，其中新增键为 `candidate_eval_supply_streak` 和 `candidate_eval_supply_cooldown_until`，后者与既有 backoff 一样使用 monotonic deadline 语义。
+- `run_forever()` 遇到整批漏答时，用 `status_payload()` 的 `candidate_eval_last_error` 标记 `evaluation_response_missing`，并设置 `candidate_eval_backoff_until`。复用 15、30、60、120、300 秒的短暂故障等待序列，避免在服务空答期间连续消耗批次次数。部分评估成功仍可入库，并重置该序列。服务商或并发上限变化时复测空答频率和恢复时间。
 - `on_admitted(count)`：同步、返回 `None` 的轻量通知接口；协调器不 await 文案工作，因此 admission 通知不会占住串行 commit lane。Task 7 的文案协调器通过该接口接入，本任务不改变其微批状态机。
 - `candidate_evaluation_owned_by_coordinator`：仅 API daemon 在 coordinator attach 后，对会同步 drain 的 Douyin / YouTube / Zhihu producer 置为 `True`。B 站 refresh、X、Reddit、Bangumi 与微博同样走共享 pipeline；X 不再直接写数据库，因而所有 managed source 都经 pipeline 的一次 callback `notify("candidate_enqueued:pipeline")` 立即唤醒 coordinator，且不得再调用 `drain_pending()`。OpenClaw direct adapter 不启动该 owner，故其 producer 保持 `False` 并走有 90 条硬上限的 inline drain；独立/CLI 也保持此兼容路径。
 

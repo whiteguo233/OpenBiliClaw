@@ -2793,6 +2793,9 @@ class _CandidateGateService:
 async def test_candidate_transport_real_prompt_matrix_passes_independent_audit(
     experiment: str,
 ) -> None:
+    profile = SoulProfile()
+    profile.preferences.interests = [InterestTag(name="摄影", category="视觉", weight=0.8)]
+    profile.preferences.disliked_topics = ["PRIVATE negative"]
     raw_config = replay_script._CANDIDATE_TRANSPORT_EXPERIMENTS[experiment]
     arm_a_transport = str(raw_config["arm_a_transport"])
     arm_b_transport = str(raw_config["arm_b_transport"])
@@ -2874,7 +2877,7 @@ async def test_candidate_transport_real_prompt_matrix_passes_independent_audit(
         ):
             scores = await engine.evaluate_content_batch(
                 _rows_to_contents(rows),
-                SoulProfile(),
+                profile,
                 source_context="mixed",
                 batch_size=30,
             )
@@ -2922,6 +2925,24 @@ async def test_candidate_transport_real_prompt_matrix_passes_independent_audit(
     assert audit["classification"]["passed"] is True
     assert "PRIVATE" not in json.dumps(audit, ensure_ascii=False)
 
+    # Changing a real preference on only one arm must still block a transport
+    # comparison even if every candidate and output is identical.
+    profile.preferences.disliked_topics.append("PRIVATE new negative")
+    await score(engine_b, pair_kind="treatment", repeat=3, logical_run="B", arm="B")
+    assert (
+        service_b.calls[-1]["candidate_canonical_digest"]
+        == service_b.calls[-2]["candidate_canonical_digest"]
+    )
+    assert service_b.calls[-1]["user_context_digest"] != service_b.calls[-2]["user_context_digest"]
+    drift = validate_candidate_transport_experiment(
+        [*service_a.calls, *service_b.calls[:-2], service_b.calls[-1]],
+        experiment=experiment,
+        repeats=3,
+    )
+    assert not drift["passed"]
+    assert any("canonical candidate semantics differ" in row for row in drift["blocking_reasons"])
+    assert "PRIVATE" not in json.dumps(drift, ensure_ascii=False)
+
 
 def test_compact_arm_b_uses_exact_production_profile_view() -> None:
     profile = _many_interest_profile()
@@ -2937,6 +2958,36 @@ def test_compact_arm_b_uses_exact_production_profile_view() -> None:
     assert engine._evaluation_profile_summary(  # noqa: SLF001
         profile
     ) == ContentDiscoveryEngine._evaluation_profile_summary(profile)  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_single_replay_records_only_one_recall_and_reads_the_full_description() -> None:
+    class SingleService:
+        async def complete_structured_task(self, **kwargs: object) -> LLMResponse:
+            return LLMResponse(
+                content='{"score":0.75,"reason":"match","topic_group":"测试"}',
+                provider="local",
+            )
+
+    audit = ReplayRecallAudit()
+    engine = _build_engine(
+        SingleService(),
+        _ReplayConfig(),
+        compact_profile=True,
+        negative_examples=None,
+        legacy_profile=False,
+        embedding_service=_ReplayEmbedding(),
+        recall_audit=audit,
+    )
+    content = _rows_to_contents(
+        [{"content_id": "item-1", "source_platform": "twitter", "title": "周末随记"}]
+    )[0]
+    content.description = "周末" * 205 + "兴趣88"
+
+    await engine.evaluate_content(content, _many_interest_profile())
+
+    assert [event["scope"] for event in audit.events] == ["single"]
+    assert audit.events[0]["injected_label_count"] == 1
 
 
 @pytest.mark.asyncio

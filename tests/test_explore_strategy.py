@@ -250,6 +250,33 @@ async def test_explore_strategy_generates_and_filters_domains() -> None:
 
 
 @pytest.mark.asyncio
+async def test_explore_uses_valid_domain_after_echo_and_rejects_invalid_novelty() -> None:
+    from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
+
+    actual = {
+        "domains": [
+            {
+                "domain": "地形测绘",
+                "queries": ["地图 测绘 体验"],
+                "novelty_level": "NaN",
+                "why_it_might_resonate": {"invalid": True},
+            }
+        ]
+    }
+    llm = FakeLLMService(['{"domains":[{"domain":"","queries":[""]}]}\n' + json.dumps(actual)])
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=FakeBilibiliClient({}), llm_evaluation=False
+    )
+    domains = await strategy._generate_domains(_build_profile())
+    assert len(domains) == 1
+    assert domains[0]["domain"] == "地形测绘"
+    assert domains[0]["why_it_might_resonate"] == ""
+    assert domains[0]["novelty_level"] == 0.4
+    assert strategy._clamp_novelty(True) == 0.4
+    assert strategy._clamp_novelty(0.73) == 0.73
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_uses_short_domain_json_budget() -> None:
     from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
 
@@ -318,6 +345,136 @@ async def test_explore_strategy_reuses_domains_when_profile_and_pool_unchanged()
 
     assert first == second
     assert len(llm_service.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_explore_retries_an_array_of_plans_and_reuses_one_complete_domain() -> None:
+    from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
+
+    complete = '{"domain":"园林","queries":["借景手法"]}'
+    llm = FakeLLMService(
+        [
+            '[{"domains":[]},{"domains":[' + complete + "]}]",
+            '{"domains":[' + complete + ',{"domain":"半',
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+    profile = _build_profile()
+
+    await strategy.discover(profile)
+    assert client.calls == []
+    assert len(llm.calls) == 1
+
+    await strategy.discover(profile)
+    await strategy.discover(profile)
+    assert client.calls == ["借景手法", "借景手法"]
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_explore_validates_queries_before_domain_cap_and_recovers_after_empty() -> None:
+    from openbiliclaw.discovery.strategies.strategies import ExploreStrategy
+
+    llm = FakeLLMService(
+        [
+            '{"domains":[{"domain":"城市","queries":["热门推荐"]}]}',
+            '```json\n{"domains":['
+            '{"domain":null,"queries":["伪造主题"]},'
+            '{"domain":"声音","queries":[null,{},["无效"],false]},'
+            '{"domain":"声音","queries":["海浪 录音 vlog","手工 拟音 教程"]}'
+            "]}\n```",
+        ]
+    )
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=FakeBilibiliClient({}),
+        max_domains=1,
+        queries_per_domain=1,
+    )
+    assert await strategy._generate_domains(_build_profile()) == []
+    recovered = await strategy._generate_domains(_build_profile())
+    assert [item["domain"] for item in recovered] == ["声音"]
+    assert recovered[0]["queries"] == ["海浪 录音 vlog"]
+    assert '"need_domains": 1' in str(llm.calls[1]["user_input"])
+    assert '"queries_per_domain": 1' in str(llm.calls[1]["user_input"])
+    recovered[0]["queries"].append("不应污染缓存")
+    cached = await strategy._generate_domains(_build_profile())
+    assert cached[0]["queries"] == ["海浪 录音 vlog"]
+    strategy.queries_per_domain = 0
+    assert await strategy._generate_domains(_build_profile()) == []
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_explore_checks_current_topics_and_anchors_after_excluding_archives() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = _build_profile()
+    profile.preferences.interests[:0] = [
+        InterestTag(name=f"旧领域{i}", category="旧分类", state="archived") for i in range(10)
+    ]
+    client = FakeBilibiliClient({})
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"历史","queries":["历史旧闻"]},'
+            '{"domain":"录音文化","queries":["城市采样"],"why_it_might_resonate":"旧领域0"},'
+            '{"domain":"航海技术","queries":["远洋入门"],"why_it_might_resonate":"历史"}]}'
+        ]
+    )
+    strategy = ExploreStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await strategy.discover(profile)
+        assert client.calls == ["城市采样", "远洋入门"]
+        domains = strategy.last_intermediates["domains"]
+        assert isinstance(domains, list)
+        assert [item["interest_anchored"] for item in domains] == [False, True]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
+async def test_explore_distinguishes_known_topics_from_positive_connections() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name="历史", category="知识"),
+        InterestTag(name="摄影/广告", category="创作"),
+    ]
+    profile.preferences.disliked_topics = ["历史", "广告"]
+    reply = (
+        '{"domains":['
+        '{"domain":"历史","queries":["史料"]},'
+        '{"domain":"版式","queries":["印刷"],"why_it_might_resonate":"广告"},'
+        '{"domain":"航海","queries":["远洋"],"why_it_might_resonate":"历史"},'
+        '{"domain":"光学","queries":["透镜"],"why_it_might_resonate":"摄影"}]}'
+    )
+    client = FakeBilibiliClient({})
+    llm = FakeLLMService([reply, reply])
+    strategy = ExploreStrategy(llm_service=llm, bilibili_client=client, llm_evaluation=False)
+
+    async def connections() -> dict[str, bool]:
+        await strategy.discover(profile)
+        domains = strategy.last_intermediates["domains"]
+        assert isinstance(domains, list)
+        return {d["domain"]: d["interest_anchored"] for d in domains}
+
+    expected = {"版式": False, "航海": False, "光学": True}
+    assert await connections() == expected
+    assert await connections() == expected
+    assert len(llm.calls) == 1
+    assert client.calls == ["印刷", "远洋", "透镜"] * 2
+    profile.preferences.disliked_topics = []
+    assert await connections() == dict.fromkeys(expected, True)
+    assert len(llm.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -561,6 +718,60 @@ async def test_explore_strategy_uses_bounded_evaluation_concurrency() -> None:
 
 
 @pytest.mark.asyncio
+async def test_explore_reuses_slots_from_cross_domain_duplicates_but_not_rejected_domains() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"历史","queries":["航海记录"]},'
+            '{"domain":"城市声景","queries":["AP 录音"]},'
+            '{"domain":"材料工艺","queries":["ap  录音"]},'
+            '{"domain":"航海技术","queries":[" AP 录音 ","航海记录"]}]}'
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        max_domains=2,
+        queries_per_domain=1,
+    )
+    await strategy.discover(_build_profile())
+    assert client.calls == ["AP 录音", "航海记录"]
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_explore_spends_the_first_searches_on_distinct_domains() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"城市声景","queries":["街头采样","录音教程","声音地图"]},'
+            '{"domain":"航海技术","queries":["远洋入门","导航设备"]},'
+            '{"domain":"植物染色","queries":["蓝染手帕"]}]}'
+        ]
+    )
+    expected = ["街头采样", "远洋入门", "蓝染手帕"]
+    client = FakeBilibiliClient(
+        {word: [{"bvid": f"BV{i}", "title": word}] for i, word in enumerate(expected)}
+    )
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=9),
+        llm_evaluation=False,
+    )
+    results = await strategy.discover(_build_profile())
+    assert client.calls == expected
+    assert [item.topic_group for item in results] == ["城市声景", "航海技术", "植物染色"]
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_explore_strategy_interleaves_domains_for_eval_fairness() -> None:
     """Two domains with equal novelty must be round-robin interleaved before
     the 30-item eval cap. Verifying via post-eval order works only when
@@ -621,3 +832,312 @@ async def test_explore_strategy_interleaves_domains_for_eval_fairness() -> None:
     # The crucial property: at least one C-domain item appears before BVS2,
     # proving each domain got a turn before the first one finished.
     assert bvids.index("BVC1") < bvids.index("BVS2")
+
+
+@pytest.mark.asyncio
+async def test_explore_fills_unused_domain_slots_without_losing_the_interest_anchor() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+
+    terms = ["城市声景", "航海技术", "草木染色", "鸟类环志"]
+    domains = [{"domain": name, "queries": [f"{name} 体验"]} for name in terms]
+    domains.insert(1, {"domain": "电影拟音幕后", "queries": ["纪录片 拟音"]})
+    llm = FakeLLMService([json.dumps({"domains": domains}, ensure_ascii=False)])
+    client = FakeBilibiliClient({})
+    budget = DiscoveryConcurrencyController(search_budget_total=12)
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        concurrency=budget,
+        llm_evaluation=False,
+    )
+    expected = ["城市声景 体验", "航海技术 体验", "草木染色 体验", "纪录片 拟音", "鸟类环志 体验"]
+    await strategy.discover(_build_profile())
+    assert client.calls == expected[:4]
+    budget.search_budget_total = 15
+    await strategy.discover(_build_profile())
+    assert client.calls[4:] == expected
+    assert len(llm.calls) == 1
+
+
+@dataclass
+class _ExploreVectors:
+    values: dict[str, list[float]] = field(default_factory=dict)
+    calls: list[str] = field(default_factory=list)
+
+    async def embed(self, text: str, *, model: str) -> list[float]:
+        self.calls.append(text)
+        return self.values.get(text, [])
+
+
+@pytest.mark.asyncio
+async def test_explore_keeps_a_new_direction_when_unrelated_interest_vectors_collapse() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    known = ["围棋", "陶艺", "吉他", "壁画", "纪录片"]
+    provider = _ExploreVectors(
+        {
+            "围棋": [1.0, 0.0],
+            "陶艺": [1.0, 0.0],
+            "吉他": [0.99, 0.05],
+            "壁画": [0.98, 0.1],
+            "纪录片": [0.0, 1.0],
+            "帆船": [1.0, 0.0],
+            "棋艺": [1.0, 0.0],
+            "纪实影像": [0.1, 0.95],
+        }
+    )
+    embeddings = EmbeddingService(provider)
+    for name in known:
+        await embeddings.embed(name)
+    provider.calls.clear()
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in known]
+        )
+    )
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"围棋","queries":["围棋布局"]},'
+            '{"domain":"棋艺","queries":["棋局复盘"]},'
+            '{"domain":"纪实影像","queries":["纪实片"]},'
+            '{"domain":"帆船","queries":["海上航行"]}]}'
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+
+    await strategy.discover(profile)
+
+    assert client.calls == ["海上航行"]
+    assert provider.calls == ["棋艺", "纪实影像", "帆船"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [0, 2, 3, 4])
+async def test_explore_checks_collisions_without_extra_provider_requests(warm: int) -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    names = ["围棋", "陶艺", "吉他", "壁画"]
+    provider = _ExploreVectors({name: [1.0, 0.0] for name in [*names, "帆船"]})
+    embeddings = EmbeddingService(provider)
+    for name in names[:warm]:
+        await embeddings.embed(name)
+    provider.calls.clear()
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in names]
+        )
+    )
+    llm = FakeLLMService(['{"domains":[{"domain":"帆船","queries":["海上航行"]}]}'])
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+
+    await strategy.discover(profile)
+
+    assert client.calls == (["海上航行"] if warm == 4 else [])
+    assert provider.calls == (["帆船"] if warm else ["帆船", "围棋"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "angles", "target"),
+    [
+        (["围棋", "陶艺", "吉他", "壁画"], [0.0, 0.0, 0.1, 0.2], 0.05),
+        (["围棋", "陶艺", "吉他", "壁画"], [0.0, 0.05, 0.1, 0.2], 0.0),
+        (["围棋", "棋谱", "吉他", "壁画"], [0.0, 0.0, 0.1, 0.2], 0.0),
+        (["围棋", "！", "吉他", "壁画"], [0.0, 0.0, 0.1, 0.2], 0.0),
+    ],
+)
+async def test_explore_requires_independent_evidence_of_an_exact_collision(
+    names: list[str], angles: list[float], target: float
+) -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    vectors = {name: [1.0, value] for name, value in zip(names, angles, strict=True)}
+    provider = _ExploreVectors({**vectors, "帆船": [1.0, target]})
+    embeddings = EmbeddingService(provider)
+    for name in names:
+        await embeddings.embed(name)
+    provider.calls.clear()
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in names]
+        )
+    )
+    llm = FakeLLMService(['{"domains":[{"domain":"帆船","queries":["海上航行"]}]}'])
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+
+    await strategy.discover(profile)
+
+    assert client.calls == []
+    assert provider.calls == ["帆船"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("max_domains", "budget", "wanted"),
+    [
+        (1, 2, [("航海知识", "海图图例")]),
+        (2, 1, [("航海知识", "海图图例")]),
+        (2, 2, [("航海知识", "海图图例"), ("帆船", "帆船航行")]),
+    ],
+)
+async def test_explore_collision_does_not_take_a_clear_domains_slot_or_query(
+    max_domains: int, budget: int, wanted: list[tuple[str, str]]
+) -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    names = ["围棋", "陶艺", "吉他", "壁画"]
+    provider = _ExploreVectors(
+        {**{name: [1.0, 0.0] for name in [*names, "帆船"]}, "航海知识": [0.0, 1.0]}
+    )
+    embeddings = EmbeddingService(provider)
+    for name in names:
+        await embeddings.embed(name)
+    profile = SoulProfile(
+        preferences=PreferenceLayer(
+            interests=[InterestTag(name=name, category="爱好", weight=0.8) for name in names]
+        )
+    )
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"帆船","queries":["海图图例","帆船航行"]},'
+            '{"domain":"航海知识","queries":["海图图例"],"why_it_might_resonate":"壁画"}]}'
+        ]
+    )
+    client = FakeBilibiliClient(
+        {
+            "海图图例": [{"bvid": "BV1", "title": "海图图例"}],
+            "帆船航行": [{"bvid": "BV2", "title": "帆船航行"}],
+        }
+    )
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        embedding_service=embeddings,
+        max_domains=max_domains,
+        queries_per_domain=1,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=budget * 3),
+    )
+    for _ in range(2):
+        results = await strategy.discover(profile)
+        assert client.calls == [word for _, word in wanted]
+        assert [(card.topic_group, card.title) for card in results] == wanted
+        client.calls.clear()
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_explore_skips_semantic_comparisons_without_interests() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    llm = FakeLLMService(['{"domains":[{"domain":"航海技术","queries":["帆船导航"]}]}'])
+    client = FakeBilibiliClient({})
+    provider = _ExploreVectors()
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        embedding_service=EmbeddingService(provider),
+    )
+    await strategy.discover(SoulProfile(deep_needs=["动手做东西"]))
+    assert client.calls == ["帆船导航"]
+    assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_explore_preserves_word_boundaries_and_reuses_warm_interest_vectors() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    provider = _ExploreVectors(
+        {
+            "film photography": [1.0, 0.0],
+            "analog photography": [0.99, 0.1],
+            "city planning": [0.0, 1.0],
+        }
+    )
+    embeddings = EmbeddingService(provider)
+    await embeddings.embed("Film Photography")
+    provider.calls.clear()
+    llm = FakeLLMService(
+        [
+            '{"domains":['
+            '{"domain":"FilmPhotography","queries":["胶片基础"]},'
+            '{"domain":"Analog Photography","queries":["胶片暗房"]},'
+            '{"domain":"City Planning","queries":["城市街道"]}]}'
+        ]
+    )
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm, bilibili_client=client, llm_evaluation=False, embedding_service=embeddings
+    )
+    await strategy.discover(
+        SoulProfile(
+            preferences=PreferenceLayer(
+                interests=[InterestTag(name="Film Photography", category="艺术", weight=0.9)]
+            )
+        )
+    )
+    assert provider.calls == ["analog photography", "city planning"]
+    assert client.calls == ["城市街道"]
+
+
+@pytest.mark.asyncio
+async def test_explore_reuses_valid_interests_per_answer_and_retries_missing_vectors() -> None:
+    from openbiliclaw.discovery.strategies.explore import ExploreStrategy
+    from openbiliclaw.llm.embedding import EmbeddingService
+
+    class Recovering(_ExploreVectors):
+        async def embed(self, text: str, *, model: str) -> list[float]:
+            vector = await super().embed(text, model=model)
+            if text == "历史" and self.calls.count(text) == 1:
+                return []
+            return vector
+
+    provider = Recovering(
+        {
+            "纪录片": [1.0, 0.0, 0.0],
+            "历史": [0.0, 1.0, 0.0],
+            "航海技术": [0.0, 0.0, 1.0],
+            "历代兴衰": [0.0, 0.96, 0.04],
+            "影像纪实": [0.96, 0.04, 0.0],
+        }
+    )
+    reply = (
+        '{"domains":['
+        '{"domain":"航海技术","queries":["帆船导航"]},'
+        '{"domain":"历代兴衰","queries":["朝代变迁"]},'
+        '{"domain":"影像纪实","queries":["纪实影像"]}]}'
+    )
+    llm = FakeLLMService([reply, reply])
+    client = FakeBilibiliClient({})
+    strategy = ExploreStrategy(
+        llm_service=llm,
+        bilibili_client=client,
+        llm_evaluation=False,
+        embedding_service=EmbeddingService(provider, cache_size=0),
+        domain_cache_ttl_seconds=0,
+    )
+    await strategy.discover(_build_profile())
+    assert client.calls == ["帆船导航"]
+    assert provider.calls.count("纪录片") == 1
+    assert provider.calls.count("历史") == 2
+    await strategy.discover(_build_profile())
+    assert provider.calls.count("纪录片") == 2
+    assert provider.calls.count("历史") == 3

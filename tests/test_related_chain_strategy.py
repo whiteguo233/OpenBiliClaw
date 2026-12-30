@@ -249,6 +249,59 @@ def _event(bvid: str, *, event_type: str = "view", title: str = "seed") -> dict[
 
 
 @pytest.mark.asyncio
+async def test_related_search_picks_two_distinct_active_seeds_before_the_creator() -> None:
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    client = FakeRelatedClient(related_by_bvid={})
+    strategy = RelatedChainStrategy(
+        bilibili_client=client,
+        llm_service=FakeLLMService([]),
+        memory_manager=FakeMemoryManager([]),
+        llm_evaluation=False,
+    )
+    profile = _build_profile()
+    profile.preferences.interests[:0] = [
+        InterestTag(name="旧领域", category="旧分类", state="archived"),
+        InterestTag(name=" 纪录片 ", category="知识"),
+        InterestTag(name="", category="知识"),
+    ]
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await strategy.discover(profile)
+        assert client.search_calls == ["纪录片", "历史", profile.preferences.favorite_up_users[0]]
+    finally:
+        set_topic_lifecycle_serialization(before)
+
+
+@pytest.mark.asyncio
+async def test_related_prefers_an_alternative_with_one_search_and_keeps_the_only_option() -> None:
+    profile = _build_profile()
+    profile.preferences.disliked_topics = ["纪录片"]
+    client = FakeRelatedClient(
+        related_by_bvid={},
+        search_results_by_query={"纪录片": [{"bvid": "BV1"}], "历史": [{"bvid": "BV2"}]},
+    )
+    strategy = RelatedChainStrategy(
+        bilibili_client=client,
+        llm_service=FakeLLMService([]),
+        memory_manager=FakeMemoryManager([]),
+        llm_evaluation=False,
+        concurrency=DiscoveryConcurrencyController(search_budget_total=3),
+    )
+    await strategy.discover(profile)
+    assert client.search_calls == ["历史"]
+    assert client.related_calls == ["BV2"]
+    profile.preferences.interests.pop()
+    await strategy.discover(profile)
+    assert client.search_calls == ["历史", "纪录片"]
+    assert client.related_calls == ["BV2", "BV1"]
+
+
+@pytest.mark.asyncio
 async def test_related_chain_uses_event_seeds_first() -> None:
     from openbiliclaw.discovery.strategies.strategies import RelatedChainStrategy
 

@@ -258,6 +258,37 @@ async def test_bonus_map_positive_nudge_for_liked_style() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["zero", "error", "other_dimension"])
+async def test_visual_profile_coverage_counts_only_comparable_covers(
+    tmp_path: Path, bad: str
+) -> None:
+    urls = ["https://images.example.org/a.jpg", "https://images.example.org/b.jpg"]
+
+    class _Incomplete(_ProfileEmb):
+        def lookup_cached_image(self, cache_key: str) -> list[float]:
+            if cache_key == image_embedding_cache_key_for_url(urls[0]):
+                return list(_unit_anchor(8))
+            if bad == "error":
+                raise OSError("image cache unavailable")
+            if bad == "other_dimension":
+                return list(_unit_anchor(3))
+            return [0.0] * 8
+
+    db = Database(tmp_path / "partial.db")
+    db.initialize()
+    try:
+        db.replace_user_visual_clusters(
+            [{"polarity": "pos", "centroid": list(_unit_anchor(8)), "member_count": 4}]
+        )
+        engine = _engine(db, _Incomplete({}))
+        candidates = [DiscoveredContent(bvid=f"BV{i}", cover_url=url) for i, url in enumerate(urls)]
+        assert await engine._visual_profile_bonus_map(candidates[:1])
+        assert await engine._visual_profile_bonus_map(candidates) == {}
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_bonus_map_contested_pair_grays_out() -> None:
     """A candidate whose best pos/neg centroids are contested → gray (no nudge).
 

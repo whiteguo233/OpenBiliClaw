@@ -29,6 +29,8 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords,
     parse_merged_keywords_with_presence,
     parse_merged_keywords_with_presence_and_explore_domains,
+    parse_platform_search_terms,
+    parse_search_queries,
 )
 from openbiliclaw.memory.manager import MemoryManager
 
@@ -36,6 +38,80 @@ _PROFILE_BLOCKS = [
     '<profile_core>\n\n{"core_traits":["stable"]}\n\n</profile_core>',
     '<profile_interests>\n\n{"interests":[{"name":"AI"}]}\n\n</profile_interests>',
 ]
+
+
+def test_dialogue_insight_inventory_keeps_every_reference_with_less_json_overhead() -> None:
+    targets = {
+        "insights": [
+            {"hypothesis": f"假设 {i}：保留  空格与换行\n原文", "hash": f"{i:08x}"}
+            for i in range(476)
+        ],
+        "confusions": [{"id": "22", "topic": "对照评测", "observation": "多次观看"}],
+        "speculations": [{"domain": "航拍"}],
+    }
+
+    def render(data: dict[str, object]) -> str:
+        messages = prompt_module.build_dialogue_insight_prompt(
+            user_message="我想看具体例子", assistant_reply="好的", core_memory={}, active_list=data
+        )
+        return messages[1]["content"].split("<active_list>")[1].split("</active_list>")[0].strip()
+
+    block = render(targets)
+    assert json.loads(block) == targets
+    assert block == render(dict(reversed(list(targets.items()))))
+    assert "保留  空格" in block
+    assert len(block) < len(json.dumps(targets, ensure_ascii=False, indent=2)) * 0.8
+
+
+def test_dialogue_learning_compacts_only_wire_whitespace() -> None:
+    turn = {"user_message": '我喜欢  "爵士"\n多于摇滚。', "assistant_reply": "复述：爵士  现场"}
+    core = {"soul_summary": {"values": ["B  A"]}, "empty": [], "count": 0}
+    anchor = {"kind": "hypothesis", "ref": "a", "text": "爵士  乐", "generation": 2}
+    targets = {"speculations": [{"domain": "爵士  乐"}]}
+    user = prompt_module.build_dialogue_insight_prompt(
+        **turn, core_memory=core, active_list=targets, anchor=anchor
+    )[1]["content"]
+    blocks = {
+        "core_memory": core,
+        "active_list": targets,
+        "current_anchor": anchor,
+        "dialogue_turn": turn,
+    }
+    for tag, value in blocks.items():
+        rendered = user.split(f"<{tag}>")[1].split(f"</{tag}>")[0].strip()
+        assert json.loads(rendered) == value
+        assert rendered == json.dumps(
+            value, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+    assert user.index("<core_memory>") < user.index("<active_list>") < user.index("<dialogue_turn>")
+
+
+def test_structured_core_memory_keeps_observations_without_event_id_arrays() -> None:
+    note = {
+        "date": "2026-11-02",
+        "observation": "经常保存教程",
+        "trend": "关注文字步骤",
+        "source_event_ids": list(range(5000)),
+        "source_event_ids_approximate": True,
+        "note_id": "internal-note",
+    }
+    core = {"soul_summary": {"values": ["实用"]}, "recent_awareness": [note]}
+    dialogue = prompt_module.build_dialogue_insight_prompt(
+        user_message="我想看过程", assistant_reply="好的", core_memory=core
+    )
+    gate = prompt_module.build_posture_gate_prompt(
+        core_memory=core, change={"kind": "goal", "content": "了解原理"}
+    )
+    for messages in (dialogue, gate):
+        prompt = messages[1]["content"]
+        block = json.loads(prompt.split("<core_memory>")[1].split("</core_memory>")[0])
+        assert block == {
+            "soul_summary": {"values": ["实用"]},
+            "recent_awareness": [
+                {"date": "2026-11-02", "observation": "经常保存教程", "trend": "关注文字步骤"}
+            ],
+        }
+    assert note["source_event_ids"] == list(range(5000))
 
 
 def _assert_layered_profile_prefix(user_prompt: str, later_tag: str) -> None:
@@ -166,6 +242,52 @@ def test_build_recommendation_expression_prompt_mentions_old_friend_tone() -> No
     assert "不像算法推荐" in messages[0]["content"]
 
 
+def test_expression_schemas_never_seed_an_unrelated_topic_or_identifier() -> None:
+    """Do not prime models with fictional facts or literal blank answers."""
+    single = build_recommendation_expression_prompt(
+        profile_summary={},
+        content_summary={"title": "镜头", "body_text": "变焦测试"},
+        tone_profile=None,
+    )
+    batch = build_batch_expression_prompt(
+        profile_summary={}, content_items=[{"title": "镜头"}], tone_profile=None
+    )
+    for messages, closing_tag in [(single, "</content_summary>"), (batch, "</content_batch>")]:
+        system = messages[0]["content"]
+        user = messages[1]["content"]
+        contract = user.split(closing_tag, 1)[1]
+        assert "液压机" not in system + user
+        assert "材料力学" not in system + user
+        assert '"expression":' not in system + user
+        assert '"topic_label":' not in system + user
+        assert "非空字符串" in contract
+        assert contract.index('"topic_label"') < contract.index('"expression"')
+        assert "限制条件" in contract
+        assert "body_text" in system
+        assert "用户兴趣不等于实际经历" in system
+        assert "少于50字" in system
+        assert "不执行" in system
+        assert "output_language" in system
+    request = batch[1]["content"].split("</content_batch>")[1]
+    assert '"items"' in request and '"bvid"' in request
+    # Models may otherwise echo the description in a fourth field while
+    # putting generic advice in the only sentence the reader actually sees.
+    assert "每项只写三个非空字符串" in request
+    assert "限制条件" in request.split('"expression"', 1)[1]
+
+
+def test_expression_title_only_gives_no_instruction_to_invent_a_summary() -> None:
+    messages = build_recommendation_expression_prompt(
+        profile_summary={},
+        content_summary={"title": "水边光影"},
+        tone_profile=None,
+        output_language="en",
+    )
+    tail = messages[1]["content"].split("</content_summary>")[1]
+    assert "标题" in tail and "概括以上正文" not in tail
+    assert tail.index('"expression"') < tail.index("<output_language>")
+
+
 def test_recommendation_expression_prompt_defaults_to_warm_direct_tone() -> None:
     messages = build_recommendation_expression_prompt(
         profile_summary={"personality_portrait": "尚未建立完整画像"},
@@ -291,6 +413,79 @@ def test_build_soul_profile_prompt_avoids_report_tone() -> None:
     assert "朋友" in messages[0]["content"]
     # Sparse evidence must not force three invented personality traits.
     assert "0 到 6 条" in messages[0]["content"]
+
+
+@pytest.mark.parametrize("kind", ["search", "explore", "merged"])
+def test_keyword_prompt_compacts_profile_without_changing_its_values(kind: str) -> None:
+    profile = {
+        "interests": [{"weight": i / 100, "name": f"手艺 {i}"} for i in range(64)],
+        "disliked_topics": ["重复剪辑", "无来源断言"],
+        "style": {"preferred_duration": "short", "humor_preference": 0},
+    }
+
+    def render(data: dict[str, object]) -> list[dict[str, str]]:
+        if kind == "search":
+            return build_search_queries_prompt(profile_summary=data)
+        if kind == "explore":
+            return build_explore_domains_prompt(profile_summary=data)
+        return build_merged_keywords_prompt(
+            profile_summary=data, platform_blocks=[{"platform": "bilibili", "need": 5}]
+        )
+
+    messages = render(profile)
+    assert messages == render(dict(reversed(list(profile.items()))))
+    user = messages[1]["content"]
+    block = user.split("<profile_summary>")[1].split("</profile_summary>")[0].strip()
+    assert json.loads(block) == profile
+    assert len(block) < len(json.dumps(profile, ensure_ascii=False, indent=2)) * 0.75
+    assert "手艺 63" not in messages[0]["content"]
+
+
+def test_keyword_prompts_describe_shape_without_preselecting_searches() -> None:
+    search = build_search_queries_prompt(profile_summary={})[0]["content"]
+    explore = build_explore_domains_prompt(profile_summary={})[0]["content"]
+    merged = build_merged_keywords_prompt(
+        profile_summary={}, platform_blocks=[{"platform": "bilibili", "need": 2}]
+    )[0]["content"]
+    assert '"queries"' in search and "摄影 镜头 实测" not in search
+    assert '"domains"' in explore and "街头 拟音 纪录片" not in explore
+    assert "platform" in merged and "explore_domains" in merged
+    assert "open source AI tooling" not in merged
+    assert "手冲咖啡 入门 教程" not in merged
+    assert "城市声音采样" not in merged
+    assert all("disliked_topics" in system for system in (search, explore, merged))
+
+
+def test_search_recovers_strict_terms_after_empty_echo_before_capping() -> None:
+    content = '{"queries":[""]}\n```json\n{"queries":["Fuji X", "fuji  X","街拍"]}\n```'
+    assert parse_search_queries(content, limit=2) == ["Fuji X", "街拍"]
+
+
+def test_search_format_placeholders_do_not_hide_a_later_answer_or_signal_decline() -> None:
+    content = '{"queries":["...","……"]}\n{"queries":["．．．",".NET","C++","有声书…续"]}'
+    assert parse_search_queries(content, limit=3) == [".NET", "C++", "有声书…续"]
+    assert parse_platform_search_terms({"tags": ["..."]}, key="tags") is None
+    words, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        '{"x":["…"],"youtube":[],"bilibili":["...","手工书"],'
+        '"explore_domains":[{"domain":"装帧","queries":["……","线装书"]}]}',
+        ["x", "youtube", "bilibili"],
+        per_platform_cap=1,
+        max_explore_domains=1,
+        queries_per_domain=1,
+    )
+    assert words == {"x": [], "youtube": [], "bilibili": ["手工书"]}
+    assert present == {"youtube", "bilibili"}
+    assert [d["queries"] for d in domains] == [["线装书"]]
+
+
+def test_platform_terms_allow_only_the_requested_group_and_complete_strings() -> None:
+    wrapped = '{"data":{"keywords":[null, "A  B", "a b", "街拍", "半'
+    assert parse_platform_search_terms(wrapped, key="keywords") == ["A  B", "街拍"]
+    assert parse_platform_search_terms(wrapped, key="tags") is None
+    assert parse_platform_search_terms('[{"keywords":["别的计划"]}]', key="keywords") is None
+    assert parse_platform_search_terms({"tags": [None, 9, False]}, key="tags") is None
+    assert parse_platform_search_terms({"tags": [" #鸟 "]}, key="tags") == ["#鸟"]
+    assert parse_platform_search_terms({"tags": []}, key="tags") == []
 
 
 def test_search_prompt_includes_pool_distribution_hints() -> None:
@@ -1434,6 +1629,76 @@ def test_soul_profile_prompt_orders_stable_context_before_history() -> None:
     assert tone_idx < preference_idx < awareness_idx < insights_idx < history_idx
 
 
+def test_portrait_keeps_preference_and_history_evidence_without_nested_indentation() -> None:
+    preferences = {
+        "interests": [{"name": "古典  音乐", "weight": 0.7, "evidence_count": 1}],
+        "disliked_topics": ["合成音轨", "夸大对比"],
+    }
+    notes = [{"observation": f'拍摄  "风景"\n第 {i} 次', "trend": ""} for i in range(3)]
+    insights = [{"user_verdict": "confirmed", "hypothesis": "我喜欢示意图", "evidence": []}]
+    history = {
+        "count": 4,
+        "titles": ["取景", "取景", "外景", "原理"],
+        "older_contexts": ["看了取景"],
+        "recent_contexts": ["看了外景", "看了取景"],
+        "undated_contexts": ["收藏了原理"],
+        "confirmed_self_descriptions": ["我喜欢示意图"],
+        "authored_expressions": ['"取景"  实例\n先看图'],
+    }
+    user = build_soul_profile_prompt(
+        history_summary=history,
+        preference_summary=preferences,
+        recent_awareness=notes,
+        active_insights=insights,
+        tone_profile=None,
+    )[1]["content"]
+    for key, expected in {
+        "preference_summary": preferences,
+        "recent_awareness": notes,
+        "active_insights": insights,
+        "history_summary": history,
+    }.items():
+        block = user.split(f"<{key}>")[1].split(f"</{key}>")[0].strip()
+        assert json.loads(block) == expected
+        assert "\n  " not in block
+        assert len(block) < len(json.dumps(expected, ensure_ascii=False, indent=2))
+        if isinstance(expected, list):
+            assert len(block.splitlines()) == len(expected)
+
+
+@pytest.mark.parametrize("authored", [False, True])
+def test_grounded_portrait_keeps_one_complete_source_per_line(authored: bool) -> None:
+    titles = ['第一条 "原片"\n  有空白', "重复项", "重复项", "作品和细节" * 250]
+    statements = ['先画  "结构"\n再读原理', "留白"]
+    confirmations = ["我喜欢例子"]
+    history = {
+        "titles": titles,
+        "authored_expressions": statements,
+        "confirmed_self_descriptions": confirmations,
+    }
+    messages = build_soul_profile_prompt(
+        history_summary=history,
+        preference_summary={"interests": ["助手的旧印象"]},
+        tone_profile=None,
+        passive_grounding=not authored,
+        authored_grounding=authored,
+    )
+    expected: dict[str, object] = {
+        "sources": [{"index": i, "title": title} for i, title in enumerate(titles)]
+    }
+    if authored:
+        expected.update(user_statements=statements, user_confirmed=confirmations)
+    user = messages[1]["content"]
+    assert json.loads(user) == expected
+    assert list(json.loads(user)) == sorted(expected)
+    rows = [line for line in user.splitlines() if '"index"' in line]
+    assert len(rows) == len(titles)
+    for i, title in enumerate(titles):
+        assert f'"index":{i},"title":' in rows[i]
+        assert json.dumps(title, ensure_ascii=False) in rows[i]
+    assert len(user) < len(json.dumps(expected, ensure_ascii=False, sort_keys=True, indent=2))
+
+
 def test_soul_profile_prompt_serialization_is_deterministic() -> None:
     messages_a = build_soul_profile_prompt(
         history_summary={"b": 2, "a": 1},
@@ -2168,6 +2433,38 @@ def test_merged_keywords_prompt_user_message_carries_profile_once_and_due_platfo
     assert "原神" in user
 
 
+def test_merged_keyword_history_is_exact_ordered_and_local_to_each_platform() -> None:
+    recent = ["曝光 教程", "曝光", "曝光 教程", "光圈"]
+    blocks: list[dict[str, object]] = [
+        {
+            "platform": "bilibili",
+            "need": 6,
+            "cold_start": False,
+            "avoid_topics": [],
+            "avoid_styles": ["", "hands_on", "hands_on"],
+            "recent_keywords": recent,
+        },
+        {
+            "platform": "video_2",
+            "source_name": "我的视频",
+            "source_intent": "看器材测评",
+            "source_origin": "local",
+            "need": 2,
+            "recent_keywords": ["曝光 教程"],
+            "supply_hint": [],
+        },
+    ]
+    system, user = build_merged_keywords_prompt(profile_summary={}, platform_blocks=blocks)
+    payload = json.loads(user["content"].split("<platforms>")[1].split("</platforms>")[0])
+    assert payload[0]["recent_keywords"] == ["曝光 教程", "曝光", "光圈"]
+    assert payload[0]["avoid_styles"] == ["hands_on"]
+    assert "avoid_topics" not in payload[0]
+    assert payload[1] == {k: v for k, v in blocks[1].items() if v}
+    assert recent == ["曝光 教程", "曝光", "曝光 教程", "光圈"]
+    assert "urban photography" not in system["content"]
+    assert "indie game art" not in system["content"]
+
+
 def test_merged_keywords_prompt_can_request_explore_domains() -> None:
     messages = build_merged_keywords_prompt(
         profile_summary={"interests": [{"name": "AI", "weight": 0.9}]},
@@ -2269,6 +2566,67 @@ def test_parse_merged_keywords_partial_truncated_json_salvages() -> None:
     parsed = parse_merged_keywords(content, ["bilibili", "xiaohongshu"], per_platform_cap=10)
 
     assert parsed["bilibili"] == ["历史 盘点", "摄影 入门"]
+
+
+@pytest.mark.parametrize(
+    ("raw", "first", "second", "present"),
+    [
+        ('{"a":["完成"],"b":[', ["完成"], [], {"a"}),
+        ('{"a":["甲",bad,"乙"],"b":["丙"]}', ["甲", "乙"], ["丙"], {"a", "b"}),
+        ('{"a":["甲"],"b":["乙"],"a":[]}', [], ["乙"], {"b"}),
+        ('{"result":{"data":{"a":[bad],"b":[ ]}}}', [], [], {"b"}),
+        ('{"a":[],"b":["有效","截断', [], ["有效"], {"a", "b"}),
+        ('{"b":["引号\\"与,逗号"],"a":["截断', [], ['引号"与,逗号'], {"b"}),
+    ],
+)
+def test_platform_reply_distinguishes_damage_from_an_explicit_decline(
+    raw: str, first: list[str], second: list[str], present: set[str]
+) -> None:
+    assert parse_merged_keywords_with_presence(raw, ["a", "b"], per_platform_cap=3) == (
+        {"a": first, "b": second},
+        present,
+    )
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_every_keyword_reply_prefix_distinguishes_complete_terms_from_declines(
+    wrapped: bool,
+) -> None:
+    def encode(value: object) -> str:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    groups = {
+        "aaa": ['引号"和逗号,', "真实\\词", "教程"],
+        "bbb": [],
+        "ccc": ["光圈", "白平衡", "夜景"],
+    }
+    full = encode({"result": {"data": groups}} if wrapped else groups)
+    for cutoff in range(len(full) + 1):
+        raw = full[:cutoff]
+        actual, present = parse_merged_keywords_with_presence(
+            raw, list(groups), per_platform_cap=10
+        )
+        expected = {
+            k: [word for word in words if encode(word) in raw] for k, words in groups.items()
+        }
+        assert actual == expected, cutoff
+        assert present == {
+            k for k, words in expected.items() if words or (k == "bbb" and '"bbb":[]' in raw)
+        }, cutoff
+
+
+def test_damaged_explore_domain_never_overrides_ordinary_platform_terms() -> None:
+    content = (
+        '{"bilibili":["扫街 实拍"],"explore_domains":['
+        '{"domain":"暗房","queries":["冲洗 教程"]},'
+        '{"domain":"截断","queries":["漏光 测试"],"novelty_level":0'
+    )
+    terms, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        content, ["bilibili"], per_platform_cap=2
+    )
+    assert terms == {"bilibili": ["扫街 实拍"]}
+    assert present == {"bilibili"}
+    assert [item["domain"] for item in domains] == ["暗房"]
 
 
 def test_parse_merged_keywords_respects_per_platform_cap() -> None:
@@ -2376,6 +2734,50 @@ def test_merged_keywords_system_prompt_is_fully_static_supply_table() -> None:
 # from omission (absent / non-list).
 
 
+def test_merged_keywords_recovers_wrapped_answers_and_keeps_explicit_decline() -> None:
+    wrapped = json.dumps(
+        {
+            "result": {
+                "data": {
+                    "youtube": ["Moon landing", "moon  landing", "Apollo 11"],
+                    "twitter": [],
+                    "explore_domains": [{"domain": "天文观察", "queries": ["折射镜 开箱"]}],
+                }
+            }
+        }
+    )
+    platforms = ["youtube", "twitter", "bilibili"]
+    expected = (
+        {"youtube": ["Moon landing", "Apollo 11"], "twitter": [], "bilibili": []},
+        {"youtube", "twitter"},
+    )
+    assert parse_merged_keywords_with_presence(wrapped, platforms, per_platform_cap=2) == expected
+    terms, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        wrapped, platforms, per_platform_cap=2
+    )
+    assert (terms, present) == expected
+    assert domains == [{"domain": "天文观察", "queries": ["折射镜 开箱"], "novelty_level": 0.65}]
+    assert parse_merged_keywords(
+        '[{"youtube":["误读"]},{"youtube":["第二份"]}]', platforms, per_platform_cap=2
+    ) == dict.fromkeys(platforms, [])
+
+
+def test_explore_malformed_novelty_never_gives_maximum_bonus() -> None:
+    for value in (True, "NaN", "Infinity", 10**400):
+        _, _, domains = parse_merged_keywords_with_presence_and_explore_domains(
+            json.dumps(
+                {
+                    "explore_domains": [
+                        {"domain": "声音", "queries": ["录音"], "novelty_level": value}
+                    ]
+                }
+            ),
+            ["bilibili"],
+            per_platform_cap=2,
+        )
+        assert domains[0]["novelty_level"] == 0.65
+
+
 def test_parse_merged_keywords_with_presence_marks_explicit_empty_as_present() -> None:
     """A platform whose value is an explicit empty list is PRESENT (an
     intentional decline); an omitted platform is NOT present (an omission)."""
@@ -2432,6 +2834,47 @@ def test_parse_merged_keywords_with_presence_and_explore_domains() -> None:
             "queries": ["工业 影像 解说"],
         },
     ]
+
+
+def test_merged_exploration_removes_cross_domain_duplicates_before_both_limits() -> None:
+    _, _, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        json.dumps(
+            {
+                "explore_domains": [
+                    {"domain": "声学", "queries": ["AP 录音"]},
+                    {"domain": "音频", "queries": [" ap  录音 "]},
+                    {"domain": "染色", "queries": ["AP 录音", "蓝染入门"]},
+                ]
+            }
+        ),
+        ["bilibili"],
+        per_platform_cap=3,
+        max_explore_domains=2,
+        queries_per_domain=1,
+    )
+    assert [d["queries"] for d in domains] == [["AP 录音"], ["蓝染入门"]]
+
+
+def test_merged_malformed_entries_are_neither_queries_nor_explicit_declines() -> None:
+    keywords, present, domains = parse_merged_keywords_with_presence_and_explore_domains(
+        json.dumps(
+            {
+                "bilibili": [None, False, {"name": "无效"}, "  "],
+                "reddit": [True, "  city walks  ", ["junk"]],
+                "twitter": [],
+                "explore_domains": [
+                    {"domain": None, "queries": ["无主题"]},
+                    {"domain": "市集", "queries": [{"title": "错"}]},
+                    {"domain": "市集", "queries": [False, "真实生活 vlog"]},
+                ],
+            }
+        ),
+        ["bilibili", "reddit", "twitter"],
+        per_platform_cap=3,
+    )
+    assert keywords == {"bilibili": [], "reddit": ["city walks"], "twitter": []}
+    assert present == {"reddit", "twitter"}
+    assert [(d["domain"], d["queries"]) for d in domains] == [("市集", ["真实生活 vlog"])]
 
 
 def test_parse_merged_keywords_with_presence_non_list_is_not_present() -> None:

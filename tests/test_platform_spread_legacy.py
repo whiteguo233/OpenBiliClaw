@@ -99,6 +99,8 @@ async def test_legacy_history_survives_serve_and_restart(
 
     with closing(Database(path)) as reopened:
         reopened.initialize()
+        feed = reopened.get_recommendations(exclude_processed=True)
+        assert [row["item_key"] for row in feed] == ["bilibili:BV1OLD000002", second]
         assert "BV1OLD000001" in reopened.get_seen_bvids()
         if platform is not None:
             assert reopened.is_in_favorites("BV1OLD000001")

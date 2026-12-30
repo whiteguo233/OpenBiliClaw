@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -17,8 +16,12 @@ from openbiliclaw.discovery.engine import (
     trim_candidates_for_llm,
 )
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
+from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    eligible_content_interests,
+    prioritize_automatic_search_terms,
+)
 from openbiliclaw.sources.douyin_direct import normalize_aweme_item
 from openbiliclaw.sources.douyin_plugin_search import DouyinBudgetExhausted
 
@@ -51,62 +54,20 @@ class SupportsDouyinDirectClient(Protocol):
 # byte-static system prompt (prompt-cache convention) with all per-call data
 # (the build_profile_summary dict) in the user message.
 _DOUYIN_KEYWORDS_SYSTEM_PROMPT = """\
-你要为抖音内容发现生成一组适合抖音搜索的关键词。
-
-抖音风格的关键词特征：
-- 口语化、具体、贴近大众日常，不要宽泛的学科 / 品类词
-- 偏话题 / 场景 / 热点表达（"教程 / 合集 / 名场面 / 挑战 / vlog / 测评"等尾词常见）
-- 2~10 个字为主，中文为主
-- 避免只给单字类目词（"科技""游戏"），要加限定词
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. 数量 3 到 6 个，覆盖用户画像中不同兴趣领域，避开 disliked_topics。
-
-输出格式：
-{"keywords": ["露营装备测评", "和田玉鉴别教程", ...]}
-"""
+根据 user 消息中 <profile_summary> 的 interests 生成指定数量的抖音搜索词。
+从不同兴趣中各取一个具体主题，配上贴近日常的场景、教程、挑战或测评。\
+以 2–10 个字的中文口语短语为主。避开 disliked_topics 和宽泛分类。
+只返回 JSON，格式 {"keywords":["..."]}。数组中按需填写不同的搜索词。"""
 
 
-def _build_douyin_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
-    # Query-trimmed profile: the same MMR-reduced taste shape the main
-    # search/explore/keyword_planner paths use for query generation. Stable
-    # taste, not high-churn full-profile state; deterministic (no embedding
-    # lookup passed) so the cache prefix stays byte-stable.
-    summary = build_query_generation_profile_summary(profile)
+def _build_douyin_keyword_user_prompt(summary: dict[str, object], count: int) -> str:
     return (
         "<profile_summary>\n"
-        + json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+        + render_platform_query_json(summary)
         + "\n</profile_summary>\n\n"
         + "请基于上面画像里的兴趣（interests / interest_domains），避开 disliked_topics，"
         + f"输出 {count} 个适合抖音搜索的关键词。"
     )
-
-
-def _parse_douyin_keywords(content: str, *, count: int) -> list[str]:
-    payload = parse_llm_json_tolerant(content)
-    if payload is None:
-        try:
-            payload = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("douyin keyword LLM returned non-JSON: %r", content[:200])
-            return []
-    if not isinstance(payload, dict):
-        return []
-    raw_keywords = payload.get("keywords", [])
-    if not isinstance(raw_keywords, list):
-        return []
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for item in raw_keywords:
-        text = str(item).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        keywords.append(text)
-        if len(keywords) >= count:
-            break
-    return keywords
 
 
 @dataclass
@@ -333,6 +294,12 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         seeds = self._dedupe_cap([str(k).strip() for k in self.seed_keywords])
         if seeds:
             return seeds
+        if self.keywords_per_run <= 0:
+            return []
+        interests = [i.name.strip() for i in eligible_content_interests(profile)]
+        fallback = self._dedupe_cap(prioritize_automatic_search_terms(profile, interests))
+        if not fallback:
+            return []
         # LLM keyword generation, aligned with B站 / 小红书 / X: feed the same
         # build_profile_summary dict and rewrite into Douyin-native search terms.
         llm_keywords = await self._generate_keywords_llm(profile)
@@ -341,7 +308,7 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         # Fallback (no llm_service wired / call failed / empty): raw interest
         # names — the original deterministic behavior, so Douyin keeps
         # discovering even when no LLM is injected.
-        return self._dedupe_cap([str(i.name).strip() for i in profile.preferences.interests])
+        return fallback
 
     def _dedupe_cap(self, candidates: list[str]) -> list[str]:
         seen: set[str] = set()
@@ -356,13 +323,14 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         return deduped
 
     async def _generate_keywords_llm(self, profile: SoulProfile) -> list[str]:
-        if self.llm_service is None or not profile.preferences.interests:
+        if self.llm_service is None:
             return []
         try:
+            summary = build_query_generation_profile_summary(profile)
             complete_structured = self.llm_service.complete_structured_task
             response = await complete_structured(
                 system_instruction=_DOUYIN_KEYWORDS_SYSTEM_PROMPT,
-                user_input=_build_douyin_keyword_user_prompt(profile, self.keywords_per_run),
+                user_input=_build_douyin_keyword_user_prompt(summary, self.keywords_per_run),
                 temperature=0.8,
                 max_tokens=512,
                 caller="discovery.douyin.keyword_gen",
@@ -371,8 +339,8 @@ class DouyinDirectStrategy(DiscoveryStrategy):
         except Exception as exc:  # noqa: BLE001 - degrade to deterministic fallback
             logger.warning("douyin keyword LLM call failed: %s", exc)
             return []
-        content = getattr(response, "content", response)
-        return _parse_douyin_keywords(str(content).strip(), count=self.keywords_per_run)
+        terms = parse_platform_search_terms(response, key="keywords", summary=summary)
+        return prioritize_automatic_search_terms(profile, terms or [])[: self.keywords_per_run]
 
     @staticmethod
     def _normalize_and_dedupe(

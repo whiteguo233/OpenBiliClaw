@@ -1,5 +1,20 @@
 # 存储层
 
+## 推荐评分信号
+
+| 已实现能力 | 公开接口与行为 |
+| --- | --- |
+| 有效反馈窗口 | `Database.get_feedback_signals(limit=50)` 先筛选 `like`、`save`、`dislike`，每个 `item_key` 只保留最近一次明确选择。时间相同时优先采用已写入内容缓存的选择，再按推荐行 ID 倒序决胜。去重后取前 `limit` 条。`load_pool_serve_snapshot(curator_history_limit=...)` 与 `get_feedback_covers(limit=500)` 使用同一口径，后者要求有封面。历史保留各卡操作。 |
+| 惊喜卡反馈 | `get_feedback_signals()` 和 `get_feedback_covers()` 还读取内容缓存中有时间和内容键的明确选择。同一内容、动作和时间已在推荐行出现时沿用该行。无推荐行的同秒平票按内容键排序。`latest_feedback_at()` 取普通卡反馈与这些选择的最新时间。 |
+| 跨平台归属 | `get_recent_recommendation_signals()`、`get_recent_recommendation_signals_since()`、`get_feedback_signals()`、`get_recommendation_by_id()` 和推荐历史均按 `item_key` 关联。无键旧记录先查存储键，最后只接受唯一的原生 ID 匹配。`get_feedback_covers()` 与 `get_notification_candidate()` 返回匹配缓存的存储键，供封面去重与通知确认使用。 |
+| 失效卡片与延迟反馈 | `get_recommendation_by_identity(bvid=..., item_key=...)` 以调用者提供的完整键为准。仅提供 `bvid` 时，存在多个目标则返回 `None`。`update_recommendation_feedback()` 保留每张卡自己的备注，按完整内容键更新缓存。带事件 ID 的重试遵循事件顺序，同号的其他平台互不覆盖。 |
+| `project_delight_feedback(event_id, *, duplicate=False)` | 在写事务中读取已提交的惊喜点赞或点踩，按站点与内容定位唯一目标。与普通卡共用较新事件检查。返回应继续处理的存储 BVID。事件过时、目标缺失或重复动作已完成时返回 `None`。 |
+| 惊喜反馈目标 | 按库存 BVID 查找时核对显式平台。按平台和原站编号查找时，仅同一平台前缀表示已给出完整内容键。非法平台字段不更新库存。 |
+| `resolve_pending_delight_bvid(*, bvid, content_id, source_platform, permanent=False)` | 按平台定位要处理的存储键。浏览只需未读，永久移除须同时完成已读标记和已看账本。已完成或找不到目标时返回 `None`。 |
+| `enqueue_discovery_candidates()` | 首次写入已有的 `topic_key` 列，未指定时为空。重复入队继续保留首次来源与主题。 |
+| `get_pool_candidates*`、`load_pool_serve_snapshot`、近期和反馈信号、待处理卡片 | 对缺失细主题的旧版 B 站搜索结果，分批核对候选、缓存与普通关键词。匹配成功时仅在返回值填入 `topic_key`。普通历史详情保持原值，内部查找字段不对外返回。 |
+| `Database.initialize()` 与候选池索引 | 补齐旧版池状态、反馈、文案与惊喜字段后创建 `idx_content_cache_pool_fresh` 和 `idx_content_cache_pool_delight`。重复初始化可复用。索引仅加速筛选，候选顺序与返回结构没有改变。 |
+
 ## 迁移临时锁清理（待发布）
 
 成功迁移回滚副本清理只匹配受迁移运行时 guard 管控的事务私有 `..config.toml.import-<12hex>.lock`（按实际目标配置名），正式 `.config.toml.lock` 保持原 inode，避免解除其它写入者的互斥。
@@ -29,6 +44,7 @@
 
 | 已实现能力 / 公共 API | 合同 |
 |---|---|
+| `cancel_discovery_evaluation_claim(ids, claim_token=...)` | 只释放仍由本批持有的 `evaluating` 行并返回行数。清空领取时间和租约，保留失败计数、复核信息和上次发现时间。 |
 | `park_claimed_evaluation_refused_candidates(ids, claim_token=..., reason=...)` | 将预算失败或矛盾时效证据按当前租约 CAS 停放；只接受两种已知原因和 64 位摘要，不修改已有评分或增加重试数 |
 | `count_invalid_evidence_blocked_candidates()` | 单独统计 `invalid_evaluation_evidence:`，不误报为输入超限 |
 | `revive_evaluation_refused_candidates(context_fingerprint=..., limit=500)` | 上下文变更后有界重入队；重复保存/重启不恢复，旧预算专用方法保留兼容 |
@@ -128,6 +144,8 @@
 
 ### L2 embedding 缓存（`data/embedding_cache.db`）
 
+写入前要求分量有限、在 float32 范围内且至少一维舍入后非零。读取旧 JSON 和 OBLV 时按行检查，坏行按未命中处理。旧 JSON 的过大整数和过深嵌套也按单行损坏处理，不影响后续迁移。表结构与编码版本不变。
+
 该文件是**可重建派生缓存**，刻意排除在 `.obcbackup` 导出之外（issue #153 整改后）：
 
 - **存储格式**：向量以版本化 little-endian float32 BLOB 存储（`OBLV` 头 + dtype/dimension），4096 维约 16 KiB/行；旧 JSON 行（`encoding=0`）与降级回写的 mixed-format 行仍可透明读取，读取按内容自适应解码，单行损坏降级为 miss。
@@ -172,20 +190,53 @@
 
 | 功能 | 状态 | 说明 |
 |------|------|------|
+| 作者反馈 | 已实现 | 近期偏好查询同时返回平台、数字 ID 与通用作者名，换批快照与直接查询使用同一结果。 |
+| 经典推荐批内顺序 | 已实现 | `persist_pool_serve_async()` 在同一事务内复核并按排名写入。待展示记录先读新批次，同批沿用引擎顺序。API 展示时可另做同批负反馈调整，历史保持时间倒序。[读回验证](../testing/2026-12-28-recommendation-quality.md) |
+| 出卡写入复核 | 已实现 | 取到写锁后，同一条查询核对库存、内容反馈、已看账本和既有推荐。已看按含平台的身份匹配，跳过时不写历史、不改为已展示。 |
+| 排除后补位 | 已实现 | SQLite 推荐快照用本次排除表和避雷表判断缺口。仅在排除影响本页供给时读取未截断的库存，在同一事务重新应用主题上限，平台保底项仍排在末尾。 |
+| 严格日期与待办 | 已实现 | 经典池备货、缓存补评和惊喜候选先核对 B 站严格发布日期，再截断结果或领取复审。不会按用户日期偏好清理库存。 |
+| 备货时的主题筛选 | 已实现 | 补写计数与领取先排除精确避雷项，移除偏好时原行仍可使用。 |
+| 补写库存与顺序 | 已实现 | 单次隔离读取复用已看集合、日期和偏好。先排除明确避开的主题，再合并检查已有与待写卡片的短语命中，最后应用每组名额。 |
+| 待展示日期 | 已实现 | 读取已推荐但未处理的卡片，先检查 B 站严格日期和内容时效，再取所需条数。缺平台的旧行按保存的来源策略判断。 |
+| 日期计算 | 已实现 | 每次扫描按同一时刻解析严格范围，软偏好跳过这一计算。下次扫描重新取值。 |
+| 提交与未读 | 已实现 | 经典推荐写入前复核严格发布日期。统计未读和挑选通知时先排除已经反馈的记录，然后核对时效与严格日期。 |
+| 待通知推荐 | 已实现 | 在同一次查询中跳过不合时效、日期和当前偏好的记录，再选首条。全量命中短语时不发送。 |
+| 同批负反馈 | 已实现 | 可见推荐 ID 通过 `idx_recommendations_batch_dislikes` 定位同次写入的负反馈，再按内容身份核对最新偏好。批次标记不上送。 |
+| 队列日期复核 | 已实现 | 每次扫描按来源解析严格日期范围。领取名额、待评就绪计数、入库顺序与份额统计跳过暂不可用的行，放宽范围后可以重新选择。 |
+| 领取后的日期复核 | 已实现 | 对已经领取或刚完成评分的一组记录做一次只读日期筛选，返回当前不符合严格范围的 ID。 |
+| 评分队列的复审 | 已实现 | 区分已评分总量、发布日期合格的已评分数与可直接入库数。时效复审与到期处理只消耗当前日期范围内的名额。 |
+| 候选评估取消 | 已实现 | 租约匹配才归还原队列，重复取消和过期租约不改后续任务。时效复审已设置的下次可评估时间继续生效。 |
+| 来源主题保留 | 已实现 | 领取、评估、入池及推荐历史信号可沿用首次写入的主题键，与评分大类分列。无需变更表结构。 |
+| 旧搜索主题核对 | 已实现 | 只对当前窗口内缺键的 B 站搜索记录查找。队列已入池，缓存与原队列的平台、策略、内容身份及关键词编号完全匹配，关键词的创建和使用时间与入池顺序一致才复用。已有主题或证据冲突时保留原值。 |
+| 首页快照核对 | 已实现 | 按最新推荐 ID、窗口内的处理状态和内容级差评核对快照。事件与处理分开提交时，以落到推荐记录和内容缓存的反馈为准。 |
+| 待展示已看去重 | 已实现 | 待展示列表、首页快照、未读数与通知在取满前检查 `seen_items`。按平台和内容的完整身份查主键，无须把整份已看列表加载进内存。 |
+| 待展示记录分段读取 | 已实现 | 同一查询按顺序分段返回符合日期和时效的记录，各段补齐旧搜索主题。读满后提前关闭游标。 |
+| 首页按需读取 | 已实现 | 待展示列表按排名依次校验时效。失效条目不占名额，取满后关闭游标。[合成分页验证](../testing/2026-12-28-recommendation-quality.md#首页按需读取) |
+| 发现策略透传 | 已实现 | 仅为待展示行附带 `source_strategy`，供首页和只读预览复核同一准入规则。 |
+| 重启时的分数复核 | 已实现 | 只在分数落入两道门槛之间时按完整内容键查来源，跨平台同号记录各自适用所属策略的门槛。[边界与耗时](../testing/2026-12-28-recommendation-quality.md#重启时按需查策略) |
+| 推荐池文案校验 | 已实现 | 文案或主题标签含整组模型回答或多项内部语气设置时跳过本次写入，保留原配对。 |
+| 评分负例 | 已实现 | `idx_events_negative_recent` 只收录负向事件，按时间与事件 ID 倒序。用现有平台与内容索引核对后续点赞，再截取所需数量。 |
+| 重试用量 | ✅ | `llm_usage` 按响应保存已知 token。被替换或放弃的响应带 `success=0`，与成功响应一同参与按日、模型、模块及任务阶段的用量和金额汇总。 |
 | LLM 每日预算预留（issue #353） | ✅ | 共享 SQLite `background_llm_budget_reservations`（id / amount_cny / created_at / expires_at，30 分钟 TTL）；`DailySpendLedger.try_reserve()` 在 `BEGIN IMMEDIATE` 内原子检查“已花 + 在途 + 本次 ≤ 上限”并插入，`release()` 删除；跨进程/热重载可见，过期行由下一次访问清理。`llm_usage.cost_confidence` 记录 exact/user/derived_relay/fallback 置信度。 |
 | 相对惊喜与精确占位 | ✅ | `get_ranked_delight_candidates()` 先过滤后取前 10%，与普通推荐、库存和整理共享具体身份；支持单条冷启动、同分、已读后补位和旧快照回填。 |
+| 推荐库存局部索引 | ✅ | 把 `NULL` 和 `fresh` 作为同一种新鲜状态收录。惊喜索引仅覆盖状态、反馈、已读、分数与文案同步等固定条件，策略、时效、已看、投票和配额在读取时继续核验。直接取候选只读一次实时惊喜偏好，隔离快照仍保留本事务的诊断阈值。 |
 | 动态来源注册与多来源证据 | ✅ | `custom_sources` 管理实例与份额；候选/cache 新增 `source_id/source_name`，`content_source_provenance` 保留同一 canonical 内容的多来源发现证据。相同 URL 仅占一份库存与反馈身份。公开平台库存合并到 canonical `web`，内部实例配额仍独立。 |
 | 待确认列表批量可见性读取 | ✅ | `get_chat_confirmation_refs(session=...)` 用一次连接/查询读取当前 surface 已打开的活动对象，过滤条件与逐 ref 的 `get_chat_confirmation_turn()` 一致；避免数百个待聊对象每次轮询都创建数百个 SQLite 连接 |
 | 推荐读取事务内复用 | ✅ | 隔离快照和库存读取复用同一事务的动态阈值及相同 SQL 原始行；每次仍执行完整资格过滤与独立 topic window，事务结束清空。 |
 | Tailnet 节点身份 / helper / 待用凭据迁移隔离 | ✅ | `data/tailnet/` 同时属于导出排除根与目标应用保留根；`.obcbackup` 不含 tsnet 私钥、状态或 `.bootstrap-credential.json`。后者只在本机设置页提交后以私有权限等待下一次启动，仅在 helper 进入 `ready` 后删除（失败/卡住保留以便重试）。目标保留根含嵌套 symlink 时 fail closed。`data/bin/` 的任何大小写变体在导出与导入都被排除；只保留目标机 exact native helper 普通文件，POSIX 还要求原文件可执行再恢复 `0700`，来源包不能迁入 executable。 |
 | 观看完播判定（2026-07-27+） | ✅ | `events.inferred_satisfaction` 现在也覆盖 `view`：`sources/event_format._classify_view_completion` **只判正向**——实测 `watch_seconds` 占视频时长 ≥`_FINISHED_WATCH_MIN_RATIO`（0.8）且观看 ≥15 秒记 `positive/finished_watch`，其余保持 `unknown/fallback`。低完播刻意不判负（自动播放 / 误点 / 预告 / 重看进度重置都长这样），否则会污染 `recent_negative_exemplars` 并影响内容评估。`progress` 只代表播放位置，不参与判定。 |
 | SQLite schema 初始化 | ✅ | `Database.initialize()` 自动创建核心表和索引，支持旧库增量补列 / 补索引；成熟库会自动补 `recommendations(bvid)` 与 `events(event_type, id DESC)` 热路径索引，并创建 `seen_items` canonical 已看账本。旧库初始化时按游标增量回填全部历史「已消费」事件（`view` / `favorite` / `like` / `coin`），不受旧版 2000 条窗口限制；类型集扩大时按 `scanned_event_types_version` 自动倒回重扫一次。 |
+| 弹幕与关键帧的归属 | 已实现 | 领取、按编号查询弹幕、写回抓取与向量结果都要求记录仍为 B 站视频。旧记录缺失平台或类型时沿用 B 站、视频的历史默认值。 |
 | 视觉 / 弹幕 provenance 迁移 | ✅ | 旧 `content_cache` 自动补 keyframe/danmaku fingerprint、维度和采样签名列；旧 `user_visual_clusters` 补 provenance，另建单行 profile state。keyframe/danmaku selector 只对已有向量（`keyframe_count > 0` / `danmaku_text` 非空）响应 provider/model namespace、维度变化；确认 source no-data 的行不会因 namespace 或采样签名变化反复抓取。请求或已存维度为 0 都表示未知，不当作已证实不兼容；只有两个正维度实际不同才重排 |
 | 初始化运行租约 | ✅ | `init_runs` 同时持久化 `sequence/updated_at`（owner heartbeat）与 `progress_sequence/progress_at`（有效业务进展）。旧库自动补列并从 `updated_at` 回填；预约新 run 时两套时钟一起重置，运行期 orphan reconcile 可安全释放没有 owner 的 `starting/running` 行。 |
 | 初始化事件批量落库 | ✅ | `insert_events_batch()` 复用单事件规范化逻辑，在独立短连接的一次事务中写完阶段 1 的 B站 / X / 知乎 / Reddit / Linux.do / Bangumi / GitHub / Instagram 事件；GitHub 公开 Star 只映射为 `favorite`，identity 为 `github:repository:<numeric id>`。失败整体回滚，避免半写窗口。 |
 | Database facade 跨线程连接隔离 | ✅ | 长生命周期 `Database` 不再把同一条 `check_same_thread=False` 连接同时交给 API event-loop、status reader 与后台 worker；初始化线程保留 primary，其它调用线程各自缓存一条 WAL connection，同一普通 facade 方法在主线程/worker 都保持既有 `foreign_keys=OFF` 语义，只有显式 `open_connection()` 的原子短事务继续 `foreign_keys=ON`。并发写由 SQLite WAL + `busy_timeout` 串行，不用会卡住 event loop 的 process-wide mutex；`_execute_write()` / `_execute_many_write()` 在任何 `OperationalError` 后先 rollback 清理隐式事务，再决定 lock retry 或原样抛出。线程连接会长期复用，因此绕过 helper 的 direct DML 也必须在每次成功 execute 后 commit（即使 `rowcount=0`，SQLite 仍可能已开启隐式写事务），异常则 rollback；XHS token backfill 与 self-info purge 已按该契约收口。`close()` 先排空 facade 自有 worker，再关闭 registry 内全部连接。 |
 | 实时事件并发写隔离 | ✅ | `insert_event()` 不再让 API、账号同步和后台任务跨线程共享 process-wide SQLite 隐式事务；每条事件使用独立短连接，把 event、`seen_items` 与 backfill cursor 在同一事务提交，锁冲突按既有有界策略重试，退出必关闭连接。这样不会再由其它线程的 commit/rollback 触发 `cannot commit - no transaction is active`。 |
 | 推荐反馈写入顺序 | ✅ | 同一张卡按已提交的反馈事件 ID 判断新旧，同一内容的不同卡片共享缓存。支持 0.3.180 使用推荐 ID 和 BVID 的旧格式，无需迁移或重写原始事件。 |
+| 惊喜卡与普通卡共用反馈顺序 | ✅ | 两个入口操作同一内容时，延迟重发的旧事件不会覆盖新选择。普通推荐单卡仍能修复自己的历史记录。 |
+| 跨站惊喜反馈定位 | ✅ | GitHub 仓库、Instagram 用户等原生编号可含冒号。明确声明的网页来源与网页提交入口分开识别。 |
+| 跨站惊喜卡已读 | ✅ | 送达与已读分别记录。浏览后仍支持永久移除，若只写了已看账本，重试可补齐已读标记。 |
+| 惊喜反馈参与选卡 | ✅ | 初始化时为缓存中的明确选择和有反馈时间的推荐行分别建局部索引。选卡快照和视觉偏好读取两处反馈，按内容去重。 |
 | Durable event ingress 回执 | ✅ | `events.ingest_key TEXT NOT NULL DEFAULT ''` 由旧库迁移幂等补列；`idx_events_ingest_key_unique` 只约束 `ingest_key <> ''`，因此无幂等键的 legacy/internal direct 写入仍保持 append-only。公开 HTTP 边界更严格：`/api/events` 每项 `event_id`、`/api/feedback` 与 `/api/recommendation-click` 的 `request_id` 都先 trim，再要求 1–400 字符；缺失/空白/超长在 route 前 422，不能产生 event、`seen_items` 或 recommendation 投影。CLI feedback 省略 ID 时生成并回显，OpenClaw CLI/skill 必填；这些边界不会把空 key 传到 storage。`EventIngressService` 把非空客户端键规范为 `producer:client_key`（总长 ≤512），逐项拒绝非法输入，再由 `MemoryManager.persist_events_with_receipts()` / `Database.insert_events_with_receipts()` 在一个独立短连接事务中提交全部合法项、同步 `seen_items` 与 cursor，并按原输入位置返回稳定 `event_id / inserted / duplicate`。并发重放只有首写成功，后续回执指回首写行；commit 后的 owner wake 只是延迟提示，失败不会撤销 durable fact。 |
 | Reddit 与知乎发现任务的旧版回执 | ✅ | `LegacyDiscoveryClaim` 记录旧扩展首次领取的时间。`mutate_unstaged_result()`、`stage_terminal_result()` 和 `complete_staged_result()` 在 SQLite 写锁内核对任务仍处于 `in_progress`、领取时间一致且未满 15 分钟、未签发令牌。旧扩展不能重领过期发现任务。新扩展可凭新租约恢复已暂存结果。普通令牌校验仍拒绝空字符串。沿用现有字段，无需迁移。 |
 | 九来源 staged canonical task result | ✅ | `XhsTaskQueue` / `DyTaskQueue` / `YtTaskQueue` / `ZhihuTaskQueue` / `RedditTaskQueue` / `LinuxdoTaskQueue` / `V2EXTaskQueue` / `WeiboTaskQueue` / `InstagramTaskQueue` 共用或复用 `sources.task_result_protocol`：`stage_final_result()` 在 `BEGIN IMMEDIATE` 下把首个 final callback 合并进 `result_json` 并写 `_openbiliclaw_terminal_status`，此时数据库 `status` 刻意保持非终态，普通 claim lease 仍可在请求 5xx / 进程崩溃后回收。marker 已存在即返回冻结结果，晚到 partial / final / failure（以及 XHS rate-limit）均不得改写。XHS `bootstrap_profile` 还会从该任务的不可变 `payload_json` 重读允许的 `scopes` 与 `max_items_per_scope`，在每次 partial/final/直接完成/风控失败合并时过滤未声明 scope 和非整数计数、按 scope 裁剪累计 canonical notes，并只从已接纳 note 派生 URL，防止分批回传扩大任务预算；同 identity duplicate 仍可只补发布时间与首个有效 tokenized URL，不新增 canonical 行。调用方只从冻结行重放 durable event ingress、来源投影与严格 bootstrap seen-key checkpoint；全部成功后 `complete_staged_result()` 才原子翻成 `completed`，且不替换 `result_json`。这些步骤是可重放的多次短事务，不宣称跨表原子；任一点崩溃都由下一次 lease reclaim 从首个 canonical result 修复。Instagram 任务另冻结 mode/scope/cap/account evidence 与 claim token，拒绝跨账号、越界或原始响应回调。GitHub 没有浏览器任务队列：公开 Star 由官方 REST 直接转成统一事件，因此不进入这套 task-result staging。 |
@@ -206,6 +257,9 @@
 | 扩展原生保存 job ledger、terminal replay 与旧状态迁移 | ✅ | `extension_native_save_jobs` 保存脱敏后的六平台扩展任务；task URL 只允许平台 HTTPS host 与默认端口，输出移除 fragment/非导航 query（YouTube 仅保留身份参数 `v`；小红书仅保留打开公开笔记所需的单值非空 `xsec_token/xsec_source`，其它 key 仍剥离）。partial unique index 保证 `(platform, item_key, requested_action)` 只有一个 pending/in-progress row。`complete_extension_native_save_job()` 首次冻结 canonical terminal；若 callback 的 task/slug/item/status/error code/后端规范化 message 全部相同，则把丢失 2xx 后的重放视为幂等 ACK，任何字段变化仍拒绝。命名迁移只把六个 canonical 平台的旧 `unsupported`/空 error code 改为 `unsupported_adapter_missing`，绝不改 Bilibili、未知平台或 `unsupported_content_type`。 |
 | 推荐链路 canonical identity | ✅ | `content_cache.item_key` 对**非空值**使用 partial unique index（`WHERE item_key != ''`），另有普通 lookup index，`recommendations.item_key` 使用普通索引；空值只作为 v0.3.166 及更早写入器不知道 additive 列时的兼容窗口，避免旧桌面版与新版源码共用数据库后第二条补池候选开始持续触发 `UNIQUE constraint failed`。当前版本初始化会临时移除旧全量 guard，按平台 + raw `content_id` 回填空 identity，并在恢复 partial unique 前确定性合并 canonical 重复行（优先 canonical storage key、填补非空元数据、重定向 recommendation 引用）。若 loser 仍被旧 `watch_later` / `favorites` 引用，consolidation 会先为真实 legacy schema 补 additive `item_key` 并写入 canonical key；后续 normalized saved migration 在 exact `bvid` 不存在时用该稳定键 join keeper，既保留 membership，也不绕过 Task 2 的单次 marker / no-resurrection 语义。B 站 `bvid` 主键保持 raw BV 兼容，非 B 站 `bvid` 存储键使用 namespaced identity，API 继续从独立字段输出 raw ID 与 authoritative URL。 GitHub repository 固定使用 `github:repository:<numeric id>`；raw `content_id` 保留数字 ID，GraphQL `node_id` 与 authoritative `html_url` 另行保留，owner/name 改名不创建新身份。 |
 | 推荐历史避雷证据字段 | ✅ | `get_recommendations()` 在既有 DTO 字段外返回 `description/tags/topic_key/topic_group/pool_topic_label`，供 API 与 OpenClaw 在历史行离开 storage 后按最新 effective dislikes 做与 serve 一致的最终过滤；`exclude_processed=true` 继续同步排除已反馈单卡。 |
+| 按平台读取待展示记录 | ✅ | 分段查询可在 SQL 中按来源筛选。沿用平台别名表，优先使用自定义来源标识。普通历史不受影响。 |
+| 通用作者名也参与避雷 | ✅ | 有短语时为已写文案的库存读取 `author_name`。待展示记录和通知候选也保留此字段用于匹配。 |
+| 后台文案批量写入 | ✅ | 每批有效回复在取写锁之前读取一次当前偏好。SQLite 在同一个写事务里核对结构化主题、身份和模型输入，复查库存状态、直接反馈、已看和推荐记录以及严格日期与时效，整批提交或回滚。 |
 | 来源 raw material 统计 | ✅ | `count_pool_raw_material_by_source()` 合并 `content_cache` raw rows 和 `discovery_candidates` 待评估候选，供 raw ceiling headroom 使用。 |
 | 有界库存维护与历史恢复 | ✅ | `maintain_pool_inventory(max_mutations=50)` 在独立短连接 `BEGIN IMMEDIATE` 中先恢复仍合格且能净增 canonical available 的历史 `suppressed` 结果，再统一 stale / explore / topic / source / raw 维护；恢复数受当批 `raw_ceiling - raw_before` headroom 约束，raw 已满或超限时先裁剪、绝不继续恢复。单事务最多修改 50 行，只有确有 deferred victim，或裁剪释放 headroom 后仍可继续恢复时才返回 `has_more=True`；protected/token-owned excess 无可裁剪 victim 时以稳定 WARNING 结束，不再形成恢复/裁剪振荡。已满 topic 不参与恢复，排名窗口试探失败会在同一事务还原。维护连接只等写锁 75ms，交互写入优先；每批仍保护 canonical available 底线并在不变量失败时整体回滚。**整笔事务共享一份测量基准**：事务开始时取一次 `maintenance_now` 并在 temporal transition 后快照一次动态 delight 阈值，before/after 两次 canonical availability 扫描、恢复规划与全部 trim planner 都经 `_now=` / `_delight_threshold=` 使用这组固定输入——否则逐次取时钟会让跨越 `temporal_valid_until` 的行、以及被事务自身 `pool_status` 写入移动的百分位样本伪造一次库存下降，池子低于 target 时不变量（floor=`min(before, target)`）会把健康批次永远回滚（2026-08 现场：连续 652 次回滚、stale 清不掉、suppressed 无法恢复）。回滚时 `PoolMaintenanceResult` 如实填报被回滚批次的 trim/恢复计数与 `mutation_count`（语义见 `rolled_back` 说明），不再返回伪造的全零字段。 |
 | 换批读写隔离与时效复核 | ✅ | `PoolServeSnapshot` 在专属单线程 serve worker 上先用只读 preflight 计算 temporal v2 三态；命中 `review_due` / `expired` 时才在短写事务中分别持久化为 `temporal_review_hold` / `stale`，再用一次只读事务统一读取 readiness、候选、平台补位、持久化已看账本和 curator 信号。同一快照只物化一次 `seen_items`，并按账本最新 event id 缓存结果，写入新浏览事件后自动失效。`persist_pool_serve_async()` 用另一条短事务重读最终选中行和完整证据组，只有仍为 `fresh` 且 disposition 为 `eligible` 的条目才原子写入 recommendation + shown，并返回实际 committed/stale/skipped BVID。serve 与 maintenance 使用不同 executor、不同 SQLite 连接，不把共享 `Database.conn` 直接跨线程并发访问。 |
@@ -219,11 +273,21 @@
 | 时效展示与 backfill 防绕过 | ✅ | `get_recommendations(exclude_processed=True)`、未读计数与主动通知在最终 limit 前过滤后来进入 `review_due/expired` 的历史推荐，默认历史读取保持完整；`get_unrecommended_content()` 只返回 fresh/non-dislike/temporal-eligible 行。cached-backfill 完整往返证据组，普通 raw 重抓、旧缓存、`unknown/0` 或 malformed 结果不能局部洗字段，也不能把 hold/stale 行复活。readiness、pending-copy、topic/franchise/source 统计与 delight count/backlog 同样排除 `temporal_review_hold` / temporal stale，不让不可展示库存继续占配额或计算预算。 |
 | discovery 历史候选查询 | ✅ | `get_existing_discovery_candidate_keys()` 与 `get_existing_content_cache_ids()` 支持 pipeline 在 enqueue 前过滤历史候选和已缓存内容，避免重复 raw 占住 Evo 前供给窗口。 |
 | discovery 状态恢复 | ✅ | 启动初始化会释放过期 `evaluating` 行；terminal 状态有 status guard，避免 stale update 改写 cached / rejected 结果。 |
+| 探索词中断恢复 | ✅ | 探索同步查询通过 `rollback_keyword_to_pending()` 归还 `claimed` 词，不增加尝试次数。已有结果的词保留终态，异步 `executing` 任务不受影响。 |
+| B 站普通搜索词 | ✅ | 同一词的多页结果在内存合并，结束时用原有写接口至多结算一次。未发出或因超时、冷却、取消未完成的词从 `claimed` 退回 `pending`，清除领取时间，保留尝试次数。 |
+| 候选处理中的关键词 | ✅ | 预过滤和定时清理都检查同词是否还有待处理候选。`initialize()` 在补齐候选表字段后创建局部索引 `idx_discovery_candidates_active_keyword`，限有词号且未完成入池判断的候选。 |
+| 探索关键词产出 | ✅ | 领取的探索词通过 `source_keyword_id` 关联候选与缓存，沿用 `increment_keyword_yield` 按词与内容去重。`backfill_inspiration_axis_yield` 可据此更新已绑定方向的入选量。 |
 | discovery keyword store | ✅ | `discovery_keywords` 用 `keyword_kind` 区分常规 search 词与 explore 词；默认 `regular`，`explore` 词只供 `ExploreStrategy` 专用 claim，不会被普通 B 站 search 消费。`history_keywords()` 把带 `used_at` 的零产出/全重复 `expired` 词保留在近期冷却内，`recycle_oldest_used(min_age_hours=...)` 只回收超过窗口的历史词；`retire_duplicate_only_keywords()` 接收候选预过滤的真实重复反馈并立即退役无新身份的词。`requeue_keyword_after_transient_failure()` 仍可把 claimed / executing 词无损退回 pending、清理执行时间且不增加 attempts，供平台风控等瞬时故障重试。 |
+| 关键词在途清单 | 已实现 | 按平台、常规或探索词池读取仍在排队、已领取和执行中的词，供本地查重。沿用当前状态索引与表结构。 |
 | XHS task runtime state | ✅ | `XhsTaskQueue` 幂等创建单行 `xhs_task_runtime_state`，持久化 `next_claim_at / cooldown_until / cooldown_reason / rate_limit_strikes`；旧库会 additive 补 `rate_limit_strikes=0`。search / creator claim 在独立短连接事务里按任务 ID 计算稳定 ±25% 抖动并推进节流水位；`active_task_count()` 给 producer 提供 pending + in-progress 积压门。`record_rate_limit()` 让独立风控轮次按 1/2/4…小时指数退避、24 小时封顶，同一活动冷却内的重复报告复用当前 strike，并可在同一事务中终结触发风控的 legacy task；活动冷却结束后，成功完成一条 search / creator 才清零 strikes，晚到成功不能取消其它任务刚打开的冷却。该状态独立于单个任务，因此能跨 FastAPI 与 MV3 service-worker 重启、多个浏览器 profile 生效。 |
 | discovery inspiration cache | ✅ | 新增 `discovery_inspiration_probe_cache`、`discovery_inspiration_expansion_cache`、`discovery_inspiration_axis` 与 `discovery_interest_selection_ledger`，持久化搜索探针证据、可复用 inspiration 轴、旧横向扩展缓存、yield 反馈计数和二级兴趣抽中事件；`search_local_inspiration_evidence()` 从 `content_cache` 抽取 local-first grounding evidence；`upsert_inspiration_axes()` / `list_inspiration_axes()` 管理轴库复用和轮转；`backfill_inspiration_axis_yield()` 用 trailing-window 全量重算（SET，幂等）把轴的 `yield_score` 从恒 0 变成由真实 `admissions` / `window_uses` 驱动，`apply_inspiration_axis_lifecycle()` 落库 stale / retired 状态迁移并物理清理 90 天陈旧行；`list_inspiration_axes_by_source()` 按 `source`（非 interest_label）过滤 + `min_yield` 高产筛 + 镜像生命周期排序，供跨域 explore 通道复用 `source='explore'` 的高产轴；`get_keyword_interest_coverage_snapshot()` 归一化汇总 keyword / raw candidate / admitted pool 覆盖和 recent selection count，用于下轮二级兴趣抽样降权；`get_keyword_cohort_stats()` 输出 inspiration / merged cohort 对比、local-first stub 字段和 replace 门禁指标。 |
+| 搜索词与方向使用 | 已实现 | 灵感搜索按事务实际写入的词归因。方向按轮次去重计数，参考已有方向不会延长其证据有效期。 |
 | keyword interest label migration | ✅ | `migrate_keyword_interest_labels()` 根据画像整理产生的重命名 mapping 迁移 `discovery_keywords.source_interest` 和 `discovery_interest_selection_ledger.source_interest`，降低画像标签漂移造成的 coverage / selection cooldown 死桶。 |
 | 持久化已看去重 | ✅ | `seen_items(item_key)` 保存所有已知 `view / favorite / like / coin` 的 canonical `source_platform:content_id`，B 站同时向旧调用方暴露 raw BVID。单条 `insert_event()` 与批量 `insert_events_batch()` 都通过各自独立短连接在事件事务内同步 upsert 账本；初始化会按 `seen_items_backfill_state` 增量回填旧事件。可换、raw、评估、平台库存与 delight 打分/计数/出队路径读取这份无界账本，`get_recent_viewed_*` 仅作为兼容别名，不再代表“最近 N 条”。`mark_delight_seen()` 供三端“× / 看过了”先写 canonical ledger、再消费惊喜状态。 |
+| 已看记录读取 | 已实现 | 未命中缓存时使用单个游标，逐行生成跨平台内容键和兼容 BVID 集合。保留全量历史，读取顺序不影响结果。 |
+| 同号内容保留 | ✅ | 库存读取按来源和原生编号核对已看记录，外站内容与裸 BV 别名隔离。没有来源的旧行仍兼容 BV。 |
+| 作者身份复用 | ✅ | 发现评分和库存选卡共用站内作者键。只用于比较作者覆盖范围，不写入已看记录。 |
+| 入队前查已看 | ✅ | 按新候选的站点身份分批查 `seen_items` 主键，查询不生成全量账本副本。已看查询与内容缓存查询仍分别返回。 |
 | 统一 admission 分数门 | ✅ | 推荐池读取、raw/headroom 统计、topic/franchise 分布、suppressed 复活、delight 候选和历史推荐读取都会应用统一最低分；初始化会清理旧低分 `content_cache` / `recommendations` 脏数据。 |
 | 惊喜文案就绪门与通道占位排除 | ✅ | `get_pool_candidates_needing_delight_score()` 只领取 `pool_expression / pool_topic_label` 已同时生成且未命中 `seen_items` 的行；`update_delight_score()` 再以条件写入拒绝未就绪或非正式文案快照，因此推荐词生成前不会形成任何 delight 状态。`get_delight_candidates()` / `count_delight_candidates()` 继续只返回精确同步快照并硬排除已看身份；`include_delivered=True` 的重灌路径会额外把“已推送但用户尚未看过（`delight_seen=0`）”的候选保留在队列里，而默认主动推送/CLI 路径仍只取 `delight_notified=0`。evaluator 的内部 `relevance_reason` 不能进入惊喜状态或展示出口。`get_pool_candidates()` / `count_pool_candidates()` 统一排除已送达惊喜，或 delight 分数达动态阈值且正式文案快照已同步的行。动态阈值自身也不再把已看历史算进样本；默认底线为 `0.75`，copy-ready 样本不少于 150 条时按 Top 10% 边界抬高，样本不足或边界未超过底线时回退底线——高分同质池仍使用 Top 10% 边界，避免普通推荐池被惊喜占位清空（issue #220）；backfill 会修复旧版 reason/hook 快照。 |
 | 平台定向候选读取 | ✅ | `get_pool_candidates_for_platform(platform, limit=5)` 直接从 canonical available 集合（`_load_available_pool_candidate_rows_on(..., full_rows=True)`）取整行，与 `count_pool_candidates()` 共用 servability / `seen_items` / linkability / delight / topic-window 守卫与排序，因此 `strict_platform_candidates(p) ⊆ available_candidates_for(p)` 恒成立。公开平台过滤用 `_pool_row_content_family()` 在 Python 侧归类而非裸列比较，内部调用另保留按注册实例 ID 精确读取——`source_platform` 为空的 legacy 行要靠 `zhihu-hot` / `xhs-extension-task` 之类策略前缀才能归族，裸列比较会漏掉它们并破坏 `total == sum(by_platform)`。别名（`xhs`/`zh`）先 canonical 化，空值沿用 bilibili 默认。同时服务 serve 窗口的平台保底与 PC Web 的平台定向推荐请求；`list_servable_pool_platforms()` 返回当前可服务候选的去重平台 token（同口径守卫）。 |
@@ -234,6 +298,8 @@
 
 ### Visual enrichment persistence API
 
+`get_danmaku_texts_for()` 只返回匹配的 B 站视频摘要。`mark_keyframes_fetched()`、`update_danmaku_text()` 和 `update_danmaku_embedding_provenance()` 在同一条更新语句中复查平台与类型。抓取期间如果原编号已经属于其他平台或其他内容类型，跳过更新。
+
 `Database.get_candidates_needing_keyframes()` / `get_candidates_needing_danmaku()` 复用当前
 fresh servable pool predicate，并可按 embedding fingerprint、正维度和 sampling signature 重新
 入队。确认 no-data 的 keyframe/danmaku 行不会因 provider/model 或采样算法变化重抓；已有向量
@@ -242,6 +308,12 @@ fresh servable pool predicate，并可按 embedding fingerprint、正维度和 s
 增量补列，旧的无 provenance 行不会被当作当前 embedding namespace 的完成结果。
 
 ## 公开 API
+
+`Database.get_feedback_signals()` 从同一条 `content_cache` 记录补充 `source_platform` 与 `author_name`，同时保留 `up_mid` 和 `up_name`。调用参数、取数窗口和数据库结构不变。显示名仅供推荐排序时在同一平台内弱匹配，不用作内容标识。
+
+`Database.query_negative_exemplar_events(*, limit: int)` 返回用于评分的 `title`、`satisfaction_reason` 与 `created_at`。先排除失活账号的事件。仅在平台已知且内容编号非空时，后来的有效 `feedback_type=like` 才撤下同一内容的旧负例。同秒时按事件 ID 先后判断。评论、已撤销的点赞和其它平台的同号内容不影响选择。`query_events()` 和事件原文保持不变。
+
+`Database.update_pool_copy(bvid, *, expression, topic_label)` 在更新前对两项分别调用 `recommendation.copy_validation.is_model_copy_artifact`。任一项含整段模型结果或回显多项语气设置时，记录错误并保留原配对。接口与表结构不变。
 
 `update_recommendation_feedback(..., event_id=...)` 在一个 SQLite 写事务中核对事件、推荐记录和共享缓存。按事件 ID 判断顺序，使用原始事件时间。新版事件使用推荐命名空间，旧版缺失该字段时校验 BVID 或导演批次标记。跳过无效 JSON 和无关事件。不传事件 ID 的直接写入沿用原有行为。
 
@@ -375,13 +447,21 @@ seen_bvids = db.get_seen_bvids()        # B 站兼容集合
 与时间；再次观看只更新同一 canonical 行。升级旧库时会增量回填所有历史事件，
 因此第 2001 条以前的已看内容也不会重新进入候选。
 
+`get_seen_content_keys()` 包含账本中的非空身份键及 B 站兼容 BVID，`get_seen_bvids()` 只返回 B 站及旧别名下以 `BV` 开头的标识。两者返回各自可修改的集合。读取时不排序，游标的元组格式只作用于本次扫描。
+
+`sources.identity_keys.author_key(platform, up_mid, author_name, up_name)` 优先返回平台和正整数作者 ID。缺少 ID 时，仅在支持的平台内比较去空白、折叠大小写后的有效署名。网页、番剧目录和匿名占位名不凭署名生成作者键。
+
+`find_seen_item_keys(item_keys) -> set[str]` 返回请求中已有的规范身份键。去空和去重后按现有缓存查询每组至多 900 个参数的限制分批。匹配完整键，不把裸编号当作平台别名。
+
+`count_pool_readiness()`、待补文案和候选读取共用平台判定。非 B 站不与上述裸 BV 集合匹配。
+
 派生它的事件类型由 `_SEEN_ITEM_EVENT_TYPES` 决定：2026-07-26 起为 `view` /
 `favorite` / `like` / `coin`——收藏、点赞、投币同样证明用户消费过这条内容，此前只认
 `view`，于是用户明确收藏过的视频照样能被当新内容推荐。`follow` 不在其中（关注 UP
 不等于看过某条内容）。这个集合每次扩大都要同步抬 `_SEEN_ITEM_EVENT_TYPES_VERSION`：
 老库的回填游标停在最新事件上，不倒回就永远扫不到新纳入的类型；`initialize()` 比对
 `seen_items_backfill_state.scanned_event_types_version` 后会自动倒回重扫一次。
-注意倒回只能救回**带身份**的旧事件：2026-07-26 之前 init 写下的 `favorite` 行没有 `bvid` / url，回填扫到也认不出是哪条内容（实测老库倒回后 `seen_items` 数量不变）。这些收藏由 `mark_items_seen(source_platform, content_ids)` 补：account sync 每 6 小时拿到完整收藏快照后直接把 bvid upsert 进账本（不产生事件，因此不会重复计入偏好信号）。快照行 `first_event_id = 0`（没有单一事件产生它），冲突时保留既有真实事件的溯源与时间；由于 seen 状态缓存键是 `MAX(last_event_id)`，快照写入必须显式失效缓存，否则新身份要等下一条真实事件才可见。
+注意倒回只能救回**带身份**的旧事件。2026-07-26 之前 init 写下的 `favorite` 行没有 `bvid` 或 URL，回填扫到也认不出是哪条内容。旧库实测重新扫描后 `seen_items` 行数不变。账号同步每 6 小时调用 `mark_items_seen(source_platform, content_ids)` 用收藏快照补齐账本，不重复产生偏好事件。快照行 `first_event_id = 0`，冲突时保留真实事件的溯源与时间。已看缓存同时核对 `MAX(last_event_id)` 和总行数，快照补入新身份时还会主动使本实例的缓存失效。
 
 旧的
 `get_recent_viewed_content_keys()` / `get_recent_viewed_bvids()` 保留为兼容 API，
@@ -602,6 +682,10 @@ cached_bilibili = db.get_unrecommended_content(
 - `claim_discovery_candidates_for_eval(limit=..., claim_token=...)` 原子领取 `pending_eval`，按来源 round-robin 混合取样，并把同一 token 写到整批；不传 token 时自动生成，兼容单次 CLI drain。
 - `persist_claimed_discovery_candidate_evaluations(..., claim_token=...)` 返回实际更新的 ID 集合，只接受仍为 `evaluating` 且 token 匹配的行；完成后清空 token / claimed_at。`reset_claimed_discovery_candidates_to_pending()` 使用相同所有权条件，因此旧 worker 不能覆盖或释放重新领取的行。
 - `requeue_discovery_candidate_for_temporal_review(candidate_id, reason="")` 以 CAS 方式把仍为 `evaluating/evaluated` 的单行恢复为 `pending_eval` 并清理 claim；三态 admission 与等待扫描在 `review_due` 时复用它，保留完整 temporal 证据作为复审审计输入，不把复审当失败 attempt。
+- `set_source_publication_date_preferences()` 同时作用于本轮入队、领取、待入库和有效库存。`count_discovery_candidates_by_status()` 的 `pending_eval` 保留物理条数，`pending_eval_ready` 只计当前严格日期范围内且复审退避已结束的待评行。`claim_discovery_candidates_for_eval()` 在来源轮转窗口内只计符合条件的记录，选定后再读完整载荷。
+- `get_date_excluded_discovery_ids(rows)` 使用候选自身的平台和发布日期，返回本轮严格偏好暂时排除的 ID 集合。调用前归还只对持有相同租约的记录生效，已完成的评分仍然落库。
+- `count_discovery_candidates_by_status()` 仍以 `evaluated` 记录物理总数。`evaluated_in_date_range` 含日期合格但时效到期的记录，`pending_eval_ready` 同时考虑日期和复审退避。`reject_temporally_stale_evaluated_candidates()` 只检查当前严格范围内的记录，返回值仍只计最终淘汰数。
+- 下列等候入库、原始供给和按来源统计接口都先按各自平台的严格日期范围过滤，时效判定和来源份额规则在此基础上生效。
 - `get_evaluated_discovery_candidates_for_admission(limit=..., preferred_source_platforms=None)` 读取已完成评估但尚未写入 `content_cache` 且 disposition 为 `eligible` 的行，供池子从满池降回目标以下后重试 admission；pipeline 每轮读取前会把 `review_due` 等待行重排到 `pending_eval`、把 `expired` 行终态化。v0.3.181+（份额公平 spec 2026-07-20）：传入 `preferred_source_platforms` 时用 `CASE WHEN source_platform IN (…) THEN 0 ELSE 1 END` 把欠份额来源排到 FIFO 前面，防止超份额积压霸占取行窗口；缺省不传时排序与旧 `evaluated_at ASC` 逐字节一致。
 - `count_evaluated_discovery_candidates_by_source()`（v0.3.181+）按 family 统计 disposition 为 `eligible` 的 `status='evaluated'` 待入池供给。
 - `count_admission_waiting_discovery_candidates_by_source()`（v0.3.181+，Phase 8）按 family 统计全部 `pending_eval/evaluating` 与 temporal-eligible 的 `evaluated`。份额再平衡的「欠份额来源是否有供给等待」判定用它而非仅 `evaluated`——占坑者钉满池时欠份额来源根本到不了 `evaluated`，只认 `evaluated` 会让退坑永不触发；`review_due` waiter 会由独立扫描重排后再作为 pending 供给，`expired` waiter 不参与 projected 或份额供给并被终态化。
@@ -654,7 +738,7 @@ rows = db.query_temporal_ranking_shadow_audit(limit=100)
 
 ### LLM 用量与每日花费
 
-`llm_usage` 每行是一次成功 LLM 响应的 token / cache / `estimated_cost_cny` 记录，`UsageRecorder` 在 provider 返回后写入（失败调用不写，因此它是最小偏低的账单下界）。
+`insert_llm_usage(..., success=True)` 逐次保存输入、输出、缓存命中和估算金额。通过 `LLMService` 使用 OpenAI 兼容非流式接口时，服务商报告用量的重试前响应和最终空响应会单独写入 `llm_usage`，标记 `success=0`。上层正常收到的最终响应按旧规则标记 `success=1`，字段不表示业务内容校验结果。没有回传用量的失败、未经过该服务的调用和未接入的其他适配器可能仍有遗漏。旧行不变。
 
 ```python
 db.insert_llm_usage(provider="deepseek", model="deepseek-v4-flash",
@@ -757,6 +841,9 @@ db.migrate_keyword_interest_labels({"AI 工具": "AI 工程化"})
 - `keyword_kind="explore"` 是 `KeywordPlanner` 写入的 B 站探索 query 候选池，只有 `ExploreStrategy` 的 planner-backed 分支会 claim。
 - 在途唯一约束包含 `(platform, keyword, profile_kw_digest, keyword_kind)`；同一个 query 可分别作为 regular 与 explore 生命周期存在，互不抢占。
 - `history_keywords()` 与 `recycle_oldest_used()` 也默认只读 `regular` 池；需要查看 / 回收探索池时必须显式传 `keyword_kind="explore"`。
+- `inflight_keywords(platform, *, keyword_kind="regular")` 返回同平台同词池下所有 `pending`、`claimed` 和 `executing` 的词。跨画像摘要读取，范围独立于历史窗口，结果仅供本地判断。已用词仍按原历史窗口参与冷却。
+- `insert_pending_keywords(..., inserted_words=None)` 仍返回新增行数。传入可选集合时，提交后向其中追加真正插入的词。跳过重复行或回滚时不会为跳过的行填充结果。
+- `retire_duplicate_only_keywords()` 与 `retire_zero_yield_keywords()` 在各自的更新语句中检查 `source_keyword_id`。同词仍有 `pending_eval`、`evaluating` 或 `evaluated` 候选时暂缓过期。候选全部处理完后，后续检查按原规则处理。两者继续返回实际过期词数。
 - `reconcile_pending_keyword_digests()` 在短 `BEGIN IMMEDIATE` 事务内整理指定平台和 kind 的 pending 库存：当前 digest 行优先；旧 digest 行按“宽限时间 → blocked term → 归一化重复 → 总 cap”顺序保留或过期。保留行不重写 `profile_kw_digest`、创建时间或 inspiration/axis/interest 等溯源；只触碰 `pending`，不会复活或改写 `claimed/executing/used/failed/expired`。返回值只有 `current/reused/expired_aged/expired_blocked/expired_excess` 聚合计数。
 - `count_pending_keywords_all_digests()` 是完成上述整理后的水位口径；旧的 `count_pending_keywords(platform, digest)` 保留给 grace=0 与能力缺失时的硬过期回退。`history_keywords(..., include_pending=True)` 只由成功完成 grace 整理的 regular planner 使用，防止尚可领取的旧库存被同族新词重复生成；默认仍为 `False`。
 - `pending → claimed → used/failed/executing` 状态机保持不变；租约回收和失败回滚对两类 keyword 都生效。平台瞬时故障可通过 `requeue_keyword_after_transient_failure(keyword_id)` 把 claimed / executing 原子退回 pending，且不消耗 attempts；当前 XHS `rate_limited` 回调使用该入口。
@@ -839,6 +926,7 @@ db.increment_discovery_inspiration_yield(
 
 - `discovery_inspiration_axis` 记录可复用的 inspiration 轴库，字段包含 `axis_id`、`interest_label` / `interest_id`、`axis_label`、`axis_kind`、`example_terms`、`evidence_refs`、`source`、`time_sensitive`、`freshness_ttl_days`、`yield_score`、`admissions`、`use_count`、`status`、`created_at`、`last_used_at`、`last_refreshed_at`，以及 Phase 2 通过容错 `ALTER TABLE ... ADD COLUMN` 迁移补上的 `window_uses`（trailing window 内被实际消费的关键词行数，成绩公式与退休阈值的分母）和 `yield_backfilled_at`（上次 yield 回填时间戳，用于节流）；索引 `idx_discovery_inspiration_axis_interest(interest_label, status)` 支持按兴趣快速取 active 轴。注意 `window_uses` 与选取簿记 `use_count`（该轴被喂给 LLM 的次数，多样性 tie-break 用）分工不同：成绩与生命周期一律用 `window_uses`。
 - `upsert_inspiration_axes(axes, bump_usage=True)` 会按 `axis_id` 插入或合并：`example_terms` / `evidence_refs` 做 JSON 数组合并，`yield_score` / `admissions` 取历史与新值的较大值；`bump_usage=True` 时递增 `use_count` 并刷新 `last_used_at`，preview 只想持久化轴库时可传 `False`。合并进 `status='retired'` 行时只更新证据、**不复活状态**（防坏轴借尸还魂）；合并进 `stale` 行时允许被新鲜 upsert 复活（不对称是有意的：话题可以回来）。该 DAO 保持**同步、零 I/O**，embedding 近邻合并的目标解析在 pipeline 层完成后才把规范化轴交给它。
+- `record_inspiration_axis_usage(axis_ids, *, now)` 对不同编号各增加一次 `use_count` 并更新 `last_used_at`，保留 `last_refreshed_at`。运行时先将本轮提案按 `bump_usage=False` 存储，待各平台成功写词后再汇总记录使用。实际搜索消费和内容入选仍单独回填。
 - 每个 `interest_label` 最多保留 16 条 `status='active'` 轴；超过上限时按有效分（`window_uses>0` 的轴用真实 `yield_score`，从未被消费过的轴才用 `max(yield_score, 0.3)` 探索 prior 地板）、`last_refreshed_at`、`use_count`、`axis_kind` 和 `axis_label` 排序保留前 16 条，其余标为 `stale`。
 - `list_inspiration_axes(interest_labels, limit, now)` 只返回 active 且未过 `freshness_ttl_days` 的轴，并按每个兴趣独立排序：`freshness × 有效分` 优先（有效分同上——消费过的轴按真实 `yield_score` 排序，低分立刻下沉；未消费轴用 prior 0.3 地板），之后依次用 `last_refreshed_at` 较新、`use_count` 较低、`axis_kind` 排名和 `axis_label` 做 tie-break；`limit` 是每个兴趣的返回上限，不是全局总量。
 - `list_inspiration_axes_by_source(source, *, min_yield=0.0, limit, now)`（Phase 2.3）按 **`source` 过滤（不按 interest_label）** 返回一条全局排序列表，供跨域 explore 通道复用自己那一族 `source='explore'` 的高产轴。生命周期镜像 `list_inspiration_axes`：`status='active'`、复用**同一个** `_axis_is_time_expired(row, now)` 抑制过期时效轴、复用**同一个** `_axis_list_sort_key` 排序（不复制排序逻辑）；额外用 SQL `yield_score >= min_yield` 按**原始** `yield_score`（回填后的真实成绩，非 prior 地板值）做高产筛，`limit` 是全局上限。explore 轴的 `interest_label` 是跨域话题、不匹配任何 like 兴趣，所以只能靠 source 捞出；配合 Phase 2 按 `axis_id` 的 yield 回填即构成舒适区扩张闭环。
@@ -884,6 +972,13 @@ backlog = db.get_pool_candidates_needing_delight_score(
 - **已实现**：同一完整合格人口先应用来源准入、正式 copy 精确快照、`delight_seen`、canonical seen、时效、严格发布日期、可跳转来源、普通推荐历史和最新避雷，再选择前 `ceil(N * 0.10)` 个具体身份。唯一键稳定决胜，同分不会额外占位。空池返回空；非空冷池至少 1 条。读取只用 SQLite 与既有本地画像，无模型请求。
 - `get_ranked_delight_candidates()` 是生产相对精选 API；送达不等于已读，`include_delivered=True` 重灌仍可展示未读卡，`include_liked=True` 保留未消费点赞卡。点赞保留项优先占用名额；保留数超过池缩小后的名额时不删除已有点赞。普通推荐历史不作为新的惊喜供给；用户明确点赞且尚未消费的旧惊喜仍按点赞保留合同处理。
 - `set_delight_dislikes_provider()` 由 RuntimeContext 注入，回调解析当前 SoulEngine，热重载不持旧引用；隔离库存读继承该回调。CLI/独立引擎通过 `set_delight_disliked_topics()` 提供画像快照。避雷语义复用推荐出口：类别词只精确匹配结构化 topic，限定短语才匹配正文；惊喜不执行全灭恢复。
+- `get_pool_candidates_needing_copy()` 和 `count_pool_readiness()` 中的 `admitted_pending_copy`、`admitted_pending_available` 在名额和主题上限之前排除结构化主题完全命中的待写项。使用相同的当前偏好回调或独立画像快照。原始库存与待分类数量保留。
+- `load_pool_copy_snapshot(xhs_self_nickname=...)` 返回 `PoolCopySnapshot`。`readiness` 包含补写专用的可展示数、已有文案数、待写数与可增加展示名额的待写数，`candidate_rows` 先列出能增加展示名额的候选，再按原顺序列出其余候选。事务在调用模型之前关闭。`count_pool_readiness()` 的已有文案数保留库存口径。
+- `get_notification_candidate(min_confidence=0.82)` 读取当前避雷表一次。`get_eligible_notification_candidate(disliked_topics=..., min_confidence=0.82)` 使用调用者的快照。按置信度、时间及 ID 降序检查，均不写回，确认送达仍由 `mark_notification_sent()` 负责。
+- `iter_pending_recommendation_windows(window_size=40, source_platform="")` 按新批次优先、同批按原排序逐段返回尚未处理的记录。来源留空时不筛站点。指定来源时，有 `source_id` 的卡只按该标识匹配，其他卡按规范平台名匹配。迭代与关闭在同一线程完成。`get_recommendations(limit=..., exclude_processed=True)` 仍只取一段。普通历史查询保留原来的倒序。
+- `persist_pending_pool_copies(copies, *, matches) -> set[str]` 以库存键映射到推荐语和话题标签。空值和模型残留先跳过。对照写入前读取的偏好排除原卡主题完全匹配的内容。短语匹配与整窗放宽策略仍在选卡时处理。调用方提供同步的 `matches(row)` 核对素材，回调在事务内执行，只能做内存计算。返回实际更新的键。
+- 待展示记录另有 `author_name`，供比较通用作者名与 `up_name`。普通历史不增加字段。`get_eligible_notification_candidate` 匹配后移除额外字段再返回。
+- 有限定短语时，`load_pool_copy_snapshot()` 只在已有和待写两组都没有更合适的内容时保留短语命中。精确命中始终排除。普通库存计数和不启用目标的批量领取继续使用原口径。
 - `dynamic_delight_threshold(default_threshold=...)` 是尾分诊断，非空时可低于默认分；默认仅为空池兼容值。`get_delight_candidates(min_delight_score=...)` / `count_delight_candidates(...)` 保留旧显式分数查询；生产入口不得再以该分数查询代替精确名额。
 - backlog 只领取正式文案就绪、分数或快照仍需同步的行，排除已读及普通推荐历史（未消费点赞例外），优先 fresh 后 shown / suppressed，避雷过滤在 batch limit 前完成，避免旧历史或被禁主题挤占首轮准备名额；`min_relevance_score=None` 只使用来源准入线（包括 exact `explore` 的 0.58），默认 0.55 shortlist 仍不能绕过来源准入。全部合格行准备好正式快照，后续相对晋级不再异步补 reason/hook。`min_delight_score_for_reason` 保留旧调用形状，不再清空低于动态尾分的正式快照。
 - `mark_delight_viewed()` 将 fresh 行原子改为 shown，释放 raw headroom；原始素材计数也排除旧库遗留的 fresh + delight_seen 行，避免已消费内容占住来源补货空间。
@@ -937,9 +1032,33 @@ persisted = await db.persist_pool_serve_async(recommendation_rows, selected_bvid
 retired = db.retire_temporally_stale_pool_items()
 ```
 
+`batch_insert_eligible_recommendations_and_mark_shown()` 接收按展示顺序排列的候选。事务内按输入顺序复核、去重和写入，整批使用同一个 SQLite 时间戳。第一条通过复核的记录以自己的 ID 为批次起点，其余行把该 ID 记入 `recommendations.serve_batch_start_id`。部分提交仍按位置配对 `PoolServePersistResult.recommendation_ids` 和 `committed_bvids`。
+
+在复核时新增的已看或直接差评记录进入 `PoolServePersistResult.skipped_bvids`，不计入时效过期。若同时已过期，仍按时效规则处理。
+
+`get_recommendations(exclude_processed=True)` 先按时间与批次起点倒序，再按批内 ID 正序，最后按时效与数量限制返回待展示结果。首条被处理后，同行仍保留批次起点。默认的历史读取继续按时间与 ID 倒序。初始化按现有列检查幂等补充可空整数列，旧行无标记且视为独立记录。无需重放旧数据或重建推荐池。
+
+`get_batch_dislike_signals(recommendation_ids)` 输入当前可见的推荐 ID，一次查询返回同批仍生效的 `dislike`。同内容多条推荐共用最新偏好，同秒按缓存投影和记录 ID 消歧。缓存中同秒或更晚的喜欢、收藏也能撤销同批降权。旧记录的原站 ID 只有唯一命中才可用于改票。返回的目标 ID、批次、细主题、系列、平台和作者 ID 只供本地排序。初始化在补列后建局部索引，仅含负反馈记录。
+
+`get_recommendation_feed_version(pending_ids=())` 返回当前最新推荐 ID，空库为 0。指定的推荐中若有记录消失或被处理，返回 `None`。记录按主键核对，历史窗口包含被同系列限额挡住的卡片。同批负反馈另按目标和负反馈记录 ID 稳定排序，供缓存比对。
+
+待展示查询、快照核对、未读数和通知均检查 `recommendations.feedback_type` 是否为空，并剔除对应 `content_cache.feedback_type='dislike'` 的卡。通过推荐记录上的 `item_key` 关联，旧记录按历史规则解析身份。若仅因另一条推荐的投票受限，改为喜欢后，该条未处理的记录仍可进入待展示列表。
+
+这四处均按推荐记录的 `item_key` 在 `seen_items` 查找。推荐缺键时使用已关联缓存的键，缓存缺失时仍核对推荐上的键。已看项即使改为喜欢也不回到待展示列表。已展示标记、惊喜浏览标记本身不会写入这份账本。
+
+待展示列表把反馈为空字符串或 `NULL` 的记录视为未处理。数量上限非正时直接返回空列表。一次读取共用同一个时效判定时刻，逐条跳过失效项，收满 `limit` 条或读完就关闭游标。历史查询继续使用 SQL 数量限制并保留过期记录。
+
+`get_recommendations(exclude_processed=True)` 在同一时刻复核严格发布日期，历史读取保留原始范围。`get_recommendation_publication_window()` 返回当前严格筛选的 UTC 起止边界 `PublicationDateWindow`，用于识别滚动范围变化。不限日期或软偏好时返回 `None`，无需查库。
+
+`count_unread_recommendations()`、`get_notification_candidate()` 以及供给扫描在本次遍历内复用严格范围。备货与推荐需要同时满足范围和时效。领取复审任务仅按日期检查，写入时重新核对时效。没有跨请求的日期缓存。
+
+`get_recommendations(exclude_processed=True)` 额外返回内部 `source_strategy`，取自关联的 `content_cache.source`，缺失时为空。普通历史读取和用户可见的卡片保持原字段。
+
 这些操作由 database-owned serve executor 串行执行，并为每次操作创建/关闭独立连接。snapshot 先调用幂等的兼容方法 `retire_temporally_stale_pool_items()`；尽管保留旧方法名，它现在执行完整三态迁移。常见的“全部 eligible”路径只做只读 preflight，不取得写锁；发现 due item 后才在短 `BEGIN IMMEDIATE` 中重读、复判，把 `review_due` 的 `fresh` 行改为 `temporal_review_hold`，把 `expired` 行改为 `stale`。随后显式只读事务提供一致的 readiness、候选窗口、平台补位、`seen_items` 与 curator/feedback rows。写锁暂不可用时 snapshot 仍以同一纯策略在内存中排除两类行，不会因持久化迁移延迟而展示。
 
 persist 不再假定 snapshot 后状态不会变化：同一个 `BEGIN IMMEDIATE` 会按最终 `selected_bvids` 重读 `pool_status` 与完整 temporal 证据组，重新计算三态；只有仍为 `fresh`、尚未生成推荐且仍为 `eligible` 的行才写入推荐历史并标为 shown。竞态中变成 `review_due` 的行原子写为 `temporal_review_hold` 并计入 skipped，变成 `expired` 的行写为 `stale` 并进入 `temporally_stale_bvids`。`PoolServePersistResult` 返回 `recommendation_ids + committed_bvids + temporally_stale_bvids + skipped_bvids`，RecommendationEngine 只把真正提交成功的条目返回给调用方，并把并发消费的 skipped 行从本轮库存估算扣除，从而关闭复审/过期边界与其它进程状态变化造成的 TOCTOU 窗口。旧 adapter 只返回 recommendation IDs 时保留兼容行为。
+
+`batch_insert_eligible_recommendations_and_mark_shown()` 在上述事务内复核 B 站严格日期，仅因用户设置暂时不可见的行计入 `skipped_bvids` 并保留 `fresh`。`count_unread_recommendations()` 与 `get_notification_candidate()` 只读未展示且未处理记录。后者按置信度从高到低读到第一条符合时效和日期的候选后关闭游标。三个方法签名不变。
 
 `source_platform` 为可选 canonical 平台作用域：非空时候选行改由 `_available_platform_rows_on()` 装载，并**跳过平台保底补位**——给平台定向批次补进别的平台，正是该作用域要防的泄漏。`readiness` 始终保持全池口径（它是 API 上报与补货判断依据的库存），排序、持久化与 shown 提交全部与跨平台路径共用。省略该参数时调用形状与行为与引入前一致。
 
@@ -957,7 +1076,8 @@ db.suppress_low_confidence_recommendations()
 
 - `set_admission_min_score()` 由 runtime 在配置加载 / 热重载时调用；storage 不直接读取 runtime state 或 `config.toml`。
 - `suppress_low_score_pool_items()` 会把 `content_cache.relevance_score` 低于阈值且仍可能展示的 `fresh / shown / suppressed` 行标为 `suppressed`。
-- `suppress_low_confidence_recommendations()` 会把低于阈值且尚无用户反馈的历史推荐标为 `feedback_type='suppressed_low_score'`。
+- `suppress_low_confidence_recommendations()` 按首页相同的 `item_key` 关联查找发现策略。缺键旧记录先查存储键，再查唯一的原生编号。缺少来源时适用普通门槛。低于相应阈值且尚无用户反馈的历史记录标为 `feedback_type='suppressed_low_score'`。显式传入 `min_score` 时统一按该值执行，不再区分策略。
+- 低于普通和探索门槛中较低者的记录直接屏蔽，达到较高者的直接保留。仅在两者之间（含下界）查询策略。两者相同时整个清理过程均无需查来源。
 - `Database.initialize()` 会用默认阈值执行一次上述清理，处理旧版本已经入池 / 入历史的低分数据。
 
 ## 配置项
@@ -992,6 +1112,10 @@ db.suppress_low_confidence_recommendations()
 ## 推荐读取的事务内复用（2026-09-08）
 
 `load_pool_serve_snapshot()`、`load_pool_platform_availability()` 与 `count_pool_readiness_isolated()` 使用隔离只读事务；动态 delight 阈值仅在该事务复用。相同连接、SQL、参数的候选原始行也只查询一次，完整投影与轻量投影分别缓存。每次调用仍执行当前时刻的资格检查、已看过滤、来源链接检查和独立 topic window，返回的是独立行副本。成功、回滚和异常关闭均丢弃缓存，后续请求必须读取新提交，不能用它缓存跨请求候选或库存。公开返回结构不变。
+
+`load_pool_serve_snapshot()` 和异步入口 `load_pool_serve_snapshot_async()` 新增可选的关键字参数 `backfill`。不传时沿用原窗口。传入 `PoolServeBackfill` 时先试读本页大小的前缀。排除后仍不足才在同一事务中检查剩余候选。先检查已看、可达性、当前分站、时效、惊喜占用、原搜索主题与排除项，再按原先每类三个的上限轮选。只补实际缺口，已在窗口的有效项计入上限。库存计数仍按全局口径计算。
+
+`count_pool_readiness()` 中的待补文案和按主题计数共用 `get_pool_candidates_needing_copy()` 的日期与已看筛选。`get_unrecommended_content()` 与 `get_pool_candidates_needing_delight_score()` 同样按当前时刻检查时效和严格发布日期。`get_pool_candidates_needing_evaluation()` 在登记复审前检查发布日期，保留到期后可重评的时效暂存项。各接口签名不变。
 
 ### TikTok 账号任务（2026-10-11）
 

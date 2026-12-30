@@ -219,6 +219,85 @@ class TestSearchHistory:
         assert "无匹配" in result.content
         assert "行为事件" not in result.content
 
+    async def test_history_shows_the_match_and_its_speaker_in_long_rows(
+        self, tmp_path: Path
+    ) -> None:
+        db = self._make_db(tmp_path)
+        filler = "讨论练习安排。 " * 26
+        db.create_chat_turn(turn_id="long", message=filler + "不喜欢 MIDI+ 键盘" + filler)
+        db.complete_chat_turn("long", reply=filler + "可以先试试 midi+ 接口")
+        db.insert_event(
+            "click", title=filler + "测评 Midi+ 延迟" + filler, source_platform="bilibili"
+        )
+        result = await _registry(build_memory_tools, ctx=AgentToolContext(database=db)).dispatch(
+            "search_history", {"keyword": "midi+"}
+        )
+        assert result.ok
+        user, rest = result.content.split("助手", 1)
+        assistant, event = rest.split("行为事件", 1)
+        assert "不喜欢 MIDI+ 键盘" in user
+        assert "可以先试试 midi+ 接口" in assistant
+        assert "测评 Midi+ 延迟" in event
+        assert len(result.content) <= 340
+
+    async def test_history_shares_the_loop_budget_across_both_sources(self, tmp_path: Path) -> None:
+        from openbiliclaw.agent.tools.registry import tool_result_limit
+
+        db = self._make_db(tmp_path)
+        filler = "继续讨论练习安排。" * 19
+        for n in range(5):
+            db.create_chat_turn(turn_id=str(n), message=filler + f"第{n}轮提问钢琴")
+            db.complete_chat_turn(str(n), reply=filler + f"第{n}轮回答钢琴")
+            db.insert_event("click", title=filler + f"第{n}次看钢琴", source_platform="bilibili")
+        registry = _registry(build_memory_tools, ctx=AgentToolContext(database=db))
+        for budget in (200, 380, 700):
+            token = tool_result_limit.set(budget)
+            try:
+                result = await registry.dispatch("search_history", {"keyword": "钢琴"})
+            finally:
+                tool_result_limit.reset(token)
+            assert result.ok and len(result.content) <= budget
+            assert "第4轮提问钢琴" in result.content
+            assert "第4轮回答钢琴" in result.content
+            assert "第4次看钢琴" in result.content
+            assert "截断" in result.content
+            assert result.content.count("提问钢琴") == result.content.count("回答钢琴")
+        full = await registry.dispatch("search_history", {"keyword": "钢琴"})
+        assert full.content.count("钢琴") == 15
+        assert "截断" not in full.content
+        assert full.content.index("第4轮提问钢琴") < full.content.index("第0轮提问钢琴")
+
+    async def test_matching_only_an_assistant_reply_does_not_change_the_user_text(
+        self, tmp_path: Path
+    ) -> None:
+        from types import SimpleNamespace
+
+        db = self._make_db(tmp_path)
+        for n in range(3):
+            db.create_chat_turn(turn_id=str(n), message="还有什么建议？")
+            db.complete_chat_turn(str(n), reply="先改一下摆位。" * 30 + "再试试左手和弦。")
+        config = SimpleNamespace(agent=SimpleNamespace(tool_result_max_chars=200))
+        result = await _registry(
+            build_memory_tools, ctx=AgentToolContext(database=db, config=config)
+        ).dispatch("search_history", {"keyword": "左手和弦"})
+        assert result.ok and len(result.content) <= 200
+        assert "用户:还有什么建议？\n助手:…" in result.content
+        assert "再试试左手和弦。" in result.content
+        assert "行为事件:\n（无匹配）" in result.content
+        assert "截断" in result.content
+
+    def test_excerpt_keeps_literal_matches_at_every_position(self) -> None:
+        from openbiliclaw.agent.tools.memory_tools import _history_excerpt
+
+        for width in (20, 40, 80):
+            for needle in ("B+2", "别推荐这本书", "词" * (width - 2)):
+                for start in range(2 * width + 1):
+                    text = "甲" * start + needle + "乙" * (2 * width - start)
+                    excerpt = _history_excerpt(text, needle, width)
+                    assert len(excerpt) <= width
+                    assert needle in excerpt
+                    assert excerpt.strip("…") in text
+
     async def test_invalid_time_range(self, tmp_path: Path) -> None:
         ctx = AgentToolContext(database=self._make_db(tmp_path))
         result = await _registry(build_memory_tools, ctx=ctx).dispatch(
@@ -258,6 +337,33 @@ async def test_exact_memory_path_reads_middle_record_without_serializing_whole_l
     data = json.loads(result.content)
     assert data == {"layer": "event", "json_pointer": "/records/record_0731", "value": "翠竹59427"}
     assert len(result.content) < 200
+
+
+async def test_memory_reads_fit_complete_records_at_the_serialized_limit() -> None:
+    import json
+
+    memory = _FakeMemoryManager()
+    registry = _registry(build_memory_tools, ctx=AgentToolContext(memory_manager=memory))
+    rows = [{"title": f"第 {i} 条\n  原文", "tags": ["a", '"b"'], "seen": False} for i in range(18)]
+    memory.layers["event"].update("records", rows)
+    for args, expected in [
+        ({"layer": "event"}, {"records": rows}),
+        (
+            {"layer": "event", "json_pointer": "/records"},
+            {"layer": "event", "json_pointer": "/records", "value": rows},
+        ),
+    ]:
+        budget = len(json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
+        result = await registry.dispatch("read_memory", {**args, "max_chars": budget})
+        assert result.ok and len(result.content) <= budget
+        assert json.loads(result.content) == expected
+        too_small = await registry.dispatch("read_memory", {**args, "max_chars": budget - 1})
+        if "json_pointer" in args:
+            assert not too_small.ok and "超过" in too_small.content
+        else:
+            assert too_small.ok and "已截断" in too_small.content
+            assert "json_pointer" in too_small.content
+            assert len(too_small.content) <= budget - 1
 
 
 async def test_exact_memory_path_escaping_missing_keys_and_oversize_values():

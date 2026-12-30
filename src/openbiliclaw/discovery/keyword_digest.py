@@ -24,6 +24,8 @@ import hashlib
 import json
 from typing import TYPE_CHECKING
 
+from openbiliclaw.soul.profile_views import ranked_content_interests
+
 if TYPE_CHECKING:
     from openbiliclaw.soul.profile import SoulProfile
 
@@ -54,7 +56,7 @@ def _clean_sorted(values: object) -> list[str]:
 def profile_kw_digest(profile: SoulProfile) -> str:
     """Return a short stable hex digest of the keyword-shaping profile fields."""
     prefs = profile.preferences
-    ranked = sorted(prefs.interests, key=lambda tag: float(tag.weight or 0.0), reverse=True)
+    ranked = ranked_content_interests(profile)
     interests = sorted(
         (str(tag.name).strip(), str(tag.category or "").strip(), _bucket(tag.weight))
         for tag in ranked[:_TOP_INTERESTS]

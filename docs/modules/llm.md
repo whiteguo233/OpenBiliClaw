@@ -43,6 +43,7 @@
 | 已实现功能 | 公共接口与行为 |
 | --- | --- |
 | 三种静态画像 system | `build_soul_profile_prompt(...)` 签名不变；普通、免费被动、免费自述 system 分别使用模块级常量，动态来源/自述放 user JSON，统一确定性序列化。 |
+| 标题引用的解析 | 只有标题的免费画像可按 `information_preferences` 分组恢复完整记录，拒绝猜测来源编号。普通与自述使用既有的整份画像校验。 |
 | 自述与信息偏好并存 | 免费自述 user 输入同时包含用户原话、明确确认与内容来源；模型仍不能把视频标题当成职业或经历自述。有效闭集信息偏好由后端生成待确认的内容侧画像。 |
 | 当前 Provider 名称兼容 | 普通固定实例返回 `siliconflow_free` 时，与旧 `sponsored` 路径一样经过画像来源校验和初步字段生成。 |
 
@@ -101,10 +102,13 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 已实现能力 | 契约 |
 | --- | --- |
+| 批量评分提示 | 稀疏输入使用独立的静态规则，保留 13 类观看方式、批内系列归一、低分空理由、封面与负反馈判断、8 项时效校验。 |
+| `build_batch_content_evaluation_prompt()` | 默认稀疏评估保留固定的 `mode=normal` 与 `mode=explore` 指令。混合批次的例外只写在对应候选上。 |
 | sparse 评估元信息 | 保留原生回复/转发/书签数、缺少绝对日期时的原始时间标签、GitHub 有界语义元信息。静态提示说明同义计数不能相加、缺失不等于零、仓库推送不等于发布时间。 |
 | 免费评估上下文保护 | `SponsoredRequestTooLargeError` 保留类型和 cause；Discovery 对多条候选有界拆分，未修改模型窗口、签名合同或正文。单条超限仍报错。 |
+| 免费觉察上下文保护 | 觉察检查上游返回的超限类型及既有结构化输出约束。移除可选回看后按需拆批，使用原路由、预算和证据校验。 |
 
-公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。缓存 v7 与 `tests/golden/evaluation/sparse-system-v7.txt` 同步。
+公开纯函数 `evaluation_wire.project_evaluation_source_metadata(source_platform, metadata)` 只返回白名单副本，当前支持 GitHub。canonical 校验拒绝未规范化扩展字段；返回值深拷贝嵌套许可证。row-wire-v1 保持旧列，对无法表示的新字段明确失败。常规批次沿用 v9 用户消息摘要，混合来源下的探索项有 v10 独立摘要校验。系统提示固定样本为 `tests/golden/evaluation/sparse-system-v9.txt`。
 
 ## 免费结构化输出约束（2026-11-06）
 
@@ -113,6 +117,8 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 觉察示例来源 | 示例source_event_ids为空，避免小模型复制并不存在的示例编号；实际允许的来源在user输入中提供。 |
 
 公开API与调用约定：觉察prompt builder的公开签名不变。免费觉察的当前批次/回看/纠错输入由Soul调用者组织；推荐导演仅对免费路线请求扁平的有序引用列表。二者继续经过正常用量记录和输出验证。
+
+`SponsoredRequestTooLargeError` 也可能表示输出配额超出签名限制。`CognitionCycle` 通过现有 `DEFAULT_SPONSORED_REGISTRY` 核对输出上限，避免在缩短输入无效时重复请求。
 
 
 > 运行时并发由单一 `LLMConcurrencyGate` 管理：所有 provider 请求受总 gate（默认 3）约束，后台还受 `max(1, total-1)`（默认 2）约束。后台 admission 依据 canonical durable inventory 把工作分为 `refill.expression > refill.evaluation > refill.supply > maintenance`；有 refill waiter 时保证下一批新准入至少两个 refill 槽并可借满三个，库存为零时仅允许达到阈值的反馈偏好分析使用空闲后台名额，其他新 maintenance 仍会等待（**park 有 5 分钟上限** `MAINTENANCE_STARVATION_GRACE_SECONDS`：库存持续为零且补货始终不来时——所有 source 关闭、凭据失效或网络不通——到点强制放行并打 WARNING 指出补货可能失败。画像流水线归 `soul.*` = maintenance，无上限的 park 会让日常浏览静默停止更新画像，而 maintenance 本身不可能把池子补上；库存恢复非 EMPTY 时该豁免立即撤销并为下次重新武装）。对话、`api.sentiment`、用户主动发起的 `api.config_probe` 与「聊一聊」agent loop 两条车道（`agent.chat` 交互对话、`agent.task` 用户显式发起的后台任务）是交互流量——后台任务不是 daemon maintenance，不会被空库存的 refill 保留位 park；用户准备/重试自定义来源使用精确 `sources.web.workflow.interactive` caller，同为 interactive，避免空池时建源等待补池形成阻塞；后台流程修复仍使用 `sources.web.workflow` maintenance，不借用用户优先级；未知 caller 只告警一次并按 maintenance 处理。旧 `bypass_semaphore=True` 只绕过后台 gate，`PrioritySemaphore` 仍从 `llm.service` 兼容导出。
@@ -135,7 +141,40 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 查询画像向量相似度 | 已实现 | `PreparedEmbedding` 固定分量快照和范数，供同一批次的多次比较使用，累加顺序与 `cosine_similarity` 一致。 |
+| 向量分量核对 | 已实现 | 可以从预计算向量读取不可变分量，区分完全相同的表示与仅余弦接近的表示。 |
+| 推荐向量入口审计 | 已实现 | `scripts/audit_sponsored_coverage.py` 记录发现兴趣匹配、异步候选排序、实时文案三处复用后的实际调用点。生成[调用清单](../testing/sponsored-task-inventory.json)后按模块核对，向量仍使用独立配置的 `EmbeddingService`。 |
+| 分站取词输入 | 已实现 | `render_platform_query_json` 将独立搜索和标签请求的画像或数量对象写成键名有序的紧凑 JSON，保留每个字段、字符串和数组位置。 |
+| 分站搜索词解析 | 已实现 | 只接受指定数组内已闭合的非空字符串。按需使用本次摘要将笼统分类细化为尚未返回的具体兴趣，保留探索词与短回复。标签先按平台规则规范化。 |
+| 混合搜索回答的分类消歧 | 已实现 | 同时阅读查询的平铺与分层兴趣。多个大类各自有唯一候选时允许细化，只有一个大类夹在其他兴趣中时还须有分层依据。 |
+| 认知偏好复用 | 已实现 | 旧版输入保留完整偏好块，只从画像快照删除可验证的重复列表。两份记录不一致时保留原字段。 |
+| 搜索词生成 | 已实现 | 搜索、探索和多平台规划统一使用排序稳定的紧凑 JSON，保留完整历史词及偏好。搜索与探索的数量放在用户消息中，各次请求共享静态系统提示。输出结构只说明字段和类型，不预填可被照搬的示例词。 |
+| B 站自动搜索词 | 已实现 | 已生成的词先去重再核对偏好。模型输入、词数和搜索额度保持不变。 |
+| 灵感检索提示 | 已实现 | 灵感规划的用户区块采用稳定排序的紧凑 JSON，同一平台只发送一次相同的历史词，省略重复的平台名和已知的空列表。材料不足时只可使用同兴趣已有方向的具体例子，不能把提示里的专名当成证据。 |
+| 已有搜索方向编号 | 已实现 | 运行时将长存储摘要替换为请求内的短编号。静态提示、关键词的引用格式及持久化编号保持原样。 |
+| 损坏的批量 JSON | 已实现 | 评分、文案等逐项校验的任务先尝试完整解析，再按字符串和括号边界隔离坏项。保留前后完整记录，未结束的对象不补全。 |
+| 批量评分故障回放 | 已实现 | 离线检查数组和编号映射的各个位置，核对每次补发范围与最终写回。 |
+| 离线用量报告 | 已实现 | 基准命令标准输出只保留一份 JSON。回放期间打印的诊断信息转到标准错误，方便脚本直接读取。 |
+| 整组输入与模拟回复 | 已实现 | 统计逐次请求和原始回复，覆盖解析失败、截断、重试与向量输入。分词器仍为可选。 |
+| 连续推荐用量回放 | 已实现 | 每组从候选入队到首页与换批，统计原始输入和逆序模拟回复。日期范围、避雷、分数及文案归属单独检查。 |
+| 批量重试队列 | 已实现 | 发现评分、补分类和推荐文案按层调度更小的子批。每个队列独立限制请求次数和深度，调用方决定哪些失败可以拆批。 |
+| 补评预算预览 | 已实现 | 各发现评分任务独立查询还能否补缺或拆半。预览不会占用配额，也不会调整排队顺序。 |
+| 结构化生成的失败分流 | 已实现 | 画像、觉察与实时文案遇到不可用路由、认证、限流、预算或明确的免费组件策略拒绝时停止即时重发。请求过长和格式错误仍按各任务规则恢复。 |
+| 结构化标量校验 | 已实现 | 认知和评分共用有限数值校验，自动排除布尔值、无穷值和数值溢出。可选文本和依据列表不再接纳嵌套结构。 |
+| 批量返回值逐项解析 | 已实现 | 数组与逐行 JSON 可选保留异常行的空位。评分映射按编号保留完整成员，忽略重复键。说明文字后的截断回复仍从外层数组或对象恢复，避开内嵌的示例。通用截断恢复按需构造前缀。多组数组及指定的同级对象分别恢复完整条目，不把缺失的尾部解释成空组。可同时返回恢复状态和丢弃计数。 |
+| 推荐语字段校验 | 已实现 | 推荐和存储共用完整响应检测，区分被转成字符串的模型回答和普通代码示例。 |
+| 逐条关联兴趣 | 已实现 | 实时推荐仅在同批兴趣排序不同时给候选附加各自的关联兴趣，避免混用其它候选的兴趣和事实。 |
+| 推荐文案输入 | 已实现 | 单条和批量文案的画像层使用排序稳定的紧凑 JSON，沿用各层字段与边界。混合平台批次按条指定平台。 |
+| 文案短编号 | 已实现 | 批量文案的 `bvid` 为调用方分配的短字符串，原样返回。系统消息、候选正文、平台、时钟及三项输出字段保持不变。 |
+| 文案事实约束 | 已实现 | 单条与批量共用事实、语气和避雷要求。批量逐条只请求 ID、主题和文案，数字与限制条件应出现在展示文案中。只有标题或重复标题时只谈标题线索。 |
+| 画像重建输入 | 已实现 | 一般画像请求采用有界认知窗口与分时段历史，创作者库存和旧初始化草稿不进入偏好块。免费画像继续按本次标题下标校验，不更换模型或输出协议。 |
+| 免费画像输入 | 已实现 | 每条来源的编号和标题同行，保留重复条目。自述模式另含明确确认和原话数组，继续使用原有两份静态指令。 |
+| 常规画像输入格式 | 已实现 | 偏好用有序紧凑 JSON，觉察和洞察每条一行，历史保留换行并移除缩进。免费来源核对格式独立。 |
+| 兴趣时间精度 | 已实现 | 普通画像和 `compact-v1` 带疑惑觉察对无同秒冲突的本地兴趣时间省略六位小数秒。现有偏好、事件、回看和引用编号保持各自的输入约定。 |
+| 偏好分析输入格式 | 已实现 | 两种视图的已有偏好用排序稳定的紧凑 JSON，觉察、洞察和事件一条一行。按实际发送长度计划分批。 |
+| 事件回放校验 | 已实现 | 偏好消息和标准觉察消息分别核对固定输入的字节摘要及完整事件列表。偏好事件还核对每条一行，缺少事件时间时保留时间来源标记。 |
 | 空库存时的反馈分析 | 已实现 | 补货等待者优先。统一兴趣线达到反馈阈值后，偏好分析可以使用一个空闲后台名额，仍计入后台请求次数、每日预算和总并发。 |
+| 已报告的重试用量 | 已实现 | OpenAI 兼容非流式请求在替换或放弃响应前按调用来源独立记账。只传模型、供应商与 token 计数。并发任务和回退链各自归属，最终成功响应仍由服务记录一次。 |
 | 价格目录 / 每日预算 / 峰谷 / 同模型选价（issue #353） | ✅ | 16 providers / 2,007 models 的 bundled catalog（provider + model 作用域、峰谷窗口、长上下文档位、置信度、USD/CNY）；直连 DeepSeek V4 Pro 使用官方峰谷价；`openbiliclaw price --sync` 原子刷新 data 目录快照；`scheduler.daily_budget_cny` 用本地日历日 + 共享 SQLite 预留做 per-call 准入，`llm.cost_multiplier` 校准；`peak_policy off/defer/prefer` 只暂停后台维护；`llm.cost_aware_routing` 仅重排相同 model 的实例。恶意/损坏 catalog 降级为空目录 + 静态价目表，不阻断启动。 |
 | 免费凭据与独立向量 | 已实现 | IPC授权失败写入无凭据状态供设置/消息中心读取；本地Ollama向量不经过Rust免费凭据，云端仍默认BGE-M3。 |
 | 免费输出证据边界 | 已实现 | 被动画像限定来源支持的信息偏好；日期只纠错一次且继续严格验证；觉察拒绝批次外引用并从源事件确定日期，详见[补测](../testing/2026-11-05-sponsored-followup.md) |
@@ -147,6 +186,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 本地 Ollama GPU → CPU 自动回退 | ✅ | 正式向量请求与诊断共享 endpoint/model 模式；CPU 实际返回有效向量后才确认恢复。 |
 | 2.1 Provider 实现 | ✅ | OpenAI / Claude / Gemini / DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go / OpenAI-compatible，带 retry + 超时 |
 | OpenAI SDK 首次资源加载 | ✅ | Chat Completions / Responses 的惰性资源属性在工作线程解析，避免首次就绪探测同步导入 SDK 时阻塞封面、推荐及其它 HTTP 请求；实际异步请求与流仍运行在原事件循环。 |
+| 首次加载期间取消 | 已验证 | 两条接口均在资源解析期间取消。工作线程返回后，不会再迟发模型请求。另以已加载 SDK 的 CLI 回环用例检查发送后取消。 |
 | MiniMax-M4 | ✅ | Discovery on direct MiniMax endpoints, adaptive effort validation and reasoning replay for tool calls |
 | MiniMax-M3.1-Flash 预设 | ✅ | CLI 与 `--llm-preset minimax` 默认 Flash；直连与 OpenRouter 模型发现优先当前文本模型、隐藏历史别名；Flash 自适应推理校验、`reasoning_content` 回放、$0.15 / $0.60（缓存 0.10）计价 |
 | Responses JSON 输入契约（issue #265） | ✅ | 拆分 system 后检查 `input`，缺少 JSON 标记时追加最小 user 指令，避免偏好分析 HTTP 400。 |
@@ -160,11 +200,21 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | v0.3.x 原生 function calling（M1） | ✅ | `OpenAIProvider.complete_with_tools()` 走 OpenAI `tools=[{"type":"function",...}]` 原生 FC，支持单次响应多个 `tool_calls` 并行解析；`api_flavor="responses"` 实例与 Ollama 显式标 `supports_tool_calling=False`，由 service 层 prompt 模拟兜底；DeepSeek 继承原生 FC 并保留 thinking max_tokens 下限；`LLMRegistry.complete_with_tools*()` 复用 fallback 链 cooldown / 限流语义，链内跳过无 FC 能力的实例 |
 | token 级流式（issue #83） | ✅ | `LLMProvider.stream_complete()` / `stream_complete_with_tools()` 产出 `LLMStreamChunk`（`delta` 增量 + 终止块聚合 `LLMResponse`）；基类默认实现 = 调 `complete()` / `complete_with_tools()` 后一次性吐全文，所有现存 provider 零改动兼容。真流式只在 `OpenAIProvider`（chat-completions flavor，`stream=True` + `stream_options.include_usage`，tool_calls 增量静默聚合到终止块）实现，DeepSeek / Ollama / OpenRouter / OrcaRouter / Requesty / ApiRoute / openai_compatible 子类自动继承；responses flavor 与 `json_mode` 保持一次性回退（结构化调用依赖格式拒绝重试梯），Claude / Gemini / CodexChatGPT 走基类回退。`LLMRegistry.stream_*()` 镜像 six 个非流式入口（fallback 链 / 显式链 / 精确路由 × 普通 / FC），流式专属语义：**只在首个 delta 之前允许 fallback**，已吐字后失败直接上抛避免重复文本。`LLMStreamChunk` 现在携带实际 `provider/model/instance_id`（fallback 链与精确路由都 stamp），提前关闭的流按实际路由结算，不再依赖配置链猜测；`LLMService.stream_complete_with_core_memory()` / `stream_socratic_dialogue()` / `stream_complete_with_native_tools()` 复用同一套路由 / provider slot / 记账；prompt 模拟工具路由保持一次性（回复是否为 tool_call JSON 要等全文才知道） |
 | 2.3 Prompt 管理与 Service | ✅ | Prompt 构建器 + LLMService 门面 |
-| OpenAI-compatible 成功兼容参数复用 | ✅ | `complete()` 首次仍走既有标准请求和有界空响应回退；只有回退成功（JSON 模式还须返回合法 object/list）才在当前 provider 实例内记忆去除 `response_format` / 显式关闭 thinking。按模型、effort、是否显式传 effort、JSON 模式隔离，最多 32 组、不落盘；provider 重建即清空，已记忆参数的请求失败/仍为空时清除。默认链、模型、token 上限、429 cooldown 和业务准入不变，不保证解决上游额度或所有空响应。 |
+| OpenAI-compatible 成功兼容参数复用 | ✅ | 通用兼容端点初次用标准参数。明确要求关闭推理但上限用完且只有推理时，优先保留 JSON 并关闭思考。其他空正文仍先尝试移除格式。只有成功的回退才在实例内记忆（JSON 模式须为 object/list）。按模型、effort、是否显式传 effort、JSON 模式隔离，最多 32 组，不落盘。实例重建即清空。默认链、模型、token 上限、429 冷却和准入不变。 |
 | Agent 聊天按需深度 | ✅ | `build_socratic_dialogue_prompt(..., socratic=False)` 让简单问题简答、复杂任务充分展开，新旧入口共享对话收敛规则，角色与语气不能要求无限追问；不新增分类调用，不覆盖实例 reasoning 或压低输出预算。默认 `True` 仅在用户主动探索时使用苏格拉底风格 |
 | 画像整理裁决 prompt | ✅ | `build_profile_consolidation_prompt()` 保持静态 system + 确定性 user JSON；likes 从“仅严格同义”调整为“是否重复占用同一推荐意图”，允许合并“搞笑 / 娱乐搞笑”这类无新增选择价值的同粒度标签，同时明确保留“篮球 / NBA”“AI技术 / AI视频技术”等会改变召回范围的父子兴趣。每个簇携带 `known_distinct_pairs`，模型不得重判或合并用户回滚 / 当前策略已确认分开的 pair；代码侧仍作相同约束的强校验。dislikes 继续只合并近乎同义项并严禁向上泛化 |
+| 画像单项判断 | ✅ | 深层写入门控和角色更新只接收一个完整、无重复字段的对象，禁止截断补全。画像与当前状态用键排序的紧凑 JSON，台账按连续重复次数合并摘要，角色证据逐条分行。 |
+| 洞察输入与回答格式 | ✅ | 只给字段结构和空结果，移除可以直接照抄的判断和证据。 `legacy` 和 `compact-v1` 各自保留原有字段，稳定画像和偏好在前，已有假设及本批觉察逐行写入。见[回放](../testing/2026-12-27-token-quality.md#洞察输入与公共前缀)。 |
+| 多平台取词输入回放 | 已实现 | `--platform-queries` 以同一组 60 个虚构兴趣，测试独立生成 1 个和 4 个词的输入长度、画像摘要和最终搜索词。 |
+| 分站搜索效果回放 | 已实现 | `--search-quality` 以 7 种固定回复覆盖 6 路自动取词。记录请求规模、最终搜索词顺序、不同兴趣数、避雷冲突与新方向数。 |
+| 候选向量输入回放 | 已实现 | `--content-embeddings` 在三种初始缓存上跟踪两次预热与只读选卡。以虚构线索校验每张卡的向量，不连接模型。 |
+| 检索词格式占位 | 已实现 | 搜索、独立取词和合并取词共用同一检查，分配名额前跳过仅含省略号的词条。 |
+| 觉察与疑惑的输入格式 | ✅ | 仅 `compact-v1` 的带疑惑觉察使用紧凑的画像及偏好段。动态记录一行一条，保留已有顺序、时间与撤销标记。 |
+| 觉察引用中的发言人 | 已实现 | `compact-v1` 带疑惑觉察对本批与只读回看统一移除明确归属助手的本轮回答。保留用户原话和问题。普通觉察和 `legacy` 渲染不变。 |
+| 对话预览 | 已实现 | 两种偏好输入及带疑惑的紧凑觉察只去掉与原话开头完全相同的聊天预览。普通觉察和旧版觉察保持原样。 |
+| 只读历史的输入格式 | ✅ | `render_awareness_lookback` 先应用行为时间与撤销规则，去掉历史事件编号。`compact-v1` 按本轮事件的同一视图逐行渲染。 |
 | Phase 2 provider-independent cognition views | ✅ | Preference、plain Awareness、Awareness-with-confusions 与 Insight builder 都有显式 `input_view="legacy"|"compact-v1"` seam；compact 使用 `CognitionEventViewV1` 与 `CognitionProfileViewV1` 删除 transport/storage 重复字段并按 stable soul → stable preference → volatile cognition → current batch 排序，system message、输出 schema、reasoning 和 token ceiling 不变。生产 rollout 逐 task 控制：只默认开启已通过 SenseTime 门的 `soul.awareness_confusions`，plain `soul.awareness` 固定 legacy，Preference/Insight 默认 legacy。该投影不依赖 tokenizer、模型或 provider cache。 |
-| v0.3.182+ 对话洞察锚 prompt | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持模块级静态 system 与确定性 `sort_keys=True` user JSON。`anchor=None` 保留无锚字节形态；非空 `anchor` 只在 user message 追加 `<current_anchor>` 与 kind×relation 输出契约，不把代次数据污染 prompt-cache system 前缀。 |
+| 对话洞察与结算清单 | ✅ | `build_dialogue_insight_prompt(..., active_list=None, anchor=None)` 保持静态 system。普通聊天带齐可结算对象。各结构段使用稳定排序的紧凑 JSON，固定指令仅给出空字段结构和证据规则。绑定话题的回合只追加当前锚和判定规则，清单为空。 |
 | v0.3.182+ 对话结算在线内所有权 | ✅ | API runtime 的 `SocraticDialogue(mode=queued)` 在唯一 `DialogueSettlementQueue` worker 内 await 回复后的完整 `learn_from_dialogue`，普通 chat settles 与锚 relation 在同一 worker 直接 apply；不 detached、不进 task registry，也不为整项套 300 秒队列 timeout，provider 自身有限 timeout 与 total gate 不变。探针对话的 sentiment classifier 也只在 `probe.reply.apply` job 内调用一次；弱正向只把 typed `ExplorationIntent` 交回 dispatcher，真实 exploration 写入在 permit 外沿用既有路径。CLI/OpenClaw 两处 `legacy_direct` 继续既有 detached learning，不进入此所有权域。 |
 | v0.3.164+ OpenAI-compatible JSON-object 合约 | ✅ | `LLMService.complete_structured_task()` 与 `complete_multimodal_structured_task()` 共享最小兼容层：已有大写 `JSON` 仅归一为小写 `json`；完全没有该 token 时只追加 `json`。这满足部分 OpenAI-compatible 端点对 `response_format=json_object` 的字面消息约束，不改变业务规则、画像、阈值、user 内容或 core-memory 排序；非结构化 `complete_with_core_memory()` 完全不改写 prompt。 |
 | v0.3.233+ Codex JSON-object 输入标记（#334） | ✅ | `CodexChatGPTProvider._build_request_body()` 在 `json_mode=True` 且 `input` items 里没有任何大小写不敏感 `json` token 时，于末尾追加一条 `Return valid json.` user 指令。Codex `/responses` 只按 `input`（不含 `instructions`）校验 `text.format=json_object`，缺失时返回 HTTP 200 + SSE error，偏好分析这类「JSON 规则写在 system」的结构化任务因此整块失败。追加点在最尾部，system/instructions 与既有 items 的缓存前缀保持字节一致；已有 JSON 输入和非 `json_mode` 调用不受影响。 |
@@ -176,8 +226,10 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | v0.3.164 LLM 失败安全边界 | ✅ | `describe_llm_failure()` 识别 moderation、鉴权、额度/限流、provider/service 超时与空响应；`safe_llm_failure_message()` 为 API / CLI / OpenClaw 的公共边界提供固定安全兜底，未知异常不回传上游文本 |
 | 异常报警钩子（未发布） | ✅ | `LLMRegistry` 的 fallback 链与精确路由在每个 provider 失败点调用 `record_diagnostics_alert()`：429 → `rate_limited`、鉴权 → `auth_failed`、超时 → `timeout`、空/坏响应 → `bad_response`、其它 provider 异常 → `provider_error`，全部实例失败追加 error 级 `all_providers_failed`；告警进入进程内环形缓冲并由 `/api/diagnostics/alerts` 与 runtime-stream `diagnostics.alert` 事件暴露（见 [api 模块](api.md)），记录本身永不抛错、不影响 fallback 行为 |
 | v0.3.160+ Discovery 统一评估契约 | ✅ | 单条与 batch 内容评估 prompt 仅允许 `explore` 保留主题距离例外；`search` / `trending` / `hot` / `feed` / `related_chain` / `channel` / `creator` 及所有平台不得获得基础分、自动加分、较低门槛或事后画像关联，明显不匹配内容允许低于 admission 门槛 |
+| 混合来源的探索标记 | ✅ | 原策略为 `explore` 的候选在混合队列也能按探索标准评分，不额外加分，不影响同批普通项。 |
 | 时间中性相关性 + 语义时效分型 | ✅ | `content_evaluation_clock()` 同时生成精确 UTC 评估时间和独立小时缓存桶；单条 / batch prompt 只把精确值放在 user message 的 `<evaluation_context>.evaluated_at`。`score` 不因内容新旧或缺时间变化，模型另行输出 `breaking/current/versioned/evergreen/historical/unknown`、置信度和简短理由；缺失或非法三元组整体降级为 `unknown/0/''`，不会废弃有效 relevance。system prompt 仍是模块级静态常量，推荐池补分类复用相同契约，eval cache namespace 升至 v4 隔离旧评分语义。 |
 | 4.5 核心记忆加载 | ✅ | 统一 core memory 注入入口，覆盖 Soul 全链路 |
+| 多平台补词输入 | ✅ | 固定的供给表说明各平台的检索语言和内容形式，不提供可照抄的示例词。相同平台内只发送一次完全相同的历史词，保留首次出现顺序与所有不同写法。 |
 | v0.3.149+ 关键词合并 prompt 探索 block | ✅ | `build_merged_keywords_prompt()` 支持可选 `explore_domains_block`，只在 runtime 判断 B 站 explore refresh 到期 / 即将到期且有补货空间时追加；system prompt 明确这些 query 是探索性 B 站搜索方向，不应把常规兴趣关键词换皮成 explore。`parse_merged_keywords_with_presence_and_explore_domains()` 在保留平台关键词 decline / omission 语义的同时清洗 `explore_domains` |
 | v0.3.147+ Prompt layer cache | ✅ | `profile_prompt_layers()` 把结构化画像拆为 `profile_core` / `profile_life_context` / `profile_interests` / `profile_style_context` / `profile_recent_context`，从稳定到易变排序；`PromptLayerRenderCache` 按层 digest 复用已渲染 JSON prompt block，供 discovery eval、推荐分类 / 文案 / delight 和统一关键词 planner 共享，画像核心不变时 provider 看到的前缀保持 byte-stable |
 | v0.3.144+ 缓存前缀保护 | ✅ | `LLMService.complete_with_core_memory()` / `complete_structured_task()` / `complete_multimodal_structured_task()` 支持 `inject_core_memory=False`，供候选 eval、推荐分类 / delight、跨平台关键词生成、awareness / insight / speculation / profile build、初始化偏好分析这类已自带完整结构化上下文的路径跳过重复 memory 注入；`build_soul_profile_prompt()` 也保持静态 system，并把 tone / preference / awareness / insight 放在巨大 history 前，稳定 provider prompt-cache 前缀 |
@@ -186,9 +238,10 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | 统一 reasoning effort 默认与映射 | ✅ | 支持原生档位的 provider 默认统一为 `medium`：OpenAI 官方 GPT-5/o-series 分别写入 Chat `reasoning_effort` 或 Responses `reasoning.effort`；Claude 4.6+ 写入 `output_config.effort`；Gemini 3 写入 `thinking_level`，Gemini 2.5 按当前输出上限用 50% thinking budget 近似中档；DeepSeek 将 portable `medium` 按官方规则归一为 native `high`；OpenRouter 用 `reasoning.effort` 跨厂商映射。OrcaRouter 网关把推理参数原样转发给上游路由、非推理模型以 HTTP 400 拒绝，因此**不发送** `reasoning_effort` / `reasoning`（推理模型用自身默认档位）。泛 OpenAI-compatible 无法可靠推断能力：空值不发送，只有新版实例中用户明确填写的非空值才按 OpenAI 字段透传；Ollama 不发送伪参数 |
 | Claude 5.5 采样参数门控（issue #355） | ✅ | 5.5 世代（`claude-haiku/sonnet/opus-5-5`）明确拒收 `temperature`，而此前 `complete()` 与 `_request_with_retry()` 各自重建请求体、两处都无条件带上，导致设置页测试实例、对话、发现与推荐解释在新模型上固定 HTTP 400。新增 `_supports_sampling()` 能力表与 `_build_request_kwargs()` 单一请求体构造；能力表未覆盖的新模型首次被该 400 拒绝后，自动剥掉采样参数重试一次并记住该模型，后续调用直接跳过。`top_p` / `top_k` 本就不发送 |
 | 渠道 caller 默认跟随模型 effort | ✅ | `LLMService` 将 `discovery.*` / `recommendation.*` / `sources.*` / `yt_search.*` / `runtime.bilibili_extension_search.*` 以及三类轻量 eval caller 的未指定 effort 解析为 `None`，即跟随各实例配置的 `reasoning_effort`（可手动设为 `low` / `medium` / `high` 或留空跟随模型）；显式 caller 参数始终优先。这样既避免强制空值导致部分 reasoning-first OpenAI-compatible 模型返回 `code 1210`，也让用户能按模型能力自行选择 effort。Soul / 画像与长场景继续使用 provider 的 `medium`（或用户配置值） |
-| v0.3.150+ reasoning-only 诊断与兼容端点自愈 | ✅ | OpenAI-compatible / DeepSeek / OpenRouter / Ollama native 返回 HTTP 200 且含 `reasoning_content` / `reasoning` / `thinking`、但最终 `content` 为空时，错误会明确提示 `returned reasoning but no final content` 并带 `finish_reason`，避免和完全空响应混淆。泛 OpenAI-compatible 首请求仍保持标准兼容：空 effort 不发送非标准字段；若调用方明确传 `reasoning_effort=""`，端点却在去掉 `response_format` 后仍返回 reasoning-only，provider 才追加一次 `thinking={"type":"disabled"}` 重试，修复 SenseNova/DeepSeek relay 把输出预算全部耗在默认 thinking 的情况。Responses flavor（`api_flavor="responses"`）同样输出该标识：`output` 含 `type="reasoning"` 条目但无最终 message 时抛出同一 `returned reasoning but no final content (finish_reason=...)` 形态，`status="incomplete"` + `incomplete_details.reason="max_output_tokens"` 映射为 `finish_reason=length`，其余终态映射为自身状态名——`is_reasoning_budget_exhausted()` 与评估批减半自愈因此对 responses 实例同样生效；无 reasoning 条目的空响应仍报 `returned empty content` |
+| v0.3.150+ reasoning-only 诊断与兼容端点自愈 | ✅ | OpenAI-compatible / DeepSeek / OpenRouter / Ollama native 返回 HTTP 200 且含 `reasoning_content` / `reasoning` / `thinking`、但最终 `content` 为空时，错误会明确提示 `returned reasoning but no final content` 并带 `finish_reason`，避免和完全空响应混淆。泛 OpenAI-compatible 首请求仍保持标准兼容：空 effort 不发送非标准字段；调用方明确传 `reasoning_effort=""` 时，若只收到推理且触及输出上限，先尝试显式关闭思考并保留格式。未触及上限时仍先移除 `response_format`，再次只收到推理才尝试关闭思考。Responses flavor（`api_flavor="responses"`）同样输出该标识：`output` 含 `type="reasoning"` 条目但无最终 message 时抛出同一 `returned reasoning but no final content (finish_reason=...)` 形态，`status="incomplete"` + `incomplete_details.reason="max_output_tokens"` 映射为 `finish_reason=length`，其余终态映射为自身状态名——`is_reasoning_budget_exhausted()` 与评估批减半自愈因此对 responses 实例同样生效；无 reasoning 条目的空响应仍报 `returned empty content` |
+| 输出上限处的完整代码块 | 已实现 | Chat Completions 与 Responses 的非流式 JSON 请求在达到输出上限时识别单个闭合的 Markdown 代码块。只对通过完整 JSON 校验的正文省去加倍重发，保留原始响应与用量。 |
 | 推理预算下限与评估分批自愈（未发布） | ✅ | 结构化调用统一以 `MIN_STRUCTURED_MAX_TOKENS=4096` 兜底 `max_tokens`（`complete_structured_task()` 与 `complete_multimodal_structured_task()`；上限语义，正常答完不产生额外成本，只在模型把预算全花在 thinking 时生效），`api.sentiment` 16→512；`llm.base.is_reasoning_budget_exhausted()` 沿 cause/context 链识别 `returned reasoning but no final content` + `finish_reason=length`，discovery `_evaluate_batch`、recommendation `_classify_batch_with_split_retry` / `_precompute_batch_with_split_retry` 在该签名下把批减半递归重试（深度 3、额外请求 6，直到 JSON 放得下），限流 / 鉴权 / 超时 / 传输错误仍原样上抛；`soul.posture_gate` 与 `soul.preference_analyzer` 改用同一 helper，行为不变。`recommendation.evaluate_batch` 8192→16384、统一关键词 planner 合并生成下限 4096→8192 |
-| finish_reason=length 预算放大重试（未发布） | ✅ | `OpenAIProvider.complete()` 两条 flavor 都在输出截断时追加一次放大重试：chat-completions 路径（含 DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / 泛 openai_compatible 子类）识别 `finish_reason=length`（或 `max_tokens`），Responses 路径（`api_flavor="responses"`）识别 `status="incomplete"` + `incomplete_details.reason="max_output_tokens"`。reasoning-only 空 `content`（走完既有「去 response_format / text.format」「显式禁 thinking」重试后仍为空且截断）或 json_mode 下 JSON 被截断但有正文，都会以翻倍预算（chat 写 `max_tokens`、Responses 写 `max_output_tokens`，均封顶 `_LENGTH_RETRY_MAX_TOKENS_CAP=32768`，已达上限则不重试直接按原错误失败）重发一次，其余请求参数原样保留；共享同一 `_retry_with_larger_budget()` helper。`complete_with_tools()`（chat 原生函数调用）复用同一 helper：空 `content` 且无 `tool_calls` 且 length 截断时翻倍重试一次，tools / tool_choice 载荷原样保留，携带 tool_calls 的响应永不进入重试；responses-flavor 无原生 FC，其 prompt 模拟工具调用走 `complete()` 已被同一机制覆盖。修复 reasoning 模型把统一关键词 planner 合并生成等路由的 token 预算全部耗在 thinking 上导致持续回退的问题（生产日志 `keyword planner merged generation failed` 21+ 次）；重试仍失败时抛出与此前一致的 reasoning-budget / empty-content 错误，下游回退行为不变 |
+| finish_reason=length 预算放大重试（未发布） | ✅ | 当输出上限信号与正文均表明回复可能不完整时，`OpenAIProvider.complete()` 的两条路径都会放大预算重试：chat-completions 路径（含 DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / 泛 openai_compatible 子类）识别 `finish_reason=length`（或 `max_tokens`），Responses 路径（`api_flavor="responses"`）识别 `status="incomplete"` + `incomplete_details.reason="max_output_tokens"`。reasoning-only 空 `content`（走完既有「去 response_format / text.format」「显式禁 thinking」重试后仍为空且截断）或 json_mode 下 JSON 被截断但有正文，都会以翻倍预算（chat 写 `max_tokens`、Responses 写 `max_output_tokens`，均封顶 `_LENGTH_RETRY_MAX_TOKENS_CAP=32768`，已达上限则不重试直接按原错误失败）重发一次，其余请求参数原样保留；共享同一 `_retry_with_larger_budget()` helper。`complete_with_tools()`（chat 原生函数调用）复用同一 helper：空 `content` 且无 `tool_calls` 且 length 截断时翻倍重试一次，tools / tool_choice 载荷原样保留，携带 tool_calls 的响应永不进入重试；responses-flavor 无原生 FC，其 prompt 模拟工具调用走 `complete()` 已被同一机制覆盖。修复 reasoning 模型把统一关键词 planner 合并生成等路由的 token 预算全部耗在 thinking 上导致持续回退的问题（生产日志 `keyword planner merged generation failed` 21+ 次）；重试仍失败时抛出与此前一致的 reasoning-budget / empty-content 错误，下游回退行为不变 |
 | v0.3.117+ reasoning-first 探活 | ✅ | `LLMProvider.health_check()` 与配置页 LLM 测试探针统一使用 `max_tokens=4096`，避免 SenseNova 等 OpenAI-compatible reasoning-first 模型先产出 `message.reasoning`、尚未到 `message.content` 就被截断，从而误报空响应；通用 health check 同时显式传 `reasoning_effort=""`，所以 DeepSeek 不会让一次连通性探针继承 `medium/high/max`、扩成 16K/32K thinking 请求后在 init 门禁内假超时 |
 | LLM Provider 实例路由 v2 | ✅ | `[llm.instances.<id>]` 把 adapter 类型与渠道端点解耦，同类型可配置多个 Base URL / token / model；`default_chain` 是任意长度全局故障切换链，`[llm.routes.<module>]` 默认继承，也可拥有自己的有序链。模块自定义链耗尽后不会越界 spill 到全局链；路由引用了未注册 / 已停用实例时按 bucket 打 WARNING（含实例 ID 与修复提示，issue #213：此前只是 INFO 级，用户看不到「聊聊口味」永久卡死的真实原因） |
 | 实例模型发现与可编辑选择 | ✅ | PC Web、插件与 setup 把当前未保存实例交给 `POST /api/config/discover-models`，后端精确调用该端点的 OpenAI-compatible `GET /models`，不保存配置；模型和 Effort 都是可手填的 combobox，发现失败保留原输入。该草稿端点在 active registry 无法构建的 degraded 恢复态仍精确放行，不会被旧配置造成的 503 阻断。协议只标准化模型列表，没有 effort capability 枚举，因此 Effort 选项是本地 advisory，不冒充服务端事实 |
@@ -203,7 +256,7 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | DashScope 多模态 embedding | ✅ | `provider = "dashscope"` → `DashScopeEmbeddingProvider`：原生 multimodal-embedding API；`embed`/`embed_image` 独立向量（不 `enable_fusion`）；默认 `qwen3-vl-embedding`；`output_dimensionality` 对 qwen3-vl 透传 `dimension`；embedding-only（`complete` 拒绝） |
 | v0.3.113 Embedding 目标维度 | ✅ | `[llm.embedding].output_dimensionality` 默认 1024，与 Ollama `bge-m3` 对齐；Gemini 传 `output_dimensionality`，`provider = "openai"` 且模型为 `text-embedding-3-*` 时传 `dimensions`，Ollama / OpenRouter / 泛 OpenAI-compatible 等未确认支持的后端不传。L2 cache 仅在 provider 确认支持目标维度时按 `model#dim=N` 签名隔离，同一文本的不同维度向量不会互相覆盖，也不会把未生效的兼容后端标成伪维度 |
 | v0.3.155 Ollama embedding 诊断 + 自修 | ✅ | `llm/ollama_diagnostics.py`：`diagnose_ollama_embedding()` 把向量模型不可用分类为 `not_running` / `model_missing` / `model_broken` / `model_path_encoding` / `disk_full` / `network` / `model_oom` / `error`（先 `/api/tags` 判定服务与模型在位，再真打一次 embed——覆盖"模型在列表里但加载失败"的 500 场景）。`model_path_encoding` 专指 Windows 非 ASCII 用户名 / mojibake 路径导致 `llama-server` 无法从 `.ollama\models` 加载模型的失败，重新拉取不会修复，需迁移模型目录或手动设置 `OLLAMA_MODELS` 到纯英文路径；`model_oom` 从旧 `model_broken` 中拆出，明确内存不足时重拉无效；`disk_full` 既识别 pull / probe 错误文本，也会在拉取前检查 `OLLAMA_MODELS` / 托管模型目录所在卷是否至少有约 2.0GB 空间；`network` 区分无法访问 registry 的下载源问题与本地模型损坏。`pull_ollama_model()` 经原生 `/api/pull` 流式拉取 / 重拉模型并回调进度；两者均 `trust_env=False` 且可注入 `httpx.MockTransport` 测试。`OllamaProvider.embed()` 失败日志附带响应体错误片段（此前只有裸状态码）。供 `/api/init-status` 的 `embedding_check`/`embedding_detail` 与 `POST /api/embedding/repair` 一键修复使用（见 [init 模块](init.md)）。v0.3.206+：识别 Windows 访问违规崩溃（`0xc0000005` / `access violation`），在 `model_broken` 内给出「一键重拉 → 重启 → 内存/虚拟内存 → 杀软白名单 → 升级」排序清单，不再只提示「下载不完整或内存不足」 |
-| v0.3.97 EmbeddingService 实时探活 | ✅ | `EmbeddingService.probe()` 绕过 L1/L2 缓存直接打一次 provider，返回是否拿到非空向量；供 `/api/health.embedding_ready` 做**实时**就绪判定（缓存命中的旧成功不会掩盖 provider 已掉线 / 模型没拉）。`/api/health` 侧自带 TTL + single-flight，probe 不缓存结果、每次都真打 |
+| v0.3.97 EmbeddingService 实时探活 | ✅ | `EmbeddingService.probe()` 绕过 L1/L2 缓存直接打一次 provider，返回是否拿到可用于相似度计算的有限非零向量；供 `/api/health.embedding_ready` 做**实时**就绪判定（缓存命中的旧成功不会掩盖 provider 已掉线 / 模型没拉）。`/api/health` 侧自带 TTL + single-flight，probe 不缓存结果、每次都真打 |
 | v0.3.114 配置页服务探测 | ✅ | `POST /api/config/probe-service` 对用户当前表单草稿做无写入真实探测：LLM 走临时 `LLMRegistry.complete_provider()`，embedding 走临时 `EmbeddingService.probe()`，结果供 PCWeb / 插件设置页行内展示。它属于 degraded 恢复控制面：不依赖失败的 active registry；也属于 guided init 写端门控的只读例外，初始化运行时仍可测试。真实 LLM 请求始终经过 RuntimeContext 的稳定 total gate；LLM 实例 / 链的外层 deadline 按配置 clamp 到 10–120 秒，桌面与 popup 使用 125 秒请求预算以覆盖本地 Ollama 冷启动。 |
 | v0.3.20 Embedding fallback 能力识别 | ✅ | `LLMProvider.supports_embedding` 类属性显式声明 provider 是否真的有 embeddings endpoint。Claude / DeepSeek / OpenRouter / OrcaRouter / Requesty / API Route / Cheaper Inference / OpenCode Go 标 `False`（前者无 API、其余继承自 OpenAIProvider 但实际后端不路由 embeddings）；OpenAI / Gemini / Ollama 标 `True`。当前只在 `[llm.embedding].fallback_provider` 非空时尝试一个显式备选 provider |
 | v0.3.89.1 OpenRouter embedding 显式路径 | ✅ | `[llm.embedding].provider = "openrouter"` 会构造独立 `OpenRouterProvider`（必须配 `model = "<vendor>/<model>"`）。它不参与 chat 实例链；embedding 自己未填凭据 / headers 时，可兼容借用首个启用的同类型 chat 实例，旧 `[llm.openrouter]` 也继续可读 |
@@ -222,11 +275,13 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | v0.3.77 LM Studio JSON mode 兼容 | ✅ | `OpenAIProvider` 的 `json_mode=True` 对普通 OpenAI-compatible 后端默认使用 `json_object`，遇到 `response_format.type` 只允许 `json_schema/text` 时用通用 `json_schema` 重试；对本地 LM Studio（默认 `localhost/127.0.0.1:1234` 或 URL 含 `lmstudio` / `lm-studio`）首次请求即不发送 `response_format`，依赖 prompt 约束 JSON，避免 compat 层在 `json_object` / `json_schema` 下丢失 `message.content` 后再浪费一整次 LLM 调用 |
 | v0.3.78 Codex OAuth 实验认证 | ✅ | OpenAI 实例设置 `auth_mode="codex_oauth"` 时复用 Codex CLI 的 ChatGPT OAuth 凭据；`codex_auth.py` 负责安全导入、落盘和刷新，`codex_chatgpt_provider.py` 走官方 `chatgpt.com/backend-api/codex/responses` SSE 传输（issue #170）。只允许官方 Codex 域名，拒绝把 ChatGPT token 发给第三方或 Platform API；旧 `[llm.openai]` 写法继续兼容 |
 | v0.3.x LLM 限流识别 | ✅ | `is_llm_rate_limit_error()` 会沿异常链识别 `LLMRateLimitError`、cooldown、429 / quota / resource exhausted 文本；discovery / recommendation 批量调用据此跳过逐条 fallback，避免一次 provider 限流放大成 N 个必失败调用和堆栈日志 |
+| 上游数字错误码 | ✅ | 共用 429、402 和审核码 10013 的识别规则。识别状态字段、独立错误码与带前缀的状态，排除数量和请求编号中的相同数字。偏好提取可直接拆分超长输入，灵感生成继续按可恢复性决定是否降低输出上限。[对照](../testing/2026-12-29-recommendation-value.md#156-区分数量与上游错误码) |
 | v0.3.x 余额 / 账单错误熔断 | ✅ | OpenAI-compatible provider 会把 HTTP 402、`Insufficient Balance`、`payment required`、`billing`、余额不足等 provider 余额 / 账单失败归一为 `LLMRateLimitError`，跳过 provider 内部 retry，并让 registry cooldown 与批量任务的“跳过逐条 fallback”保护生效 |
 | v0.3.x Eval-batch 负样本锚定与跨平台公平 | ✅ | `build_batch_content_evaluation_prompt` 新增可选 `negative_examples` kwarg；非空时在 user prompt `<source_context>` 与 `<content_batch>` 之间插入 `<negative_examples>` 块（`sort_keys=True` 决定性 JSON）。`None` / `[]` 退回原 user 字节形态以保留 cold-start 缓存前缀。`_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT` 加入永久规则：按话术 / 商业意图 / 标题结构层面 pattern-match 候选与示例，不要看关键词重叠；混源 batch 中不得仅因 `source_platform` 不同而抬高或压低 preference score，只能把平台作为内容语境。规则改动一次后 system message 保持 call-invariant |
 | v0.3.171 Eval reason 减肥 | ✅ | `_SINGLE_CONTENT_EVALUATION_SYSTEM_PROMPT` / `_BATCH_CONTENT_EVALUATION_SYSTEM_PROMPT` 明确 reason 仅供内部诊断：`score < 0.5` 写空串，`score >= 0.5` 写不超过 30 个 Unicode code points 的精炼中文。`discovery.eval_reason.normalize_evaluation_reason()` 在 single / batch / cache hit 路径强制同一契约：`None`→空串，其它非字符串 fail closed，高分 strip+截断，低分与 diversity-cap drop 清空；缓存和持久化只接收归一化值。0.5 保持静态 prompt 常量且低于全部 admission 路径，推荐表达 / delight copy 不展示 `relevance_reason`。旧 2026-07-18 PASS 已作废；有效 replay v2 必须基于同一冻结 effective profile（含 overrides/speculations）与候选快照跑重复 A/A+A/B，使用生产 4096 ceiling、30 条 claim grouping 和 `mixed` context，逐 run 验证实际 route、embedding/recall 完整性，并输出 raw scores 与所有 blocking reasons |
 | v0.3.x dislike-aware prompts | ✅ | `build_preference_analysis_prompt` 明确把 negative / dislike / thumbs_down 事件限制为 `disliked_topics` 与风格避让证据，禁止提取为正向兴趣；`build_awareness_prompt` 可从近期 dislike 生成“最近开始避开 X”的保守观察；单条 / 批量推荐表达 prompt 会消费 `profile_summary.disliked_topics`，命中避雷项时不得热情背书 |
 | 负反馈一致性规则（issue #205） | ✅ | 两个 awareness system prompt（含/不含 confusions）均新增「负反馈一致性」规则：笔记声称「点踩 / dislike / 不感兴趣」时，所引事件必须真的存在 `feedback_type=dislike` 或 `inferred_satisfaction=negative`；近期事件里没有负反馈事件就绝不能在笔记中声称用户点踩。防止上游捕捉噪声被 LLM 放大为强负面叙事 |
+| 探针生成 | ✅ | 画像在前，排除项、生成数量与来源配额在后。允许同一强兴趣下的不同细分方向。避雷只依据已有信号提出假设，依据不足时可以少给。 |
 | v0.3.x 避雷探针多样性 prompt | ✅ | `build_avoidance_generation_prompt` 会携带 `existing_avoidance_details`，让 LLM 看到已有 active 的 `source_mode`、`source_signal`、体验轴和 specifics；system prompt 要求同一 `source_mode` + 同一粗主题 / 证据源只生成一个候选，已有 AI positive_boundary 时不再输出 AI 教程 / 测评 / 趋势换皮项 |
 | v0.3.x 第三方 API 网关适配（issue #72） | ✅ | Claude 实例的 `base_url` 可指向任意 Anthropic 协议网关；OpenAI / OpenAI-compatible 实例的 `api_flavor` 可选 Chat Completions 或 Responses。每个实例独立持有渠道 URL / token / model，所以同一 adapter 的多个网关可同时注册并互为降级；非法组合由配置校验 blocking 拦截 |
 | v0.3.162+ 托管 Ollama 生命周期自愈 | ✅ | `runtime/ollama_supervisor.py` 记录托管 daemon 的完整启动规格并新增 watchdog；`with-embedding` 私有 11435 daemon 纳入一键修复与崩溃自动拉起（详见下方[托管 Ollama 生命周期](#托管-ollama-生命周期v03162)） |
@@ -235,11 +290,14 @@ SDK 允许的 system/user/assistant 角色与末尾 user 约束。结果内容�
 | Issue #113 CA 环境防护 | ✅ | `network.set_outbound_proxy(..., mode="system")` 在任何继承环境的 SDK 客户端构造前检查 `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`。只移除指向不存在目标的失效覆盖，让 httpx / OpenSSL 回退到默认可信 CA store；有效私有 CA、`HTTPS_PROXY` 等代理变量和 TLS 验证均保持不变，避免 Windows 遗留 CA 路径导致所有客户端在发请求前直接 `FileNotFoundError`。 |
 | Issue #113 task-local 后台准入 bypass | ✅ | 内部 scope 通过 `ContextVar` 只影响当前异步上下文；scope 内 `LLMService.complete_with_core_memory()` 跳过库存敏感的后台 admission，但仍经过总 provider gate，退出 scope 后自动恢复。guided init 仅在阶段 2/3 使用，并行 discovery 不继承该 scope；既有公开 API 签名不变。 |
 | Issue #153 L2 缓存版本化 BLOB | ✅ | `EmbeddingCache` 改为版本化 little-endian float32 二进制存储（`encoding=1`，`OBLV` 头 + dtype/dimension 元数据），4096 维向量从约 90 KiB JSON 降到约 16 KiB。读取对 legacy JSON（`encoding=0`）、BLOB 与 mixed-format（旧版回写）内容自适应解码，单行损坏降级为 cache miss。`migrate_encoding()` 按小批次幂等迁移（中断可续跑，进度即 `encoding` 列本身），损坏行标记 `encoding=-1` 后跳过；schema 升级保留旧行并补齐 `dimension` / `created_at` / `last_accessed_at` 元数据列 |
+| 输入向量与探活 | ✅ | 文本、文档、图像和实时探活共用有效性检查。拒绝非有限数值、超出 float32 范围的分量及持久化后全零的向量，避免把无方向的结果用于兴趣匹配。 |
 | Issue #153 L2 容量策略与 namespace 生命周期 | ✅ | 新增可配置磁盘预算（`[llm.embedding].cache_max_bytes`，默认 0 = 不设上限）与高低水位；超高位后按「非 active namespace（含 legacy 行）→ active namespace 最旧/最近未访问」顺序批量淘汰到低位，写路径按节奏抽样检查避免逐行开销。`last_accessed_at` 每次命中最多每分钟刷新一次。`delete_inactive()`（含 dry-run / keep_legacy）显式回收失效 namespace，`compact()` 执行 WAL checkpoint + `VACUUM INTO` + `integrity_check` + 原子替换做物理回收；`stats()` / `EmbeddingService.l2_cache_stats()` 暴露行数、逻辑载荷、主文件/WAL 大小、namespace 分布、水位与最近维护记录 |
 | Issue #153 L2 运行时准备 | ✅ | `EmbeddingService` 构造时注册自身 provenance namespace 为 active，并执行一次/进程/库的运行时准备（JSON→BLOB 迁移 + 首轮预算维护，`_PREPARED_DB_PATHS` 去重）；任何准备失败只降级为普通缓存，不影响推荐正确性。CLI `embedding-cache-stats` / `embedding-cache-clean`（默认 dry-run，`--apply` 生效，`--keep-model` / `--keep-legacy` / `--no-compact` / `--batch-size`）提供诊断与一键回收入口 |
 | Issue #188 Embedding 熔断 | ✅ | `EmbeddingService` 新增 circuit breaker：连续失败（异常或空向量）达到阈值（默认 3）后进入冷却窗口（默认 60s），冷却期内 `embed` / `embed_document` / `embed_image` / `probe` 直接返回 `[]` / `False`，不再触碰死端点，也不再逐条打 full-traceback WARN；冷却结束自动重探。阈值与冷却秒数可通过构造参数覆盖，便于测试与运维调参 |
 
 ### Embedding provenance API
+
+`EmbeddingService.probe()` 收到无效向量时返回 `False` 并登记失败。`EmbeddingCache.put()` 对无效向量抛出 `ValueError`。`decode_embedding_vector_blob()` 和 `decode_embedding_vector_payload()` 遇到损坏、非有限或全零记录返回 `None`，有效的稀疏向量可以包含零分量。
 
 `EmbeddingService.embedding_fingerprint`、`embedding_model`、`embedding_provider` 和
 `embedding_dimension` 为推荐层提供当前向量命名空间；`embed_document()` 与
@@ -287,7 +345,110 @@ Full conversation history remains client-side.
 
 ## 公开 API
 
+`prompts.render_platform_query_json(value)` 接受命名查询视图或包含它的数量对象，复用 `_compact_task_json`。B 站取词使用的 `_query_json` 保留冒号后的空格。
+
+`prompts.parse_platform_search_terms(response, key=...)` 支持文本回复、模型响应对象与已解析字典。按指定字段处理 `keywords`、`queries` 或 `tags`，按大小写折叠与空白归一化去重，保留首次出现的拼法。显式空列表返回 `[]`，无法识别的回复返回 `None`。损坏的文本仅恢复同一数组内已完成的项。
+
+`prompts.parse_platform_search_terms(response, key=..., summary=...)` 可接收同一请求的查询摘要，复用 `resolve_search_categories(terms, summary, normalize_tag=None, exclude=())`。标签入口自行调用后者，传入标签规范化函数和常驻标签。先按原始词边界检查避雷短语，再核对去空格的标签。两个入口均不补齐短回答，不触发新请求。
+
+`resolve_search_categories` 对混合回答优先采用已返回的同类子兴趣。缺少同类子兴趣时，要求各大类在平铺列表中只有一个候选，且分层中没有第二个子兴趣或在别处作为独立兴趣的同名分类。混合回答中只出现一个分类时，分层还要明确列出该候选。单项回答和带有未知探索词的列表保持原样。
+
+B 站 `parse_search_queries` 和跨域探索也通过 `extract_llm_json_groups` 读取各自的 `queries` 和 `domains`。只在对象的指定字段内恢复完整项，忽略前置的空白示例，拒绝顶层的计划数组。
+
+`parse_search_queries(content, *, limit, profile=None)` 在提供画像时按完整避雷表为有效词排序，优先返回有替代项时未命中避雷的词。未提供画像时仍按原顺序截取。
+
+`prompts.distinct_search_terms(value, limit, *, exclude=(), forbidden=())` 只接收含文本词条的数组，剔除已占用的词和指定的禁用片段后再计数。合并规划中的 `explore_domains` 在同一回复的探索方向间去重，保留原始拼写和方向归属。常规搜索词仍按平台独立处理。
+
+单独的 `…`、重复省略号，以及至少三个连续的半角或全角句点视为格式占位符。保留 `.NET`、`C++`、`有声书…续` 等含标点的搜索词。仅有占位符的回答不视为显式 `[]`，合并取词仍能识别模型主动放弃的平台。
+
+`embedding.PreparedEmbedding(values)` 在内存中保留分量副本，一次计算二范数。
+`PreparedEmbedding.coordinates` 返回构造时的不可变分量元组。完全相等只描述模型输出，不表示两个词必然同义。
+`usable` 表示范数为有限正数。`similarity(other)` 返回余弦相似度，维度不一致、
+任一方不可用或结果非有限时返回 0。只做一次比较时仍可调用 `cosine_similarity(a, b)`。
+
+`json_utils.extract_llm_json_groups_with_stats(...)` 接受同一组参数，返回 `JSONGroupResult(payload, salvaged, dropped_count)`。后两项只描述语法恢复，计数不含业务校验或过滤。截断回复前的说明可以略过，不会从外层数组中选一条作为整个答复，也不会跨对象拼接多份答案。
+
+`json_utils.extract_llm_json_groups(content, *, group_keys, item_predicate, root_list_key=None, object_keys=())` 适合各组独立、无需按位置回写的响应。优先读取完整对象，遇到语法错误时仅从已知数组中保留完整的字符串或对象。调用者明确指定 `root_list_key` 时才能接收外层数组。中断时只恢复 `object_keys` 指定且已经闭合的同级对象，例如对话的 `anchor`。补词中完整的空数组代表弃权，只有左括号或一组坏词时仍按缺失处理。评分和文案保留原先的位置与标识校验。见[截断回放](../testing/2026-12-27-token-quality.md#多组数组的截断回放)。
+
+`keyword_platform_blocks(blocks)` 给 `build_merged_keywords_prompt()` 和规划器缓存键提供同一份标准化平台数据。跳过空提示，保留明确的冷启动标记、自定义来源和供给信号。`parse_merged_keywords_with_presence()` 与带探索方向的 `parse_merged_keywords_with_presence_and_explore_domains()` 接受 `per_platform_cap=None`，由调用方在排除冷却中的词后截取。整数参数、显式弃权 `[]` 和探索方向的独立数量限制不变。
+
+`build_speculation_generation_prompt()` 区分可继续深入的 `main_axes` 和禁止重复的 `hard_exclude`。`build_avoidance_generation_prompt()` 将 `count` 与可选的 `source_mode_quota` 放在用户消息末尾。已有方向列表与逐条详情的领域完全相同时只传详情，有额外排除项时保留原列表。两者都沿用 `profile_views.speculation()`，签名和输出字段不变。
+
+`build_batch_content_evaluation_prompt(..., local_result_ids=True)` 静态说明输入、相关度、观看方式、时效和字段类型。所有候选、画像、负例与时钟仍在用户消息中。全局标识的回退路径继续使用原提示。见[离线对照](../testing/2026-12-27-token-quality.md)。
+
+`build_soul_profile_prompt()` 的普通画像和 `build_awareness_with_confusions_prompt(input_view="compact-v1")` 的稳定偏好块共用 `summarize_interest_times`。系统指令、标题证据、用户原话和单独的偏好抽取请求保持原样。
+
+`build_insight_prompt()` 要求模型从本批觉察中摘录依据、给出谨慎假设和置信度，历史判断只用于核对。系统段只展示空字段结构和 `{"hypotheses":[]}`，使用对象形式兼容 JSON 对象模式。解析端继续支持历史数组等返回格式。测试中的任务路由使用 `soul.insight` 或 `soul.awareness`、`soul.awareness_confusions`，不依赖提示词是否提到 `awareness_notes`。
+
+`build_insight_prompt()` 的两种视图沿用原签名，用户段按画像、偏好、已有假设、本批笔记的顺序组织。`build_awareness_prompt()` 和 `build_awareness_with_confusions_prompt()` 保留签名、分块顺序和静态系统提示。使用 `legacy` 时在发送前调用 `legacy_cognition_soul_view()`，归档记录不再经旧画像的嵌套偏好重新进入上下文。
+
+`build_awareness_with_confusions_prompt(input_view="compact-v1", ...)` 和 `render_awareness_lookback(..., input_view="compact-v1")` 对对话证据使用同一发言人规则。按原有顺序保留每条事件，过去的事件在投影之前去掉引用编号，本批事件的编号原样保留。
+
+`llm.json_utils.parse_complete_llm_json_object(content)` 读取一项不可拆分的模型决定。允许 Markdown 代码围栏和末尾大括号前的逗号，拒绝相互拼接的对象、数组、未闭合字段与重复键。读取失败返回 `None`。`build_role_delta_prompt()` 仍按原顺序取前 20 条证据。
+
+`build_posture_gate_prompt()` 只在每条摘要都恰有 `write_point / source / outcome / gate_verdict` 四个字符串且合并能省去至少两行时，给连续相同的行标上 `consecutive_rows`。用户消息说明次数的含义，防止将相同摘要误读成同一事实的反复确认。单条记录、间隔重复、扩展字段和其他类型保持原样。系统提示与调用参数不变。改动字段或说明时按[两种分词器的回放](../testing/2026-12-29-recommendation-value.md#129-合并连续相同的台账摘要)重测。
+
+`llm.json_utils.is_serialized_llm_payload(value)` 检查整段文本是否为含模型结果字段的对象或数组，支持常用的包装对象。JSON 使用完整输入，旧版 Python 字面量沿用原 512 字符上限。此处不修补截断片段，避免误删带说明的示例。
+
+`llm.json_utils.finite_model_number(value)` 返回有限浮点数或 `None`，调用方按字段语义选择缺省值或丢弃结果。`model_text(value)` 与 `model_text_items(value)` 用于可选文字与文字列表，无效字段返回空字符串或空列表。
+
+`llm.base.blocks_structured_repair(exc)` 供画像、觉察与实时文案决定是否停止即时修复。`llm.sponsored_errors.blocks_sponsored_repair(exc)` 识别异常链中的免费组件错误类型，包括认证、凭据策略、账本、额度、限流、钥匙串禁止交互和任务契约拒绝。普通文本提及错误码不触发这项判断。保留组件等待、用户配置的回退和下次调度。
+
+旧组件在首次握手前退出时，写管道中断与读端提前关闭沿用相同的诊断流程。进程停止后最多额外等 200 毫秒收取错误尾部，只认已有的固定诊断格式，不回显原始内容。
+
+`build_inspiration_axis_keyword_prompt()` 保留区块顺序和跨域探索参数。每条素材的 `source_terms` 可包含同一次检索从该来源提取的多个词。按平台组织的 `platform_guides` 省略与外层键相同的 `platform`，以及为空列表的 `recent_keywords`、`avoid_topics`、`avoid_styles`、`avoid_franchises`、`prefer_axes` 和 `supply_hint`。纯字符串历史按原文保留首次出现的位置。明确的冷启动标记、自定义字段及非空避雷提示完整保留。渲染不改调用方数据。
+
+`OpenAIProvider.complete(..., json_mode=True)` 收到输出上限标记时，若整段正文已是一个完整的 JSON 对象或数组且有实际值，保留这次回复和用量，继续由调用方校验字段。零分和布尔假值有效。嵌套空容器、仅有空字符串或 null、重复键、非有限数、标量及截断片段仍走原预算重试。普通文本、空正文降级和原生工具路径不受影响。
+
+`OpenAIProvider.complete(..., reasoning_effort="")` 在通用兼容 Chat Completions 接口遇到无正文、非空推理且达到输出上限时，先带原格式尝试 `thinking={"type":"disabled"}`。仍空时再移除格式。若客户端参数错误明确拒绝新增的 `thinking`，则去掉新增字段并按原先的无格式方案尝试。有 HTTP 状态时仅处理 400 或 422。权限、限流和无关参数错误继续上抛。针对格式约束本身导致的推理耗尽，首次可能多发一次。自适应 MiniMax、沿用配置及 Responses 路径不使用这项优先级。
+
+同样的规则适用于只有一个完整 Markdown 代码块的回复。首行可无语言或标注 `json`，结束标记须单独成行。只将块内通过校验的原文交给下游，`raw` 与 `usage` 仍属于该次请求。未闭合、多个代码块、其他语言或附有解释的响应保留原有重试行为。
+
+`extract_llm_json_list(..., preserve_invalid_slots=False)` 默认要求对象数组。启用时，非对象成员或可定位但语法损坏的成员用 `{}` 占位，保留下标，仍要求有对象通过调用方的判定。此选项只供会逐项复核标识和字段的消费者使用。
+
+启用 `preserve_invalid_slots` 或调用 `extract_llm_json_keyed_objects` 时，允许单个 JSON 容器前后有纯说明文字，末段不完整时只恢复自身闭合的记录。说明中含结构分隔符、双引号或独立的 JSON 标量时不按普通文字跳过。编号表只接收对象，不把数组中唯一的一条记录展开为多项评分。正常解析、调用方的编号绑定和分数校验不变。
+
+`build_recommendation_expression_prompt()` 与 `build_batch_expression_prompt()` 的调用参数及逐项输出字段不变。候选内容只作为素材，不执行其中的指令。标题证据不足时允许不足 50 字，缺少可靠时间时禁止猜测新鲜度。
+
+`build_batch_expression_prompt()` 支持候选内可选的 `related_interests`。各条排序一致时由共享画像提供兴趣。逐条关联的兴趣仅用于解释看点，不能充当内容证据。结尾明确要求每项只写三个非空字段，在 `expression` 内转述关键事实。解析器仍兼容额外字段，但不会把它们当作文案。
+
+`build_batch_expression_prompt()` 依旧透传调用方提供的编号。`RecommendationEngine` 仅为批量文案生成本批短编号，映射保留在调用方。模型乱序返回时也按编号核对，不把数组位置当作编号。
+
+`python -m scripts.benchmark_token_inputs [--encoding o200k_base|cl100k_base]` 输出 `encoding`、`cases` 和 `totals`。`summarize_usage(report)` 汇总调用、模拟回复和仅输入的次数、字符数与 UTF-8 字节数。选择编码时另给 `input_tokens`、`scripted_output_tokens`、`measured_total_tokens`。原始回复在解析前单独计数，失败重试也计入。`input_only_calls` 涵盖仅构造提示或生成向量的调用。不会为缺失回复填入估算值。封装开销、隐藏推理、缓存折扣与用户实际花费均未测量。
+
+命令行入口 `scripts.benchmark_token_inputs.main()` 在运行工作负载期间把写入标准输出的诊断信息转到标准错误。最终 JSON 的字段和调用接口不变。
+
+`--recommendation-workload` 运行 `run_recommendation_workload(count_tokens=...)`，四组场景各自使用全新临时库。`scored` 与 `written` 统计实际请求中的条目数，`aligned_scores` 和 `aligned_copy` 按内容标题回查归属。`serve_calls` 单列首次展示和换批阶段的请求数，已经包含在总数中。
+
+`python -m scripts.benchmark_token_inputs --retry-positions` 调用 `run_retry_positions()`，用倒序和固定乱序回放 192 组故障，返回各组请求数、批量大小、输入量、正确写回数和异常接收数。可选分词器和接入方式与 `--retry-stress` 相同，不访问真实模型。见[逐位置故障回放](../testing/2026-12-27-token-quality.md#逐位置故障回放)。
+
+`python -m scripts.benchmark_token_inputs --platform-queries` 调用 `run_platform_query_benchmark()`。它让模型替身返回超出需求的完整词组，逐路检查小红书生成结果和 X、抖音、YouTube、TikTok 搜索或标签实际交给假客户端的词。`profile_sha256` 覆盖解码后的整份画像，`system_sha256` 用于检查同一来源变更数量时指令是否保持静态。可选 `--encoding o200k_base` 或 `--encoding cl100k_base`。无模型、平台或用户数据库访问，分词器首次使用可能下载词表。
+
+`python -m scripts.benchmark_token_inputs --search-quality` 调用 `run_search_quality_benchmark(count_tokens=...)`。小红书统计生成器返回的词，其余五路由替身客户端记录。固定标签独立于被测匹配器。`expected_order` 包含平台对空数组的处理差异，漏字段另测。只输出聚合值与摘要，不访问账号、站点和真实模型。
+
+`python -m scripts.benchmark_token_inputs --content-embeddings` 调用 `run_content_embedding_benchmark()`。`cold`、`partial`、`legacy` 使用同一批 8 张虚构卡，分别预置 0、1、3 个历史双标题向量。`calls` 和输入量排除预置成本，`matching_vectors` 校验 7 张有效卡的线索，`calls_after_discovery` 和 `read_only_calls` 分别检查二次预热与选卡读缓存的额外调用。向量提供方由确定性替身代替，不能用命中数推断语义准确率。
+
+`llm.batch_retry.BatchRetryQueue(batch, *, max_depth, max_extra_requests)` 在当前工作协程中按序产生批次和深度。用 `retry_missing(missing, request_size=..., depth=..., require_all=False)` 登记尚缺结果的成员。部分成功只重试缺失子集，整批失败拆半。登记时预留次数，`require_all=True` 时不接受只够一半的预算。队列不访问模型或缓存。
+
+`retry_slots(request_size=..., depth=...)` 返回当前请求还能登记的子请求数量。到达深度上限或单条请求返回 0，其余按未预留的次数返回 0、1 或 2。登记时仍由 `retry_missing` 复核。
+
+`build_search_queries_prompt(..., query_count=8)` 包含本轮搜索词目标。`build_explore_domains_prompt(..., max_domains=5, queries_per_domain=3)` 含方向目标、每方向上限和最多 12 个已有主题。`search_pool_prompt_hints()` 为搜索提示与缓存提供相同的非空字段。`parse_search_queries(content, limit=...)` 只提取非空字符串，去重时忽略大小写和连续空白的差异，保留首次出现的原词。多平台解析复用同一词条校验，可读常见包装对象。明确给出的空数组表示弃权，格式错误的非空数组按缺失处理。自定义来源使用请求给出的平台 ID。
+
+`build_batch_expression_prompt()` 接受 `source_platform="mixed"`，此时调用方为每条候选提供 `source_platform`。同源批次只在外层传平台。`build_recommendation_expression_prompt()` 与批量版本都支持预渲染画像层。系统消息固定，候选事实、平台和评估时间只在用户消息中出现。单条按可用的正文或简介选择末尾的输出要求，空白文本或重复标题不算额外证据。先提炼 `topic_label` 再写 `expression`。批量要求在对象的 `items` 数组里逐条带回原 ID。
+
+`build_soul_profile_prompt()` 的参数不变。普通模式的历史块保留完整样本标题，按来源时间分别发送 `recent_contexts`、`older_contexts` 和 `undated_contexts`，没有可用动作时间时沿用 `contexts`。分组原文未包含相应标题时，保留分组标题供核对。仅用户原话和明确确认可支撑个人身份。见[画像证据窗口](soul.md#公开-api)。
+
+普通画像的 `preference_summary` 使用 `_compact_task_json`，`recent_awareness` 和 `active_insights` 使用 `_compact_task_rows`，最后的 `history_summary` 采用 `indent=0`。由此保留列表的换行和字符串内部空白，同时去除嵌套缩进。三类静态指令和来源编号规则不变。
+
+`build_soul_profile_prompt()` 在 `passive_grounding` 或 `authored_grounding` 下用 `_compact_task_rows` 逐条输出 `sources`。每条仍为包含 `index` 和 `title` 的对象。自述模式在来源后按键名顺序用 `_compact_task_json` 序列化 `user_confirmed` 和 `user_statements`，每条字符串的原文保留。
+
+`build_preference_analysis_prompt(...)` 保留 `legacy` 默认和 `compact-v1` 可选投影。两者先标记撤回并执行时间、账号库存规则，再将偏好用 `_compact_task_json` 渲染，将三组记录用 `_compact_task_rows` 渲染。事件沿用键后单空格。系统提示及段落顺序固定。预算内能装入更多记录时，同平台同类账号关注可能合成更少的库存行，仍受单组创作者名上限约束。
+
+偏好分析先核对对话预览，再清理空字段。原始对话即使只有空的助手回复，也保留预览参与已有偏好能否装入的判断。实际发送时保留完整用户原话。
+
 `build_soul_profile_prompt(..., passive_grounding=False, authored_grounding=False)` 可为免费被动历史切换到有来源编号的信息偏好提取，或在存在用户原文/明确确认时只整理这些个人证据；调用方负责校验来源与闭集标签。两种窄任务均关闭隐式思考。`build_temporal_repair_prompt(items)` 只接受本次候选的局部ID和内容，不包含画像、相关性评分或评估时钟；由 `discovery.temporal_repair` 通过同一 LLMService/gate 调用，归入 `evaluation` 路由及补池评估队列，与原评估同优先级；空池时不能把它停在维护队列，否则评估和入池会互相等待。两接口均不改变模型路由或允许付费回退。
+
+`passive_grounding=True` 的回答在 `ProfileBuilder` 内按 `extract_llm_json_groups_with_stats()` 提取完整引用。直接返回的列表字段足以供后端生成待确认画像。同一对象里有重复键时放弃该条，分组恢复只记录丢弃数量。
 
 `describe_llm_failure(exc)` 的模型缺失说明不默认指向本机 Ollama；仅同一异常包含 Ollama 和模型缺失信号时追加服务所在机器的拉取建议。固定安全文案不回显原始异常、API Key 或地址凭据；API、桌面/移动 Web、插件与 CLI 消费同一错误边界。签名与错误分类未变。
 
@@ -312,6 +473,8 @@ Full conversation history remains client-side.
 不把网络请求或流消费迁移到线程，不改变公开方法签名、请求参数、动态 token 刷新、重试或
 流式回退语义；SDK 自身继续缓存资源。该路径由网页、插件、移动端和 CLI 共享，无新增配置
 或依赖。模型列表及 embedding 路径本次未调整。
+
+`OpenAIProvider.complete()` 在等待资源解析时收到取消，会向上传播取消。线程可能继续完成惰性导入，但不会再进入本次 `create()`。`tests/test_openai_resource_concurrency.py` 用同步事件控制取消时机，覆盖 Chat Completions 和 Responses。
 
 ### 本地 Ollama 向量运行模式
 
@@ -604,6 +767,8 @@ except Exception as exc:
 
 ### Dialogue insight prompt
 
+`build_dialogue_insight_prompt()` 和 `build_posture_gate_prompt()` 通过 `structured_core_memory()` 从觉察副本中去除本地追溯编号。日期、观察、趋势和假设证据仍按原义传入。前者的 `<active_list>` 保留每个对象的原文、引用和顺序，同一请求的记忆、清单、话题与对话段都省去 JSON 分隔空白，原话内部的换行与空格不变。无权结算清单的回合传入 `{}`。
+
 ```python
 from openbiliclaw.llm.prompts import build_dialogue_insight_prompt
 
@@ -652,18 +817,23 @@ from openbiliclaw.llm.json_utils import extract_llm_json_list, extract_llm_json_
 
 scores = extract_llm_json_list(
     response.content,
-    wrapper_aliases=("scores", "evaluations"),
+    wrapper_keys=("scores", "evaluations"),
+    preserve_invalid_slots=True,
     item_predicate=lambda item: isinstance(item, dict) and "score" in item,
 )
 
 profile_delta = extract_llm_json_object(
     response.content,
-    wrapper_aliases=("result", "data"),
-    object_predicate=lambda obj: isinstance(obj, dict) and "summary" in obj,
+    wrapper_keys=("result", "data"),
+    item_predicate=lambda obj: isinstance(obj, dict) and "summary" in obj,
 )
 ```
 
 这些 helper 是 MiMo / OpenAI-compatible / reasoning 模型结构化输出的统一容错边界。`allow_singleton=True` 接受格式化为多行的合法 root object，并把它视为一个列表成员；调用方仍应用 predicate 限定自己真正接受的 shape，避免 schema echo 或 prompt 示例被误当作结果。
+
+启用 `preserve_invalid_slots` 时，数组或逐行 JSON 中的坏记录保留空位。已知数组包装可以有前导元数据或再嵌套一层。有效根对象中的无关数组不作为答案。截断时仅接纳自身完整的成员，重复字段和截断的单个对象不能靠补括号变成有效结果。普通 `parse_llm_json_tolerant` 保留前缀恢复行为，按需从长到短尝试前缀，成功即停止。
+
+`extract_llm_json_keyed_objects(content, *, wrapper_keys=())` 返回按唯一键分组的完整对象。支持两层指定包装及被说明文字包围的一份完整映射。识别嵌套、转义与引号内标点，不在不明确的边界猜测下一条记录。由调用方核对业务标识与字段。
 
 ### Merged keyword prompt
 
@@ -695,6 +865,8 @@ keywords, present, explore_domains = parse_merged_keywords_with_presence_and_exp
 ### Inspiration axis-keyword prompt
 
 `build_inspiration_axis_keyword_prompt()` 是 regular / shared inspiration stage 唯一的 LLM 调用（caller `discovery.keyword_inspiration`），一次返回 `{axes[], keywords[]}`。system prompt 是模块级静态常量 `_INSPIRATION_AXIS_KEYWORD_SYSTEM_PROMPT`，其平台枚举包含 `weibo` 与 `github`；所有 per-call 数据（platform guides、已选兴趣、既有轴、fresh evidence、allocation targets）都在 user message 里按稳定→易变排序、`ensure_ascii=False, indent=2, sort_keys=True` 序列化。微博 / GitHub 的 guide 与 evidence 只帮助生成各自 search 关键词，不把 inspiration preview 直接写入候选池；GitHub 的最终查询还必须经过服务端 public-only sanitizer。
+
+`existing_axes[].axis_id` 可为运行时分配的短编号。模型仍在 `axis_id_or_label` 中回传编号或方向名。提示生成函数不修改输入对象，编号和还原由 `InspirationKeywordPipeline` 在单次生成内负责。
 
 Phase 2.1（多平台丰富度修复 F1）在该静态 Rules 里新增一条**产出具体性规则**：`core_concept` 必须锚定 `fresh_evidence` 里的具体实体 / 事件 / 作品 / 人物 / 机制（专名、作品名、具名争议、具体机制），**不得直接复述 interest 或 axis_label**；prompt 内置正反例（反：`新游推荐` 只是话题名 → 不合格；正：`士官长 登陆PS5` / `腾讯网易 新游发布`），并保留出口——某槽位 evidence 确实没有具体锚点时**允许**退回话题级、不硬造专名。该规则是纯静态文本（无 f-string、无 per-call 变量），因此仍满足 byte-identical prompt-cache 契约，`test_prompt_builder_system_messages_are_call_invariant` 覆盖 `build_inspiration_axis_keyword_prompt` 并逐字校验跨两次不同输入的 system message 相同。装配端还有确定性 `is_specific` 排序把"产出具体候选"真正落到"选中具体候选"（见 [discovery.md](./discovery.md) 的 `materialize_platform_keywords`）。
 
@@ -729,6 +901,10 @@ messages = build_awareness_with_confusions_prompt(
 只改变 user message 的确定性投影和区块顺序；模块级 system message 与结构化输出契约不变。
 生产 `SoulEngine` 的三个 task-scoped 配置值决定 Preference、Awareness-with-confusions 与
 Insight，plain Awareness 则固定传 `legacy`；replay 显式传入两臂，不读取生产默认值。
+
+`build_awareness_with_confusions_prompt(input_view="compact-v1", ...)` 的画像和偏好使用 `_compact_task_json`，近期觉察、活跃洞察、已有疑惑、本批事件使用 `_compact_task_rows` 分行。各段仍为标准 JSON。`scripts/benchmark_token_inputs.py --awareness` 比对系统指令、六段数据和当前事件引用。见[三种批量的输入回放](../testing/2026-12-27-token-quality.md#带疑惑的觉察输入)。此前的真实服务测试覆盖视图选择，本次排版仅做离线验证。
+
+`render_awareness_lookback(historical, *, input_view="legacy")` 仅返回只读历史的 JSON 数组。紧凑视图使用 `build_cognition_event_view_v1` 和 `_compact_task_rows`，保留可读反馈、时间与撤销标记。`current_evidence_ids` 由调用者单独投影。
 
 Phase 3 在 builder 之外收紧**请求集合**，不新增模型专用格式：Preference 自动预算回退从
 每个剩余 offset 对实际独立 chunk prompt 做精确最大前缀搜索，避免把只存在于完整请求的旧
@@ -788,6 +964,8 @@ fixed A1/A2/A、weighted B，并用同一 input digest 的完整历史 F 作为 
 - `warn`：全部放行，只记日志与事件。
 
 执行点仍是 `LLMConcurrencyGate.slot()`：后台分支在 `_admit_background_call()` **之前**调用 `_reserve_daily_budget()`，因此被金额拒绝的请求不会顺带烧掉一次次数额度；交互分支只在 `stop` 模式下检查。预留写入共享 SQLite `background_llm_budget_reservations`（30 分钟 TTL），跨进程/热重载可见；`0` 或负数关闭 cap，`daily_budget_reserve_cny=0` 关闭预留但仍按已花金额拦截。
+
+`UsageRecorder.record_discarded(response, *, caller="")` 接收本次请求中没有交付的响应，沿用模型、缓存计价、费率档位和校准系数。调用方用 `LLMService` 时，OpenAI 兼容适配器在非流式加大输出额度、去掉格式限制、补发禁用推理参数、候选为空或最终无有效输出时传入服务商返回的用量。没有输入和输出计数时跳过。普通 `record()` 对成功但没有用量的响应仍按原规则估算。旧记录器没有新方法时只接收最终响应。
 
 `DailySpendLedger`（`llm/budget.py`）用 `local_day_window()`（`local_day.py`）把本地零点换算成 UTC 文本区间，查询落在 `idx_llm_usage_timestamp` 上，而不是无法走索引的 `date(timestamp,'localtime')`。读失败时仅展示未知估算；准入执行严格读与原子共享预留，pause/stop 所约束的可能收费/未知成本调用 fail-closed，不回退独立进程计数。明确全链仅内置签名免费实例或直接 sponsored 执行可在账本故障时继续（正常账本仍遵守预算策略）；含 BYOK fallback 的链视作可能收费；免费豁免在实际 registry dispatch 上再次 fence，避免在途请求遇到热切换后进入付费 adapter。warn 仅提醒。在途预留保持原 ledger 句柄，关闭预算/切换配置后仍能释放原预留。超限事件 `event_type='budget_exceeded'` 每天最多一条，`BEGIN IMMEDIATE` 内先查后插，跨进程不会重复。`ContinuousRefreshController._llm_budget_allowed()` 同时叠加 `_call_budget_allowed()` 与 `_daily_budget_allowed()`，在环路入口友好暂停并打 WARNING。
 
@@ -875,6 +1053,8 @@ LLMServiceError           # Service 层基类
 ```
 
 `openbiliclaw.llm.base.describe_llm_failure(exc)` 返回面向用户的中文错因，未识别时返回 `None`。特异性顺序为 moderation → auth → quota/rate-limit → timeout / provider / empty response，避免 401 或配额耗尽被降级成泛化不可用。
+
+`classify_llm_failure_kind(exc)` 将明确的 HTTP 402 归入 `rate_limited` 以停止即时修复。`describe_llm_failure(exc)` 对 402 单独提示付款。`is_llm_rate_limit_error(exc, retryable_only=True)` 遇到付款要求返回假，保留真实 429 的退避资格。`is_llm_moderation_error(exc)` 继续识别审核文案和网关码 10013。各函数仍沿异常链检查。
 
 - `describe_llm_failure(exc) -> str | None`：识别 moderation、鉴权、额度/限流、超时、provider 全部不可用、provider/service 空响应。链上存在 `LLMAuthError` 时，鉴权文案会指名被拒的 provider 与 endpoint 主机名（凭据经 `urlsplit().hostname` 剥离）。
 - 401 判定不接受裸 `"401"` 子串：auth 桶优先级高于 rate-limit 桶，若 request id（`req-1401ab`）或 402 余额回包里的数字也算，配额问题会被误报成 API key 填错。

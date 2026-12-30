@@ -15,8 +15,8 @@ from openbiliclaw.storage.content_research import find_content
 
 from ..research_channels import issue_label
 from ..research_screening import ResearchScreening
-from .common import clamp_int, require_component, short
-from .registry import Tool, archived_platforms, tool_user_message
+from .common import clamp_int, fit_text_payload, require_component, short
+from .registry import Tool, archived_platforms, tool_result_limit, tool_user_message
 from .research_readers import read_work
 from .web_reading import MAX_CONTENT_CHARS, fetch_public_webpage, fetch_subtitle_track
 
@@ -36,8 +36,10 @@ def _json(value: Any) -> str:
 
 
 def _budget(ctx: AgentToolContext) -> int:
-    value = getattr(getattr(ctx.config, "agent", None), "tool_result_max_chars", 4000)
-    return min(_DEFAULT_BUDGET, max(200, int(value)))
+    value = tool_result_limit.get()
+    if value is None:
+        value = int(getattr(getattr(ctx.config, "agent", None), "tool_result_max_chars", 4000))
+    return min(_DEFAULT_BUDGET, max(200, value))
 
 
 def _ref(row: dict[str, Any]) -> dict[str, Any]:
@@ -307,17 +309,22 @@ def _passage(result: dict[str, Any], text: str, offset: int, more: bool, budget:
     result["material_label"] = labels.get(result.get("material", ""), "")
     if offset:
         result["offset"] = offset
-    while True:
-        result.update(
-            content=text, next_offset=offset + len(text) if more else None, truncated=more
+
+    def render(prefix: str) -> str:
+        truncated = more or len(prefix) < len(text)
+        return _json(
+            {
+                **result,
+                "content": prefix,
+                "next_offset": offset + len(prefix) if truncated else None,
+                "truncated": truncated,
+            }
         )
-        encoded = _json(result)
-        if len(encoded) <= budget:
-            return encoded
-        if len(text) <= 1:
-            raise ValueError("内容引用超过工具结果上限")
-        text = text[: max(1, len(text) - max(1, (len(encoded) - budget + 1) // 2))]
-        more = True
+
+    encoded = fit_text_payload(text, budget, render)
+    if encoded is None:
+        raise ValueError("内容引用超过工具结果上限")
+    return encoded
 
 
 async def read_content(ctx: AgentToolContext, args: dict[str, Any]) -> str:

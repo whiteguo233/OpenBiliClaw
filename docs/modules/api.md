@@ -69,7 +69,8 @@
 | --- | --- |
 | `GET /api/delight/pending-batch` | 直接取共享存储的精确相对精选集合，先过滤再取名额；`limit` 只是展示上限，返回 `{items}` 结构不变 |
 | `POST /api/delight/trigger` | 复用同一精选集合，手动触发也不能绕过当前避雷、已读和准入 |
-| `POST /api/delight/respond` | 成功 `view/dismiss/dislike` 后发布 `delight.refreshed`、唤醒已有评估协调器，并走既有有界去抖补货；已提交反馈不因补货失败回滚。view 持久化失败返回 500，不假报成功 |
+| `POST /api/delight/respond` | 首次完成或补齐 `view/dismiss/dislike` 后发布 `delight.refreshed`，唤醒评估协调器并检查是否需要补货。已完成的浏览和移除或目标已不存在时只返回响应。浏览写入失败返回 500。 |
+| 惊喜点赞与点踩重试 | 已保存的事件在库存写入中断后可按原时间补写。普通卡与惊喜卡使用同一内容的最新操作，已完成的点赞或点踩重试返回原回执，不重复唤醒补货。 |
 | 三端补位 | 桌面与扩展已有队列刷新监听；移动端补上同一事件与重连恢复，输入期间等 blur 再更新卡片 |
 
 完整边界见 [推荐模块](recommendation.md#相对精选与边界2026-11-11待发布)。
@@ -128,6 +129,7 @@
 | `api.jev_probe.probe_jev_config(config, update)` | ✅ | 固定合成画像与内容，不读取真实画像、不落候选、不写配置、不热重载；有效完整结果才返回 `ok=true` |
 | 三端草稿状态 | ✅ | 复用配置写鉴权；请求中禁止重复点击，编辑后旧成功状态失效；错误只返回安全原因码，不返回 Token 或远端正文 |
 | `GET /api/runtime-status` → `candidate_eval_invalid_evidence_blocked` | ✅ | 默认 0；统计时效矛盾及 native INVALID 的停放候选，不混入输入超限数；同上下文不重复付费，修正端点或有效上下文后有界恢复 |
+| 后台评估调度快照 | ✅ | `RuntimeContext` 以日期范围内的评分数触发时效复审。接口仍可显示物理库存，不新增响应字段。 |
 
 本地装不下返回 `input_budget_exhausted` 且不发送请求。测试使用固定模型及双预算，
 不会切换到 LLM；按钮提示可能计费。合成测试成功不代表真实大画像或模型质量均通过。
@@ -260,7 +262,7 @@ TOML 持久化，POSIX 权限 0600，非加密密钥库。后台按既有 apply 
 
 | 接口 | 状态 | 契约 |
 |---|---|---|
-| `GET /api/health` | ✅ | 本地 Ollama 已因 runner 错误切到 CPU 时，probe 超时返回 `embedding_ready=false`；有效向量成功后恢复为 true。普通未回退冷加载仍沿用原兼容策略。 |
+| `GET /api/health` | ✅ | 本地 Ollama 已因 runner 错误切到 CPU 时，probe 超时返回 `embedding_ready=false`；provider 返回全零、非有限或超出 float32 数值范围的向量也视为探活失败。探活取得有效向量后恢复为 true。普通未回退冷加载仍沿用原兼容策略。 |
 | 初始化 / embedding 诊断 | ✅ | 正式请求与诊断共享 CPU 选择，CPU 也失败时保留具体故障；不把 `/api/version` 成功当作模型可用。 |
 
 ## 推荐通知测试生命周期
@@ -614,6 +616,7 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
 | `POST /api/delight/respond` | ✅ | `response="dismiss"` 是三端“× / 看过了，不再推荐”的永久消费动作：服务端按 `bvid` 解析 `content_cache` 中的 canonical `source_platform/content_id`，先写 `seen_items`，再置 `delight_seen=1`；后续普通推荐与惊喜推荐均硬排除。`view` 只置用户已看（`delight_seen=1`），`dislike` 另记录负偏好，`like/chat` 继续保留当前候选。 |
+| 惊喜卡已读与永久移除重试 | ✅ | 先浏览仍可永久移除。只写入已看账本时重试会补齐已读标记，已完成则不重置冷却、不重复检查补货。 |
 | `GET /api/delight/pending-batch` | ✅ | 动态阈值、候选查询与不喜欢主题过滤在线程池完整执行；返回 liked/delivered 队列成员，避免读取阻塞主 API 的推荐转发。参数与响应不变。 |
 | `POST /api/delight/sent` | ✅ | 仅确认主动通知已送达并维护推送冷却，不代表用户已看，不写 `seen_items`，也不置 `delight_seen`；该候选仍会被 `GET /api/delight/pending-batch` 返回用于 popup 重灌。UI 叉号不得把它作为消费路径。 |
 
@@ -621,12 +624,34 @@ legacy `state="no_auth"` / `logged_in=true` 只表示无需凭据；取数是否
 
 ### 推荐输出与 dislike 的即时一致性
 
+经典首页和只读预览读取前后同时比对避雷摘要和严格日期范围。日期偏好改变或跨本地午夜使滚动范围移动时，立即按新范围取待展示卡。软偏好不改变可见性。接口参数与响应字段不变。
+
+经典首页和预览按最新配置复核分数。存储层提供的 `source_strategy` 只有规范化后恰为 `explore` 才使用探索门槛，缺失或近似名称使用普通门槛。接口不返回该内部字段。见[边界验证](../testing/2026-12-28-recommendation-quality.md#探索准入)。
+
+`GET /api/recommendations` 和预览通过同一查询，每次读 40 条待展示记录。按分数、最新避雷、时效和同系列最多两条的上限，取前 20 张合适的卡片。读够即停，内置 SQLite 全部遍历在同一工作线程完成。找不到合适内容时，沿用首段的短语兜底。旧适配器保留单次读取。首页可见卡不足 10 张、有库存且未在初始化时，沿用预生成文案尝试补充一批，最多 10 张。仅原始待展示窗口为空时可跳过 30 秒间隔。预览只读，不占用补位机会。见[首页补位回放](../testing/2026-12-28-recommendation-quality.md)和[分段回放](../testing/2026-12-29-recommendation-value.md)。
+
+经典首页在确定可见卡片后调用 `get_batch_dislike_signals` 和 `prioritize_batch_alternatives`。只在同批内调整顺序，不增加模型调用或写推荐历史。调整在下一次读取时可见，已经显示的列表仍由客户端控制。导演模式继续恢复持久化的原屏。
+
+经典首页复用快照前确认最新推荐 ID、首段至多 40 条待展示记录和实际补入的至多 20 张候选，以及可见卡片对应的同批负反馈。与窗口中卡片无关的浏览事件不触发重读。如果补位期间记录被另一服务改写，至多追加一次只读刷新。预览绕过缓存。见[跨服务回放](../testing/2026-12-28-recommendation-quality.md#跨服务首页快照)。
+
+经典首页和预览按同一规则展示负反馈调整后的卡片。若调整使相同作者或系列集中，可再调换一对相邻同分替代项，保留调整后的首条与负反馈命中位置。沿用已读的可见卡片，不改存储排名、返回字段和推荐 ID。
+
+在 `POST /api/delight/respond` 对同一内容点不喜欢后，经典首页和预览下一次读取时会移除对应卡片。首页即使在快照有效期内也会检查。点赞仍允许稍后打开，操作不删除历史。
+
+对惊喜和普通推荐提交反馈后，`request_id` 重试仅确认原操作。两种卡片共用库存反馈，旧操作不能因网络重发撤销较新的选择。惊喜卡的点踩已完成且已通知时，再次收到同一回执不会刷新推送冷却。
+
+惊喜 `dismiss` 写入已看账本后，同一内容从经典首页、预览、未读数和通知候选中消失。仅调用 `view` 会改变惊喜队列的已读状态，普通推荐仍按自己的规则处理。若账号同步或浏览事件也将该条写入已看账本，则不再推荐。
+
+经典首页、预览和主动通知在有避雷短语时也检查 `author_name`。保留原有响应字段。
+
+预览读完历史后复核日期和避雷策略、最新推荐 ID 及读到的待展示 ID。变化时至多再读一次，仍不取画像、不补位。首页只有库存足够且准备补位时，在取画像前和返回后检查最新批次。发现已有新批时沿用一次只读重查。该检查无法阻止两个进程在最后一次复核之后同时开始补位。
+
 | 方法与路径 | 状态 | 契约 |
 |---|---|---|
-| `GET /api/recommendations/preview` | ✅ | 只读预览当前页面，不补货、不写入展示记录。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
-| `GET /api/recommendations` | ✅ | 只读未处理历史；1 秒 snapshot 只有在 TTL 与 effective dislike digest 都未变化时复用。加载期间 dislike 变化会按新快照重读，再在 franchise cap 前过滤。 |
-| `POST /api/recommendations/reshuffle` / `append` | ✅ | serve 使用带 flat-preference overlay 的画像，完成后在 HTTP 序列化前再读一次最新 effective dislikes，关闭请求进行中的偏好竞态。 |
-| `GET /api/notifications/pending` | ✅ | 单条候选在返回前按最新 dislike 复核；模糊命中时不使用多卡窗口的“全灭恢复”保护。 |
+| `GET /api/recommendations/preview` | ✅ | 只读预览，读库期间出现新批次或待展示项已被处理时重读一次。可选 limit（1–20，默认 10）、source_platform（精确匹配平台名）、stream_ref（导演模式）。与首页使用同一策略门槛，先筛选再截取，可能不足请求数。沿用推荐鉴权。 |
+| `GET /api/recommendations` | ✅ | 按过滤与系列限额后的可见数量决定是否补位。经典模式先读新批次，同批默认保留引擎排序。当前批的有效负反馈可使分数接近的其他内容提前，预览共用该顺序。1 秒快照同时核对时效、B 站严格发布日期范围、避雷摘要、待展示窗口和同批负反馈。 |
+| `POST /api/recommendations/reshuffle` / `append` | ✅ | 经典推荐在取卡后、返回前再次读取避雷表，与 OpenClaw 共用原卡片检查。两种作者名分别参与短语匹配，简介与标签参与检查但无需新增响应字段。 |
+| `GET /api/notifications/pending` | ✅ | 控制器返回空值时本轮直接返回 `{"item": null}`，尊重冷却与偏好。缺少控制器时仍可直接查询。内置存储按置信度逐条检查日期、时效和避雷规则，精确命中和短语命中均不推送。 |
 | profile edit / `POST /api/feedback` | ✅ | durable edit 或单卡反馈 projection 完成后立即失效 recommendation snapshot；单卡反馈仍由 `exclude_processed` 同步隐藏。 |
 
 这些边界不阻止 discovery 搜索，也不等待异步语义清池或完整 Soul rebuild。
@@ -792,6 +817,7 @@ row；相同 `turn_id` 的同一 normalized request 仍幂等，任何 relation/
 |---|---|---|
 | `POST /api/chat/turns` | ✅ | 普通消息在 user row INSERT 前解析可选 `reply_to_turn_id`，冻结 server-owned canonical `DialogueTurnBinding`（bound/ordinary/detached）和 context digest；随后落成 `pending` 并立即返回，只向 app-owned `DurableChatReplyScheduler` 发 wake；单 worker 按 `chat_turns.rowid` 严格串行生成回复，启动会分页恢复全部 pending。provider、限流、配置、超时与取消都保持 pending 并原位有界退避，不能被后续 turn 越过；只有显式无效/空响应可终结为 failed。例外（issue #213）：连续 3 次快速失败且均被分类为 `no_provider`（模块路由 / 全局链解析不到任何 chat-capable 实例的配置型错误，重试不可能自愈）时，turn 以带修复提示的 failed 终态发布，避免无限「正在思考」并阻塞后续 turn。`scope="hypothesis"` 时服务端生成结构化卡片 payload（`type/kind/ref/title/evidence_refs/actions/state`），直接返回 `status="completed"`，不会调用 LLM worker。若双轨冷却允许，普通 durable 用户消息会先原子插入一条系统确认卡/问题，再写用户 turn；payload 的 `attached_to_turn_id` 负责重试与重启去重。M5 起 body 支持可选 `session_id`（多会话归属）：缺省落默认会话，显式未知 id 返回 404，响应与 `ChatTurnOut` 回显实际归属；显式 `session_id` 参与同 `turn_id` 重试的请求一致性比较。payload 保留键（server-owned，客户端提交即 422 `reserved_payload_key`）：canonical binding 组（`dialogue_binding/source_type/kind/ref/generation/anchor_origin_turn_id/title/evidence/evidence_labels/context_digest/context/mode/inventory_settles_allowed`，声明 reply 关系时连 `evidence_refs/evidence_ref`）、M2 的 `agent_events`（流回放日志）与 `agent_persona`（回合冻结的表达风格）、M10 的 `agent_task_summary/task_id/task_status` 及 `payload.type="agent_task_summary"`（后台任务汇总卡只能由 AgentTaskRunner 写入）。 |
 | `POST /api/chat/agent/stream` | ✅ | 「聊一聊」多跳 agent loop 的真流式端点（M2）。body 复用 `ChatTurnIn`（`message` 必填，可带 `turn_id`）；整个 loop 在 `DialogueExecutionCoordinator` 租约内运行，经 `SocraticDialogue.stream_agent_reply()` 共享 persona prompt / 长期记忆 / 学习队列，短期消息上下文按 `session_id` 隔离并从本会话恢复。每个 `AgentEvent` 发一条 SSE event（event 名 = `type`：`thinking` / `tool_call` / `tool_result` / `approval_request`（M7）/ `delta`（token 级增量片段，只服务实时渲染、不落 `agent_events`，旧客户端可安全忽略）/ `step_limit_reached` / `final`），`final` 后紧跟端点级 `done`（`reply` + `turn_id` + `skill`）；LLM 异常映射为单个 `error` 事件。**租约准入有 30 秒上限**：配置热重载暂停/排空或前一个回复占用对话 lane 时请求不再无限挂起，超时返回单个 `error` 事件，文案按 paused/active 区分「正在重载配置」与「对话通道正忙」；此时带 `turn_id` 的 turn **保持 pending**（loop 未开始），端点会唤醒 durable 兜底 worker，待 lane 恢复后由它重跑同一 agent loop 完成该 turn。带 `turn_id`（须先以 `streaming=True` 创建 pending turn）时按 CAS 完成/失败落库，并将除 `delta` 外的事件逐条追加到 `chat_turns.payload.agent_events`（JSON 数组，免迁移）供历史回放；不带 `turn_id` 为临时运行。**兜底一致性**：streaming turn 在创建时由服务端写入 `payload.agent_stream`（+ 可选 `agent_skill`，chat 回合包含冻结的 `agent_persona`）标记（客户端伪造会被 422 拒绝）；HTTP 断连仅关闭订阅，app-owned producer 继续当前 loop 并完成 turn；重复请求在 lease 内重读终态并重放已有事件，不重复执行工具。进程关闭/从未建立流的 pending turn 仍由 `DurableChatReplyScheduler` 恢复，同 skill、工具子集与 canonical reply binding。审批结果逐事件追加，不会被流结束时覆盖。M4 起 body 支持可选 `skill` 字段绑定会话角色（缺省 = 默认 `taste-companion`，未知名返回 422 并附可选清单）：loop 工具集 = `agent_tool_registry.subset(skill.tools)` + `suggest_skill` 元工具，skill 人设叠加在 socratic system prompt 之上；会话中切换 = 下一回合带新 `skill` 值，agent 只能通过 `suggest_skill` 工具调用（`skill` / `reason` 参数随 `tool_call` 事件流出，前端渲染切换卡片）提议切换。`[agent] loop_enabled=false` 时返回 503；旧 `/api/chat` 不受影响，旧 `/api/chat/stream` 自 token streaming 起同样支持真流式（`SocraticDialogue.respond_stream()` 逐 token 下发 `content` 事件，替换原切片假流式；但生产装配的 legacy dialogue 带 SOURCE_TOOLS，工具回合按设计保持一次性工具流，最终回复作为单个 `content` 事件下发——逐 token 效果仅在无工具配置如 CLI `chat` 下可见）。事件协议详见 [agent 模块](agent.md)。**SSE 心跳**（本端点与旧 `/api/chat/stream` 共用 `_sse_heartbeat_wrap`）：相邻事件静默超过 10 秒（`_SSE_HEARTBEAT_INTERVAL_SECONDS`，含首个字节前的 LLM 首跳）时服务端插入一行 SSE 注释 `: ping`——防止代理缓冲 / NAT idle / 网络切换把连接静默掐死，并喂活三端前端的 60s 读看门狗；心跳推进在 shielded task 中进行，超时不会取消在飞的 LLM 调用。注释行按 SSE 规范被三端解析器跳过。 |
+| 流式保活与完成回放 | ✅ | `: ping` 是保活注释，不写入业务事件。以相同身份重试已完成的 `turn_id` 时，回放已存事件，无须再次运行对话。独立探针的 `event: ping` 仍是有数据的事件。 |
 | 对话内链接摄入（issue #83） | ✅ | 三个聊天端点（`POST /api/chat`、`/api/chat/stream`、`/api/chat/agent/stream`）共用 `ctx.dialogue` 装配的 `LinkIngestor`（`sources/link_ingest.py`，runtime_context 构建，`bilibili_client` + `MemoryManager.propagate_event` 事件 sink）：用户消息含 B站/知乎/小红书等链接时，先展开 b23.tv / xhslink.com 短链，再按平台抓取摘要（B站走 /view API，其余抓 og 元数据），注入当轮 prompt 并把抓取成功的链接记为 `share` 偏好事件；抓取失败降级为纯文本继续，端点协议与响应字段完全不变。 |
 | `GET /api/chat/agent/ping` | ✅ | 流式链路活体探针（无状态、不调 LLM）：每秒发一个 `event: ping`（data `{"seq": N}`），共 10 个（`_SSE_PING_EVENT_COUNT` / `_SSE_PING_INTERVAL_SECONDS`）。用户可直接在手机浏览器打开该 URL 验证整条代理链路是否保流式：序号在到达 10 之前停住即说明中间环节在缓冲或断流。 |
 | `GET /api/chat/personas` | ✅ | 六种聊天表达风格：`{example_prompt, personas:[{id,title,description,example,default}]}`。与功能 skill 独立，不含内部 prompt 或工具权限。 |
@@ -872,6 +898,8 @@ popup、移动 Web 与桌面 Web 只有 durable 对话中的假设卡片保留 c
 `dy_task_available` 等 task-available 帧用于唤醒浏览器扩展 dispatcher，不是用户活动。桌面 Web 会在运行时状态投影之前丢弃 `dy_task_available`，避免把原始 wire type 显示成首页“现在在忙”；扩展仍照常消费该事件并立即轮询任务。
 
 ## 推荐库存响应与多进程同步（2026-09-07）
+
+调度快照中的 `evaluated_waiting_total` 优先使用 `evaluated_in_date_range`。旧存储未报告时才读取 `evaluated`，避免因暂不合格的评分反复调度写请求。
 
 | 已实现能力 | 接口 |
 | --- | --- |

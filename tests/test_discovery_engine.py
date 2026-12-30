@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -562,6 +564,28 @@ def test_evaluation_profile_summary_uses_compactor_and_preserves_dislikes() -> N
     assert len(summary["disliked_topics"]) == len(full_summary["disliked_topics"])
 
 
+@pytest.mark.asyncio
+async def test_scoring_checks_overflow_dislikes_before_choosing_positive_interests() -> None:
+    profile = _profile_with_ranked_interests(49)
+    profile.preferences.disliked_topics = [f"避雷{i}" for i in range(128)] + ["头部兴趣00"]
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, eval_prefilter_mode="off")
+    card = DiscoveredContent(bvid="BVsample", title="同一条内容")
+    await engine.evaluate_content_batch([card], profile)
+    before = _profile_block_prefix(llm.user_inputs[0])
+    assert "头部兴趣00" not in before
+    assert "头部兴趣48" in before
+    assert "避雷127" in before
+
+    profile.preferences.disliked_topics.pop()
+    await engine.evaluate_content_batch([card], profile)
+    await engine.evaluate_content_batch([card], profile)
+    assert len(llm.user_inputs) == 2
+    after = _profile_block_prefix(llm.user_inputs[1])
+    assert "头部兴趣00" in after
+    assert "头部兴趣48" not in after
+
+
 def test_evaluation_profile_digest_covers_tail_recall_pool() -> None:
     engine = ContentDiscoveryEngine(llm_service=None)
     base = _profile_with_ranked_interests()
@@ -919,6 +943,40 @@ async def test_evaluate_content_single_passes_text_metrics_and_tags_to_prompt() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"score":0',
+        '{"score":0.97,"reason":"尚未',
+        '{"score":0.97,"topic_group":"夜景","temporal_state":"expired"',
+        '{"score":0.12,"score":0.97}',
+        '{"score":0.97}{"score":0.12}',
+    ],
+)
+async def test_single_score_does_not_cache_partial_or_ambiguous_decisions(reply: str) -> None:
+    service = FakeLLMService(reply)
+    engine = ContentDiscoveryEngine(llm_service=service)
+    profile = _build_profile()
+
+    def item() -> DiscoveredContent:
+        return DiscoveredContent(bvid="BV1UNCERTAIN", title="夜景摄影课", source_strategy="search")
+
+    original = item()
+    assert await engine.evaluate_content(original, profile) == 0.0
+    assert not engine._eval_cache
+    assert not original.topic_group and not original.relevance_reason
+
+    # A corrected reply must be requested once, then reused on the next hit.
+    service.content = '```json\n{"score":0.76,"reason":"现场示范","topic_group":"摄影"}\n```'
+    assert await engine.evaluate_content(item(), profile) == 0.76
+    cached = item()
+    assert await engine.evaluate_content(cached, profile) == 0.76
+    assert cached.relevance_reason == "现场示范"
+    assert cached.topic_group == "摄影"
+    assert len(service.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_evaluate_content_cache_invalidates_when_published_at_changes() -> None:
     llm_service = FakeLLMService(
         '{"score": 0.82, "reason": "匹配", "topic_group": "系统", "style_key": "deep_dive"}'
@@ -1012,6 +1070,307 @@ async def test_related_interests_returns_empty_when_embedding_fails() -> None:
     )
 
     assert await engine._related_interests_for_content(content, profile) == []
+
+
+@pytest.mark.asyncio
+async def test_single_tail_interest_keeps_the_inclusive_cosine_floor() -> None:
+    profile = _profile_with_tail_interest()
+    match = DiscoveredContent(bvid="BVboundary", title="按比例还原旧站台")
+    below = DiscoveredContent(bvid="BVbelow", title="郊区沿线散步")
+    # Norm 20 gives a cosine of exactly 9/20 with the first axis.
+    embeddings = _CountingEmbeddingService(
+        {
+            "稀有铁路模型": [9.0, 0.1, math.sqrt(318.99)],
+            match.title: [1.0, 0.0, 0.0],
+            below.title: [1.0, 0.0, -0.001],
+        }
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch([match, below], profile)
+
+    hit, miss = _batch_prompt_items(llm.user_inputs[0])
+    assert hit.get("related_interests") == ["稀有铁路模型"]
+    assert "related_interests" not in miss
+
+
+@pytest.mark.asyncio
+async def test_queued_topics_only_fill_missing_groups_from_an_exact_label() -> None:
+    embeddings = _CountingEmbeddingService(
+        {"摄影": _MATCH_VEC, "海钓": _MATCH_VEC, "film": _LOW_SIM_VEC}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(topic_key="长焦", topic_group="摄影"),
+        DiscoveredContent(topic_key="海钓"),
+        DiscoveredContent(topic_key="胶片", topic_group="Film"),
+        DiscoveredContent(topic_key=" film "),
+        DiscoveredContent(topic_key=""),
+    ]
+
+    await engine.normalize_evaluated_results(items)
+
+    assert [item.topic_group for item in items] == ["摄影", "", "Film", "Film", ""]
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
+async def test_recall_prefers_a_distinctive_match_over_generic_profile_similarity() -> None:
+    profile = _profile_with_ranked_interests()
+    generic = {f"旅行记录{index}": [1.0, index / 100, 0.0] for index in range(7)}
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="旅行", weight=0.85) for name in generic
+    )
+    profile.preferences.interests.append(InterestTag(name="观鸟", category="自然", weight=0.2))
+    content = DiscoveredContent(bvid="BVbird", title="从脚趾颜色辨认几种白鹭")
+    embeddings = _CountingEmbeddingService(
+        {**generic, "观鸟": [0.0, 1.0, 0.0], content.title: [0.8, 0.6, 0.0]}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch([content], profile)
+
+    hints = _batch_prompt_items(llm.user_inputs[0])[0].get("related_interests")
+    assert isinstance(hints, list) and hints[0] == "观鸟"
+
+
+@pytest.mark.asyncio
+async def test_recall_leaves_hints_empty_when_all_similarities_are_generic() -> None:
+    profile = _profile_with_ranked_interests()
+    labels = {f"旅行记录{index}": [1.0, index / 100, 0.0] for index in range(8)}
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="旅行", weight=0.8) for name in labels
+    )
+    generic = DiscoveredContent(bvid="BVfaucet", title="水龙头配件规格")
+    direct = DiscoveredContent(bvid="BVtrip", title="旅行记录3")
+    embeddings = _CountingEmbeddingService({**labels, generic.title: [0.6, 0.0, 0.8]})
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    scores = await engine.evaluate_content_batch([generic, direct], profile)
+
+    assert scores == [0.8, 0.8]
+    unrelated, named = _batch_prompt_items(llm.user_inputs[0])
+    assert "related_interests" not in unrelated
+    hints = named.get("related_interests")
+    assert isinstance(hints, list) and hints[0] == "旅行记录3"
+    assert len(embeddings.calls) == len(labels) + 2
+
+
+@pytest.mark.asyncio
+async def test_a_single_tail_interest_keeps_the_original_semantic_floor() -> None:
+    profile = _profile_with_tail_interest()
+    cards = [
+        DiscoveredContent(bvid="BVtracks", title="沙盘里的微缩轨道"),
+        DiscoveredContent(bvid="BVstove", title="燃气灶拆装"),
+    ]
+    embeddings = _CountingEmbeddingService(
+        {"稀有铁路模型": [2.0, 0.0], cards[0].title: [0.46, 0.89], cards[1].title: [0.44, 0.90]}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch(cards, profile)
+
+    tracks, stove = _batch_prompt_items(llm.user_inputs[0])
+    assert tracks.get("related_interests") == ["稀有铁路模型"]
+    assert "related_interests" not in stove
+
+
+@pytest.mark.asyncio
+async def test_visible_tail_interest_survives_the_embedding_window_and_weight_bias() -> None:
+    profile = _profile_with_ranked_interests()
+    other = {"赛艇": [1.0, 0.1], "摄影": [1.0, 0.2], "射箭": [1.0, 0.3]}
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="爱好", weight=0.8) for name in other
+    )
+    profile.preferences.interests.append(InterestTag(name="冷萃咖啡", category="饮食", weight=0.1))
+    content = DiscoveredContent(
+        bvid="BVcoffee", title="周末记录", description="天气晴。" * 60 + "试试冷萃咖啡配方"
+    )
+    embeddings = _CountingEmbeddingService(
+        {**other, "冷萃咖啡": _LOW_SIM_VEC, content.embedding_text(): _MATCH_VEC}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch([content], profile)
+
+    hints = _batch_prompt_items(llm.user_inputs[0])[0].get("related_interests")
+    assert isinstance(hints, list) and hints[0] == "冷萃咖啡"
+    assert len(hints) <= 3
+    assert len(embeddings.calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_tail_hints_respect_current_dislikes_before_embedding_and_cache_reuse() -> None:
+    profile = _profile_with_ranked_interests()
+    names = ["科普", "课程营销包装解析", "天文科普"]
+    profile.preferences.interests.extend(
+        InterestTag(name=name, category="知识", weight=0.2) for name in names
+    )
+    card = DiscoveredContent(bvid="BVsky", title="科普与课程营销包装解析，天文科普")
+    vectors = _CountingEmbeddingService({name: _MATCH_VEC for name in [*names, card.title]})
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=vectors, eval_prefilter_mode="off"
+    )
+    profile.preferences.disliked_topics = ["科普", "营销包装"]
+    await engine.evaluate_content_batch([card], profile)
+    assert _batch_prompt_items(llm.user_inputs[0])[0]["related_interests"] == ["天文科普"]
+    assert vectors.calls == ["天文科普", card.title]
+    assert len(profile.preferences.interests) == 51
+
+    profile.preferences.disliked_topics.clear()
+    await engine.evaluate_content_batch([card], profile)
+    await engine.evaluate_content_batch([card], profile)
+    assert len(llm.user_inputs) == 2
+    assert _batch_prompt_items(llm.user_inputs[1])[0]["related_interests"] == names
+
+
+@pytest.mark.asyncio
+async def test_interest_mentions_distinguish_nested_terms_and_repeated_profile_names() -> None:
+    profile = _profile_with_ranked_interests()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="象棋", category="棋类", weight=0.8),
+            InterestTag(name="国际象棋", category="棋类", weight=0.6),
+            InterestTag(name="国际象棋", category="赛事", weight=0.5),
+            InterestTag(name="头部兴趣00", category="赛事", weight=0.2),
+        ]
+    )
+    cards = [
+        DiscoveredContent(bvid="BVopen", title="国际象棋开局"),
+        DiscoveredContent(bvid="BVcompare", title="象棋与国际象棋规则比较"),
+    ]
+    embeddings = _CountingEmbeddingService(
+        {text: _MATCH_VEC for text in ("象棋", "国际象棋", *(c.title for c in cards))}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content_batch(cards, profile)
+
+    opening, comparison = _batch_prompt_items(llm.user_inputs[0])
+    assert opening.get("related_interests") == ["国际象棋"]
+    assert comparison.get("related_interests") == ["象棋", "国际象棋"]
+    assert embeddings.calls.count("国际象棋") == 1
+    assert "头部兴趣00" not in embeddings.calls
+
+
+@pytest.mark.asyncio
+async def test_colliding_interests_need_evidence_from_this_card() -> None:
+    profile = _profile_with_ranked_interests()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="陶艺", category="共同领域", weight=0.8),
+            InterestTag(name="围棋", category="共同领域", weight=0.4),
+        ]
+    )
+    cards = [
+        DiscoveredContent(bvid="BVboard", title="围棋初学"),
+        DiscoveredContent(
+            bvid="BVtrip", title="山间露营", up_name="陶艺", description="景" * 400 + "围棋"
+        ),
+        DiscoveredContent(bvid="BVpot", title="手工作坊", body_text="聊聊陶艺烧制"),
+    ]
+    embeddings = _CountingEmbeddingService(
+        {text: _MATCH_VEC for text in ("陶艺", "围棋", *(c.embedding_text() for c in cards))}
+    )
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    assert await engine.evaluate_content_batch(cards, profile) == [0.8] * 3
+    board, trip, pottery = _batch_prompt_items(llm.user_inputs[0])
+    assert board.get("related_interests") == ["围棋"]
+    assert "related_interests" not in trip
+    assert pottery.get("related_interests") == ["陶艺"]
+    assert len(embeddings.calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_colliding_interests_respect_word_boundaries_in_single_evaluation() -> None:
+    profile = _profile_with_ranked_interests()
+    profile.preferences.interests.extend(
+        [
+            InterestTag(name="AI", category="编程", weight=0.8),
+            InterestTag(name="Rust", category="编程", weight=0.6),
+        ]
+    )
+    content = DiscoveredContent(bvid="BVAI", title="TRAIN 和 Trust", description="利用rUST编程复现")
+    embeddings = _CountingEmbeddingService(
+        {text: _MATCH_VEC for text in ("AI", "Rust", content.embedding_text())}
+    )
+    llm = FakeLLMService('{"score":0.82,"reason":"匹配","topic_group":"编程"}')
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode="off"
+    )
+
+    await engine.evaluate_content(content, profile)
+
+    summary = _single_prompt_content_summary(str(llm.calls[0]["user_input"]))
+    assert summary.get("related_interests") == ["Rust"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefilter", ["off", "shadow", "enforce"])
+async def test_archived_domain_and_children_stay_out_of_evaluation_recall(
+    prefilter: str,
+) -> None:
+    from openbiliclaw.soul.profile import InterestDomain, InterestSpecific, OnionProfile
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = OnionProfile()
+    profile.interest.likes = [
+        *(InterestDomain(domain=f"日常{n}", weight=0.9) for n in range(48)),
+        InterestDomain(
+            domain="旧综艺",
+            weight=0.8,
+            state="archived",
+            specifics=[InterestSpecific(name="旧节目", weight=0.75)],
+        ),
+        InterestDomain(domain="民俗乐器", weight=0.65),
+    ]
+    vectors = {tag.name: _MATCH_VEC for tag in profile.preferences.interests}
+    vectors["二胡手工制作"] = _MATCH_VEC
+    embeddings = _CountingEmbeddingService(vectors)
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, embedding_service=embeddings, eval_prefilter_mode=prefilter
+    )
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        await engine.evaluate_content_batch(
+            [DiscoveredContent(bvid="BVmusic", title="二胡手工制作", source_strategy="search")],
+            profile,
+        )
+        assert len(llm.user_inputs) == 1
+        assert _batch_prompt_items(llm.user_inputs[0])[0]["related_interests"] == ["民俗乐器"]
+        for label in ("旧综艺", "旧节目"):
+            assert label not in llm.user_inputs[0]
+            assert label not in embeddings.calls
+    finally:
+        set_topic_lifecycle_serialization(before)
 
 
 @pytest.mark.asyncio
@@ -1216,6 +1575,136 @@ async def test_evaluate_content_batch_skips_recently_viewed_non_bilibili_before_
     assert "已经看过的 YouTube" not in user_input
 
 
+@pytest.mark.asyncio
+async def test_evaluation_keeps_unseen_foreign_content_with_a_seen_bv_id() -> None:
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        database=_RecentViewedDatabase(
+            {"BVshared"},
+            viewed_content_keys={"BVshared", "bilibili:BVshared", "youtube:BVwatched"},
+        ),  # type: ignore[arg-type]
+    )
+    cards = [
+        DiscoveredContent(bvid="BVshared", title="已看视频"),
+        DiscoveredContent(
+            bvid="youtube:BVshared",
+            content_id="BVshared",
+            source_platform="youtube",
+            title="未看摄影课",
+        ),
+        DiscoveredContent(content_id="BVwatched", source_platform="youtube", title="已看摄影课"),
+    ]
+
+    assert await engine.evaluate_content_batch(cards, _build_profile()) == [0.0, 0.8, 0.0]
+    assert len(llm.user_inputs) == 1
+    assert [r["title"] for r in _batch_prompt_items(llm.user_inputs[0])] == ["未看摄影课"]
+
+
+@pytest.mark.asyncio
+async def test_scoring_and_admission_only_need_seen_keys_for_the_current_candidates() -> None:
+    class ScopedDatabase(_RecordingCacheDatabase):
+        def __init__(self) -> None:
+            super().__init__(set())
+            self.seen = {"bilibili:BVread"}
+            self.lookups: list[set[str]] = []
+
+        def find_seen_item_keys(self, keys: list[str]) -> set[str]:
+            self.lookups.append(set(keys))
+            return self.seen.intersection(keys)
+
+    database = ScopedDatabase()
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, database=database, eval_prefilter_mode="off")
+    cards = [
+        DiscoveredContent(bvid="BVread", title="已经读过"),
+        DiscoveredContent(
+            bvid="yt-storage", source_platform="yt", content_id="BVread", title="未看"
+        ),
+    ]
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), source_context="mixed")
+    assert scores == [0.0, 0.8]
+    assert database.lookups[0] == {"bilibili:BVread", "youtube:BVread"}
+    database.seen.add("youtube:BVread")
+    assert engine.cache_admission_block_reason(cards[1]) == "recently_viewed"
+    assert database.lookups[-1] == {"youtube:BVread"}
+    outcome = engine.cache_evaluated_results_detailed(cards)
+    assert all(not item.admitted for item in outcome.items)
+    assert database.lookups[-1] == {"bilibili:BVread", "youtube:BVread"}
+    assert not database.cached_bvids
+
+
+@pytest.mark.asyncio
+async def test_seen_lookup_error_still_checks_the_full_ledger() -> None:
+    class FallbackDatabase(_RecentViewedDatabase):
+        def find_seen_item_keys(self, _keys: list[str]) -> set[str]:
+            raise RuntimeError("lookup temporarily unavailable")
+
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, database=FallbackDatabase({"BVread"}), eval_prefilter_mode="off"
+    )
+    item = DiscoveredContent(bvid="BVread", title="已看")
+    assert await engine.evaluate_content_batch([item], _build_profile()) == [0.0]
+    assert engine.cache_admission_block_reason(item) == "recently_viewed"
+    assert llm.user_inputs == []
+
+
+@pytest.mark.asyncio
+async def test_seen_keys_match_the_canonical_url_without_doubling_platform_prefixes() -> None:
+    article = DiscoveredContent(
+        source_platform="web",
+        content_url="https://example.org/articles/42#part",
+        title="已读文章",
+    )
+    short = DiscoveredContent(
+        bvid="youtube:42", content_id="42", source_platform="yt", title="短号"
+    )
+    long = DiscoveredContent(
+        bvid="youtube:youtube:42",
+        content_id="youtube:42",
+        source_platform="youtube",
+        title="长号",
+    )
+    twin = DiscoveredContent(
+        source_platform="v2ex", content_id="42", bvid="v2ex:42", title="异站短号"
+    )
+    database = _RecentViewedDatabase(set(), viewed_content_keys={article.item_key, long.item_key})
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, database=database, eval_prefilter_mode="off")
+
+    assert await engine.evaluate_content_batch(
+        [article, short, long, twin], _build_profile(), source_context="mixed"
+    ) == [0.0, 0.8, 0.0, 0.8]
+    assert [row["title"] for row in _batch_prompt_items(llm.user_inputs[0])] == [
+        "短号",
+        "异站短号",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_seen_keys_do_not_confuse_storage_keys_with_bilibili_aliases() -> None:
+    items = [
+        DiscoveredContent(
+            bvid="bilibili:BVfresh",
+            source_platform="bilibili",
+            content_id="BVfresh",
+            title="本地键",
+        ),
+        DiscoveredContent(
+            bvid="youtube:42", source_platform="bilibili", content_id="youtube:42", title="同号"
+        ),
+        DiscoveredContent(bvid="BVseen", content_id="legacy", title="原站已看"),
+    ]
+    database = _RecentViewedDatabase(
+        set(), viewed_content_keys={"bilibili:bilibili:BVfresh", "youtube:42", "bilibili:BVseen"}
+    )
+    engine = ContentDiscoveryEngine(
+        llm_service=_DynamicBatchLLMService(), database=database, eval_prefilter_mode="off"
+    )
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.8, 0.8, 0.0]
+
+
 def test_candidate_view_keys_normalize_zhihu_alias() -> None:
     keys = ContentDiscoveryEngine._candidate_view_keys(
         DiscoveredContent(
@@ -1227,6 +1716,29 @@ def test_candidate_view_keys_normalize_zhihu_alias() -> None:
     )
 
     assert "zhihu:answer:42" in keys
+
+
+@pytest.mark.asyncio
+async def test_sparse_evaluation_keeps_distinct_word_boundaries_in_description() -> None:
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, eval_prefilter_mode="off")
+    content = DiscoveredContent(
+        bvid="BVboundaries", title="分词", description="now here", body_text="nowhere near"
+    )
+    await engine.evaluate_content_batch([content], _build_profile())
+    sent = _batch_prompt_items(llm.user_inputs[0])[0]
+    assert sent["description"] == content.description
+    assert sent["body_text"] == content.body_text
+
+    # An actual prefix is redundant, but must still invalidate the distinct
+    # description above. Identical rendered inputs reuse the second score.
+    content.description = "nowhere"
+    await engine.evaluate_content_batch([content], _build_profile())
+    assert len(llm.user_inputs) == 2
+    assert "description" not in _batch_prompt_items(llm.user_inputs[-1])[0]
+    content.description = content.title
+    await engine.evaluate_content_batch([content], _build_profile())
+    assert len(llm.user_inputs) == 2
 
 
 @pytest.mark.asyncio
@@ -1507,6 +2019,104 @@ async def test_embedding_prefilter_includes_long_tail_recall_interests() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+async def test_prefilter_respects_current_dislikes_before_embedding(
+    tmp_path: Path, mode: str
+) -> None:
+    profile = SoulProfile()
+    profile.preferences.interests = [
+        InterestTag(name, "摄影", weight=1 - i / 100)
+        for i, name in enumerate(["摄影", "#AI#", "器材抽奖直播", "天文摄影"])
+    ]
+    profile.preferences.disliked_topics = [
+        *(f"无关话题{i}" for i in range(100)),
+        "摄 影",
+        "ai",
+        "抽奖直播",
+    ]
+    blocked = {"摄影", "#AI#", "器材抽奖直播"}
+    embedding = _CountingEmbeddingService(
+        {
+            **{name: _LOW_SIM_VEC for name in blocked},
+            "天文摄影": _MATCH_VEC,
+            "旧方向": _LOW_SIM_VEC,
+            "新方向": _MATCH_VEC,
+        }
+    )
+    cards = [
+        DiscoveredContent(bvid="BVpast", title="旧方向", source_strategy="trending"),
+        DiscoveredContent(bvid="BVnew", title="新方向", source_strategy="trending"),
+    ]
+    llm = _DynamicBatchLLMService()
+    database = Database(tmp_path / "dislikes.db")
+    database.initialize()
+    try:
+        engine = ContentDiscoveryEngine(
+            llm_service=llm,
+            database=database,
+            embedding_service=embedding,
+            eval_prefilter_mode=mode,
+        )
+        scores = await engine.evaluate_content_batch(cards, profile, batch_size=2)
+        rows = database.query_prefilter_shadow_audit()
+        assert len(rows) == 2
+        assert sum(int(row["would_filter"]) for row in rows) == 1
+        assert blocked.isdisjoint(embedding.calls)
+        assert "天文摄影" in embedding.calls
+        assert scores == ([0.8, 0.8] if mode == "shadow" else [0.05, 0.8])
+        sent = [row["title"] for row in _batch_prompt_items(llm.user_inputs[0])]
+        assert sent == (["旧方向", "新方向"] if mode == "shadow" else ["新方向"])
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
+async def test_prefilter_cannot_reuse_a_veto_after_all_required_interests_drop_out(
+    tmp_path: Path,
+) -> None:
+    def build_profile(blocked: int) -> SoulProfile:
+        profile = SoulProfile()
+        profile.preferences.interests = [
+            *(InterestTag(f"第{i}场抽奖直播", "", weight=1.0) for i in range(blocked)),
+            InterestTag("天文摄影", "", weight=0.7),
+        ]
+        profile.preferences.disliked_topics = ["抽奖直播"]
+        return profile
+
+    def cards() -> list[DiscoveredContent]:
+        return [
+            DiscoveredContent(bvid="BVpast", title="旧方向", source_strategy="trending"),
+            DiscoveredContent(bvid="BVnew", title="新方向", source_strategy="trending"),
+        ]
+
+    embedding = _CountingEmbeddingService(
+        {"天文摄影": _MATCH_VEC, "旧方向": _LOW_SIM_VEC, "新方向": _MATCH_VEC}
+    )
+    llm = _DynamicBatchLLMService()
+    database = Database(tmp_path / "window.db")
+    database.initialize()
+    try:
+        engine = ContentDiscoveryEngine(
+            llm_service=llm,
+            database=database,
+            embedding_service=embedding,
+            eval_prefilter_mode="enforce",
+        )
+        # The last eligible label moves outside the first 256 slots.
+        first = await engine.evaluate_content_batch(cards(), build_profile(255))
+        assert first == [0.05, 0.8]
+        embedding.calls.clear()
+        second = await engine.evaluate_content_batch(cards(), build_profile(256))
+        assert second == [0.8, 0.8]
+        assert not embedding.calls
+        assert len(llm.user_inputs) == 2
+        rows = database.query_prefilter_shadow_audit()
+        assert sum(row["embedding_status"] == "profile_interests_missing" for row in rows) == 2
+    finally:
+        database.close()
+
+
+@pytest.mark.asyncio
 async def test_embedding_prefilter_required_set_matches_weight_ranked_top_256() -> None:
     profile = SoulProfile()
     profile.preferences.interests = [
@@ -1531,6 +2141,30 @@ async def test_embedding_prefilter_required_set_matches_weight_ranked_top_256() 
     )
 
     assert filtered == {}
+
+
+@pytest.mark.asyncio
+async def test_view_during_embedding_skips_the_first_model_request() -> None:
+    database = _RecentViewedDatabase(set())
+    card = DiscoveredContent(bvid="BVwait", title="厨房技巧", source_strategy="trending")
+
+    class DuringEmbedding(_CountingEmbeddingService):
+        async def embed(self, text: str) -> list[float]:
+            database.viewed_content_keys.add(card.item_key)
+            return await super().embed(text)
+
+    embedding = DuringEmbedding(_prefilter_vectors(low_texts=[card.title]))
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        embedding_service=embedding,
+        database=database,
+        eval_prefilter_mode="shadow",
+    )
+    assert await engine.evaluate_content_batch([card], _build_profile()) == [0.0]
+    assert embedding.calls
+    assert not llm.user_inputs
+    assert card.relevance_reason == "recently_viewed"
 
 
 @pytest.mark.asyncio
@@ -2985,6 +3619,289 @@ async def test_discovery_engine_keeps_highest_scored_duplicate() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backfill", [False, True])
+async def test_direct_discovery_keeps_classified_source_topics_without_embedding(
+    backfill: bool,
+) -> None:
+    embeddings = _CountingEmbeddingService(
+        {name: _MATCH_VEC for name in ("底片冲洗", "摄影", "陶瓷手作", "陶艺")}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    film, clay = [
+        DiscoveredContent(
+            bvid=f"BVtopic{i}",
+            title=key,
+            source_strategy="search",
+            topic_key=key,
+            topic_group=group,
+            relevance_score=0.95 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate([("底片冲洗", "摄影"), ("陶瓷手作", "陶艺")])
+    ]
+    engine.register_strategy(
+        _BackfillAwareStrategy(
+            "search",
+            [film] if backfill else [film, clay],
+            backfill_result=[clay] if backfill else [],
+        )
+    )
+
+    results = await engine.discover(_build_profile(), limit=2)
+
+    assert [(item.topic_key, item.topic_group) for item in results] == [
+        ("底片冲洗", "摄影"),
+        ("陶瓷手作", "陶艺"),
+    ]
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["", "入门"])
+async def test_direct_discovery_reuses_topic_vectors_until_backfill_finishes(suffix: str) -> None:
+    wood, sky, clay = [label + suffix for label in ["木工", "天文", "陶艺"]]
+    embeddings = _CountingEmbeddingService({wood: [1, 0, 0], sky: [0, 1, 0], clay: [0, 0, 1]})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(
+            bvid=f"BVbucket{i}",
+            title=f"作品 {i}",
+            topic_key=key,
+            topic_group=group,
+            source_strategy="search",
+            relevance_score=0.96 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate([("榫卯", wood), (sky, ""), (f" {sky} ", ""), (clay, "")])
+    ]
+    engine.register_strategy(_BackfillAwareStrategy("search", items[:3], backfill_result=items[3:]))
+
+    for _ in range(2):
+        embeddings.calls.clear()
+        results = await engine.discover(_build_profile(), limit=4, fully_parallel=True)
+        assert {r.bvid for r in results} == {r.bvid for r in items}
+        assert sorted(embeddings.calls) == ([sky, wood, clay] if suffix else [])
+        assert {r.topic_key for r in results} == {"榫卯", sky, f" {sky} ", clay}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unusable", [[], [0.0, 0.0], [float("nan"), 1.0]])
+async def test_topic_vector_miss_can_recover_in_backfill(unusable: list[float]) -> None:
+    class RecoveringVectors(_CountingEmbeddingService):
+        async def embed(self, text: str) -> list[float]:
+            if text == "天文入门" and text not in self.calls:
+                self.calls.append(text)
+                return unusable
+            return await super().embed(text)
+
+    embeddings = RecoveringVectors({"天文": [1, 0], "天文入门": [1, 0.05]})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(
+            bvid=f"BVretry{i}",
+            title=key,
+            topic_key=key,
+            topic_group=group,
+            source_strategy="search",
+            relevance_score=0.96 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate([("星图", "天文"), ("天文入门", ""), ("星轨", "天文")])
+    ]
+    engine.register_strategy(_BackfillAwareStrategy("search", items[:2], backfill_result=items[2:]))
+    results = await engine.discover(_build_profile(), limit=3, fully_parallel=True)
+    assert embeddings.calls == ["天文", "天文入门", "天文入门"]
+    assert len(results) == 3
+    assert all(item.topic_group == "天文" for item in results)
+
+
+@pytest.mark.asyncio
+async def test_unclassified_topics_share_selection_buckets_without_losing_source_words(
+    tmp_path: Path,
+) -> None:
+    class AllItems(_RecordingStrategy):
+        async def discover(self, profile: SoulProfile, limit: int = 20) -> list[DiscoveredContent]:
+            return list(self._result)
+
+    vectors = _CountingEmbeddingService({"陶艺": [1, 0], "陶艺拉坯": [1, 0.06], "木工": [0, 1]})
+    db = Database(tmp_path / "selection.db")
+    db.initialize()
+    engine = ContentDiscoveryEngine(embedding_service=vectors, database=db)
+    labels = [" 陶艺 ", "陶艺拉坯", "木工"]
+    items = [
+        DiscoveredContent(
+            bvid=f"BVlocal{i}",
+            title=f"作品 {i}",
+            topic_key=key,
+            source_strategy="search",
+            relevance_score=0.94 - 0.01 * i,
+        )
+        for i, key in enumerate(labels)
+    ]
+    engine.register_strategy(AllItems("search", items))
+    results = await engine.discover(_build_profile(), limit=2)
+    assert [r.bvid for r in results] == ["BVlocal0", "BVlocal2"]
+    assert [r.topic_key for r in results] == [" 陶艺 ", "木工"]
+    assert [r.topic_key for r in items] == labels
+    assert all(not r.topic_group for r in items)
+    assert results[0] is items[0]
+    cached = db.get_cached_content(limit=3)
+    assert {row["bvid"]: row["topic_key"].strip() for row in cached} == {
+        "BVlocal0": "陶艺",
+        "BVlocal2": "木工",
+    }
+
+
+@pytest.mark.asyncio
+async def test_backfill_retains_alias_sources_with_the_same_id_on_different_platforms() -> None:
+    vectors = _CountingEmbeddingService(
+        {"陶艺": [1, 0], "陶艺拉坯": [1, 0.05], "木工": [0, 1], "木工入门": [0.05, 1]}
+    )
+    engine = ContentDiscoveryEngine(embedding_service=vectors)
+    items = [
+        DiscoveredContent(
+            content_id=str(i % 2),
+            source_platform="youtube" if i < 2 else "x",
+            title=f"作品 {i}",
+            topic_key=key,
+            source_strategy="search",
+            relevance_score=0.92 - 0.01 * i,
+        )
+        for i, key in enumerate(["陶艺", "陶艺拉坯", "木工", "木工入门"])
+    ]
+    engine.register_strategy(_BackfillAwareStrategy("search", items[:2], backfill_result=items[2:]))
+    results = await engine.discover(_build_profile(), limit=4, fully_parallel=True)
+    assert {(r.source_platform, r.content_id): r.topic_key for r in results} == {
+        ("youtube", "0"): "陶艺",
+        ("youtube", "1"): "陶艺拉坯",
+        ("x", "0"): "木工",
+        ("x", "1"): "木工入门",
+    }
+    assert {id(r) for r in results} == {id(r) for r in items}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("group", "topic"),
+    [("木工", "天文"), ("故事", "事故"), ("art", "party"), ("桌面游戏", "面包烘焙")],
+)
+async def test_unrelated_source_keys_do_not_inherit_a_group_from_coincident_vectors(
+    group: str, topic: str
+) -> None:
+    embeddings = _CountingEmbeddingService({group: _MATCH_VEC, topic: _MATCH_VEC})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings)
+    items = [
+        DiscoveredContent(
+            bvid=f"BVloose{i}",
+            title=f"作品 {i}",
+            topic_key=key,
+            topic_group=label,
+            source_strategy="search",
+        )
+        for i, (key, label) in enumerate([("来源", group), (topic, "")])
+    ]
+    engine.register_strategy(_RecordingStrategy("search", items))
+    results = await engine.discover(_build_profile(), limit=2)
+    assert {r.topic_key: r.topic_group for r in results} == {"来源": group, topic: ""}
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_short_label_uses_ordered_evidence_and_leaves_a_tied_group_empty(
+    reverse: bool,
+) -> None:
+    groups = ["人工智能", "胶片摄影", "风景摄影", "Rust"]
+    if reverse:
+        groups.reverse()
+    candidates = ["人工智能入门", "摄影入门", "Rust 编程", "胶片冲洗摄影"]
+    values = {g.lower(): [1.0, 0.0] for g in groups}
+    values.update({s.lower(): [1.0, 0.6] for s in candidates})
+    values["摄影入门"] = [1.0, 0.0]
+    engine = ContentDiscoveryEngine(embedding_service=_CountingEmbeddingService(values))
+    entries = [(f"来源 {g}", g) for g in groups] + [(k, "") for k in candidates]
+    items = [
+        DiscoveredContent(
+            bvid=f"BVlabel{i}",
+            title=f"作品 {i}",
+            source_strategy="search",
+            topic_key=key,
+            topic_group=group,
+            relevance_score=0.95 - 0.01 * i,
+        )
+        for i, (key, group) in enumerate(entries)
+    ]
+    engine.register_strategy(_RecordingStrategy("search", items))
+    results = await engine.discover(_build_profile(), limit=len(items))
+    assert {r.topic_key: r.topic_group for r in results if r.topic_key in candidates} == {
+        "人工智能入门": "人工智能",
+        "摄影入门": "",
+        "Rust 编程": "Rust",
+        "胶片冲洗摄影": "胶片摄影",
+    }
+
+
+@pytest.mark.asyncio
+async def test_partial_overlap_can_space_cards_without_inferring_a_persistent_group() -> None:
+    def contents(group: str) -> list[DiscoveredContent]:
+        return [
+            DiscoveredContent(
+                bvid=f"BVbread{i}",
+                title=f"作品 {i}",
+                source_strategy="search",
+                topic_key=key,
+                topic_group=group if i == 0 else "",
+                relevance_score=0.95 - 0.01 * i,
+            )
+            for i, key in enumerate(["面包烘焙", "手工烤面包", "陶艺"])
+        ]
+
+    for group in ("", "面包烘焙"):
+        vectors = _CountingEmbeddingService({"面包烘焙": [1, 0], "手工烤面包": [1, 0.6]})
+        engine = ContentDiscoveryEngine(embedding_service=vectors)
+        items = contents(group)
+        engine.register_strategy(_RecordingStrategy("search", items))
+        result = await engine.discover(_build_profile(), limit=3)
+        assert not items[1].topic_group
+        assert items[1].topic_key == "手工烤面包"
+        if not group:
+            assert [x.topic_key for x in result] == ["面包烘焙", "陶艺", "手工烤面包"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_embeddings", [True, False])
+async def test_direct_discovery_matches_exact_group_before_a_tied_vector(
+    with_embeddings: bool,
+) -> None:
+    embeddings = _CountingEmbeddingService({"陶艺": _MATCH_VEC, "film": _MATCH_VEC})
+    engine = ContentDiscoveryEngine(embedding_service=embeddings if with_embeddings else None)
+    labels = [("茶碗", "陶艺"), ("冲洗", "Film"), (" film ", ""), ("", "")]
+    engine.register_strategy(
+        _RecordingStrategy(
+            "search",
+            [
+                DiscoveredContent(
+                    bvid=f"BVgroup{i}",
+                    title=f"作品 {i}",
+                    topic_key=key,
+                    topic_group=group,
+                    source_strategy="search",
+                    relevance_score=0.95 - 0.01 * i,
+                )
+                for i, (key, group) in enumerate(labels)
+            ],
+        )
+    )
+
+    results = await engine.discover(_build_profile(), limit=4)
+
+    assert {item.topic_key: item.topic_group for item in results} == {
+        "茶碗": "陶艺",
+        "冲洗": "Film",
+        " film ": "Film",
+        "": "",
+    }
+    assert not embeddings.calls
+
+
+@pytest.mark.asyncio
 async def test_discovery_engine_compresses_repeated_topic_keys_in_pool() -> None:
     class _UnlimitedStrategy(_RecordingStrategy):
         async def discover(self, profile: SoulProfile, limit: int = 20) -> list[DiscoveredContent]:
@@ -3729,6 +4646,158 @@ async def test_evaluate_content_batch_splits_once_after_first_parse_failure() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sparse-json", "production"])
+async def test_evaluation_retry_budget_reaches_the_other_half_before_descending(
+    transport: str,
+) -> None:
+    class _UnavailablePrefix(_DynamicBatchLLMService):
+        async def complete_structured_task(self, *, user_input: str, **kwargs: Any) -> object:
+            items = _batch_prompt_items(user_input)
+            if any(str(item["title"]).startswith("坏") for item in items):
+                self.user_inputs.append(user_input)
+                return _SlowResponse("not json")
+            return await super().complete_structured_task(
+                user_input=user_input, system_instruction=kwargs["system_instruction"]
+            )
+
+    llm = _UnavailablePrefix()
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+    batch = _split_retry_contents(16, prefix="BREADTH")
+    for item in batch[:8]:
+        item.title = "坏" + item.title
+    valid: set[int] = set()
+    scores = await engine._evaluate_batch(
+        batch, _build_profile(), apply_batch_caps=False, valid_score_indices=valid
+    )
+    assert scores == [0.0] * 8 + [0.8] * 8
+    assert valid == set(range(8, 16))
+    assert [len(_batch_prompt_items(user)) for user in llm.user_inputs[:3]] == [16, 8, 8]
+    assert len(llm.user_inputs) <= 7
+    assert all(item.relevance_reason == "ok" for item in batch[8:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_seen", [False, True])
+async def test_batch_retry_omits_candidates_viewed_while_waiting_for_scores(
+    all_seen: bool,
+) -> None:
+    database = _RecentViewedDatabase(set())
+    sent: list[list[str]] = []
+
+    class PartialResponse:
+        async def complete_structured_task(self, *, user_input: str, **kwargs: object) -> object:
+            rows = _batch_prompt_items(user_input)
+            sent.append([row["title"] for row in rows])
+            if len(sent) == 1:
+                database.viewed_content_keys.add("bilibili:BVrecent")
+                if all_seen:
+                    database.viewed_content_keys.add("youtube:BVrecent")
+                rows = rows[:1]
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": row["id"], "score": 0.81, "reason": row["title"]}
+                        for row in reversed(rows)
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=PartialResponse(), database=database, eval_prefilter_mode="off"
+    )
+    cards = [
+        DiscoveredContent(bvid="BVdone", title="已答"),
+        DiscoveredContent(bvid="BVrecent", title="刚看过", relevance_score=0.92),
+        DiscoveredContent(source_platform="yt", content_id="BVrecent", title="同号课程"),
+    ]
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), source_context="mixed")
+    assert sent == [["已答", "刚看过", "同号课程"]] + ([] if all_seen else [["同号课程"]])
+    assert scores == [0.81, 0.0, 0.0 if all_seen else 0.81]
+    assert cards[1].relevance_score == 0
+    assert cards[1].relevance_reason != "evaluation_response_missing"
+    assert cards[0].relevance_reason == "已答"
+    if not all_seen:
+        assert cards[2].relevance_reason == "同号课程"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip_second", [True, False])
+async def test_waiting_batch_rechecks_seen_keys_and_preserves_original_positions(
+    skip_second: bool,
+) -> None:
+    database = _RecentViewedDatabase(set())
+    cards = _split_retry_contents(9, prefix="WAIT")
+    seen = {3, 4, 5} if skip_second else {3, 5}
+
+    class Delayed(_DynamicBatchLLMService):
+        async def complete_structured_task(
+            self, *, inject_core_memory: bool, **kwargs: Any
+        ) -> object:
+            assert not inject_core_memory
+            response = await super().complete_structured_task(**kwargs)
+            if len(self.user_inputs) == 1:
+                database.viewed_content_keys.update(cards[i].item_key for i in seen)
+            return response
+
+    llm = Delayed()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        database=database,
+        eval_prefilter_mode="off",
+        eval_batch_concurrency=1,
+    )
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=3)
+    assert [len(_batch_prompt_items(prompt)) for prompt in llm.user_inputs] == (
+        [3, 3] if skip_second else [3, 1, 3]
+    )
+    assert scores == [0.0 if i in seen else 0.8 for i in range(9)]
+    assert all(cards[i].relevance_reason != "evaluation_response_missing" for i in seen)
+
+    database.viewed_content_keys.clear()
+    assert await engine.evaluate_content_batch(cards, _build_profile(), batch_size=3) == [0.8] * 9
+    assert [row["title"] for row in _batch_prompt_items(llm.user_inputs[-1])] == [
+        cards[i].title for i in sorted(seen)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_seen_retry_filter_does_not_block_explicit_pool_reevaluation() -> None:
+    items = _split_retry_contents(2, prefix="ARCHIVE")
+    database = _RecentViewedDatabase({item.bvid for item in items})
+    llm = _SplitRetryBatchLLMService(invalid_batch_calls={1})
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, database=database, evaluation_candidate_transport="production"
+    )
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.0, 0.0]
+    assert not llm.batch_call_sizes
+
+    await engine.evaluate_cached_content_batch(items, _build_profile())
+    assert llm.batch_call_sizes == [2, 1, 1]
+    assert [item.relevance_score for item in items] == [0.73, 0.73]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("size", [1, 2])
+async def test_evaluation_never_repeats_an_exhausted_singleton(size: int, reasoning: bool) -> None:
+    llm = _SplitRetryBatchLLMService(
+        invalid_all_batches=not reasoning, reasoning_budget_all_batches=reasoning
+    )
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport="production")
+    items = _split_retry_contents(size, prefix="STOP")
+    for item in items:
+        item.relevance_score = 0.9
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.0] * size
+    assert llm.batch_call_sizes == ([1] if size == 1 else [2, 1, 1])
+    assert all(item.relevance_score == 0 for item in items)
+    assert all(item.relevance_reason == "evaluation_response_missing" for item in items)
+    # A later independent request is allowed to recover. Failed rows are not cached.
+    llm.invalid_all_batches = llm.reasoning_budget_all_batches = False
+    assert await engine.evaluate_content_batch(items, _build_profile()) == [0.73] * size
+    assert llm.batch_call_sizes[-1] == size
+
+
+@pytest.mark.asyncio
 async def test_evaluate_content_batch_persistent_parse_failure_bounded_retry_zeroes() -> None:
     llm_service = _SplitRetryBatchLLMService(invalid_all_batches=True)
     engine = ContentDiscoveryEngine(
@@ -3750,19 +4819,177 @@ async def test_evaluate_content_batch_persistent_parse_failure_bounded_retry_zer
 
 
 @pytest.mark.asyncio
-async def test_evaluate_content_batch_rate_limit_propagates_without_split_retry() -> None:
+@pytest.mark.parametrize("size", [16, 65])
+async def test_evaluate_content_batch_rate_limit_propagates_without_split_retry(size: int) -> None:
     llm_service = _SplitRetryBatchLLMService(rate_limit_batch_calls={1})
     engine = ContentDiscoveryEngine(
         llm_service=llm_service,
         evaluation_candidate_transport="production",
     )
-    contents = _split_retry_contents(16, prefix="LIMIT")
+    contents = _split_retry_contents(size, prefix="LIMIT")
 
     with pytest.raises(LLMProviderExecutionError):
         await engine.evaluate_content_batch(contents, _build_profile(), batch_size=16)
 
     assert llm_service.batch_call_sizes == [16]
     assert llm_service.single_calls == 0
+
+
+async def test_cancelled_evaluation_finishes_inflight_cleanup_before_returning() -> None:
+    release = asyncio.Event()
+    cleaned = asyncio.Event()
+    calls = 0
+
+    class _Provider:
+        async def complete_structured_task(self, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                try:
+                    await release.wait()
+                finally:
+                    await asyncio.sleep(0)
+                    cleaned.set()
+            raise asyncio.CancelledError
+
+    engine = ContentDiscoveryEngine(llm_service=_Provider())
+    contents = _split_retry_contents(10, prefix="SIBLING")
+    try:
+        async with asyncio.timeout(15):
+            with pytest.raises(asyncio.CancelledError):
+                await engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+        assert cleaned.is_set()
+        assert calls == 2
+    finally:
+        release.set()
+
+
+async def test_evaluation_reuses_inflight_scores_after_a_sibling_fails() -> None:
+    release = asyncio.Event()
+    failed = asyncio.Event()
+    failure = LLMProviderExecutionError("429 rate limit")
+    calls = 0
+
+    class _Provider(_DynamicBatchLLMService):
+        async def complete_structured_task(
+            self, *, system_instruction: str, user_input: str, **kwargs: object
+        ) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()
+            elif calls == 2:
+                failed.set()
+                raise failure
+            return await super().complete_structured_task(
+                system_instruction=system_instruction, user_input=user_input
+            )
+
+    engine = ContentDiscoveryEngine(llm_service=_Provider())
+    contents = _split_retry_contents(8, prefix="CACHED")
+    async with asyncio.timeout(15):
+        task = asyncio.create_task(
+            engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+        )
+        await failed.wait()
+        release.set()
+        with pytest.raises(LLMProviderExecutionError) as error:
+            await task
+        assert error.value is failure
+        assert calls == 2
+        scores = await engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+    assert scores == [0.8] * 8
+    assert calls == 5  # One failed request, four successful pairs.
+
+
+async def test_evaluation_does_not_split_a_sibling_after_a_concurrent_rejection() -> None:
+    release = asyncio.Event()
+    calls = 0
+    failure = LLMProviderExecutionError("429 rate limit")
+
+    class _Provider:
+        async def complete_structured_task(self, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                await release.wait()
+            elif calls == 2:
+                release.set()
+                raise failure
+            return _SlowResponse("[]")
+
+    engine = ContentDiscoveryEngine(llm_service=_Provider())
+    contents = _split_retry_contents(8, prefix="SPLIT")
+    async with asyncio.timeout(15):
+        with pytest.raises(LLMProviderExecutionError) as error:
+            await engine.evaluate_content_batch(contents, _build_profile(), batch_size=4)
+    assert error.value is failure
+    assert calls == 2
+
+
+async def test_queued_evaluation_checks_the_failure_after_getting_a_provider_slot() -> None:
+    failure = LLMProviderExecutionError("429 rate limit")
+    calls = 0
+
+    class _Provider:
+        async def complete_structured_task(self, **kwargs: object) -> object:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0)  # The second worker is queued at the semaphore.
+            raise failure
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_Provider(),
+        concurrency=DiscoveryConcurrencyController(
+            bilibili_request_concurrency=1, llm_evaluation_concurrency=1
+        ),
+    )
+    with pytest.raises(LLMProviderExecutionError) as error:
+        await engine.evaluate_content_batch(
+            _split_retry_contents(6, prefix="WAIT"), _build_profile(), batch_size=2
+        )
+    assert error.value is failure
+    assert calls == 1
+
+
+async def test_caller_cancellation_releases_both_evaluators_before_retry() -> None:
+    started = asyncio.Event()
+    ready = asyncio.Event()
+    active = 0
+
+    class _Provider(_DynamicBatchLLMService):
+        async def complete_structured_task(
+            self, *, system_instruction: str, user_input: str, **kwargs: object
+        ) -> object:
+            nonlocal active
+            active += 1
+            try:
+                if active == 2:
+                    started.set()
+                await ready.wait()
+                return await super().complete_structured_task(
+                    system_instruction=system_instruction, user_input=user_input
+                )
+            finally:
+                await asyncio.sleep(0)
+                active -= 1
+
+    llm = _Provider()
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    contents = _split_retry_contents(6, prefix="RENEW")
+    async with asyncio.timeout(15):
+        task = asyncio.create_task(
+            engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert active == 0
+        ready.set()
+        scores = await engine.evaluate_content_batch(contents, _build_profile(), batch_size=2)
+    assert scores == [0.8] * len(contents)
+    assert len(llm.user_inputs) == 3
 
 
 @pytest.mark.asyncio
@@ -4052,6 +5279,36 @@ async def test_evaluate_content_normalizes_reason_before_caching_it() -> None:
 
 
 @pytest.mark.asyncio
+async def test_evaluation_ignores_nested_scores_and_retries_only_the_cut_row() -> None:
+    class _Partial(_DynamicBatchLLMService):
+        async def complete_structured_task(self, *, user_input: str, **kwargs: Any) -> object:
+            self.user_inputs.append(user_input)
+            if len(self.user_inputs) == 1:
+                return _SlowResponse(
+                    '结果如下\n{"examples":[{"id":"0","score":0.99}],"results":['
+                    '{"id":"2","score":0.18,"reason":"第三条"},'
+                    '{"id":"0","score":0.57,"reason":"第一条"},'
+                    '{"id":"1","score":0.6'
+                )
+            return _SlowResponse('[{"id":"0","score":0.74,"reason":"第二条"}]')
+
+    service = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=service)
+    batch = _split_retry_contents(3, prefix="CUT")
+
+    scores = await engine.evaluate_content_batch(batch, _build_profile())
+
+    assert scores == [0.57, 0.74, 0.18]
+    assert [c.relevance_reason for c in batch] == ["第一条", "第二条", ""]
+    assert [
+        [item["title"] for item in _batch_prompt_items(user)] for user in service.user_inputs
+    ] == [
+        [item.title for item in batch],
+        [batch[1].title],
+    ]
+
+
+@pytest.mark.asyncio
 async def test_evaluate_batch_retries_only_missing_keyed_members() -> None:
     class _PartialLLM:
         def __init__(self) -> None:
@@ -4088,6 +5345,134 @@ async def test_evaluate_batch_retries_only_missing_keyed_members() -> None:
     ]
     assert await engine._evaluate_batch(batch, _build_profile()) == [0.8] * 4
     assert llm.request_ids == [("A", "B", "C", "D"), ("C", "D")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sparse-json", "production"])
+@pytest.mark.parametrize("bad_member", ["null", '{"score":}', '{"score":0.91,"reason":broken}'])
+async def test_bad_member_only_retries_its_own_candidate(transport: str, bad_member: str) -> None:
+    class _Partial:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        async def complete_structured_task(self, *, user_input: str, **_: Any) -> object:
+            items = _batch_prompt_items(user_input)
+            self.calls.append([str(item["title"]) for item in items])
+            rows: list[object] = []
+            for item in reversed(items):
+                title = str(item["title"])
+                if len(self.calls) == 1 and title == "B":
+                    rows.append(None)
+                    continue
+                key = "id" if "id" in item else "bvid"
+                rows.append({key: item[key], "score": 0.8, "reason": f"for {title}"})
+            return _SlowResponse(json.dumps({"results": rows}).replace("null", bad_member))
+
+    llm = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+    items = [DiscoveredContent(bvid=key, title=key) for key in "ABC"]
+    assert (
+        await engine._evaluate_batch(items, _build_profile(), apply_batch_caps=False) == [0.8] * 3
+    )
+    assert llm.calls == [["A", "B", "C"], ["B"]]
+    assert [item.relevance_reason for item in items] == ["for A", "for B", "for C"]
+
+
+@pytest.mark.asyncio
+async def test_sparse_scores_check_secondary_ids_locally_without_sending_them() -> None:
+    class _AliasScores:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> object:
+            assert "BV_hidden" not in user_input
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": "1", "bvid": "BV_hiddenB", "score": 0.84, "reason": "B"},
+                        {"id": "0", "bvid": "BV_hiddenB", "score": 0.99, "reason": "wrong"},
+                        {"id": "2", "content_id": "1", "score": 0.98, "reason": "ambiguous"},
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_AliasScores(), evaluation_candidate_transport="sparse-json"
+    )
+    batch = [
+        DiscoveredContent(bvid="BV_hiddenA", title="A"),
+        DiscoveredContent(bvid="BV_hiddenB", title="B"),
+        DiscoveredContent(bvid="BV_hiddenC", content_id="1", title="C"),
+    ]
+    scores = await engine._evaluate_batch(
+        batch, _build_profile(), max_extra_requests=0, apply_batch_caps=False
+    )
+    assert scores == [0.0, 0.84, 0.0]
+    assert batch[1].relevance_reason == "B"
+
+
+@pytest.mark.asyncio
+async def test_legacy_partial_id_reply_retries_only_the_missing_candidate() -> None:
+    calls: list[list[str]] = []
+
+    class _PartialScores:
+        async def complete_structured_task(self, *, user_input: str, **_: object) -> object:
+            ids = [str(item["bvid"]) for item in _batch_prompt_items(user_input)]
+            calls.append(ids)
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": key, "score": 0.8, "reason": key}
+                        for key in reversed(ids)
+                        if len(calls) > 1 or key != "B"
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_PartialScores(), evaluation_candidate_transport="production"
+    )
+    batch = [DiscoveredContent(bvid=key, title=key) for key in "ABC"]
+    await engine._evaluate_batch(batch, _build_profile(), apply_batch_caps=False)
+    assert calls == [["A", "B", "C"], ["B"]]
+    assert [item.relevance_reason for item in batch] == list("ABC")
+
+
+@pytest.mark.asyncio
+async def test_legacy_scores_never_bind_ambiguous_or_conflicting_platform_aliases() -> None:
+    class _AliasProvider:
+        async def complete_structured_task(self, **_: object) -> object:
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"content_id": "42", "score": 0.99, "reason": "ambiguous"},
+                        {"bvid": "reddit:42", "content_id": "42", "score": 0.8, "reason": "ok"},
+                        {"bvid": "BV_A", "content_id": "99", "score": 0.9, "reason": "wrong"},
+                        {"bvid": "BV_B", "score": 0.8, "reason": "first"},
+                        {"content_id": "7", "score": 0.7, "reason": "duplicate"},
+                        {"bvid": True, "score": 0.9, "reason": "boolean"},
+                    ]
+                )
+            )
+
+    engine = ContentDiscoveryEngine(
+        llm_service=_AliasProvider(), evaluation_candidate_transport="production"
+    )
+    items = [
+        DiscoveredContent(bvid="twitter:42", content_id="42", source_platform="twitter"),
+        DiscoveredContent(bvid="reddit:42", content_id="42", source_platform="reddit"),
+        DiscoveredContent(bvid="BV_A", content_id="6"),
+        DiscoveredContent(bvid="BV_B", content_id="7"),
+        DiscoveredContent(bvid="True", content_id="8"),
+    ]
+    valid: set[int] = set()
+    scores = await engine._evaluate_batch(
+        items,
+        _build_profile(),
+        max_extra_requests=0,
+        apply_batch_caps=False,
+        valid_score_indices=valid,
+    )
+    assert scores == [0.0, 0.8, 0.0, 0.0, 0.0]
+    assert valid == {1}
+    assert items[1].relevance_reason == "ok"
 
 
 @pytest.mark.asyncio
@@ -4313,6 +5698,145 @@ async def test_evaluate_batch_intra_batch_franchise_cap() -> None:
         for index, score in enumerate(cached_scores)
         if score == 0.0
     )
+
+
+@pytest.mark.asyncio
+async def test_style_ties_keep_new_topics_and_creators_without_displacing_stronger_cards() -> None:
+    topics = ["摄影"] * 7 + ["暗房", "灯光", "摄影", "打印"]
+    authors = ["甲"] * 7 + ["乙", "甲", "丙", "丁"]
+    scores = [0.92, *([0.81] * 9), 0.80]
+
+    class Scorer:
+        calls = 0
+
+        async def complete_structured_task(self, **_kwargs: object) -> object:
+            self.calls += 1
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {
+                            "id": str(i),
+                            "score": scores[i],
+                            "reason": f"细节{i}",
+                            "topic_group": topic,
+                            "style_key": "hands_on",
+                        }
+                        for i, topic in enumerate(topics)
+                    ],
+                    ensure_ascii=False,
+                )
+            )
+
+    llm = Scorer()
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    for _ in range(2):
+        cards = [
+            DiscoveredContent(
+                bvid=f"BVaerial{i}", title=f"练习{i}", author_name=author, source_strategy="search"
+            )
+            for i, author in enumerate(authors)
+        ]
+        actual = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=len(cards))
+        assert actual == [0.92, *([0.81] * 4), 0.0, 0.0, 0.81, 0.81, 0.81, 0.0]
+        assert cards[9].relevance_reason == "细节9"
+        assert not cards[6].relevance_reason
+    assert llm.calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("distinct_topics", "last_author", "swap"),
+    [
+        (True, "新作者", False),
+        (False, "新作者", True),
+        (False, " 匿名 ", False),
+        (False, " 作者0 ", False),
+    ],
+)
+async def test_style_tie_preserves_topic_and_creator_coverage(
+    distinct_topics: bool, last_author: str, swap: bool
+) -> None:
+    cards = [
+        DiscoveredContent(
+            bvid=f"BVstyle{i}",
+            title=f"练习{i}",
+            author_name=last_author if i == 8 else f"作者{i}",
+            source_strategy="search",
+        )
+        for i in range(9)
+    ]
+    llm = FakeLLMService(
+        json.dumps(
+            [
+                {
+                    "id": str(i),
+                    "score": 0.9 if i == 0 else 0.81,
+                    "reason": "同分",
+                    "topic_group": f"主题{i}" if i == 8 or distinct_topics else "摄影",
+                    "style_key": "hands_on",
+                }
+                for i in range(9)
+            ],
+            ensure_ascii=False,
+        )
+    )
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=9)
+    assert scores[:7] == [0.9, *([0.81] * 6)]
+    assert scores[7:] == ([0.0, 0.81] if swap else [0.81, 0.0])
+
+
+@pytest.mark.asyncio
+async def test_style_tie_does_not_discard_a_tagged_card_only_for_an_untagged_creator() -> None:
+    cards = [
+        DiscoveredContent(bvid=f"BVneutral{i}", title=f"练习{i}", up_mid=1 if i < 8 else 2)
+        for i in range(9)
+    ]
+    llm = FakeLLMService(
+        json.dumps(
+            [
+                {
+                    "id": str(i),
+                    "score": 0.81,
+                    "reason": "细节",
+                    "topic_group": "摄影" if i < 8 else "",
+                    "style_key": "hands_on",
+                }
+                for i in range(9)
+            ],
+            ensure_ascii=False,
+        )
+    )
+    engine = ContentDiscoveryEngine(llm_service=llm)
+    scores = await engine.evaluate_content_batch(cards, _build_profile(), batch_size=9)
+    assert scores == [*([0.81] * 8), 0.0]
+
+
+@pytest.mark.asyncio
+async def test_lower_scored_duplicate_cannot_displace_the_only_strong_card_on_a_topic() -> None:
+    topics = ["摄影"] * 7 + ["暗房", "灯光", "暗房"]
+    cards = [DiscoveredContent(bvid=f"BVkeeper{i}", title=f"练习{i}") for i in range(10)]
+    llm = FakeLLMService(
+        json.dumps(
+            [
+                {
+                    "id": str(i),
+                    "score": 0.81 if i < 9 else 0.55,
+                    "reason": "细节",
+                    "topic_group": topic,
+                    "style_key": "hands_on" if i < 9 else "story_immersion",
+                }
+                for i, topic in enumerate(topics)
+            ],
+            ensure_ascii=False,
+        )
+    )
+
+    scores = await ContentDiscoveryEngine(llm_service=llm).evaluate_content_batch(
+        cards, _build_profile(), batch_size=10
+    )
+
+    assert scores == [*([0.81] * 6), 0.0, 0.81, 0.81, 0.55]
 
 
 @pytest.mark.asyncio
@@ -4789,7 +6313,7 @@ async def test_sparse_evaluation_repairs_multi_member_results_without_ids() -> N
     assert llm.ids_by_call == [["0", "1"], ["0"], ["0"]]
 
 
-def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams() -> None:
+def test_sparse_evaluation_is_the_v10_cache_default_with_explicit_rollback_seams() -> None:
     default_engine = ContentDiscoveryEngine()
     explicit_production_engine = ContentDiscoveryEngine(evaluation_candidate_transport="production")
     sparse_engine = ContentDiscoveryEngine(evaluation_candidate_transport="sparse-json")
@@ -4834,9 +6358,9 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
     assert _DEFAULT_EVALUATION_CANDIDATE_TRANSPORT == "sparse-json"
     assert default_engine.evaluation_candidate_transport == "sparse-json"
     assert default_key == sparse_key
-    assert default_key.startswith("content-eval-v7:batch:")
+    assert default_key.startswith("content-eval-v10:batch:")
     assert default_key.endswith(":transport:sparse-json")
-    assert explicit_production_key.startswith("content-eval-v7:batch:")
+    assert explicit_production_key.startswith("content-eval-v9:batch:")
     assert ":transport:" not in explicit_production_key
     assert explicit_production_key != default_key
     assert row_key.endswith(":transport:row-wire-v1")
@@ -4852,8 +6376,8 @@ def test_sparse_evaluation_is_the_v6_cache_default_with_explicit_rollback_seams(
         content(),
         profile_digest="profile",
     )
-    assert single_key.startswith("content-eval-v7:single:")
-    old_batch_key = default_key.replace("content-eval-v7:", "content-eval-v6:", 1)
+    assert single_key.startswith("content-eval-v9:single:")
+    old_batch_key = default_key.replace("content-eval-v10:", "content-eval-v9:", 1)
     default_engine._set_eval_cache_entry(
         old_batch_key,
         (0.9, "old", "old", "deep_focus", ""),
@@ -5060,6 +6584,60 @@ async def test_evaluate_batch_uses_layered_profile_prompt_with_compacted_interes
     assert isinstance(interests, list)
     assert len(interests) == 48
     assert interests[-1]["name"] == "兴趣47"
+    assert all("first_seen" not in row and "last_seen" not in row for row in interests)
+
+
+@pytest.mark.asyncio
+async def test_sparse_evaluation_profiles_elide_blank_dates_only_on_new_wire() -> None:
+    profile = _build_profile()
+    profile.preferences.interests = [
+        InterestTag(name="艺术", category="绘画", weight=0.9, source="manual")
+    ]
+    for transport in ("production", "sparse-json"):
+        llm = _RecordingBatchLLMService()
+        engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+        await engine._evaluate_batch(
+            [DiscoveredContent(bvid="BVtitle", title="标题", description="标题")],
+            profile,
+        )
+        user = llm.user_inputs[0]
+        interests = _json_prompt_block(user, "profile_interests")
+        for key in ("interests", "interest_domains"):
+            row = interests[key][0]
+            assert row["source"] == "manual"
+            assert row["weight"] == 0.9
+            if transport == "production":
+                assert row["first_seen"] == row["last_seen"] == ""
+            else:
+                assert "first_seen" not in row and "last_seen" not in row
+        rendered = _batch_prompt_items(user)[0]
+        assert rendered["title"] == "标题"
+        if transport == "production":
+            assert rendered["description"] == "标题"
+        else:
+            assert "description" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["production", "sparse-json"])
+async def test_batch_cache_separates_replay_profile_rendering(transport: str) -> None:
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, evaluation_candidate_transport=transport, eval_prefilter_mode="off"
+    )
+    profile = _build_profile()
+    for compact in (False, True, True, False):
+        engine.compact_evaluation_json = compact
+        item = DiscoveredContent(bvid="BVreplay", title="纸飞机设计", source_strategy="search")
+        assert await engine.evaluate_content_batch([item], profile) == [0.8]
+
+    assert len(llm.user_inputs) == 2
+    normal, compacted = llm.user_inputs
+    assert normal != compacted
+    assert _json_prompt_block(normal, "profile_interests") == _json_prompt_block(
+        compacted, "profile_interests"
+    )
+    assert _batch_prompt_items(normal) == _batch_prompt_items(compacted)
 
 
 @pytest.mark.asyncio
@@ -5283,6 +6861,515 @@ async def test_eval_cache_rechecks_content_when_negative_exemplars_change() -> N
 
 
 @pytest.mark.asyncio
+async def test_eval_keeps_negative_feedback_and_reuses_scores_across_clock_formats() -> None:
+    first = _negative_row(1, "昨天的带货")
+    second = {**_negative_row(2, "今天的收费课"), "created_at": "2026-05-17T20:00:00+08:00"}
+    db = _StubNegativeExemplarsDatabase(rows=[second, first])
+    llm = _RecordingBatchLLMService(response='[{"score": 0.72, "reason": "兴趣相关"}]')
+    engine = ContentDiscoveryEngine(llm_service=llm, database=db)
+    profile = _build_profile()
+
+    async def evaluate() -> list[float]:
+        content = DiscoveredContent(bvid="BVclock", title="候选", source_strategy="search")
+        return await engine.evaluate_content_batch([content], profile)
+
+    assert await evaluate() == [0.72]
+    assert "昨天的带货" in llm.user_inputs[0]
+    assert "今天的收费课" in llm.user_inputs[0]
+    second["created_at"] = "2026-05-17 12:00:00"
+    db.bump_latest_event_id()
+    assert await evaluate() == [0.72]
+    assert db.query_calls == 2
+    assert len(llm.user_inputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_evaluation_drops_a_corrected_anchor_without_replaying_unrelated_events(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "anchors.db")
+    db.initialize()
+    try:
+        llm = _RecordingBatchLLMService(response='[{"score": 0.72, "reason": "兴趣相关"}]')
+        engine = ContentDiscoveryEngine(llm_service=llm, database=db)
+        profile = _build_profile()
+        candidate = DiscoveredContent(bvid="BVnew", title="新书速递", source_strategy="search")
+
+        def feedback(kind: str, **extra: object) -> None:
+            db.insert_event(
+                "feedback",
+                title="好书预约课",
+                source_platform="bilibili",
+                metadata={"bvid": "BVprevious", "feedback_type": kind, **extra},
+            )
+
+        feedback("dislike")
+        await engine.evaluate_content_batch([candidate], profile)
+        assert "好书预约课" in llm.user_inputs[0]
+
+        feedback("comment")
+        feedback("like", profile_inactive=True)
+        await engine.evaluate_content_batch([candidate], profile)
+        assert len(llm.user_inputs) == 1
+
+        feedback("like")
+        await engine.evaluate_content_batch([candidate], profile)
+        assert len(llm.user_inputs) == 2
+        assert "<negative_examples>" not in llm.user_inputs[-1]
+        assert "好书预约课" not in llm.user_inputs[-1]
+
+        feedback("like")
+        await engine.evaluate_content_batch([candidate], profile)
+        assert len(llm.user_inputs) == 2
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def fixed_eval_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "openbiliclaw.llm.prompts.content_evaluation_clock",
+        lambda: ("2026-07-09T10:15:00Z", "2026-07-09T10:00:00Z"),
+    )
+
+
+def _overlapping_items() -> list[DiscoveredContent]:
+    return [
+        DiscoveredContent(bvid=f"BV{index}", title=title, source_strategy="search")
+        for index, title in enumerate(("冰川地貌", "岩石鉴定"))
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sparse-json", "production"])
+async def test_overlapping_evaluations_score_an_identical_batch_once(
+    fixed_eval_time: None, transport: str
+) -> None:
+    llm = _ConcurrentBatchLLMService(delay=0)
+    engine = ContentDiscoveryEngine(llm_service=llm, evaluation_candidate_transport=transport)
+    copies = [_overlapping_items() for _ in range(4)]
+    scores = await asyncio.gather(
+        *(engine.evaluate_content_batch(items, _build_profile()) for items in copies)
+    )
+    assert len(llm.user_inputs) == 1
+    assert scores == [[0.8, 0.8]] * 4
+    assert all(item.relevance_reason == "ok" for items in copies for item in items)
+    copies[0][0].relevance_reason = "local change"
+    cached = _overlapping_items()
+    assert await engine.evaluate_content_batch(cached, _build_profile()) == [0.8, 0.8]
+    assert copies[1][0].relevance_reason == cached[0].relevance_reason == "ok"
+    assert len(llm.user_inputs) == 1
+
+
+class _HeldBatchLLM(_DynamicBatchLLMService):
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.attempts = 0
+        self.reject_first = False
+
+    async def complete_structured_task(self, **kwargs: Any) -> object:
+        self.attempts += 1
+        if self.attempts == 1:
+            self.started.set()
+            await self.release.wait()
+            if self.reject_first:
+                raise LLMProviderExecutionError("temporarily unavailable")
+        return await super().complete_structured_task(
+            system_instruction=kwargs["system_instruction"], user_input=kwargs["user_input"]
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["order", "topic", "profile", "negative", "second", "mixed"])
+async def test_overlapping_evaluations_keep_separate_evidence_and_uncacheable_batches(
+    fixed_eval_time: None, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    rows: list[dict[str, object]] = []
+    db = _StubNegativeExemplarsDatabase(rows)
+    provider = _HeldBatchLLM()
+    engine = ContentDiscoveryEngine(llm_service=provider, database=db)
+    first, other = _overlapping_items(), _overlapping_items()
+    profile = _build_profile()
+    if change == "mixed":
+        first[0].source_strategy = other[0].source_strategy = "trending"
+    async with asyncio.timeout(15):
+        sender = asyncio.create_task(engine.evaluate_content_batch(first, _build_profile()))
+        try:
+            await provider.started.wait()
+            if change == "order":
+                other.reverse()
+            elif change == "topic":
+                other[0].title = "冰上攀岩"
+            elif change == "profile":
+                profile.preferences.interests[0].name = "地球科学"
+            elif change == "negative":
+                rows.append(_negative_row(1, "地理知识付费课程"))
+                db.bump_latest_event_id()
+            elif change == "second":
+                monkeypatch.setattr(
+                    "openbiliclaw.llm.prompts.content_evaluation_clock",
+                    lambda: ("2026-07-09T10:15:01Z", "2026-07-09T10:00:00Z"),
+                )
+            assert await engine.evaluate_content_batch(other, profile) == [0.8, 0.8]
+        finally:
+            provider.release.set()
+            await sender
+    assert provider.attempts == 2
+    if change == "negative":
+        assert "<negative_examples>" in provider.user_inputs[0]
+        assert "<negative_examples>" not in provider.user_inputs[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interruption", ["cancel_sender", "cancel_reader", "reject"])
+async def test_overlapping_evaluations_survive_cancellation_or_provider_failure(
+    fixed_eval_time: None, interruption: str
+) -> None:
+    provider = _HeldBatchLLM()
+    provider.reject_first = interruption == "reject"
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def evaluate() -> list[float]:
+        return await engine.evaluate_content_batch(_overlapping_items(), _build_profile())
+
+    async with asyncio.timeout(15):
+        sender = asyncio.create_task(evaluate())
+        await provider.started.wait()
+        reader = asyncio.create_task(evaluate())
+        try:
+            # Queue an independent call after the reader so its worker can
+            # reach the provider while both identical requests are pending.
+            await engine.evaluate_content_batch(
+                _overlapping_items(), _build_profile(), source_context="probe"
+            )
+            assert provider.attempts == 2
+            if interruption == "cancel_reader":
+                reader.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reader
+                assert not sender.done()
+                provider.release.set()
+                assert await sender == [0.8, 0.8]
+            else:
+                if interruption == "cancel_sender":
+                    sender.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await sender
+                else:
+                    provider.release.set()
+                    with pytest.raises(LLMProviderExecutionError):
+                        await sender
+                assert await reader == [0.8, 0.8]
+            assert await evaluate() == [0.8, 0.8]
+            assert provider.attempts == (2 if interruption == "cancel_reader" else 3)
+        finally:
+            provider.release.set()
+            await asyncio.gather(sender, reader, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_keep_local_ids_and_reapply_caps(
+    fixed_eval_time: None,
+) -> None:
+    class _Scores(_ConcurrentBatchLLMService):
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            await super().complete_structured_task(
+                system_instruction=kwargs["system_instruction"], user_input=kwargs["user_input"]
+            )
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {
+                            "id": str(i),
+                            "score": 0.9 - i / 100,
+                            "reason": f"R{i}",
+                            "style_key": "deep_focus",
+                        }
+                        for i in reversed(range(10))
+                    ]
+                )
+            )
+
+    provider = _Scores(delay=0)
+    engine = ContentDiscoveryEngine(llm_service=provider, eval_prefilter_mode="off")
+    batches = [_split_retry_contents(10, prefix=key) for key in ("LEFT", "RIGHT")]
+    scores = await asyncio.gather(
+        *(engine.evaluate_content_batch(batch, _build_profile()) for batch in batches)
+    )
+    assert len(provider.user_inputs) == 1
+    assert scores[0] == scores[1]
+    assert sum(score > 0 for score in scores[0]) == 8
+    for label, batch in zip(("LEFT", "RIGHT"), batches, strict=True):
+        assert all(label in item.bvid for item in batch)
+        assert [item.relevance_reason for item in batch] == [f"R{i}" for i in range(8)] + ["", ""]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep", [0, 2])
+async def test_overlapping_evaluations_do_not_resend_completed_repairs(
+    fixed_eval_time: None, keep: int
+) -> None:
+    class _Partial(_DynamicBatchLLMService):
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            result = await super().complete_structured_task(
+                system_instruction=kwargs["system_instruction"], user_input=kwargs["user_input"]
+            )
+            if len(_batch_prompt_items(kwargs["user_input"])) == 4:
+                assert isinstance(result, _SlowResponse)
+                await asyncio.sleep(0)
+                return _SlowResponse(json.dumps(json.loads(result.content)[:keep]))
+            return result
+
+    provider = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=provider, eval_prefilter_mode="off")
+    scores = await asyncio.gather(
+        *(
+            engine.evaluate_content_batch(_split_retry_contents(4, prefix="G"), _build_profile())
+            for _ in range(4)
+        )
+    )
+    assert scores == [[0.8] * 4] * 4
+    sizes = [len(_batch_prompt_items(body)) for body in provider.user_inputs]
+    assert sizes == ([4, 2] if keep else [4, 2, 2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_left", [False, True])
+async def test_overlapping_evaluations_distinguish_identical_split_halves(
+    fixed_eval_time: None, missing_left: bool
+) -> None:
+    class _Twins:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                return _SlowResponse("[]")
+            if self.calls == 2 and missing_left:
+                return _SlowResponse("[]")
+            if self.calls == 3:
+                if missing_left:
+                    # Keep the right half pending as the other reader retries the left.
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                return _SlowResponse('[{"id":"0","score":0.6,"reason":"right"}]')
+            return _SlowResponse('[{"id":"0","score":0.8,"reason":"left"}]')
+
+    provider = _Twins()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def run() -> list[float]:
+        first, second = _overlapping_items()
+        second.title = first.title
+        return await engine.evaluate_content_batch([first, second], _build_profile())
+
+    left = 0.0 if missing_left else 0.8
+    assert await asyncio.gather(run(), run()) == [[left, 0.6], [0.8, 0.6]]
+    assert provider.calls == (4 if missing_left else 3)
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_keep_unresolved_repairs_open(
+    fixed_eval_time: None,
+) -> None:
+    class _Interrupted:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                return _SlowResponse('[{"id":"0","score":0.7,"reason":"first"}]')
+            if self.calls == 2:
+                return _SlowResponse("[]")
+            return _SlowResponse('[{"id":"0","score":0.9,"reason":"second"}]')
+
+    provider = _Interrupted()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+    scores = await asyncio.gather(
+        *(engine.evaluate_content_batch(_overlapping_items(), _build_profile()) for _ in range(2))
+    )
+    assert sorted(scores) == [[0.7, 0.0], [0.7, 0.9]]
+    assert await engine.evaluate_content_batch(_overlapping_items(), _build_profile()) == [0.7, 0.9]
+    assert provider.calls == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", ["[]", "invalid", '[{"id":"0","score":1.2,"reason":"bad"}]'])
+async def test_overlapping_evaluations_do_not_spread_an_unusable_last_reply(
+    fixed_eval_time: None, invalid: str
+) -> None:
+    class _Intermittent:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            if self.calls == 1:
+                await asyncio.sleep(0)
+                return _SlowResponse(invalid)
+            return _SlowResponse('[{"id":"0","score":0.9,"reason":"ok"}]')
+
+    provider = _Intermittent()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+    scores = await asyncio.gather(
+        *(
+            engine.evaluate_content_batch(_overlapping_items()[:1], _build_profile())
+            for _ in range(2)
+        )
+    )
+    assert sorted(scores) == [[0.0], [0.9]]
+    assert await engine.evaluate_content_batch(_overlapping_items()[:1], _build_profile()) == [0.9]
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_try_a_fresh_reply_after_two_complete_misses(
+    fixed_eval_time: None,
+) -> None:
+    class _Unreliable:
+        def __init__(self) -> None:
+            self.omitted: set[str] = set()
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            body = kwargs["user_input"]
+            if body not in self.omitted:
+                self.omitted.add(body)
+                for _ in range(3):
+                    await asyncio.sleep(0)
+                return _SlowResponse("[]")
+            return _SlowResponse(
+                json.dumps(
+                    [
+                        {"id": row["id"], "score": 0.8, "reason": "ok"}
+                        for row in _batch_prompt_items(body)
+                    ]
+                )
+            )
+
+    provider = _Unreliable()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def run() -> list[float]:
+        return await engine.evaluate_content_batch(
+            _split_retry_contents(16, prefix="LAST"), _build_profile()
+        )
+
+    a, b = await asyncio.gather(run(), run())
+    # The sender spends seven calls, the reader can recover in two half batches.
+    assert all(max(x, y) == 0.8 for x, y in zip(a, b, strict=True))
+    assert provider.calls == 9
+    calls = provider.calls
+    assert await run() == [0.8] * 16
+    assert provider.calls == calls
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_can_share_one_fresh_valid_replacement(
+    fixed_eval_time: None,
+) -> None:
+    class _BriefOutage:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            current = self.calls
+            await asyncio.sleep(0)
+            if current == 1:
+                return _SlowResponse("[]")
+            return _SlowResponse('[{"id":"0","score":0.91,"reason":"ok"}]')
+
+    provider = _BriefOutage()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+    scores = await asyncio.gather(
+        *(
+            engine.evaluate_content_batch(_overlapping_items()[:1], _build_profile())
+            for _ in range(4)
+        )
+    )
+    assert sorted(scores) == [[0.0], [0.91], [0.91], [0.91]]
+    assert provider.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_overlapping_evaluations_preserve_the_last_multi_item_attempt(
+    fixed_eval_time: None,
+) -> None:
+    class _Partial:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            self.calls += 1
+            rows = _batch_prompt_items(kwargs["user_input"])
+            if self.calls < 5:
+                rows = rows[:1]
+            for _ in range(3):
+                await asyncio.sleep(0)
+            return _SlowResponse(
+                json.dumps([{"id": row["id"], "score": 0.8, "reason": "ok"} for row in rows])
+            )
+
+    provider = _Partial()
+    engine = ContentDiscoveryEngine(llm_service=provider)
+
+    async def run() -> list[float]:
+        return await engine.evaluate_content_batch(
+            _split_retry_contents(6, prefix="PART"), _build_profile()
+        )
+
+    # Three successive partial responses have exhausted the depth budget.
+    a, b = await asyncio.gather(run(), run())
+    assert sorted([a, b]) == [[0.8] * 4 + [0.0] * 2, [0.8] * 6]
+    assert await run() == [0.8] * 6
+    assert provider.calls == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", ["title", "embedding"])
+async def test_batch_cache_binds_to_inputs_sent_before_provider_returns(edit: str) -> None:
+    embedding = _NamespacedEmbeddingService({}, fingerprint="old")
+    item = DiscoveredContent(bvid="BVedit", title="缓慢的河流", source_strategy="search")
+
+    class EditingProvider(_DynamicBatchLLMService):
+        async def complete_structured_task(self, **kwargs: Any) -> object:
+            result = await super().complete_structured_task(
+                system_instruction=kwargs["system_instruction"],
+                user_input=kwargs["user_input"],
+            )
+            if len(self.user_inputs) == 1:
+                if edit == "title":
+                    item.title = "急流中的漂流竞速"
+                else:
+                    embedding.embedding_fingerprint = "updated"
+            return result
+
+    llm = EditingProvider()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm,
+        embedding_service=embedding,
+        eval_prefilter_mode="off",
+    )
+    for _ in range(3):
+        assert await engine.evaluate_content_batch([item], _build_profile()) == [0.8]
+    assert len(llm.user_inputs) == 2
+    assert "缓慢的河流" in llm.user_inputs[0]
+    assert item.title in llm.user_inputs[1]
+    item.title = "缓慢的河流"
+    embedding.embedding_fingerprint = "old"
+    assert await engine.evaluate_content_batch([item], _build_profile()) == [0.8]
+    assert len(llm.user_inputs) == 2
+
+
+@pytest.mark.asyncio
 async def test_batch_eval_cache_rechecks_content_when_published_at_changes() -> None:
     db = _StubNegativeExemplarsDatabase(rows=[])
     llm = _RecordingBatchLLMService()
@@ -5366,6 +7453,74 @@ async def test_eval_cache_hits_for_equivalent_profile_objects() -> None:
     )
 
     assert len(llm.user_inputs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False])
+async def test_feedback_during_recall_never_rebinds_a_cached_decision(batch: bool) -> None:
+    profile = _profile_with_tail_interest()
+    hint = InsightHypothesis(hypothesis="曾经推荐铁路模型", confidence=0.9)
+    profile.active_insights = [hint]
+    title = "评测铁路模型"
+
+    class FeedbackDuringRecall(_NamespacedEmbeddingService):
+        async def embed(self, text: str) -> list[float]:
+            if text == title:
+                hint.user_verdict = "rejected"
+            return await super().embed(text)
+
+    embedding = FeedbackDuringRecall(_tail_recall_vectors(title), fingerprint="fixed")
+    batch_llm = _DynamicBatchLLMService()
+    single_llm = FakeLLMService('{"score":0.8,"reason":"matched"}')
+    engine = ContentDiscoveryEngine(
+        llm_service=batch_llm if batch else single_llm,
+        embedding_service=embedding,
+        eval_prefilter_mode="off",
+    )
+
+    async def evaluate() -> list[str]:
+        item = DiscoveredContent(bvid="BVfeedback", title=title, source_strategy="search")
+        if batch:
+            assert await engine.evaluate_content_batch([item], profile) == [0.8]
+            return batch_llm.user_inputs
+        assert await engine.evaluate_content(item, profile) == 0.8
+        return [str(call["user_input"]) for call in single_llm.calls]
+
+    first = await evaluate()
+    assert hint.user_verdict == "rejected"
+    assert hint.hypothesis in first[0]
+    second = await evaluate()
+    assert len(second) == 2
+    assert hint.hypothesis not in second[1]
+    assert len(await evaluate()) == 2
+
+
+@pytest.mark.asyncio
+async def test_rejected_insight_cannot_survive_an_evaluation_cache_hit() -> None:
+    llm = _RecordingBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=llm, database=_StubNegativeExemplarsDatabase(rows=[])
+    )
+    profile = _build_profile()
+    hint = InsightHypothesis(hypothesis="错误偏好标记", confidence=0.9)
+    profile.active_insights = [hint]
+
+    async def evaluate() -> None:
+        await engine.evaluate_content_batch(
+            [DiscoveredContent(bvid="BVverdict", title="同一候选", source_strategy="search")],
+            profile,
+        )
+
+    await evaluate()
+    assert "错误偏好标记" in llm.user_inputs[0]
+    # Even a legacy verdict-only change must invalidate the old decision.
+    hint.user_verdict = "rejected"
+    await evaluate()
+    assert len(llm.user_inputs) == 2
+    assert "错误偏好标记" not in llm.user_inputs[1]
+    profile.active_insights = []
+    await evaluate()
+    assert len(llm.user_inputs) == 2
 
 
 @pytest.mark.asyncio
@@ -6125,6 +8280,85 @@ def _tail_recall_vectors(*content_texts: str) -> dict[str, list[float]]:
     }
 
 
+@pytest.mark.parametrize("batch", [True, False])
+@pytest.mark.parametrize("use_vectors", [True, False])
+async def test_scoring_cache_checks_the_recall_text_even_when_the_teaser_is_hidden(
+    batch: bool,
+    use_vectors: bool,
+) -> None:
+    profile = _profile_with_tail_interest()
+
+    def card(description: str) -> DiscoveredContent:
+        return DiscoveredContent(
+            bvid="BVteaser",
+            title="车厢细节",
+            description=description,
+            body_text="车窗和座椅的装配",
+            source_strategy="search",
+        )
+
+    embedding = _NamespacedEmbeddingService(
+        {
+            **_tail_recall_vectors(card("").embedding_text()),
+            card("车窗").embedding_text(): _LOW_SIM_VEC,
+        },
+        fingerprint="same-model",
+    )
+    one = FakeLLMService('{"score": 0.82, "reason": "match", "topic_group": "模型"}')
+    many = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(
+        llm_service=many if batch else one,
+        embedding_service=embedding if use_vectors else None,
+        eval_prefilter_mode="off",
+    )
+    for teaser in ("", "车窗", "", "车窗"):
+        if batch:
+            await engine.evaluate_content_batch([card(teaser)], profile)
+        else:
+            await engine.evaluate_content(card(teaser), profile)
+    requests = (
+        [_batch_prompt_items(user)[0] for user in many.user_inputs]
+        if batch
+        else [_single_prompt_content_summary(str(call["user_input"])) for call in one.calls]
+    )
+    if use_vectors:
+        assert len(requests) == 2
+        assert requests[0]["related_interests"] == ["稀有铁路模型"]
+        assert "related_interests" not in requests[1]
+        assert embedding.calls.count(card("").embedding_text()) == 1
+        assert embedding.calls.count(card("车窗").embedding_text()) == 1
+    else:
+        assert len(requests) == 1
+        assert "related_interests" not in requests[0]
+    assert all(not item.get("description") for item in requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_cached", [True, False])
+async def test_repeated_title_uses_one_input_for_prefilter_and_tail_recall(
+    legacy_cached: bool,
+) -> None:
+    profile = _profile_with_tail_interest()
+    title = "车厢涂装"
+    legacy = "车厢涂装 车厢涂装"
+    expected = legacy if legacy_cached else title
+    vectors = {tag.name: _LOW_SIM_VEC for tag in profile.preferences.interests}
+    vectors.update(_tail_recall_vectors(expected))
+    embedding = _CountingEmbeddingService(vectors)
+    llm = _DynamicBatchLLMService()
+    engine = ContentDiscoveryEngine(llm_service=llm, embedding_service=embedding)
+    card = DiscoveredContent(
+        bvid="BVpaint", title=title, description=title, body_text=title, source_strategy="search"
+    )
+    scores = await engine.evaluate_content_batch([card], profile)
+
+    assert scores == [0.8]
+    assert [text for text in embedding.calls if text in {title, legacy}] == [expected, expected]
+    assert _batch_prompt_items(llm.user_inputs[0])[0]["related_interests"] == ["稀有铁路模型"]
+    assert await engine.evaluate_content_batch([card], profile) == scores
+    assert len(llm.user_inputs) == 1
+
+
 @pytest.mark.asyncio
 async def test_single_eval_recall_failure_is_not_cached_and_recovery_re_evaluates() -> None:
     profile = _profile_with_tail_interest()
@@ -6215,11 +8449,16 @@ async def test_batch_eval_partial_recall_failure_only_skips_failed_item_cache() 
 
 
 @pytest.mark.asyncio
-async def test_batch_eval_empty_interest_vector_is_not_a_stable_zero_recall() -> None:
+@pytest.mark.parametrize("invalid", ["missing", "zero-interest", "zero-content"])
+async def test_batch_eval_empty_interest_vector_is_not_a_stable_zero_recall(invalid: str) -> None:
     profile = _profile_with_tail_interest()
     content_text = "\u7a00\u6709\u94c1\u8def\u6a21\u578b \u5411\u91cf\u6062\u590d"
     vectors = _tail_recall_vectors(content_text)
-    vectors.pop("\u7a00\u6709\u94c1\u8def\u6a21\u578b")
+    unavailable = content_text if invalid == "zero-content" else "稀有铁路模型"
+    if invalid == "missing":
+        vectors.pop(unavailable)
+    else:
+        vectors[unavailable] = [0.0, 0.0]
     embedding = _NamespacedEmbeddingService(vectors, fingerprint="stable-model")
     llm = _DynamicBatchLLMService()
     engine = ContentDiscoveryEngine(
@@ -6239,7 +8478,7 @@ async def test_batch_eval_empty_interest_vector_is_not_a_stable_zero_recall() ->
     await engine.evaluate_content_batch([candidate()], profile)
     assert "related_interests" not in _batch_prompt_items(llm.user_inputs[0])[0]
 
-    embedding.vectors["\u7a00\u6709\u94c1\u8def\u6a21\u578b"] = _MATCH_VEC
+    embedding.vectors[unavailable] = _MATCH_VEC
     await engine.evaluate_content_batch([candidate()], profile)
     await engine.evaluate_content_batch([candidate()], profile)
 

@@ -110,3 +110,36 @@ async def test_xhs_empty_when_no_interests() -> None:
     llm = _RecordingLLM('{"keywords": ["x"]}')
     keywords = await generate_xhs_keywords(llm, profile, count=5)  # type: ignore[arg-type]
     assert keywords == []
+    assert llm.calls == []
+
+
+async def test_xhs_skips_archived_only_and_zero_demand_before_calling_model() -> None:
+    from openbiliclaw.soul.profile import InterestDomain, InterestSpecific, OnionProfile
+    from openbiliclaw.soul.profile_views import (
+        set_topic_lifecycle_serialization,
+        topic_lifecycle_serialization_enabled,
+    )
+
+    profile = OnionProfile()
+    profile.interest.likes = [
+        InterestDomain(
+            domain="旧节目",
+            weight=1.0,
+            state="archived",
+            specifics=[InterestSpecific(name="旧剧场", weight=0.95)],
+        ),
+    ]
+    before = topic_lifecycle_serialization_enabled()
+    try:
+        set_topic_lifecycle_serialization(True)
+        llm = _RecordingLLM('{"keywords":[]}')
+        assert await generate_xhs_keywords(llm, profile, count=1) == []
+        profile.interest.likes.append(InterestDomain(domain="风景摄影", weight=0.8))
+        assert await generate_xhs_keywords(llm, profile, count=0) == []
+        assert llm.calls == []
+        assert await generate_xhs_keywords(llm, profile, count=1) == ["风景摄影"]
+        assert len(llm.calls) == 1
+        set_topic_lifecycle_serialization(False)
+        assert await generate_xhs_keywords(llm, profile, count=1) == ["旧节目"]
+    finally:
+        set_topic_lifecycle_serialization(before)

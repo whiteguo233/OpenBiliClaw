@@ -1195,6 +1195,33 @@ async def test_chunked_analysis_recursive_recovery_does_not_expand_fanout() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_chunked_analysis_never_waits_out_a_local_budget(monkeypatch, wrapped: bool) -> None:
+    from openbiliclaw.llm.base import LLMDailyBudgetExceededError
+    from openbiliclaw.soul import preference_analyzer as module
+
+    class _BudgetService(FakeStructuredService):
+        concurrency = 1
+
+        async def complete_structured_task(self, **kwargs) -> LLMResponse:
+            self.calls.append(kwargs)
+            denied = LLMDailyBudgetExceededError("daily budget")
+            if wrapped:
+                raise LLMServiceError("budget unavailable") from denied
+            raise denied
+
+    monkeypatch.setattr(module, "PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0)
+    service = _BudgetService()
+    with pytest.raises(PreferenceAnalysisError):
+        await PreferenceAnalyzer(service).analyze_events(
+            events=[{"event_type": "view", "title": "事件"}] * 3,
+            existing_preference={},
+            event_chunk_size=1,
+        )
+    assert len(service.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_chunked_analysis_retries_transient_rate_limit(monkeypatch) -> None:
     from openbiliclaw.soul import preference_analyzer as module
 
@@ -1519,6 +1546,151 @@ async def test_automatic_budget_repacks_after_skewed_oversized_event() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("boundary", "negative", "topic"),
+    [
+        ("。", "我不", "喜欢滑雪。"),
+        ("\n", "我从来没", "喜欢滑雪。"),
+        (". ", "I do not ", "like skiing."),
+    ],
+)
+async def test_compact_dialogue_does_not_cut_negation_off_the_final_sentence(
+    boundary: str, negative: str, topic: str
+) -> None:
+    service = RejectingContextStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    # Place the old fixed cut exactly between the negation and the activity.
+    tail = (analyzer.compact_metadata_value_chars - 3 + 1) // 2
+    message = "背景" * 180 + boundary + negative + topic.ljust(tail, "x")
+    event = {
+        "event_type": "dialogue",
+        "context": "FORBIDDEN_CONTEXT",
+        "metadata": {"user_message": message},
+    }
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+    assert len(service.calls) == 2
+    prompt = service.calls[-1]
+    row = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])[0]
+    statement = row["metadata"]["user_message"]
+    assert len(statement) <= analyzer.compact_metadata_value_chars
+    assert negative + topic in statement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["over_budget", "invalid_json"])
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("padding", [0, 30, 160])
+async def test_compact_preference_keeps_the_question_and_a_late_correction(
+    reason: str, raw: bool, padding: int
+) -> None:
+    service = RejectingContextStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    start = "过去常去滑雪。"
+    correction = "现在不喜欢滑雪，只想观鸟。"
+    message = start + "这是过去的事。" * padding + correction
+    metadata = {
+        "user_message": message,
+        "context_title": "冬季运动怎么选？",
+        "anchor_ref": "subject",
+        "anchor_generation": 3,
+        "assistant_reply": "要不要看看冲浪？",
+    }
+    if raw:
+        del metadata["assistant_reply"]  # Old ledger entry has no answer.
+    event = {
+        "event_type": "dialogue",
+        "title": message[:60],
+        "context": "页面" * 13000 if reason == "over_budget" else "FORBIDDEN_CONTEXT",
+        "metadata": json.dumps(metadata) if raw else metadata,
+    }
+    original = json.dumps(event)
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+    assert json.dumps(event) == original
+    assert len(service.calls) == (1 if reason == "over_budget" else 2)
+    prompt = service.calls[-1]
+    assert "冲浪" not in prompt and "FORBIDDEN_CONTEXT" not in prompt
+    row = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])[0]
+    evidence = row["metadata"]
+    for field in ("context_title", "anchor_ref", "anchor_generation"):
+        assert evidence[field] == metadata[field]
+    statement = evidence["user_message"]
+    assert len(statement) <= analyzer.compact_metadata_value_chars
+    assert statement.startswith(start) and statement.endswith(correction)
+    if len(message) <= analyzer.compact_metadata_value_chars:
+        assert statement == message
+    else:
+        assert "..." in statement
+    assert prompt.count(start) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["dialogue", "feedback"])
+async def test_compact_preference_keeps_distinct_title_and_scopes_dialogue_fields(
+    kind: str,
+) -> None:
+    service = RejectingContextStructuredService()
+    analyzer = PreferenceAnalyzer(service, compact_metadata_value_chars=9)
+    event = {
+        "event_type": kind,
+        "title": "滑雪场",
+        "context": "FORBIDDEN_CONTEXT",
+        "metadata": {"user_message": "滑雪场开放时我更喜欢看鸟", "context_title": "主题"},
+    }
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+    prompt = service.calls[-1]
+    row = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])[0]
+    assert row["title"] == "滑雪场"
+    if kind == "dialogue":
+        assert row["metadata"]["user_message"] == "滑雪场...欢看鸟"
+    else:
+        assert "user_message" not in row["metadata"] and "context_title" not in row["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["over_budget", "invalid_json"])
+@pytest.mark.parametrize(
+    ("kind", "metadata"),
+    [
+        (
+            "feedback",
+            {"feedback_type": "dislike", "reaction": "thumbs_down", "signal_strength": -0.8},
+        ),
+        ("like", {"retracted": True, "signal_strength": 0.2}),
+        ("comment", {"comment_kind": "danmaku", "comment_text": "我更喜欢慢节奏"}),
+    ],
+)
+async def test_compact_preference_preserves_ledger_verdicts_and_user_words(
+    kind: str, metadata: dict[str, object], reason: str
+) -> None:
+    source = {"source_platform": "bilibili", "bvid": "BV_COMPACT", **metadata}
+    prompts: list[str] = []
+    for raw in [True, False]:
+        service = RejectingContextStructuredService()
+        analyzer = PreferenceAnalyzer(service)
+        stored = {**source, "unused": "无关页面状态"}
+        event = {
+            "event_type": kind,
+            "title": "旅行日记",
+            "context": "页面" * 13000 if reason == "over_budget" else "FORBIDDEN_CONTEXT",
+            "metadata": json.dumps(stored) if raw else dict(stored),
+        }
+        original = json.dumps(event)
+        await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=1)
+        assert json.dumps(event) == original
+        assert len(service.calls) == (1 if reason == "over_budget" else 2)
+        prompt = service.calls[-1]
+        prompts.append(prompt)
+        assert "无关页面状态" not in prompt and "FORBIDDEN_CONTEXT" not in prompt
+        rows = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])
+        assert len(rows) == 1
+        for key, value in source.items():
+            assert rows[0]["metadata"].get(key) == value
+        if kind == "like":
+            assert rows[0]["context"].endswith("(已撤销)")
+    assert prompts[0] == prompts[1]
+
+
+@pytest.mark.asyncio
 async def test_single_oversized_preference_event_is_compacted_before_llm_call() -> None:
     from openbiliclaw.llm.prompts import build_preference_analysis_prompt
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
@@ -1635,6 +1807,42 @@ async def test_provider_context_overflow_splits_chunk_and_retries() -> None:
 
     assert preference["interests"][0]["name"] == "科技"
     assert len(service.calls) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "requested 14290 tokens",
+        "429 tokens over the limit",
+        "超出 429 个 token",
+        "request_id=req-429f",
+        'request_id="req-429"',
+    ],
+)
+async def test_context_size_does_not_trigger_backoff_before_splitting(monkeypatch, detail) -> None:
+    from openbiliclaw.soul import preference_analyzer as module
+
+    class OverflowService(FakeStructuredService):
+        async def complete_structured_task(self, **kwargs) -> LLMResponse:
+            self.calls.append(kwargs)
+            if kwargs["user_input"].count("PAIR_TOO_LARGE") > 1:
+                raise LLMServiceError(f"maximum context length is 8192 tokens, {detail}")
+            return LLMResponse(
+                content='{"interests": [{"name": "科技", "category": "知识", "weight": 0.8}]}',
+                provider="test",
+            )
+
+    monkeypatch.setattr(module, "PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0)
+    service = OverflowService()
+    result = await PreferenceAnalyzer(service, max_prompt_chars=0).analyze_events(
+        events=[{"event_type": "view", "title": f"PAIR_TOO_LARGE {i}"} for i in range(2)],
+        existing_preference={},
+        event_chunk_size=2,
+    )
+
+    assert result["interests"][0]["name"] == "科技"
+    assert [c["user_input"].count("PAIR_TOO_LARGE") for c in service.calls] == [2, 1, 1]
 
 
 @pytest.mark.asyncio
@@ -1756,6 +1964,368 @@ async def test_analyze_events_passes_unfiltered_when_satisfaction_flag_off() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+@pytest.mark.parametrize("raw", [True, False])
+@pytest.mark.parametrize("step", [0, 1])
+async def test_preference_evidence_separates_a_bound_answer_from_the_assistant_reply(
+    view: str, raw: bool, step: int
+) -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service, cognition_prompt_view=view)
+    message = "谢谢，我不喜欢速降滑雪。\n阿B 回复：这也是我引用的话"
+    reply = "你一定很喜欢冲浪吧？"
+    prefix = f"用户在回复卡片「冬季运动」时说：{message}"
+    meta = {
+        "user_message": message,
+        "assistant_reply": reply,
+        "context_title": "冬季运动",
+        "reply_to_turn_id": "previous",
+        "anchor_ref": "question-1",
+        "anchor_generation": 8,
+        "retracted": True,
+    }
+    event = {
+        "id": 117,
+        "type": "dialogue",
+        "metadata": json.dumps(meta) if raw else meta,
+        "context": f"{prefix}\n阿B 回复：{reply}",
+    }
+    original = json.dumps(event)
+    await analyzer.analyze_events(events=[event], existing_preference={}, event_chunk_size=step)
+    assert json.dumps(event) == original
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "冲浪" not in prompt
+    assert "assistant_reply" not in prompt
+    rows = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert len(rows) == 1 and rows[0]["id"] == 117
+    assert rows[0]["context"] == prefix + "(已撤销)"
+    for key in meta.keys() - {"assistant_reply"}:
+        assert rows[0]["metadata"][key] == meta[key]
+
+
+@pytest.mark.asyncio
+async def test_preference_dialogue_keeps_unrelated_context_and_unattributed_legacy_text() -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    answer = "只保留在其他来源"
+    context = f"用户上传的引文\n阿B 回复：{answer}"
+    events = [
+        {
+            "type": "dialogue",
+            "context": context,
+            "metadata": {"user_message": "我在看木工", "assistant_reply": answer},
+        },
+        {"type": "dialogue", "metadata": {"assistant_reply": answer}},
+        {"type": "dialogue", "metadata": {"user_message": " ", "assistant_reply": answer}},
+        {"type": "feedback", "metadata": {"user_message": "内容", "assistant_reply": answer}},
+    ]
+    await analyzer.analyze_events(events=events, existing_preference={})
+    prompt = str(service.calls[0]["user_input"])
+    rows = json.loads(prompt.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert rows[0]["context"] == context
+    assert "assistant_reply" not in rows[0]["metadata"]
+    assert [row["metadata"]["assistant_reply"] for row in rows[1:]] == [answer] * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+async def test_preference_does_not_double_count_the_start_of_a_corrected_statement(
+    view: str,
+) -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service, cognition_prompt_view=view)
+    message = "我以前喜欢滑雪。" + "现在想换个方向。" * 8 + "纠正一下，我不再看滑雪了。"
+    metadata = {"source": "chat", "user_message": message, "assistant_reply": "收到"}
+    events = [
+        {
+            "id": 1,
+            "event_type": "dialogue",
+            "title": message[:60],
+            "metadata": json.dumps({**metadata, "retracted": True}),
+        },
+        {
+            "id": 2,
+            "event_type": "dialogue",
+            "title": "回复卡片「冬季」：" + message[:60],
+            "metadata": {**metadata, "anchor_ref": "card"},
+        },
+        {
+            "id": 3,
+            "event_type": "dialogue",
+            "title": message[:60],
+            "metadata": {**metadata, "source": "import"},
+        },
+    ]
+    before = json.dumps(events)
+    await analyzer.analyze_events(events=events, existing_preference={})
+    assert json.dumps(events) == before
+    assert len(service.calls) == 1
+    body = str(service.calls[0]["user_input"])
+    rows = json.loads(body.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert [row["id"] for row in rows] == [1, 2, 3]
+    assert "title" not in rows[0]
+    assert rows[0]["metadata"]["user_message"] == message
+    assert "(已撤销)" in rows[0]["context"]
+    assert rows[1]["title"] == events[1]["title"]
+    assert rows[1]["metadata"]["anchor_ref"] == "card"
+    assert rows[2]["title"] == events[2]["title"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["", "已经收到"])
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+async def test_preview_removal_cannot_make_an_old_preference_fit_again(
+    reply: str, view: str
+) -> None:
+    service = FakeStructuredService()
+    prior = {"favorite_up_users": ["旧作者" + "A" * 2000]}
+    message = "现在我只想看自然地理纪录片"
+    event = {
+        "event_type": "dialogue",
+        "title": message,
+        "metadata": {"source": "chat", "user_message": message, "assistant_reply": reply},
+    }
+    # A distinct title of the same width recovers the original admission cost.
+    full = build_preference_analysis_prompt(
+        events=[{**event, "title": "另" * len(message)}],
+        existing_preference=prior,
+        input_view=view,
+    )
+    budget = sum(len(block["content"]) for block in full) - 1
+    analyzer = PreferenceAnalyzer(service, cognition_prompt_view=view, max_prompt_chars=budget)
+    await analyzer.analyze_events(events=[event], existing_preference=prior)
+    body = str(service.calls[0]["user_input"])
+    assert body.count(message) == 1
+    assert "旧作者" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seeded", [False, True])
+async def test_preference_sizes_batches_after_removing_generated_answers(seeded: bool) -> None:
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service)
+    events = [
+        {
+            "event_type": "dialogue",
+            "title": "如何安排周末",
+            "metadata": {
+                "user_message": f"第{i}个想法，去观察候鸟。",
+                "assistant_reply": "为了旅行购买帐篷" * 4000,
+            },
+        }
+        for i in range(3)
+    ]
+    prior = {"favorite_up_users": ["既有作者"]} if seeded else {}
+    assert analyzer.planned_batch_count(events, event_chunk_size=10) == 1
+    await analyzer.analyze_events(events=events, existing_preference=prior)
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert prompt.count("去观察候鸟") == 3
+    assert "帐篷" not in prompt and "既有作者" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [4, 7])
+@pytest.mark.parametrize("boundary", ["count", "chars", "fits"])
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+async def test_filtering_chitchat_does_not_reintroduce_the_preference_seed(
+    count: int, boundary: str, view: str
+) -> None:
+    service = FakeStructuredService()
+    prior = {"disliked_topics": ["旧偏好标记" + "X" * 3000]}
+    events = [
+        {"type": "dialogue", "metadata": {"user_message": "你好", "assistant_reply": "闲聊" * 150}},
+        *[{"event_type": "view", "title": f"行为{i}"} for i in range(count - 1)],
+    ]
+    full = build_preference_analysis_prompt(
+        events=events, existing_preference=prior, input_view=view
+    )
+    budget = sum(len(message["content"]) for message in full)
+    analyzer = PreferenceAnalyzer(
+        service,
+        cognition_prompt_view=view,
+        max_prompt_chars=budget - (1 if boundary == "chars" else 0),
+    )
+    step = count if boundary == "count" else 0
+    assert analyzer.planned_batch_count(events, event_chunk_size=step) == 1
+    merged = await analyzer.analyze_events(
+        events=events, existing_preference=prior, event_chunk_size=step
+    )
+
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "闲聊" not in prompt
+    assert all(f"行为{i}" in prompt for i in range(count - 1))
+    assert ("旧偏好标记" in prompt) == (boundary == "fits")
+    assert merged["disliked_topics"] == prior["disliked_topics"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_enabled", [False, True])
+async def test_plain_dialogue_questions_do_not_use_preference_chunks(filter_enabled: bool) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service, satisfaction_filter_enabled=filter_enabled)
+    controls = [
+        {
+            "type": "dialogue",
+            "title": "助手猜的题材",
+            "metadata": json.dumps({"user_message": msg, "assistant_reply": "你喜欢旅游。"}),
+        }
+        for msg in ("你是谁？", "你好", "谢谢。", "还不确定")
+    ]
+    original = {"disliked_topics": ["剧情泄露"]}
+    assert analyzer.planned_batch_count(controls, event_chunk_size=2) == 1
+    assert (
+        await analyzer.analyze_events(
+            events=controls, existing_preference=original, event_chunk_size=2
+        )
+        == original
+    )
+    assert not service.calls
+    mixed = [
+        *controls,
+        {"event_type": "dialogue", "metadata": {"user_message": "谢谢，我喜欢植物。"}},
+        {
+            "event_type": "dialogue",
+            "metadata": {"user_message": "还不确定。", "reply_to_turn_id": "reply-1"},
+        },
+    ]
+    assert analyzer.planned_batch_count(mixed, event_chunk_size=2) == 1
+    await analyzer.analyze_events(events=mixed, existing_preference=original, event_chunk_size=2)
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "助手猜的题材" not in prompt
+    assert "喜欢植物" in prompt and "还不确定" in prompt
+    assert isinstance(controls[0]["metadata"], str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_enabled", [False, True])
+async def test_preference_budget_ignores_bare_search_buttons_but_keeps_actual_queries(
+    filter_enabled: bool,
+) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service, satisfaction_filter_enabled=filter_enabled)
+    controls = [
+        {
+            "event_type": "click",
+            "source_platform": "douyin",
+            "url": "https://www.douyin.com/jingxuan",
+            "title": "精选页标题",
+            "metadata": json.dumps(
+                {"tagName": "BUTTON", "text": "搜索", "href": None, "aweme_id": None}
+            ),
+        }
+        for _ in range(8)
+    ]
+    # Empty evidence still completes a single progress unit locally.
+    assert analyzer.planned_batch_count(controls, event_chunk_size=3) == 1
+    await analyzer.analyze_events(events=controls, existing_preference={}, event_chunk_size=3)
+    assert not service.calls
+    mixed = [
+        *controls,
+        {"event_type": "search", "source_platform": "douyin", "metadata": {"query": "蓝晒相纸"}},
+        {"event_type": "like", "source_platform": "douyin", "title": "蓝晒作品"},
+        {"event_type": "feedback", "title": "粗糙教程", "metadata": {"feedback_type": "dislike"}},
+    ]
+    assert analyzer.planned_batch_count(mixed, event_chunk_size=3) == 1
+    await analyzer.analyze_events(events=mixed, existing_preference={}, event_chunk_size=3)
+    assert len(service.calls) == 1
+    prompt = str(service.calls[0]["user_input"])
+    assert "精选页标题" not in prompt
+    assert "蓝晒相纸" in prompt and "蓝晒作品" in prompt and "粗糙教程" in prompt
+    assert isinstance(controls[0]["metadata"], str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("satisfaction_filter", [False, True])
+@pytest.mark.parametrize("snapshot", [False, True])
+async def test_preferences_reserve_chunks_for_behavior_and_keep_content_dislikes(
+    satisfaction_filter: bool,
+    snapshot: bool,
+) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service, satisfaction_filter_enabled=satisfaction_filter)
+    events = [
+        {"event_type": "hover", "title": "悬停记录"},
+        {"event_type": "reshuffle", "title": "换批记录"},
+        {
+            "event_type": "feedback",
+            "title": "猜测裁决",
+            "metadata": json.dumps({"hypothesis": "猜测裁决", "signal": "reject"}),
+        },
+        {
+            "event_type": "feedback",
+            "title": "不喜欢的教程",
+            "inferred_satisfaction": "negative",
+            "metadata": {"feedback_type": "dislike", "event_namespace": "recommendation"},
+        },
+        {
+            "event_type": "favorite",
+            "title": "收藏的食谱",
+            "metadata": {"snapshot": snapshot},
+        },
+    ]
+    await analyzer.analyze_events(events=events, existing_preference={}, event_chunk_size=3)
+    # Undated imported favorites must still be isolated from live feedback.
+    assert len(service.calls) == (2 if snapshot else 1)
+    prompts = [str(call["user_input"]) for call in service.calls]
+    if snapshot:
+        assert not any("不喜欢的教程" in p and "收藏的食谱" in p for p in prompts)
+    prompt = "".join(prompts)
+    assert "悬停记录" not in prompt and "换批记录" not in prompt and "猜测裁决" not in prompt
+    assert "不喜欢的教程" in prompt and "dislike" in prompt
+    assert "收藏的食谱" in prompt
+    assert len(events) == 5
+    if not snapshot:
+        assert analyzer.planned_batch_count(events, event_chunk_size=3) == len(service.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "events",
+    [
+        [
+            {"event_type": "scroll"},
+            {"event_type": "feedback", "metadata": {"event_namespace": "probe"}},
+        ],
+        [
+            {
+                "event_type": "click",
+                "inferred_satisfaction": "negative",
+                "satisfaction_reason": "quick_exit",
+            }
+        ],
+        [],
+    ],
+)
+async def test_empty_preference_evidence_skips_provider_and_completes_progress(
+    events: list[dict[str, object]],
+) -> None:
+    service = FakeStructuredService(LLMResponse(content="{}", provider="openai"))
+    analyzer = PreferenceAnalyzer(service)
+    likes = [{"name": "算法", "weight": 0.67}]
+    existing = {
+        "interests": likes,
+        "disliked_topics": ["营销"],
+        "_init_cognition_context": {"old": True},
+    }
+    progress = []
+
+    async def on_progress(done: int, total: int) -> None:
+        progress.append((done, total))
+
+    result = await analyzer.analyze_events(
+        events=events, existing_preference=existing, progress_callback=on_progress
+    )
+    assert service.calls == []
+    assert result == {"interests": likes, "disliked_topics": ["营销"]}
+    assert result["interests"] is not likes and "_init_cognition_context" in existing
+    assert progress == [(1, 1)]
+
+
+@pytest.mark.asyncio
 async def test_analyze_events_default_drops_quick_exit_but_keeps_explicit_dislike() -> None:
     """Default path should drop accidental quick exits but retain explicit dislikes.
 
@@ -1806,16 +2376,18 @@ async def test_analyze_events_default_drops_quick_exit_but_keeps_explicit_dislik
     assert "它说明的是「这一次」，不是「这个题材」" in str(system_instruction)
 
 
-def test_maybe_filter_events_keeps_bangumi_view_and_dislike() -> None:
+@pytest.mark.asyncio
+async def test_preference_prompt_keeps_bangumi_view_and_dislike() -> None:
     """Bangumi collection events carry no ``inferred_satisfaction`` — a 'view'
     (完成/搁置收藏 → 中性浏览) resolves to 'unknown' and must survive, while an
     explicit dislike (低评分 → feedback/dislike) must survive as negative
     evidence. The satisfaction filter runs for real here (no LLM involved);
     earlier guided-init tests bypassed this layer with a soul double, so this
-    pins the real ``_maybe_filter_events`` path for Bangumi signals."""
+    pins the actual model input for Bangumi signals."""
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalyzer
 
-    analyzer = PreferenceAnalyzer(FakeStructuredService())  # filter on by default
+    service = FakeStructuredService()
+    analyzer = PreferenceAnalyzer(service)  # filter on by default
     events = [
         # view → no inferred_satisfaction → treated as "unknown" → kept
         {
@@ -1837,9 +2409,10 @@ def test_maybe_filter_events_keeps_bangumi_view_and_dislike() -> None:
         },
     ]
 
-    kept = analyzer._maybe_filter_events(events)
+    await analyzer.analyze_events(events=events, existing_preference={})
 
-    assert kept == events, "bangumi view + explicit dislikes must all pass the filter"
+    assert len(service.calls) == 1
+    assert all(event["title"] in str(service.calls[0]["user_input"]) for event in events)
 
 
 def test_normalize_style_coerces_schema_defying_llm_output(
@@ -2329,6 +2902,80 @@ async def test_sqlite_preference_prompt_does_not_misdate_source_time(tmp_path) -
         assert db.query_events() == rows
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [0, 2])
+async def test_preference_recovers_wrapped_signal_without_inserting_nontext_memory(
+    chunk_size: int,
+) -> None:
+    preference = {
+        "interests": [
+            {"name": ["不是兴趣"], "category": "知识", "weight": 1},
+            {"name": "摄影", "category": "知识", "aliases": [" 拍照 ", None, {}], "weight": "0.84"},
+            {"name": "科幻", "category": "知识", "weight": "NaN"},
+        ],
+        "speculative_interests": [
+            {"name": {"topic": "空"}},
+            {"name": "天文", "reason": ["坏字段"]},
+        ],
+        "disliked_topics": [None, False, {"x": 1}, " 理财荐股 "],
+        "favorite_up_users": [["错位"], "摄影师"],
+        "style": {"humor_preference": "NaN"},
+        "exploration_openness": True,
+        "awareness_candidates": [
+            {"observation": {"events": [1]}},
+            {"observation": "喜欢摄影", "trend": ["错位"]},
+        ],
+        "insight_candidates": [
+            {"hypothesis": ["错误"]},
+            {"hypothesis": "偏好实拍", "evidence": ["夜景", None, {}], "validated": "false"},
+        ],
+    }
+    service = FakeStructuredService(
+        LLMResponse(content=json.dumps({"result": {"preference": preference}}))
+    )
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[{"event_type": "favorite", "title": "实拍对照"}],
+        event_chunk_size=chunk_size,
+        existing_preference={},
+    )
+    assert len(service.calls) == 1
+    interests = {item["name"]: item for item in result["interests"]}
+    assert "摄影" in interests
+    assert set(interests) <= {"摄影", "科幻"}
+    assert interests["摄影"]["aliases"] == ["拍照"]
+    assert interests.get("科幻", {"weight": 0})["weight"] == 0.0
+    assert result["disliked_topics"] == ["理财荐股"]
+    assert result["favorite_up_users"] == ["摄影师"]
+    assert result["style"]["humor_preference"] == result["exploration_openness"] == 0.5
+    assert [item["name"] for item in result["speculative_interests"]] == ["天文"]
+    assert result["speculative_interests"][0]["reason"] == ""
+    context = result["_init_cognition_context"]
+    assert [item["observation"] for item in context["awareness"]] == ["喜欢摄影"]
+    assert context["awareness"][0]["trend"] == ""
+    assert [item["hypothesis"] for item in context["insights"]] == ["偏好实拍"]
+    assert context["insights"][0]["evidence"] == ["夜景"]
+    assert context["insights"][0]["validated"] is False
+
+
+@pytest.mark.asyncio
+async def test_nested_context_cannot_replace_known_text_or_replay_event_objects() -> None:
+    context = {
+        "session_type": ["不合法", {"events": ["长记录" * 500]}],
+        "weekend_patterns": "周末看长篇",
+        "events": [{"title": "未声明字段"}],
+    }
+    service = FakeStructuredService(LLMResponse(content=json.dumps({"context": context})))
+    result = await PreferenceAnalyzer(service).analyze_events(
+        events=[{"title": "周末"}],
+        existing_preference={"context": {"session_type": "日常浏览", "custom_field": "旧字段"}},
+        event_chunk_size=0,
+    )
+    assert result["context"]["session_type"] == "日常浏览"
+    assert result["context"]["custom_field"] == "旧字段"
+    assert result["context"]["weekend_patterns"] == "周末看长篇"
+    assert "events" not in result["context"]
 
 
 class MarkerDispatchStructuredService:

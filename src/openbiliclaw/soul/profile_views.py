@@ -13,6 +13,8 @@ The core public structured views:
   excluded); every source-platform content prompt feeds on this.
 * :func:`compact_content_prompt_profile_summary` — caps a
   ``build_profile_summary`` dict for high-volume content prompts.
+* :func:`omit_empty_content_profile_fields` — drops optional placeholders
+  on the model wire, without changing the canonical summary.
 * :func:`build_query_generation_profile_summary` — query-trimmed taste shape for
   discovery keyword/domain generation (MMR-diversified, embedding-optional).
 * :func:`build_cognition_profile_view_v1` — uncapped, deterministic cognition
@@ -31,18 +33,23 @@ them, and ``soul`` (this layer) must not import ``discovery``.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, is_dataclass
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from dataclasses import asdict, dataclass, is_dataclass, replace
+from datetime import datetime
+from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
+
+from openbiliclaw.recommendation.exclusion import DislikeMatcher
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from openbiliclaw.soul.profile import InterestDomain, OnionProfile, SoulProfile
+    from openbiliclaw.llm.embedding import PreparedEmbedding
+    from openbiliclaw.soul.profile import InterestDomain, InterestTag, OnionProfile, SoulProfile
 
 # Profile-summary truncation caps. Lists are weight-sorted before
 # truncation so the strongest interests survive the cut, not whichever
@@ -65,6 +72,9 @@ _QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP = 128
 _QUERY_SPECULATIVE_INTEREST_CAP = 8
 _CONTENT_PROMPT_CORE_CAP = 20
 _CONTENT_PROMPT_INTEREST_CAP = 48
+# Same 256-tag candidate window used by discovery and live copy before
+# the shared matcher. Recheck recall cost when changing embedding models.
+CONTENT_INTEREST_POOL_CAP = 256
 _CONTENT_PROMPT_DOMAIN_CAP = 32
 _CONTENT_PROMPT_SPECIFICS_PER_DOMAIN_CAP = 16
 _CONTENT_PROMPT_RECENT_CAP = 12
@@ -97,14 +107,14 @@ class _QueryInterestCandidate:
     category: str
     weight: float
     priority: float
-    vector: list[float]
+    vector: PreparedEmbedding | None
 
 
 @dataclass(frozen=True)
 class _QueryTextCandidate:
     text: str
     priority: float
-    vector: list[float]
+    vector: PreparedEmbedding | None
 
 
 def _format_profile_timestamp(value: object) -> str:
@@ -186,6 +196,12 @@ _COGNITION_INTERNAL_RECORD_FIELDS = frozenset({"last_decay_at"})
 _PROMPT_EXCLUDED_PREFERENCE_FIELDS = frozenset({"archived_interests"})
 
 
+def _prompt_interest(item: Mapping[str, object]) -> dict[str, object]:
+    return {
+        key: value for key, value in item.items() if key not in _COGNITION_INTERNAL_RECORD_FIELDS
+    }
+
+
 def preference_prompt_payload(preference: Mapping[str, object]) -> dict[str, object]:
     """Return the LLM-facing projection of a persisted preference payload.
 
@@ -220,17 +236,75 @@ def preference_prompt_payload(preference: Mapping[str, object]) -> dict[str, obj
                 changed = True
                 continue
             if any(key in item for key in _COGNITION_INTERNAL_RECORD_FIELDS):
-                item = {
-                    key: value
-                    for key, value in item.items()
-                    if key not in _COGNITION_INTERNAL_RECORD_FIELDS
-                }
+                item = _prompt_interest(item)
                 changed = True
         cleaned.append(item)
     if not changed:
         return projected
     projected["interests"] = cleaned
     return projected
+
+
+def legacy_cognition_soul_view(
+    soul_profile: Mapping[str, object], preference_summary: Mapping[str, object]
+) -> dict[str, object]:
+    """Keep independent profile evidence beside the projected preference block.
+
+    Legacy cognition reads both a persisted soul snapshot and the current
+    preference layer. Omit only known mirrors. A different order, weight,
+    source, or an additional record field makes the snapshot independent.
+    """
+    view = dict(soul_profile)
+    flat = view.get("preferences")
+    if isinstance(flat, dict):
+        projected = preference_prompt_payload(flat)
+        for key in ("favorite_up_users", "disliked_topics", "interests"):
+            rows = projected.get(key)
+            current = preference_summary.get(key)
+            if (
+                isinstance(rows, list)
+                and rows
+                and rows == current
+                # Equality alone can conflate booleans and numeric weights.
+                and json.dumps(rows, ensure_ascii=False) == json.dumps(current, ensure_ascii=False)
+            ):
+                del projected[key]
+        view["preferences"] = projected
+
+    interest = view.get("interest")
+    if isinstance(interest, dict):
+        tree = dict(interest)
+        authors = preference_summary.get("favorite_up_users")
+        if (
+            isinstance(authors, list)
+            and authors
+            and all(isinstance(name, str) for name in authors)
+            and authors == tree.get("favorite_up_users")
+        ):
+            del tree["favorite_up_users"]
+        topics = preference_summary.get("disliked_topics")
+        # Exact mirror of OnionProfile.populate_from_flat_preference().
+        # 0.9 is the synthetic import weight, never a confidence cutoff.
+        if (
+            isinstance(topics, list)
+            and topics
+            and all(isinstance(name, str) for name in topics)
+            and tree.get("dislikes")
+            == [
+                {
+                    "domain": name,
+                    "weight": 0.9,
+                    "specifics": [],
+                    "first_seen": "",
+                    "last_seen": "",
+                    "source": "",
+                }
+                for name in topics
+            ]
+        ):
+            del tree["dislikes"]
+        view["interest"] = tree
+    return view
 
 
 def _cognition_value_is_empty(value: object) -> bool:
@@ -292,6 +366,54 @@ def _cognition_profile_sequence(value: object) -> list[object]:
         if not _cognition_value_is_empty(detached):
             projected.append(detached)
     return projected
+
+
+def summarize_interest_times(preference: dict[str, object]) -> dict[str, object]:
+    """Show local interest times to seconds unless two observations would tie.
+
+    Apply after selecting portrait or compact observation evidence. Preference
+    extraction must retain the original length when choosing its batch plan.
+    """
+    interests = preference.get("interests")
+    if not isinstance(interests, list | tuple):
+        return preference
+    fields = ("first_seen", "last_seen", "last_evidence_at")
+    # The analyzer records local datetime.isoformat() values. Keep imported
+    # formats, offsets and invalid timestamps verbatim. Check across rows too.
+    instants: dict[str, set[str]] = {}
+    for item in interests:
+        if not isinstance(item, Mapping):
+            continue
+        for key in fields:
+            value = item.get(key)
+            if not isinstance(value, str) or len(value) < 19:
+                continue
+            try:
+                instant = datetime.fromisoformat(value)
+            except ValueError:
+                continue
+            if instant.tzinfo is None:
+                instants.setdefault(instant.isoformat(timespec="seconds"), set()).add(value)
+
+    shorter = {
+        value: second
+        for second, originals in instants.items()
+        if len(originals) == 1
+        for value in originals
+        if value.startswith(second + ".") and len(value) == 26
+    }
+    if not shorter:
+        return preference
+    rows: list[object] = []
+    for item in interests:
+        if isinstance(item, Mapping):
+            item = dict(item)
+            for key in fields:
+                raw = item.get(key)
+                if isinstance(raw, str) and raw in shorter:
+                    item[key] = shorter[raw]
+        rows.append(item)
+    return {**preference, "interests": rows}
 
 
 def _cognition_preference_mapping(value: Mapping[str, object]) -> dict[str, object]:
@@ -392,6 +514,14 @@ def _chat_dict_list(value: object) -> list[dict[str, object]]:
     return [item for item in value if isinstance(item, dict)]
 
 
+def _rejected_insight(item: object) -> bool:
+    """A user rejection wins over confidence in views that omit verdicts."""
+    verdict = (
+        item.get("user_verdict") if isinstance(item, Mapping) else getattr(item, "user_verdict", "")
+    )
+    return str(verdict or "").strip().casefold() == "rejected"
+
+
 def chat_core_memory(core_memory: Mapping[str, object]) -> ChatCoreMemory:
     """Render the chat core-memory dict into stable + volatile prompt blocks.
 
@@ -410,7 +540,11 @@ def chat_core_memory(core_memory: Mapping[str, object]) -> ChatCoreMemory:
     soul = _chat_mapping(core_memory.get("soul_summary"))
     preference = _chat_mapping(core_memory.get("preference_summary"))
     recent_awareness = _chat_dict_list(core_memory.get("recent_awareness"))
-    active_insights = _chat_dict_list(core_memory.get("active_insights"))
+    active_insights = [
+        item
+        for item in _chat_dict_list(core_memory.get("active_insights"))
+        if not _rejected_insight(item)
+    ]
 
     top_interests = _chat_dict_list(preference.get("top_interests"))
     disliked_topics = _chat_str_list(preference.get("disliked_topics"))
@@ -521,6 +655,285 @@ def _is_archived_state(value: object) -> bool:
     return str(value or "").strip().lower() == "archived"
 
 
+def _core_top_interests(
+    interests: list[dict[str, object]], dislikes: list[str]
+) -> list[dict[str, object]]:
+    # Check the full effective list, even when the negative summary can only
+    # display five labels. Preserve narrower interests under a broad label.
+    exclusions = InterestExclusions(dislikes)
+    selected: list[dict[str, object]] = []
+    seen: set[str] = set()
+    ranked = sorted(
+        interests, key=lambda item: _coerce_profile_float(item.get("weight")), reverse=True
+    )
+    for item in ranked:
+        raw = item.get("name")
+        if not isinstance(raw, str):
+            continue
+        name = raw.strip()
+        key = name.casefold()
+        if not key or key in seen or exclusions.blocks(name):
+            continue
+        seen.add(key)
+        selected.append(_prompt_interest({**item, "name": name}))
+        if len(selected) == 5:
+            break
+    return selected
+
+
+def core_preference_summary(
+    preference: Mapping[str, object],
+    *,
+    onion_interest: Mapping[str, object] | None = None,
+    manual_dislikes: frozenset[str] = frozenset(),
+) -> dict[str, object]:
+    """Project the effective preference layer for chat and dialogue learning."""
+    exclude_archived = topic_lifecycle_serialization_enabled()
+
+    def eligible(row: Mapping[str, object]) -> bool:
+        return not (exclude_archived and _is_archived_state(row.get("state")))
+
+    if onion_interest is None:
+        interests = [
+            item for item in _chat_dict_list(preference.get("interests")) if eligible(item)
+        ]
+        raw_dislikes = preference.get("disliked_topics")
+        dislikes = (
+            [t for t in raw_dislikes if isinstance(t, str)]
+            if isinstance(raw_dislikes, list)
+            else []
+        )
+        all_dislikes = dislikes
+        authors = preference.get("favorite_up_users")
+    else:
+        interests = []
+        for domain in _chat_dict_list(onion_interest.get("likes")):
+            # Keep the chat convention of preferring specifics over a parent
+            # label, but never flatten an excluded domain into live specifics.
+            if not eligible(domain):
+                continue
+            name = domain.get("domain", "")
+            specifics = _chat_dict_list(domain.get("specifics"))
+            for item in specifics or [domain]:
+                if eligible(item):
+                    interests.append(
+                        {
+                            "name": item.get("name", "") if specifics else name,
+                            "category": name,
+                            "weight": _coerce_profile_float(item.get("weight")),
+                        }
+                    )
+        domains = _chat_dict_list(onion_interest.get("dislikes"))
+        dislikes = [str(row.get("domain") or "") for row in domains]
+        # Preserve broad labels for inferred topics. A specific the user
+        # explicitly added must compete for a slot even when its parent is late.
+        specifics_to_avoid = [
+            str(spec.get("name") or "")
+            for row in domains
+            for spec in _chat_dict_list(row.get("specifics"))
+        ]
+        all_dislikes = dislikes + specifics_to_avoid
+        dislikes.extend(t for t in specifics_to_avoid if t.strip().lower() in manual_dislikes)
+        authors = onion_interest.get("favorite_up_users")
+
+    displayed: dict[str, str] = {}
+    for topic in _prioritize_manual_dislikes(dislikes, manual_dislikes):
+        if label := topic.strip():
+            displayed.setdefault(label.casefold(), label)
+            if len(displayed) == 5:
+                break
+    return {
+        "top_interests": _core_top_interests(interests, all_dislikes),
+        "style": preference.get("style", {}),
+        "exploration_openness": preference.get("exploration_openness", 0.5),
+        "disliked_topics": list(displayed.values()),
+        "favorite_up_users": _chat_str_list(authors)[:5],
+    }
+
+
+def eligible_interest_domains(profile: SoulProfile | OnionProfile) -> list[InterestDomain]:
+    """Return the original domain order before any child expansion or sampling."""
+    domains = list(getattr(getattr(profile, "interest", None), "likes", None) or [])
+    if topic_lifecycle_serialization_enabled():
+        domains = [domain for domain in domains if not _is_archived_state(domain.state)]
+    return domains
+
+
+def eligible_content_interests(
+    profile: SoulProfile | OnionProfile, *, exclude_disliked: bool = False
+) -> list[InterestTag]:
+    """Keep original order, excluding conflicts when selecting positive ranking signals."""
+    from openbiliclaw.soul.profile import OnionProfile
+
+    exclude_archived = topic_lifecycle_serialization_enabled()
+    if exclude_archived and isinstance(profile, OnionProfile):
+        # Flattening first would discard the parent state of each specific.
+        active = eligible_interest_domains(profile)
+        profile = replace(profile, interest=replace(profile.interest, likes=active))
+    preference = profile.preferences
+    interests = preference.interests
+    if exclude_archived:
+        interests = [tag for tag in interests if not _is_archived_state(tag.state)]
+    if exclude_disliked and preference.disliked_topics:
+        exclusions = InterestExclusions(preference.disliked_topics)
+        return [tag for tag in interests if not exclusions.blocks(tag.name)]
+    return list(interests)
+
+
+def ranked_content_interests(
+    profile: SoulProfile | OnionProfile, *, exclude_disliked: bool = False
+) -> list[InterestTag]:
+    """Rank eligible interest tags for content matching before applying any cap."""
+    return sorted(
+        eligible_content_interests(profile, exclude_disliked=exclude_disliked),
+        key=lambda tag: _coerce_profile_float(tag.weight),
+        reverse=True,
+    )
+
+
+class InterestExclusions:
+    """Check named positive evidence against one effective dislike snapshot."""
+
+    def __init__(self, topics: Sequence[str]) -> None:
+        self._matcher = DislikeMatcher(topics)
+        # Single letters are too broad for serving but an identical positive
+        # and negative label should not coexist in the same prompt.
+        self._names = {topic.strip().casefold() for topic in topics if topic.strip()}
+        self._matches: dict[str, bool] = {}
+
+    def blocks(self, name: object) -> bool:
+        """Check an interest or derived alias before it can add positive weight."""
+        if not self._names or not isinstance(name, str):
+            return False
+        if name not in self._matches:
+            self._matches[name] = (
+                name.strip().casefold() in self._names
+                or self._matcher.match_topic(name) is not None
+            )
+        return self._matches[name]
+
+    def select(
+        self,
+        value: object,
+        cap: int,
+        *,
+        field: str = "name",
+        preserve_order: bool = False,
+    ) -> list[object]:
+        """Filter each level before its cap, preserving compatible subtopics."""
+        if not isinstance(value, list):
+            return []
+        ranked = value if preserve_order else sorted(value, key=_profile_weight, reverse=True)
+        selected: list[object] = []
+        for entry in ranked:
+            name = entry.get(field) if isinstance(entry, dict) else entry
+            if self.blocks(name):
+                continue
+            if isinstance(entry, dict) and self.blocks(entry.get("category")):
+                entry = {**entry, "category": ""}
+            selected.append(entry)
+            if len(selected) == cap:
+                break
+        return selected
+
+
+def prioritize_automatic_search_terms(
+    profile: SoulProfile | OnionProfile, terms: Sequence[str]
+) -> list[str]:
+    """Prefer other automatic queries before capping, without vetoing a search."""
+    preferred, deferred = _automatic_search_term_groups(profile, terms)
+    # Matching queries can still supply adjacent content. Keep all terms,
+    # preserving the original order inside each group.
+    return preferred + deferred
+
+
+def _automatic_search_term_groups(
+    profile: SoulProfile | OnionProfile, terms: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    if not terms:
+        return [], []
+
+    # A query is a complete topic. The serving matcher keeps broad labels
+    # exact and also checks qualified phrases inside a more specific query.
+    # The prompt view can omit exclusions, so use the full effective profile.
+    matcher = DislikeMatcher(profile.preferences.disliked_topics)
+    preferred: list[str] = []
+    deferred: list[str] = []
+    for term in terms:
+        if matcher.match_topic(term) is None:
+            preferred.append(term)
+        else:
+            deferred.append(term)
+    return preferred, deferred
+
+
+def ranked_query_interest_names(profile: SoulProfile | OnionProfile, limit: int) -> list[str]:
+    """Return distinct usable search seeds, ranking before deduplication and limiting."""
+    return query_interest_names(profile, limit, rank_by_weight=True)
+
+
+def query_interest_names(
+    profile: SoulProfile | OnionProfile, limit: int, *, rank_by_weight: bool = False
+) -> list[str]:
+    """Select distinct fallback queries, keeping profile order within each priority by default."""
+    if limit <= 0:
+        return []
+    preferred, deferred = query_interest_name_groups(profile, rank_by_weight=rank_by_weight)
+    return (preferred + deferred)[:limit]
+
+
+def query_interest_name_groups(
+    profile: SoulProfile | OnionProfile, *, rank_by_weight: bool = False
+) -> tuple[list[str], list[str]]:
+    """Split distinct fallback names before applying each platform's cooldown and cap."""
+    tags = (
+        ranked_content_interests(profile) if rank_by_weight else eligible_content_interests(profile)
+    )
+    names = dict.fromkeys(name for tag in tags if (name := str(tag.name or "").strip()))
+    return _automatic_search_term_groups(profile, list(names))
+
+
+class ContentInterest(TypedDict):
+    """A prompt-ready interest with its original category and weight."""
+
+    name: str
+    category: str
+    weight: float
+
+
+def content_interest_candidates(
+    profile: SoulProfile | OnionProfile, *, skip_visible: bool = False
+) -> list[ContentInterest]:
+    """Return distinct positive hints, optionally skipping names in the compact block."""
+    interests: list[ContentInterest] = []
+    ranked = ranked_content_interests(profile)[:CONTENT_INTEREST_POOL_CAP]
+    exclusions = InterestExclusions(profile.preferences.disliked_topics)
+    seen: set[str] = set()
+    if skip_visible:
+        # A removed tag can move a tail item into the shared block. Skip
+        # actual names, including the domain-first ordering for tied weights.
+        tags = _extract_interest_tags(
+            profile, exclude_archived=topic_lifecycle_serialization_enabled()
+        )
+        for item in exclusions.select(tags, _CONTENT_PROMPT_INTEREST_CAP):
+            if isinstance(item, dict) and isinstance(name := item.get("name"), str):
+                seen.add(name.strip().casefold())
+    for interest in ranked:
+        name = (interest.name or "").strip()
+        if not name or name.casefold() in seen or exclusions.blocks(name):
+            continue
+        seen.add(name.casefold())
+        category = (interest.category or "").strip()
+        interests.append(
+            {
+                "name": name,
+                "category": "" if exclusions.blocks(category) else category,
+                "weight": _coerce_profile_float(interest.weight),
+            }
+        )
+    return interests
+
+
 def _likes_by_weight(
     profile: OnionProfile, *, exclude_archived: bool = False
 ) -> list[InterestDomain]:
@@ -612,7 +1025,7 @@ def _extract_interest_domains(
 
 
 def _extract_interest_tags(
-    profile: SoulProfile, *, exclude_archived: bool = False
+    profile: SoulProfile | OnionProfile, *, exclude_archived: bool = False
 ) -> list[dict[str, object]]:
     """Extract flat interest tags with provenance metadata."""
     from openbiliclaw.soul.profile import OnionProfile
@@ -735,11 +1148,91 @@ def _summarize_mbti(profile: SoulProfile) -> dict[str, object] | None:
     }
 
 
+# Match the existing content-profile window and the 20 + 20 fixed insight
+# control in cognition_cycle (2026-08-06 replay). They fit all init drafts
+# (12 / 8) and exceed the snapshot's 8 / 6 rows. Recheck after model changes.
+_RECENT_AWARENESS_CAP = 30
+_REBUILD_RECENT_INSIGHTS = 20
+_REBUILD_JUDGED_INSIGHTS = 20
+_AWARENESS_TRACE_FIELDS = frozenset({"note_id", "source_event_ids", "source_event_ids_approximate"})
+
+
+def _observation_without_links(note: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in note.items() if key not in _AWARENESS_TRACE_FIELDS}
+
+
+def structured_core_memory(core: Mapping[str, object]) -> dict[str, object]:
+    """Project core memory for dialogue learning and posture gates without ledger links."""
+    view = dict(core)
+    insights = core.get("active_insights")
+    if isinstance(insights, list):
+        view["active_insights"] = [item for item in insights if not _rejected_insight(item)]
+    notes = core.get("recent_awareness")
+    if isinstance(notes, list):
+        view["recent_awareness"] = [
+            _observation_without_links(note) if isinstance(note, Mapping) else note
+            for note in notes
+        ]
+    return view
+
+
+def build_profile_rebuild_preference(preference: Mapping[str, object]) -> dict[str, object]:
+    """Exclude creator inventory and stale init drafts from portrait evidence.
+
+    History already identifies the authors of sampled events. The engine merges
+    current init drafts into awareness and insights with user verdicts applied.
+    """
+    projected = preference_prompt_payload(preference)
+    projected.pop("favorite_up_users", None)
+    projected.pop("_init_cognition_context", None)
+    return summarize_interest_times(projected)
+
+
+def build_profile_rebuild_awareness(
+    notes: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Keep recent observations for portrait writing, leaving raw event links in storage."""
+    recent = []
+    for note in reversed(notes):
+        if not str(note.get("observation") or "").strip():
+            continue
+        recent.append(_observation_without_links(note))
+        if len(recent) == _RECENT_AWARENESS_CAP:
+            break
+    recent.reverse()
+    return recent
+
+
+def build_profile_rebuild_insights(
+    insights: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    """Keep recent and validated evidence in source order, excluding rejected claims.
+
+    All user confirmations also travel separately in confirmed_self_descriptions.
+    Validation alone must never promote a model inference to a self-description.
+    """
+    recent = judged = 0
+    selected = []
+    for item in reversed(insights):
+        verdict = item.get("user_verdict")
+        if _rejected_insight(item) or not str(item.get("hypothesis") or "").strip():
+            continue
+        is_judged = verdict == "confirmed" or item.get("validated") is True
+        if recent < _REBUILD_RECENT_INSIGHTS or (is_judged and judged < _REBUILD_JUDGED_INSIGHTS):
+            selected.append(dict(item))
+        recent += 1
+        judged += int(is_judged)
+        if recent >= _REBUILD_RECENT_INSIGHTS and judged >= _REBUILD_JUDGED_INSIGHTS:
+            break
+    selected.reverse()
+    return selected
+
+
 def _summarize_recent_awareness(profile: SoulProfile) -> list[dict[str, str]]:
     notes: list[dict[str, str]] = []
     # The window is chronological oldest→newest, so the newest notes live
     # at the tail — [:5] would feed the LLM the *stalest* observations.
-    for note in profile.recent_awareness[-30:]:
+    for note in profile.recent_awareness[-_RECENT_AWARENESS_CAP:]:
         item = {
             "date": note.date,
             "observation": note.observation,
@@ -753,8 +1246,10 @@ def _summarize_recent_awareness(profile: SoulProfile) -> list[dict[str, str]]:
 
 def _summarize_active_insights(profile: SoulProfile) -> list[dict[str, object]]:
     insights: list[dict[str, object]] = []
-    # Chronological window: newest insights are at the tail.
-    for insight in profile.active_insights[-30:]:
+    # Filter before taking the chronological window. These prompts carry no
+    # verdict field, so a rejected item would read as a positive hypothesis.
+    active = [item for item in profile.active_insights if not _rejected_insight(item)]
+    for insight in active[-30:]:
         item: dict[str, object] = {
             "hypothesis": insight.hypothesis,
             "evidence": insight.evidence[:30],
@@ -772,14 +1267,13 @@ def _is_manual_dislike(profile: SoulProfile, topic: str) -> bool:
     return topic.strip().lower() in getattr(profile, "_manual_dislikes", ())
 
 
-def _manual_dislikes_first(profile: SoulProfile) -> list[str]:
-    topics = profile.preferences.disliked_topics
+def _prioritize_manual_dislikes(topics: list[str], manual_keys: frozenset[str]) -> list[str]:
     manual: list[str] = []
     seen_manual: set[str] = set()
     others: list[str] = []
     for topic in topics:
-        if _is_manual_dislike(profile, topic):
-            key = topic.strip().lower()
+        key = topic.strip().lower()
+        if key in manual_keys:
             if key not in seen_manual:
                 seen_manual.add(key)
                 manual.append(topic)
@@ -817,6 +1311,9 @@ def build_profile_summary(
         profile,
         exclude_archived=exclude_archived_topics,
     )
+    # OnionProfile synthesizes a new flat preference layer on every read.
+    # Reuse it for this request only so later edits always take effect.
+    preference = profile.preferences
     summary: dict[str, object] = {
         "core_traits": profile.core_traits[:30],
         "cognitive_style": profile.cognitive_style[:30],
@@ -833,23 +1330,25 @@ def build_profile_summary(
         # only invited the model to back-derive interests from creator names.
         # The user's UP list still lives in /api/profile-summary (their own
         # view) and seeds related_chain directly — just not here.
-        "disliked_topics": _manual_dislikes_first(profile)[:_DISLIKED_TOPICS_CAP],
+        "disliked_topics": _prioritize_manual_dislikes(
+            preference.disliked_topics, getattr(profile, "_manual_dislikes", frozenset())
+        )[:_DISLIKED_TOPICS_CAP],
         "deep_needs": profile.deep_needs[:30],
         "style": {
-            "preferred_duration": profile.preferences.style.preferred_duration,
-            "preferred_pace": profile.preferences.style.preferred_pace,
-            "quality_sensitivity": profile.preferences.style.quality_sensitivity,
-            "humor_preference": profile.preferences.style.humor_preference,
-            "depth_preference": profile.preferences.style.depth_preference,
+            "preferred_duration": preference.style.preferred_duration,
+            "preferred_pace": preference.style.preferred_pace,
+            "quality_sensitivity": preference.style.quality_sensitivity,
+            "humor_preference": preference.style.humor_preference,
+            "depth_preference": preference.style.depth_preference,
         },
         "context": {
-            "weekday_patterns": profile.preferences.context.weekday_patterns,
-            "weekend_patterns": profile.preferences.context.weekend_patterns,
-            "time_of_day_patterns": profile.preferences.context.time_of_day_patterns,
-            "session_type": profile.preferences.context.session_type,
+            "weekday_patterns": preference.context.weekday_patterns,
+            "weekend_patterns": preference.context.weekend_patterns,
+            "time_of_day_patterns": preference.context.time_of_day_patterns,
+            "session_type": preference.context.session_type,
         },
-        "exploration_openness": profile.preferences.exploration_openness,
-        "source_platform_mix": dict(profile.preferences.source_platform_mix),
+        "exploration_openness": preference.exploration_openness,
+        "source_platform_mix": dict(preference.source_platform_mix),
         "recent_awareness": _summarize_recent_awareness(profile),
         "active_insights": _summarize_active_insights(profile),
     }
@@ -910,10 +1409,8 @@ def _cap_weighted_profile_dicts(value: object, cap: int) -> list[object]:
     return sorted(list(value), key=_profile_weight, reverse=True)[:cap]
 
 
-def _compact_interest_domains(value: object) -> list[object]:
-    if not isinstance(value, list):
-        return []
-    domains = _cap_weighted_profile_dicts(value, _CONTENT_PROMPT_DOMAIN_CAP)
+def _compact_interest_domains(value: object, exclusions: InterestExclusions) -> list[object]:
+    domains = exclusions.select(value, _CONTENT_PROMPT_DOMAIN_CAP, field="domain")
     compacted: list[object] = []
     for domain in domains:
         if not isinstance(domain, dict):
@@ -921,7 +1418,7 @@ def _compact_interest_domains(value: object) -> list[object]:
             continue
         item = dict(domain)
         specifics = item.get("specifics")
-        item["specifics"] = _cap_weighted_profile_dicts(
+        item["specifics"] = exclusions.select(
             specifics,
             _CONTENT_PROMPT_SPECIFICS_PER_DOMAIN_CAP,
         )
@@ -932,9 +1429,9 @@ def _compact_interest_domains(value: object) -> list[object]:
 def _compact_active_insights(value: object) -> list[object]:
     if not isinstance(value, list):
         return []
-    insights = list(value[-_CONTENT_PROMPT_RECENT_CAP:])
+    insights = [item for item in value if not _rejected_insight(item)]
     compacted: list[object] = []
-    for insight in insights:
+    for insight in insights[-_CONTENT_PROMPT_RECENT_CAP:]:
         if not isinstance(insight, dict):
             compacted.append(insight)
             continue
@@ -950,13 +1447,19 @@ def _compact_active_insights(value: object) -> list[object]:
 
 def compact_content_prompt_profile_summary(
     profile_summary: dict[str, object],
+    *,
+    preserve_interest_order: bool = False,
+    effective_dislikes: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Return a smaller profile summary for high-volume content prompts.
 
     Discovery evaluation, recommendation expression, and pool classification
     all pay profile context repeatedly. Keep the highest-signal interests plus
     the newest awareness/insight windows, while preserving hard negatives such
-    as ``disliked_topics`` unchanged.
+    as ``disliked_topics`` unchanged. When live copy has already ranked the
+    interests for a specific card, keep that order while applying the same cap.
+    Pass effective_dislikes to check positive labels against the full list,
+    including any exclusions beyond the serialized window.
     """
 
     compacted = dict(profile_summary)
@@ -965,12 +1468,19 @@ def compact_content_prompt_profile_summary(
             profile_summary.get(key),
             _CONTENT_PROMPT_CORE_CAP,
         )
-    compacted["interests"] = _cap_weighted_profile_dicts(
+    topics = profile_summary.get("disliked_topics")
+    if effective_dislikes is None:
+        effective_dislikes = (
+            [term for term in topics if isinstance(term, str)] if isinstance(topics, list) else []
+        )
+    exclusions = InterestExclusions(effective_dislikes)
+    compacted["interests"] = exclusions.select(
         profile_summary.get("interests"),
         _CONTENT_PROMPT_INTEREST_CAP,
+        preserve_order=preserve_interest_order,
     )
     compacted["interest_domains"] = _compact_interest_domains(
-        profile_summary.get("interest_domains"),
+        profile_summary.get("interest_domains"), exclusions
     )
     compacted["recent_awareness"] = _strip_volatile_profile_entry_fields(
         _cap_profile_sequence(
@@ -982,11 +1492,60 @@ def compact_content_prompt_profile_summary(
     compacted["active_insights"] = _compact_active_insights(
         profile_summary.get("active_insights"),
     )
-    compacted["speculative_interests"] = _cap_profile_sequence(
+    compacted["speculative_interests"] = exclusions.select(
         profile_summary.get("speculative_interests"),
         _CONTENT_PROMPT_SPECULATION_CAP,
+        field="domain",
+        preserve_order=True,
     )
     return compacted
+
+
+def omit_empty_content_profile_fields(summary: dict[str, object]) -> dict[str, object]:
+    """Omit unused fields from sparse scoring and recommendation copy.
+
+    Keep interest and avoidance collections explicit, including empty ones.
+    Style scores of zero and false flags carry information. Only remove empty
+    text in the style and context blocks, never inside a user's evidence.
+    """
+    view = dict(summary)
+    for key in ("style", "context"):
+        block = summary.get(key)
+        if isinstance(block, dict):
+            view[key] = {name: value for name, value in block.items() if value != ""}
+    for key in (
+        "core_traits",
+        "cognitive_style",
+        "values",
+        "motivational_drivers",
+        "deep_needs",
+        "current_phase",
+        "life_stage",
+        "style",
+        "context",
+        "source_platform_mix",
+        "recent_awareness",
+        "active_insights",
+        "speculative_interests",
+    ):
+        value = view.get(key)
+        if isinstance(value, str | list | dict) and not value:
+            del view[key]
+    for field_name in ("interests", "interest_domains"):
+        entries = summary.get(field_name)
+        if not isinstance(entries, list):
+            continue
+        view[field_name] = [
+            {
+                key: value
+                for key, value in entry.items()
+                if key not in ("first_seen", "last_seen") or value != ""
+            }
+            if isinstance(entry, dict)
+            else entry
+            for entry in entries
+        ]
+    return view
 
 
 def build_director_profile_view(profile: SoulProfile, *, fast: bool = False) -> dict[str, object]:
@@ -997,7 +1556,8 @@ def build_director_profile_view(profile: SoulProfile, *, fast: bool = False) -> 
     truncated. Caller payload limits must reject oversize inputs, not erase bans.
     """
     summary = compact_content_prompt_profile_summary(
-        build_profile_summary(profile, exclude_archived_topics=True)
+        build_profile_summary(profile, exclude_archived_topics=True),
+        effective_dislikes=profile.preferences.disliked_topics,
     )
     stable = {
         key: summary[key]
@@ -1034,7 +1594,7 @@ def build_director_profile_view(profile: SoulProfile, *, fast: bool = False) -> 
                 "user_verdict": insight.user_verdict,
             }
             for insight in profile.active_insights
-            if insight.user_verdict != "rejected"
+            if not _rejected_insight(insight)
         ][-(3 if fast else 6) :],
         "speculative_interests": _cap_profile_sequence(
             summary.get("speculative_interests", []), 3 if fast else 6
@@ -1105,7 +1665,7 @@ def _profile_catalog_records(
             continue
         if active_only and (
             _is_archived_state(record.get("state"))
-            or str(record.get("user_verdict", "")).casefold() == "rejected"
+            or _rejected_insight(record)
             or str(record.get("status", "")).casefold()
             in {"rejected", "deferred", "archived", "promoted"}
         ):
@@ -1482,28 +2042,42 @@ def _coerce_query_embedding_vector(value: object) -> list[float]:
     return vector
 
 
-def _lookup_query_embedding(
-    text: str,
+def _query_embedding_reader(
     embedding_lookup: Callable[[str], list[float] | None] | None,
-) -> list[float]:
-    if embedding_lookup is None:
-        return []
-    try:
-        return _coerce_query_embedding_vector(embedding_lookup(text))
-    except Exception:
-        return []
+) -> Callable[[str], PreparedEmbedding | None]:
+    """Share usable vectors between dislike and interest selection for this view only."""
+    vectors: dict[str, PreparedEmbedding] = {}
+
+    def read(text: str) -> PreparedEmbedding | None:
+        if embedding_lookup is None:
+            return None
+        if text in vectors:
+            return vectors[text]
+        try:
+            vector = _coerce_query_embedding_vector(embedding_lookup(text))
+        except Exception:
+            return None
+        if not vector:
+            return None
+        from openbiliclaw.llm.embedding import PreparedEmbedding
+
+        prepared = PreparedEmbedding(vector)
+        if not prepared.usable:
+            return None
+        vectors[text] = prepared
+        return prepared
+
+    return read
 
 
 def _clamp_similarity(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
-def _cosine_similarity_safe(a: list[float], b: list[float]) -> float:
-    if not a or not b:
+def _cosine_similarity_safe(a: PreparedEmbedding | None, b: PreparedEmbedding | None) -> float:
+    if a is None or b is None:
         return 0.0
-    from openbiliclaw.llm.embedding import cosine_similarity
-
-    return _clamp_similarity(cosine_similarity(a, b))
+    return _clamp_similarity(a.similarity(b))
 
 
 def _char_bigrams(text: str) -> set[str]:
@@ -1720,7 +2294,7 @@ def _compact_query_interests(
     value: object,
     *,
     disliked_topics: list[str],
-    embedding_lookup: Callable[[str], list[float] | None] | None,
+    embedding_lookup: Callable[[str], PreparedEmbedding | None],
 ) -> list[dict[str, object]]:
     if not isinstance(value, list):
         return []
@@ -1747,12 +2321,15 @@ def _compact_query_interests(
                 category=category,
                 weight=weight,
                 priority=1.0 - index / pool_size,
-                vector=_lookup_query_embedding(name, embedding_lookup),
+                vector=None,
             )
         )
 
-    if not candidates:
-        return []
+    if len(candidates) <= _QUERY_INTEREST_TAG_CAP:
+        return [candidate.output for candidate in candidates]
+    candidates = [
+        replace(candidate, vector=embedding_lookup(candidate.text)) for candidate in candidates
+    ]
     disliked_candidates = _query_text_candidates(
         disliked_topics,
         cap=_QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
@@ -1772,7 +2349,7 @@ def _query_text_candidates(
     values: list[str],
     *,
     cap: int,
-    embedding_lookup: Callable[[str], list[float] | None] | None,
+    embedding_lookup: Callable[[str], PreparedEmbedding | None],
 ) -> list[_QueryTextCandidate]:
     pool = values[:cap]
     pool_size = max(1, len(pool) - 1)
@@ -1785,7 +2362,7 @@ def _query_text_candidates(
             _QueryTextCandidate(
                 text=clean,
                 priority=1.0 - index / pool_size,
-                vector=_lookup_query_embedding(clean, embedding_lookup),
+                vector=embedding_lookup(clean),
             )
         )
     return candidates
@@ -1794,13 +2371,16 @@ def _query_text_candidates(
 def _compact_query_disliked_topics(
     value: object,
     *,
-    embedding_lookup: Callable[[str], list[float] | None] | None,
+    embedding_lookup: Callable[[str], PreparedEmbedding | None],
     cap: int = _QUERY_DISLIKED_TOPICS_CAP,
 ) -> list[str]:
     if not isinstance(value, list) or cap <= 0:
         return []
+    topics = [str(item).strip() for item in value if str(item).strip()]
+    if len(topics) <= cap:
+        return topics
     candidates = _query_text_candidates(
-        [str(item).strip() for item in value if str(item).strip()],
+        topics,
         cap=_QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
         embedding_lookup=embedding_lookup,
     )
@@ -1832,6 +2412,25 @@ def _compact_query_str_list(value: object, cap: int) -> list[str]:
     return [text for text in (str(item).strip() for item in value[:cap]) if text]
 
 
+def has_query_generation_context(summary: Mapping[str, object]) -> bool:
+    """Check for a search direction beyond style defaults and exclusions."""
+    return any(
+        summary.get(key)
+        for key in (
+            "interests",
+            "interest_domains",
+            "speculative_interests",
+            "core_traits",
+            "deep_needs",
+            "cognitive_style",
+            "motivational_drivers",
+            "values",
+            "current_phase",
+            "life_stage",
+        )
+    )
+
+
 def build_query_generation_profile_summary(
     profile: SoulProfile,
     *,
@@ -1846,6 +2445,7 @@ def build_query_generation_profile_summary(
     keys stable while preserving the fields that actually shape search terms.
     """
     full = build_profile_summary(profile)
+    read_embedding = _query_embedding_reader(embedding_lookup)
     disliked_topic_candidates = _compact_query_str_list(
         full.get("disliked_topics"),
         _QUERY_DISLIKED_TOPIC_CANDIDATE_POOL_CAP,
@@ -1858,7 +2458,7 @@ def build_query_generation_profile_summary(
     other_dislikes = (
         _compact_query_disliked_topics(
             [t for t in disliked_topic_candidates if not _is_manual_dislike(profile, t)],
-            embedding_lookup=embedding_lookup,
+            embedding_lookup=read_embedding,
             cap=remaining_dislike_slots,
         )
         if remaining_dislike_slots > 0
@@ -1879,7 +2479,7 @@ def build_query_generation_profile_summary(
         "interests": _compact_query_interests(
             full.get("interests"),
             disliked_topics=disliked_topic_candidates,
-            embedding_lookup=embedding_lookup,
+            embedding_lookup=read_embedding,
         ),
         "disliked_topics": manual_dislikes + other_dislikes,
         "deep_needs": _compact_query_str_list(full.get("deep_needs"), _QUERY_PROFILE_LIST_CAP),
@@ -1906,14 +2506,19 @@ def speculation(profile: SoulProfile | OnionProfile) -> str:
     speculator (``soul/avoidance_speculator.py``) feed the profile to their LLM
     prompts as a natural-language ``## 段落`` block, not the structured dict the
     content pipeline consumes. This view collects that entry point into the
-    façade (Task 7 / plan Wave C2): it delegates to the profile's own
-    ``to_llm_context(include_portrait=False)`` renderer, so the output is
-    section-for-section identical to the prior in-line call — a pure move with
-    zero behaviour change. ``include_portrait=False`` keeps the free-form
+    façade (Task 7 / plan Wave C2). Exclude rejected claims before delegating
+    to the profile's ``to_llm_context(include_portrait=False)`` renderer.
+    ``include_portrait=False`` keeps the free-form
     ``personality_portrait`` narrative out (portrait boundary, spec invariant
     V2); the guard suite pins both the exclusion and the byte-determinism.
 
     Both call sites pass an ``OnionProfile``; the flat legacy ``SoulProfile``
     renderer is covered too so the fork stays guarded across profile shapes.
     """
+    active = [item for item in profile.active_insights if not _rejected_insight(item)]
+    if len(active) != len(profile.active_insights):
+        # Keep runtime-only attachments such as _active_speculations, while
+        # leaving the source profile and its verdict history intact.
+        profile = copy.copy(profile)
+        profile.active_insights = active
     return profile.to_llm_context(include_portrait=False)

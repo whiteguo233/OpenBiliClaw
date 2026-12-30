@@ -48,6 +48,36 @@ def test_preference_prompt_collapses_a_follow_import() -> None:
     assert "2026-10-27 04:56:39" not in user_prompt
 
 
+@pytest.mark.parametrize("view", ["legacy", "compact-v1"])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_preference_prompt_keeps_a_live_follow_beside_imported_creators(
+    view: str, position: int
+) -> None:
+    events = [
+        _snapshot_follow("旧关注甲", 1_584_271_945),
+        _snapshot_follow("旧关注乙", 1_700_000_000),
+    ]
+    events.insert(
+        position,
+        {
+            "event_type": "follow",
+            "title": "刚关注的木雕课",
+            "metadata": {"timestamp": 1_790_000_000, "source": "account_sync"},
+        },
+    )
+    messages = build_preference_analysis_prompt(
+        events=events, existing_preference={}, input_view=view
+    )
+    user = messages[1]["content"]
+    rows = json.loads(user.split("<event_batch>")[1].split("</event_batch>")[0])
+    assert len(rows) == 2
+    live, inventory = rows if position == 0 else reversed(rows)
+    assert live["title"] == "刚关注的木雕课"
+    assert "snapshot_total" not in live["metadata"]
+    assert inventory["metadata"]["snapshot_total"] == 2
+    assert inventory["metadata"]["creators"] == ["旧关注甲", "旧关注乙"]
+
+
 def test_preference_prompt_marks_undated_rows_as_time_unknown() -> None:
     events = [
         {
@@ -117,6 +147,17 @@ def test_insight_prompt_forbids_mbti_as_evidence() -> None:
     assert "MBTI 不是证据" in _INSIGHT_SYSTEM_PROMPT
 
 
+def test_insight_prompt_uses_empty_fields_and_an_explicit_no_signal_answer() -> None:
+    # Small JSON-mode models can return a filled example verbatim, including
+    # evidence unrelated to the current user. Show shape but no such content.
+    prompt = _INSIGHT_SYSTEM_PROMPT
+    assert '{"hypotheses":[]}' in prompt
+    assert '"evidence":[""]' in prompt and '"hypothesis":""' in prompt
+    assert "掌控感" not in prompt and "最近连续浏览高信息密度内容" not in prompt
+    assert "validated=true" in prompt and "confirmed/rejected" in prompt
+    assert "逐字" in prompt
+
+
 @pytest.mark.parametrize("view", ("legacy", "compact-v1"))
 @pytest.mark.parametrize("path", ("preference", "awareness", "awareness_with_confusions"))
 def test_real_cognition_prompt_paths_render_one_validated_action_time(view: str, path: str) -> None:
@@ -150,8 +191,12 @@ def test_real_cognition_prompt_paths_render_one_validated_action_time(view: str,
 
     prompt = messages[1]["content"]
     assert prompt.count("2026-07-31T21:12:38+00:00") == 1
-    assert '"time_quality": "source"' in prompt
-    assert '"time_quality": "ingest"' in prompt
+    tag = "event_batch" if path == "preference" else "recent_events"
+    rows = json.loads(prompt.split(f"<{tag}>")[1].split(f"</{tag}>")[0])
+    assert [(row["title"], row["metadata"]) for row in rows] == [
+        ("真实动作", {"timestamp": "2026-07-31T21:12:38+00:00", "time_quality": "source"}),
+        ("时间未知", {"time_quality": "ingest"}),
+    ]
     for inaccurate in (
         "created_at",
         "2002-01-01",

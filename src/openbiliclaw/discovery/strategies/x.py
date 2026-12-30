@@ -29,7 +29,6 @@ client is injected by the runtime on the enabled path.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 from dataclasses import dataclass, field
@@ -37,8 +36,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
 from openbiliclaw.discovery.x_normalize import normalize_tweet
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
+from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    prioritize_automatic_search_terms,
+    ranked_query_interest_names,
+)
 
 if TYPE_CHECKING:
     from openbiliclaw.discovery.engine import DiscoveredContent
@@ -83,45 +86,10 @@ class SupportsStructuredTask(Protocol):
 # system prompt (prompt-cache convention) with all per-call data in the user
 # message.
 _KEYWORDS_SYSTEM_PROMPT = """\
-你要为 X(Twitter)内容发现生成一组适合 X 搜索的关键词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. query 是 1-4 个词的短语，适合直接在 X 搜索框输入。
-3. 优先英文(X 上英文内容更多),技术/小众话题尤其如此;华语圈话题可用中文。
-4. 数量 3 到 6 个,覆盖用户画像中不同兴趣领域。
-5. 避免过于宽泛的单词,带上限定词。
-
-输出格式：
-{"keywords": ["rust async runtime", "machine learning papers", ...]}
-"""
-
-
-def _parse_keywords(content: str, *, count: int) -> list[str]:
-    payload = parse_llm_json_tolerant(content)
-    if payload is None:
-        try:
-            payload = json.loads(content)
-        except (json.JSONDecodeError, TypeError):
-            logger.warning("x keyword LLM returned non-JSON: %r", content[:200])
-            return []
-    if not isinstance(payload, dict):
-        return []
-    raw_keywords = payload.get("keywords", [])
-    if not isinstance(raw_keywords, list):
-        return []
-
-    seen: set[str] = set()
-    keywords: list[str] = []
-    for item in raw_keywords:
-        text = str(item).strip()
-        if not text or text in seen:
-            continue
-        seen.add(text)
-        keywords.append(text)
-        if len(keywords) >= count:
-            break
-    return keywords
+从 user 消息 <profile_summary> 的 interests 里选出几个不同的 name，\
+各写成 1–4 个词的 X (Twitter) 搜索短语，数量见 user 消息。优先用英文表达，华语话题可用中文。\
+保留每项兴趣的具体对象和限定词，避开 disliked_topics。
+只返回 JSON 格式 {"keywords":["..."]}。数组中按需填写不同的搜索词。"""
 
 
 def _dedupe_keywords(keywords: list[str]) -> list[str]:
@@ -241,22 +209,24 @@ class XSearchStrategy:
         return results
 
     async def _generate_keywords(self, profile: SoulProfile) -> list[str]:
-        if not profile.preferences.interests:
+        fallback = ranked_query_interest_names(profile, self.keywords_per_run)
+        if not fallback:
             return []
         keywords = await self._llm_keywords(profile)
         # Deterministic fallback when LLM is unavailable / fails / returns
         # nothing — so the unified planner (and the legacy path) never loses X
         # to a transient failure (mirrors B站/YouTube/抖音).
-        return keywords or _x_interest_fallback(profile, self.keywords_per_run)
+        return keywords or fallback
 
     async def _llm_keywords(self, profile: SoulProfile) -> list[str]:
         if self.llm_service is None:
             return []
         try:
+            summary = build_query_generation_profile_summary(profile)
             complete_structured = self.llm_service.complete_structured_task
             response = await complete_structured(
                 system_instruction=_KEYWORDS_SYSTEM_PROMPT,
-                user_input=_build_keyword_user_prompt(profile, self.keywords_per_run),
+                user_input=_build_keyword_user_prompt(summary, self.keywords_per_run),
                 temperature=0.8,
                 max_tokens=512,
                 caller="discovery.x.keyword_gen",
@@ -266,42 +236,17 @@ class XSearchStrategy:
             logger.warning("x keyword LLM call failed: %s", exc)
             return []
 
-        content = getattr(response, "content", response)
-        text = str(content).strip()
-        return _parse_keywords(text, count=self.keywords_per_run)
+        terms = parse_platform_search_terms(response, key="keywords", summary=summary)
+        return prioritize_automatic_search_terms(profile, terms or [])[: self.keywords_per_run]
 
 
-def _build_keyword_user_prompt(profile: SoulProfile, count: int) -> str:
-    # Query-trimmed profile: the same MMR-reduced taste shape the main
-    # search/explore/keyword_planner paths use for query generation — stable
-    # taste, not high-churn full-profile state. Deterministic (no embedding
-    # lookup passed), so the prompt-cache prefix stays byte-stable.
-    summary = build_query_generation_profile_summary(profile)
+def _build_keyword_user_prompt(summary: dict[str, object], count: int) -> str:
     return (
         "<profile_summary>\n"
-        + json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True)
+        + render_platform_query_json(summary)
         + "\n</profile_summary>\n\n"
-        + "请基于上面画像里的兴趣（interests / interest_domains），结合 disliked_topics 避雷，"
-        + f"输出 {count} 个适合 X 搜索的关键词。"
+        + f"输出 {count} 个 X 搜索词。"
     )
-
-
-def _x_interest_fallback(profile: SoulProfile, count: int) -> list[str]:
-    """Deterministic interest-name keywords (mirrors B站/YouTube/抖音 fallback)."""
-    ranked = sorted(
-        profile.preferences.interests, key=lambda tag: float(tag.weight or 0.0), reverse=True
-    )
-    seen: set[str] = set()
-    out: list[str] = []
-    for tag in ranked:
-        name = str(tag.name).strip()
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        out.append(name)
-        if len(out) >= count:
-            break
-    return out
 
 
 # ── XForYouStrategy ──────────────────────────────────────────────────

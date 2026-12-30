@@ -63,12 +63,15 @@ openbiliclaw rebuild-profile --source instagram --limit 5000 --apply
 大小或错误恢复拆分，实际费用取决于配置模型和用量，不能从该粗估推出免费或上限。
 `--no-analyze` 保留偏好文件，仅重新综合画像。没有事件则非零退出；执行时仍检查模型配置。
 `--stage-timeout 秒数` 可限制单个模型阶段等待时间，超时不会发布画像。
+首次加载模型 SDK 时也可能耗尽阶段时间。测试在子进程内预先导入聊天资源，再检查 1 秒截止、一次回环请求及文件不变。生产 CLI 沿用原有按需加载流程。
 
 这是 CLI 的离线维护路径，暂不新增桌面 Web、移动 Web 或插件入口。旧画像初次缺少
 分析规则版本、或版本低于当前应用时，`profile` 和预检会说明变更原因；可以按原样继续用，
 不会自动调用模型或改写。退出后端后可运行 `rebuild-profile --skip-upgrade` 跳过本版提示；
 只记录忽略状态，不修改画像规则版本。较新应用写入的规则版本不能用旧应用执行重算。限来源重算只记
 范围回执，不把其它来源标记为已重算；`--no-analyze` 不改变规则版本。
+
+当前分析规则为 v2。`openbiliclaw profile` 会向 v1 用户解释点踩、撤销与界面操作的筛选变化。旧版忽略标记不影响新提示。执行 `openbiliclaw rebuild-profile --skip-upgrade` 后，`profile` 隐藏本版提醒，显式预检仍显示版本。
 
 会在 `memory/profile_rebuild_backups/before-*/` 保留旧文件。普通写入错误或 Ctrl-C
 会自动回滚；进程被强制结束时，下次启动后端会在打开实时运行组件前按恢复记录校验并回滚。
@@ -168,13 +171,14 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 | `setup-embedding` | 配置本地 Ollama 作为独立 embedding provider（可选） | ✅ |
 | `embedding-cache-stats` | 查看 embedding L2 持久化缓存诊断（行数、载荷、文件/WAL 大小、namespace 分布、容量水位、最近维护） | ✅ |
 | `embedding-cache-clean` | 清理 embedding L2 缓存：迁移旧 JSON 为二进制 + 回收失效 namespace + 物理回收磁盘（默认 dry-run；`--apply` 生效；`--keep-model` / `--keep-legacy` / `--no-compact` / `--batch-size`） | ✅ |
-| `recommend` | 查看推荐，经典模式支持按平台分散 | ✅ |
+| `recommend` | 查看推荐，经典模式在生成文案前应用反馈、发布日期偏好和平台分散规则 | ✅ |
 | `feedback <id> <like\|dislike\|comment\|dismiss> [--request-id <stable-id>]` | 对推荐提交反馈；省略 ID 时生成并回显，跨命令重试必须复用 | ✅ |
 | `profile` | 查看用户画像 | ✅ |
 | `questions` | 只读查看对话确认入口的待聊假设与疑惑 | ✅ |
 | `keyword-inspiration-dry-run` | 真实调用当前 LLM + inspiration 搜索 provider 链，预览关键词生成中间链路，不写关键词池；支持 `--persist-axes` | ✅ |
 | `keyword-inspiration-preview` | `keyword-inspiration-dry-run` 的等价别名；支持 `--persist-axes` | ✅ |
 | `keyword-inspiration-report` | 输出 inspiration / merged 关键词 cohort 对比和 replace 启用门禁判定 | ✅ |
+| `rebuild-profile` | 预检或按范围重算本地画像。v2 提示说明行为筛选规则，`--skip-upgrade` 只忽略当前版本提醒。 | ✅ |
 | `profile-consolidate` | LLM 整理合并画像里重复的喜欢 / 讨厌主题；也支持一级分类词表迁移（默认 dry-run；`--apply` 写入；`--revert <run_id>` 回滚） | ✅ |
 | `profile-repair-provenance` | ✅ | 一次性修复被错误来源污染的画像数据：① 删除 insight `evidence` 里把 MBTI 类型当证据的条目，删空则作废该假设（confidence ≤0.2、`invalidated_reason`）；② 校验觉察笔记的「同一天 / 快速切换」断言——用事件真实交互时间（`view_at`/`fav_time`/`mtime`/`interaction_time`…）重算，跨度 >36h 的**证实为假**才隔离到 `quarantined_notes`，无法验证的保留并计数；③ 把对话来源、且名字是复合运维短语（「系统配置与测试」）的兴趣移到 `archived_interests`、避雷移到 `archived_disliked_topics`，单个运维词（「软件测试」）只列为待人工确认。默认 dry-run，`--apply` 前先把三层文件备份到 `data/memory/provenance_repair_runs/<ts>/`；写入前需停掉后端 |
 | `discover` | 手动触发发现 | ✅ |
@@ -212,6 +216,8 @@ PYTHONPATH=src python scripts/validate_jev_single_pass.py --live --confirm-free-
 | `python -m openbiliclaw.integrations.openclaw.cli respond-avoidance-probe` | Agent JSON bridge：确认 / 否认 / 暂缓 / 多聊避雷探针 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli respond-interest-probe` | Agent JSON bridge：确认 / 否认 / 暂缓 / 多聊兴趣探针 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli respond-delight` | Agent JSON bridge：惊喜卡片 view / like / dislike / dismiss / chat | ✅ |
+| `respond-delight --source-platform github --content-id repository:123 --response like --request-id repo123-like` | 按平台和完整原站编号提交惊喜反馈 | ✅ |
+| `respond-delight --source-platform zhihu --content-id 123 --response view` | 将该站的惊喜卡标为已读。永久移除用 `--response dismiss` 并提供 `--request-id` | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli activity-feed` | Agent JSON bridge：读取活动流 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli platform-availability` | Agent JSON bridge：读取平台库存可用量 | ✅ |
 | `python -m openbiliclaw.integrations.openclaw.cli save-local/list-saved/remove-saved/sync-saved` | Agent JSON bridge：本地优先保存与显式授权同步 | ✅ |
@@ -355,7 +361,7 @@ Provider 健康检查
 
 ### `openbiliclaw cost`
 
-读取 `llm_usage` 表汇总 LLM 调用花费（数据来自每次成功响应后的估算写入）。除原有的按天 / 按 provider / 按 caller 三张表外，命令顶部现在固定打印一行“今日（本地日历日）已花 / 上限”：
+读取 `llm_usage` 表汇总 LLM 调用花费。OpenAI 兼容非流式接口在重试前或最终返回空内容时，已报告用量的响应单独计入调用数与花费。同一任务可能产生多行，历史行不补算。可按天、供应商或调用来源查看，顶部显示本地日历日的今日花费与上限。
 
 ```bash
 $ openbiliclaw cost
@@ -1298,6 +1304,8 @@ $ openbiliclaw embedding-cache-clean --apply --keep-legacy --no-compact
 ### `openbiliclaw recommend`
 
 读取推荐缓存，生成朋友式推荐表达，并把已展示条目标记为 `presented=1`。
+
+经典模式从配置读取来源日期偏好，把近期反馈、主题疲劳和探索权重交给 `PoolCurator` 排序，选好卡片后再生成实时文案。独立启动 `discover` 或 `recommend` 都会按本次配置设置 `soul.topic_lifecycle_serialization`。开启时，归档主题和子兴趣不会再通过画像匹配进入提示。
 
 在 `director.mode = "off"` 时，`recommend` 与 API 共用 `scheduler.batch_platform_cap`。设为 3 并运行 `openbiliclaw recommend --limit 5` 时，同一平台的软上限为 2 张。默认 0 保持原排序。
 

@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.llm.base import is_reasoning_budget_exhausted
-from openbiliclaw.llm.json_utils import parse_llm_json_tolerant
+from openbiliclaw.llm.json_utils import model_text, parse_complete_llm_json_object
 from openbiliclaw.llm.prompts import build_posture_gate_prompt
 
 if TYPE_CHECKING:
@@ -286,15 +286,18 @@ class PostureGate:
                     )
                     continue
                 raise
-        parsed = parse_llm_json_tolerant(getattr(response, "content", "") or "")
-        if not isinstance(parsed, dict):
-            logger.warning("posture gate returned non-dict JSON")
+        parsed = parse_complete_llm_json_object(getattr(response, "content", "") or "")
+        if parsed is None:
+            logger.warning("posture gate returned non-dict JSON or an invalid object")
             raise _GateOutputError("unparseable gate response")
-        verdict = str(parsed.get("verdict", "")).strip().lower()
+        verdict = model_text(parsed.get("verdict")).lower()
         if verdict not in _VALID_VERDICTS:
             logger.warning("posture gate verdict %r not whitelisted", verdict)
             raise _GateOutputError(f"invalid gate verdict: {verdict!r}")
-        return verdict, str(parsed.get("reason", ""))
+        reason = parsed.get("reason", "")
+        if not isinstance(reason, str):
+            raise _GateOutputError("invalid gate reason")
+        return verdict, reason
 
     def _record(
         self,

@@ -10,9 +10,73 @@ from openbiliclaw.discovery.eval_payload import (
     CanonicalEvaluationPayloadError,
     build_canonical_evaluation_batch,
     decode_sparse_evaluation_json,
+    parse_batch_evaluation_payload,
     render_sparse_evaluation_json,
     resolve_local_evaluation_results,
 )
+
+
+def _batch_scores(raw: str) -> dict[str, object]:
+    payload = parse_batch_evaluation_payload(raw)
+    return {item["id"]: item["score"] for item in payload or [] if "score" in item}
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        '{"results":',
+        '{"meta":true,"data":{"scores":',
+        'Here are the results:\n{"data":{"scores":',
+        "以下是评分。\n",
+    ],
+)
+def test_evaluation_map_keeps_exactly_closed_members_at_every_cut(prefix: str) -> None:
+    rows = {
+        "0": {"reason": '引号里的 },] 和 "', "score": 0.85},
+        "1": {"reason": "多层", "extra": [True, {"score": 0.1}], "score": 0.64},
+        "2": {"score": 0.77},
+    }
+    text = prefix + "{"
+    boundaries = {}
+    for key, row in rows.items():
+        text += json.dumps(key) + ":" + json.dumps(row, ensure_ascii=False)
+        boundaries[key] = len(text)
+        text += ","
+    text = text[:-1] + "}" * (prefix.count("{") + 1)
+    for end in range(len(prefix) + 1, len(text) + 1):
+        assert _batch_scores(text[:end]) == {
+            key: rows[key]["score"] for key, boundary in boundaries.items() if boundary <= end
+        }
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        '"0":{"id":"1","score":0.95}',
+        '"0":{"content_id":"different","score":0.95}',
+        '"0":{"score":0.3},"0":{"score":0.9}',
+        '"0":{"score":0.3},"0":{"reason":"missing score"}',
+        '"0":{"score":0.6,"score":0.9}',
+        '"0":{"score":0.9,"reason":invalid}',
+        '"0":{"id":true,"score":0.5}',
+        '"":{"score":0.4}',
+    ],
+)
+def test_evaluation_map_discards_conflicting_members_without_losing_neighbors(broken: str) -> None:
+    raw = '{"2":{"score":0.67},' + broken + ',"3":{"score":0.32}}'
+    assert _batch_scores(raw) == {"2": 0.67, "3": 0.32}
+
+
+@pytest.mark.parametrize("tail", ["", "]", "] Done."])
+def test_evaluation_map_cannot_use_a_nested_map_from_an_outer_array(tail: str) -> None:
+    assert _batch_scores('Answer: [{"0":{"score":0.99}}' + tail) == {}
+
+
+def test_evaluation_map_allows_only_an_unambiguous_prose_wrapped_answer() -> None:
+    first = '{"response":{"0":{"score":0.65}}}'
+    assert _batch_scores(f"Here are the results:\n{first}\nDone.") == {"0": 0.65}
+    assert _batch_scores(first + '\n{"0":{"score":0.95}}') == {}
 
 
 def test_canonical_sparse_batch_omits_empty_duplicate_and_global_fields() -> None:
@@ -81,6 +145,29 @@ def test_canonical_sparse_batch_omits_empty_duplicate_and_global_fields() -> Non
     assert '"bookmark_count":77' in wire
 
 
+def test_sparse_description_only_omitted_when_duplicate_of_rendered_title() -> None:
+    rows = [
+        {"title": "原样", "description": "原样", "body_text": "不省略正文"},
+        {"title": "相机", "description": "相机\x00"},
+        {"title": "同一位置", "description": "同一位置不能改变透视"},
+        {"title": "试 拍", "description": "试拍"},
+        {"title": "保留", "body_text": "保留", "description": "保留"},
+    ]
+    for row in rows:
+        row.update(source_platform="bilibili", content_type="video")
+    batch = build_canonical_evaluation_batch(rows)
+    assert [row.get("description") for row in batch.items] == [
+        None,
+        None,
+        "同一位置不能改变透视",
+        "试拍",
+        None,
+    ]
+    assert batch.items[0]["body_text"] == "不省略正文"
+    assert batch.items[-1]["body_text"] == "保留"
+    assert rows[0]["description"] == "原样"
+
+
 def test_canonical_sparse_batch_uses_mixed_fields_and_explore_only_mode() -> None:
     batch = build_canonical_evaluation_batch(
         [
@@ -145,6 +232,39 @@ def test_canonical_sparse_batch_only_grants_exact_explore_strategy_mode() -> Non
 
     assert "mode" not in batch.items[0]
     assert batch.items[1]["mode"] == "explore"
+
+
+@pytest.mark.parametrize(
+    ("context", "strategy", "explore"),
+    [
+        (" MiXeD ", " Explore ", True),
+        ("mixed", "xhs-extension-explore", False),
+        ("mixed", "explore:topic", False),
+        ("mixed", "feed", False),
+        ("", "explore", True),
+        ("search", "explore", False),
+        ("explore", "search", True),
+    ],
+)
+def test_only_exact_explore_is_eligible_for_exploration_scoring(
+    context: str, strategy: str, explore: bool
+) -> None:
+    batch = build_canonical_evaluation_batch(
+        [
+            {
+                "source_platform": "bilibili",
+                "content_type": "video",
+                "title": "样本",
+                "source_context": context,
+                "source_strategy": strategy,
+            }
+        ]
+    )
+    assert batch.defaults["mode"] == "normal"
+    if explore:
+        assert batch.items[0]["mode"] == "explore"
+    else:
+        assert "mode" not in batch.items[0]
 
 
 def test_canonical_sparse_batch_only_emits_valid_positive_numeric_shapes() -> None:
@@ -355,6 +475,26 @@ def test_local_result_resolution_invalidates_duplicate_id_but_keeps_sibling() ->
     )
 
     assert resolved == [None, {"id": "1", "score": 0.7}]
+
+
+@pytest.mark.parametrize("alias", ["bvid", "content_id"])
+def test_local_scores_reject_conflicting_aliases_without_reordering_siblings(alias: str) -> None:
+    good = {"id": "1", alias: "1", "score": 0.7}
+    conflicting = {"id": "0", alias: "1", "score": 0.1}
+    assert resolve_local_evaluation_results([good, conflicting], ("0", "1")) == [None, good]
+    assert resolve_local_evaluation_results(
+        [good, conflicting, {"id": "0", "score": 0.8}], ("0", "1")
+    ) == [None, good]
+
+
+@pytest.mark.parametrize("alias", ["bvid", "content_id"])
+def test_local_singleton_cannot_fall_back_across_foreign_identifiers(alias: str) -> None:
+    for ambiguous in ("1", "BV_stale", True, ["0"]):
+        assert resolve_local_evaluation_results([{alias: ambiguous, "score": 0.8}], ("0",)) == [
+            None
+        ]
+    same = {alias: "0", "score": 0.8}
+    assert resolve_local_evaluation_results([same], ("0",)) == [same]
 
 
 def test_local_result_resolution_singleton_fallback_requires_no_explicit_id() -> None:

@@ -71,6 +71,50 @@ class TestKeywordStoreBasics:
         assert inserted == 2
         assert db.count_pending_keywords(_BILI, _DIGEST_A) == 2
 
+    def test_reported_words_only_include_committed_insertions(self, db: Database) -> None:
+        db.insert_pending_keywords(_BILI, ["held"], _DIGEST_A)
+        accepted: set[str] = set()
+        assert (
+            db.insert_pending_keywords(
+                _BILI, ["held", "  second ", "", "second"], _DIGEST_A, inserted_words=accepted
+            )
+            == 1
+        )
+        assert accepted == {"second"}
+
+        db.conn.executescript(
+            """
+            CREATE TRIGGER abort_batch BEFORE INSERT ON discovery_keywords
+            WHEN NEW.keyword = 'stop'
+            BEGIN SELECT RAISE(ABORT, 'cannot insert'); END;
+            """
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="cannot insert"):
+            db.insert_pending_keywords(
+                _BILI, ["rolled back", "stop"], _DIGEST_A, inserted_words=accepted
+            )
+        assert accepted == {"second"}
+        assert db.count_pending_keywords(_BILI, _DIGEST_A) == 2
+
+    def test_concurrent_inserts_cannot_both_credit_the_same_word(self, db: Database) -> None:
+        start = threading.Barrier(2)
+
+        def enqueue(own_word: str) -> set[str]:
+            accepted: set[str] = set()
+            start.wait(timeout=15)
+            count = db.insert_pending_keywords(
+                _BILI, ["shared", own_word], _DIGEST_A, inserted_words=accepted
+            )
+            assert len(accepted) == count
+            return accepted
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(enqueue, ("first", "second"))
+
+        assert "first" in first and "second" in second
+        assert first.isdisjoint(second)
+        assert first | second == {"first", "second", "shared"}
+
     def test_count_pending_is_digest_scoped(self, db: Database) -> None:
         db.insert_pending_keywords(_BILI, ["a", "b"], _DIGEST_A)
         db.insert_pending_keywords(_BILI, ["c"], _DIGEST_B)
@@ -386,6 +430,25 @@ class TestDigestGraceReconciliation:
 
 
 class TestHistoryAndRecycle:
+    def test_inflight_skips_terminal_words_and_keeps_live_work_across_digests(
+        self, db: Database
+    ) -> None:
+        db.insert_pending_keywords(_BILI, ["搜过", "失败", "已领", "执行"], _DIGEST_A)
+        used, failed, claimed, executing = db.claim_keywords(_BILI, 4)
+        db.mark_keyword_used(int(used["id"]))
+        db.mark_keyword_failed(int(failed["id"]))
+        db.mark_keyword_executing(int(executing["id"]))
+        _backdate(db, int(claimed["id"]), "claimed_at", minutes_ago=60 * 72)
+        db.insert_pending_keywords(_BILI, ["排队"], _DIGEST_B)
+        db.insert_pending_keywords(_BILI, ["探索"], _DIGEST_B, keyword_kind="explore")
+        db.insert_pending_keywords(_XHS, ["另一站"], _DIGEST_B)
+
+        assert set(db.inflight_keywords(_BILI)) == {"已领", "执行", "排队"}
+        assert db.inflight_keywords(_BILI, keyword_kind="explore") == ["探索"]
+        assert db.inflight_keywords(_XHS) == ["另一站"]
+        assert not db.inflight_keywords(" ")
+        assert db.history_keywords(_BILI, 1, 48, include_pending=True) == ["排队"]
+
     def test_history_returns_inflight_and_used_newest_first(self, db: Database) -> None:
         db.insert_pending_keywords(_BILI, ["h_used", "h_exec", "h_claim"], _DIGEST_A)
         rows = {r["keyword"]: r for r in db.claim_keywords(_BILI, 10)}

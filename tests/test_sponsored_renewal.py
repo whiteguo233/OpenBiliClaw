@@ -144,6 +144,48 @@ async def test_expired_policy_before_handshake_remains_an_update_error(tmp_path:
         await sdk.aclose()
 
 
+@pytest.mark.parametrize("disconnect", [BrokenPipeError, ConnectionResetError])
+@pytest.mark.parametrize(
+    ("diagnostic", "expected"),
+    [
+        ("obc-sponsored-runtime: POLICY_INVALID: policy expired", "POLICY_INVALID"),
+        ("unrelated output mentions POLICY_INVALID: internal details", "UNAVAILABLE"),
+    ],
+)
+async def test_early_exit_before_hello_preserves_native_diagnostic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disconnect: type[ConnectionError],
+    diagnostic: str,
+    expected: str,
+) -> None:
+    cfg = config_at(tmp_path)
+    command = [sys.executable, "-c", f"import sys; print({diagnostic!r}, file=sys.stderr)"]
+    cfg.llm.sponsored = replace(cfg.llm.sponsored, runtime_path=shlex.join(command))
+    sdk = SponsoredProvider(command, registry=approved_registry())
+
+    async def disconnected_hello(process: Any) -> None:
+        # Reproduce a child exiting while the first writer.drain() is pending.
+        await process.wait()
+        raise disconnect("connection lost")
+
+    monkeypatch.setattr(sdk, "_handshake", disconnected_hello)
+    try:
+        with pytest.raises(SponsoredError) as error:
+            await sdk._ensure_started()
+        assert error.value.code == expected
+        assert diagnostic not in str(error.value)
+        assert sdk._process is None
+        assert sdk._stderr_task is None
+        notices = sponsored_status(cfg)["notices"]
+        if expected == "POLICY_INVALID":
+            assert notices[0]["requires_update"]
+        else:
+            assert not notices
+    finally:
+        await sdk.aclose()
+
+
 def test_signed_expired_installation_is_visible_without_executing_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

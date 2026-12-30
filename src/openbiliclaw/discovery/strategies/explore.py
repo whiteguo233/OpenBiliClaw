@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Protocol
+from itertools import combinations
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from openbiliclaw.discovery.engine import (
-    ContentDiscoveryEngine,
     DiscoveredContent,
     DiscoveryConcurrencyController,
     DiscoveryStrategy,
@@ -20,28 +21,66 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
+from openbiliclaw.discovery.eval_payload import parse_evaluation_score
 from openbiliclaw.discovery.keyword_digest import profile_kw_digest
 from openbiliclaw.discovery.strategies._utils import (
     SupportsSearchClient,
     build_query_generation_profile_summary,
     cached_embedding_lookup,
-    interest_aliases,
     interest_anchors,
+    interleave_buckets,
     search_cooldown_remaining,
+    search_timed_out,
 )
 from openbiliclaw.discovery.strategies.search import SearchStrategy
-from openbiliclaw.llm.prompts import build_explore_domains_prompt
+from openbiliclaw.llm.json_utils import extract_llm_json_groups
+from openbiliclaw.llm.prompts import build_explore_domains_prompt, distinct_search_terms
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.runtime.keyword_fetch import (
     KEYWORD_KIND_EXPLORE,
     PLATFORM_BILIBILI,
     ClaimedKeyword,
 )
+from openbiliclaw.soul.profile_views import eligible_content_interests
 
 if TYPE_CHECKING:
-    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
     from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
     from openbiliclaw.soul.profile import SoulProfile
+
+_ExploreRequest = tuple[str, float, bool, str, ClaimedKeyword | None]
+
+# Same 0.85 gate as the original domain filter. In the 2026-12-28
+# 48-topic replay, four hits was the smallest crowd that kept every
+# long-label synonym decision under both tested encoders. Recalibrate
+# on embedding model or language changes.
+_MIN_COLLISION_MATCHES = 4
+
+
+def _ambiguous_domain_match(
+    domain: str,
+    candidate: PreparedEmbedding,
+    matches: list[tuple[str, PreparedEmbedding]],
+) -> bool:
+    """Detect uninformative exact collisions among unrelated short labels."""
+    if len(matches) < _MIN_COLLISION_MATCHES:
+        return False
+
+    def letters(text: str) -> set[str]:
+        return {char for char in text.casefold() if char.isalnum()}
+
+    characters = letters(domain)
+    neighbors = [(chars, ref) for name, ref in matches if (chars := letters(name))]
+    if len(neighbors) < _MIN_COLLISION_MATCHES:
+        return False
+    if not any(candidate.coordinates == ref.coordinates for _, ref in neighbors):
+        return False
+    if not characters or any(not characters.isdisjoint(chars) for chars, _ in neighbors):
+        return False
+    return any(
+        left.coordinates == right.coordinates and left_chars.isdisjoint(right_chars)
+        for (left_chars, left), (right_chars, right) in combinations(neighbors, 2)
+    )
 
 
 # Minimal contract — explore only needs the topic-group-coverage query
@@ -117,6 +156,9 @@ class ExploreStrategy(DiscoveryStrategy):
         Returns:
             Discovered content list.
         """
+        if limit <= 0 or self.max_domains <= 0 or self.queries_per_domain <= 0:
+            self.last_intermediates = {"domains": [], "queries": []}
+            return []
         cooldown_remaining = search_cooldown_remaining(self.bilibili_client)
         if cooldown_remaining > 0:
             self.last_intermediates = {
@@ -139,24 +181,29 @@ class ExploreStrategy(DiscoveryStrategy):
             }
             if not claimed_queries:
                 return []
-            request_plan: list[tuple[str, float, bool, str, ClaimedKeyword | None]] = [
+            anchor_list = interest_anchors(profile)
+            request_plan: list[_ExploreRequest] = [
                 (item.keyword, 0.85, False, "", item) for item in claimed_queries
             ]
         else:
-            domains = await self._generate_domains(profile)
+            anchor_list = interest_anchors(profile)
+            domains = await self._generate_domains(profile, anchor_list=anchor_list)
             self.last_intermediates = {"domains": list(domains)}
             if not domains:
                 return []
 
-            request_plan = []
+            requests_by_domain: list[list[_ExploreRequest]] = []
             for domain in domains:
                 novelty_level = self._clamp_novelty(domain.get("novelty_level", 0.5))
                 interest_anchored = bool(domain.get("interest_anchored", False))
                 domain_name = str(domain.get("domain", "")).strip()
-                for query in self._clean_queries(domain.get("queries", [])):
-                    request_plan.append(
+                requests_by_domain.append(
+                    [
                         (query, novelty_level, interest_anchored, domain_name, None)
-                    )
+                        for query in self._clean_queries(domain.get("queries", []))
+                    ]
+                )
+            request_plan = interleave_buckets(requests_by_domain)
 
         # Respect per-strategy search budget to avoid exhausting IP-level quota.
         if self.concurrency is not None:
@@ -178,7 +225,6 @@ class ExploreStrategy(DiscoveryStrategy):
             bilibili_client=self.bilibili_client,
             concurrency=self.concurrency,
         )
-        anchor_list = interest_anchors(profile)
         # Use a dedicated cookie-free client and execute sequentially with
         # delay to avoid triggering IP-level v_voucher rate-limiting.
         search_client = self._create_search_client()
@@ -196,15 +242,12 @@ class ExploreStrategy(DiscoveryStrategy):
         # Bucket candidates by domain_label so the downstream eval hard-cap
         # (30) doesn't starve later domains: without bucketing, the first
         # 1-2 domains' query results consume the entire eval window.
-        domain_order: list[str] = []
         per_domain: dict[str, list[tuple[DiscoveredContent, float, bool]]] = {}
         seen_bvids: set[str] = set()
         for (query, novelty_level, interest_anchored, domain_label, claimed), outcome in zip(
-            request_plan, search_outcomes, strict=True
+            request_plan[: len(search_outcomes)], search_outcomes, strict=True
         ):
             if isinstance(outcome, BaseException):
-                if claimed is not None:
-                    self._mark_claimed_query_failed(claimed)
                 logger.error(
                     "Explore query failed: %s",
                     query,
@@ -217,22 +260,10 @@ class ExploreStrategy(DiscoveryStrategy):
                     },
                 )
                 continue
-            if not isinstance(outcome, list):
-                if claimed is not None:
-                    self._mark_claimed_query_failed(claimed)
-                continue
-            if claimed is not None:
-                if outcome:
-                    self._mark_claimed_query_used(claimed)
-                else:
-                    self._mark_claimed_query_failed(claimed)
-                    continue
-            if not outcome:
+            if not isinstance(outcome, list) or not outcome:
                 continue
             bucket_key = domain_label or query
-            if bucket_key not in per_domain:
-                per_domain[bucket_key] = []
-                domain_order.append(bucket_key)
+            bucket = per_domain.setdefault(bucket_key, [])
             for item_index, item in enumerate(outcome):
                 content = search_strategy._map_search_result(
                     item,
@@ -245,23 +276,19 @@ class ExploreStrategy(DiscoveryStrategy):
                     continue
                 seen_bvids.add(content.bvid)
                 content.source_strategy = self.name
+                if claimed is not None:
+                    content.source_keyword_id = claimed.id
                 if domain_label:
                     normalized_domain = re.sub(r"\s+", "", domain_label).lower()[:16]
                     content.topic_group = normalized_domain
                     # Use domain-level granularity for topic_key so content from
                     # the same exploration domain groups together properly
                     content.topic_key = normalized_domain
-                per_domain[bucket_key].append((content, novelty_level, interest_anchored))
+                bucket.append((content, novelty_level, interest_anchored))
 
         # Round-robin interleave across domains so each domain gets fair
         # representation in the 30-item eval window.
-        candidates: list[tuple[DiscoveredContent, float, bool]] = []
-        max_depth = max((len(per_domain[k]) for k in domain_order), default=0)
-        for depth in range(max_depth):
-            for key in domain_order:
-                bucket = per_domain[key]
-                if depth < len(bucket):
-                    candidates.append(bucket[depth])
+        candidates = interleave_buckets(list(per_domain.values()))
         candidates = trim_candidates_for_llm(
             candidates,
             limit=limit,
@@ -316,11 +343,16 @@ class ExploreStrategy(DiscoveryStrategy):
         claim = getattr(coordinator, "claim", None)
         if not callable(claim):
             return []
+        count = int(self.max_domains) * int(self.queries_per_domain)
+        if self.concurrency is not None:
+            count = min(count, self.concurrency.search_budget_per_strategy)
+        if count <= 0:
+            return []
         try:
             return list(
                 claim(
                     PLATFORM_BILIBILI,
-                    max(1, int(self.max_domains) * int(self.queries_per_domain)),
+                    count,
                     keyword_kind=KEYWORD_KIND_EXPLORE,
                 )
             )
@@ -369,31 +401,48 @@ class ExploreStrategy(DiscoveryStrategy):
     async def _execute_search_sequential(
         self,
         client: SupportsSearchClient,
-        request_plan: list[tuple[str, float, bool, str, ClaimedKeyword | None]],
+        request_plan: list[_ExploreRequest],
     ) -> list[object]:
         """Execute search queries sequentially with delay to avoid rate-limiting."""
         results: list[object] = []
-        for i, (query, _, _, _, _) in enumerate(request_plan):
-            cooldown_remaining = search_cooldown_remaining(client)
-            if cooldown_remaining > 0:
-                logger.info(
-                    "Explore: Bilibili search cooldown active (%.0fs left); "
-                    "skipping remaining %d query(ies)",
-                    cooldown_remaining,
-                    len(request_plan) - i,
-                )
-                results.extend([] for _ in range(len(request_plan) - i))
-                break
-            if i > 0:
-                await asyncio.sleep(0.6)
-            try:
-                result = await client.search(query, page=1, page_size=10)
-                results.append(result)
-            except Exception as exc:
-                results.append(exc)
+        try:
+            for i, (query, _, _, _, claimed) in enumerate(request_plan):
+                cooldown = search_cooldown_remaining(client)
+                if i and cooldown <= 0:
+                    await asyncio.sleep(0.6)
+                    cooldown = search_cooldown_remaining(client)
+                if cooldown > 0:
+                    logger.info(
+                        "Explore: search cooldown active (%.0fs left); deferring %d queries",
+                        cooldown,
+                        len(request_plan) - i,
+                    )
+                    break
+                outcome: object
+                try:
+                    outcome = await client.search(query, page=1, page_size=10)
+                except Exception as exc:
+                    outcome = exc
+                if claimed is not None:
+                    if isinstance(outcome, list) and outcome:
+                        self._mark_claimed_query_used(claimed)
+                    elif search_timed_out(outcome) or search_cooldown_remaining(client) > 0:
+                        self._rollback_claimed_query(claimed)
+                    else:
+                        self._mark_claimed_query_failed(claimed)
+                results.append(outcome)
+        finally:
+            # A cooldown or cancellation leaves the uncompleted suffix available.
+            for *_, claimed in request_plan[len(results) :]:
+                if claimed is not None:
+                    self._rollback_claimed_query(claimed)
         return results
 
-    async def _generate_domains(self, profile: SoulProfile) -> list[dict[str, object]]:
+    async def _generate_domains(
+        self, profile: SoulProfile, *, anchor_list: list[tuple[str, float]] | None = None
+    ) -> list[dict[str, object]]:
+        if self.max_domains <= 0 or self.queries_per_domain <= 0:
+            return []
         # v0.3.31+: feed already-saturated topic_groups to the LLM as
         # "blind-spot guide" so it doesn't re-propose well-covered
         # areas. Soft-fails to None on any DB error; the prompt's
@@ -433,6 +482,8 @@ class ExploreStrategy(DiscoveryStrategy):
             )
             | {"exploration_openness": profile.preferences.exploration_openness},
             covered_topic_groups=covered_topic_groups,
+            max_domains=self.max_domains,
+            queries_per_domain=self.queries_per_domain,
         )
         try:
             complete_structured = self.llm_service.complete_structured_task
@@ -444,45 +495,83 @@ class ExploreStrategy(DiscoveryStrategy):
                 reasoning_effort=None,
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = json.loads(str(getattr(response, "content", "")).strip())
+            parsed = extract_llm_json_groups(
+                str(getattr(response, "content", "")),
+                group_keys=("domains",),
+                item_predicate=self._has_domain_queries,
+            )
         except Exception:
             logger.exception("Explore domain generation failed.")
             return []
 
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("domains"), list):
+        raw_domains = parsed.get("domains") if parsed else None
+        if not isinstance(raw_domains, list):
             return []
 
-        current_interests = {
-            self._normalize_domain_key(interest_item.name)
-            for interest_item in profile.preferences.interests[:10]
-            if interest_item.name.strip()
-        }
-        anchor_set = self._interest_anchor_set(profile)
+        interests = eligible_content_interests(profile)
+        # The compact keys catch spelling variants, while the actual
+        # embedding text must keep word boundaries and match the warmer.
+        current_interests: dict[str, str] = {}
+        for interest in interests[:10]:
+            interest_name = interest.name.strip()
+            if interest_name:
+                current_interests.setdefault(
+                    self._normalize_domain_key(interest_name), interest_name
+                )
+        # A known direction can still be familiar after negative feedback.
+        # Only compatible interests may explain a positive connection.
+        if anchor_list is None:
+            anchor_list = interest_anchors(profile)
+        anchor_set = {name for name, _ in anchor_list}
         domains: list[dict[str, object]] = []
+        deferred: list[dict[str, object]] = []
         seen_domains: set[str] = set()
-        for item in parsed["domains"]:
+        reserved_queries: list[str] = []
+        interest_vectors: dict[tuple[str, int], PreparedEmbedding] = {}
+        for item in raw_domains:
             if not isinstance(item, dict):
                 continue
-            domain = str(item.get("domain", "")).strip()
-            normalized = self._normalize_domain_key(domain)
-            if not domain or normalized in seen_domains:
+            name = item.get("domain")
+            if not isinstance(name, str):
                 continue
-            if await self._looks_too_similar_async(normalized, current_interests):
+            domain = name.strip()
+            normalized = self._normalize_domain_key(domain)
+            queries = self._clean_queries(item.get("queries"), exclude=reserved_queries)
+            if not domain or normalized in seen_domains or not queries:
+                continue
+            match = await self._domain_match(domain, current_interests, interest_vectors)
+            if match == "similar":
                 continue
             seen_domains.add(normalized)
-            domains.append(
-                {
-                    "domain": domain,
-                    "why_it_might_resonate": str(item.get("why_it_might_resonate", "")).strip(),
-                    "novelty_level": self._clamp_novelty(item.get("novelty_level", 0.5)),
-                    "queries": self._clean_queries(item.get("queries", [])),
-                }
-            )
+            reason = item.get("why_it_might_resonate")
+            entry: dict[str, object] = {
+                "domain": domain,
+                "why_it_might_resonate": reason.strip() if isinstance(reason, str) else "",
+                "novelty_level": self._clamp_novelty(item.get("novelty_level", 0.5)),
+                "queries": queries,
+            }
+            if match == "collision":
+                # An uncertain direction must not take another one's slot or
+                # reserve its query. Keep overflow terms for a second pass.
+                entry["queries"] = item.get("queries")
+                deferred.append(entry)
+                continue
+            reserved_queries.extend(queries)
+            domains.append(entry)
             if len(domains) >= self.max_domains:
                 break
-        prioritized = self._prioritize_domains(domains, anchor_set)
-        result = [domain for domain in prioritized if domain["queries"]]
-        self._store_domains(cache_key, result)
+        result = self._prioritize_domains(domains, anchor_set)
+        for entry in deferred:
+            if len(result) >= self.max_domains:
+                break
+            queries = self._clean_queries(entry["queries"], exclude=reserved_queries)
+            if queries:
+                reserved_queries.extend(queries)
+                entry["queries"] = queries
+                entry["interest_anchored"] = self._is_interest_anchored(entry, anchor_set)
+                result.append(entry)
+        if result:
+            self._store_domains(cache_key, result)
         return result
 
     def _domain_cache_key(
@@ -507,7 +596,7 @@ class ExploreStrategy(DiscoveryStrategy):
         if time.monotonic() >= expires_at:
             self._domain_cache.pop(cache_key, None)
             return None
-        return [dict(domain) for domain in domains]
+        return copy.deepcopy(domains)
 
     def _store_domains(self, cache_key: str, domains: list[dict[str, object]]) -> None:
         ttl = max(0.0, float(self.domain_cache_ttl_seconds))
@@ -515,67 +604,73 @@ class ExploreStrategy(DiscoveryStrategy):
             return
         self._domain_cache[cache_key] = (
             time.monotonic() + ttl,
-            [dict(domain) for domain in domains],
+            copy.deepcopy(domains),
         )
 
-    async def _looks_too_similar_async(self, domain: str, current_interests: set[str]) -> bool:
-        """Check if domain is too similar to existing interests.
-
-        Uses embedding cosine similarity when available, falls back to substring check.
-        Threshold for "too similar" is 0.75 (stricter than dedup's 0.82 —
-        we want explore to be genuinely novel).
-        """
-        if not domain:
-            return False
+    async def _domain_match(
+        self,
+        domain: str,
+        current_interests: dict[str, str],
+        interest_vectors: dict[tuple[str, int], PreparedEmbedding],
+    ) -> Literal["similar", "distinct", "collision"]:
+        """Distinguish repeat topics from ambiguous embedding matches."""
+        if not domain or not current_interests:
+            return "distinct"
         # Fast path: exact or near-exact string match
-        for interest_val in current_interests:
-            if not interest_val:
-                continue
-            if domain == interest_val:
-                return True
-            if interest_val in domain and len(domain) - len(interest_val) < 3:
-                return True
-            if domain in interest_val and len(interest_val) - len(domain) < 3:
-                return True
+        key = self._normalize_domain_key(domain)
+        for other in current_interests:
+            if abs(len(key) - len(other)) < 3 and (other in key or key in other):
+                return "similar"
 
         # Semantic check: catch near-synonyms like "AI应用" vs "人工智能"
         # Threshold 0.85 = only reject very close synonyms, not loosely related topics
         # (0.75 was too strict — rejected most domains when user has broad interests)
-        if self.embedding_service is not None:
-            from openbiliclaw.llm.embedding import cosine_similarity
+        if self.embedding_service is None:
+            return "distinct"
+        from openbiliclaw.llm.embedding import PreparedEmbedding
 
-            similarity_reject_threshold = 0.85
-            try:
-                domain_vec = await self.embedding_service.embed(domain)
-                if domain_vec:
-                    for interest_val in current_interests:
-                        if not interest_val:
+        try:
+            raw = await self.embedding_service.embed(domain)
+            candidate = PreparedEmbedding(raw)
+        except Exception:
+            return "distinct"
+        if not candidate.usable:
+            return "distinct"
+        lookup = cached_embedding_lookup(self.embedding_service)
+        matches: list[tuple[str, PreparedEmbedding]] = []
+        for name in current_interests.values():
+            cache_key = (name, len(raw))
+            reference = interest_vectors.get(cache_key)
+            if reference is None:
+                try:
+                    # After the original first match, only cached evidence
+                    # can make the decision more specific. Never spend an
+                    # additional provider request to check for collisions.
+                    if matches:
+                        if lookup is None:
                             continue
-                        interest_vec = await self.embedding_service.embed(interest_val)
-                        if (
-                            interest_vec
-                            and cosine_similarity(domain_vec, interest_vec)
-                            >= similarity_reject_threshold
-                        ):
-                            logger.debug(
-                                "Explore domain rejected (semantic): %r ≈ %r",
-                                domain,
-                                interest_val,
-                            )
-                            return True
-            except Exception:
-                pass  # Fall through to False on embedding failure
-        return False
+                        vector = lookup(name)
+                    else:
+                        vector = await self.embedding_service.embed(name)
+                    if len(vector) != len(raw):
+                        continue
+                    reference = PreparedEmbedding(vector)
+                except Exception:
+                    continue
+                if not reference.usable:
+                    continue
+                interest_vectors[cache_key] = reference
+            if candidate.similarity(reference) >= 0.85:
+                if len(current_interests) < _MIN_COLLISION_MATCHES:
+                    return "similar"
+                matches.append((name, reference))
+        if not matches:
+            return "distinct"
+        return "collision" if _ambiguous_domain_match(domain, candidate, matches) else "similar"
 
     @staticmethod
     def _normalize_domain_key(value: str) -> str:
         return re.sub(r"\s+", "", value).strip().lower()
-
-    def _interest_anchor_set(self, profile: SoulProfile) -> set[str]:
-        anchors: set[str] = set()
-        for interest_item in profile.preferences.interests[:5]:
-            anchors.update(interest_aliases(str(interest_item.name)))
-        return {anchor for anchor in anchors if anchor}
 
     def _prioritize_domains(
         self,
@@ -597,11 +692,11 @@ class ExploreStrategy(DiscoveryStrategy):
         if not anchored:
             return domains[: self.max_domains]
 
-        # Prioritize loose (novel) domains to fight echo chamber:
-        # At least 3 loose domains when available, interleave with anchored
+        # Keep the existing novel-first prefix and make room for direct
+        # interest connections. Use any unfilled slots for the remaining
+        # novel domains before spending a second query on one direction.
         loose_cap = max(3, (self.max_domains + 1) // 2)
-        anchored_cap = max(1, self.max_domains - min(loose_cap, len(loose)))
-        prioritized = [*loose[:loose_cap], *anchored[:anchored_cap]]
+        prioritized = [*loose[:loose_cap], *anchored, *loose[loose_cap:]]
         return prioritized[: self.max_domains]
 
     def _is_interest_anchored(
@@ -625,28 +720,29 @@ class ExploreStrategy(DiscoveryStrategy):
                 return True
         return False
 
-    def _clean_queries(self, raw_value: object) -> list[str]:
-        if not isinstance(raw_value, list):
-            return []
-        queries: list[str] = []
-        seen: set[str] = set()
-        for item in raw_value:
-            query = str(item).strip()
-            lowered = query.lower()
-            if not query or lowered in seen:
-                continue
-            if any(bad in lowered for bad in ("热门", "推荐", "必看")):
-                continue
-            seen.add(lowered)
-            queries.append(query)
-            if len(queries) >= self.queries_per_domain:
-                break
-        return queries
+    def _has_domain_queries(self, payload: dict[str, Any]) -> bool:
+        """Ignore empty examples preceding a usable exploration answer."""
+        domains = payload.get("domains")
+        return isinstance(domains, list) and any(
+            isinstance(item, dict)
+            and isinstance(item.get("domain"), str)
+            and item["domain"].strip()
+            and self._clean_queries(item.get("queries"))
+            for item in domains
+        )
+
+    def _clean_queries(self, raw_value: object, *, exclude: list[str] | None = None) -> list[str]:
+        return distinct_search_terms(
+            raw_value,
+            self.queries_per_domain,
+            exclude=exclude or (),
+            forbidden=("热门", "推荐", "必看"),
+        )
 
     @staticmethod
     def _clamp_novelty(raw_value: object) -> float:
-        value = ContentDiscoveryEngine._clamp_score(raw_value)
-        return min(0.8, max(0.4, value))
+        value = parse_evaluation_score(raw_value)
+        return min(0.8, max(0.4, round(value, 4))) if value is not None else 0.4
 
     @staticmethod
     def _exploration_bonus(*, novelty_level: float, openness: float) -> float:

@@ -472,12 +472,12 @@ async def test_late_relike_after_retraction_not_reconciled(tmp_path: Path) -> No
 # --- Task 2: render marker + replay invariance -------------------------------
 
 # Fixed no-retraction event set + its rendered-prompt byte snapshot (sha256).
-# The snapshot moved once, deliberately: the provenance projection now drops
-# ``created_at`` and labels undated rows ``time_quality="ingest"`` so a model
-# can never read an import moment as event time. Beyond that change the golden
-# still pins byte-identical rendering (invariant 2: replay invariance, scope =
-# event rendering) — re-capture only together with an explicit contract change.
-_INVARIANCE_EVENTS = [
+# The provenance projection drops ``created_at`` and labels undated rows
+# ``time_quality="ingest"``. The preference contract in 3cfd5bd93 then changed
+# indentation and key order, keeping each event on one line. Pin the bytes of
+# both views independently and check the decoded events against the original
+# fixture. Re-capture only together with an explicit contract change.
+_INVARIANCE_EVENTS: list[dict[str, Any]] = [
     {
         "event_type": "like",
         "title": "手冲咖啡入门",
@@ -497,7 +497,7 @@ _INVARIANCE_EVENTS = [
         "metadata": {"source_platform": "bilibili", "bvid": "BV1a", "signal_strength": 0.35},
     },
 ]
-_PREFERENCE_RENDER_SHA256 = "08fb0deaff576c42bfa3668250fa318c5cda9b3559f44b40f8b0afac5163b705"
+_PREFERENCE_RENDER_SHA256 = "dc964a58838ae3029082a4adf0fabe3ec19cf86d668045f73534bc90668fd8a8"
 _AWARENESS_RENDER_SHA256 = "76b2c8f59f84c9b1c11e3b69b39dd100a79a41b72bfbbf9b228672002576928d"
 
 
@@ -514,15 +514,25 @@ def test_event_rendering_invariance_without_retractions() -> None:
         build_preference_analysis_prompt,
     )
 
+    expected = [
+        {**event, "metadata": {**event["metadata"], "time_quality": "ingest"}}
+        for event in _INVARIANCE_EVENTS
+    ]
     pref = build_preference_analysis_prompt(
         events=_INVARIANCE_EVENTS, existing_preference={"interests": []}
     )
-    assert _sha256(pref[1]["content"]) == _PREFERENCE_RENDER_SHA256
+    text = pref[1]["content"]
+    events = text.split("<event_batch>")[1].split("</event_batch>")[0].strip()
+    assert json.loads(events) == expected
+    assert len(events.splitlines()) == len(expected)
+    assert _sha256(text) == _PREFERENCE_RENDER_SHA256
 
     awareness = build_awareness_prompt(
         events=_INVARIANCE_EVENTS, preference_summary={"interests": []}, soul_profile={}
     )
-    assert _sha256(awareness[1]["content"]) == _AWARENESS_RENDER_SHA256
+    text = awareness[1]["content"]
+    assert json.loads(text.split("<recent_events>")[1].split("</recent_events>")[0]) == expected
+    assert _sha256(text) == _AWARENESS_RENDER_SHA256
 
 
 def _retracted_like_event() -> dict[str, Any]:

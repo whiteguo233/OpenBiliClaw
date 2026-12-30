@@ -132,6 +132,10 @@ async def test_unknown_topic_is_not_filled_by_embedding() -> None:
     content.topic_key = "raw keyword"
     await engine._normalize_topic_groups([content])
     assert content.topic_group == ""
+    peer = item()
+    peer.topic_group = content.topic_key
+    await engine.normalize_evaluated_results([peer, content])
+    assert content.topic_group == ""
 
 
 async def test_legacy_recovery_uses_selected_jev_without_llm(tmp_path: Path) -> None:

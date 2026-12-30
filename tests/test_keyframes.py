@@ -397,6 +397,106 @@ async def test_keyframe_bonus_positive_for_on_taste_frames() -> None:
 
 
 @pytest.mark.asyncio
+async def test_keyframes_only_apply_to_bilibili_videos_even_with_reused_ids(tmp_path: Path) -> None:
+    class _Reads(_KeyframeEmb):
+        reads = 0
+
+        def lookup_cached_image(self, cache_key: str) -> list[float]:
+            self.reads += 1
+            return super().lookup_cached_image(cache_key)
+
+    db = Database(tmp_path / "frames.db")
+    db.initialize()
+    try:
+        db.replace_user_visual_clusters(
+            [{"polarity": "pos", "centroid": [1.0, 0.0, 0.0], "member_count": 3}]
+        )
+        emb = _Reads({keyframe_embedding_cache_key("BVX", 0): [1.0, 0.0, 0.0]})
+        engine = _engine(db, emb)
+        video = DiscoveredContent(bvid="BVX")
+        other = DiscoveredContent(bvid="BVX", source_platform="douyin")
+        article = DiscoveredContent(bvid="BVX", content_id="entry", content_type="article")
+        assert await engine._keyframe_bonus_map([other, article]) == {}
+        assert emb.reads == 0
+        assert set(await engine._keyframe_bonus_map([video, other, article])) == {video.scoring_key}
+        assert emb.reads == engine._keyframe_max_frames
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["error", "other_dimension", "boolean"])
+@pytest.mark.parametrize("polarity", ["pos", "neg"])
+async def test_one_bad_frame_does_not_mask_valid_positive_or_negative_evidence(
+    tmp_path: Path, bad: str, polarity: str
+) -> None:
+    class _BrokenFirst(_KeyframeEmb):
+        def lookup_cached_image(self, cache_key: str) -> list[float]:
+            if cache_key == keyframe_embedding_cache_key("BVtest", 0):
+                if bad == "error":
+                    raise OSError("frame unavailable")
+                if bad == "other_dimension":
+                    return [1.0, 0.0]
+                return [False, True, False]
+            return super().lookup_cached_image(cache_key)
+
+    db = Database(tmp_path / "partial.db")
+    db.initialize()
+    try:
+        opposite = "neg" if polarity == "pos" else "pos"
+        db.replace_user_visual_clusters(
+            [
+                {"polarity": polarity, "centroid": [1.0, 0.0, 0.0], "member_count": 3},
+                {"polarity": opposite, "centroid": [0.0, 1.0, 0.0], "member_count": 3},
+            ],
+            embedding_dimension=3,
+        )
+        frames = {keyframe_embedding_cache_key("BVtest", 1): [1.0, 0.0, 0.0]}
+        candidate = DiscoveredContent(bvid="BVtest", title="测试")
+        expected = await _engine(db, _KeyframeEmb(frames))._keyframe_bonus_map([candidate])
+        assert expected[candidate.scoring_key] * (1 if polarity == "pos" else -1) > 0.0
+        actual = await _engine(db, _BrokenFirst(frames))._keyframe_bonus_map([candidate])
+        assert actual == pytest.approx(expected)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("current_dimension", [0, 2, 3])
+async def test_keyframes_from_incompatible_models_cannot_cancel_each_other(
+    tmp_path: Path, current_dimension: int
+) -> None:
+    class _Dimensions(_KeyframeEmb):
+        embedding_dimension = current_dimension
+
+    db = Database(tmp_path / "dimensions.db")
+    db.initialize()
+    try:
+        db.replace_user_visual_clusters(
+            [
+                {"polarity": "pos", "centroid": [1.0, 0.0], "member_count": 3},
+                {"polarity": "neg", "centroid": [0.0, 1.0, 0.0], "member_count": 3},
+            ]
+        )
+        candidate = DiscoveredContent(bvid="BVmixed")
+        emb = _Dimensions(
+            {
+                keyframe_embedding_cache_key("BVmixed", 0): [1.0, 0.0],
+                keyframe_embedding_cache_key("BVmixed", 1): [0.0, 1.0, 0.0],
+            }
+        )
+        result = await _engine(db, emb)._keyframe_bonus_map([candidate])
+        if current_dimension == 0:
+            assert result == {}
+        elif current_dimension == 2:
+            assert result[candidate.scoring_key] > 0.0
+        else:
+            assert result[candidate.scoring_key] < 0.0
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_keyframe_bonus_max_pools_across_frames() -> None:
     """One strongly-matching frame should lift the video even if others miss."""
     key_map = {

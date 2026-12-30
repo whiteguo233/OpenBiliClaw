@@ -587,6 +587,17 @@ def test_api_candidate_snapshot_uses_exact_durable_readiness_and_available_gate(
     assert ctx.recommendation_engine.pool_available_target_count == 10
     assert ctx.llm_concurrency_gate.inventory_priority_state is InventoryPriorityState.EMPTY
 
+    # A fourth in-range waiter requires cleanup. The other 23 are merely
+    # outside the current date policy and should not trigger a cleanup tick.
+    monkeypatch.setattr(
+        ctx.database,
+        "count_discovery_candidates_by_status",
+        lambda: {"evaluated": 27, "evaluated_in_date_range": 4},
+    )
+    updated = ctx.runtime_controller.candidate_eval_coordinator._snapshot()
+    assert updated.evaluated_pending_admission == 3
+    assert updated.evaluated_waiting_total == 4
+
 
 def test_api_candidate_supply_callback_uses_quota_aware_supply_wave(monkeypatch, tmp_path) -> None:
     from openbiliclaw.api.runtime_context import build_runtime_context
@@ -8007,6 +8018,58 @@ class TestBackendAPI:
         assert soul.profile_calls == 0
         assert rec.calls == 0
         assert runtime.requests == [("pool_empty", True)]
+
+    def test_pending_notification_obeys_controller_cooldown_without_a_second_read(self) -> None:
+        from fastapi.testclient import TestClient
+
+        class CoolingDown:
+            def get_pending_notification(self) -> None:
+                return None
+
+        class DatabaseSpy:
+            def get_notification_candidate(self, **_: object) -> dict[str, object]:
+                raise AssertionError("A controller decision must end the poll")
+
+        app = create_app(
+            memory_manager=object(),
+            database=DatabaseSpy(),
+            soul_engine=object(),
+            runtime_controller=CoolingDown(),
+        )
+        response = TestClient(app).get("/api/notifications/pending")
+        assert response.status_code == 200
+        assert response.json() == {"item": None}
+
+    def test_pending_notification_without_controller_uses_effective_topics_before_limit(
+        self, tmp_path: Path
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from openbiliclaw.storage.database import Database
+
+        class Soul:
+            topics = ["开箱测评"]
+
+            def get_effective_disliked_topics(self) -> list[str]:
+                return self.topics
+
+        db = Database(tmp_path / "pending-alerts.db")
+        db.initialize()
+        try:
+            for key, score, note in [
+                ("BVavoid", 0.98, "本期含开箱测评片段"),
+                ("BVsecond", 0.91, "山地风光"),
+            ]:
+                db.cache_content(key, title="旅行", description=note, source="search")
+                db.insert_recommendation(key, expression="远足", confidence=score, presented=0)
+            soul = Soul()
+            app = create_app(memory_manager=object(), database=db, soul_engine=soul)
+            client = TestClient(app)
+            assert client.get("/api/notifications/pending").json()["item"]["bvid"] == "BVsecond"
+            soul.topics.clear()
+            assert client.get("/api/notifications/pending").json()["item"]["bvid"] == "BVavoid"
+        finally:
+            db.close()
 
     def test_pending_notification_endpoint_returns_single_candidate(self) -> None:
         from fastapi.testclient import TestClient

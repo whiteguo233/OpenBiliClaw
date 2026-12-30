@@ -806,7 +806,7 @@ Content-Type: application/json
 | `llm_chain` | 从 `default_chain[0]` 开始真实执行整条顺序链 | 任一实例成功；响应的 `instance_id` 表明最终由谁处理 |
 | `llm` | 旧客户端兼容入口，精确探测全局首实例 | 首实例返回非空 `content` |
 | `llm_fallback` | 旧客户端兼容入口，精确探测链中第二项 | 第二实例存在且返回非空 `content` |
-| `embedding` | 构建临时 `EmbeddingService`，调用 `EmbeddingService.probe()` 绕过缓存真实取一次向量 | provider 已配置，并返回非空向量 |
+| `embedding` | 构建临时 `EmbeddingService`，调用 `EmbeddingService.probe()` 绕过缓存真实取一次向量 | provider 已配置，并返回各维有限、可用 float32 存储且舍入后非全零的向量 |
 
 响应统一为：
 
@@ -970,6 +970,8 @@ daemon，保留当前 v2 文件和自动备份，再由操作者显式把导出�
 | `recommendation_date_start` | string | `""` | `custom` 的包含式起始自然日，格式为 `YYYY-MM-DD`；留空表示无下界 |
 | `recommendation_date_end` | string | `""` | `custom` 的包含式结束自然日，格式为 `YYYY-MM-DD`；留空表示无上界 |
 | `recommendation_date_weight` | float | `0.5` | 范围外权重：`1` = 严格过滤；`<1` = 软模式保留候选。「分数乘数 `1 - weight`」仅 B 站池/推荐打分生效 |
+
+修改严格日期范围后，按新范围核对已排队的候选，再计算可领取数、来源名额和可入库数。暂缓的记录仍保留，放宽范围后可再次参与。已完成评分且仍然符合时效的记录可以复用分数。
 
 发布日期范围按用户本地自然日换算为包含式 UTC 边界，所有来源共用同一套 discovery 判定：严格
 模式（`weight=1`）在入库 / LLM 评估前丢弃范围外或无法判定发布时间的候选，不消耗评估预算；
@@ -1211,7 +1213,7 @@ TikTok discovery 配置（issue #88）。steady-state discovery 由后端 `Tikto
 | `cookie_env` | str | `"OPENBILICLAW_TIKTOK_COOKIE"` | 可选登录 Cookie 环境变量（优先于 `data/tiktok_cookie.json`）；不配置时访客身份是完整合法模式，配置后解锁关键词搜索与更高限额，保存前经 passport 会话心跳探针验证 |
 | `region` | str | `"JP"` | Web API 请求的地区参数；应匹配你的网络出口地区，被风控 gate（空响应）时首先检查 |
 | `tz_name` | str | `"Asia/Tokyo"` | Web API 请求的时区参数，与 `region` 配套 |
-| `tags` | list[str] | `[]` | `tiktok_tag` 的常驻 hashtag（不带 `#`）；画像 / 规划器生成的标签在此之上叠加，按 `tags_per_run` 截断 |
+| `tags` | list[str] | `[]` | `tiktok_tag` 的常驻标签，省略 `#`。独立生成时常驻标签在本地去重后优先，仅请求剩余数量。统一规划器注入时先取全部已领取的词，余量才放常驻标签。 |
 | `creators` | list[str] | `[]` | `tiktok_user` 跟踪的创作者 handle（`@` 前缀可省略）；TikTok 无账号 bootstrap，创作者列表完全由配置维护 |
 | `daily_feed_budget` | int | `3` | `tiktok_feed` 每日推荐流拉取上限（1 单位 = 1 次拉取，高曝光面默认压低）；`0` 表示不设每日上限 |
 | `daily_search_budget` | int | `3` | `tiktok_search` 每日关键词搜索上限（1 单位 = 1 个关键词）；搜索需登录 Cookie（登录态抓取违反 TikTok ToS，有账号风险），仅在配置 Cookie 且 mode 允许 web 时挂载 |
@@ -1506,6 +1508,8 @@ TOML 与显式环境变量覆盖在构造 `SchedulerConfig` 前统一归一为�
 >
 > 八源账号周期回拉先检查 `source_incremental_enabled` 总开关，再检查每个来源自己的 `sources.<slug>.incremental_enabled`；默认两者都为 `false`，因此不会检查扩展 presence、创建任务或打开标签页。总开关为 `true` 但某来源的 `incremental_enabled=false` 时，该来源会被跳过，其 scheduler-owned pending / stale in-progress 任务也会被取消，避免再开一次标签页。scheduler 新建任务带独立 owner 标记；升级前由持久调度状态明确记录的旧任务也可识别，两者都会在 tick 或插件领取前被标记失败。手动 `incremental=true` 任务不带 scheduler owner，因此不会被误停；已被扩展领取并正在执行的页面无法由后端强制瞬间关闭，但不会再被重领。总开关开启后才检查 presence 并应用全局 / 逐源周期；除抖音外，逐源字段在 TOML 中应省略以继承，`PUT /api/config` 可用 JSON `null` 恢复继承。抖音仍额外默认 `douyin_incremental_hours=0`，只有正整数会加入轮转。
 
+`daily_budget_cny` 按已落库的估算额累计。OpenAI 兼容接口的非流式重试和空响应有明确 token 用量时也会计入，因此可以更早达到当日上限。原有预算预留单位和次数限制不变，内部重试未新增独立准入检查。
+
 ### `[scheduler.pool_source_shares]`
 
 候选池按平台族做保底配比，默认 Bilibili 权重为 `5`，GitHub、Instagram、Web 等其余 canonical source 权重均为 `1`。旧配置缺少后续新增的平台 key 时会自动补齐默认 share；关闭的平台保留配置值但从运行时有效配比中剔除，剩余平台重新归一化吃满 `pool_target_count`。默认安装只启用 Bilibili，因此初始有效配比仍只有 Bilibili。
@@ -1575,7 +1579,7 @@ Web 仅在全局开关开启且至少存在一个 enabled recipe 时参与有效
 | `planner_poll_seconds` | int | `120` | 关键词规划器轮询间隔（秒）；空闲轮询近似零成本。小于 `1` 时回退默认值 |
 | `plan_ttl_hours` | int | `12` | 兜底失效（小时）：即便画像 `profile_kw_digest` 未变，`pending` 关键词超过这个时长也会过期；同画像、同平台需求块、同池子避让提示的 merged keyword 生成结果也按这个 TTL 在进程内复用。小于 `1` 时回退默认值 |
 | `keyword_digest_grace_hours` | int | `24` | 画像 digest 变化后，最近且安全的旧 `regular/pending` 关键词可继续领取的宽限时长，合法范围 `0..168`。整理时当前 digest 优先；旧词命中显式 dislike / 平台 avoid、过龄、重复或超过动态高水位都会过期，原 digest 与生成溯源不会改写。`0` 恢复旧版“digest 一变即硬过期”，也是独立回滚开关。GET/PUT 配置 API、热重载、CLI/OpenClaw 构造与 TOML round-trip 均透传该值 |
-| `admission_min_score` | float | `0.60` | 普通推荐池统一入池最低分。候选行 / raw payload 显式 `score_threshold` 只能抬高门槛；来源标签如 `admission_policy="observed"` 不能绕过该分数门。探索类策略固定使用 `0.58`，平台 / 插件来源不能获得特权。支持范围为 `[0.5, 1]`，非法值回退默认值；下界与 evaluator 的 reason 省略契约绑定，禁止低于 0.5 的无 reason 候选入池 |
+| `admission_min_score` | float | `0.60` | 普通推荐池、经典首页与预览的最低分。候选的 `score_threshold` 只能抬高入池门槛。仅策略名去除首尾空格并转小写后恰为 `explore` 时使用 `0.58`。平台名、插件来源与 `admission_policy="observed"` 均无特权。支持范围为 `[0.5, 1]`，非法值回退默认值。下界与 evaluator 的 reason 省略契约绑定，禁止低于 0.5 的无 reason 候选入池。 |
 | `eval_prefilter_mode` | string | `"shadow"` | discovery evaluator 的 embedding 预过滤模式：`"off"` 不计算相似度；`"shadow"` 只记录 `prefilter-shadow` would-filter 日志但仍送 LLM；`"enforce"` 对 top-256 recall-visible 兴趣与 compact 兴趣域均低相似的非 explore 候选缓存低分并跳过 LLM。余弦值先夹到 `0..1`，单批过滤超过 50% 时 fail-open。非法值会被运行时配置校验拦截；OpenClaw、GET/PUT 配置接口与 daemon 热重载均透传该字段。上线时先用 shadow 观察 would-filter 中是否仍有高于 `admission_min_score` 的候选，再切 enforce |
 | `candidate_eval_concurrency` | int | `3` | 候选 LLM 评估的期望 worker 数，合法范围 `1..3`；每个 worker 最多 30 条，因此总 raw 在途上限为 90。超出范围的手工 TOML / API 值按本段既有整型规则回退默认 `3`。有效值为 `min(本值, max(1, llm.concurrency-1))`，为聊天等交互保留一个全局 LLM 槽位；插件与桌面 Web 设置页可修改，CLI `config-show` 自动显示。移动 Web 没有配置面板，不适用。 |
 | `inspiration_search_enabled` | bool | `true` | 是否启用 query inspiration 脑暴阶段。默认与 merged keyword planner 并行组成“混合”模式；`KeywordPlanner` 会通过搜索 provider 链获取搜索预览，再让 `discovery.keyword_inspiration` LLM caller 做 Profile Curator / Detail Expander，最终把带 `aspect_id/inspiration_id/expansion_id` 元数据的关键词写入 `discovery_keywords` |
@@ -1685,8 +1689,8 @@ Web 仅在全局开关开启且至少存在一个 enabled recipe 时参与有效
 | `insight_prompt_view` | string | `"legacy"` | Insight prompt 的独立输入视图，只允许 `legacy` / `compact-v1`。Insight 尚无预声明 token 阈值且本轮未获放行，默认保留 `legacy` |
 | `posture_gate_mode` | string | `"shadow"` | 深层写入一致性门控（认知画像流水线 Phase 3）。`shadow`=判定异步旁路、**零延迟不阻塞原写入**，判定只落台账（`shadow_accept`/`shadow_downgrade`/`shadow_reject`，LLM 异常记 `shadow_error`）；`enforce`=写入前同步判定，reject/downgrade 拦截深层写入（downgrade 转为待验证假设），异常/解析失败保守 downgrade；`off`=完全旁路、与未接门控前逐字节一致。门控作用面仅三处：对话 goal/value/state 深层候选、管线 VALUES/CORE 层、soul 整份重建（interest 快线与 ROLE 层永不过门控） |
 | `posture_gate_force_enforce` | bool | `false` | 逃生门。切到 `enforce` 需满足 save-time 三条件（最早有效 shadow 判定距今 ≥14 天 **且** 近 14 天有效判定 ≥10 条 **且** 近 7 天 ≥1 条），否则保存被 blocking 拒绝。置 `true` 无条件放行——**有风险**：门控尚未校准即启用可能误拦或误放深层写入 |
-| `topic_lifecycle_serialization` | string | `"off"` | topic 状态机的 archived 序列化排除开关（认知画像流水线 Phase 4，本版**唯一最小消费**）。`off`（默认）时 `build_profile_summary` 与未接状态机前**逐字节一致**（回放门）；`on` 时把 `archived` 状态的 topic 排出 LLM 可见画像（domain/tag 两级）。规范 owner 是 `soul.profile_views.set_topic_lifecycle_serialization`；进程启动时由 `create_app` / CLI 设置，旧 `discovery.strategies._utils` 路径仅保留兼容 re-export。仅 `off`/`on` 两值，其余落默认 `off` |
-| `awareness_event_batch_size` | int | `300` | 认知循环觉察每轮 LLM 调用最多携带的未处理事件数（issue #169）。默认按 256k+ 上下文模型设计（~100 token/事件，正常 12h 窗口单次调用）；80-100K 上下文的本地模型（如 qwen3.8-27B）可调小到 80-150。范围 `10..900` |
+| `topic_lifecycle_serialization` | string | `"off"` | 画像归档过滤开关。默认 `off` 保留原有画像和兴趣顺序。设为 `on` 时，画像摘要、核心记忆的兴趣摘要、关键词缓存标识、规划器与分站备用词、发现预筛、补充兴趣、实时文案与封面、弹幕的兴趣匹配一起排除归档主题及子兴趣。`create_app` 和 CLI 的 `discover`、`recommend` 入口各自读取当前配置。其它值按 `off` 处理。 |
+| `awareness_event_batch_size` | int | `300` | 单次觉察请求允许的新增有效行为数上限（issue #169）。过滤界面操作后尽量均分，首批另有少量已处理上下文。默认面向 256k+ 上下文，长记录仍可能使输入超过 100k token。80–100k 上下文可先用 80–150，按实际请求长度和输出预留调整。范围 `10..900` |
 | `insight_note_batch_size` | int | `150` | 认知循环洞察每轮 LLM 调用最多携带的新觉察 note 数。默认按 256k+ 上下文模型设计；小上下文模型可调小。范围 `10..450` |
 | `cognition_max_tokens` | int | `32768` | 认知循环觉察/洞察 LLM 调用的输出 token 上限。默认匹配 256k+ 模型的 dense batch；小上下文模型或严格输出限制的 provider 可调小（如 8192）。范围 `1024..128000` |
 | `reply_style` | string | `""` | 自定义 AI 回复语气（issue #255，自由文本，上限 200 字符，超出为 blocking 校验错误）。解析时折叠所有空白为单行；为空时对话回复、推荐文案（单条+批量）、画像文本四类 prompt 输出逐字节不变，非空时在 `_render_tone_profile` 语气块末尾追加一行 `- 回复风格: <文本>`。经 `LLMService.reply_style` / `SoulEngine._reply_style` / `ProfileBuilder.reply_style` / `RecommendationEngine._reply_style` 透传，CLI、`serve-api` 热重载（经 `PUT /api/config` 触发；直接编辑 config.toml 文件需重启后端）与 OpenClaw bootstrap 三处构造点均已接线 |
@@ -1712,7 +1716,7 @@ Awareness seam 固定为 `legacy`。未发布的聚合字段
 | 键 | 类型 | 默认值 | 说明 |
 |----|------|--------|------|
 | `loop_max_steps` | int | `64` | 每轮对话「思考 → 调工具 → 再思考」的最大跳数（范围 `1..256`，越界回退默认值）。超限后 loop 发出 `step_limit_reached` 事件，并以无工具的收尾调用让模型汇报进展与建议 |
-| `tool_result_max_chars` | int | `4000` | 单次工具结果回填进 prompt 的字符上限（范围 `200..100000`），超出部分截断并标注；截断后的文本同时出现在 `tool_result` 事件（`truncated=true`）与回填消息里 |
+| `tool_result_max_chars` | int | `4000` | 单次工具结果回填进 prompt 的字符上限（范围 `200..100000`），上限包含外层截断标记。`read_memory` 会先按该值调整分页或拒绝超限的精确读取。网页搜索与阅读、研究工具的结果上限取本轮限制与 3,500 字符中较小的值。外层截断后的文本同时出现在 `tool_result` 事件（`truncated=true`）与回填消息里 |
 | `loop_enabled` | bool | `true` | 流式 agent 聊天端点 `POST /api/chat/agent/stream` 的开关（M2 起生效）；`false` 时该端点返回 503，旧单跳端点 `/api/chat` 与 `/api/chat/stream` 不受影响 |
 | `session_title_enabled` | bool | `true` | 多会话标题自动生成（M5 起生效）：新会话首条 chat 消息落库后异步调用 LLM 生成简短标题（caller `chat.session_title`，走全局并发闸），失败/超时回退为消息截断前缀；`false` 时直接用截断前缀、不发起 LLM 调用。已有标题（含手动改名）不被覆盖 |
 | `task_max_steps` | int | `32` | 后台任务（任务中心，M6 起生效）单次执行的最大跳数（范围 `1..256`，越界回退默认值）。后台任务无人值守、只挂只读工具（`filter_by_permission("read")` + `propose_suggestion` 元工具），预算比交互对话小；超限后与交互 loop 一样发出 `step_limit_reached` 并以无工具收尾调用让模型汇报进展 |

@@ -18,7 +18,6 @@ YoutubeChannelStrategy
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -31,8 +30,14 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
-from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
+from openbiliclaw.llm.prompts import parse_platform_search_terms, render_platform_query_json
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    build_query_generation_profile_summary,
+    eligible_content_interests,
+    has_query_generation_context,
+    prioritize_automatic_search_terms,
+)
 from openbiliclaw.youtube.client import YtScraperClient, normalize_yt_video
 
 if TYPE_CHECKING:
@@ -43,28 +48,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _QUERIES_SYSTEM_PROMPT = """\
-你要为 YouTube 内容发现生成一组适合 YouTube 搜索的关键词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. query 是 2-4 个词的短语，适合直接在 YouTube 搜索框输入。
-3. 可以中文或英文，根据话题选最常见的搜索语言。
-4. 数量 5 到 8 个，覆盖用户画像中不同兴趣领域。
-5. 避免与已有很多内容的领域过度集中。
-
-输出格式：
-{"queries": ["机器学习 入门", "history documentary", "摄影 vlog", ...]}
-"""
-
-
-def _extract_llm_json_payload(raw: object) -> object:
-    """Return a JSON-like payload from either raw provider JSON or LLMResponse."""
-    content = getattr(raw, "content", None)
-    if isinstance(content, str):
-        raw = content
-    if isinstance(raw, str):
-        return json.loads(raw)
-    return raw
+为 YouTube 生成搜索词，最多 max_queries 条。\
+从 user 消息的 profile.interests 中选择不同兴趣的 name，避开 disliked_topics。
+每条短语含 2–4 个词，用话题常用的中文或英文写明搜索对象和内容形式。
+只返回 JSON，格式 {"queries":["..."]}。数组中按需填写不同的搜索词。"""
 
 
 async def _enrich_missing_published_at(
@@ -207,12 +194,13 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
         return deduped
 
     async def _generate_queries(self, profile: SoulProfile) -> list[str]:
+        if self.queries_per_run <= 0:
+            return []
         profile_summary = build_query_generation_profile_summary(profile)
-        user_input = json.dumps(
-            {"profile": profile_summary, "max_queries": self.queries_per_run},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
+        if not has_query_generation_context(profile_summary):
+            return []
+        user_input = render_platform_query_json(
+            {"profile": profile_summary, "max_queries": self.queries_per_run}
         )
         try:
             complete_structured = self.llm_service.complete_structured_task
@@ -224,19 +212,17 @@ class YoutubeSearchStrategy(DiscoveryStrategy):
                 caller="yt_search.generate_queries",
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = _extract_llm_json_payload(raw)
-            if isinstance(parsed, dict):
-                queries = parsed.get("queries") or []
-                return [str(q).strip() for q in queries if str(q).strip()][: self.queries_per_run]
+            terms = parse_platform_search_terms(raw, key="queries", summary=profile_summary)
+            if terms is not None:
+                return prioritize_automatic_search_terms(profile, terms)[: self.queries_per_run]
         except Exception as exc:
             logger.warning("yt_search: query generation failed, falling back to interests: %s", exc)
 
         # Fallback: use interest names directly
-        return [
-            str(interest.name).strip()
-            for interest in profile.preferences.interests
-            if str(interest.name).strip()
-        ][: self.queries_per_run]
+        fallback = [interest.name for interest in eligible_content_interests(profile)]
+        return prioritize_automatic_search_terms(profile, self._dedupe_queries(fallback))[
+            : self.queries_per_run
+        ]
 
     async def _evaluate(
         self, candidates: list[DiscoveredContent], profile: SoulProfile, limit: int

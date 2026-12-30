@@ -9,6 +9,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import re
 from contextlib import suppress
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from .base import (
+    _DISCARDED_USAGE,
     DEFAULT_REASONING_EFFORT,
     LLMAuthError,
     LLMInvalidRequestError,
@@ -61,6 +63,50 @@ if TYPE_CHECKING:
 # above 32K).
 _LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens"})
 _LENGTH_RETRY_MAX_TOKENS_CAP = 32768
+
+
+def _complete_json_answer(content: str) -> str | None:
+    """Recognize a finished JSON answer at the token limit, without repairing it.
+
+    The limit can be reached on the closing delimiter or trailing whitespace.
+    Leave schema checks to the caller, but keep the retry for ambiguous output,
+    empty shells, and partial answers. A false or zero value is meaningful.
+    """
+
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        opening, _, rest = stripped.partition("\n")
+        body, _, closing = rest.rpartition("\n")
+        if opening.strip().lower() not in {"```", "```json"} or closing.strip() != "```":
+            return None
+        content = body.strip()
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return obj
+
+    try:
+        root = json.loads(content, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(root, (dict, list)):
+        return None
+
+    pending: list[object] = [root]
+    has_value = False
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, float) and not math.isfinite(item):
+            return None
+        elif item is not None and (not isinstance(item, str) or item.strip()):
+            has_value = True
+    return content if has_value else None
 
 
 def _generic_json_schema_response_format() -> dict[str, Any]:
@@ -197,6 +243,7 @@ class OpenAIProvider(LLMProvider):
     def _first_choice(self, response: Any) -> Any:
         choices = getattr(response, "choices", None)
         if not choices:
+            self._record_discarded(response)
             raise LLMResponseError(f"{self._provider_name} returned empty choices")
         return choices[0]
 
@@ -276,63 +323,32 @@ class OpenAIProvider(LLMProvider):
                 raise
         choice = self._first_choice(response)
         content = choice.message.content or ""
-        if json_mode and content.strip() and self._length_truncated(choice):
-            # The model was cut off mid-JSON by the output cap; the partial
-            # payload is unparseable for structured callers. Retry once with
-            # a doubled budget instead of handing truncated text downstream.
-            retried = await self._retry_with_larger_budget(
-                kwargs,
-                max_tokens=max_tokens,
-                send=lambda kw: self._chat_request_with_temperature_compat(**kw),
-            )
-            if retried is not None:
-                response, max_tokens = retried
-                choice = self._first_choice(response)
-                content = choice.message.content or ""
+        if json_mode and self._length_truncated(choice) and content.strip():
+            answer = _complete_json_answer(content)
+            if answer is not None:
+                content = answer
+            else:
+                retried = await self._retry_with_larger_budget(
+                    kwargs,
+                    previous=response,
+                    max_tokens=max_tokens,
+                    send=lambda kw: self._chat_request_with_temperature_compat(**kw),
+                )
+                if retried is not None:
+                    response, max_tokens = retried
+                    choice = self._first_choice(response)
+                    content = choice.message.content or ""
         if not content.strip():
-            # Some OpenAI-compatible backends return HTTP 200 and report
-            # completion_tokens > 0, yet ``message.content`` is empty when
-            # ``response_format`` is set. Retry once without the constraint;
-            # the prompt itself already asks for JSON.
-            if json_mode and "response_format" in kwargs:
-                logger.warning(
-                    "%s returned empty content with response_format=%s; "
-                    "retrying without response_format constraint",
-                    self._provider_name,
-                    kwargs["response_format"].get("type", "?"),
-                )
-                kwargs.pop("response_format")
-                learned_omit_format = True
-                response = await self._chat_request_with_temperature_compat(**kwargs)
-                choice = self._first_choice(response)
-                content = choice.message.content or ""
-            if (
-                not content.strip()
-                and self._provider_name == "openai_compatible"
-                and not self._requires_minimax_adaptive_reasoning(effective_model)
-                and reasoning_effort is not None
-                and not effective_reasoning_effort
-                and self._reasoning_like_content(getattr(choice, "message", None))
-                and kwargs.get("extra_body", {}).get("thinking") != {"type": "disabled"}
-            ):
-                # Generic OpenAI-compatible gateways do not share one
-                # portable switch for disabling thinking. Omitting
-                # ``reasoning_effort`` is wire-compatible, but some DeepSeek
-                # relays interpret omission as "use the model default" and
-                # can spend the whole output budget on reasoning. Only after
-                # observing that exact failure for an explicit no-reasoning
-                # call, retry once with DeepSeek's disable body.
-                logger.warning(
-                    "%s ignored explicit no-reasoning request; retrying with thinking disabled",
-                    self._provider_name,
-                )
-                retry_extra_body = dict(kwargs.get("extra_body") or {})
-                retry_extra_body["thinking"] = {"type": "disabled"}
-                kwargs["extra_body"] = retry_extra_body
-                learned_disable_thinking = True
-                response = await self._chat_request_with_temperature_compat(**kwargs)
-                choice = self._first_choice(response)
-                content = choice.message.content or ""
+            original = kwargs
+            response, kwargs = await self._retry_empty_chat(
+                response,
+                kwargs,
+                explicit_opt_out=reasoning_effort is not None and not effective_reasoning_effort,
+            )
+            learned_omit_format = "response_format" in original and "response_format" not in kwargs
+            learned_disable_thinking = original.get("extra_body") != kwargs.get("extra_body")
+            choice = self._first_choice(response)
+            content = choice.message.content or ""
             if not content.strip() and self._length_truncated(choice):
                 # A reasoning-first endpoint spent the whole budget on thinking
                 # and returned reasoning-only output; only a larger budget lets
@@ -341,6 +357,7 @@ class OpenAIProvider(LLMProvider):
                 # keyword planner's merged generation).
                 retried = await self._retry_with_larger_budget(
                     kwargs,
+                    previous=response,
                     max_tokens=max_tokens,
                     send=lambda kw: self._chat_request_with_temperature_compat(**kw),
                 )
@@ -350,6 +367,7 @@ class OpenAIProvider(LLMProvider):
                     content = choice.message.content or ""
             if not content.strip():
                 self._compatibility_hints.pop(hint_key, None)
+                self._record_discarded(response)
                 raise self._empty_content_error(choice)
 
         if self._provider_name == "openai_compatible" and (
@@ -444,6 +462,7 @@ class OpenAIProvider(LLMProvider):
             # payload intact; a response with tool calls never enters here.
             retried = await self._retry_with_larger_budget(
                 kwargs,
+                previous=response,
                 max_tokens=max_tokens,
                 send=lambda kw: self._chat_request_with_temperature_compat(**kw),
             )
@@ -454,6 +473,7 @@ class OpenAIProvider(LLMProvider):
                 content = message.content or ""
                 tool_calls = self._parse_native_tool_calls(message)
         if not content.strip() and not tool_calls:
+            self._record_discarded(response)
             raise self._empty_content_error(choice)
 
         reasoning, details = self._minimax_tool_history(effective_model, message)
@@ -772,6 +792,48 @@ class OpenAIProvider(LLMProvider):
             usage["cached_input_tokens"] = cached
         return usage
 
+    @staticmethod
+    def _responses_usage(response: Any) -> dict[str, int] | None:
+        usage = None
+        raw_usage = getattr(response, "usage", None)
+        if raw_usage is not None:
+            input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
+            output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
+            total_tokens = int(
+                getattr(raw_usage, "total_tokens", 0) or (input_tokens + output_tokens)
+            )
+            usage = {
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            }
+            # Responses API nests the cache counter under
+            # ``input_tokens_details.cached_tokens``; normalize to the
+            # universal ``cached_input_tokens`` key (see chat path above).
+            details = getattr(raw_usage, "input_tokens_details", None)
+            cached = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
+            if cached:
+                usage["cached_input_tokens"] = cached
+        return usage
+
+    def _record_discarded(self, response: Any, *, responses_api: bool = False) -> None:
+        """Report counts before replacing an answer, without forwarding its contents."""
+        record = _DISCARDED_USAGE.get()
+        if record is None:
+            return
+        try:
+            usage = self._responses_usage(response) if responses_api else self._chat_usage(response)
+            if usage:
+                record(
+                    LLMResponse(
+                        provider=self._provider_name,
+                        model=str(getattr(response, "model", "") or self._model),
+                        usage=usage,
+                    )
+                )
+        except Exception:
+            logger.debug("Discarded response usage could not be recorded")
+
     async def _complete_via_responses(
         self,
         messages: list[dict[str, str]],
@@ -846,20 +908,22 @@ class OpenAIProvider(LLMProvider):
 
         response = await self._responses_request_dropping_rejected_temperature(kwargs)
         content = self._responses_output_text(response)
-        if json_mode and content.strip() and self._responses_output_truncated(response):
-            # The model was cut off mid-JSON by the output cap; the partial
-            # payload is unparseable for structured callers. Retry once with
-            # a doubled budget instead of handing truncated text downstream.
-            retried = await self._retry_with_larger_budget(
-                kwargs,
-                max_tokens=max_tokens,
-                send=self._responses_request_dropping_rejected_temperature,
-                budget_key="max_output_tokens",
-                truncation="status=incomplete (max_output_tokens)",
-            )
-            if retried is not None:
-                response, max_tokens = retried
-                content = self._responses_output_text(response)
+        if json_mode and self._responses_output_truncated(response) and content.strip():
+            answer = _complete_json_answer(content)
+            if answer is not None:
+                content = answer
+            else:
+                retried = await self._retry_with_larger_budget(
+                    kwargs,
+                    previous=response,
+                    max_tokens=max_tokens,
+                    send=self._responses_request_dropping_rejected_temperature,
+                    budget_key="max_output_tokens",
+                    truncation="status=incomplete (max_output_tokens)",
+                )
+                if retried is not None:
+                    response, max_tokens = retried
+                    content = self._responses_output_text(response)
         if not content.strip():
             if json_mode and "text" in kwargs:
                 # Same backend quirk as the chat-completions path: HTTP 200
@@ -871,6 +935,7 @@ class OpenAIProvider(LLMProvider):
                     "retrying without the format constraint",
                     self._provider_name,
                 )
+                self._record_discarded(response, responses_api=True)
                 kwargs.pop("text")
                 response = await self._responses_request_dropping_rejected_temperature(kwargs)
                 content = self._responses_output_text(response)
@@ -880,6 +945,7 @@ class OpenAIProvider(LLMProvider):
                 # budget lets the final answer through.
                 retried = await self._retry_with_larger_budget(
                     kwargs,
+                    previous=response,
                     max_tokens=max_tokens,
                     send=self._responses_request_dropping_rejected_temperature,
                     budget_key="max_output_tokens",
@@ -889,29 +955,10 @@ class OpenAIProvider(LLMProvider):
                     response, max_tokens = retried
                     content = self._responses_output_text(response)
         if not content.strip():
+            self._record_discarded(response, responses_api=True)
             raise self._responses_empty_content_error(response)
 
-        usage = None
-        raw_usage = getattr(response, "usage", None)
-        if raw_usage is not None:
-            input_tokens = int(getattr(raw_usage, "input_tokens", 0) or 0)
-            output_tokens = int(getattr(raw_usage, "output_tokens", 0) or 0)
-            total_tokens = int(
-                getattr(raw_usage, "total_tokens", 0) or (input_tokens + output_tokens)
-            )
-            usage = {
-                "prompt_tokens": input_tokens,
-                "completion_tokens": output_tokens,
-                "total_tokens": total_tokens,
-            }
-            # Responses API nests the cache counter under
-            # ``input_tokens_details.cached_tokens``; normalize to the
-            # universal ``cached_input_tokens`` key (see chat path above).
-            details = getattr(raw_usage, "input_tokens_details", None)
-            cached = int(getattr(details, "cached_tokens", 0) or 0) if details is not None else 0
-            if cached:
-                usage["cached_input_tokens"] = cached
-
+        usage = self._responses_usage(response)
         return LLMResponse(
             content=content,
             model=str(getattr(response, "model", "") or effective_model),
@@ -941,6 +988,67 @@ class OpenAIProvider(LLMProvider):
                 return await self._responses_request_with_retry(**kwargs)
             raise
 
+    async def _retry_empty_chat(
+        self, response: Any, params: dict[str, Any], *, explicit_opt_out: bool
+    ) -> tuple[Any, dict[str, Any]]:
+        """Try each empty-response workaround once, returning the parameters that ran."""
+        choice = self._first_choice(response)
+        can_disable = (
+            self._provider_name == "openai_compatible"
+            and explicit_opt_out
+            and not self._requires_minimax_adaptive_reasoning(params["model"])
+            and params.get("extra_body", {}).get("thinking") != {"type": "disabled"}
+        )
+        # An exhausted budget with reasoning but no answer is stronger evidence
+        # than an empty message. Preserve structured output while testing it.
+        disable_first = (
+            can_disable
+            and self._length_truncated(choice)
+            and bool(self._reasoning_like_content(choice.message))
+        )
+        order = ("disable", "omit") if disable_first else ("omit", "disable")
+        for step in order:
+            retry = params.copy()
+            if step == "omit":
+                if "response_format" not in retry:
+                    continue
+                logger.warning(
+                    "%s retrying empty reply without response_format", self._provider_name
+                )
+                retry.pop("response_format")
+            else:
+                if not can_disable or not self._reasoning_like_content(choice.message):
+                    continue
+                logger.warning(
+                    "%s ignored explicit no-reasoning request; retrying with thinking disabled",
+                    self._provider_name,
+                )
+                retry["extra_body"] = {
+                    **(params.get("extra_body") or {}),
+                    "thinking": {"type": "disabled"},
+                }
+
+            self._record_discarded(response)
+            try:
+                response = await self._chat_request_with_temperature_compat(**retry)
+            except LLMInvalidRequestError as exc:
+                if (
+                    step != "disable"
+                    or "response_format" not in params
+                    or not self._thinking_rejected(exc)
+                ):
+                    raise
+                # Preserve the format-only fallback on a standard-only relay.
+                # Neither reissue the rejected option nor bill the same response twice.
+                fallback = params.copy()
+                fallback.pop("response_format")
+                return await self._chat_request_with_temperature_compat(**fallback), fallback
+            params = retry
+            choice = self._first_choice(response)
+            if (choice.message.content or "").strip():
+                break
+        return response, params
+
     async def _chat_request_with_temperature_compat(self, **kwargs: Any) -> Any:
         """Send a chat request, adapting temperature when the backend rejects it.
 
@@ -963,6 +1071,23 @@ class OpenAIProvider(LLMProvider):
                 )
                 return await self._request_with_retry(**kwargs)
             raise
+
+    @staticmethod
+    def _thinking_rejected(exc: LLMInvalidRequestError) -> bool:
+        """Only change the request for an explicit rejection of the new field."""
+        message = str(exc).lower()
+        status = re.search(r"\bhttp (\d{3})\b", message)
+        if status and status[1] not in {"400", "422"}:
+            return False
+        return bool(
+            re.search(
+                r"\b(?:unknown|unrecognized|unexpected|unsupported) "
+                r"(?:parameter|argument|field|property)\s*:?\s*['\"]?thinking\b"
+                r"|\bthinking\b['\"]?\s+(?:is\s+)?"
+                r"(?:unsupported|not (?:allowed|supported|permitted))\b",
+                message,
+            )
+        )
 
     @staticmethod
     def _temperature_rejected(exc: LLMProviderError) -> bool:
@@ -1429,6 +1554,7 @@ class OpenAIProvider(LLMProvider):
         self,
         kwargs: dict[str, Any],
         *,
+        previous: Any,
         max_tokens: int,
         send: Callable[[dict[str, Any]], Awaitable[Any]],
         budget_key: str = "max_tokens",
@@ -1456,6 +1582,7 @@ class OpenAIProvider(LLMProvider):
             budget_key,
             new_budget,
         )
+        self._record_discarded(previous, responses_api=budget_key == "max_output_tokens")
         kwargs[budget_key] = new_budget
         return await send(kwargs), new_budget
 

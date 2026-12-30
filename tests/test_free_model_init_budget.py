@@ -153,9 +153,10 @@ async def test_free_permanent_error_is_not_retried_even_with_timeout_text(
     from openbiliclaw.llm.sponsored_errors import _ERROR_TYPES
     from openbiliclaw.soul.preference_analyzer import PreferenceAnalysisError
 
-    monkeypatch.setattr(
-        "openbiliclaw.soul.preference_analyzer.PREFERENCE_RATE_LIMIT_RETRY_SECONDS", 0
-    )
+    async def unexpected_wait(seconds: float) -> None:
+        pytest.fail(f"Permanent {code} triggered a {seconds}s cooldown")
+
+    monkeypatch.setattr(asyncio, "sleep", unexpected_wait)
     calls = 0
 
     class RejectedService:

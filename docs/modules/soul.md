@@ -72,6 +72,8 @@
 | 已实现功能 | 公共接口与行为 |
 | --- | --- |
 | 有来源的初步画像 | `ProfileBuilder.build(...)` / `SoulEngine.build_initial_profile(...)` 签名不变。免费模型选择 `information_preferences` 的闭集种类与当前请求标题索引；通过校验后，后端把它投影为核心特质、需求、价值偏好、驱动力、认知风格和内容侧当前关注。四个推测层持久化「内容侧初步推测，待确认」，不再无条件清空，也不把它们当作稳定心理事实。 |
+| 只返回信息偏好 | 仅有标题时，允许省略由程序生成的字段。核验每个完整对象的种类与本次来源，拒绝从半截数字恢复编号，同批保留通过校验的项。 |
+| 证据为空 | 免费画像若既无可用标题、也无原话和用户明确确认，本地直接生成原有的保守结果。自动验证或模型推测无法代替明确确认。 |
 | 统一 Provider 标识 | 同时识别当前 `siliconflow_free`、旧 `sponsored` 和实际免费模块路由，正常实例适配器改写 Provider 名称后仍执行同一画像处理。自有模型路径保持原语义。 |
 | 完整性失败不覆盖旧画像 | 有内容来源而无有效信息偏好时，最多重试一次；重试保留最多 12 个标题并重新编号，持续失败抛出 `SoulProfileBuildError`，在画像提交屏障前终止，不覆盖 `soul.json`。12 是修复后紧凑重试的来源预算，不是人格置信度阈值。 |
 | 初始化认知快照 | `ProfileBuilder` 返回画像同时携带最新 8 条有效觉察、6 条未被否定的洞察，保留证据、近似归属标记和验证状态；修复它们已在长期层存在但摘要 API 读取的画像快照为空的问题。窗口沿用认知周期同步合同。 |
@@ -86,6 +88,12 @@ MBTI 和现实身份仍需相应自述，不能仅靠观看/收藏补造。免�
 | 已实现能力 | 公共接口与行为 |
 | --- | --- |
 | 请求大小预规划 | `PreferenceAnalyzer.analyze_events(..., event_chunk_size=N)` 把 N 作为事件数上限，再按现有完整 prompt 预算预拆成独立批次，有限并发执行；每个计划批次完成即报告进度，不再等整个 200 条父批次。 |
+| 旧偏好入参预算 | 过滤前的对话长度和行数只用于判断能否随单批带上已有偏好。实际分批、证据时效、来源占比和进度都按筛选结果计算。 |
+| 偏好学习区分双方发言 | 常规和紧凑偏好提取都保留用户原话、被回答的问题、锚点及撤销标志。只从请求副本移除当轮助手回答及其在标准上下文末尾的副本。 |
+| 带疑惑的紧凑觉察 | 对本轮和只读历史复用发言人区分，去掉助手在当前轮的回答。用户原话、回复对象、撤销标记和事件顺序保留。历史记录不能占用本轮引用编号。 |
+| 原话预览去重 | 对话标题与完整原话前 60 字完全一致时，可在偏好分析和带疑惑的紧凑觉察中省去这一份重复。保留独立标题、问题、撤销和回复关系。 |
+| 偏好精简重试 | 数据库 JSON 文本与即时字典统一解码。超长单条和无效回答后的精简请求保留明确反馈、强度、撤销标记、弹幕及评论内容，只选择已允许的字段。 |
+| 精简时保留回复目标 | 对话单条超长或首次输出无效时，在字段长度内保留用户原话和回复目标。首尾摘录尽量沿句界分开，减少截掉否定词。只出现一次的标题信息仍保留。 |
 | 初始化预算 | 新增 `PreferenceAnalyzer.planned_batch_count(events, *, event_chunk_size, ground_init_awareness=False)`，由 `SoulEngine.preference_analysis_batch_count(...)` 暴露给共享初始化编排，采用相同过滤、近期证据隔离与空偏好种子计算请求批次。 |
 | 免费模型偏好提取 | 实际调用链包含免费实例时，偏好提取的输出预算最多 4096 token；未显式指定思考强度时关闭额外思考。既有字段校验、事实落地和全部输入事件仍保留。 |
 | 分批限流重试 | `PreferenceAnalyzer.analyze_events()` 优先检查 SDK 的原始错误。免费配额耗尽、余额不足、本地预算用尽或 SDK 已等过的本地限流直接返回失败。上游临时限流仍可等待 65 秒后重试，最多两次。 |
@@ -109,6 +117,8 @@ MBTI 和现实身份仍需相应自述，不能仅靠观看/收藏补造。免�
 | 一次有原因的纠错 | 越界引用/连续天数校验失败，原有唯一重试带具体invalid_field；持续失败不推进水位。 |
 
 公开API与调用约定：`AwarenessAnalyzer.analyze_with_confusions(..., validation_feedback="")` 新增可选参数。`AwarenessGroundingError` 继承原生成错误并提供 `code`，认知周期把白名单错误码送到下一次调用。system说明始终静态，当前id/历史/反馈均进入user消息。
+
+`AwarenessAnalyzer.analyze_with_confusions()` 把历史交给 `render_awareness_lookback`，使用 `confusions_prompt_view`。`analyze()` 与带疑惑觉察的 `legacy` 模式保留原缩进，回看仍限免费路线。
 
 
 > `SoulEngine` 接受 runtime-owned gate，内部服务与主服务共享同一对象；`SocraticDialogue` 优先复用 Soul 服务。Prompt、token 与成本语义未变。
@@ -166,13 +176,42 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 
 ## 已实现功能
 
+`soul/interest_matching.py` 让内容评分和实时文案共用原文匹配、相同方向去重和相似度校正。可单独限制通过语义联想补齐的总数。模块只读入标签与向量，不请求模型，不读取存储。
+
 免费方案归并可靠性（2026-11-05）：单请求最多8簇，保留全部候选和顺序；接受模型将多个保留项写成 `keep.members` 的等价格式，但每个引用仍必须存在且全簇恰好覆盖一次。未知成员、重复引用、缺失项和违反已确认不合并关系的merge仍整簇拒绝，保留原数据等待重试。
 
 | 任务 | 状态 | 说明 |
 |------|------|------|
+| 觉察与洞察偏好去重 | 已实现 | `legacy` 输入只省略同一请求中另一份偏好已经完整覆盖的副本，保留当前觉察、假设、用户裁决和独立来源。 |
+| 评分与文案画像 | 已实现 | 去掉空日期、可选字段的空容器与空字符串。保留有效日期、零值、兴趣和避雷列表。 |
+| 画像和觉察的兴趣时间 | 已实现 | 普通画像和精简版带疑惑觉察可以把本地兴趣时间显示到秒。同一秒内有不同的时间值就沿用完整文本。保留存储精度、条目顺序、权重和负反馈。 |
+| 推荐兴趣排序 | 已实现 | `ranked_content_interests()` 在打开展示过滤时先排除已归档的领域与子兴趣，再按权重稳定排序，供预筛、评分和推荐读取。 |
+| 推荐加分的兴趣范围 | 已实现 | 标签视图可在排序和截取前按完整避雷列表过滤，兼容原有画像的顺序与归档设置。 |
+| 兴趣别名检查 | 已实现 | B 站搜索和探索共用整项与别名检查。复合兴趣里的一个词被避雷时，其他相容的别名仍能加分。 |
+| 核心记忆兴趣 | 已实现 | 对话、对话学习和姿态判断共用生效偏好摘要，先按归档开关筛选再取五条兴趣。 |
+| 核心记忆避雷 | 已实现 | 手动加入且仍有效的领域和子项优先进入避雷摘要。正向兴趣先与全部避雷项比较，再去重取五条。 |
+| 评分和文案的正向兴趣 | 已实现 | 按完整生效避雷表核对兴趣、分类、分层标签和探索方向，再按各自上限补齐。`content_interest_candidates` 读取实际可见的兴趣名，避免重复补充。 |
+| 画像展开次数 | 已实现 | 生成共享摘要时只将分层兴趣展开一次，下一次调用重新读取。检查兴趣名或查询词时直接匹配主题。 |
+| 搜索备用词 | 已实现 | 统一规划器、X 和小红书按有效兴趣的权重顺序保留不同的非空名称。在完整画像上检查避雷范围，将未命中词放在前面，再取数量限制。 |
+| 常规词排序 | 已实现 | 合并规划与分站自动生成使用相同的避雷匹配。保留相邻探索机会，候选不足时仍能补足名额。 |
+| 搜索兴趣顺序 | 已实现 | 支持先排除归档领域及其子兴趣再按原顺序读取。独立搜索可按已生成的查询视图判断是否有方向依据。 |
+| 灵感搜索与领域归档 | 已实现 | 展开子兴趣前读取保留原序的领域，按设置跳过归档领域与其子项。 |
+| 备用兴趣取词 | 已实现 | 普通搜索、扩展兜底与相关内容按画像顺序取词，统一规划器、X 和小红书先按权重排序。两种顺序都在数量限制前检查避雷。 |
+| 规划器备用兴趣分组 | 已实现 | 为规划器提供命中与未命中避雷的两组有序名称，各站独立用历史查重。 |
+| 用户否定对正向画像立即生效 | 已实现 | 发现、文案、兴趣推测和聊天在选择上下文前排除用户否定的假设。纠错历史及来源不变。 |
+| 画像重建的证据窗口 | 已实现 | 一般画像请求只读取最近 30 条有效觉察、最新 20 条有效洞察与最近 20 条确认或验证过的洞察的并集。排除已否定的判断，所有明确确认仍单列。存储与展示窗口不随模型输入裁剪。 |
+| 画像历史的事件范围 | 已实现 | `ProfileBuilder` 在抽样、统计作者和计算历史长度前排除 `NON_PROFILE_EVENT_TYPES`，与增量学习一致。搜索仍属意图证据。 |
+| 仅凭标题的来源选择 | 已实现 | 免费画像的两种来源模式均在抽样前排除点踩、关闭、已撤销及因误判降权的事件和快速退出。`feedback` 需被分类为正向才可单独提供标题。 |
+| 同一内容的反馈变化 | 已实现 | 仅按标题核验的路线先汇集同平台同内容编号的有效评价。点踩后屏蔽同一内容的裸标题，保留用户原话。可靠的后续改赞可以恢复标题资格。 |
+| 画像中的反馈动作 | 已实现 | 常规画像按结构化反馈还原点赞、不喜欢、关闭和评论，保留来源原文、作者和备注。撤销与误判降权单独标记，避免当作当前偏好。 |
+| 洞察与探针的裁决 | 已实现 | 旧格式 `hypothesis` + `signal` 与明确标为 `hypothesis`、`probe` 的反馈回执在抽样前排除，防止过期确认和已否定的猜测变成偏好依据。 |
+| 认知记录逐项校验 | 已实现 | 包装回复中的偏好、觉察与疑惑可一并取回。兴趣、别名、观察和假设要求非空文本。同批合法记录保留，非法置信度不能成为强信号。 |
+| 画像与认知错误恢复 | 已实现 | 有效画像被包在返回对象中时直接提取，不把嵌套数组转成自述。画像和觉察遇到鉴权、额度或路由错误不立即重发，偏好分片也不会把本地预算耗尽当成短期限流。 |
 | 已确认兴趣轮换（#387） | 仅离线 | 完整历史按等待时长轮换，缺省保留 30 天窗口。无线上画像、推荐或存储变更。 |
 | 空库存时的内容反馈 | 已实现 | 兴趣层累计的明确反馈达到 `scheduler.feedback_batch_threshold` 后，即使推荐池为空，也可以利用空闲后台名额分析偏好。普通浏览和未达到阈值的反馈仍按原规则调度。 |
-| 免费画像与觉察证据约束 | 已实现 | 被动历史仅生成有来源支持的信息偏好；缺少自述不保存身份/经历/心理特质，E/I强度保持中性。觉察的显式批外事件引用触发重试，失败不推进消费水位。 |
+| 画像与觉察即时修复 | 已实现 | 免费组件的认证、策略、额度、任务契约等明确拒绝不再触发第二次生成。输入过长仍可缩减后重试。 |
+| 觉察与疑惑分组恢复 | 已实现 | 中间某项损坏时，其他完整记录仍留在各自分组。未写完的观察或引用不参与归属判定。 |
+| 免费画像与觉察证据约束 | 已实现 | 被动历史仅生成有来源支持的信息偏好；缺少自述不保存身份/经历/心理特质，E/I强度保持中性。按实际觉察任务分离只读历史与本轮证据。免费模型显式引用无效或批外事件时，触发原有纠错流程，持续失败不推进消费水位。 |
 | 可选 Sponsored SDK（组件已发布，主程序待发布） | 已接线 | 画像初始化、分析、合并、觉察、洞察、推测与对话统一走 LLMService；合并保留 contract2 簇数据入口，其余业务使用完整 SDK，默认关闭 |
 | 按需画像公共 API | ✅ | `build_profile_catalog` / `select_profile_context` 分离本地全集与预算视图；确定性词法检索、整条事实选择、完整负偏好底线，供 Jev 评估和导演共享 |
 | OnionProfile 五层重构 | ✅ | 将 SoulProfile 重构为五层洋葱模型（CoreLayer → ValuesLayer → InterestLayer → RoleLayer → SurfaceLayer） |
@@ -184,14 +223,20 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 自动格式迁移 | ✅ | `from_legacy()` 支持将 v1 flat SoulProfile 自动迁移到 v2 OnionProfile，SoulEngine 透明处理版本升级 |
 | SoulEngine.analyze_events() | ✅ | 事件 → PreferenceAnalyzer → 偏好层更新；v0.3.162+ 新增可选 `progress_callback: Callable[[int, int], Awaitable[None]]`（透传给 `PreferenceAnalyzer.analyze_events`），分片路径每完成一个 chunk 回调一次 `(done, total)`（并发 gather 下 done 仍严格递增）、单发路径回调一次 `(1, 1)`；回调异常吞掉 log WARNING，观测者绝不影响分析结果，也不触碰任何 prompt 构造 / 分片方式 / 序列化（prompt-cache 约定不变）。guided init 阶段 2 用它驱动 GUI 分片进度与 CLI 逐批打印 |
 | SoulEngine module overrides | ✅ | 构造时可接收 `module_overrides` 并注入内部 `LLMService`，确保 preference / awareness / insight / profile_builder / speculator / dialogue_insight 都遵循 `[llm.soul]` 路由 |
-| Task-scoped cognition prompt rollout（2026-08-06） | ✅ | `SoulEngine` 分别接收 `preference_prompt_view` / `awareness_prompt_view` / `insight_prompt_view`；默认 `legacy / compact-v1 / legacy`。SenseTime 真回放实际覆盖的是 `build_awareness_with_confusions_prompt` / `soul.awareness_confusions`，所以 AwarenessAnalyzer 明确拆成两个 seam：普通 `analyze()` / `soul.awareness` 固定 `legacy`，只有 `analyze_with_confusions()` 获得 `awareness_prompt_view`。不存在聚合 full-compact 构造参数；replay 的显式双臂不受生产默认影响，artifact 用任务名 `awareness_confusions` 避免误称整个 Awareness 已放行 |
+| Task-scoped cognition prompt rollout（2026-08-06） | ✅ | `SoulEngine` 分别接收 `preference_prompt_view` / `awareness_prompt_view` / `insight_prompt_view`；默认 `legacy / compact-v1 / legacy`。SenseTime 真回放实际覆盖的是 `build_awareness_with_confusions_prompt` / `soul.awareness_confusions`，所以 AwarenessAnalyzer 明确拆成两个 seam：普通 `analyze()` / `soul.awareness` 固定 `legacy`，只有 `analyze_with_confusions()` 获得 `awareness_prompt_view`。默认视图的稳定段用紧凑 JSON，每条动态记录独占一行。不存在聚合 full-compact 构造参数；replay 的显式双臂不受生产默认影响，artifact 用任务名 `awareness_confusions` 避免误称整个 Awareness 已放行 |
 | PreferenceAnalyzer | ✅ | LLM structured extraction + 合并 + 衰减；偏好分析 system prompt 注入 `CATEGORY_VOCAB`（静态常量、缓存安全），代码侧在 `(name, category)` 合并键生成前执行 `resolve_category()`：词表外 → embedding 最近邻（≥0.55）→「其他」，任何路径都不会把词表外一级分类写入 preference 层；v0.3.x `satisfaction_filter_enabled=True` 默认开启，构 prompt 前会丢掉 `quick_exit` 等被动 negative 事件，保留 positive + neutral + unknown / NULL；显式 `dislike` / `thumbs_down` 负反馈会保留为 disliked_topics / 风格避让证据；2026-11-04 起 prompt 不再把负向证据强制导向 `disliked_topics`（旧规则「只能用于 disliked_topics」已移除），改为描述证据粒度：「负向证据说明的是这一次，不是这个题材」，单条事件不许命名比它更宽的类别、标题恰好是类别词时仍只代表这一条内容，正负冲突时取更近的一次——是否升级成题材级避雷交给模型判断；偏好分析调用前有 prompt 预算保护，超长 chunk 会递归二分，单条超长事件会 compact，`n_keep >= n_ctx` / `context length` 等上下文错误会用更小 chunk 重试；chunked 分析遇到 LLM 拒答 / 非 JSON 时会对单条事件追加 title / URL / source-only 安全压缩重试，避免长网页 context 触发安全拒答后直接丢失该条画像信号；偏好归一化对 LLM 输出做 schema 校验（`_normalize_style` / `_normalize_context_dict` / `_finalize_taste`）——`preferred_duration`(short/medium/long) / `preferred_pace`(fast/moderate/slow) 越界重置为 ""、非数值口味字段与 `exploration_openness` 回落字段默认 0.5（合法字面 0 保留）、数值 clamp 到 [0,1]、context 占位符（unknown/none/n/a/未知）清空，任一字段被纠偏即打一行列出字段名的 WARNING（避免画像面板静默全 unknown/0%）|
+| 偏好分析分批前筛选 | 已实现 | 计划和实际分析统一读取 `eligible_for_profile_history`。关闭满意度过滤仍排除界面操作和画像裁决。只有操作记录、快速退出等无可分析行为的批次不发模型请求。 |
+| 抖音搜索按钮 | 已实现 | 将首页及精选页仅携带按钮操作的点击排除在偏好分批和画像抽样之外。保留单独搜索、指向作品的链接、测量过的观看与反馈，事件账本不变。 |
+| 同批导入关注与单独动作 | 已实现 | 只合并同类同平台的原始导入行，保留同批普通关注及已有清单各自的顺序、姓名、时间和数量。 |
 | Init 认知草稿落库（2026-07-26+） | ✅ | `analyze_events` 在偏好落盘后调 `_persist_init_cognition_drafts`，把 `_init_cognition_context` 的觉察/洞察经与常规认知**同一条 merge 路径**写入 `awareness.json` / `insight.json`（去重、生命周期、`user_verdict` 语义一致）。觉察挂本轮 init 记入事件账本的真实 event id（上限 `_INIT_DRAFT_EVIDENCE_CAP=300`）并标 `source_event_ids_approximate=True`——模型是按轮归属而非按条，不假装精确。洞察一律 `validated=False` / `user_verdict=""`（是待确认的假设，不是结论）。落库记 `init_cognition_persist` 台账；整段 best-effort，失败只 WARNING 不影响 init。**动机**：草稿此前只影响首份画像随即丢弃，加上 init 历史当时不入事件表，认知循环连重新提炼的素材都没有，导致全新装机后「待聊确认」是空的 |
+| 空来源的免费画像 | ✅ | 过滤后零标题且无个人证据时跳过模型，共用画像投影与快照装配。已有觉察和洞察继续按 8 / 6 窗口展示。 |
+| 免费画像的引用完整性 | ✅ | 无用户原话或确认时只需完整的 `information_preferences` 条目。保留可验证的同批记录，重复字段或被截断的引用不能独立成为画像依据。 |
 | 收藏作为独立行进画像（2026-07-26+） | ✅ | `build_initial_profile` 收到的 `combined_history` 里每条收藏各自成行（`event_type="favorite"`），不再塌成 `[收藏夹汇总]` 一行。`event_type` 承重：强信号权重 3.0 + 采样 40% 预留份额 + 语境渲染成「收藏了」；`_history_timestamp` 读 `fav_time` 让收藏参与时间分层。**动机**：旧实现里 `_favorites` 列表写入了却无人读取，`_summarize_history` 只取汇总句，于是用户主动收藏的内容在画像里一个标题都不可见 |
 | Init chunk cognition context | ✅ | 初始化用来源动作时间（UTC）分开分析近 90 天与历史/未知/存量事件，避免无逐项证据的混合摘要进入近期观察。单条导入观看/收藏等按可信原始时间判断，关注等库存与聚合行不冒充近期动作。无法解析或转为 UTC 时越界的日期视为未知。只保留全部证据均明确近期的批次所产观察，模型日期不作凭据；观察日期取批次最新真实动作的 UTC 日期（近似，不是逐项证据）。历史与未知事件仍参与偏好和洞察生成，分片合并仍轮转去重、遵循原上限；不重写旧画像。 |
 | 初始化分片可观测性 | ✅ | `PreferenceAnalyzer` 为每个并发分片记录带序号的 started / done / failed / cancelled 生命周期和墙钟耗时；guided init 同时把严格递增的完成数回调给 CLI/API。日志只增强定位能力，不改变分片并发、失败传播、超时取消或偏好合并语义 |
 | filter_events_by_satisfaction | ✅ | `soul/event_filters.py` 中的纯函数，按 `inferred_satisfaction` 过滤事件，`"unknown"` 同时匹配缺失 / `None`，使 pre-migration 老行可被显式 opt-in 保留 |
-| recent_negative_exemplars | ✅ | `soul/negative_exemplars.py` 中的纯函数，从事件层拉最近 negative 标题做 recency 加权（半衰期默认 14d）+ 前缀去重 + 80 字截断，最多返回 16 条 `{title, reason, age_days}`。下游消费者是 `discovery/engine.ContentDiscoveryEngine._evaluate_batch` 和 `recommendation/engine.RecommendationEngine._classify_batch`，二者都会把列表作为 `negative_examples` 透传给 batch evaluator prompt——这是 [inferred_satisfaction 信号](#) 的第二个消费方（第一个是上面的 `filter_events_by_satisfaction`） |
+| recent_negative_exemplars | ✅ | 从事件中提取仍有效的负例，按新近程度排序，按标题前缀去重，限制每条 80 字、最多 16 条。发现评分和推荐池补分类共用，明确改赞后撤下同一内容的旧负例。 |
+| 负例时区 | ✅ | SQLite 无偏移时间按 UTC 读取。带时区的时间按实际时刻计算天数，支持混用。 |
 | SocraticDialogue.respond() | ✅ | 通过 LLMService 调用 LLM，自动注入画像；同一 dialogue 实例逐轮串行执行普通与工具调用，用户 turn 在真实回复完成前仅为临时历史，异常/取消只回滚本轮且不触发学习 |
 | Agent 显式聊天笔记 | ✅ | 通过 LLMService.memory 读取有界 agent_notes，仅 chat 且角色允许 read_memory 时加入 user 引用；原消息、system 与学习载荷不变 |
 | 指定链接的角色说明 | ✅ | 研究回合已取得各链接原文片段且关闭工具时，省去角色切换、订阅等操作说明，未改变学习和审批逻辑。 |
@@ -200,7 +245,8 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | SocraticDialogue.stream_agent_reply()（M2） | ✅ | 多跳 agent loop 的对话侧入口（`POST /api/chat/agent/stream` 调用）：在 `_respond_lock` 下与 `respond()` 串行，复用共享朋友人设与长期记忆，采用按当前请求调整深度的聊天风格（简单问题简答、复杂任务充分展开，追问遵循共享收敛规则，访谈由用户探索意愿触发）；显式 `session_id` 的短期历史按会话隔离，首次使用从本会话 durable rows 恢复；`dialogue_binding` 同时用于 prompt 和学习冻结锚；user turn 先 append（loop 异常/空答复回滚本轮且不触发学习），完成后 append agent 答复并按 learning mode 走与 `respond()` 相同的 `_queue_dialogue_learning()` 提交（queued / legacy_direct / reply_only_test 语义一致） |
 | SocraticDialogue.respond_stream()（issue #83） | ✅ | `respond()` 的流式变体：逐 token yield 回复增量（`LLMService.stream_socratic_dialogue()`），历史追加 / 回滚 / 学习语义与 `respond()` 完全一致；工具回合保持一次性工具流、最终回复作为单个 delta 吐出；service 缺少流式方法时回退一次性 `complete_socratic_dialogue()`。CLI `chat` 与 legacy `/api/chat/stream` 均走此路径 |
 | 对话内链接摄入（issue #83，`sources/link_ingest.py`） | ✅ | `SocraticDialogue` 可选接收 `LinkIngestor`；`respond()`、`respond_stream()` 与 `stream_agent_reply()` 在 user turn append 后、LLM 调用前对消息做链接预处理：提取 URL（中文句读可直接跟在 URL 后，保留百分号转义；无 `://` 快速短路）→ 展开 b23.tv / xhslink.com 短链（跟随重定向，8s 超时 + 256 KiB 上限 + 非 HTML 拒绝，httpx 一律 `trust_env=False`）→ 按 `sources/platforms.py` 注册表识别平台（bilibili 复用 `BilibiliAPIClient.get_video_info` 拿标题/简介/UP 主/标签，其余平台抓 title/description/og 元数据）→ 摘要块注入当轮 prompt（历史与审计仍存用户原文，仅靠 `relation_prefix` 让后续轮次知道「分享了链接《…》」），并把每个抓取成功的链接经注入的 `event_sink`（生产 = `MemoryManager.propagate_event`）记为 `share` 事件（显式正向偏好，默认强度 0.85，用户消息摘录进 `comment_text`）。单链接失败降级为「仅链接」形态进上下文，事件写入失败只记 WARNING，绝不阻塞聊天；未接 ingestor 时 prompt 逐字节不变 |
-| ProfileBuilder 历史抽样（2026-07-26+） | ✅ | `_summarize_history` 不再按到达顺序切`titles[:100]` / `contexts[:100]` / `recent|older[:50]`——真实拉取顺序是最新在前，1000 条历史里模型只看得到最近约 100 条，再久的长期兴趣无论互动多强都不可见（实测生产数据：旧法只覆盖**最近 0.6 天**，且漏掉了全量里唯一一条收藏）。现按「强信号保底 + 时间分层」抽样，与增量链路同源判据：① 权重复用满意度语义——明确互动（收藏/点赞/投币…）3.0 > 实测高完播 2.0 > 一般（含仅有播放位置）1.0 > 实测短看 0.3（不归零，划走也是信号）；② 先用 `_HISTORY_STRONG_RESERVE=0.4` 的预算无条件收下明确互动（避免一段时间内集中的收藏被其他时间桶的配额挤掉，与「疑惑被高置信假设埋掉」同类问题），余额再按 `_HISTORY_TIME_BUCKETS=6` 个时间桶均摊，薄桶剩余配额回流给最有代表性的行为；③ 输出按时间排序，`count` 仍报真实总量并附 `sampling_hint` 告知模型这是抽样。无有效时间戳（超过半数缺失）时退回到达顺序，不丢数据。**未改动**：`analyze_events` 的偏好分片仍是 `events[i:i+200]` 全量覆盖，init 的觉察/洞察（`_init_cognition_context`）也无截断——截断问题只存在于画像构建的历史摘要这一处 |
+| ProfileBuilder 历史抽样 | 已实现 | `_summarize_history` 保留总数与抽样说明。来源时间覆盖至少一半时，最多 100 条中用 40% 的预算优先明确互动，其余分 6 个时段按代表性选取。仅有播放位置按普通浏览处理。时间不足时按到达顺序为有效互动留位。 |
+| 时段内的重复浏览 | 已实现 | 各段选取边界上优先保留不重复的内容。仅在权重相同且平台与内容编号能证明重复时，延后普通点击和浏览。现有来源不足时仍用重复记录填满配额。 |
 | ProfileBuilder | ✅ | 结构化 prompt + JSON 校验 + `OnionProfile` 构建；`build_soul_profile_prompt()` 的 system prompt 保持静态，user prompt 按 `<tone_profile>` → `<preference_summary>` → `<recent_awareness>` → `<active_insights>` → `<history_summary>` 排列并使用确定性 JSON，让超大的历史摘要位于 provider cache 前缀末端 |
 | SoulEngine.build_initial_profile() | ✅ | 从 history + preference 生成并持久化 `soul.json` |
 | SoulEngine.get_profile() | ✅ | 从 soul 层读取画像并叠加用户覆盖层返回**有效画像**，未初始化时抛明确异常 |
@@ -212,24 +258,28 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | 画像证据与衰减一致性（2026-09-16） | ✅ | 增量画像只把本轮 `last_seen` 变化的兴趣计为新生命周期证据，保留项不再虚增 `evidence_count` 或复活；偏好权重用持久化 `last_decay_at` 增量衰减，同一快照重复处理与按日分批处理结果一致。 |
 | SoulEngine.get_effective_disliked_topics() | ✅ | base（raw soul.interest.dislikes ∪ raw preference.disliked_topics）再套覆盖层 remove/add（remove 最后生效），供推荐 / delight 最终过滤，用户移除项不被 raw 反向打穿；`get_profile()` 会在 Soul 重建前把该快照覆盖进有效画像 |
 | SoulEngine.apply_user_edit() | ✅ | 折叠一次确定性编辑：存覆盖层 → 同步正向/避雷两套 speculator → 记 `source=manual` cognition → 重渲染有效画像镜像并通知两端 → 新增 dislike 按编辑前后差集把 `purge_pool_for_new_dislikes` 清池**调度为 `asyncio` 后台 detached 任务**（embedding 召回 + LLM 分类耗时数十秒，绝不能阻塞编辑响应，否则前端看着像「加了没保存」；`_schedule_dislike_purge` 派发，`wait_for_pending_edits()` 供测试 / 优雅关闭等待） |
+| 画像分析规则 v2 | ✅ | 区分明确互动、撤销与界面操作。完整构建成功记录 v2，限来源重算单独记录，旧画像可继续使用。 |
 | AwarenessAnalyzer | ✅ | 近期事件 → `AwarenessNote` 列表，支持同日去重；解析 LLM 响应时复用 `llm.json_utils.extract_llm_json_list()`，兼容 `results/items/notes/data/observations/recent_observations/latest/latest_observations` 等 object-wrapped array、reasoning 模型 bare singular-note dict、wrapper-key 下单 note、fenced JSON、JSONL 和 MiMo malformed `{ [ ... ] }`；prompt 按画像 → 偏好 → 近期事件排序以保留缓存前缀，并把近期 `dislike` / `thumbs_down` / negative 事件视为“最近开始避开 X”的保守观察信号 |
 | 事件时间溯源（event_provenance） | ✅ | `soul/event_provenance.py` 在 cognition prompt 边界统一投影事件：`created_at` 是写入时刻，一律不进入 prompt；只把可验证的动作时刻投影为 `metadata.timestamp`（UTC ISO，兼容 epoch 秒、毫秒及数字字符串）；无效或未来值可回退到其他动作时间字段，没有可用动作时间则标记 `time_quality="ingest"`（时间未知）。内容发布时间不作为动作时间（issue #368）。`metadata.snapshot` / `import_source` 标记的存量关注合并成一行「账号导入存量：关注了 N 位创作者（时间区间）」，创作者名单保留在 `metadata.creators` 供创作者偏好使用；组内只有 1 条时仍按真实行为处理。`build_preference_analysis_prompt` / `build_awareness_prompt` / `build_awareness_with_confusions_prompt` 三条路径共用该投影，输入行不被原地修改 |
-| InsightAnalyzer | ✅ | 觉察 + 偏好 + 画像 → `InsightHypothesis` 列表，支持假设合并；解析 LLM 响应时复用共享 JSON helper，能兼容 object wrapper、schema echo 后最终结果和 MiMo malformed array root |
+| InsightAnalyzer | ✅ | 觉察 + 偏好 + 画像 → `InsightHypothesis` 列表，支持假设合并；解析 LLM 响应时复用共享 JSON helper，兼容对象封装、示例后的最终数组、JSONL 和 MiMo 的无名数组。新假设的文字依据按顺序去重，排除纯日期、无更新提示、MBTI 标签和没有原始观察支持的假设原文。跳过只含缺少数据提示的笔记。空结果要求外层完整，区分明确空数组与整批损坏，避免误推进处理进度。 |
 | MBTI 输出归一（一致性 + 死区） | ✅ | `ProfileBuilder._normalize_mbti_payload` 在 LLM 输出落库前校验：pole 不属于该轴时丢弃而非改写、strength 夹到 [0.5,1.0]、`type` 与维度 pole 不一致时以维度重算、任一维度 strength < 0.60 时 confidence 压到 0.55 并记 WARNING。真实账号那次 ENTP 正建立在 EI=0.55 上，归一不翻转字母，只让「证据不足」在置信度上可见 |
 | 对话 meta-usage 门（`meta_usage.py`） | ✅ | 把「使用本产品」与「用户口味」分开：一轮对话若在讲 OpenBiliClaw 自身（命名产品，或同时出现 ≥2 个运维词），其中的候选兴趣只有在本事也是运维短语（「系统配置与测试」）时才丢弃；同一轮里出现的真实口味（「播客」）保留。候选过滤在 `DialogueInsightAnalyzer.extract` 内、解析之后执行，settles 不受影响；dialogue-insight prompt 同步加规则 9。离线修复用更严格的复合短语判定（≥2 个运维词或词表短语），「软件测试」只报人工复核不自动归档。同一判定也接进 `PreferenceAnalyzer._normalize_preference`：对话轮次本身会以 `dialogue` 事件入库，事件侧偏好分析会重新造出「系统配置与测试」，因此按 `source` 含 dialogue/对话/chat 且名字是复合运维短语时丢弃 |
 | 来源修复（`provenance_repair.py`） | ✅ | 纯函数规划器：剥掉 insight 里引用 MBTI 标签的 evidence（删空则作废假设）、用事件真实交互时间校验觉察笔记的时序断言（只有证实为假才隔离）、归档对话来源的产品运维兴趣与避雷主题，并保留 `archived_*` 与 `quarantined_notes` 供回滚审计。CLI `profile-repair-provenance` 默认 dry-run |
 | CognitionCycle | ✅ | 半日节流生成 awareness + insight 并同步到 `OnionProfile`；仅在 preference 与 soul 都为空的早期初始化状态跳过，已有任一层时仍会运行，避免已初始化画像因 preference 暂空而长期不产出觉察；awareness 失败时单次重试（间隔 2s），仍失败则记 WARNING 且**不推进** `last_awareness_at`，下一 tick 立即重试而不是空等 12h |
-| CognitionCycle 游标增量取数 | ✅ | 觉察/洞察改**内容游标 + 大批量**取数，取代旧固定窗口（觉察曾 `query_events(limit=50)`、洞察曾全量读觉察）。觉察按 `last_awareness_event_id`（写进 `cognition_cycle_state.json`）只读 `id > 水位` 的事件，无新事件即跳过不调 LLM；单批容量 `_AWARENESS_EVENT_BATCH_SIZE=300`（按 256k+ 长上下文模型设计，~100 token/事件，正常 12h 窗口单次调用即可，**不为几十个事件强行分批**），仅积压超 300 才分批、作为防超大积压的安全网；每批成功后**逐批推进水位**（中途失败不丢已处理批），首批附 10 条已处理事件作趋势上下文；积压超 `_AWARENESS_BACKLOG_CAP=900` 时水位跳到最新窗口并记 WARNING（不静默丢）。洞察按 `last_insight_awareness_index`（觉察 append-only 的位置游标）只读新觉察、单批 `_INSIGHT_NOTE_BATCH_SIZE=150`（cap 450），并把当前活跃假设作 `existing_hypotheses` 上下文透传（`build_insight_prompt` 新增形参，system 仍静态、缓存不破）。批量 LLM 调用用更大的 `_COGNITION_MAX_TOKENS=32768`，两个 analyzer 的 `analyze()` 新增 `max_tokens` 形参。issue #169 起，`_AWARENESS_EVENT_BATCH_SIZE` / `_INSIGHT_NOTE_BATCH_SIZE` / `_COGNITION_MAX_TOKENS` 三处常量可通过 `[soul] awareness_event_batch_size` / `insight_note_batch_size` / `cognition_max_tokens` 配置覆盖（默认值仍为 300 / 150 / 32768），适配 80-100K 上下文的本地模型（如 qwen3.8-27B） |
-| SoulEngine.generate_awareness_note() | ✅ | 生成并持久化 `awareness.json` |
-| SoulEngine.generate_insight() | ✅ | 生成并持久化 `insight.json` |
+| CognitionCycle 游标增量取数 | ✅ | 觉察/洞察改**内容游标 + 大批量**取数，取代旧固定窗口（觉察曾 `query_events(limit=50)`、洞察曾全量读觉察）。觉察按 `last_awareness_event_id`（写进 `cognition_cycle_state.json`）只读 `id > 水位` 的事件，无新事件即跳过不调 LLM；单批容量 `_AWARENESS_EVENT_BATCH_SIZE=300`（面向 256k+ 长上下文，记录较长时输入可超过 100k token），有效行为超过上限才分批；每批成功后**逐批推进水位**（中途失败不丢已处理批），首批从最近 10 条中选已处理的有效行为作趋势上下文；积压超 `_AWARENESS_BACKLOG_CAP=900` 时水位跳到最新窗口并记 WARNING（不静默丢）。洞察按 `last_insight_awareness_index`（觉察 append-only 的位置游标）只读新觉察、单批 `_INSIGHT_NOTE_BATCH_SIZE=150`（cap 450），并把当前活跃假设作 `existing_hypotheses` 上下文透传（`build_insight_prompt` 新增形参，system 仍静态、缓存不破）。批量 LLM 调用用更大的 `_COGNITION_MAX_TOKENS=32768`，两个 analyzer 的 `analyze()` 新增 `max_tokens` 形参。issue #169 起，`_AWARENESS_EVENT_BATCH_SIZE` / `_INSIGHT_NOTE_BATCH_SIZE` / `_COGNITION_MAX_TOKENS` 三处常量可通过 `[soul] awareness_event_batch_size` / `insight_note_batch_size` / `cognition_max_tokens` 配置覆盖（默认值仍为 300 / 150 / 32768），适配 80-100K 上下文的本地模型（如 qwen3.8-27B） |
+| 觉察的行为依据 | ✅ | `CognitionCycle` 提前触发先读 30 条，满窗夹有无关事件且暂不满足条件时再查到 900 条。使用 `eligible_for_profile_history`，排除界面操作、画像判断结果和未指定内容的抖音搜索按钮。直接点踩和带正文的评论、弹幕可提前触发，原有去抖和次数限制继续生效。 |
+| 觉察输入超限 | ✅ | 免费模型明确报告输入过大时，先略过首批只读历史，仍超限时仅对当前批按编号对半拆分。两半分别提取、引用、落盘。单条失败留待下轮。 |
+| 觉察的历史回看 | ✅ | 免费路线的带疑惑觉察按当前视图渲染只读历史。紧凑模式沿用新行为的字段过滤。历史事件编号不会进入可引用范围。 |
+| SoulEngine.generate_awareness_note() | ✅ | 有事件时生成并持久化 `awareness.json`，空事件窗口跳过模型。 |
+| SoulEngine.generate_insight() | ✅ | 只用含有效文字观察的笔记生成并持久化 `insight.json`，无可用观察时跳过模型。 |
 | SoulEngine.update_from_feedback() | ✅ | compatibility facade 仍按 feedback event → 假设对象 → rebuild marker 的历史顺序工作；三段分别提取为 `apply_feedback_object()`（confirm→validated+置信度≥0.75，reject→未验证+≤0.35）、`mark_feedback_rebuild()` 与只读 `feedback_result()`。对话结算公开 admission façade `submit_hypothesis_settlement()` / `submit_confusion_answer_settlement()` / `submit_confusion_settlement()` 只构造 immutable payload 并等待唯一 queue worker；仅实际 worker Task 可调用 `_apply_*`。内部层先校验受理时冻结的 `AnchorAdmissionSnapshot`，再读取/创建 immutable ref winner。旧 `settle_*` direct executor、执行期 current-anchor 补抓、claim/lease/segment CAS 与恢复 scanner 均已删除；`applied=1` 才发布对象与全端投影。卡片四动作、legacy、锚建立/释放/恢复、普通 chat settles、探针与疑惑归属重放均已接入同一队列。 |
 | SoulEngine.process_feedback_batch_if_needed() | ✅ | **默认是统一兴趣线的 durable owner**：`scheduler.unified_interest_line=true` 时持续读取 pipeline checkpoint 的 feedback cursor 之后的新行，只把显式 `like/dislike/comment/dismiss` 且非 import 的内容反馈转成稳定 `feedback-event-{row_id}` 信号；`checkpointed_enqueue_batch()` 将 buffer+cursor 原子发布到同一 `pipeline_state.json`，再用 `tick_if_buffered()` 消费。hypothesis/import 行跳过但推进 cursor，retraction 保留普通行为折价路径。v0.3.191 升级首次先用 owner-v2 cutover fence 跳过旧 direct-owned 尾部，边界按最大 row id 而非 `created_at`；`feedback_state.json` 只作兼容 provenance。`/api/feedback` 只落账并唤醒 scheduler，不等待 pipeline/LLM；启动时也主动恢复一次。`false` 才回到旧批线。三个调用方接口不变 |
 | SoulEngine.record_immediate_feedback_cognition() | ✅ | 单条 `dislike/comment` 可即时写入结构化 cognition card，供插件画像页展示；评论类更新会带上对应内容标题，并以中性直接反馈记录，不预设正负向 |
 | 卡片反馈纠偏边界 | ✅ | 卡片 like/dislike 是可撤销的软信号并由后台批处理学习；需要确定性修正时，用户仍可主动前往原有画像页写入持久 override，或在原有对话页用自由文本说明偏好；推荐区不新增纠偏引导入口。单次 dislike 不会直接永久屏蔽主题 |
-| DialogueInsightAnalyzer | ✅ | 从聊天轮次提取 `goal/value/interest/dislike/state` 候选信号 |
+| DialogueInsightAnalyzer | ✅ | 从聊天轮次提取 `goal/value/interest/dislike/state` 候选信号。无锚的整句寒暄、致谢和明确的暂不表态直接记事件，跳过本轮模型提取。 |
 | SoulEngine.learn_from_dialogue() | ✅ | 聊天落 `dialogue` 事件、累计 insight candidate；单条 `interest/value/goal/dislike` 聊天信号到中高置信度时会先写入轻量 cognition update，高置信度或重复出现达阈值后再驱动偏好/画像更新。`SocraticDialogue` 派发这条用户主动学习链时使用 task-local background-admission bypass：空库存或后台 LLM 暂停不会把 `soul.dialogue_insight` 永久 park，但所有 provider 调用仍经过 total gate。若本轮真正新增 `disliked_topics`，偏好落盘后会立即按新旧差集调度共享 `purge_pool_for_new_dislikes`：精确清池先执行，embedding + LLM 精判与完整画像重建并行；行为与手动画像编辑、反馈批处理和避雷探针一致，且不阻塞对话回复。对话 prompt 会如实区分本地长期画像/推荐过滤与平台自身推荐算法 |
 | 画像更新台账（`soul/ledger.py`，v0.3.174+） | ✅ | `ProfileLedger` 是画像写点的**只追加审计观察者**：动作结束后一次 `INSERT` 到 `profile_update_ledger`，行含 `outcome(success\|failed)`、before/after 摘要、`diff`（top-level changed keys，≤2000 字符）、`source_refs`、`turn_id`，以及为后续 Wave 预留的 `gate_verdict` / `held_id`。普通写点保持空 `effect_key`；结算主台账和 revise-derived 台账分别使用 ref/content hash 稳定 key，retry 通过 `INSERT OR IGNORE` 补缺且不重复。台账始终是 **best-effort**：写失败只记 WARNING，不阻断业务对象或 `applied=1`；applied receipt 的显式 retry 会再次尝试缺失 observer。`action()` 上下文管理器行为不变。枚举写点见下「[画像写点台账挂钩清单](#画像写点台账挂钩清单)」。CLI 查询：`openbiliclaw ledger [--line] [--days] [--write-point]` |
-| 觉察证据链（`AwarenessNote.note_id / source_event_ids`，v0.3.174+；逐条归属 2026-07-26+） | ✅ | `AwarenessNote` 带生成式 `note_id`（uuid hex 前 12）、`source_event_ids` 与 `source_event_ids_approximate`。**优先逐条归属**：awareness prompt 要求每条 note 给出自己依据的事件 id，解析侧校验其必须是本轮实际投喂批次的子集——只要出现越界 id（模型编造）就整条降级回整批归属并记 WARNING，宁可诚实近似也不要指向从未参与的事件。只有通过校验的逐条引用才是 `approximate=False`；模型给空数组或校验失败时，整批 id 挂到该 note 并标 `approximate=True`。因此消费方可以区分「这几个事件产生了这条观察」与「这条观察出自这批事件中的某处」。 |
+| 觉察证据链（`AwarenessNote.note_id / source_event_ids`，v0.3.174+；逐条归属 2026-07-26+） | ✅ | `AwarenessNote` 带生成式 `note_id`（uuid hex 前 12）、`source_event_ids` 与 `source_event_ids_approximate`。**优先逐条归属**：awareness prompt 要求每条 note 给出自己依据的事件 id，解析侧校验其必须是本轮实际投喂批次的子集——普通模型只要出现格式错误或越界 id 就整条降级回整批归属并记 WARNING，宁可诚实近似也不要指向从未参与的事件。只有通过校验的逐条引用才是 `approximate=False`；模型给空数组或校验失败时，整批 id 挂到该 note 并标 `approximate=True`。因此消费方可以区分「这几个事件产生了这条观察」与「这条观察出自这批事件中的某处」。 |
 | 对话结算 typed 单队列（Wave 1–3） | ✅ | `DialogueSettlementQueue` 的 11 个 `DialogueJobKind` 共用一个无界、非 durable 的 `asyncio.Queue[DialogueJob]` 和一个 consumer；admission 在同一无 `await` 临界段完成 sequence、payload 深拷贝、锚 transition 分类/预约、snapshot 与 `put_nowait`。队列显式跟踪 active job，并以 `ready_for_interactive_submission` 区分“可以立即执行的短用户命令”和“正被长 LLM job 占用”；pending-open 只在前者为真时 admission，否则返回结构化 busy 让客户端重试，不把 required 状态变更排到长任务后留下半截 durable 状态。`AnchorAdmissionRegistry` 显式区分 `persisted/reserved/failed/absent/not_applicable`，同 ref builder 各自 owner-only resolve，failed head 前移且旧引用排空即 GC；每个 dispatch 完成后会从显式 target、冻结 snapshot 或 builder transition 推导受影响 ref 并刷新 durable actual state，因此 targetless `learn` 的内嵌直调与 builder follow-up 解锚都不会遗留旧 generation；刷新仍受 sequence fence 约束，不能把全局 latest 从更晚的同 ref / 跨 ref reservation 拉回。worker 只消费 frozen snapshot：target-specific absent tombstone 不会升级成执行时出现的新锚；锚 relation 与普通 chat settles 在 actual worker 的 coroutine 调用链内直接 `_apply_*`，不递归排队。actual worker、任意层 active child 与 job 结束后的 detached stale child 调用 `submit()` / `submit_and_wait()` 都立即抛 reentry，不 inline dispatch。API runtime 的卡片四动作、pending-open、reconcile、legacy、普通对话学习/结算、锚建立/释放/恢复、探针对话、疑惑 reply/open/attribution replay 均只由队外 producer submit 这一个队列。进程重启可丢失尚未执行的内存 job；durable turn/receipt 保留事实，客户端重试 action 或 GET reconcile 可重新提交，不引入 job table。 |
 | 对话结算 worker permit 护栏（`soul/dialogue_settlement_guard.py`，Wave 1–3） | ✅ | actual worker 在 `_run()` 登记 `asyncio.Task` + lifecycle nonce，并只在该 task 的 dispatch context 激活；所有生产 protected mutator façade 均已安装 `require_dialogue_settlement_worker()`。guard 不提供 inline/delegated child 授权：worker 创建的 child 即使继承 `ContextVar` 也不能 mutation，父 job 结束与下一 job 开始都不会改变拒绝结果。热重载严格按 accepting drain old → atomic pause → exact revoke old → start/register new → publish new 交接：drain 等待期间仍接收外部 job，`join()` 返回到 `_accepting=False` 之间没有 `await`，不会出现观察到 idle 后又漏进一个 job 的缝隙；超时则从未进入 paused 状态。失败回滚只给已 drain 的 old worker 分配 fresh nonce，旧 `finally` 只能 `clear_if_current` 自己的旧 tuple。API request task、后台 child 与第三个 direct compatibility callsite 均 fail closed；CLI/OpenClaw 两处显式 `legacy_direct` 位于 runtime guard 边界之外。 |
 | 对话学习 LLM 在线内串行（Wave 1–3） | ✅ | runtime dispatcher 的 `learn` 分支在 `_background_admission_bypass` 内由唯一 worker 直接 await 完整 `learn_from_dialogue`，不 detached、不进 task registry，也不在整段 mutation 外包 timeout；provider 自身有限 timeout 保持不变。双 job 阻塞验收固定 `max_active=1`，0.5 秒窗口 heartbeat ≥10，force_tick/exploration/OpenClaw 调用均为 0；queue 结构化记录每项 `queue_wait_ms` / `run_ms`。探针 classifier 也只在对应 typed job 中调用一次，弱正向的 `ExplorationIntent` 在 worker permit 结束后交回既有 exploration 路径，未把 exploration writer 吞进队列。 |
@@ -237,14 +287,17 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | Turn 级上下文绑定（2026-08-01） | ✅ | `DialogueTurnContext` / `DialogueTurnBinding` 是 frozen typed value object；digest 覆盖 canonical target 事实而不覆盖 capture 时间。API 在 user INSERT 前冻结 `kind/ref/generation/title/evidence`，`SocraticDialogue`、learn queue、engine analyzer、raw event、candidate/ledger provenance 与 settlement 只消费同一 binding；bound stale 只能 drop，不能读取 current anchor 猜测归属。CLI/OpenClaw 继续显式 `legacy_direct` 兼容。 |
 | 三端「聊聊口味」长列表与证据展示（v0.3.191+） | ✅ | `/web`、`/m/` 与扩展 side panel 的确认卡 / 疑惑提问都按自然高度进入独立滚动区，不会在固定页高中共同缩短后被裁掉；待聊 inbox 自己限高滚动，底部 composer 始终留在视口。三端重绘遵循 stick-to-bottom：只有读者原本贴近底部或主动发送 / 进入页面时才跟随最新消息，向上阅读则保留 `scrollTop`，并按 durable turn id 恢复已展开依据；移动端额外保留草稿与焦点。共享 renderer 会过滤纯数字、UUID、事件 / note 前缀、BVID 与裸哈希等机器 ID，若无可读证据则整块「依据」隐藏；这只是 UI 展示清洗，不修改 durable payload 或内部证据归属。移动 Web、桌面 Web 与扩展 side panel 现按 `session=popup` 读取并对齐 `{chat,hypothesis,confusion,probe,avoidance_probe}` 可见历史；`delight` 仍留在推荐卡的独立内聊中。真实三端请求验证覆盖长卡、待聊独立滚动、探针聊天跨消息 / 主对话恢复、结算状态跨客户端投影与 composer 可见性。 |
 | 对话窗口 + 时间事实（v0.3.182+） | ✅ | `DIALOGUE_WINDOW_TURNS=20`：`_history_to_messages` 截断到最近 20 轮。legacy 历史保留创建时定死的本地绝对前缀 `[MM-DD HH:mm]`；Agent 历史以引用记录分开保存 `role`、`content`、`local_time` 和可选 `reply_context`，避免时间标签成为回答模板。有较早轮次时，将最新用户发言及其后全部记录单列为时间更晚的最近一轮，减少相似编号混淆；两段合起来仍保留完整窗口、后续假设/疑惑卡片和原顺序。SQLite 无时区 `created_at` 仍由公开 `format_dialogue_turn_timestamp(..., local_timezone=...)` 单点转本地；当前时间只追加在当轮 user prompt 尾部。legacy 非 CLI Dialogue 回灌所有 session 的 completed `chat/hypothesis/confusion`（probe 排除），显式 Agent `session_id` 仅恢复本会话；API 可见列表仍按 session 过滤。 |
-| 对话结算 settles（v0.3.182+；单队列 executor） | ✅ | `build_dialogue_insight_prompt(..., anchor=None)` 保持模块级静态 system + `sort_keys=True`，无锚输入/输出逐字节不变；非空 anchor 只在 user message 加契约。`learn_from_dialogue` 仅在**无活锚的 scope='chat'** 处理检索式 settles；锚定轮跳过检索式 settles，`support/contradict/revise/answer` 由锚处理器在当前 worker 内调用 `_apply_*`。普通 `speculation/insight/confusion` settles 同样直接调用 worker-only apply，不再 submit 自己，也不直调旧 direct executor。apply 总是先采用 stored winner payload，按 frozen kind/ref/generation 做 exact validation；stale/failed dependency 在 receipt 前终止。故障边界固定为 event → object → derived → rebuild marker → `applied=1` → projection → anchor release，并提供七个精确 checkpoint。object、derived upsert、marker set-union 与 ledger stable key 均可安全重放；`applied=1` 后只走 publication-only，不再调用前三类 mutator。白名单仍等于当轮 `active_list`，台账保留 `turn_id`；hash8=SHA-256(NFC+strip+空白折叠)hex 前 8，碰撞升 hex16。 |
+| 对话学习证据 | ✅ | `DialogueInsightAnalyzer.extract()` 只采纳完整的记录。同轮同一兴趣只计一次，喜恶矛盾或同一对象同时肯定和否定时均不处理相应项。去重和工具使用过滤后最多留三条候选。 |
+| 纯身份和功能询问 | ✅ | 无待确认话题且整句只问身份、功能或助手对自己的了解时，跳过对话偏好提取。照常回复并保留对话事件。 |
+| 对话证据进入历史前复核 | 已实现 | 画像抽样、偏好分批和觉察窗口共用对话筛选。没有待回答问题的纯寒暄、未表态和身份功能提问不占历史名额。原始对话照常保存在事件层。 |
+| 对话结算 settles（v0.3.182+；单队列 executor） | ✅ | `build_dialogue_insight_prompt(..., anchor=None)` 保持模块级静态 system + `sort_keys=True`，记忆与清单等结构段采用紧凑 JSON，非空 anchor 只在 user message 加契约。`learn_from_dialogue` 仅在**无活锚的 scope='chat'** 处理检索式 settles；锚定轮跳过检索式 settles，`support/contradict/revise/answer` 由锚处理器在当前 worker 内调用 `_apply_*`。普通 `speculation/insight/confusion` settles 同样直接调用 worker-only apply，不再 submit 自己，也不直调旧 direct executor。apply 总是先采用 stored winner payload，按 frozen kind/ref/generation 做 exact validation；stale/failed dependency 在 receipt 前终止。故障边界固定为 event → object → derived → rebuild marker → `applied=1` → projection → anchor release，并提供七个精确 checkpoint。object、derived upsert、marker set-union 与 ledger stable key 均可安全重放；`applied=1` 后只走 publication-only，不再调用前三类 mutator。白名单仍等于当轮 `active_list`，台账保留 `turn_id`；hash8=SHA-256(NFC+strip+空白折叠)hex 前 8，碰撞升 hex16。 |
 | 疑惑对象「看不懂」（`soul/confusion.py` + `confusions` 表，v0.3.175+） | ✅ | 当系统无法干净解读某行为时产出**疑惑**（不写画像，只驱动澄清与冻结）。两产生源：①觉察——`analyze_with_confusions()` + 独立 builder `build_awareness_with_confusions_prompt`（静态 system，入 invariance 清单；`analyze()`/`build_awareness_prompt` 一字不动，`cognition_cycle` 切新 API 属有意变更），候选 ≤2/轮、白名单校验落库；②推测僵局——`SpeculatorTickResult.stalemate`=expire 时 `0<confirmation_count<threshold`（现存字段判定），pipeline 转疑惑。状态机 `open→clarifying→resolved\|dismissed`（+TTL `expired`）；`clarifying` 全局 ≤1 由 partial unique index 跨连接原子保证。**（issue #352）** 两个产生源在插入时写 `expires_at = now + CONFUSION_TTL_DAYS`（30 天，校准为 72h ask 冷却 × 10 个待聊可见槽位）；历史 `expires_at IS NULL` 行按 `created_at + 30 天` 回退，因此无需数据迁移即可清空存量。TTL 扫描从「awareness 真正 due 的 12h 分支」移入**每日** `_cleanup_stale_pending`（在 `result.ran` 提前返回之前），并改为读取全部 open/clarifying 行——原先继承 `list_confusions` 的最新 200 行窗口，导致最老、真正到期的行永远扫不到 |
 | 疑惑澄清三路 + 唯一结算所有者 + 冻结（v0.3.182+） | ✅ | **ask**：durable chat `scope="confusion"` 先 claim `clarifying` 并立即建锚，72h 冷却持久化于 `asked_at`；待聊列表的显式用户 open 可传 `ignore_cooldown`，只绕过时间冷却，数据库 partial unique index 的全局 `clarifying <= 1` 仍强制生效。API 完成侧效应不再调用 `resolve/defer`，唯一所有者是串行学习队列中的锚处理器。分类结果先写 `confusions.replay_queue`（FIFO、上限 5、超限逐出最旧并记 dropped 台账），队头失败保留，新轮只能入尾；成功后从队头续跑。四种锚释放都会清队列并记 dropped；12h `CognitionCycle` 先重放**任意状态的非空队列**（覆盖 resolve 已提交、pop 前崩溃的 terminal 行，并续做未 applied 对象收据），再扫描晚于 ask receipt 且 completed、尚无 payload receipt 的 classification gap。三出口仍为 `real_interest` / `proxy_behavior` / `dismissed`；两次 ambiguous 走 defer，恢复 open 行时不重复增加 defer_count。topic 冻结与 held-update 重放状态机保持不变。 |
 | 待聊确认 inbox 生命周期（`api/app.py` + `soul/profile.py`，issue #352） | ✅ | 待聊是「可操作收件箱」而不是归档。`_hypothesis_confirmation_items()` 在原有 `validated` / 置信度 ≥0.60 / 结算收据过滤之上增加两条：①`user_verdict` 非空即跳过——结算收据按标题 hash8 存，标题改写后收据对不上，只有判词能持久阻止已裁决假设回列表；②最后活跃时间超过 `_PENDING_CONFIRMATION_MAX_AGE_DAYS`（30 天，与疑惑 TTL 同一 ask 预算校准）即不再进入列表与 `total`。最后活跃时间取新增的 `InsightHypothesis.last_seen_at`（`merge_insights` / `dedupe_hypotheses` 合并时取最新，`_build_hypothesis` 首次生成时等于当天），旧 JSON 缺该字段回落 `created_at`；排序与窗口共用同一时间戳，避免「被反复加固的老假设」既不被淘汰又排不到列表。不删除任何数据，超龄假设继续参与画像与洞察视图；`total` 仍为窗口内去重后的候选数（列表仍限 10 条），「总数 > 可见数」随窗口收窄自然收敛 |
-| 态势门控（`soul/posture_gate.py`，v0.3.176+） | ✅ | 深层写入一致性门控（Phase 3）。`build_posture_gate_prompt` 静态 system（三判定 accept/downgrade/reject + 「冲突不是错误是新假设」）+ `sort_keys`（入 invariance 清单）。`PostureGate` 三模式：`off`=完全旁路、**门控 LLM 零调用**、逐字节等价；`shadow`(默认)=**commit boundary 捕获不可变快照**（before/after/source_refs/gate_id），异步旁路任务只消费快照（判定前对活状态再写入不污染判定，带断言）、判定落台账 `shadow_*`、provider 异常/非法 JSON/非白名单 verdict 均落 `shadow_error`、**零延迟不阻塞原写入**；`enforce`=同步判定，同一组判定错误保守 downgrade 且 `GateDecision.is_error=True`，供重建调用方保留 marker 重试；只有明确白名单 accept/downgrade/reject（含真实 refusal）为 `is_error=False`。**深层线归一后**（见「深层影响唯一模式」），有效接入点为两条：①对话 goal/value/state 深层候选（interest/dislike 快线不过；downgrade 置信=confidence×0.6 转 insight）；③soul 整份重建，泛化承载三触发源（dialogue / feedback_batch / confirmed_hypotheses），判定快照按 spec 携带 compact 兴趣 diff 摘要（`interest_diff`：added/removed/changed + 计数，条目仅留 name/category/weight/evidence_count，剔除占字节约 55% 的四个时间戳字段；#288），downgrade/reject→放弃本次 rebuild + 台账。**接入点②（管线 VALUES/CORE 层 updater 门控）已随 P1 退役**：`update_layer` 对 VALUES/CORE 直接封死 no-op + WARNING，不再有逐层门控。新 caller `soul.posture_gate` 注册 usage recorder。enforce 受 save-time 三条件校验（见 config.md，`posture_gate_force_enforce` 逃生门） |
+| 态势门控（`soul/posture_gate.py`，v0.3.176+） | ✅ | 深层写入一致性门控（Phase 3）。接受判断前核对对象完整性、字段唯一性和说明类型。`build_posture_gate_prompt` 静态 system（三判定 accept/downgrade/reject + 「冲突不是错误是新假设」）+ `sort_keys`（入 invariance 清单）。`PostureGate` 三模式：`off`=完全旁路、**门控 LLM 零调用**、逐字节等价；`shadow`(默认)=**commit boundary 捕获不可变快照**（before/after/source_refs/gate_id），异步旁路任务只消费快照（判定前对活状态再写入不污染判定，带断言）、判定落台账 `shadow_*`、provider 异常/非法 JSON/非白名单 verdict 均落 `shadow_error`、**零延迟不阻塞原写入**；`enforce`=同步判定，同一组判定错误保守 downgrade 且 `GateDecision.is_error=True`，供重建调用方保留 marker 重试；只有明确白名单 accept/downgrade/reject（含真实 refusal）为 `is_error=False`。**深层线归一后**（见「深层影响唯一模式」），有效接入点为两条：①对话 goal/value/state 深层候选（interest/dislike 快线不过；downgrade 置信=confidence×0.6 转 insight）；③soul 整份重建，泛化承载三触发源（dialogue / feedback_batch / confirmed_hypotheses），判定快照按 spec 携带 compact 兴趣 diff 摘要（`interest_diff`：added/removed/changed + 计数，条目仅留 name/category/weight/evidence_count，剔除占字节约 55% 的四个时间戳字段；#288），downgrade/reject→放弃本次 rebuild + 台账。**接入点②（管线 VALUES/CORE 层 updater 门控）已随 P1 退役**：`update_layer` 对 VALUES/CORE 直接封死 no-op + WARNING，不再有逐层门控。新 caller `soul.posture_gate` 注册 usage recorder。enforce 受 save-time 三条件校验（见 config.md，`posture_gate_force_enforce` 逃生门） |
 | 疑惑代理行为证据折价（v0.3.176+） | ✅ | 疑惑 `resolve()` 走 `proxy_behavior`（误读）出口时，对 `evidence_refs` 中可解析为事件 id 的关联事件调用 `Database.discount_events_by_confusion`（`sources/event_format.apply_confusion_discount`）：盖 `metadata.discounted_by_confusion=true` + `signal_strength` 折至 0.2（与 retraction 折价同底、幂等不回升）。非 id ref（话题/note）跳过；`real_interest` 出口不折价 |
 | topic 生命周期状态机（`soul/topic_lifecycle.py`，v0.3.177+） | ✅ | interest（flat 与 Onion domain 两层）叠加状态元数据 `state ∈ {trial\|active\|decaying\|archived}` + `evidence_count` + `last_evidence_at` + `parent_topic`；旧数据缺字段默认 `active`，且**默认 `active` 的 topic 序列化不写这些键**（回放门：`interest_tag_to_dict` 只在非默认时 emit）。跃迁（常量带首轮校准注释，见模块 docstring）：新 topic 首见→`trial`；证据 ≥5 **或** 持续 ≥7 天→`active`（`apply_evidence`，接在 `analyze_events`/`learn_from_dialogue`/反馈批**以及增量 pipeline `layer_updaters._update_interest`** 的偏好写 chokepoint，每次分析计一次证据；增量 pipeline 是日常浏览的主路径，早期漏接导致这条路径产出的 interest 没有 `state`，而 `get_state()` 把无 state 读成 `active`——新 topic 因此跳过 trial 直接参与推荐权重，12h `scan_lifecycle` 也不会补，因为无 state 的 interest 看起来已经是 active）；`last_evidence_at` 静默 ≥30 天→`decaying`（权重×0.5）；再 ≥30 天（共 60 天）→`archived`（不删）；`archived`/`decaying` 遇新证据→直接复燃 `active`；**衰减扫描 `scan_lifecycle` 并入 12h `ProfileConsolidator`**（`last_evidence_at` 缺失的旧 topic 永不被扫衰减，避免启用即团灭）；**dislike 改「归档+避雷」**（`archive_topics`：匹配 topic 置 `archived` 保留台账，不再从库删）；**细分提议**（子类占父域权重 ≥60%）只经 `topic_subdivision_proposal` 记台账不执行（shadow）。所有跃迁进 `profile_update_ledger`（`topic_lifecycle` 写点）。**最小消费**：见下「觉察提炼节奏」下方 `topic_lifecycle_serialization` 开关（默认 off） |
-| 觉察提炼节奏（`soul/cognition_cycle.py`，v0.3.182+） | ✅ | 除 12h 兜底节流外支持未提炼事件 ≥30 或强信号提前触发；`asyncio.Lock` 保证 due-check + watermark 单飞，state JSON 以 tmp+fsync+`os.replace` 原子写，失败/取消不推进水位。每次真正 due 的周期还调用 `confusion_replay_hook`：先重试已持久化 classifier 输出，再扫描 completed clarification crash gap；失败 best-effort 留待下轮，不阻断 awareness/insight 与 pending rebuild hook。**（v0.3.236，issue #344）** 提前触发加去抖：两次间隔 ≥30 分钟、每 12h 窗口最多 4 次，`early_trigger_count / early_trigger_window_started_at / last_early_trigger_at` 落 state（重启不重置）；awareness / insight 分片之间捕获 `LLMBudgetExhaustedError`，记 `budget_exhausted / budget_detail` 并停在该分片，水位/游标保留、`last_*_at` 不推进，预算窗口滚动后从断点续跑而不是重放整批 |
+| 觉察提炼节奏（`soul/cognition_cycle.py`，v0.3.182+） | ✅ | 除 12h 兜底节流外支持未提炼有效行为 ≥30 或强信号提前触发；`asyncio.Lock` 保证 due-check + watermark 单飞，state JSON 以 tmp+fsync+`os.replace` 原子写，失败/取消不推进水位。每次真正 due 的周期还调用 `confusion_replay_hook`：先重试已持久化 classifier 输出，再扫描 completed clarification crash gap；失败 best-effort 留待下轮，不阻断 awareness/insight 与 pending rebuild hook。**（v0.3.236，issue #344）** 提前触发加去抖：两次间隔 ≥30 分钟、每 12h 窗口最多 4 次，`early_trigger_count / early_trigger_window_started_at / last_early_trigger_at` 落 state（重启不重置）；awareness / insight 分片之间捕获 `LLMBudgetExhaustedError`，记 `budget_exhausted / budget_detail` 并停在该分片，水位/游标保留、`last_*_at` 不推进，预算窗口滚动后从断点续跑而不是重放整批 |
 | 兴趣探针聊天情绪判断 | ✅ | `/api/interest-probes/respond` 的 chat 分支会先让对话引擎回复，再用非 JSON 的单词分类 LLM 调用判断 `strong_positive / weak_positive / neutral_deferred / neutral / negative`（系统提示是 `llm/prompts.py:build_probe_sentiment_prompt` 的静态常量，走 prompt 缓存），失败时回退关键词；强正向直接确认，弱正向进入短期探索 buffer，`neutral_deferred`（用户主动说「先放着」「稍后再看」）走 defer 搁置状态机，`neutral`（态度模糊，如「再看看」）不改状态，避免一句“有点意思”立刻写成长期兴趣 |
 | 账户同步事件分析 | ✅ | 后台低频同步导入的 `view/favorite/follow` 事件会复用 `analyze_events()` 进入偏好与画像链 |
 | 小红书初始化画像信号 | ✅ | `openbiliclaw init` 会把插件解析到的小红书 `saved/liked/xhs_history` 转成 `favorite/like/view` 事件，并与 B 站历史、收藏、关注一起进入 `analyze_events()` 和初始画像 history |
@@ -258,17 +311,19 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 | ToneProfile | ✅ | 从 `OnionProfile`、偏好摘要和近期反馈推断 `density/warmth/playfulness/directness`，统一驱动推荐、画像和聊天语气 |
 | Cognition updates | ✅ | 在反馈刷新和聊天学习后生成 `interest_added / dislike_added / profile_shift` 结构化 cognition card，包含 `summary / context_line / source_label / expand_hint / impact / reasoning / evidence / source / created_at`，供插件提醒与画像页展开展示；即时反馈和聊天会尽量指出具体内容或本轮聊天，聚合判断则保守回退到”基于最近几条相关内容” |
 | Layered profile cognition | ✅ | `OnionProfile` 新增 MBTI / Values / Interest 等分层，画像生成会同时消费 `history + preference + awareness + insights`，避免把兴趣 topic 堆成整段画像 |
+| 兴趣和避雷探针补位 | ✅ | 只为有空位的池生成候选。避雷按来源余量分配整数配额。逐条验证置信度、依据、理由和搜索词，损坏的项不影响同批完整的建议。 |
 | 猜测兴趣系统 | ✅ | `InterestSpeculator` 定期通过 LLM 过采样生成猜测兴趣方向，并按 `[scheduler]` 的 generation interval、TTL、cooldown、确认阈值和上限运行；候选带 `probe_mode=near/lateral/bridge/wildcard` 四档距离，普通 `near` 池最多 5 条，`lateral/bridge/wildcard` 挑战池单独最多 3 条；通过事件或用户确认后按来源权重转正为正式兴趣，未确认则拒绝并冷却；`tick/force_tick` 会读取最新 `probe_feedback_history`，确认/拒绝/探针聊天后的 domain 不会被旧快照重新生成 |
 | 探针「暂时忽略」（defer/搁置） | ✅ | 用户对探针点「暂时忽略」（或聊天说「先放着」）时，`user_defer_speculation` 把探针置为 `status="deferred"` 并按阶梯隐藏：第 1 次 7 天、第 2 次 14 天（`PROBE_DEFER_DAYS`），第 3 次（`PROBE_MAX_DEFERS`）耗尽转 `rejected` + 30 天 cooldown（走 TTL 过期语义，记 `defer_exhausted`，**不**进 handled 集，冷却后可重新猜——区别于显式 reject 的永久拉黑）。`deferred` 探针从所有读侧（pending 端点 / WS 推送 / `get_active_speculations`）消失；`tick/force_tick` 维护段的最后一步 `revive_deferred` 在 `deferred_until` 到期后把它复活为 `active`（重置 `created_at` 给新 TTL 窗口、`confirmation_count` 夹到阈值-1，保证复活后先以探针形式再露面而非静默转正）。避雷探针有对称的 `user_defer_avoidance` / `revive_deferred_avoidances`（复活排在 compaction 之后） |
 | 桌面 Web 探针即时反馈与撤销 | ✅ | 正向兴趣和避雷探针的 `confirm / reject / defer` 在消息抽屉与画像页复用同一稳定 action key，先即时隐藏或更新卡片，再保留 10 秒撤销窗口；撤销不调用 respond API，提交失败恢复原卡。`chat` 需要对话回复和情绪分类，继续直接调用后端，不进入可撤销屏障。 |
 | 短期探索 buffer | ✅ | `exploration_buffer.py` 把弱正向聊天、推荐喜欢、惊喜喜欢、普通点击和负反馈汇总到 `discovery_runtime_state["short_term_exploration_buffer"]`；7 天内显式弱证据累计到阈值后以 `buffer_promoted` 写回兴趣，负向反馈会进入 48h 冷却并抵消分数 |
 | 不喜欢领域探针系统 | ✅ | `AvoidanceSpeculator` 与正向兴趣探针并行运行，最多 5 条 active 避雷假设；只在用户确认或显式负向证据达到阈值后写入 `disliked_topics`，未确认前不参与 discovery / recommendation 过滤；生成前会读取最新 `avoidance_probe_feedback_history`，确认/否认/探针聊天处理过的方向不再作为 active 避雷探针重复出现 |
 | INTEREST 更新带认知语境（2026-07-27+） | ✅ | `_update_interest` 把近期认知尾巴（`profile.recent_awareness[-5:]` / `active_insights[-5:]`，与 `regenerate_portrait` 同窗口）经 `analyze_events(awareness_notes=…, active_insights=…)` 传入偏好分析 prompt 的 `<recent_awareness>` / `<active_insights>` 段——小批事件不再在真空里被解读。init 分片与反馈批刻意不传（init 无认知、反馈按字面判断），不传时 prompt 逐字节等于旧版（`TestPreferencePromptCognitionContext` 钉死）。真实 LLM A/B：top-8 兴趣保持不变，带语境版把同主题事件归并进既有兴趣而非另立条目 |
-| ROLE 增量更新器 | ✅ | `_update_role`（`build_role_delta_prompt`，基于信号证据 + LLM diff-protection）；ROLE 是最深的快线层，仍由 pipeline 增量更新 |
+| ROLE 增量更新器 | ✅ | `_update_role`（`build_role_delta_prompt`，基于信号证据 + LLM diff-protection）；跳过无文本证据的请求，只有布尔值 `changed=true` 才更新，优先当前状态，每次最多一项 |
 | ~~VALUES/CORE 增量更新器~~（P1 已退役） | ⛔ | `_update_values` / `_update_core` 仍作为 delta-prompt 库函数保留（直接工具/潜在重建输入复用），但**已从 pipeline dispatch 摘除**：`update_layer` 对 VALUES/CORE 封死 no-op + WARNING。深层变更改由「假设确认 → 门控下 soul 重建」唯一模式驱动，见下文「深层影响唯一模式」 |
 | v0.3.74 Soul 结构化 JSON 容错统一 | ✅ | ProfileBuilder、PreferenceAnalyzer、DialogueInsightAnalyzer、AwarenessAnalyzer、InsightAnalyzer、LayerUpdaters 和 InterestSpeculator 都收敛到 `llm.json_utils`，每个任务用 predicate 约束自己需要的 schema；MiMo / 非 OpenAI wrapper 不再只修 awareness 一处 |
 | v0.3.147 画像上下文缓存前缀保护 | ✅ | PreferenceAnalyzer、ProfileBuilder、AwarenessAnalyzer、InsightAnalyzer、InterestSpeculator 和 AvoidanceSpeculator 的结构化 prompt 已经把 history / preference / soul_profile / profile_summary 放在 user message；调用 `LLMService` 时在支持路径上关闭额外 core memory 注入，避免把同一份动态画像再次拼进 system prompt |
 | 画像 → LLM 序列化门面 (`soul/profile_views.py`) | ✅ | 三个内容管线序列化器 `build_profile_summary` / `compact_content_prompt_profile_summary` / `build_query_generation_profile_summary` 及 archived-topic 序列化开关的规范实现都在本模块；`discovery/strategies/_utils.py` 只保留向后兼容 re-export。所有 view 是**有效画像的纯确定性函数**（同输入两次调用字节一致），三个内容管线 view 均排除 `personality_portrait`。字节对拍见 `tests/test_profile_views.py`（3 画像 × 3 view = 9 组），结构守护断言三序列化器仅定义于本模块。认知投影 `build_cognition_profile_view_v1` 另外完全排除无界增长的 `archived_interests` 台账（issue #342），台账仅存库、分析器仍从库内做归档去重与复燃；剔除在 `preference_prompt_payload()` 门面执行，故 legacy 与 compact-v1 一致，无台账输入仍逐字节不变 |
+| 关键词画像的向量读取 | ✅ | 兴趣、避雷均可完整保留时跳过向量读取。需要挑选时，两个阶段在本次构建内按原文复用有效向量及其范数，缺失与异常可重试。 |
 
 ## 画像 → LLM 序列化门面 (`soul/profile_views.py`)
 
@@ -282,15 +337,20 @@ included_interest_names）；必需内容超过容量则 fits=false，不能当�
 同时排除 Onion domain 与 flat tag 的 `archived` 项。API、CLI 与 replay 都应直接设置这一
 canonical owner；`discovery.strategies._utils` 的同名符号仅用于旧调用方兼容。
 
+`core_preference_summary(preference, *, onion_interest=None, manual_dislikes=frozenset())` 为 `MemoryManager.get_core_memory()` 投影生效的兴趣、避雷、常看作者、观看风格和探索开放度。分层画像优先使用具体兴趣。开启归档过滤后，先过滤整个归档领域再展开。旧格式不带内部衰减游标。对全部避雷项沿用推荐规则检查正向兴趣，额外排除同名单字，按权重稳定去重后取前五条。避雷摘要先取仍生效的手动领域和子项，再取其他领域，去重后最多五条。
+
 四个结构化 view：
 
 - `build_profile_summary` — 规范结构化画像（排除 `personality_portrait`），所有源平台
   内容 prompt 的统一输入。
 - `compact_content_prompt_profile_summary` — 对 `build_profile_summary` dict 做高频
   内容 prompt 的裁剪（20 核心 / 48 兴趣 / 32 域 × 16 specifics / 12 recent，长期避雷
-  不裁剪）。
+  不裁剪）。实时文案传入按内容选好的标签时保留标签顺序。
 - `build_query_generation_profile_summary` — discovery 关键词 / 领域生成用的查询瘦身
-  口味 view（MMR 多样化、embedding 可选）。
+  口味 view（MMR 多样化、embedding 可选）。可选的 `embedding_lookup` 只读本地缓存。
+  仅在兴趣或手动优先后的避雷候选需要裁剪时读取。兴趣需要裁剪时仍与完整避雷候选池比较。
+  复用范围限于本次调用，下一次构建可立即使用更新后的缓存。
+  向量范数为零或非有限时按未命中处理。没有可用向量时沿用原来的兴趣和避雷顺序。
 - `build_cognition_profile_view_v1` — 认知链路（偏好分析 / 觉察 / 觉察+困惑 / 洞察四个
   `compact-v1` builder）的确定性投影：soul 与 preference 成为 cache-stable 稳定块，
   近期觉察 / 当前洞察进 volatile 块。正向兴趣集合按 `state="archived"` 过滤，并**完全
@@ -635,7 +695,7 @@ active 池会做两层多样性保护：词面 / specifics 的 novelty guard 阻
 1. 先读取已有 `preference` 层。
 2. `openbiliclaw init` 已经先把 B 站历史 / 收藏 / 关注，以及显式启用的小红书、抖音、YouTube、知乎、Reddit、Linux.do、Bangumi、GitHub、Instagram bootstrap signals 汇总成事件批次，调用 `analyze_events()` 更新偏好层。
 3. 再加载历史 `awareness_notes` 和 `active_insights`。首次新装通常为空；如果第 2 步的初始化分片输出了临时 `awareness_candidates` / `insight_candidates`，`SoulEngine` 会把它们追加到本次 profile-build prompt 的 awareness / insights 输入中。
-4. `ProfileBuilder.build()` 把 `history_summary + preference_summary + awareness + insights` 一起送给 LLM。临时 chunk cognition 只参与这次 prompt，不持久化到 awareness / insight 层。
+4. `ProfileBuilder.build()` 按下述窗口整理画像证据。初始化草稿优先合入觉察和洞察层，写入未成功时可用本轮内存中的草稿补足。偏好里的旧初始化草稿不会重复进入画像。
 5. LLM 返回结构化 JSON，必须包含：
    - `personality_portrait`
    - `core_traits`
@@ -675,10 +735,10 @@ Linux.do bootstrap signals 来自扩展在真实 `linux.do` tab 中执行的同�
 
 GitHub bootstrap signals 由后端官方 REST client 读取公开 starred repositories。每条只产生 `favorite`，canonical identity 为 `github:repository:<numeric id>`，行为时间优先使用 star media type 的 `starred_at`；forks、watchers、open issues 不映射为 share/view/comment。该批次只在显式 init 或按需 fetch 产生，不能被描述成后台增量同步。
 
-这里有两个重要约束：
+画像写入前会校验以下内容。
 
-- `personality_portrait` prompt 目标为 150-260 字，后端校验容忍 120-500 字；超出范围认为画像无效
-- 如果 LLM 返回坏 JSON 或空内容，旧画像不会被覆盖；初始化大批量 history 触发风控 / 坏 JSON 时会移除原始标题和 context，用结构化偏好、来源分布、觉察和洞察重试一次
+- `personality_portrait` 在构建完成时必须是去空白后 30 到 500 字的字符串。常规和含个人证据的回答需要返回该字段。只有标题的免费请求由程序生成该段文字。
+- 如果没有可用结果，旧画像不会被覆盖。可恢复的格式或输入大小错误最多重试一次。常规重试省略历史标题和上下文，免费来源核验仍保留前 12 个可用标题及自述。
 - 辅助字段（如 `motivational_drivers`、`values`、`deep_needs`）缺失或轻微格式不符时会补空值并记录 warning，避免真实 provider 少吐一个列表字段导致首次初始化失败
 
 所以初始化不是“随便生成一段描述”，而是一次严格结构化的建档。
@@ -720,6 +780,8 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 综合完成后，CLI 在现有数据目录运行锁内备份并发布两层和有效画像镜像。`profile_analysis_rules.json` 独立于画像结构版本，记录引导初始化或全范围本地重算所用
 的分析算法，有限来源重算仅记范围回执。元数据参与本地重算的恢复边界；正常增量同步、
 账本与用户修正不依赖该文件。CLI 查看与预检可提示旧规则，但默认不执行重算。
+
+`analysis_rules_notice(data_dir, *, include_current)` 解释规则 v2 的行为筛选和反馈方向。旧版忽略标记只作用于原版本。`updated_analysis_rules(existing, *, mode, events, source="")` 对指定来源仅返回更新了 `last_scoped_rebuild` 的记录。完整重建后才发布新的全局版本，遇到高于本应用的版本仍拒绝降级。
 
 #### 偏好层合并规则
 
@@ -821,7 +883,7 @@ GitHub bootstrap signals 由后端官方 REST client 读取公开 starred reposi
 完整链路如下：
 
 1. 先把这轮对话写成一条 `dialogue` 事件进事件层。
-2. 调用 `DialogueInsightAnalyzer.extract()`。
+2. 调用 `DialogueInsightAnalyzer.extract()`。如果没有待确认话题，且整句命中寒暄、致谢、未表态、身份和功能询问词表，返回空候选和空结算。已记事件和历史候选继续按原流程处理。
 3. LLM 从这轮对话里提取候选信号，限定在：
    - `interest`
    - `dislike`
@@ -918,8 +980,8 @@ system prompt 的核心约束是：
 
 - 只能根据给定材料推断
 - 必须输出严格 JSON
-- 人格描述目标 150-260 字，后端校验容忍 120-500 字
-- 先写“怎么处理信息”，再写“长期在找什么”，最后写“最近处于什么阶段”
+- 初步印象通常写 30–160 字，证据不足时保留不确定性
+- 区分用户自述、内容选择和模型猜测，职业、生活经历和阶段需要用户自己的证据
 - 不要把兴趣 topic 堆成画像主体
 
 输入则包括四块：
@@ -1034,13 +1096,127 @@ system prompt 的核心约束是：
 
 ## 公开 API
 
+`profile_views.summarize_interest_times(preference)` 仅处理 `interests` 内 `first_seen`、`last_seen` 和 `last_evidence_at` 的本地时间。它先跨行核对同秒记录，再生成输入视图。带时区、日期、无效值和非标准文本保持原样。偏好分析沿用原长度规划分批。
+
+`ProfileBuilder.build(history=..., ...)` 先跳过换批、滚动、悬停、页面快照、暂停和拖动进度事件。长历史重试条件按有效记录数判断，排除这六类操作和汇总占位。仅影响画像取样，事件账本和接入计数保持不变。
+
+`ProfileBuilder.build` 以本次模型路由确定是否需要按标题编号核验。免费模型仅接收下标与标题，看不到行为方向，故在抽样前去掉不能独立作为偏好依据的事件。重试截取同一列表前 12 条，并重新以当次可见来源做边界校验。显式负向反馈仍可在 `PreferenceAnalyzer` 中表达单条反感。
+
+`ProfileBuilder.build` 的标题来源按 `source_platform` 和 `content_id` 配对。显式评价都有可靠时间时，以最近的实际动作判断，同时表态时保留点踩。若都是本地 `feedback` 且缺动作时间，可按账本 `created_at` 和 `id` 复核。无日期的导入、缺少顺序或撤销的赞无法证明改赞。缺少可靠内容标识时只按单条行为判断。被点踩作品下的原话可作为自述。普通画像仍保留带行为方向的历史。
+
+`ProfileBuilder.build(...)` 只在生成画像上下文时还原 `feedback` 的动作。优先级与 `classify_event_satisfaction` 一致，仅替换标准通用前缀，保留标题中的同名词及原生备注，来源未知的反馈不补写站点。撤销沿用 `RETRACTION_RENDER_MARKER`，误判降权另作说明。账本原文不变，这些上下文不进入 `authored_expressions`。
+
+`event_filters.eligible_for_profile_history(event)` 识别界面操作和画像裁决，支持旧字段 `type` 以及 SQLite 返回的 JSON 元数据。内容反馈保留。用户确认仍取 `active_insights` 中当下的 `user_verdict=confirmed`，历史裁决不重新解释为现行确认。
+
+`event_filters.is_noncommittal_dialogue(user_message)` 只匹配整句。`eligible_for_profile_history(event)` 在 `dialogue` 事件的字典或 JSON 元数据中检查 `user_message`。带 `anchor_ref`、`anchor_generation`、`anchor_kind` 或 `reply_to_turn_id` 的回复仍保留，避免脱离上下文判断。缺少明确用户原话的旧记录不作猜测。
+
+`PreferenceAnalyzer.analyze_events` 在有旧偏好时，按通过满意度筛选的原始对话估算单批条件。达到条数上限或整批超过字符预算，使用空偏好独立提取，再与旧偏好本地合并。原来能装入单批的历史仍带上旧偏好。`planned_batch_count` 只统计实际要分析的证据。
+
+`event_prompt_views.project_dialogue_evidence(event)` 仅处理有非空 `metadata.user_message` 和字符串 `assistant_reply` 的 `dialogue`。当上下文开头标注卡片或疑惑问题，且结尾与原话和当轮回答逐字相符时，去除最后的回答段。保留用户原话内的引文、回复对象和撤销标志。其他来源与没有明确说话人的旧记录沿用原数据。独立批次规划和第 3 阶段回放使用同一份筛选后的证据，在线聊天提取仍可读取本轮双方发言。
+
+`event_prompt_views.omit_dialogue_preview(event)` 仅处理来源为 `chat` 且已没有 `assistant_reply` 字段的对话副本。若标题与非空 `user_message` 前 60 字相同，只去掉标题。保留原始事件供预算判断及超长重试使用。
+
+`AwarenessAnalyzer.analyze_with_confusions` 在 `compact-v1` 请求中也使用这一投影。免费模式先区分本轮与只读历史，再分别投影。普通觉察和 `legacy` 带疑惑觉察的输入不变。
+
+`PreferenceAnalyzer.analyze_events` 在单条超长、上下文溢出或回答无效时，精简分支先校正历史播放进度，再用 `event_metadata` 解码元数据。合法 JSON 对象与字典走同一份允许字段清单。解码失败不带入原始页面，格式错误重试仍移除页面上下文。
+
+有非空原话的对话还保留 `user_message`、`context_title`、`reply_to_turn_id` 及锚三元组。每个字段沿用 `compact_metadata_value_chars` 上限。`event_prompt_views.dialogue_excerpt(text, max_chars)` 在超过上限时给首尾各留一半，先保证消息预览，再尽量从一句话的开头取结尾片段、从句末结束开头片段。用省略号标记缺口。没有合适分隔符时仍会从句中截取。标题生成和重复核对共用 `DIALOGUE_TITLE_CHARS`（原有 60 字）。无效回答重试仍去掉页面正文，预算不足仍不发。
+
+对于 `douyin` 的 `click`，仅在抖音主域名或 www 的首页和 `/jingxuan`、无查询参数和片段、`tagName=BUTTON` 且文字为“搜索”时检查按钮事件。没有指向内容、查询、用户原文、满意度判定或停留的证据才排除。损坏的地址、独立 `search` 记录、含关键词的按钮和带时长的点击均保留原有处理。该筛选先于可选的满意度筛选。
+
+`PreferenceAnalyzer.planned_batch_count(...)` 与 `analyze_events(...)` 在时间分组、按字符切分和统计来源前先取可分析行为，之后才按满意度开关过滤快速退出。保留内容点踩，并区分事件类型 `snapshot` 和收藏等事件的 `metadata.snapshot` 标记。若无剩余事件，进度仍有一个本地工作单元，完成时报告 `(1, 1)`。返回已有偏好的独立副本，去掉仅供当轮消费的 `_init_cognition_context`。
+
+`profile_views.eligible_interest_domains(profile)` 返回按原序保留的领域。归档过滤开启时先排除归档领域，供兴趣展开与灵感搜索共用。平铺画像没有分层领域，直接从有效的兴趣标签读取。
+
+`profile_views.eligible_content_interests(profile, *, exclude_disliked=False)` 保留画像原序。正向打分传入 `True`，跳过与当前避雷同名或命中限定短语的兴趣。`has_query_generation_context(summary)` 检查查询摘要里的兴趣、推测兴趣、特质、动机、需求、价值观、认知风格或人生阶段。
+
+B 站的回退搜索、相关推荐种子、兴趣加分和探索方向筛选也读取 `eligible_content_interests`。开关生效时在取前几项前排除归档父领域及其子兴趣。
+
+`profile_views.query_interest_names(profile, limit, *, rank_by_weight=False)` 从有效兴趣中去掉空名和重复项，再分组优先选用无冲突项。默认保留组内原序。`ranked_query_interest_names` 显式选择按权重排序。
+
+`profile_views.query_interest_name_groups(profile, *, rank_by_weight=False)` 返回两个有序列表，依次为相容项、后备项。名称已经去重，交给调用方按历史与可用名额选择。
+
+`profile_views.InterestExclusions(topics).blocks(name)` 按一份生效避雷表检查兴趣名或拆分后的别名。与评分视图一样，直接同名与限定短语命中都排除。只在一次选择过程中复用匹配结果。
+
+`profile_views.ranked_query_interest_names(profile, limit)` 按有效权重排序，去掉首尾空白与重名，保留首次出现的拼法。没有有效兴趣或数量非正时返回空列表。
+
+`profile_views.prioritize_automatic_search_terms(profile, terms)` 读取完整生效的 `disliked_topics`，用 `partition_disliked_items` 的同一套类别和短语规则。带井号的标签同时核对去掉标签符的主题。组内保序，返回全部输入词，不改变输入对象。`ranked_query_interest_names` 在截断前沿用同一分组。
+
+统一规划器在生成缓存截断前应用同一排序。比如用户排斥“摄影盘点”时，“水下摄影”优先于同族的“水下摄影 盘点”，仍可探索这个摄影方向。
+
+`profile_views.build_profile_summary(profile, ...)` 只在当次构造内部复用偏好，后续修改照常生效。兴趣名与自动查询词共用 `DislikeMatcher.match_topic()`，推荐出口仍检查整张内容卡。
+
+`profile_views.content_interest_candidates(profile, *, skip_visible=False)` 从前 256 个有效标签中排除空名、同名和冲突项。评分传 `skip_visible=True` 时再跳过共享列表中实际入选的至多 48 个名称。每项都是有 `name`、`category` 和 `weight` 的 `ContentInterest`。
+
+核对生效的 `disliked_topics` 时，短类别须整词相等，有限定的短语可命中较长标签，井号标签也核对去掉外部井号的名称。同一单字不能同时作为正负证据。可以保留更细的兴趣，若上级分类本身命中，仅清空该项的 `category`。没有其他选择时可返回空列表。原画像和搜索候选顺序不变。
+
+`interest_matching.unit_embedding()` 把向量归一化。`prepare_interest_labels()` 按不同方向计算各标签的背景相似度。`interest_mentions()` 查找短语，`rank_related_interests()` 对一个候选优先取原文直接提及，再按相似度超出背景的幅度和少量权重选取。输入缺失时是否降级及是否缓存由调用方控制。
+
+`rank_related_interests(..., top_k, evidence, fill_to=None)` 默认在 `top_k` 内填充。实时文案传 `fill_to=3`，只有直接提及不足三项时才按语义补到三项。`top_k` 仍限制全部结果的条数。发现评分沿用默认值。
+
+`profile_views.compact_content_prompt_profile_summary(summary, *, preserve_interest_order=False, effective_dislikes=None)` 默认按摘要内的避雷表判断。评分、语义预筛、文案和 Director 传入完整列表，以核对序列化窗口外的词。模型仍收到原摘要的避雷表。正向列表先去掉冲突再取最多 48 项。实时文案传 `True` 保持输入顺序，其他调用按权重排列。领域、领域下的细分词及待探索领域也分别在截取前排除冲突。
+
+`profile_views.ranked_content_interests(profile, *, exclude_disliked=False)` 接受扁平或分层画像，按权重从高到低返回兴趣标签。先遵循 `topic_lifecycle_serialization` 开关，可选应用上面的避雷检查，再由调用方截取。函数不改写原始画像，也不把生命周期字段带到模型输入。
+
+`recent_negative_exemplars(event_store, *, limit=16, half_life_days=14, now=None)` 返回带 `title`、`reason` 和 `age_days` 的示例。内置 SQLite 按内容核对后续点赞。只实现 `query_events()` 的适配器仍按 `satisfaction_modes={"negative"}` 读取，无法核对后续纠正。存储异常时返回空列表。
+
+`now` 默认取 UTC。无时区的 `now` 和事件时间都沿用 SQLite 的 UTC 约定，ISO 时间可带 `Z` 或偏移。无法解析或来自未来的时间仍记为 0 天。
+
+`SoulEngine.generate_awareness_note()` 在最近事件列表为空时返回空字符串。`generate_insight()` 先校验原始 `observation`，避免把缺失、空白、对象或 null 转成文字证据。如果本次没有可用笔记，同样返回空字符串。这两条手动路径跳过请求时不改写本地记忆，也不改变后台增量处理的游标。画像重建若收到无法完整解码的判断对象，保留原有诊断告警，不记录原始回答。
+
+`AwarenessAnalyzer.analyze_with_confusions()` 分开读取 `notes` 与 `confusions`。两组都可以包含 `observation`，不能仅凭字段同名把疑惑当成观察。两条觉察入口都不为未写完的记录补全括号。首条就截断且无可恢复的分组时，抛出 `AwarenessGenerationError`，沿用原有的重试预算。
+
+`AwarenessAnalyzer.analyze()` 与 `analyze_with_confusions()` 使用各自任务的实际模型路由决定是否分离历史。可引用编号按输入顺序去重，接受正整数、十进制数字串及能精确表示的整数浮点值。任一编号有小数部分、为布尔值、不可读或超出本轮范围，整组引用都无法证明精确归属。普通路径标记为近似批次归属。免费路径沿用 `AwarenessGroundingError` 与原有的一次纠错机会。缺省引用或显式空数组仍允许近似归属。
+
+`InterestSpeculator.tick()` 和 `AvoidanceSpeculator.tick()` 在生成阶段按可用空位的两倍请求备选，最少 3 个，兴趣最多 10 个，避雷最多 7 个。空位为零或三种避雷来源全部满额时，对应任务不请求模型。避雷用最大余数法分配候选数，已满来源配额为零，入池仍检查各来源上限。
+
+两类探针只保留有具体方向、至少 20 字理由和至少两个独立搜索词的候选。排除占位值、重复词和已有覆盖后，最多保留四个搜索词。显式置信度须为 0 到 1 的有限数值且达到原有 0.3 门槛，缺省仍按 0.4。避雷还要有合法的 `source_mode` 和非空的 `source_signal`，不据此自动修改偏好。见[探针回放](../testing/2026-12-27-token-quality.md#兴趣与避雷探针)。
+
+`profile_views.legacy_cognition_soul_view(soul_profile, preference_summary)` 接受当前请求实际发送的偏好摘要。仅从画像副本中删除与摘要等价的字段。树状画像的避雷项必须与 `populate_from_flat_preference()` 生成的默认记录整组一致，有日期、非默认权重、下级项或额外字段就整组保留。存储和 `compact-v1` 不变。
+
+`profile_views.omit_empty_content_profile_fields(summary)` 只复制需要处理的层。兴趣和兴趣域内只去掉空字符串形式的 `first_seen`、`last_seen`，其余证据原样保留。可选的画像描述、作息、风格、平台分布、近期记录等为空时无需传入模型。兴趣和避雷列表即使为空也保留，不改写存储或通用摘要。
+
+`PreferenceAnalyzer.analyze_events()` 接受常见返回包装，按四个已声明的使用情境文字字段合入新证据。嵌套对象不能覆盖已有情境，现有的本地扩展字段保留。初始化的 `validated` 只接受布尔真值，字符串 `"false"` 不会被误判为已验证。
+
+`AwarenessAnalyzer.analyze_with_confusions()` 在 `SoulEngine` 默认路径按原顺序传递投影后的事件，一行一条。事件批量、只读历史范围、撤销标记与引用判定均不变。`analyze()` 的普通觉察和显式 `legacy` 继续使用原有排版。
+
+`AwarenessAnalyzer.analyze_with_confusions()` 同时读取封装的觉察和疑惑。免费模型的引用和日期检查仍先于文字筛选。非列表引用按空处理，保留有效数字 ID 和文字引用。`InsightAnalyzer.analyze()` 跳过缺失有效假设的行，非文本依据不会转成字符串，无效置信度沿用未确认时的 0.5。
+
+`ProfileBuilder.build()` 仍返回单个画像，接受常见包装和模板回显后的有效对象。画像正文仍要求 30 至 500 个字符的字符串，非文本特质与证据被忽略，非法 MBTI 数值回到未确认状态。原有上下文缩减、格式修复及免费模式来源校验保留。
+
+免费路径若只接受标题引用且没有可引用标题，`ProfileBuilder.build()` 在本地生成“暂无明确自述”的中性结果，保留有效觉察、洞察及来源，MBTI 仍未知。用户原话或当前确认任一存在时，即使没有标题也调用模型。普通画像及有标题但返回引用无效时的处理均保持不变。
+
+`CognitionCycle.run_if_due()` 在服务不可用时保留未完成批次的水位，下一轮仍能补齐。`PreferenceAnalyzer.analyze_events()` 通过 `is_llm_rate_limit_error(exc, retryable_only=True)` 判断能否等待后重试。服务商暂时限流沿用原退避策略，本地预算拒绝、免费模型配额耗尽或余额不足时立即返回并保留原始错误链。
+
+`CognitionCycle.run_if_due()` 以原始窗口的 900 条为限，按事件编号递增处理有效行为。有过滤时按最少批次数均分，前面的批次最多多一条。首批的历史上下文同样过滤，只允许本批新增行为充当引用。成功后逐批保存末条编号，末批成功才一并略过尾部界面记录。整个窗口没有有效行为时只移动事件游标，跳过觉察请求。超过积压上限仍按原策略告警并略过旧窗口。
+
+`CognitionCycle.run_if_due()` 同时识别直接与包装异常中的 `SponsoredRequestTooLargeError`。每次拆分严格减少当前批条数，原始行为保持完整。若只读历史正好导致超限，去掉回看便可保留整批。配置的输出上限超过 `llm.structured` 签名约束或出现鉴权、限流、预算等拒绝时不拆分。其他可恢复的结构错误仍至多重试一次。遇到不可拆的单条时保留已完成的进度和未处理的记录。
+
+`build_profile_summary()`、`compact_content_prompt_profile_summary()`、`speculation()` 及聊天记忆视图不会把 `user_verdict="rejected"` 的记录当成现有偏好，旧记录的高置信度或已验证标记也不能覆盖用户裁决。保留原始画像及本地台账，认知增量分析仍能读取带裁决的历史。评估缓存根据有效摘要变化失效。
+
+`DialogueInsightAnalyzer.extract()` 只从本轮用户表达提取候选。相同类型和去除空白后相同的内容与引擎使用同一计数规则，保留首条。显式置信度须为 0 至 1 的有限数值，缺省按零处理。锚判断需要整个对象完整，未闭合的候选或结算记录不会进入学习。同一对象只结算一次，后续仍由引擎校验引用与锚的代次。见[对话学习回放](../testing/2026-12-27-token-quality.md#对话学习的重复与截断)。
+
+`SoulEngine.learn_from_dialogue()` 只有在 `scope="chat"`、当前没有绑定话题且允许清单结算时才构造 `active_list` 和引用表。绑定话题、脱离绑定、探针和疑惑澄清重放均不发送其他待结算对象。普通聊天仍发送全部洞察引用，不根据关键词过滤。锚点复验、单队列执行和结果白名单不变。
+
+`build_profile_rebuild_awareness()` 从末尾取最多 30 条非空观察，保留日期、趋势和情绪猜测，事件 ID 等追溯字段留在原始记录和画像快照。`build_profile_rebuild_insights()` 按原顺序返回近期及经验证的洞察，重叠的记录只占一个位置。每次调用仍从全部输入单独提取用户确认，模型的自动验证不算自述。`build_profile_rebuild_preference()` 复用现有归档过滤，并排除创作者库存和旧初始化草稿。上述函数位于 `soul/profile_views.py`。
+
+`build_portrait_history_view()` 位于 `soul/event_prompt_views.py`。较新、较旧和未知时间的行为摘要各发送一次，保留相同文本对应的多次行为。原始标题列表用于精确引用。对话的用户发言只进入自述证据，助手回复、对话标题不进入内容样本。
+
 `soul.memory_rotation` 的 `evidence_months`、`rotation_order` 和 `promote_one` 仅供[离线实验](#离线接口)，未连接 `SoulEngine`。原有位置参数仍可使用，新增参数均需按名称传递。
 
 `LayerBuffer.has_priority_feedback(threshold)` 统一判断时间间隔和空库存调度使用的反馈阈值。仅 `ProfileUpdatePipeline` 消费达到阈值的兴趣层反馈时启用该调度规则。关闭统一兴趣线时阈值仍为 0，反馈事件、消费游标和历史缓冲区的存储格式保持不变。
 
 `apply_event_provenance()` 在构建偏好和觉察提示词时规范化动作时间并省略播放位置；`parse_event_timestamp(..., not_after=...)` 允许为提示词指定解析上限，不改变其他调用方的时间规则。对于旧版 B 站初始化快照，画像抽样和提示词都会忽略误存为观看秒数的播放位置，提示词也会去掉由此产生的完播判断。从 SQLite 读回的 JSON 元数据会在抽样和压缩重试前先解析，避免旧的完播判断在重试时重新出现。已生成的洞察和账本原始记录保持不变。
 
-`ProfileBuilder.build()` 签名不变。历史按源时间分成较新/较旧样本，不按输入数组位置推断先后；无日期只保留内容，同一时刻不会被拆成前后变化。免费模式且没有用户原文时，关闭隐式思考，模型只能从闭集信息偏好中选择并引用本次标题；程序生成保留不确定性的画像文案，身份/阶段显示“暂无明确自述”，心理特质等留空。用户评论、搜索与对话原文单独进入 `authored_expressions`，不会把观看标题或助手话语当作自述。最短文案从120字降至30字，避免无依据填充。 后续聊天/反馈/假设确认触发免费画像重建时，会读取最近最多512条有效原始事件并规范化元数据，保留用户原话；用户明确确认的洞察以 `confirmed_self_descriptions` 单独传递。高置信度、自动验证或被拒绝的假设不能冒充用户确认，避免保守初始画像覆盖后续学到的信息。有自述/确认时改用只整理个人证据的窄提示，避免完整画像模板把明确职业也返回成未知。
+`collapse_snapshot_creators(events)` 按输入位置记录导入成员。至少两条原始关注或订阅才合并，在第一条成员的位置输出清单。其他同类记录独立保留，已有 `snapshot_total` 的汇总行不再参与。偏好和两种觉察提示均沿用 `prepare_cognition_events`。
+
+`ProfileBuilder.build()` 按来源时间区分较新、较旧样本。无日期时只保留内容，同一时刻的事件不拆成前后变化。免费模式只有标题时关闭隐式思考。`_parse_passive_choices()` 按 `information_preferences` 读取完整引用，`_apply_information_profile()` 核验闭集类别和来源后在本地生成画像。各层观察均保留不确定性，身份标为“暂无明确自述”，不保存模型臆测的 MBTI。无法核验的偏好不能支撑初始化。
+
+评论、搜索与对话原文单独进入 `authored_expressions`。后续聊天、反馈和假设确认触发的免费画像重建会读取最近最多 512 条有效原始事件。仅用户明确确认的洞察可进入 `confirmed_self_descriptions`。存在自述或确认时，模型须给出完整画像段落，观看标题和助手话语均不算自述。
+
+超过 100 条且有来源时间的记录不足一半时，`ProfileBuilder.build` 保留原始顺序，从后续有标题的明确互动补足至多 40 个保留位。关闭、笼统反馈、已撤销或误判降权的动作不能占用新增保留位。只有普通浏览或点击可以让位，已知正向、完播、认真阅读和用户原文保留。优先替换同平台同 `content_id` 的重复浏览，随后按观看权重从低到高、相同权重从后往前替换。无补入项时沿用原先前 100 条。
+
+来源时间覆盖至少一半时，`ProfileBuilder.build(...)` 按输入下标跟踪候选。各时段的配额与强度优先级不变。在当前配额的最后一个权重档位，见过的普通浏览可让位，出现同名而没有稳定编号的内容仍按原序竞争。最终按来源时间和输入次序输出。
 
 `AwarenessAnalyzer.analyze()` 签名不变；`analyze_with_confusions()` 新增可选 `validation_feedback`。实际免费模型返回的 `source_event_ids` 如果包含批次外编号，生成任何笔记前抛出 `AwarenessGenerationError`；已有认知周期负责有界重试并在失败时保留水位。未给编号仍按原有规则标注近似来源，不能把显式错误引用降级后悄悄落库。 免费觉察的 `date` 由代码取其引用事件中最近的真实发生日（UTC）；任一引用缺少可靠时间就留空，不用入库时间、其它未引用事件或模型示例日期补齐。对“连续N天”（数字或常见中文数词）的明确断言，校验被引用日期是否真正连续且足够；不支持则抛同一生成错误，让原有周期有界重试。这不是通用自然语言事实验证器。
 
@@ -1461,6 +1637,8 @@ assert onion.core_traits == legacy_soul.core_traits
 
 ### ProfileBuilder / OnionProfile 构建
 
+`ProfileBuilder.build()` 与觉察链路通过 `blocks_structured_repair()` 检查服务层异常链。免费组件明确拒绝任务时，保留原始失败和已有画像，避免立即再发完整或缩减历史。后续调度和已配置的服务回退不变。
+
 ```python
 from openbiliclaw.soul.profile_builder import ProfileBuilder
 
@@ -1487,7 +1665,7 @@ profile = await builder.build(
 )
 # 返回 OnionProfile，自动填充五层结构
 
-assert 120 <= len(profile.personality_portrait) <= 500
+assert 30 <= len(profile.personality_portrait.strip()) <= 500
 assert len(profile.core_traits) >= 3
 assert profile.core.mbti.type  # MBTI 现已包含
 assert profile.values_layer.motivational_drivers
@@ -1501,7 +1679,19 @@ loaded = await engine.get_profile()
 assert loaded.core.core_traits == profile.core.core_traits
 ```
 
+`PostureGate.evaluate()` 接收的台账摘要仍按时间倒序排列。构造用户消息时可以按连续相同的四字段摘要计数。合并只作用于发给模型的副本，原始台账和判定日志逐条保留。
+
+`PostureGate.evaluate()` 对不完整、重复字段和多份拼接的判断沿用解析错误处理。执行模式保守降级并标记 `is_error=True`，观察模式记录 `shadow_error`，关闭时仍不调用模型。`update_layer(layer=OnionLayer.ROLE, ...)` 优先使用有效标题，缺失时用正文。模型同时提出改动时优先更新 `current_phase`，没有有效新状态才考虑 `life_stage`。解析失败向上抛出，供原流程恢复信号。见[写入判断回放](../testing/2026-12-27-token-quality.md#画像写入判断)。
+
 ### AwarenessAnalyzer / InsightAnalyzer
+
+`provenance_repair.is_mbti_evidence(text, mbti_type="")` 供新假设构建和历史清理共用。识别单独出现或与汉字相邻的 16 种大写类型码。仅对已知的当前有效类型忽略大小写。空标签、残缺类型和英文单词内部的子串不能单独触发过滤。生成新假设不会自动对历史数据运行清理。
+
+处理非空批次时，`InsightAnalyzer.analyze()` 忽略整行仅为「本次没有更新」「暂无新数据」等状态提示且没有趋势、情绪信息的笔记。全批仅有状态提示时直接返回空列表，不调用模型。混合批次只移除状态提示，保留用户明确否定、引用和带具体行为的记录。模型返回的纯日期或无更新提示不能作为独立证据，完整的日期加动作仍可用。
+
+`InsightAnalyzer.analyze()` 会从新证据里剔除照抄本批或传入历史假设标题的句子。比较时折叠连续空白，忽略句尾的句号、问号与感叹号。只有整条新观察与该句相同时保留，避免把否定句中的一部分当作独立证明。其他具体证据和同批有依据的判断仍可用。这项检查不会修改历史数据，也不检测语义转述。
+
+`InsightAnalyzer.analyze()` 返回已写完整且至少保留一条非空文本依据的新假设。忽略空白、对象、非列表字段和其他非文字占位。依据首尾去空白后保序去重，并排除含独立人格类型标签的句子。同批有依据的记录仍可使用。此项不重写已存假设，也不要求转述与原笔记逐字相同。完整根数组或完整包装对象中的 `[]` 表示本批没有新假设，认知周期保存进度。空白回复、未闭合的唯一假设、字段冲突或没有可用假设的非空数组抛出 `InsightGenerationError`，本批起点不变。仍有完整假设时跳过受损项，一次使用其余记录。见[洞察进度回放](../testing/2026-12-27-token-quality.md#洞察与处理进度)。
 
 ```python
 from openbiliclaw.soul.awareness_analyzer import AwarenessAnalyzer
@@ -1525,15 +1715,18 @@ hypotheses = await insight.analyze(
 
 ### DialogueInsightAnalyzer
 
+`extract()` 返回 `candidates` 和 `settles` 两个列表，带锚时另有 `anchor`。只有无锚且整句命中有限表达的回合跳过模型。单独询问身份或功能也在词表内。肯定、否定、涉及具体内容的疑问、带偏好的感谢以及所有带锚消息仍处理。普通候选和修正产生的 `derived` 均核对文字来源。忽略空白和句首尾标点后，至少六个字符的表述若只逐字出现在助手回复中，须有至少四个字符的 `evidence` 能直接在用户原话中找到。这个检查识别照抄，无法识别所有改写或推断。
+
 ```python
 from openbiliclaw.soul.dialogue_insight_analyzer import DialogueInsightAnalyzer
 
 analyzer = DialogueInsightAnalyzer(registry=llm_service)
-candidates = await analyzer.extract(
+result = await analyzer.extract(
     user_message="我其实更想知道国际事件背后的因果链。",
     assistant_reply="你像是在找一种更稳定的理解框架。",
     core_memory=memory.get_core_memory(),
 )
+candidates = result["candidates"]
 # [
 #   {
 #     "kind": "goal",

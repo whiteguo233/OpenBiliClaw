@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -69,13 +69,20 @@ def recent_negative_exemplars(
     capped_limit = min(int(limit), MAX_LIMIT)
     if capped_limit <= 0:
         return []
-    now_ts = now or datetime.now()
+    # SQLite CURRENT_TIMESTAMP stores UTC without a suffix. Interpret
+    # unsuffixed clocks consistently even on machines in other time zones.
+    now_ts = now or datetime.now(UTC)
+    now_ts = now_ts.replace(tzinfo=UTC) if now_ts.tzinfo is None else now_ts.astimezone(UTC)
 
     try:
-        rows = event_store.query_events(
-            satisfaction_modes=frozenset({"negative"}),
-            limit=_FETCH_LIMIT,
-        )
+        read_examples = getattr(event_store, "query_negative_exemplar_events", None)
+        if callable(read_examples):
+            rows = read_examples(limit=_FETCH_LIMIT)
+        else:
+            rows = event_store.query_events(
+                satisfaction_modes=frozenset({"negative"}),
+                limit=_FETCH_LIMIT,
+            )
     except Exception:
         logger.debug("recent_negative_exemplars: query_events failed", exc_info=True)
         return []
@@ -132,13 +139,15 @@ def _event_age_days(row: dict[str, Any], now: datetime) -> float:
     raw = row.get("created_at") or row.get("timestamp")
     if isinstance(raw, str) and raw:
         try:
-            created = datetime.fromisoformat(raw.replace(" ", "T"))
+            created = datetime.fromisoformat(raw.strip())
         except ValueError:
             return 0.0
     elif isinstance(raw, datetime):
         created = raw
     else:
         return 0.0
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
     delta = now - created
     return max(0.0, delta.total_seconds() / 86400.0)
 

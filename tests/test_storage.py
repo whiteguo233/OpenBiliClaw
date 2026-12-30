@@ -563,6 +563,39 @@ class TestDatabase:
             "temporal_review_retry_at": "",
         }
 
+    def test_strict_date_skips_old_recovery_work_without_leasing_it(self, tmp_path: Path) -> None:
+        from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
+
+        db = Database(tmp_path / "date-lease.db")
+        db.initialize()
+        try:
+            db.cache_content(
+                "BVhold",
+                title="待复审",
+                source="search",
+                published_at="2024-08-12T08:00:00Z",
+                **_v2_temporal(
+                    temporal_next_review_at="2000-01-01T00:00:00Z",
+                    temporal_evaluated_at="1999-01-01T00:00:00Z",
+                ),
+            )
+            db.cache_content("BVmissing", title="无日期", source="search")
+            db.cache_content(
+                "BVrecent", title="合适的日期", source="search", published_at="2026-08-12T08:00:00Z"
+            )
+            db.set_publication_date_preference(
+                PublicationDatePreference(preset="last_7_days", weight=1.0)
+            )
+            clock = datetime.fromisoformat("2026-08-13T00:00:00+00:00")
+            rows = db.get_pool_candidates_needing_evaluation(limit=1, now=clock)
+            assert [row["bvid"] for row in rows] == ["BVrecent"]
+            db.set_publication_date_preference(None)
+            rows = db.get_pool_candidates_needing_evaluation(limit=3, now=clock)
+            assert rows[0]["bvid"] == "BVhold"
+            assert {row["bvid"] for row in rows} == {"BVhold", "BVmissing", "BVrecent"}
+        finally:
+            db.close()
+
     def test_review_hold_claim_uses_backoff_and_does_not_starve_next_row(
         self,
         tmp_path: Path,
@@ -4821,6 +4854,14 @@ class TestDatabase:
             assert db.count_pool_candidates() == 0
             assert db.get_pool_candidates(limit=10) == []
 
+            # Reject a model result serialized into either user-facing field.
+            nested = '{"items":[{"expression":"' + "长文案" * 220 + '"}]}'
+            db.update_pool_copy("BVPENDING", expression=nested, topic_label="主题")
+            assert db.count_pool_candidates() == 0
+            db.update_pool_copy(
+                "BVPENDING", expression="生成好了", topic_label="{'topic_label': '错'}"
+            )
+            assert db.count_pool_candidates() == 0
             db.update_pool_copy("BVPENDING", expression="生成好了", topic_label="主题")
 
             assert db.count_pool_candidates() == 1
@@ -6540,6 +6581,42 @@ class TestDatabase:
             assert fake_conn.calls == 3
             assert fake_conn.commits == 2
 
+    def test_notification_reads_one_policy_snapshot_and_keeps_skipped_rows(
+        self, tmp_path: Path
+    ) -> None:
+        db = Database(tmp_path / "notification-policy.db")
+        db.initialize()
+        try:
+            for i in range(48):
+                db.cache_content(
+                    f"BV{i}",
+                    title="城市摄影",
+                    source="search",
+                    topic_group="夜拍" if i < 47 else "街拍",
+                )
+                db.insert_recommendation(f"BV{i}", confidence=0.98 - 0.002 * i, presented=0)
+            reads = 0
+            topics = ["夜拍"]
+
+            def current_policy() -> list[str]:
+                nonlocal reads
+                reads += 1
+                return topics
+
+            db.set_delight_dislikes_provider(current_policy)
+            candidate = db.get_notification_candidate()
+            assert candidate is not None and candidate["bvid"] == "BV47"
+            assert reads == 1
+            topics.append("街拍")
+            assert db.get_notification_candidate() is None
+            topics.clear()
+            candidate = db.get_notification_candidate()
+            assert candidate is not None and candidate["bvid"] == "BV0"
+            assert reads == 3
+            assert db.count_unread_recommendations() == 48
+        finally:
+            db.close()
+
     def test_notification_candidate_prefers_unpresented_unnotified_high_confidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db = Database(Path(tmpdir) / "test.db")
@@ -6625,7 +6702,39 @@ class TestEventSatisfactionPersistence:
         ).fetchone()
         assert legacy_row["inferred_satisfaction"] is None
         assert legacy_row["satisfaction_reason"] is None
+        assert db.query_negative_exemplar_events(limit=1) == []
         db.close()
+
+    def test_negative_examples_filter_before_limit_and_require_identity(
+        self, tmp_path: Path
+    ) -> None:
+        db = Database(tmp_path / "corrections.db")
+        db.initialize()
+        try:
+            for platform, content_id, title in (
+                ("bilibili", "", "缺少编号"),
+                ("", "42", "未知平台"),
+                ("bilibili", "42", "已纠正"),
+            ):
+                for action in ("dislike", "like"):
+                    db.insert_event(
+                        "feedback",
+                        title=title,
+                        source_platform=platform,
+                        content_id=content_id,
+                        metadata={"feedback_type": action},
+                    )
+            db.insert_event(
+                "feedback",
+                title="已切换账号",
+                source_platform="bilibili",
+                content_id="43",
+                metadata={"feedback_type": "dislike", "profile_inactive": True},
+            )
+            rows = db.query_negative_exemplar_events(limit=2)
+            assert [row["title"] for row in rows] == ["未知平台", "缺少编号"]
+        finally:
+            db.close()
 
     def test_insert_event_persists_classification(self, tmp_path: Path) -> None:
         """insert_event runs classify_event_satisfaction exactly once and
@@ -6951,6 +7060,232 @@ def test_feedback_signals_return_topic_key_and_group() -> None:
         assert rows[0]["topic_group"] == "动漫"
 
 
+def test_serve_feedback_window_counts_only_preference_signals(tmp_path: Path) -> None:
+    db = Database(tmp_path / "feed.db")
+    db.initialize()
+    try:
+        for index, action in enumerate(("comment", "like", "dislike", "dismiss", "comment", "")):
+            bvid = f"BV{index}"
+            db.cache_content(bvid, title=bvid, source="search", topic_group=f"group {index}")
+            rid = db.insert_recommendation(bvid, confidence=0.9 if action else 0.1)
+            if action:
+                db.update_recommendation_feedback(rid, feedback_type=action)
+        assert db.suppress_low_confidence_recommendations(min_score=0.6) == 1
+
+        snapshot = db.load_pool_serve_snapshot(limit=10, curator_history_limit=2)
+
+        assert {row["feedback_type"] for row in snapshot.feedback_signals} == {"like", "dislike"}
+        assert len(db.get_feedback_signals()) == 2
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_pending_copy_batch_rolls_back_on_a_late_write_failure(
+    tmp_path: Path, private: bool
+) -> None:
+    db = Database(tmp_path / "batch-copy.db")
+    db.initialize()
+    if private:
+        # Initialization runs migrations on additional connections. Copy
+        # the resulting schema into one private SQLite handle for this case.
+        memory = Database(":memory:")
+        memory._conn = memory._new_connection(enforce_foreign_keys=True)
+        db.conn.backup(memory.conn)
+        db.close()
+        db = memory
+    try:
+        for key in ("BVfirst", "BVsecond", "BVinvalid", "BVother"):
+            db.cache_content(key, title=key, relevance_score=0.9)
+        db.conn.execute(
+            """
+            CREATE TRIGGER reject_next_copy BEFORE UPDATE OF pool_expression ON content_cache
+            WHEN EXISTS (SELECT 1 FROM content_cache WHERE COALESCE(pool_expression, '') <> '')
+            BEGIN SELECT RAISE(ABORT, 'second copy'); END
+            """
+        )
+        db.conn.commit()
+        copies = {
+            "BVfirst": ("夜空观察", "星图"),
+            "BVsecond": ("长曝光实测", "摄影"),
+            "BVinvalid": ("梗感强度：low。情绪温度: WARM。", "提示"),
+            "BVother": ("已经换了素材", "书画"),
+        }
+
+        def eligible(row: dict[str, Any]) -> bool:
+            return row["bvid"] != "BVother"
+
+        with pytest.raises(sqlite3.IntegrityError, match="second copy"):
+            db.persist_pending_pool_copies(copies, matches=eligible)
+        assert not any(row["pool_expression"] for row in db.get_cached_content())
+        db.conn.execute("DROP TRIGGER reject_next_copy")
+        db.conn.commit()
+        assert db.persist_pending_pool_copies(copies, matches=eligible) == {"BVfirst", "BVsecond"}
+        assert db.persist_pending_pool_copies(copies, matches=eligible) == set()
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("field", ["expression", "topic_label"])
+def test_pool_copy_preserves_valid_text_when_the_writer_echoes_tone_settings(
+    tmp_path: Path, field: str
+) -> None:
+    db = Database(tmp_path / "copy-tone.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVtones", title="表达训练", source="search")
+        good = {"expression": "原片只提到信息密度: dense，看看示范。", "topic_label": "表达"}
+        db.update_pool_copy("BVtones", **good)
+        echo = "梗感强度：low。情绪温度: WARM。"
+        db.update_pool_copy("BVtones", **{**good, field: echo})
+        row = db.get_pool_candidates()[0]
+        assert (row["pool_expression"], row["pool_topic_label"]) == (
+            good["expression"],
+            good["topic_label"],
+        )
+    finally:
+        db.close()
+
+
+def test_seen_lookup_checks_only_requested_identities_in_sql_chunks(tmp_path: Path) -> None:
+    db = Database(tmp_path / "seen-keys.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bilibili", ["BV0", "BV900", "BV1800", "BVother"])
+        db.mark_items_seen("youtube", ["BV45"])
+        queries: list[str] = []
+        db.conn.set_trace_callback(queries.append)
+        assert db.find_seen_item_keys(["", "  "]) == set()
+        keys = [f"bilibili:BV{i}" for i in range(1801)]
+        assert db.find_seen_item_keys([*keys, "  bilibili:BV0  ", "BVother"]) == {
+            "bilibili:BV0",
+            "bilibili:BV900",
+            "bilibili:BV1800",
+        }
+        lookups = [sql for sql in queries if "FROM seen_items" in sql]
+        assert len(lookups) == 3
+        assert all("WHERE item_key IN" in sql for sql in lookups)
+        assert not db.get_existing_content_cache_item_keys(keys)
+        assert not db.conn.in_transaction
+    finally:
+        db.close()
+
+
+def test_seen_ledger_keeps_legacy_aliases_isolated_from_foreign_bv_ids(tmp_path: Path) -> None:
+    db = Database(tmp_path / "seen.db")
+    db.initialize()
+    try:
+        _seed_visible(db, "BVFOREIGN", title="本站未看", source="search")
+        _seed_visible(db, "BVLEGACY", title="旧记录", source="search")
+        ledger = [
+            ("bilibili:BVLEGACY", " BILI ", "BVLEGACY"),
+            ("bilibili:BVRAW", "bilibili", "BVRAW"),
+            ("bilibili:av42", "bilibili", "av42"),
+            ("youtube:BVFOREIGN", "youtube", "BVFOREIGN"),
+        ]
+        db.conn.executemany(
+            """
+            INSERT INTO seen_items (
+                item_key, source_platform, content_id, first_event_id, last_event_id,
+                first_seen_at, last_seen_at
+            ) VALUES (?, ?, ?, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            ledger,
+        )
+        db.conn.commit()
+        db.conn.execute("PRAGMA reverse_unordered_selects = ON")
+        keys = {key for key, _, _ in ledger}
+        raw = {"BVLEGACY", "BVRAW"}
+        assert db.get_recent_viewed_content_keys(limit=1) == keys | raw
+        assert db.get_recent_viewed_bvids(limit=1) == raw
+        db.get_seen_bvids().clear()
+        db.get_seen_content_keys().clear()
+        assert db.get_seen_bvids() == raw
+        assert db.get_seen_content_keys() == keys | raw
+        snapshot = db.load_pool_serve_snapshot(limit=5)
+        assert snapshot.seen_bvids == raw
+        assert [c["bvid"] for c in snapshot.candidate_rows] == ["BVFOREIGN"]
+    finally:
+        db.close()
+
+
+def test_regular_and_surprise_reads_skip_retired_inventory(tmp_path: Path) -> None:
+    """The active window costs about the same after adding a large archive."""
+    db = Database(tmp_path / "pool-window.db")
+    db.initialize()
+
+    def read_window() -> int:
+        ticks = 0
+
+        def count() -> int:
+            nonlocal ticks
+            ticks += 1
+            return 0
+
+        db.conn.set_progress_handler(count, 100)
+        try:
+            assert [row["bvid"] for row in db.get_pool_candidates()] == ["BVlegacy"]
+            assert db.count_pool_readiness()["available"] == 1
+            assert [row["bvid"] for row in db.get_ranked_delight_candidates()] == ["BVstar"]
+        finally:
+            db.conn.set_progress_handler(None, 0)
+        return ticks
+
+    try:
+        _seed_visible(db, "BVlegacy", title="古桥修缮", source="search")
+        _seed_visible(db, "BVstar", title="观测流星", source="search")
+        db.conn.execute("UPDATE content_cache SET pool_status = NULL")
+        db.conn.commit()
+        assert db.update_delight_score(
+            "BVstar",
+            delight_score=0.91,
+            delight_reason="测试推荐文案",
+            delight_hook="测试主题",
+        )
+        read_window()
+        before = read_window()
+        db.conn.executemany(
+            "INSERT INTO content_cache (bvid, pool_status, delight_score) VALUES (?, ?, 0.95)",
+            ((f"BVold{i}", "shown" if i % 2 else "stale") for i in range(2000)),
+        )
+        db.conn.commit()
+        # Count SQLite instructions, independent of machine speed. A full
+        # scan visits 2,000 extra records even for a single pool query.
+        assert read_window() <= 2 * before + 10
+    finally:
+        db.close()
+
+
+def test_direct_pool_read_checks_the_live_delight_policy_once(tmp_path: Path) -> None:
+    db = Database(tmp_path / "direct-delight.db")
+    db.initialize()
+    readings = 0
+
+    def current_dislikes() -> list[str]:
+        nonlocal readings
+        readings += 1
+        return []
+
+    try:
+        db.set_delight_dislikes_provider(current_dislikes)
+        _seed_visible(db, "BVreserved", title="夜间天文台", source="search")
+        _seed_visible(db, "BVordinary", title="清晨的海港", source="search")
+        assert db.update_delight_score(
+            "BVreserved",
+            delight_score=0.93,
+            delight_reason="测试推荐文案",
+            delight_hook="测试主题",
+        )
+        assert [row["bvid"] for row in db.get_pool_candidates()] == ["BVordinary"]
+        assert readings == 1
+        db.conn.execute("UPDATE content_cache SET pool_expression = '改写后的文案'")
+        db.conn.commit()
+        assert {row["bvid"] for row in db.get_pool_candidates()} == {"BVordinary", "BVreserved"}
+        assert readings == 2
+    finally:
+        db.close()
+
+
 def test_serve_snapshot_computes_delight_boundary_once_and_discards_it(tmp_path) -> None:
     db = Database(tmp_path / "snapshot.db")
     db.initialize()
@@ -6991,10 +7326,10 @@ def test_serve_snapshot_reuses_sql_but_rechecks_filters_and_topic_windows(tmp_pa
         conn.set_trace_callback(queries.append)
         return conn
 
-    def counted_filter(database, rows, *, viewed_content_keys, now=None):
+    def counted_filter(database, rows, **kwargs):
         nonlocal filter_calls
         filter_calls += 1
-        return original_filter(database, rows, viewed_content_keys=viewed_content_keys, now=now)
+        return original_filter(database, rows, **kwargs)
 
     def available_queries() -> int:
         return sum(
@@ -7012,7 +7347,7 @@ def test_serve_snapshot_reuses_sql_but_rechecks_filters_and_topic_windows(tmp_pa
             assert first.readiness["copy_ready"] == 4
             assert len(first.candidate_rows) == 3
             assert available_queries() == 1
-            assert filter_calls == 4, "time/seen/linkability checks still run for each caller"
+            assert filter_calls == 5, "all four reads and pending copy must check visibility"
             # A returned row cannot mutate a later request's cached SQL inputs.
             first.candidate_rows[0]["title"] = "modified by caller"
             db.mark_pool_items_shown(["BVQUERY0", "BVQUERY1"])
@@ -7021,7 +7356,7 @@ def test_serve_snapshot_reuses_sql_but_rechecks_filters_and_topic_windows(tmp_pa
             assert second.readiness["available"] == 2
             assert all(row["title"] == "query reuse" for row in second.candidate_rows)
             assert available_queries() == 1, "new transaction must read committed changes"
-            assert filter_calls == 8
+            assert filter_calls == 10
     finally:
         db.close()
 

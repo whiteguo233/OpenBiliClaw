@@ -27,12 +27,18 @@ from openbiliclaw.discovery.strategies._utils import (
     cached_embedding_lookup,
     clean_text,
     interest_anchors,
+    interleave_buckets,
     normalize_match_text,
     parse_duration,
     search_cooldown_remaining,
+    search_timed_out,
     to_int,
 )
-from openbiliclaw.llm.prompts import build_search_queries_prompt
+from openbiliclaw.llm.prompts import (
+    build_search_queries_prompt,
+    parse_search_queries,
+    search_pool_prompt_hints,
+)
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
 from openbiliclaw.published_time import normalize_published_time
 from openbiliclaw.recommendation.publication_preference import (
@@ -40,6 +46,8 @@ from openbiliclaw.recommendation.publication_preference import (
     PublicationDatePreference,
     resolve_publication_window,
 )
+from openbiliclaw.runtime.keyword_fetch import BilibiliSearchBatch
+from openbiliclaw.soul.profile_views import prioritize_automatic_search_terms, query_interest_names
 
 if TYPE_CHECKING:
     from openbiliclaw.llm.embedding import SupportsEmbeddingService
@@ -55,6 +63,15 @@ logger = logging.getLogger(__name__)
 # backwards compatible unless they deliberately opt into the lane.
 RECENT_SUPPLY_LANE_QUERIES = 1
 RECENT_SUPPLY_LANE_PAGE_SIZE = 5
+
+
+@dataclass(frozen=True)
+class _SearchSlots:
+    """Term demand and the two request limits at a given number of available terms."""
+
+    terms: int
+    ordinary: int
+    recent: int
 
 
 @dataclass(frozen=True)
@@ -133,6 +150,12 @@ class SearchStrategy(DiscoveryStrategy):
         Returns:
             Discovered content list.
         """
+        batch = keyword_ids if isinstance(keyword_ids, BilibiliSearchBatch) else None
+        if batch is not None:
+            batch.use_page_outcomes()
+        if limit <= 0:
+            self.last_intermediates = {"queries": []}
+            return []
         cooldown_remaining = search_cooldown_remaining(self.bilibili_client)
         if cooldown_remaining > 0:
             self.last_intermediates = {
@@ -150,14 +173,15 @@ class SearchStrategy(DiscoveryStrategy):
             resolved_queries = await self._generate_queries(profile, pool_snapshot=pool_snapshot)
         else:
             resolved_queries = self._dedupe_queries(queries)
-        queries = resolved_queries
+        queries, request_plan = self._build_request_plan(resolved_queries)
         self.last_intermediates = {"queries": list(queries)}
+        if not request_plan:
+            return []
         anchor_list = interest_anchors(profile)
         candidates: list[DiscoveredContent] = []
         candidates_by_query: dict[int, list[DiscoveredContent]] = {}
         recent_candidates_by_query: dict[int, list[DiscoveredContent]] = {}
         seen_bvids: set[str] = set()
-        effective_queries, request_plan = self._build_request_plan(queries)
         recent_request_count = sum(bool(request.discovery_lane) for request in request_plan)
         if recent_request_count:
             self.last_intermediates["recent_lane"] = {
@@ -165,21 +189,7 @@ class SearchStrategy(DiscoveryStrategy):
                 "request_count": recent_request_count,
                 "page_size": max(1, int(self.recent_lane_page_size)),
             }
-        # Use a dedicated API client for search to avoid session-level
-        # rate-limiting from B站.  The shared client accumulates request
-        # history from other strategies (trending, related_chain, explore)
-        # which triggers v_voucher challenges on the search endpoint.
-        search_client = self._create_search_client()
-        try:
-            gathered = await self._execute_search_queries(
-                search_client,
-                request_plan,
-            )
-        finally:
-            if search_client is not self.bilibili_client:
-                close = getattr(search_client, "close", None)
-                if callable(close):
-                    await close()
+        gathered = await self._fetch_pages(request_plan, batch)
 
         api_result_count = 0
         recent_api_result_count = 0
@@ -289,32 +299,38 @@ class SearchStrategy(DiscoveryStrategy):
             )
         return results
 
+    def _request_slots(self, count: int) -> _SearchSlots:
+        """Allocate ordinary and recent requests, with a normal page for each recent term."""
+        if count <= 0:
+            return _SearchSlots(0, 0, 0)
+        pages = max(1, int(self.max_pages))
+        recent = min(count, max(0, int(self.recent_lane_queries_per_run)))
+        if self.concurrency is None:
+            return _SearchSlots(count, count * pages, recent)
+        budget = max(0, int(self.concurrency.search_budget_per_strategy))
+        if budget < pages:
+            return _SearchSlots(min(1, budget), min(1, budget), 0)
+        # Preserve the existing number of normal and recent requests. Spread the
+        # normal slots over more first pages before spending any on follow-ups.
+        reserved = min(recent, budget - pages)
+        complete = min(count, (budget - reserved) // pages)
+        ordinary = complete * pages
+        # A recent reservation can depend on the reply length. Keep enough terms
+        # to preserve it, then recompute both lanes from the actual usable reply.
+        terms = min(count, max(ordinary, reserved))
+        return _SearchSlots(terms, ordinary, min(recent, complete, budget - ordinary))
+
     def _build_request_plan(
         self,
         queries: list[str],
     ) -> tuple[list[str], list[_SearchRequest]]:
         """Build a base + recent request plan within the existing API budget."""
 
-        max_pages = max(1, int(self.max_pages))
-        desired_recent = min(max(0, int(self.recent_lane_queries_per_run)), len(queries))
-        effective_queries = list(queries)
-        budget: int | None = None
-        if self.concurrency is not None:
-            budget = max(1, int(self.concurrency.search_budget_per_strategy))
-            # Reserve recent capacity only when at least one complete normal
-            # query still fits.  The lane therefore cannot silently exceed the
-            # strategy's existing request budget.
-            recent_reservation = min(desired_recent, max(0, budget - max_pages))
-            primary_budget = max(1, budget - recent_reservation)
-            max_queries = primary_budget // max_pages
-            if len(effective_queries) > max_queries:
-                logger.debug(
-                    "Search: trimming queries from %d to %d (search budget + recent lane)",
-                    len(effective_queries),
-                    max_queries,
-                )
-                effective_queries = effective_queries[:max_queries]
-
+        slots = self._request_slots(len(queries))
+        effective_queries = queries[: slots.ordinary]
+        if not effective_queries:
+            return [], []
+        pages, extra = divmod(slots.ordinary, len(effective_queries))
         pubtime_begin, pubtime_end = self._strict_pubtime_bounds()
         request_plan = [
             _SearchRequest(
@@ -326,10 +342,8 @@ class SearchStrategy(DiscoveryStrategy):
                 pubtime_end=pubtime_end,
             )
             for query_index, query in enumerate(effective_queries)
-            for page in range(1, max_pages + 1)
+            for page in range(1, pages + 1 + int(query_index < extra))
         ]
-        remaining_budget = desired_recent if budget is None else max(0, budget - len(request_plan))
-        recent_count = min(desired_recent, len(effective_queries), remaining_budget)
         request_plan.extend(
             _SearchRequest(
                 query_index=query_index,
@@ -341,7 +355,7 @@ class SearchStrategy(DiscoveryStrategy):
                 pubtime_begin=pubtime_begin,
                 pubtime_end=pubtime_end,
             )
-            for query_index, query in enumerate(effective_queries[:recent_count])
+            for query_index, query in enumerate(effective_queries[: slots.recent])
         )
         return effective_queries, request_plan
 
@@ -362,18 +376,7 @@ class SearchStrategy(DiscoveryStrategy):
         candidates_by_query: dict[int, list[DiscoveredContent]],
     ) -> list[DiscoveredContent]:
         """Round-robin candidates so small LLM windows still cover each query."""
-        ordered_query_indices = sorted(candidates_by_query)
-        max_depth = max(
-            (len(candidates_by_query[index]) for index in ordered_query_indices),
-            default=0,
-        )
-        interleaved: list[DiscoveredContent] = []
-        for depth in range(max_depth):
-            for index in ordered_query_indices:
-                bucket = candidates_by_query[index]
-                if depth < len(bucket):
-                    interleaved.append(bucket[depth])
-        return interleaved
+        return interleave_buckets([candidates_by_query[i] for i in sorted(candidates_by_query)])
 
     @classmethod
     def _interleave_search_lanes(
@@ -394,13 +397,7 @@ class SearchStrategy(DiscoveryStrategy):
             recent = recent_candidates_by_query.get(query_index)
             if recent:
                 ordered_buckets.append(recent)
-        max_depth = max((len(bucket) for bucket in ordered_buckets), default=0)
-        return [
-            bucket[depth]
-            for depth in range(max_depth)
-            for bucket in ordered_buckets
-            if depth < len(bucket)
-        ]
+        return interleave_buckets(ordered_buckets)
 
     def create_backfill_strategy(self) -> DiscoveryStrategy | None:
         return replace(
@@ -437,10 +434,40 @@ class SearchStrategy(DiscoveryStrategy):
             logger.debug("Could not create dedicated search client, using shared")
         return self.bilibili_client
 
+    async def _fetch_pages(
+        self, request_plan: list[_SearchRequest], batch: BilibiliSearchBatch | None
+    ) -> list[object]:
+        """A larger raw-supply retry can take more rows from the same successful page."""
+        pages = (
+            batch.pages_for(self.bilibili_client)
+            if batch is not None and discovery_raw_candidate_mode_enabled()
+            else {}
+        )
+        missing = [request for request in request_plan if request not in pages]
+        if not missing:
+            return [pages[request] for request in request_plan]
+        search_client = self._create_search_client()
+        try:
+            results = await self._execute_search_queries(
+                search_client, missing, batch=batch, pages=pages
+            )
+        finally:
+            if search_client is not self.bilibili_client:
+                close = getattr(search_client, "close", None)
+                if callable(close):
+                    await close()
+        if len(missing) == len(request_plan):
+            return results
+        fetched = dict(zip(missing, results, strict=True))
+        return [fetched[r] if r in fetched else pages[r] for r in request_plan]
+
     async def _execute_search_queries(
         self,
         client: SupportsSearchClient,
         request_plan: list[_SearchRequest],
+        *,
+        batch: BilibiliSearchBatch | None = None,
+        pages: dict[object, list[dict[str, object]]] | None = None,
     ) -> list[object]:
         """Execute search queries sequentially with delay + storm backoff.
 
@@ -469,6 +496,10 @@ class SearchStrategy(DiscoveryStrategy):
                 gathered.append([])
                 continue
             cooldown_remaining = search_cooldown_remaining(client)
+            if i > 0 and cooldown_remaining <= 0:
+                # Another strategy can trigger the shared cooldown during jitter.
+                await asyncio.sleep(0.5 + random.uniform(0.0, 0.5))
+                cooldown_remaining = search_cooldown_remaining(client)
             if cooldown_remaining > 0:
                 logger.info(
                     "Search: Bilibili search cooldown active (%.0fs left); "
@@ -478,11 +509,6 @@ class SearchStrategy(DiscoveryStrategy):
                 )
                 gathered.extend([] for _ in range(len(request_plan) - i))
                 break
-            if i > 0:
-                # Jitter 0.5–1.0s. Steady-state cost: ~0.75s/query;
-                # under storm: backoff already happens inside client.search,
-                # so this is purely a desync between queries.
-                await asyncio.sleep(0.5 + random.uniform(0.0, 0.5))
             try:
                 if request.pubtime_begin is not None or request.pubtime_end is not None:
                     result = await self._search_with_publication_bounds(client, request)
@@ -501,18 +527,40 @@ class SearchStrategy(DiscoveryStrategy):
                         page=page,
                         page_size=request.page_size,
                     )
+            except asyncio.CancelledError:
+                if batch is not None:
+                    batch.record(query, found=False, interrupted=True)
+                raise
             except Exception as exc:
                 gathered.append(exc)
+                if batch is not None:
+                    batch.record(
+                        query,
+                        found=False,
+                        interrupted=search_timed_out(exc) or search_cooldown_remaining(client) > 0,
+                    )
                 # An exception path doesn't count as v_voucher storm
                 # evidence (could be 412, network blip, etc.); reset.
                 consecutive_empty = 0
                 continue
             gathered.append(result)
+            empty = isinstance(result, list) and not result
+            if empty:
+                cooldown_remaining = search_cooldown_remaining(client)
+            if batch is not None:
+                found = isinstance(result, list) and any(
+                    isinstance(item, dict) and str(item.get("bvid") or "").strip()
+                    for item in result
+                )
+                if not found and not empty:
+                    cooldown_remaining = search_cooldown_remaining(client)
+                batch.record(query, found=found, interrupted=cooldown_remaining > 0)
+                if found and pages is not None:
+                    pages[request] = result
             # Storm detection: empty result after retries already
             # consumed = IP is being rate-limited *now*. Burning the
             # remaining queries just deepens the hole.
-            if isinstance(result, list) and not result:
-                cooldown_remaining = search_cooldown_remaining(client)
+            if empty:
                 if cooldown_remaining > 0:
                     logger.warning(
                         "v_voucher search cooldown detected (%.0fs left) — "
@@ -596,6 +644,9 @@ class SearchStrategy(DiscoveryStrategy):
         *,
         pool_snapshot: object | None = None,
     ) -> list[str]:
+        query_count = self._request_slots(min(self.queries_per_run, 10)).terms
+        if query_count <= 0:
+            return []
         pool_hints: dict[str, object] | None = None
         to_prompt_hints = getattr(pool_snapshot, "to_prompt_hints", None)
         if callable(to_prompt_hints):
@@ -615,7 +666,7 @@ class SearchStrategy(DiscoveryStrategy):
                         type(raw_hints).__name__,
                     )
 
-        cache_key = self._query_cache_key(profile, pool_hints)
+        cache_key = self._query_cache_key(profile, pool_hints, query_count)
         if cache_key is not None:
             cached = self._cached_queries(cache_key)
             if cached is not None:
@@ -625,6 +676,7 @@ class SearchStrategy(DiscoveryStrategy):
             try:
                 prompt_messages = build_search_queries_prompt(
                     profile_summary=self._query_profile_summary(profile),
+                    query_count=query_count,
                     pool_hints=pool_hints,
                 )
             except (TypeError, ValueError) as exc:
@@ -636,6 +688,7 @@ class SearchStrategy(DiscoveryStrategy):
                 )
                 prompt_messages = build_search_queries_prompt(
                     profile_summary=self._query_profile_summary(profile),
+                    query_count=query_count,
                     pool_hints=None,
                 )
             complete_structured = self.llm_service.complete_structured_task
@@ -647,31 +700,34 @@ class SearchStrategy(DiscoveryStrategy):
                 reasoning_effort=None,
                 **without_core_memory_kwargs(complete_structured),
             )
-            queries = self._parse_queries(str(getattr(response, "content", "")))
+            queries = parse_search_queries(
+                str(getattr(response, "content", "")), limit=query_count, profile=profile
+            )
             if queries:
                 if cache_key is not None:
                     self._store_queries(cache_key, queries)
                 return queries
         except Exception:
             logger.exception("Search query generation failed; falling back to local queries.")
-        return self._fallback_queries(profile)
+        return self._fallback_queries(profile)[:query_count]
 
     def _query_cache_key(
         self,
         profile: SoulProfile,
         pool_hints: dict[str, object] | None,
+        query_count: int,
     ) -> str | None:
         try:
             hints_blob = json.dumps(
-                pool_hints or {},
+                search_pool_prompt_hints(pool_hints),
                 ensure_ascii=False,
                 sort_keys=True,
                 separators=(",", ":"),
             )
-        except TypeError:
+        except (TypeError, ValueError):
             return None
         hints_digest = hashlib.sha256(hints_blob.encode("utf-8")).hexdigest()[:12]
-        return f"{profile_kw_digest(profile)}:{hints_digest}"
+        return f"{profile_kw_digest(profile)}:{query_count}:{hints_digest}"
 
     def _cached_queries(self, cache_key: str) -> list[str] | None:
         cached = self._query_cache.get(cache_key)
@@ -702,51 +758,15 @@ class SearchStrategy(DiscoveryStrategy):
             deduped.append(query)
         return deduped
 
-    def _parse_queries(self, content: str) -> list[str]:
-        text = content.strip()
-        if not text:
-            return []
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            return []
-        raw_queries = parsed.get("queries", [])
-        if not isinstance(raw_queries, list):
-            return []
-        queries: list[str] = []
-        seen: set[str] = set()
-        for item in raw_queries:
-            query = str(item).strip()
-            if not query or query in seen:
-                continue
-            seen.add(query)
-            queries.append(query)
-            if len(queries) >= min(self.queries_per_run, 10):
-                break
-        return queries
-
     def _fallback_queries(self, profile: SoulProfile) -> list[str]:
-        queries: list[str] = []
-        seen: set[str] = set()
-
-        for interest_item in profile.preferences.interests:
-            query = str(interest_item.name).strip()
-            if not query or query in seen:
-                continue
-            seen.add(query)
-            queries.append(query)
-            if len(queries) >= min(self.queries_per_run, 5):
-                return queries
-
-        for trait in profile.core_traits:
-            query = str(trait).strip()
-            if not query or query in seen:
-                continue
-            seen.add(query)
-            queries.append(query)
-            if len(queries) >= min(self.queries_per_run, 5):
-                break
-
-        return queries
+        limit = min(self.queries_per_run, 5)
+        queries = query_interest_names(profile, limit)
+        if len(queries) >= limit:
+            return queries
+        # Traits fill spare slots only. Keep specific interests ahead of
+        # general traits even if every remaining interest was deferred.
+        traits = [q for q in self._dedupe_queries(profile.core_traits) if q not in queries]
+        return queries + prioritize_automatic_search_terms(profile, traits)[: limit - len(queries)]
 
     # ------------------------------------------------------------------
     # Delegating static helpers — keep backwards-compatible class API
@@ -871,7 +891,7 @@ class SearchStrategy(DiscoveryStrategy):
 
     @staticmethod
     def _topic_key_from_query(query: str) -> str:
-        return re.sub(r"\s+", "", query).strip().lower()
+        return normalize_match_text(query)
 
     @staticmethod
     def _topic_group_from_query(query: str) -> str:

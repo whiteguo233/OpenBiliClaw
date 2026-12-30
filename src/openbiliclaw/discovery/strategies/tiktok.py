@@ -37,7 +37,6 @@ normalizes both.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
@@ -50,8 +49,18 @@ from openbiliclaw.discovery.engine import (
     discovery_raw_candidate_mode_enabled,
     trim_candidates_for_llm,
 )
-from openbiliclaw.discovery.strategies._utils import build_query_generation_profile_summary
+from openbiliclaw.llm.prompts import (
+    parse_platform_search_terms,
+    render_platform_query_json,
+    resolve_search_categories,
+)
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.soul.profile_views import (
+    build_query_generation_profile_summary,
+    eligible_content_interests,
+    has_query_generation_context,
+    prioritize_automatic_search_terms,
+)
 from openbiliclaw.sources.tiktok import (
     normalize_tiktok_handle,
     normalize_tiktok_tag,
@@ -85,42 +94,15 @@ class SupportsTiktokDiscovery(Protocol):
 
 
 _TAGS_SYSTEM_PROMPT = """\
-你要为 TikTok 内容发现生成一组适合 TikTok 话题标签（hashtag）的词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. tag 是不带 # 的话题标签词，优先英文单词或短组合（不带空格），
-   例如 "satisfying"、"booktok"、"historyfacts"；中文话题可用中文标签词。
-3. 数量 4 到 8 个，覆盖用户画像中不同兴趣领域。
-4. 避免与已有很多内容的领域过度集中。
-
-输出格式：
-{"tags": ["booktok", "historyfacts", ...]}
-"""
+根据 user 消息里 profile.interests 各项的 name 生成 TikTok 话题标签。\
+每个标签取一个不同的具体兴趣，避开 disliked_topics，不采用 category。最多 max_tags 个，英文优先，\
+中文话题可用中文。不要 # 和空格。
+只返回 JSON 格式 {"tags":["..."]}。数组中按需填写不同的标签。"""
 
 _SEARCH_SYSTEM_PROMPT = """\
-你要为 TikTok 内容发现生成一组搜索关键词。
-
-规则：
-1. 输出必须是严格 JSON，不要附带解释。
-2. keyword 是直接用于 TikTok 搜索框的词或短语，可以带空格，
-   例如 "machine learning"、"cooking tips"；中文关键词可用中文。
-3. 数量 4 到 8 个，覆盖用户画像中不同兴趣领域。
-4. 避免与已有很多内容的领域过度集中。
-
-输出格式：
-{"keywords": ["machine learning", "cooking tips", ...]}
-"""
-
-
-def _extract_llm_json_payload(raw: object) -> object:
-    """Return a JSON-like payload from either raw provider JSON or LLMResponse."""
-    content = getattr(raw, "content", None)
-    if isinstance(content, str):
-        raw = content
-    if isinstance(raw, str):
-        return json.loads(raw)
-    return raw
+从 user 消息的 profile.interests 里挑出不同的 name，各写成可在 TikTok 搜索的具体短语，\
+优先选不同兴趣。保留 name 中的具体对象，避开 disliked_topics。用英文或中文，可带空格。
+只返回 JSON 格式 {"keywords":["..."]}。数组中最多填写 max_keywords 个搜索词。"""
 
 
 def _record_batch_failures(
@@ -182,11 +164,10 @@ class TiktokTagStrategy(DiscoveryStrategy):
         queries: list[str] | None = None,
         keyword_ids: dict[str, int] | None = None,
     ) -> list[DiscoveredContent]:
-        baseline = [tag for tag in (normalize_tiktok_tag(t) for t in self.tags) if tag]
+        baseline = self._dedupe_tags([normalize_tiktok_tag(tag) for tag in self.tags])
         if queries is None:
-            resolved_tags = await self._generate_tags(profile)
             # Configured baseline tags are sticky and lead the LLM path.
-            tags = self._dedupe_tags([*baseline, *resolved_tags])[: max(1, self.tags_per_run)]
+            tags = await self._automatic_tags(profile, baseline)
         else:
             # Unified keyword planner injection: the planner emits search
             # phrases, which TikTok can only consume as hashtags. Claimed words
@@ -262,14 +243,15 @@ class TiktokTagStrategy(DiscoveryStrategy):
             deduped.append(tag)
         return deduped
 
-    async def _generate_tags(self, profile: SoulProfile) -> list[str]:
+    async def _automatic_tags(self, profile: SoulProfile, baseline: list[str]) -> list[str]:
+        remaining = self.tags_per_run - len(baseline)
+        if remaining <= 0:
+            return baseline[: max(1, self.tags_per_run)]
         profile_summary = build_query_generation_profile_summary(profile)
-        user_input = json.dumps(
-            {"profile": profile_summary, "max_tags": self.tags_per_run},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
+        if not has_query_generation_context(profile_summary):
+            return baseline
+        user_input = render_platform_query_json({"profile": profile_summary, "max_tags": remaining})
+        tags = baseline
         try:
             complete_structured = self.llm_service.complete_structured_task
             raw = await complete_structured(
@@ -280,21 +262,29 @@ class TiktokTagStrategy(DiscoveryStrategy):
                 caller="tiktok_tag.generate_tags",
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = _extract_llm_json_payload(raw)
-            if isinstance(parsed, dict):
-                tags = parsed.get("tags") or []
-                return [normalized for item in tags if (normalized := normalize_tiktok_tag(item))][
-                    : self.tags_per_run
-                ]
+            terms = parse_platform_search_terms(raw, key="tags")
+            if terms is not None:
+                generated = self._dedupe_tags([normalize_tiktok_tag(tag) for tag in terms])
+                generated = resolve_search_categories(
+                    generated, profile_summary, normalize_tag=normalize_tiktok_tag, exclude=baseline
+                )
+                generated = prioritize_automatic_search_terms(profile, generated)
+                tags = self._dedupe_tags([*baseline, *generated])
+                # Respect a deliberately short answer. If a complete answer
+                # overlapped local settings, recover only those lost slots.
+                if len(generated) < remaining or len(tags) >= self.tags_per_run:
+                    return tags[: self.tags_per_run]
         except Exception as exc:
             logger.warning("tiktok_tag: tag generation failed, falling back to interests: %s", exc)
 
         # Fallback: compact interest names into hashtag candidates.
-        return [
+        fallback = [
             tag
-            for interest in profile.preferences.interests
+            for interest in eligible_content_interests(profile)
             if (tag := tag_from_query(interest.name))
-        ][: self.tags_per_run]
+        ]
+        fallback = prioritize_automatic_search_terms(profile, fallback)
+        return self._dedupe_tags([*tags, *fallback])[: self.tags_per_run]
 
 
 # ---------------------------------------------------------------------------
@@ -584,12 +574,13 @@ class TiktokSearchStrategy(DiscoveryStrategy):
         return deduped
 
     async def _generate_keywords(self, profile: SoulProfile) -> list[str]:
+        if self.keywords_per_run <= 0:
+            return []
         profile_summary = build_query_generation_profile_summary(profile)
-        user_input = json.dumps(
-            {"profile": profile_summary, "max_keywords": self.keywords_per_run},
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
+        if not has_query_generation_context(profile_summary):
+            return []
+        user_input = render_platform_query_json(
+            {"profile": profile_summary, "max_keywords": self.keywords_per_run}
         )
         try:
             complete_structured = self.llm_service.complete_structured_task
@@ -601,17 +592,15 @@ class TiktokSearchStrategy(DiscoveryStrategy):
                 caller="tiktok_search.generate_keywords",
                 **without_core_memory_kwargs(complete_structured),
             )
-            parsed = _extract_llm_json_payload(raw)
-            if isinstance(parsed, dict):
-                keywords = parsed.get("keywords") or []
-                return self._dedupe_keywords([str(item) for item in keywords])[
-                    : self.keywords_per_run
-                ]
+            terms = parse_platform_search_terms(raw, key="keywords", summary=profile_summary)
+            if terms is not None:
+                return prioritize_automatic_search_terms(profile, terms)[: self.keywords_per_run]
         except Exception as exc:
             logger.warning(
                 "tiktok_search: keyword generation failed, falling back to interests: %s", exc
             )
 
-        return [interest.name for interest in profile.preferences.interests][
+        fallback = [interest.name for interest in eligible_content_interests(profile)]
+        return prioritize_automatic_search_terms(profile, self._dedupe_keywords(fallback))[
             : self.keywords_per_run
         ]

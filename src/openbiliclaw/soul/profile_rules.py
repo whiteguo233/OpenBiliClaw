@@ -10,8 +10,10 @@ if TYPE_CHECKING:
 
 # Bump only when an analysis rule materially changes profile semantics, not
 # for storage/schema changes, routine prompt wording edits or new connectors.
-CURRENT_ANALYSIS_RULES_VERSION = 1
-ANALYSIS_RULES_REASON = "历史收藏按动作时间和近期证据隔离；纯旧证据新增兴趣只进归档。"
+CURRENT_ANALYSIS_RULES_VERSION = 2
+ANALYSIS_RULES_REASON = (
+    "分析会区分点踩、撤销和正向互动，过滤无内容的界面操作。仅有旧记录支持的新增兴趣仍进归档。"
+)
 RULES_FILENAME = "profile_analysis_rules.json"
 
 

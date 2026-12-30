@@ -24,13 +24,14 @@ from openbiliclaw.discovery.candidate_pool import (
     discovered_content_to_candidate_write,
     discovery_candidate_pending_cap,
     row_to_discovered_content,
+    seen_keys_for_candidates,
 )
 from openbiliclaw.discovery.temporal import evaluate_temporal_eligibility
 from openbiliclaw.llm.base import classify_llm_unavailability
 from openbiliclaw.sources.platforms import source_family as _source_family
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
 
@@ -77,6 +78,16 @@ class CandidateEvalOutcome:
     claim: CandidateEvalClaim
     scores: tuple[float, ...]
     elapsed_seconds: float
+
+
+@dataclass(frozen=True)
+class _EvaluationWrites:
+    """Disjoint rows affected while the caller still owned its claim."""
+
+    updated_ids: set[int]
+    deferred: int = 0
+    blocked: int = 0
+    unanswered: int = 0
 
 
 class PostAdmissionCopyState(StrEnum):
@@ -218,12 +229,13 @@ class DiscoveryCandidatePipeline:
         if diagnostics["input"] != diagnostics["kept"]:
             logger.info(
                 "candidate enqueue prefilter: input=%s kept=%s duplicate_in_batch=%s "
-                "known_candidate=%s known_cache=%s",
+                "known_candidate=%s known_cache=%s already_seen=%s",
                 diagnostics["input"],
                 diagnostics["kept"],
                 diagnostics["duplicate_in_batch"],
                 diagnostics["known_candidate"],
                 diagnostics["known_cache"],
+                diagnostics["already_seen"],
             )
         if duplicate_only_keyword_ids:
             retire = getattr(self.database, "retire_duplicate_only_keywords", None)
@@ -563,10 +575,30 @@ class DiscoveryCandidatePipeline:
             return max_wait
         return max(0.0, max_wait - max(0.0, float(self.time_fn()) - first_seen))
 
+    def _date_excluded_ids(self, rows: Sequence[dict[str, Any]]) -> set[int]:
+        check = getattr(self.database, "get_date_excluded_discovery_ids", None)
+        return set(check(rows)) if callable(check) else set()
+
     async def evaluate_claim(self, claim: CandidateEvalClaim, profile: Any) -> CandidateEvalOutcome:
         """Run evaluator I/O and optional evidence audits, but never admit content."""
 
         started = self.time_fn()
+        # A profile lookup can span a policy change or a local date boundary.
+        excluded = self._date_excluded_ids(claim.rows)
+        if excluded:
+            self.database.cancel_discovery_evaluation_claim(
+                sorted(excluded), claim_token=claim.token
+            )
+            keep = [i for i, row in enumerate(claim.rows) if int(row["id"]) not in excluded]
+            claim = CandidateEvalClaim(
+                token=claim.token,
+                rows=tuple(claim.rows[i] for i in keep),
+                items=tuple(claim.items[i] for i in keep),
+            )
+            if not keep:
+                return CandidateEvalOutcome(
+                    claim=claim, scores=(), elapsed_seconds=max(0.0, self.time_fn() - started)
+                )
         scores = await self.discovery_engine.evaluate_content_batch(
             list(claim.items),
             profile,
@@ -592,28 +624,34 @@ class DiscoveryCandidatePipeline:
         """Persist and admit one completed claim while honoring token ownership."""
 
         claim = outcome.claim
+        if not claim.rows:
+            self.last_admitted_items = []
+            return {"evaluated": 0, "cached": 0, "rejected": 0, "stale": 0}
         rows = list(claim.rows)
         items = list(claim.items)
         scores = list(outcome.scores)
         await self._normalize_evaluated_items(
             [item for item in items if item.evaluation_failure is None]
         )
-        recently_viewed = self._recent_viewed_content_keys()
-        updated_ids, deferred_count, blocked_count = self._persist_evaluations(
+        recently_viewed = seen_keys_for_candidates(self.database, items, self._candidate_view_keys)
+        writes = self._persist_evaluations(
             rows,
             items,
             scores,
             recently_viewed=recently_viewed,
             claim_token=claim.token,
         )
-        durable_rows = self._durable_candidate_rows(updated_ids)
+        durable_rows = self._durable_candidate_rows(writes.updated_ids)
         durable_by_id = {int(row["id"]): row for row in durable_rows}
+        # Scoring may have crossed a settings change. Preserve the completed
+        # score in the waiting queue until that source's window allows it.
+        excluded = self._date_excluded_ids(durable_rows)
 
         accepted: list[tuple[dict[str, Any], DiscoveredContent]] = []
         rejected = 0
         for row, _item, _score in zip(rows, items, scores, strict=True):
             candidate_id = int(row["id"])
-            if candidate_id not in updated_ids:
+            if candidate_id not in writes.updated_ids:
                 continue
             durable_row = durable_by_id.get(candidate_id)
             if durable_row is None:
@@ -672,7 +710,8 @@ class DiscoveryCandidatePipeline:
                 )
                 rejected += 1
                 continue
-            accepted.append((durable_row, item))
+            if candidate_id not in excluded:
+                accepted.append((durable_row, item))
 
         admitted_items: list[DiscoveredContent] = []
         cached, admission_rejected = self._admit_until_full(
@@ -687,13 +726,27 @@ class DiscoveryCandidatePipeline:
             "evaluated": len(confirmed_ids),
             "cached": cached,
             "rejected": rejected + admission_rejected,
-            "stale": len(rows) - len(confirmed_ids) - deferred_count - blocked_count,
+            "stale": len(rows)
+            - len(confirmed_ids)
+            - writes.deferred
+            - writes.blocked
+            - writes.unanswered,
         }
-        if deferred_count:
-            result["deferred"] = deferred_count
-        if blocked_count:
-            result["blocked"] = blocked_count
+        if writes.deferred:
+            result["deferred"] = writes.deferred
+        if writes.blocked:
+            result["blocked"] = writes.blocked
+        if writes.unanswered:
+            result["unanswered"] = writes.unanswered
         return result
+
+    def cancel_claim(self, claim: CandidateEvalClaim) -> int:
+        """Return an interrupted claim without consuming its failure budget."""
+        cancel = getattr(self.database, "cancel_discovery_evaluation_claim", None)
+        if not callable(cancel):
+            return self.release_claim(claim, reason="evaluation cancelled")
+        ids = [int(row["id"]) for row in claim.rows]
+        return int(cancel(ids, claim_token=claim.token))
 
     def release_claim(
         self,
@@ -806,11 +859,9 @@ class DiscoveryCandidatePipeline:
         if self._pool_full():
             return {"evaluated": 0, "cached": 0, "rejected": 0}
 
-        recently_viewed = self._recent_viewed_content_keys()
         admitted_items: list[DiscoveredContent] = []
         retry_cached, retry_rejected = self._admit_evaluated_candidates(
             limit=claim_limit,
-            recently_viewed=recently_viewed,
             admitted_items=admitted_items,
         )
         if self._pool_full():
@@ -838,7 +889,7 @@ class DiscoveryCandidatePipeline:
             result = await self.complete_claim(outcome)
         except asyncio.CancelledError:
             logger.info("discovery candidate batch evaluation cancelled; releasing claims")
-            self.release_claim(claim, reason="evaluation cancelled", increment_attempts=False)
+            self.cancel_claim(claim)
             self.last_admitted_items = list(admitted_items)
             raise
         except Exception as exc:
@@ -936,7 +987,6 @@ class DiscoveryCandidatePipeline:
         admitted_items: list[DiscoveredContent] = []
         cached, rejected = self._admit_evaluated_candidates(
             limit=max(0, int(limit)),
-            recently_viewed=self._recent_viewed_content_keys(),
             admitted_items=admitted_items,
         )
         self.last_admitted_items = admitted_items
@@ -946,7 +996,6 @@ class DiscoveryCandidatePipeline:
         self,
         *,
         limit: int,
-        recently_viewed: set[str],
         admitted_items: list[DiscoveredContent],
     ) -> tuple[int, int]:
         get_rows = getattr(self.database, "get_evaluated_discovery_candidates_for_admission", None)
@@ -966,7 +1015,9 @@ class DiscoveryCandidatePipeline:
         accepted = [(dict(row), row_to_discovered_content(dict(row))) for row in rows]
         return self._admit_until_full(
             accepted,
-            recently_viewed=recently_viewed,
+            recently_viewed=seen_keys_for_candidates(
+                self.database, [item for _, item in accepted], self._candidate_view_keys
+            ),
             admitted_items=admitted_items,
             limit=limit,
         )
@@ -1023,7 +1074,7 @@ class DiscoveryCandidatePipeline:
         *,
         recently_viewed: set[str],
         claim_token: str | None = None,
-    ) -> tuple[set[int], int, int]:
+    ) -> _EvaluationWrites:
         evaluations: list[dict[str, Any]] = []
         unresolved_ids: list[int] = []
         deferred_ids: list[int] = []
@@ -1037,15 +1088,16 @@ class DiscoveryCandidatePipeline:
                     int(row["id"])
                 )
                 continue
-            if item.relevance_reason == "evaluation_response_missing":
-                unresolved_ids.append(int(row["id"]))
-                continue
             final_score = float(item.relevance_score or score or 0.0)
             status = "evaluated"
             eval_error = ""
             if self._is_recently_viewed(item, recently_viewed):
                 status = REJECTED_RECENTLY_VIEWED
                 eval_error = "recently viewed"
+            elif item.relevance_reason == "evaluation_response_missing":
+                # Only an unseen omission needs a slot in the next claim.
+                unresolved_ids.append(int(row["id"]))
+                continue
             else:
                 temporal = evaluate_temporal_eligibility(
                     temporal_class=item.temporal_class,
@@ -1131,16 +1183,24 @@ class DiscoveryCandidatePipeline:
             reset_claimed = getattr(
                 self.database, "reset_claimed_discovery_candidates_to_pending", None
             )
+            unanswered = 0
             if unresolved_ids and callable(reset_claimed):
-                reset_claimed(
-                    unresolved_ids,
-                    claim_token=claim_token,
-                    reason="evaluation_response_missing",
-                    max_attempts=self.max_eval_attempts,
-                    max_batch_attempts=self.max_batch_eval_attempts,
-                    increment_attempts=False,
+                # A concurrent cancellation or replacement can win after scoring.
+                # Count only the omissions this claim actually released.
+                unanswered = int(
+                    reset_claimed(
+                        unresolved_ids,
+                        claim_token=claim_token,
+                        reason="evaluation_response_missing",
+                        max_attempts=self.max_eval_attempts,
+                        max_batch_attempts=self.max_batch_eval_attempts,
+                        increment_attempts=False,
+                    )
+                    or 0
                 )
-            return updated_ids, deferred_count, blocked_count
+            return _EvaluationWrites(
+                updated_ids, deferred=deferred_count, blocked=blocked_count, unanswered=unanswered
+            )
         if deferred_ids:
             # Legacy adapters cannot prove ownership for a temporary refusal.
             # Do not turn it into a permanent low-score result.
@@ -1151,8 +1211,11 @@ class DiscoveryCandidatePipeline:
             )
         updated = int(self.database.update_discovery_candidate_evaluations(evaluations) or 0)
         if updated == len(evaluations):
-            return {int(evaluation["candidate_id"]) for evaluation in evaluations}, 0, blocked_count
-        return set(), 0, blocked_count
+            return _EvaluationWrites(
+                {int(evaluation["candidate_id"]) for evaluation in evaluations},
+                blocked=blocked_count,
+            )
+        return _EvaluationWrites(set(), blocked=blocked_count)
 
     def _durable_candidate_rows(self, candidate_ids: set[int]) -> list[dict[str, Any]]:
         """Reload persisted rows before admission, failing closed if unavailable."""
@@ -1507,6 +1570,7 @@ class DiscoveryCandidatePipeline:
             "duplicate_in_batch": 0,
             "known_candidate": 0,
             "known_cache": 0,
+            "already_seen": 0,
         }
         if not writes:
             return [], diagnostics, set()
@@ -1525,6 +1589,19 @@ class DiscoveryCandidatePipeline:
             getattr(self.database, "get_existing_content_cache_item_keys", None)
         )
         known_cache_keys = self._existing_content_cache_item_keys(candidate_keys)
+        remaining_keys = [
+            key
+            for key in candidate_keys
+            if key not in known_candidate_keys and key not in known_cache_keys
+        ]
+        viewed_keys: set[str] = set()
+        find_seen = getattr(self.database, "find_seen_item_keys", None)
+        if remaining_keys and callable(find_seen):
+            try:
+                viewed_keys = set(find_seen(remaining_keys))
+            except Exception:
+                # Evaluation and admission independently recheck the ledger.
+                logger.debug("candidate seen-key lookup failed", exc_info=True)
         known_cache_ids: set[str] = set()
         if not canonical_cache_lookup:
             content_ids = [
@@ -1565,6 +1642,9 @@ class DiscoveryCandidatePipeline:
                 not canonical_cache_lookup and identifiers & known_cache_ids
             ):
                 diagnostics["known_cache"] += 1
+                continue
+            if key in viewed_keys:
+                diagnostics["already_seen"] += 1
                 continue
             kept.append(write)
             if keyword_id > 0:
@@ -1753,22 +1833,6 @@ class DiscoveryCandidatePipeline:
                 logger.debug("xhs_self_nickname_provider failed", exc_info=True)
         return str(self.xhs_self_nickname or "").strip()
 
-    def _recent_viewed_content_keys(self) -> set[str]:
-        get_recent = getattr(self.database, "get_seen_content_keys", None)
-        if not callable(get_recent):
-            get_recent = getattr(self.database, "get_recent_viewed_content_keys", None)
-        if not callable(get_recent):
-            get_recent = getattr(self.database, "get_seen_bvids", None)
-        if not callable(get_recent):
-            get_recent = getattr(self.database, "get_recent_viewed_bvids", None)
-        if not callable(get_recent):
-            return set()
-        try:
-            return {str(item).strip() for item in get_recent() if str(item).strip()}
-        except Exception:
-            logger.debug("recent viewed content keys unavailable", exc_info=True)
-            return set()
-
     def _candidate_view_keys(self, item: DiscoveredContent) -> set[str]:
         view_key_fn = getattr(self.discovery_engine, "_candidate_view_keys", None)
         if callable(view_key_fn):
@@ -1776,16 +1840,11 @@ class DiscoveryCandidatePipeline:
                 return {str(value).strip() for value in view_key_fn(item) if str(value).strip()}
             except Exception:
                 logger.debug("discovery candidate view-key conversion failed", exc_info=True)
-        keys: set[str] = set()
-        platform = str(item.source_platform or ("bilibili" if item.bvid else "")).strip().lower()
-        for value in {item.bvid, item.content_id}:
-            content_id = str(value or "").strip()
-            if not content_id:
-                continue
-            keys.add(content_id)
-            if platform:
-                keys.add(f"{platform}:{content_id}")
-        return keys
+        # Adapters may only implement scoring and writes. Keep admission on
+        # the same canonical seen identities as the built-in evaluator.
+        from openbiliclaw.discovery.engine import ContentDiscoveryEngine
+
+        return ContentDiscoveryEngine._candidate_view_keys(item)
 
     def _is_recently_viewed(self, item: DiscoveredContent, recently_viewed: set[str]) -> bool:
         return bool(recently_viewed) and not self._candidate_view_keys(item).isdisjoint(

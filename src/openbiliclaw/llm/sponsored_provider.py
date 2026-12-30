@@ -968,8 +968,11 @@ class SponsoredProvider:
             except (SponsoredUnavailableError, SponsoredContractMismatchError):
                 await self._stop_process()
                 raise
-            except SponsoredError as exc:
-                await self._stop_process()
+            except (SponsoredError, BrokenPipeError, ConnectionResetError) as exc:
+                # A child that exits before hello can close stdin while we
+                # drain the first frame. Preserve the same typed diagnostic
+                # as when EOF arrives on stdout first.
+                await self._stop_process(drain_diagnostic=True)
                 if b"another runtime owns this installation ledger" in self._stderr_tail:
                     raise SponsoredStartupBusyError("sponsored ledger startup is busy") from exc
                 # errSecInteractionNotAllowed (-25308) is distinct from an
@@ -1042,7 +1045,7 @@ class SponsoredProvider:
         except (TypeError, ValueError):
             self._policy_version = 0
 
-    async def _stop_process(self) -> None:
+    async def _stop_process(self, *, drain_diagnostic: bool = False) -> None:
         process, self._process = self._process, None
         stderr_task, self._stderr_task = self._stderr_task, None
         if process is not None:
@@ -1060,9 +1063,15 @@ class SponsoredProvider:
                     with suppress(Exception):
                         await process.wait()
         if stderr_task is not None:
-            stderr_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await stderr_task
+            try:
+                if drain_diagnostic and not stderr_task.done():
+                    # A descendant may hold stderr open after the runtime
+                    # has exited. Only wait briefly on this failure path.
+                    await asyncio.wait({stderr_task}, timeout=0.2)
+            finally:
+                stderr_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stderr_task
 
     async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
         try:

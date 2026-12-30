@@ -30,9 +30,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from openbiliclaw.llm.base import LLMBudgetExhaustedError
+from openbiliclaw.llm.base import LLMBudgetExhaustedError, blocks_structured_repair
+from openbiliclaw.llm.sponsored_errors import SponsoredRequestTooLargeError, find_sponsored_error
 from openbiliclaw.soul.awareness_analyzer import AwarenessGenerationError, AwarenessGroundingError
 from openbiliclaw.soul.confusion import ConfusionManager
+from openbiliclaw.soul.event_filters import eligible_for_profile_history
+from openbiliclaw.soul.event_provenance import event_metadata, event_type_of
 from openbiliclaw.soul.ledger import ProfileLedger
 
 if TYPE_CHECKING:
@@ -68,12 +71,9 @@ CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 # watermark jumps to the newest event and older unprocessed events beyond this
 # window are skipped (logged, not silent) to keep "recent awareness" recent.
 _AWARENESS_BACKLOG_CAP = 900
-# Per-LLM-call batch size. Sized for modern long-context models (256k+): an
-# event is ~100 tokens, so 300 events ≈ 30-45k input tokens — a typical 12h
-# window (even heavy usage) fits in a SINGLE call, no needless splitting.
-# Batching only kicks in for pathological backlogs (> 300 new events in one
-# window), as a safety net so worst-case is a few modest calls rather than one
-# 90k-token call that smaller-context providers might choke on.
+# Event ceiling for long-context models (256k+). A mixed-source replay
+# (2026-12-28, recommendation-quality §95) exceeded 100k input tokens in
+# some windows. Recheck this ceiling when changing models or event views.
 _AWARENESS_EVENT_BATCH_SIZE = 300
 # Recent already-processed events (id <= watermark) included read-only in the
 # first batch so observations stay trend-aware even when few events are new.
@@ -180,7 +180,7 @@ _EARLY_TRIGGER_EVENT_COUNT = 30
 
 # Event types whose presence is a "strong signal" worth an early awareness
 # pass even below the count threshold (explicit user intent / authored text).
-_STRONG_EVENT_TYPES = frozenset({"comment", "danmaku", "reply", "feedback"})
+_STRONG_EVENT_TYPES = frozenset({"reply", "feedback", "dislike"})
 
 # Early-trigger debounce (issue #344). A backlog or one strong-signal event can
 # pull awareness ahead of the 12h throttle; without a floor, a streaming
@@ -358,7 +358,7 @@ class CognitionCycle:
                 # ``except Exception`` branch which silently advanced the
                 # schedule and blanked the awareness window for half a day.
                 logger.warning(
-                    "Awareness analyzer failed twice; will retry next tick: %s",
+                    "Awareness analyzer failed; will retry next tick: %s",
                     exc,
                 )
                 result.errors.append(f"awareness: {exc}")
@@ -459,9 +459,9 @@ class CognitionCycle:
     def _should_early_trigger(self, state: dict[str, Any]) -> bool:
         """True when unrefined events warrant an awareness pass before 12h.
 
-        Reads the newest events past the awareness watermark once (bounded by
-        the count threshold) and fires when either there are enough of them or
-        any is a strong signal. Best-effort — a query failure never triggers.
+        Start with the count threshold. Only when controls crowd that window
+        can we need the rest of the bounded backlog to find a strong signal
+        or enough eligible events. A query failure never triggers.
 
         Debounced (issue #344): at most one early pass per
         ``_EARLY_TRIGGER_MIN_INTERVAL_SECONDS`` and
@@ -472,21 +472,23 @@ class CognitionCycle:
         if self._early_trigger_debounced(state):
             return False
         watermark = _coerce_int(state.get("last_awareness_event_id", 0))
-        try:
-            rows = self._memory.query_events(
-                after_event_id=watermark,
-                limit=_EARLY_TRIGGER_EVENT_COUNT,
-            )
-        except Exception:
-            logger.debug("early-trigger event probe failed", exc_info=True)
-            return False
-        should_trigger = len(rows) >= _EARLY_TRIGGER_EVENT_COUNT or any(
-            _is_strong_signal_event(row) for row in rows
-        )
-        if not should_trigger:
-            return False
-        self._record_early_trigger(state)
-        return True
+        for limit in (_EARLY_TRIGGER_EVENT_COUNT, _AWARENESS_BACKLOG_CAP):
+            try:
+                rows = self._memory.query_events(after_event_id=watermark, limit=limit)
+            except Exception:
+                logger.debug("early-trigger event probe failed", exc_info=True)
+                return False
+            eligible = 0
+            for row in rows:
+                if not eligible_for_profile_history(row):
+                    continue
+                eligible += 1
+                if eligible >= _EARLY_TRIGGER_EVENT_COUNT or _is_strong_signal_event(row):
+                    self._record_early_trigger(state)
+                    return True
+            if len(rows) < limit:
+                break
+        return False
 
     async def _run_awareness(self, state: dict[str, Any]) -> int:
         """Fold events newer than the watermark into awareness notes.
@@ -498,8 +500,9 @@ class CognitionCycle:
         later-chunk failure. A small lookback of already-processed events rides
         in the first chunk so observations stay trend-aware when little is new.
 
-        Each chunk's analyze call retries once on ``AwarenessGenerationError``
-        (mirrors the legacy single-call behavior). A persistent failure bubbles
+        Split oversized input in order. Each chunk retries a recoverable
+        ``AwarenessGenerationError`` once.
+        Rejected requests skip this immediate retry. A persistent failure bubbles
         up to ``run_if_due`` — the watermark stays at the last good chunk, so
         the next tick resumes from there instead of waiting the full throttle.
 
@@ -518,15 +521,33 @@ class CognitionCycle:
                 "skipped (watermark jumps to newest of this window).",
                 _AWARENESS_BACKLOG_CAP,
             )
-        rows.reverse()  # query returns newest-first; process chronologically
+        # The cursor tracks ledger IDs. Sort by this key even if an import
+        # carries a different creation time, so a failed batch is resumable.
+        raw_count = len(rows)
+        latest_id = max(_coerce_int(row.get("id", 0)) for row in rows)
+        rows = sorted(
+            (row for row in rows if eligible_for_profile_history(row)),
+            key=lambda row: _coerce_int(row.get("id", 0)),
+        )
+        if not rows:
+            state["last_awareness_event_id"] = max(watermark, latest_id)
+            self._save_state(state)
+            return 0
 
         lookback = self._awareness_lookback(watermark)
         preference = self._memory.get_layer("preference").data
         soul_profile_data = self._memory.get_layer("soul").data
 
         total_added = 0
-        batches = list(_chunk(rows, self._awareness_event_batch_size))
-        for batch_index, batch in enumerate(batches):
+        # Removing small UI rows can pack the first request with much
+        # larger content events. Balance the new batches without changing
+        # the resume boundaries of unfiltered windows.
+        batches = list(
+            _chunk(rows, self._awareness_event_batch_size, balance=len(rows) < raw_count)
+        )
+        batch_index = 0
+        while batch_index < len(batches):
+            batch = batches[batch_index]
             events_for_call = (lookback + batch) if batch_index == 0 else batch
             # Evidence chain: attribute produced notes to THIS round's consumed
             # events (the batch), not the read-only lookback context.
@@ -544,6 +565,21 @@ class CognitionCycle:
                     f"awareness stopped before batch {batch_index + 1}/{len(batches)}: {exc}"
                 )
                 break
+            except (AwarenessGenerationError, SponsoredRequestTooLargeError) as exc:
+                if not self._can_shorten_awareness(exc):
+                    raise
+                if batch_index == 0 and lookback:
+                    # Keep the current evidence together when omitting only
+                    # previously processed history makes the request fit.
+                    lookback = []
+                    continue
+                # Only the rejected batch changes. Its children keep the
+                # normal per-success cursor and never share citation IDs.
+                if len(batch) < 2:
+                    raise
+                middle = (len(batch) + 1) // 2
+                batches[batch_index : batch_index + 1] = [batch[:middle], batch[middle:]]
+                continue
             if new_notes:
                 existing = self._load_awareness_notes()
                 merged = self._awareness_analyzer.merge_notes(existing, new_notes)
@@ -559,11 +595,33 @@ class CognitionCycle:
                     logger.debug("Failed to persist confusion candidates", exc_info=True)
             # Advance the watermark past this chunk and persist immediately so a
             # failure in a later chunk doesn't reprocess this one next tick.
-            batch_max_id = max(_coerce_int(item.get("id", 0)) for item in batch)
+            # Trailing controls carry no evidence. Retire them only once
+            # every pending evidence row in this window has succeeded.
+            batch_max_id = (
+                latest_id
+                if batch_index == len(batches) - 1
+                else _coerce_int(batch[-1].get("id", 0))
+            )
             watermark = max(watermark, batch_max_id)
             state["last_awareness_event_id"] = watermark
             self._save_state(state)
+            batch_index += 1
         return total_added
+
+    def _can_shorten_awareness(self, exc: BaseException) -> bool:
+        """Only shrink a typed input rejection, never an output or fallback refusal."""
+        if not isinstance(find_sponsored_error(exc), SponsoredRequestTooLargeError):
+            return False
+        # The SDK uses the same error code for an excessive output allowance.
+        # The fallback provider may also have stopped on its own rate limit.
+        from openbiliclaw.llm.sponsored_tasks import DEFAULT_SPONSORED_REGISTRY
+
+        contract = DEFAULT_SPONSORED_REGISTRY.get("llm.structured")
+        return (
+            contract is not None
+            and self._cognition_max_tokens <= contract.max_output_tokens
+            and not blocks_structured_repair(exc)
+        )
 
     async def _awareness_with_retry(
         self,
@@ -589,6 +647,10 @@ class CognitionCycle:
                 source_event_ids=source_event_ids,
             )
         except AwarenessGenerationError as exc:
+            if isinstance(find_sponsored_error(exc), SponsoredRequestTooLargeError):
+                raise
+            if exc.__cause__ is not None and blocks_structured_repair(exc.__cause__):
+                raise
             await asyncio.sleep(_AWARENESS_RETRY_BACKOFF_SECONDS)
             correction = (
                 {"validation_feedback": exc.code}
@@ -614,7 +676,11 @@ class CognitionCycle:
         if watermark <= 0:
             return []
         recent = self._memory.query_events(limit=_AWARENESS_CONTEXT_LOOKBACK)
-        prior = [item for item in recent if _coerce_int(item.get("id", 0)) <= watermark]
+        prior = [
+            item
+            for item in recent
+            if _coerce_int(item.get("id", 0)) <= watermark and eligible_for_profile_history(item)
+        ]
         prior.reverse()
         return prior
 
@@ -1226,14 +1292,19 @@ def _is_strong_signal_event(event: dict[str, Any]) -> bool:
     feedback event, or any event the satisfaction classifier marked
     positive/negative (an explicit like/dislike-shaped signal).
     """
-    etype = str(event.get("event_type", "")).strip().lower()
+    etype = event_type_of(event)
     if etype in _STRONG_EVENT_TYPES:
-        if etype in {"feedback", "reply"}:
-            return True
-        # comment / danmaku only count when they carry text (not an empty ping).
-        text = str(event.get("title", "") or event.get("comment_text", "") or "").strip()
-        if text:
-            return True
+        return True
+    # Legacy comments can carry text in the title or only in JSON metadata.
+    if etype in {"comment", "danmaku"} and any(
+        isinstance(text, str) and text.strip()
+        for text in (
+            event.get("title"),
+            event.get("comment_text"),
+            event_metadata(event).get("comment_text"),
+        )
+    ):
+        return True
     sat = str(event.get("inferred_satisfaction", "")).strip().lower()
     return sat in {"positive", "negative"}
 
@@ -1254,8 +1325,17 @@ def _coerce_int(value: Any) -> int:
     return 0
 
 
-def _chunk(items: list[Any], size: int) -> Iterator[list[Any]]:
-    """Yield successive ``size``-length slices of ``items`` (last may be shorter)."""
+def _chunk(items: list[Any], size: int, *, balance: bool = False) -> Iterator[list[Any]]:
+    """Yield ordered slices of at most ``size`` using the minimum number of batches."""
     step = max(1, int(size))
-    for start in range(0, len(items), step):
-        yield items[start : start + step]
+    if not balance or len(items) <= step:
+        for start in range(0, len(items), step):
+            yield items[start : start + step]
+        return
+    count = math.ceil(len(items) / step)
+    width, extra = divmod(len(items), count)
+    start = 0
+    for index in range(count):
+        end = start + width + int(index < extra)
+        yield items[start:end]
+        start = end

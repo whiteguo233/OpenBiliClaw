@@ -41,6 +41,222 @@ def test_feedback_retry_after_new_action_preserves_latest_choice(
         db.close()
 
 
+@pytest.mark.parametrize(
+    ("first_channel", "latest_channel"),
+    [("delight", "delight"), ("delight", "card"), ("card", "delight")],
+)
+@pytest.mark.parametrize("first_kind", ["like", "dislike"])
+def test_delayed_response_across_surprises_and_regular_cards(
+    tmp_path: Path, first_channel: str, latest_channel: str, first_kind: str
+) -> None:
+    db = Database(tmp_path / "surprises.db")
+    memory = MemoryManager(tmp_path / "data", database=db)
+    memory.initialize()
+    db.cache_content("BV1RETRY", title="SQLite")
+    card = db.insert_recommendation("BV1RETRY", confidence=0.9)
+    client = TestClient(create_app(memory_manager=memory, database=db, soul_engine=object()))
+
+    def post(channel: str, kind: str) -> dict[str, object]:
+        if channel == "card":
+            path = "/api/feedback"
+            body = {"recommendation_id": card, "feedback_type": kind}
+        else:
+            path = "/api/delight/respond"
+            body = {"bvid": "BV1RETRY", "response": kind}
+        response = client.post(path, json={**body, "request_id": f"action-{kind}"})
+        assert response.status_code == 200
+        return dict(response.json())
+
+    try:
+        first = post(first_channel, first_kind)
+        latest = "dislike" if first_kind == "like" else "like"
+        post(latest_channel, latest)
+        sql = "SELECT feedback_type, feedback_at, pool_status, relevance_score FROM content_cache"
+        expected = tuple(db.conn.execute(sql).fetchone())
+        assert expected[0] == latest
+        retried = post(first_channel, first_kind)
+        assert retried["duplicate"] is True and retried["event_id"] == first["event_id"]
+        assert tuple(db.conn.execute(sql).fetchone()) == expected
+        assert len(memory.query_events(event_types=["feedback"], limit=10)) == 2
+    finally:
+        client.close()
+        db.close()
+
+
+def test_repeated_surprise_views_and_dismissals_only_wake_for_pending_work(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    database = Database(tmp_path / "seen.db")
+    memory = MemoryManager(tmp_path / "data", database=database)
+    memory.initialize()
+    database.cache_content("BVread", title="日落")
+    wakeups: list[str] = []
+    consumed: list[str] = []
+
+    def dismiss(key: str) -> None:
+        consumed.append(key)
+        database.mark_delight_seen(key)
+
+    controller = SimpleNamespace(
+        candidate_eval_coordinator=SimpleNamespace(notify=wakeups.append),
+        mark_delight_seen=dismiss,
+    )
+    app = create_app(
+        memory_manager=memory,
+        database=database,
+        soul_engine=object(),
+        runtime_controller=controller,
+    )
+    publish = AsyncMock()
+    app.state.runtime_context.event_hub = SimpleNamespace(publish=publish)
+    client = TestClient(app)
+    try:
+        for action in ("view", "dismiss"):
+            data = {"bvid": "BVread", "response": action, "request_id": f"first-{action}"}
+            for index in range(3):
+                response = client.post("/api/delight/respond", json=data)
+                assert response.status_code == 200
+                assert response.json()["action"] == f"{action}ed"
+                if action == "dismiss":
+                    assert response.json()["duplicate"] is (index > 0)
+                else:
+                    assert database.get_seen_content_keys() == set()
+        assert database.get_seen_content_keys() == {"BVread", "bilibili:BVread"}
+        assert len(memory.query_events(event_types=["feedback"], limit=10)) == 1
+        assert consumed == ["BVread"]
+        assert wakeups.count("delight_consumed") == 2
+        assert (
+            sum(call.args[0]["type"] == "delight.refreshed" for call in publish.call_args_list) == 2
+        )
+    finally:
+        client.close()
+        database.close()
+
+
+def test_surprise_dismiss_retry_finishes_a_partially_recorded_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    database = Database(tmp_path / "interrupted.db")
+    memory = MemoryManager(tmp_path / "data", database=database)
+    memory.initialize()
+    database.cache_content("BVrepair", title="晚霞")
+    wakeups: list[str] = []
+    controller = SimpleNamespace(candidate_eval_coordinator=SimpleNamespace(notify=wakeups.append))
+    client = TestClient(
+        create_app(
+            memory_manager=memory,
+            database=database,
+            soul_engine=object(),
+            runtime_controller=controller,
+        )
+    )
+    payload = {"bvid": "BVrepair", "response": "dismiss", "request_id": "dismiss-repair"}
+
+    def interrupted(_key: str) -> None:
+        raise RuntimeError("interrupted after recording seen item")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(database, "mark_delight_viewed", interrupted)
+            assert client.post("/api/delight/respond", json=payload).status_code == 500
+        assert database.find_seen_item_keys(["bilibili:BVrepair"]) == {"bilibili:BVrepair"}
+        assert "delight_consumed" not in wakeups
+        for _ in range(2):
+            result = client.post("/api/delight/respond", json=payload)
+            assert result.status_code == 200 and result.json()["duplicate"]
+        assert database.conn.execute("SELECT delight_seen FROM content_cache").fetchone()[0]
+        assert wakeups.count("delight_consumed") == 1
+    finally:
+        client.close()
+        database.close()
+
+
+def test_completed_dislike_retry_does_not_restart_delight_cooldown_or_refill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "delight.db")
+    memory = MemoryManager(tmp_path / "data", database=db)
+    memory.initialize()
+    db.cache_content("BV1IDLE", title="晚霞")
+    from types import SimpleNamespace
+
+    wakeups: list[str] = []
+    controller = SimpleNamespace(candidate_eval_coordinator=SimpleNamespace(notify=wakeups.append))
+    app = create_app(
+        memory_manager=memory, database=db, soul_engine=object(), runtime_controller=controller
+    )
+    client = TestClient(app)
+    notifications: list[str] = []
+    mark = db.mark_delight_notified
+
+    def count(bvid: str) -> None:
+        notifications.append(bvid)
+        mark(bvid)
+
+    monkeypatch.setattr(db, "mark_delight_notified", count)
+    vote = {"bvid": "BV1IDLE", "response": "dislike", "request_id": "one-vote"}
+    try:
+        first = client.post("/api/delight/respond", json=vote)
+        retry = client.post("/api/delight/respond", json=vote)
+        assert first.status_code == retry.status_code == 200
+        assert retry.json()["event_id"] == first.json()["event_id"]
+        assert retry.json()["duplicate"] and notifications == ["BV1IDLE"]
+        assert wakeups.count("delight_consumed") == 1
+    finally:
+        client.close()
+        db.close()
+
+
+def test_surprise_retry_after_failed_cache_write_repairs_with_original_time(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "recovery.db"
+    db = Database(path)
+    memory = MemoryManager(tmp_path / "data", database=db)
+    memory.initialize()
+    db.cache_content("BV1FIX", title="摄影")
+    payload = {"bvid": "BV1FIX", "response": "dislike", "request_id": "lost-response"}
+    client = TestClient(
+        create_app(memory_manager=memory, database=db, soul_engine=object()),
+        raise_server_exceptions=False,
+    )
+    try:
+        db.conn.execute(
+            """CREATE TRIGGER abort_cache BEFORE UPDATE OF feedback_type ON content_cache
+            BEGIN SELECT RAISE(ABORT, 'interrupted cache write'); END"""
+        )
+        assert client.post("/api/delight/respond", json=payload).status_code == 500
+        assert db.conn.execute("SELECT feedback_type FROM content_cache").fetchone()[0] is None
+        db.conn.execute("DROP TRIGGER abort_cache")
+        db.conn.execute("UPDATE events SET created_at = '2026-01-10 12:00:00'")
+        db.conn.commit()
+    finally:
+        client.close()
+        db.close()
+
+    db = Database(path)
+    memory = MemoryManager(tmp_path / "data", database=db)
+    memory.initialize()
+    client = TestClient(create_app(memory_manager=memory, database=db, soul_engine=object()))
+    try:
+        response = client.post("/api/delight/respond", json=payload)
+        assert response.status_code == 200 and response.json()["duplicate"]
+        count = db.conn.execute("SELECT count(*) FROM events WHERE event_type='feedback'")
+        assert count.fetchone()[0] == 1
+        current = db.conn.execute(
+            "SELECT feedback_type, feedback_at, pool_status, delight_notified FROM content_cache"
+        ).fetchone()
+        assert tuple(current) == ("dislike", "2026-01-10 12:00:00", "purged_by_dislike", 1)
+    finally:
+        client.close()
+        db.close()
+
+
 def test_committed_feedback_repair_uses_original_time_and_skips_unrelated_events(
     tmp_path: Path,
 ) -> None:

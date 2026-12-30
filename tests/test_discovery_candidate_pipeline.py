@@ -17,6 +17,7 @@ from openbiliclaw.discovery.candidate_pool import (
     row_to_discovered_content,
 )
 from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
+from openbiliclaw.recommendation.publication_preference import PublicationDatePreference
 from openbiliclaw.storage.database import Database
 
 from .test_search_strategy import _build_profile
@@ -312,6 +313,149 @@ def _seed_visible_pool_row(db: Database, bvid: str) -> None:
         style_key="deep_dive",
         topic_group="技术",
     )
+
+
+@pytest.mark.asyncio
+async def test_source_topics_stay_distinct_through_evaluation_without_extra_embedding(
+    tmp_path: Path,
+) -> None:
+    class AmbiguousEmbeddings:
+        similarity_threshold = 0.82
+
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def embed(self, text: str) -> list[float]:
+            self.sent.append(text)
+            return [1.0, 0.0]
+
+        def lookup_cached(self, text: str) -> list[float]:
+            return [1.0, 0.0]
+
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    try:
+        embeddings = AmbiguousEmbeddings()
+        keys = ["暗房配方", "长焦追拍"]
+        llm = _ScoringLLM([{"score": 0.89, "reason": "fit", "topic_group": "摄影"} for _ in keys])
+        pipeline = DiscoveryCandidatePipeline(
+            database=db,
+            discovery_engine=ContentDiscoveryEngine(
+                llm_service=llm,
+                database=db,
+                embedding_service=embeddings,  # type: ignore[arg-type]
+                eval_prefilter_mode="off",
+            ),
+            pool_target_count=30,
+        )
+        items = [
+            DiscoveredContent(
+                title=f"摄影课 {index}",
+                bvid=f"BVphoto{index}",
+                source_strategy="search",
+                topic_key=key,
+            )
+            for index, key in enumerate(keys)
+        ]
+        assert pipeline.enqueue_candidates(items) == 2
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=30)
+        assert result["cached"] == 2
+        assert len(llm.calls) == 1
+        assert all(k not in str(llm.calls[0]["user_input"]) for k in keys)
+        rows = db.conn.execute(
+            """SELECT d.topic_key, c.topic_key, c.topic_group
+               FROM discovery_candidates d JOIN content_cache c USING(bvid) ORDER BY d.id"""
+        )
+        assert [tuple(row) for row in rows] == [(key, key, "摄影") for key in keys]
+        assert not set(keys).intersection(embeddings.sent)
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_one", [True, False])
+async def test_date_change_after_claim_avoids_sending_ineligible_rows(
+    tmp_path: Path, keep_one: bool
+) -> None:
+    db = Database(tmp_path / "before-dispatch.db")
+    db.initialize()
+    try:
+        writes = [
+            DiscoveryCandidateWrite(
+                candidate_key=f"bilibili:BV{i}",
+                source_platform="bilibili",
+                source_strategy="search",
+                content_id=f"BV{i}",
+                title=f"作品{i}",
+                published_at="2026-07-01T00:00:00Z" if keep_one and i == 1 else "",
+            )
+            for i in range(3)
+        ]
+        assert db.enqueue_discovery_candidates(writes) == 3
+        engine = _BatchRecordingEvalEngine()
+        pipeline = DiscoveryCandidatePipeline(database=db, discovery_engine=engine)
+        claim = pipeline.claim_batch(limit=3)
+        assert claim is not None
+        db.set_source_publication_date_preferences(
+            {"bilibili": PublicationDatePreference("custom", start_date="2026-01-01", weight=1)}
+        )
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        assert engine.batch_lengths == ([1] if keep_one else [])
+        assert [r["content_id"] for r in outcome.claim.rows] == (["BV1"] if keep_one else [])
+        result = await pipeline.complete_claim(outcome)
+        n = int(keep_one)
+        assert result == {"evaluated": n, "cached": n, "rejected": 0, "stale": 0}
+        counts = db.count_discovery_candidates_by_status()
+        assert counts["pending_eval"] == 3 - n
+        assert counts["pending_eval_ready"] == 0
+        db.set_source_publication_date_preferences(None)
+        next_claim = pipeline.claim_batch(limit=3)
+        assert next_claim is not None and len(next_claim.rows) == 3 - n
+        assert all(row["eval_attempts"] == 0 for row in next_claim.rows)
+        assert pipeline.cancel_claim(claim) == 0
+        assert db.count_discovery_candidates_by_status()["evaluating"] == 3 - n
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_date_change_during_scoring_saves_the_score_until_it_can_be_used(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "during-evaluation.db")
+    db.initialize()
+    try:
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"youtube:clip{i}",
+                    source_platform="youtube",
+                    source_strategy="search",
+                    content_id=f"clip{i}",
+                    title=f"候选{i}",
+                    published_at=published,
+                )
+                for i, published in enumerate(["", "2026-07-01T00:00:00Z"])
+            ]
+        )
+        engine = _BatchRecordingEvalEngine()
+        pipeline = DiscoveryCandidatePipeline(database=db, discovery_engine=engine)
+        claim = pipeline.claim_batch(limit=2)
+        assert claim is not None
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        db.set_source_publication_date_preferences(
+            {"youtube": PublicationDatePreference("custom", start_date="2026-01-01", weight=1)}
+        )
+        result = await pipeline.complete_claim(outcome, admission_limit=1)
+        assert result == {"evaluated": 2, "cached": 1, "rejected": 0, "stale": 0}
+        assert [item.content_id for item in pipeline.last_admitted_items] == ["clip1"]
+        assert pipeline.admit_evaluated(limit=1) == {"cached": 0, "rejected": 0}
+        db.set_source_publication_date_preferences(None)
+        assert pipeline.admit_evaluated(limit=1) == {"cached": 1, "rejected": 0}
+        assert [item.content_id for item in pipeline.last_admitted_items] == ["clip0"]
+        assert engine.batch_lengths == [2]
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio
@@ -1156,6 +1300,130 @@ async def test_pipeline_stops_admission_when_pool_reaches_target(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_admission_adapter_preserves_unseen_foreign_bv_ids(tmp_path: Path) -> None:
+    db = Database(tmp_path / "adapter-seen.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bili", ["BVshared"])
+        db.mark_items_seen("yt", ["BVwatched"])
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"youtube:{native}",
+                    source_platform="youtube",
+                    source_strategy="youtube_search",
+                    content_id=native,
+                    content_url=f"https://example.org/{native}",
+                    title=native,
+                )
+                for native in ("BVshared", "BVwatched")
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db,
+            discovery_engine=_BatchRecordingEvalEngine(),
+            pool_target_count=30,
+        )
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=30)
+        assert result == {"evaluated": 2, "cached": 1, "rejected": 1}
+        assert [item.item_key for item in pipeline.last_admitted_items] == ["youtube:BVshared"]
+        assert db.count_discovery_candidates_by_status()["rejected_recently_viewed"] == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_unanswered_only_counts_omissions_still_owned_by_the_claim(tmp_path: Path) -> None:
+    class EmptyResponse:
+        async def complete_structured_task(self, **kwargs: Any) -> _Response:
+            return _Response('{"results":[]}')
+
+    db = Database(tmp_path / "omitted.db")
+    db.initialize()
+    try:
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"bilibili:{key}",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    content_id=key,
+                    title=key,
+                )
+                for key in ("BVmissing", "BVlost", "BVviewed")
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db,
+            discovery_engine=ContentDiscoveryEngine(llm_service=EmptyResponse(), database=db),
+            pool_target_count=20,
+        )
+        claim = pipeline.claim_batch(limit=3)
+        assert claim is not None
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        ids = {row["content_id"]: int(row["id"]) for row in claim.rows}
+        assert db.cancel_discovery_evaluation_claim([ids["BVlost"]], claim_token=claim.token) == 1
+        db.mark_items_seen("bilibili", ["BVviewed"])
+        assert await pipeline.complete_claim(outcome) == {
+            "evaluated": 1,
+            "cached": 0,
+            "rejected": 1,
+            "stale": 1,
+            "unanswered": 1,
+        }
+        retried = db.claim_discovery_candidates_for_eval(limit=3)
+        assert {row["content_id"]: row["batch_eval_attempts"] for row in retried} == {
+            "BVmissing": 1,
+            "BVlost": 0,
+        }
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_late_view_after_a_missing_answer_frees_a_retry_slot(tmp_path: Path) -> None:
+    db = Database(tmp_path / "missing-view.db")
+    db.initialize()
+
+    class NoAnswer:
+        async def evaluate_content_batch(
+            self, items: list[DiscoveredContent], profile: object, **kwargs: object
+        ) -> list[float]:
+            db.mark_items_seen("bilibili", ["BVwatched"])
+            for item in items:
+                item.relevance_reason = "evaluation_response_missing"
+            return [0.0] * len(items)
+
+    try:
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"bilibili:{key}",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    content_id=key,
+                    title=key,
+                )
+                for key in ("BVwatched", "BVunanswered")
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=NoAnswer(), pool_target_count=20
+        )
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=2, flush=True)
+        assert result["cached"] == 0
+        counts = db.count_discovery_candidates_by_status()
+        assert counts.get("pending_eval") == 1
+        assert counts.get("rejected_recently_viewed") == 1
+        assert not counts.get("rejected_low_score")
+        assert not pipeline.last_admitted_items
+        retry = db.claim_discovery_candidates_for_eval(limit=2)
+        assert [row["candidate_key"] for row in retry] == ["bilibili:BVunanswered"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
 async def test_pipeline_marks_recently_viewed_candidates_without_caching(
     tmp_path: Path,
 ) -> None:
@@ -1236,6 +1504,97 @@ async def test_pipeline_target_zero_keeps_admission_unbounded(tmp_path: Path) ->
 
     assert result == {"evaluated": 1, "cached": 1, "rejected": 0}
     assert db.count_discovery_candidates_by_status()["cached"] == 1
+
+
+@pytest.mark.asyncio
+async def test_admission_preserves_raw_seen_keys_from_legacy_adapters(tmp_path: Path) -> None:
+    class LegacyEngine(_BatchRecordingEvalEngine):
+        @staticmethod
+        def _candidate_view_keys(item: DiscoveredContent) -> set[str]:
+            return {item.bvid}
+
+    db = Database(tmp_path / "legacy-ledger.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bilibili", ["BVlegacy"])
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key="bilibili:BVlegacy",
+                    source_platform="bilibili",
+                    source_strategy="search",
+                    content_id="BVlegacy",
+                    title="旧记录",
+                )
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=LegacyEngine(), pool_target_count=0
+        )
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=1, flush=True)
+        assert result == {"evaluated": 1, "cached": 0, "rejected": 1}
+        assert db.count_discovery_candidates_by_status()["rejected_recently_viewed"] == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_queue_scoped_history_only_for_active_admission_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "admission-ledger.db")
+    db.initialize()
+    try:
+        engine = _BatchRecordingEvalEngine()
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=engine, pool_target_count=0
+        )
+        lookups: list[set[str]] = []
+        full_reads: list[bool] = []
+        find = db.find_seen_item_keys
+        read_all = db.get_seen_content_keys
+
+        def scope(keys: list[str]) -> set[str]:
+            lookups.append(set(keys))
+            return find(keys)
+
+        def full() -> set[str]:
+            full_reads.append(True)
+            return read_all()
+
+        monkeypatch.setattr(db, "find_seen_item_keys", scope)
+        monkeypatch.setattr(db, "get_seen_content_keys", full)
+        assert pipeline.admit_evaluated(limit=3) == {"cached": 0, "rejected": 0}
+        await pipeline.drain_pending(profile=_build_profile(), batch_size=3, flush=True)
+        assert lookups == [] and full_reads == []
+
+        db.enqueue_discovery_candidates(
+            [
+                DiscoveryCandidateWrite(
+                    candidate_key=f"youtube:{n}",
+                    source_platform="youtube",
+                    source_strategy="search",
+                    content_id=str(n),
+                    title=f"镜头 {n}",
+                )
+                for n in range(3)
+            ]
+        )
+        claim = pipeline.claim_batch(limit=3)
+        assert claim is not None
+        outcome = await pipeline.evaluate_claim(claim, _build_profile())
+        db.mark_items_seen("yt", ["0"])
+        result = await pipeline.complete_claim(outcome, admission_limit=1)
+        assert result["cached"] == result["rejected"] == 1
+        assert lookups == [{"youtube:0", "youtube:1", "youtube:2"}]
+        remaining = {"1", "2"} - {pipeline.last_admitted_items[0].content_id}
+        db.mark_items_seen("youtube", remaining)
+        assert pipeline.admit_evaluated(limit=3) == {"cached": 0, "rejected": 1}
+        assert lookups[-1] == {f"youtube:{n}" for n in remaining}
+        assert not full_reads
+        assert engine.batch_lengths == [3]
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio
@@ -1559,10 +1918,67 @@ async def test_pipeline_skips_concurrent_drain_calls(
     assert db.count_discovery_candidates_by_status()["cached"] == 1
 
 
+def test_cancelled_review_keeps_retry_state_and_queue_order(tmp_path: Path) -> None:
+    db = Database(tmp_path / "test.db")
+    db.initialize()
+    db.enqueue_discovery_candidates(
+        [
+            DiscoveryCandidateWrite(
+                candidate_key=f"bilibili:{key}",
+                source_platform="bilibili",
+                source_strategy="search",
+                content_id=key,
+                title="Review",
+            )
+            for key in ("BVLATER", "BVEARLY", "BVTIME")
+        ]
+    )
+    db.conn.execute(
+        """UPDATE discovery_candidates SET eval_attempts = 2, batch_eval_attempts = 3,
+           last_seen_at = '2026-01-01 00:00:00', eval_error = CASE
+               WHEN content_id = 'BVTIME' THEN 'temporal_review_due:test'
+               ELSE 'semantic_filter_deferred' END
+           WHERE content_id != 'BVLATER'"""
+    )
+    db.conn.commit()
+    pipeline = DiscoveryCandidatePipeline(
+        database=db,
+        discovery_engine=_BlockingEvalEngine(),  # type: ignore[arg-type]
+        pool_target_count=30,
+        max_batch_eval_attempts=4,
+    )
+    claim = pipeline.claim_batch(limit=2)
+    assert claim is not None
+    assert [item.content_id for item in claim.items] == ["BVEARLY", "BVTIME"]
+    assert claim.items[0].semantic_filter_review
+    retry_at = claim.rows[1]["temporal_review_retry_at"]
+    assert retry_at
+    assert pipeline.cancel_claim(claim) == 2
+    temporal = db.conn.execute(
+        """SELECT eval_error, temporal_review_attempts, temporal_review_retry_at
+           FROM discovery_candidates WHERE content_id = 'BVTIME'"""
+    ).fetchone()
+    assert tuple(temporal) == ("temporal_review_due:test", 1, retry_at)
+    retry = pipeline.claim_batch(limit=2)
+    assert retry is not None
+    assert [item.content_id for item in retry.items] == ["BVEARLY", "BVLATER"]
+    assert retry.items[0].semantic_filter_review
+    assert retry.rows[0]["eval_attempts"] == 2
+    assert retry.rows[0]["batch_eval_attempts"] == 3
+    # A provider exception can use the same words as shutdown. It still counts.
+    assert pipeline.release_claim(retry, reason="evaluation cancelled") == 2
+    assert db.count_discovery_candidates_by_status()["failed_eval"] == 1
+    db.close()
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("coordinated", [False, True])
 async def test_pipeline_releases_eval_claims_when_cancelled(
     tmp_path: Path,
+    coordinated: bool,
 ) -> None:
+    from openbiliclaw.runtime.candidate_eval import CandidateEvalCoordinator, CandidateEvalSnapshot
+
     db = Database(tmp_path / "test.db")
     db.initialize()
     db.enqueue_discovery_candidates(
@@ -1581,19 +1997,56 @@ async def test_pipeline_releases_eval_claims_when_cancelled(
         database=db,
         discovery_engine=engine,  # type: ignore[arg-type]
         pool_target_count=30,
+        max_batch_eval_attempts=1,
     )
 
-    task = asyncio.create_task(pipeline.drain_pending(profile=_build_profile()))
-    await engine.started.wait()
-    assert db.count_discovery_candidates_by_status()["evaluating"] == 1
-
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    if coordinated:
+        coordinator = CandidateEvalCoordinator(
+            pipeline=pipeline,
+            snapshot_provider=lambda: CandidateEvalSnapshot(
+                available=0,
+                target=1,
+                pending_eval=1,
+                evaluating=0,
+                evaluated_pending_admission=0,
+                admitted_pending_copy=0,
+            ),
+            profile_provider=_build_profile,
+            batch_size=1,
+            worker_count=1,
+        )
+        task = asyncio.create_task(coordinator.run_forever())
+        try:
+            await asyncio.wait_for(engine.started.wait(), timeout=5.0)
+            assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+        finally:
+            await coordinator.stop()
         await task
+    else:
+        drain = asyncio.create_task(pipeline.drain_pending(profile=_build_profile()))
+        await engine.started.wait()
+        assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+        drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain
 
     counts = db.count_discovery_candidates_by_status()
-    assert counts["pending_eval"] == 1
+    assert counts.get("pending_eval", 0) == 1
     assert counts.get("evaluating", 0) == 0
+    row = db.conn.execute(
+        "SELECT eval_attempts, batch_eval_attempts, claimed_at, claim_token "
+        "FROM discovery_candidates"
+    ).fetchone()
+    assert tuple(row) == (0, 0, None, None)
+    retry = pipeline.claim_batch(limit=1)
+    assert retry is not None
+    assert pipeline.cancel_claim(retry) == 1
+    replacement = pipeline.claim_batch(limit=1)
+    assert replacement is not None
+    assert pipeline.cancel_claim(retry) == 0
+    assert db.count_discovery_candidates_by_status()["evaluating"] == 1
+    assert pipeline.cancel_claim(replacement) == 1
+    db.close()
 
 
 @pytest.mark.asyncio
@@ -2278,6 +2731,36 @@ def test_pipeline_retires_keyword_when_every_returned_identity_is_known(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_repeated_supply_keeps_the_keyword_while_its_candidate_awaits_scoring(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "multi_fill.db")
+    db.initialize()
+    db.insert_pending_keywords("bilibili", ["街拍"], "digest")
+    [word] = db.claim_keywords("bilibili", 1)
+    keyword_id = int(word["id"])
+    fresh = DiscoveredContent(
+        bvid="BVstreet", title="第一次街拍", source_strategy="search", source_keyword_id=keyword_id
+    )
+    pipeline = DiscoveryCandidatePipeline(
+        database=db,
+        discovery_engine=_SequenceProducingEngine([[fresh], [fresh]]),
+        pool_target_count=30,
+    )
+
+    supply = await pipeline.ensure_pending_supply(
+        profile=_build_profile(), strategies=["search"], limit=2, target_pending=2, max_attempts=2
+    )
+
+    assert supply["inserted"] == 1
+    db.mark_keyword_used(keyword_id)
+    row = db.conn.execute(
+        "SELECT status, yield_count FROM discovery_keywords WHERE id = ?", (keyword_id,)
+    ).fetchone()
+    assert tuple(row) == ("used", 0)
+
+
+@pytest.mark.asyncio
 async def test_pipeline_produce_and_enqueue_short_circuits_when_pool_full(
     tmp_path: Path,
 ) -> None:
@@ -2324,6 +2807,102 @@ async def test_pipeline_oversamples_discovery_to_reduce_duplicate_starvation(
     assert engine.limits == [20]
     assert enqueued == 20
     assert db.count_discovery_candidates_by_status()["pending_eval"] == 20
+
+
+@pytest.mark.asyncio
+async def test_seen_lookup_failure_keeps_candidates_for_evaluation_recheck(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = Database(tmp_path / "lookup-failure.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bili", ["BVwatched"])
+        llm = _ScoringLLM([])
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=ContentDiscoveryEngine(llm_service=llm, database=db)
+        )
+
+        def unavailable(keys: list[str]) -> set[str]:
+            raise OSError("ledger temporarily unavailable")
+
+        monkeypatch.setattr(db, "find_seen_item_keys", unavailable)
+        item = DiscoveredContent(bvid="BVwatched", title="已看", source_strategy="search")
+        assert pipeline.enqueue_candidates([item]) == 1
+        result = await pipeline.drain_pending(profile=_build_profile(), batch_size=30)
+        assert result == {"evaluated": 1, "cached": 0, "rejected": 1}
+        assert not llm.calls
+    finally:
+        db.close()
+
+
+def test_seen_only_keyword_does_not_claim_new_supply(tmp_path: Path) -> None:
+    db = Database(tmp_path / "seen-keyword.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bili", ["BVwatched"])
+        db.insert_pending_keywords("bilibili", ["已看的方向"], "digest")
+        [keyword] = db.claim_keywords("bilibili", 1)
+        pipeline = DiscoveryCandidatePipeline(
+            database=db, discovery_engine=ContentDiscoveryEngine(database=db)
+        )
+        item = DiscoveredContent(
+            bvid="BVwatched",
+            title="已看",
+            source_strategy="search",
+            source_keyword_id=int(keyword["id"]),
+        )
+        assert pipeline.enqueue_candidates([item]) == 0
+        row = db.conn.execute(
+            "SELECT status, used_at FROM discovery_keywords WHERE id=?", (keyword["id"],)
+        ).fetchone()
+        assert row["status"] == "expired"
+        assert row["used_at"]
+    finally:
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_supply_fills_a_seen_slot_before_claiming_the_batch(tmp_path: Path) -> None:
+    db = Database(tmp_path / "seen-supply.db")
+    db.initialize()
+    try:
+        db.mark_items_seen("bili", ["BVshared"])
+        producer = _SequenceProducingEngine(
+            [
+                [
+                    DiscoveredContent(bvid="BVshared", title="已看", source_strategy="search"),
+                    DiscoveredContent(
+                        source_platform="youtube",
+                        content_id="BVshared",
+                        source_strategy="youtube_search",
+                        title="站外未看",
+                    ),
+                ],
+                [DiscoveredContent(bvid="BVnew", title="未看", source_strategy="explore")],
+            ]
+        )
+        pipeline = DiscoveryCandidatePipeline(
+            database=db,
+            discovery_engine=producer,  # type: ignore[arg-type]
+            pool_target_count=30,
+        )
+        result = await pipeline.ensure_pending_supply(
+            profile=_build_profile(),
+            strategies=["search", "explore"],
+            limit=2,
+            target_pending=2,
+            max_attempts=2,
+        )
+        assert result["inserted"] == result["pending_eval"] == 2
+        assert producer.calls == [2, 4]
+        assert {
+            row["candidate_key"] for row in db.claim_discovery_candidates_for_eval(limit=2)
+        } == {
+            "youtube:BVshared",
+            "bilibili:BVnew",
+        }
+    finally:
+        db.close()
 
 
 @pytest.mark.asyncio
