@@ -718,6 +718,8 @@ TLS 初始化只复用默认 certifi CA 的 `SSLContext`：进程内最多 4 项
 
 独立 `image_service` 子进程承载这套抓取/压缩工作。`OPENBILICLAW_IMAGE_SERVICE_PORT`（默认 8421）只是**偏好**而不是硬性要求：机器上另一个本地监听器（另一个实例、PowerShell 控制面等）占住它时，子进程在 `preferred..preferred+15` 内绑定第一个空闲端口，并把实际端口原子写入 `OPENBILICLAW_IMAGE_SERVICE_PORT_FILE`（默认 `<logs>/image-service.port`）。父进程等该文件出现后再设置 `OPENBILICLAW_IMAGE_SERVICE_URL`，因此 `openbiliclaw start` 与冻结桌面入口在非默认端口上仍能反代封面图。整段窗口都被占用时子进程仍然响亮失败（`RuntimeError`），不会静默降级；父进程在超时内读不到端口时打印告警并退回配置端口，而不是假装反代成功。父侧读取与 URL 组装集中在 `image_service_port.py`，两个启动入口共用，`tests/test_image_service_port.py` 的结构守卫防止任一入口再写死 URL。
 
+`tests/test_proc_supervisor.py` 在两种 worker 模式下使用临时项目，模拟图片子进程向父进程指定的文件发布端口 18422，核对 API 代理地址后再验证配置重启和退出。`tests/test_tailnet_cli.py` 另核对启动时等待端口的路径，避免清除本机实例的文件。
+
 ### Boot Autostart API
 
 ```python

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -233,13 +234,14 @@ def test_config_restart_does_not_spawn_while_the_old_owner_cannot_be_stopped() -
 
 
 @pytest.mark.parametrize("worker_mode, child_count", [("1", 4), ("0", 1)])
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_cli_wires_config_restarts_and_stops_every_child(
-    tmp_path,
-    monkeypatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     worker_mode: str,
     child_count: int,
 ) -> None:
-    from openbiliclaw import cli, config, proc
+    from openbiliclaw import cli, config, image_service_port, proc
     from openbiliclaw.api import app as api
     from openbiliclaw.runtime import api_server
 
@@ -259,12 +261,17 @@ def test_cli_wires_config_restarts_and_stops_every_child(
 
     def spawn(name: str, module: str, env: dict[str, str]) -> FakeProcess:
         assert env["OPENBILICLAW_RUNTIME_DATA_DIR"] == str(app.state.active_runtime_data_path)
+        if name == "image-service":
+            port_file = env[image_service_port.IMAGE_SERVICE_PORT_FILE_ENV]
+            assert Path(port_file) == tmp_path / "logs" / image_service_port.PORT_FILE_NAME
+            assert image_service_port.publish_port(18422, path=port_file)
         process = FakeProcess(pid=1000 + len(spawned))
         spawned.append(process)
         return process
 
     def serve(api_app: object, **kwargs: object) -> None:
         assert api_app is app
+        assert os.environ[image_service_port.IMAGE_SERVICE_URL_ENV] == "http://127.0.0.1:18422"
         assert len(spawned) == child_count
         app.state.backend_config_generation += 1
         supervisors[0].check_once()

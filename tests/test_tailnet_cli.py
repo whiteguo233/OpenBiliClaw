@@ -196,7 +196,9 @@ def test_tailnet_status_uses_recent_runtime_port_for_endpoint(
     assert ("MagicDNS 地址", "http://remote-host.ts.net:18420") in captured[0][1]
 
 
+@pytest.mark.usefixtures("isolated_api_runtime")
 def test_run_api_server_stops_tailnet_helper_after_uvicorn_returns(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import uvicorn
@@ -219,11 +221,14 @@ def test_run_api_server_stops_tailnet_helper_after_uvicorn_returns(
     )
     monkeypatch.setattr(api_server, "create_wildcard_listener_sockets", lambda *_args: None)
     monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
     # The real child is spawned below; don't make this unit test wait for it to
     # publish its port (the handoff itself is covered in test_image_service_port).
-    monkeypatch.setattr(
-        "openbiliclaw.image_service_port.await_published_port", lambda *_args, **_kwargs: "8421"
-    )
+    def published_port(path: str) -> str:
+        assert path == str(tmp_path / "logs" / "image-service.port")
+        return "8421"
+
+    monkeypatch.setattr("openbiliclaw.image_service_port.await_published_port", published_port)
 
     cli_module._run_api_server(host="127.0.0.1", port=8420)
 
