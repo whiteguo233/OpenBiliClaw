@@ -119,7 +119,7 @@ if TYPE_CHECKING:
 
     from openbiliclaw.discovery.jev_evaluator import JevContentEvaluator
     from openbiliclaw.llm.embedding import PreparedEmbedding, SupportsEmbeddingService
-    from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.soul.profile import OnionProfile, SoulProfile
     from openbiliclaw.soul.profile_views import ContentInterest
     from openbiliclaw.storage.database import Database
 
@@ -255,7 +255,7 @@ def evaluation_profile_prompt_layers(
     return profile_prompt_layers(profile_summary)
 
 
-def _evaluation_recall_interests(profile: SoulProfile) -> list[ContentInterest]:
+def _evaluation_recall_interests(profile: SoulProfile | OnionProfile) -> list[ContentInterest]:
     """Tail interests only: ranks beyond the compact block's top-48.
 
     Interests inside the compact profile block are already visible to the

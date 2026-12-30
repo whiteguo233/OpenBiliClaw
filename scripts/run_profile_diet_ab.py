@@ -61,11 +61,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import quote
 
 if TYPE_CHECKING:
-    from openbiliclaw.soul.profile import SoulProfile
+    from openbiliclaw.config import Config
+    from openbiliclaw.discovery.engine import ContentDiscoveryEngine, DiscoveredContent
+    from openbiliclaw.llm.embedding import SupportsEmbeddingService
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.soul.profile import OnionProfile, SoulProfile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -82,7 +86,17 @@ _DEFAULT_BATCH_SIZE = 30
 _RELATIVE_ADMISSION_SHRINK_MAX = 0.03
 _JSON_MINIFY_PROMPT_TOKEN_SAVINGS_MIN = 0.10
 _JSON_MINIFY_TOTAL_TOKEN_SAVINGS_MIN = 0.08
-_CANDIDATE_TRANSPORT_EXPERIMENTS: Mapping[str, Mapping[str, object]] = {
+
+
+class _TransportExperiment(TypedDict):
+    arm_a_transport: str
+    arm_b_transport: str
+    prompt_token_savings_min: float
+    total_token_savings_min: float
+    total_savings_strict: bool
+
+
+_CANDIDATE_TRANSPORT_EXPERIMENTS: Mapping[str, _TransportExperiment] = {
     "sparse-json": {
         "arm_a_transport": "production-json",
         "arm_b_transport": "sparse-json",
@@ -275,8 +289,8 @@ class ReplayPair:
 class ReplayProfileSnapshot:
     """Frozen raw/effective profile identities used by every replay arm."""
 
-    raw_profile: object
-    effective_profile: object
+    raw_profile: OnionProfile
+    effective_profile: OnionProfile
     raw_digest: str
     effective_digest: str
     overrides_present: bool
@@ -290,7 +304,7 @@ class ReplayEmbeddingValidationError(RuntimeError):
 class ReplayEmbeddingAudit:
     """Fail-closed wrapper and privacy-safe audit for replay embeddings."""
 
-    def __init__(self, inner: object) -> None:
+    def __init__(self, inner: SupportsEmbeddingService) -> None:
         self._inner = inner
         self.namespace = _embedding_namespace(inner)
         self.calls: list[dict[str, object]] = []
@@ -418,14 +432,14 @@ class ReplayRecallAudit:
         return {
             "production_batch_count": self.production_batch_count,
             "injected_label_count": sum(
-                int(event["injected_label_count"]) for event in self.events
+                _audit_int(event["injected_label_count"]) for event in self.events
             ),
             "candidates_with_injection": sum(
-                int(event["candidates_with_injection"]) for event in self.events
+                _audit_int(event["candidates_with_injection"]) for event in self.events
             ),
-            "candidate_count": sum(int(event["candidate_count"]) for event in self.events),
+            "candidate_count": sum(_audit_int(event["candidate_count"]) for event in self.events),
             "complete_candidate_count": sum(
-                int(event["complete_candidate_count"]) for event in self.events
+                _audit_int(event["complete_candidate_count"]) for event in self.events
             ),
             "events": [dict(event) for event in self.events],
         }
@@ -449,8 +463,8 @@ class ReplayRecallAudit:
                 str(event.get("logical_run") or ""),
             )
             grouped[key] += 1
-            candidate_counts[key] += int(event.get("candidate_count") or 0)
-            if int(event.get("complete_candidate_count") or 0) != int(
+            candidate_counts[key] += _audit_int(event.get("candidate_count") or 0)
+            if _audit_int(event.get("complete_candidate_count") or 0) != _audit_int(
                 event.get("candidate_count") or 0
             ):
                 blocking_reasons.append(f"production recall batch {key!r} was incomplete")
@@ -941,11 +955,25 @@ def _candidate_row_sort_key(row: Mapping[str, Any]) -> tuple[str, int]:
     return timestamp, _to_int(row.get("id"))
 
 
+def _audit_int(value: object) -> int:
+    """Keep invalid replay counters distinct from missing optional metrics."""
+    if not isinstance(value, (int, float, str, bytes, bytearray)):
+        raise TypeError("Expected a numeric replay counter")
+    return int(value)
+
+
+def _audit_reasons(value: object) -> list[str]:
+    """Reject malformed evidence before it can pass as an empty reason list."""
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise TypeError("Expected a sequence of blocking_reasons")
+    return [str(reason) for reason in value]
+
+
 def _to_int(value: object) -> int:
     if isinstance(value, bool):
         return 0
     try:
-        return int(value or 0)
+        return _audit_int(value or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -1016,7 +1044,8 @@ def _fetch_replay_rows(database: Any, *, sample: int, platform: str | None) -> l
 
 
 def _profile_digest_payload(profile: object) -> dict[str, object]:
-    serialized = profile.to_dict() if callable(getattr(profile, "to_dict", None)) else str(profile)
+    to_dict = getattr(profile, "to_dict", None)
+    serialized = to_dict() if callable(to_dict) else str(profile)
     speculations = getattr(profile, "_active_speculations", None)
     speculation_payload = [
         item.to_dict() if callable(getattr(item, "to_dict", None)) else str(item)
@@ -1058,13 +1087,13 @@ def _load_profile_snapshot(data_root: Path) -> ReplayProfileSnapshot:
     )
 
 
-def _load_current_profile(data_root: Path) -> object:
+def _load_current_profile(data_root: Path) -> OnionProfile:
     """Backward-compatible helper returning the effective replay profile."""
 
     return _load_profile_snapshot(data_root).effective_profile
 
 
-def _load_memory_for_llm(data_root: Path) -> object:
+def _load_memory_for_llm(data_root: Path) -> MemoryManager:
     from openbiliclaw.memory.manager import MemoryManager
 
     memory = MemoryManager(data_root)
@@ -1088,7 +1117,7 @@ def _recent_negative_exemplars(database: Any) -> list[dict[str, object]] | None:
 
 
 def _build_llm_service(
-    config: object,
+    config: Config,
     data_root: Path,
     *,
     model_override: ModelOverride | None = None,
@@ -1129,7 +1158,7 @@ def _build_llm_service(
     )
 
 
-def _build_embedding_service(config: object) -> object | None:
+def _build_embedding_service(config: Config) -> SupportsEmbeddingService | None:
     from openbiliclaw.llm.registry import build_embedding_service, build_llm_registry
 
     registry = build_llm_registry(config)
@@ -1146,17 +1175,17 @@ def _configured_embedding_provider(config: object) -> str:
 
 @contextmanager
 def run_scoped_embedding_audit(
-    config: object,
+    config: Config,
     *,
     allow_no_embedding: bool,
 ) -> Iterator[ReplayEmbeddingAudit | None]:
     """Build a replay-only embedding cache that remains alive for the full run."""
 
-    original_data_dir = getattr(config, "data_dir", None)
+    original_data_dir = config.data_dir
     configured_provider = _configured_embedding_provider(config)
     try:
         with TemporaryDirectory(prefix="openbiliclaw-replay-embedding-") as cache_dir:
-            config.data_dir = cache_dir  # type: ignore[attr-defined]
+            config.data_dir = cache_dir
             service = _build_embedding_service(config)
             if service is None:
                 if configured_provider:
@@ -1182,7 +1211,7 @@ def run_scoped_embedding_audit(
                 if callable(close_cache):
                     close_cache()
     finally:
-        config.data_dir = original_data_dir  # type: ignore[attr-defined]
+        config.data_dir = original_data_dir
 
 
 def _evaluation_output_entries(parsed: object) -> list[tuple[str, Mapping[str, object]]]:
@@ -1793,7 +1822,7 @@ def _prompt_transport_metadata(
         "content_batch_json_block_count": names.count("content_batch"),
         "image_input_count": len(image_metadata),
         "image_inputs_digest": _privacy_digest({"image_inputs": image_semantics}),
-        "image_data_url_bytes": sum(int(item["data_url_bytes"]) for item in image_metadata),
+        "image_data_url_bytes": sum(_audit_int(item["data_url_bytes"]) for item in image_metadata),
         "json_blocks": blocks,
     }
     if candidate_transport_audit_enabled:
@@ -2183,7 +2212,41 @@ def _usage_token_value(usage: Mapping[object, object], keys: Sequence[str]) -> i
     return 0
 
 
-def _token_usage_summary(calls: Sequence[Mapping[str, object]]) -> dict[str, object]:
+class _TokenUsage(TypedDict):
+    call_count: int
+    provider_attempt_count: int
+    provider_hidden_retry_count: int
+    successful_call_count: int
+    error_call_count: int
+    usage_missing_call_count: int
+    evaluated_item_count: int
+    evaluated_item_count_basis: str
+    prompt_tokens: int
+    cached_input_tokens: int
+    uncached_input_tokens: int
+    cache_metric_observed_call_count: int
+    cache_hit_ratio: float | None
+    completion_tokens: int
+    total_tokens: int
+    prompt_tokens_per_evaluated_item: float | None
+    cached_input_tokens_per_evaluated_item: float | None
+    uncached_input_tokens_per_evaluated_item: float | None
+    completion_tokens_per_evaluated_item: float | None
+    total_tokens_per_evaluated_item: float | None
+
+
+class _PromptRun(_TokenUsage):
+    successful_usage_missing_call_count: int
+    prompt_chars: int
+    prompt_bytes: int
+    root_call_count: int
+    repair_call_count: int
+    repair_candidate_count: int
+    system_digests: list[str]
+    prompt_semantic_digests: list[str]
+
+
+def _token_usage_summary(calls: Sequence[Mapping[str, object]]) -> _TokenUsage:
     prompt_tokens = 0
     completion_tokens = 0
     total_tokens = 0
@@ -2206,14 +2269,14 @@ def _token_usage_summary(calls: Sequence[Mapping[str, object]]) -> dict[str, obj
         if call.get("cache_metric_supported") is True:
             cache_metric_observed += 1
     evaluated_item_count = sum(
-        int(call.get("request_candidate_count") or 0)
+        _audit_int(call.get("request_candidate_count") or 0)
         for call in calls
         if call.get("status") == "ok" and call.get("request_kind") == "root"
     )
     evaluated_item_count_basis = "root_request_candidates"
     if evaluated_item_count <= 0:
         evaluated_item_count = sum(
-            int(call.get("structured_item_count") or 0)
+            _audit_int(call.get("structured_item_count") or 0)
             for call in calls
             if call.get("status") == "ok"
         )
@@ -2222,10 +2285,10 @@ def _token_usage_summary(calls: Sequence[Mapping[str, object]]) -> dict[str, obj
     return {
         "call_count": len(calls),
         "provider_attempt_count": sum(
-            int(call.get("provider_attempt_count") or 0) for call in calls
+            _audit_int(call.get("provider_attempt_count") or 0) for call in calls
         ),
         "provider_hidden_retry_count": sum(
-            int(call.get("provider_hidden_retry_count") or 0) for call in calls
+            _audit_int(call.get("provider_hidden_retry_count") or 0) for call in calls
         ),
         "successful_call_count": sum(call.get("status") == "ok" for call in calls),
         "error_call_count": sum(call.get("status") != "ok" for call in calls),
@@ -2264,7 +2327,7 @@ def _token_usage_audit(calls: Sequence[Mapping[str, object]]) -> dict[str, objec
     for call in calls:
         key = (
             str(call.get("pair_kind") or ""),
-            int(call.get("repeat") or 0),
+            _audit_int(call.get("repeat") or 0),
             str(call.get("logical_run") or ""),
             str(call.get("arm") or ""),
         )
@@ -2299,13 +2362,13 @@ def _token_usage_audit(calls: Sequence[Mapping[str, object]]) -> dict[str, objec
 def _replay_run_key(call: Mapping[str, object]) -> tuple[str, int, str, str]:
     return (
         str(call.get("pair_kind") or ""),
-        int(call.get("repeat") or 0),
+        _audit_int(call.get("repeat") or 0),
         str(call.get("logical_run") or ""),
         str(call.get("arm") or ""),
     )
 
 
-def _prompt_run_summary(calls: Sequence[Mapping[str, object]]) -> dict[str, object]:
+def _prompt_run_summary(calls: Sequence[Mapping[str, object]]) -> _PromptRun:
     usage = _token_usage_summary(calls)
     successful_usage_missing = sum(
         call.get("status") == "ok" and not isinstance(call.get("usage"), Mapping) for call in calls
@@ -2313,12 +2376,12 @@ def _prompt_run_summary(calls: Sequence[Mapping[str, object]]) -> dict[str, obje
     return {
         **usage,
         "successful_usage_missing_call_count": successful_usage_missing,
-        "prompt_chars": sum(int(call.get("prompt_chars") or 0) for call in calls),
-        "prompt_bytes": sum(int(call.get("prompt_bytes") or 0) for call in calls),
+        "prompt_chars": sum(_audit_int(call.get("prompt_chars") or 0) for call in calls),
+        "prompt_bytes": sum(_audit_int(call.get("prompt_bytes") or 0) for call in calls),
         "root_call_count": sum(call.get("request_kind") == "root" for call in calls),
         "repair_call_count": sum(call.get("request_kind") == "repair" for call in calls),
         "repair_candidate_count": sum(
-            int(call.get("request_candidate_count") or 0)
+            _audit_int(call.get("request_candidate_count") or 0)
             for call in calls
             if call.get("request_kind") == "repair"
         ),
@@ -2334,8 +2397,8 @@ def _profile_layer_cache_summary(
 ) -> dict[str, object]:
     layers: list[dict[str, object]] = []
     for name, raw in sorted((stats or {}).items()):
-        hits = max(0, int(raw.get("hits") or 0))
-        misses = max(0, int(raw.get("misses") or 0))
+        hits = max(0, _audit_int(raw.get("hits") or 0))
+        misses = max(0, _audit_int(raw.get("misses") or 0))
         layers.append(
             {
                 "name": name,
@@ -2346,8 +2409,8 @@ def _profile_layer_cache_summary(
                 "misses": misses,
             }
         )
-    hits = sum(int(layer["hits"]) for layer in layers)
-    misses = sum(int(layer["misses"]) for layer in layers)
+    hits = sum(_audit_int(layer["hits"]) for layer in layers)
+    misses = sum(_audit_int(layer["misses"]) for layer in layers)
     return {
         "layers": layers,
         "layer_count": len(layers),
@@ -2398,12 +2461,12 @@ def _member_repair_audit(
 
     def repair_values(key: tuple[str, int, str, str]) -> tuple[int, int]:
         summary = _prompt_run_summary(grouped.get(key, ()))
-        if int(summary["root_call_count"]) <= 0:
+        if summary["root_call_count"] <= 0:
             blocking_reasons.append(
                 f"{experiment_label} repair audit found no root calls for "
                 f"{key[0]} #{key[1]} {key[2]}"
             )
-        return int(summary["repair_call_count"]), int(summary["repair_candidate_count"])
+        return summary["repair_call_count"], summary["repair_candidate_count"]
 
     control_call_deltas: list[float] = []
     control_candidate_deltas: list[float] = []
@@ -2475,7 +2538,7 @@ def validate_json_minify_transport(
         grouped.setdefault(_replay_run_key(call), []).append(call)
     blocking_reasons: list[str] = []
     repair_audit = _json_minify_repair_audit(grouped, repeats=repeats)
-    blocking_reasons.extend(str(reason) for reason in repair_audit["blocking_reasons"])
+    blocking_reasons.extend(_audit_reasons(repair_audit["blocking_reasons"]))
 
     system_digests = {str(call.get("system_digest") or "") for call in calls}
     if len(system_digests) != 1 or "" in system_digests:
@@ -2516,9 +2579,9 @@ def validate_json_minify_transport(
                 blocking_reasons.append("json-minify B call did not use the instance compact flag")
             if call.get("all_target_json_compact") is not True:
                 blocking_reasons.append("json-minify B call contains non-compact target JSON")
-            if int(call.get("profile_json_block_count") or 0) <= 0:
+            if _audit_int(call.get("profile_json_block_count") or 0) <= 0:
                 blocking_reasons.append("json-minify B call has no profile JSON block")
-            if int(call.get("content_batch_json_block_count") or 0) != 1:
+            if _audit_int(call.get("content_batch_json_block_count") or 0) != 1:
                 blocking_reasons.append(
                     "json-minify B call has an invalid content-batch block count"
                 )
@@ -2582,10 +2645,10 @@ def validate_json_minify_transport(
                     raw_changed_only and bool(left_raw) and left_raw.isdisjoint(right_raw)
                 )
                 compact_smaller = compact_smaller and (
-                    max(int(call.get("prompt_chars") or 0) for call in right_matches)
-                    < min(int(call.get("prompt_chars") or 0) for call in left_matches)
-                    and max(int(call.get("prompt_bytes") or 0) for call in right_matches)
-                    < min(int(call.get("prompt_bytes") or 0) for call in left_matches)
+                    max(_audit_int(call.get("prompt_chars") or 0) for call in right_matches)
+                    < min(_audit_int(call.get("prompt_chars") or 0) for call in left_matches)
+                    and max(_audit_int(call.get("prompt_bytes") or 0) for call in right_matches)
+                    < min(_audit_int(call.get("prompt_bytes") or 0) for call in left_matches)
                 )
             else:
                 raw_changed_only = raw_changed_only and left_raw == right_raw
@@ -2668,20 +2731,20 @@ def validate_json_minify_transport(
         arm_a = _token_usage_summary(grouped.get(("treatment", repeat, "A", "A"), ()))
         arm_b = _token_usage_summary(grouped.get(("treatment", repeat, "B", "B"), ()))
         for arm, summary in (("A", arm_a), ("B", arm_b)):
-            successful = int(summary["successful_call_count"])
+            successful = summary["successful_call_count"]
             if (
                 successful <= 0
-                or int(summary["error_call_count"]) > 0
-                or int(summary["usage_missing_call_count"]) > 0
-                or int(summary["prompt_tokens"]) <= 0
+                or summary["error_call_count"] > 0
+                or summary["usage_missing_call_count"] > 0
+                or summary["prompt_tokens"] <= 0
             ):
                 blocking_reasons.append(
                     f"json-minify treatment #{repeat} arm {arm} lacks complete token usage"
                 )
-        a_prompt = int(arm_a["prompt_tokens"])
-        b_prompt = int(arm_b["prompt_tokens"])
-        a_total = int(arm_a["total_tokens"])
-        b_total = int(arm_b["total_tokens"])
+        a_prompt = arm_a["prompt_tokens"]
+        b_prompt = arm_b["prompt_tokens"]
+        a_total = arm_a["total_tokens"]
+        b_total = arm_b["total_tokens"]
         prompt_saving = (a_prompt - b_prompt) / a_prompt if a_prompt else None
         total_saving = (a_total - b_total) / a_total if a_total else None
         if prompt_saving is not None:
@@ -2693,31 +2756,25 @@ def validate_json_minify_transport(
         a_cache = arm_a["cache_hit_ratio"]
         b_cache = arm_b["cache_hit_ratio"]
         control_cache_complete = all(
-            int(summary["successful_call_count"]) > 0
-            and int(summary["error_call_count"]) == 0
-            and int(summary["usage_missing_call_count"]) == 0
-            and int(summary["cache_metric_observed_call_count"])
-            == int(summary["successful_call_count"])
+            summary["successful_call_count"] > 0
+            and summary["error_call_count"] == 0
+            and summary["usage_missing_call_count"] == 0
+            and summary["cache_metric_observed_call_count"] == summary["successful_call_count"]
             for summary in (a1, a2)
         )
-        if control_cache_complete and all(
-            isinstance(value, int | float) for value in (a1_cache, a2_cache)
-        ):
-            control_cache_deltas.append(abs(float(a2_cache) - float(a1_cache)))
+        if control_cache_complete and a1_cache is not None and a2_cache is not None:
+            control_cache_deltas.append(abs(a2_cache - a1_cache))
         else:
             blocking_reasons.append(f"json-minify control #{repeat} lacks cache ratio evidence")
         treatment_cache_complete = all(
-            int(summary["successful_call_count"]) > 0
-            and int(summary["error_call_count"]) == 0
-            and int(summary["usage_missing_call_count"]) == 0
-            and int(summary["cache_metric_observed_call_count"])
-            == int(summary["successful_call_count"])
+            summary["successful_call_count"] > 0
+            and summary["error_call_count"] == 0
+            and summary["usage_missing_call_count"] == 0
+            and summary["cache_metric_observed_call_count"] == summary["successful_call_count"]
             for summary in (arm_a, arm_b)
         )
-        if treatment_cache_complete and all(
-            isinstance(value, int | float) for value in (a_cache, b_cache)
-        ):
-            treatment_cache_deltas.append(float(b_cache) - float(a_cache))
+        if treatment_cache_complete and a_cache is not None and b_cache is not None:
+            treatment_cache_deltas.append(b_cache - a_cache)
         else:
             blocking_reasons.append(f"json-minify treatment #{repeat} lacks cache ratio evidence")
         token_pairs.append(
@@ -2728,9 +2785,7 @@ def validate_json_minify_transport(
                 "prompt_token_savings": prompt_saving,
                 "total_token_savings": total_saving,
                 "cache_hit_ratio_delta": (
-                    float(b_cache) - float(a_cache)
-                    if isinstance(a_cache, int | float) and isinstance(b_cache, int | float)
-                    else None
+                    b_cache - a_cache if a_cache is not None and b_cache is not None else None
                 ),
             }
         )
@@ -2758,9 +2813,9 @@ def validate_json_minify_transport(
         "A": _profile_layer_cache_summary(arm_a_profile_cache_stats),
         "B": _profile_layer_cache_summary(arm_b_profile_cache_stats),
     }
-    if int(profile_cache["B"]["layer_count"]) <= 0:
+    if _audit_int(profile_cache["B"]["layer_count"]) <= 0:
         blocking_reasons.append("json-minify B profile-layer cache evidence is missing")
-    if int(profile_cache["B"]["hits"]) <= 0:
+    if _audit_int(profile_cache["B"]["hits"]) <= 0:
         blocking_reasons.append("json-minify B profile-layer cache recorded no reuse")
 
     prompt_logical_runs = [
@@ -2776,12 +2831,12 @@ def validate_json_minify_transport(
     treatment_prompt_totals = {
         arm: {
             "prompt_chars": sum(
-                int(call.get("prompt_chars") or 0)
+                _audit_int(call.get("prompt_chars") or 0)
                 for call in calls
                 if call.get("pair_kind") == "treatment" and call.get("arm") == arm
             ),
             "prompt_bytes": sum(
-                int(call.get("prompt_bytes") or 0)
+                _audit_int(call.get("prompt_bytes") or 0)
                 for call in calls
                 if call.get("pair_kind") == "treatment" and call.get("arm") == arm
             ),
@@ -2793,9 +2848,7 @@ def validate_json_minify_transport(
         enabled=True,
         experiment_label="json-minify",
     )
-    blocking_reasons.extend(
-        str(reason) for reason in classification_audit.get("blocking_reasons", [])
-    )
+    blocking_reasons.extend(_audit_reasons(classification_audit.get("blocking_reasons", [])))
     unique_reasons = list(dict.fromkeys(blocking_reasons))
     return {
         "enabled": True,
@@ -2853,7 +2906,7 @@ def validate_candidate_transport_experiment(
         repeats=repeats,
         experiment_label=experiment,
     )
-    blocking_reasons.extend(str(reason) for reason in repair_audit["blocking_reasons"])
+    blocking_reasons.extend(_audit_reasons(repair_audit["blocking_reasons"]))
 
     system_digests_by_arm: dict[str, list[str]] = {}
     for arm in ("A", "B"):
@@ -2882,8 +2935,8 @@ def validate_candidate_transport_experiment(
             )
         if call.get("candidate_decode_valid") is not True:
             blocking_reasons.append(f"{experiment} candidate payload did not decode canonically")
-        request_count = int(call.get("request_candidate_count") or 0)
-        if int(call.get("candidate_item_count") or 0) != request_count:
+        request_count = _audit_int(call.get("request_candidate_count") or 0)
+        if _audit_int(call.get("candidate_item_count") or 0) != request_count:
             blocking_reasons.append(f"{experiment} candidate payload member count drifted")
         if not str(call.get("candidate_canonical_digest") or ""):
             blocking_reasons.append(f"{experiment} candidate canonical digest is missing")
@@ -2891,7 +2944,7 @@ def validate_candidate_transport_experiment(
             blocking_reasons.append(f"{experiment} non-candidate prompt digest is missing")
         if not str(call.get("image_payloads_digest") or ""):
             blocking_reasons.append(f"{experiment} ordered image payload digest is missing")
-        structured_item_count = int(call.get("structured_item_count") or 0)
+        structured_item_count = _audit_int(call.get("structured_item_count") or 0)
         # The candidate-transport gate attributes contract drift to the changed
         # transport only.  Provider noise in an A/A control (or the unchanged
         # treatment A baseline) is preserved in the artifact, but must not be
@@ -2903,7 +2956,7 @@ def validate_candidate_transport_experiment(
         if (
             is_changed_transport_response
             and structured_item_count > 0
-            and int(call.get("reason_field_count") or 0) != structured_item_count
+            and _audit_int(call.get("reason_field_count") or 0) != structured_item_count
         ):
             blocking_reasons.append(f"{experiment} response changed the reason output contract")
         raw_classification_items = call.get("classification_items")
@@ -2934,9 +2987,9 @@ def validate_candidate_transport_experiment(
         if expected_transport in local_transports:
             if call.get("candidate_local_id_coverage_complete") is not True:
                 blocking_reasons.append(f"{experiment} local-ID request coverage is incomplete")
-            if int(call.get("candidate_global_identity_field_count") or 0) != 0:
+            if _audit_int(call.get("candidate_global_identity_field_count") or 0) != 0:
                 blocking_reasons.append(f"{experiment} leaked a global identity field")
-            if int(call.get("candidate_url_field_count") or 0) != 0:
+            if _audit_int(call.get("candidate_url_field_count") or 0) != 0:
                 blocking_reasons.append(f"{experiment} leaked a URL field")
             if call.get("image_anchor_coverage_complete") is not True:
                 blocking_reasons.append(f"{experiment} image/local-ID anchors do not match")
@@ -3045,10 +3098,16 @@ def validate_candidate_transport_experiment(
                 left_matches = left_by_canonical[digest]
                 right_matches = right_by_canonical[digest]
                 payload_smaller = payload_smaller and (
-                    max(int(call.get("candidate_payload_bytes") or 0) for call in right_matches)
-                    < min(int(call.get("candidate_payload_bytes") or 0) for call in left_matches)
-                    and max(int(call.get("prompt_bytes") or 0) for call in right_matches)
-                    < min(int(call.get("prompt_bytes") or 0) for call in left_matches)
+                    max(
+                        _audit_int(call.get("candidate_payload_bytes") or 0)
+                        for call in right_matches
+                    )
+                    < min(
+                        _audit_int(call.get("candidate_payload_bytes") or 0)
+                        for call in left_matches
+                    )
+                    and max(_audit_int(call.get("prompt_bytes") or 0) for call in right_matches)
+                    < min(_audit_int(call.get("prompt_bytes") or 0) for call in left_matches)
                 )
             payload_smaller = payload_smaller and bool(
                 set(left_by_canonical) & set(right_by_canonical)
@@ -3100,9 +3159,9 @@ def validate_candidate_transport_experiment(
     for key in expected_keys:
         summary = _token_usage_summary(grouped.get(key, ()))
         if (
-            int(summary["successful_call_count"]) <= 0
-            or int(summary["usage_missing_call_count"]) > 0
-            or int(summary["prompt_tokens"]) <= 0
+            summary["successful_call_count"] <= 0
+            or summary["usage_missing_call_count"] > 0
+            or summary["prompt_tokens"] <= 0
         ):
             blocking_reasons.append(
                 f"{experiment} {key[0]} #{key[1]} {key[2]} lacks complete billable usage"
@@ -3110,10 +3169,10 @@ def validate_candidate_transport_experiment(
     for repeat in range(1, repeats + 1):
         arm_a = _token_usage_summary(grouped.get(("treatment", repeat, "A", "A"), ()))
         arm_b = _token_usage_summary(grouped.get(("treatment", repeat, "B", "B"), ()))
-        a_prompt = int(arm_a["prompt_tokens"])
-        b_prompt = int(arm_b["prompt_tokens"])
-        a_total = int(arm_a["total_tokens"])
-        b_total = int(arm_b["total_tokens"])
+        a_prompt = arm_a["prompt_tokens"]
+        b_prompt = arm_b["prompt_tokens"]
+        a_total = arm_a["total_tokens"]
+        b_total = arm_b["total_tokens"]
         prompt_saving = (a_prompt - b_prompt) / a_prompt if a_prompt else None
         total_saving = (a_total - b_total) / a_total if a_total else None
         if prompt_saving is not None:
@@ -3151,9 +3210,7 @@ def validate_candidate_transport_experiment(
         enabled=True,
         experiment_label=experiment,
     )
-    blocking_reasons.extend(
-        str(reason) for reason in classification_audit.get("blocking_reasons", [])
-    )
+    blocking_reasons.extend(_audit_reasons(classification_audit.get("blocking_reasons", [])))
     logical_runs = [
         {
             "pair_kind": key[0],
@@ -3209,7 +3266,7 @@ def _classification_items_by_run(
             continue
         run_key = (
             str(call.get("pair_kind") or ""),
-            int(call.get("repeat") or 0),
+            _audit_int(call.get("repeat") or 0),
             str(call.get("logical_run") or ""),
             str(call.get("arm") or ""),
         )
@@ -3280,16 +3337,23 @@ def _classification_run_summary(
     }
 
 
+class _ClassificationPair(TypedDict):
+    kind: str
+    repeat: int
+    item_count: int
+    fields: dict[str, dict[str, float]]
+
+
 def _classification_pair_summary(
     *,
     kind: str,
     repeat: int,
     left: Mapping[str, Mapping[str, object]],
     right: Mapping[str, Mapping[str, object]],
-) -> dict[str, object]:
+) -> _ClassificationPair:
     candidate_keys = sorted(set(left) | set(right))
     item_count = len(candidate_keys)
-    fields: dict[str, object] = {}
+    fields: dict[str, dict[str, float]] = {}
     for field in _REPLAY_CLASSIFICATION_FIELDS:
         agreement = left_present = right_present = left_filled = right_filled = 0
         for candidate_key in candidate_keys:
@@ -3327,7 +3391,11 @@ def _classification_output_audit(
 ) -> dict[str, object]:
     runs = _classification_items_by_run(calls)
     repeats = sorted(
-        {int(call.get("repeat") or 0) for call in calls if int(call.get("repeat") or 0) > 0}
+        {
+            _audit_int(call.get("repeat") or 0)
+            for call in calls
+            if _audit_int(call.get("repeat") or 0) > 0
+        }
     )
     control_pairs = [
         _classification_pair_summary(
@@ -3438,22 +3506,20 @@ def validate_reason_off_outputs(
             blocking_reasons.append("reason-off arm B produced no successful LLM responses")
         if any(
             not call.get("structured_output_parseable")
-            or int(call.get("structured_item_count") or 0) == 0
+            or _audit_int(call.get("structured_item_count") or 0) == 0
             for call in successful_b
         ):
             blocking_reasons.append(
                 "reason-off arm B returned successful responses without verifiable scored JSON"
             )
-        if any(int(call.get("reason_field_count") or 0) for call in successful_b):
+        if any(_audit_int(call.get("reason_field_count") or 0) for call in successful_b):
             blocking_reasons.append("reason-off arm B returned one or more reason fields")
-        blocking_reasons.extend(
-            str(reason) for reason in classification_audit.get("blocking_reasons", [])
-        )
+        blocking_reasons.extend(_audit_reasons(classification_audit.get("blocking_reasons", [])))
     return {
         "enabled": enabled,
         "passed": not blocking_reasons,
         "reason_field_count": {
-            arm: sum(int(call.get("reason_field_count") or 0) for call in arm_calls[arm])
+            arm: sum(_audit_int(call.get("reason_field_count") or 0) for call in arm_calls[arm])
             for arm in ("A", "B")
         },
         "token_usage": _token_usage_audit(calls),
@@ -3616,7 +3682,7 @@ def validate_replay_routes(
         "passed": not unique_reasons,
         "blocking_reasons": unique_reasons,
         "recovered_rate_limit_call_count": sum(
-            int(run.get("recovered_rate_limit_call_count") or 0) for run in run_payloads
+            _audit_int(run.get("recovered_rate_limit_call_count") or 0) for run in run_payloads
         ),
         "logical_runs": run_payloads,
     }
@@ -3633,7 +3699,7 @@ def _build_engine(
     recall_audit: ReplayRecallAudit | None = None,
     compact_evaluation_json: bool = False,
     evaluation_candidate_transport: str = "production",
-) -> object:
+) -> ContentDiscoveryEngine:
     from openbiliclaw.discovery.engine import (
         ContentDiscoveryEngine,
         DiscoveryConcurrencyController,
@@ -3657,7 +3723,6 @@ def _build_engine(
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self._replay_negative_examples = negative_examples
             self._replay_compact_profile = compact_profile
-            self._replay_legacy_profile = legacy_profile
             self._replay_recall_audit = recall_audit
             super().__init__(*args, **kwargs)
 
@@ -3706,8 +3771,9 @@ def _build_engine(
             # Pair both arms on the fixed replay sample, including repair calls.
             return set()
 
-        def _evaluation_profile_summary(self, profile: SoulProfile) -> dict[str, object]:
-            if bool(getattr(self, "_replay_legacy_profile", False)):
+        @staticmethod
+        def _evaluation_profile_summary(profile: SoulProfile) -> dict[str, object]:
+            if legacy_profile:
                 return build_profile_summary(profile)
             # Production owns the compact view. Applying the transform again
             # would let replay drift if it ever stops being idempotent.
@@ -3718,23 +3784,23 @@ def _build_engine(
 
         async def _related_interests_for_content(
             self,
-            content: object,
-            profile: object,
+            content: DiscoveredContent,
+            profile: SoulProfile,
             *,
             top_k: int = 3,
         ) -> list[str]:
-            if bool(getattr(self, "_replay_legacy_profile", False)):
+            if legacy_profile:
                 return []
             return await super()._related_interests_for_content(content, profile, top_k=top_k)
 
         async def _related_interests_for_content_result(
             self,
-            content: object,
-            profile: object,
+            content: DiscoveredContent,
+            profile: SoulProfile,
             *,
             top_k: int = 3,
         ) -> _RelatedInterestRecall:
-            if bool(getattr(self, "_replay_legacy_profile", False)):
+            if legacy_profile:
                 return _RelatedInterestRecall([], True)
             result = await super()._related_interests_for_content_result(
                 content,
@@ -3748,23 +3814,23 @@ def _build_engine(
 
         async def _related_interests_for_batch(
             self,
-            contents: Sequence[object],
-            profile: object,
+            contents: Sequence[DiscoveredContent],
+            profile: SoulProfile,
             *,
             top_k: int = 3,
         ) -> dict[int, list[str]]:
-            if bool(getattr(self, "_replay_legacy_profile", False)):
+            if legacy_profile:
                 return {}
             return await super()._related_interests_for_batch(contents, profile, top_k=top_k)
 
         async def _related_interests_for_batch_result(
             self,
-            contents: Sequence[object],
-            profile: object,
+            contents: Sequence[DiscoveredContent],
+            profile: SoulProfile,
             *,
             top_k: int = 3,
         ) -> _BatchRelatedInterestRecall:
-            if bool(getattr(self, "_replay_legacy_profile", False)):
+            if legacy_profile:
                 return _BatchRelatedInterestRecall({}, frozenset(range(len(contents))))
             result = await super()._related_interests_for_batch_result(
                 contents,
@@ -4046,7 +4112,7 @@ def replay_blocking_reasons(
     ):
         if not bool(audit.get("passed")):
             blocking_reasons.append(f"{label} audit failed")
-        blocking_reasons.extend(str(reason) for reason in audit.get("blocking_reasons", []))
+        blocking_reasons.extend(_audit_reasons(audit.get("blocking_reasons", [])))
 
     if not profile_snapshot_stable:
         blocking_reasons.append("effective profile snapshot drifted during replay")
@@ -4460,7 +4526,7 @@ async def run(args: argparse.Namespace) -> int:
 
         data_root = db_path.parent
         # Memory/profile inputs come from the deployment data directory.
-        config.data_dir = str(data_root)  # type: ignore[attr-defined]
+        config.data_dir = str(data_root)
         profile_snapshot = _load_profile_snapshot(data_root)
         profile = profile_snapshot.effective_profile
         frozen_profile_digest = profile_snapshot.effective_digest

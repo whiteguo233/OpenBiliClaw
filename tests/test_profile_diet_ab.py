@@ -44,6 +44,7 @@ from scripts.run_profile_diet_ab import (
 
 from openbiliclaw.discovery.engine import (
     ContentDiscoveryEngine,
+    _evaluation_recall_interests,
     compact_evaluation_profile_summary,
     evaluation_profile_prompt_layers,
 )
@@ -257,6 +258,22 @@ def _passing_replay_gate_inputs() -> dict[str, object]:
 
 def test_replay_final_gate_accepts_only_complete_evidence() -> None:
     assert replay_blocking_reasons(**_passing_replay_gate_inputs()) == []  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("malformed", ["", {}, "missing evidence"])
+def test_replay_gate_rejects_malformed_reason_lists(malformed: object) -> None:
+    passed = {"passed": True, "blocking_reasons": []}
+    with pytest.raises(TypeError, match="blocking_reasons"):
+        replay_blocking_reasons(
+            quality_passed=True,
+            route_audit={"passed": True, "blocking_reasons": malformed},
+            embedding_audit=passed,
+            recall_audit=passed,
+            reason_output_audit=passed,
+            prompt_transport_audit=passed,
+            profile_snapshot_stable=True,
+            candidate_snapshot_stable=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -2468,6 +2485,21 @@ def _many_interest_profile() -> SoulProfile:
     return profile
 
 
+def test_replay_snapshot_recalls_the_same_tail_as_a_flat_profile(tmp_path: Path) -> None:
+    profile = _many_interest_profile()
+    for interest in profile.preferences.interests:
+        interest.category = interest.name
+    layer = MemoryManager(tmp_path).get_layer("soul")
+    layer.data.update(OnionProfile.from_legacy(profile).to_dict())
+    layer.save()
+
+    snapshot = _load_profile_snapshot(tmp_path)
+    tail = _evaluation_recall_interests(snapshot.effective_profile)
+
+    assert [item["name"] for item in tail] == [f"兴趣{index}" for index in range(48, 100)]
+    assert tail == _evaluation_recall_interests(profile)
+
+
 def test_compact_replay_arm_a_forces_legacy_full_profile(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2491,7 +2523,9 @@ def test_compact_replay_arm_a_forces_legacy_full_profile(
         embedding_service=None,
     )
 
-    summary = engine._evaluation_profile_summary(_many_interest_profile())
+    profile = _many_interest_profile()
+    summary = engine._evaluation_profile_summary(profile)
+    assert type(engine)._evaluation_profile_summary(profile) == summary
     interests = summary["interests"]
     assert isinstance(interests, list)
     assert len(interests) == 100
@@ -2955,9 +2989,9 @@ def test_compact_arm_b_uses_exact_production_profile_view() -> None:
         embedding_service=_ReplayEmbedding(),
     )
 
-    assert engine._evaluation_profile_summary(  # noqa: SLF001
-        profile
-    ) == ContentDiscoveryEngine._evaluation_profile_summary(profile)  # noqa: SLF001
+    expected = ContentDiscoveryEngine._evaluation_profile_summary(profile)
+    assert engine._evaluation_profile_summary(profile) == expected
+    assert type(engine)._evaluation_profile_summary(profile) == expected
 
 
 @pytest.mark.asyncio
