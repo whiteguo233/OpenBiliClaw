@@ -50,13 +50,9 @@ def _snapshot_request(snapshot: SessionSnapshot) -> CompositionRequest:
         "recent_screens",
         "latest_preference_revision",
     }
-    return request.model_copy(
-        update={
-            "session": request.session.model_copy(
-                update=snapshot.model_dump(mode="python", include=fields)
-            )
-        }
-    )
+    # model_copy does not turn dumped dictionaries back into feedback or screen models.
+    session = request.session.model_copy(update={key: getattr(snapshot, key) for key in fields})
+    return request.model_copy(update={"session": session})
 
 
 def test_ten_actual_acks_preserve_agent_plan_without_expanding_prompt_history(durable_store):
@@ -74,6 +70,8 @@ def test_ten_actual_acks_preserve_agent_plan_without_expanding_prompt_history(du
     assert len(snapshot.real_feedback) == 4
     assert all(event.kind == "presented" for event in snapshot.real_feedback)
     current = _snapshot_request(snapshot)
+    assert current.session.real_feedback == snapshot.real_feedback
+    assert current.session.recent_screens == snapshot.recent_screens
     assert not plan_needs_replanning(current, plan, strategy="agent_only")
     assert "latest_preference_revision" not in current.session.prompt_context()
     assert "latest_preference_revision" not in current.session.prompt_context(fast=True)

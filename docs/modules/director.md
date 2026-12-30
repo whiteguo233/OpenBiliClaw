@@ -97,6 +97,8 @@
 
 纯 Agent 的生产路径读取 `latest_preference_revision`：Store 在同一事务中从**全部持久化的非 presented / click 回执**读取最新状态版本。水位未超过规划状态时，连续曝光／弱点击即使挤出 4+4 prompt 窗口也可保留计划；新增 like / dislike / skip / 明确要求等其它反馈或状态版本回退则重排。该水位只供程序判断，不发给模型。无权威水位的离线输入则严格要求新增事件完整解释 state revision 增量、且全为 `presented / click`，窗口截断或事件缺口保守重排。**重排不代表把 skip 或点击写成强偏好**，游标也不能单独证明发生了什么。
 
+> 反馈回归用例直接复用 `SessionSnapshot` 中的 `real_feedback` 与 `recent_screens`。用例检查摘要在传入规划器后仍包含原来的反馈和历史屏幕记录，并核对普通、快速两种提示均不暴露 `latest_preference_revision`。
+
 两种 Agent 模式都在明确意图、画像摘要或 `planning_policy_version` 变化时重排。当前策略版本为 `director-screen-policy.v3`，也纳入 runtime context digest，经既有 epoch / fence 阻止旧策略的在飞提交或后台计划写入；旧计划 JSON 仍可读，旧版本的未来计划不复用，已提交屏不重写。v3 明确独立选择／探索仍须服务当前意图；Agent 先判定有用唯一供给，再排具体屏幕，不把“不选”候选或重复卡作为占位项凑屏。
 
 ### 多屏目标与提前结束（2026-10-01）
