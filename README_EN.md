@@ -440,6 +440,7 @@ Free-model release lock → private build → five signed archives → Core veri
 │                      Local FastAPI Backend & Runtime Loop                     │
 │   Concurrency Gates · Background Refill · Presence · Cross-Process Budgets    │
 │  Feedback threshold met → one idle slot on an empty pool, refill first        │
+│  Card comments → preserve text and type → reversible, unambiguous requests    │
 ├───────────────────┬───────────────────┬───────────────────┬───────────────────┤
 │    Soul Engine    │   Memory System   │ Discovery Engine  │  Recommendation   │
 │ 5-Layer Profiling │ Layered Networked │  15-Source Pool   │ Mix · Diversity   │

@@ -533,7 +533,14 @@ class ProfileConsolidator:
         )
         like_similarity_threshold = self._effective_like_similarity_threshold(len(ranked))
         report.like_similarity_threshold = like_similarity_threshold
-        like_slice_names = [str(item["name"]) for item in ranked[:likes_boundary]]
+        # Keep explicitly requested names addressable for a later withdrawal.
+        # Neither rename them nor fold a different interest into their protection.
+        card_names = {str(item["name"]) for item in interests if item.get("card_explicit") is True}
+        like_slice_names = [
+            str(item["name"])
+            for item in ranked[:likes_boundary]
+            if str(item["name"]) not in card_names
+        ]
 
         # ── Stage 1: clustering ────────────────────────────────────────────
         state = self._load_state()
@@ -552,6 +559,7 @@ class ProfileConsolidator:
                 member_categories=[str(item.get("category", "")) for item in group],
             )
             for idx, group in enumerate(homonym_groups)
+            if not any(str(item["name"]) in card_names for item in group)
         ]
         for cluster in forced_clusters:
             cluster.known_distinct_pairs = self._known_distinct_pairs(cluster, no_merge)
@@ -609,6 +617,7 @@ class ProfileConsolidator:
                     {**op, "scope": cluster.scope, "cluster_id": cluster.cluster_id}
                     for op in ops
                     if op.get("op") == "merge"
+                    and not (cluster.scope == "likes" and op.get("canonical") in card_names)
                 )
         elif clusters:
             report.errors.append("llm: service unavailable")
@@ -852,10 +861,15 @@ class ProfileConsolidator:
             return interests, archived
 
         protected_keys = self._protected_like_keys()
+
+        def protected(item: dict[str, Any]) -> bool:
+            return (
+                item.get("card_explicit") is True
+                or _normalize_name(str(item.get("name", ""))) in protected_keys
+            )
+
         protected_names = [
-            str(item.get("name", "")).strip()
-            for item in interests
-            if _normalize_name(str(item.get("name", ""))) in protected_keys
+            str(item.get("name", "")).strip() for item in interests if protected(item)
         ]
         report.protected_interests = list(dict.fromkeys(name for name in protected_names if name))
 
@@ -869,11 +883,7 @@ class ProfileConsolidator:
         if archive_count <= 0:
             return interests, archived
 
-        candidates = [
-            item
-            for item in interests
-            if _normalize_name(str(item.get("name", ""))) not in protected_keys
-        ]
+        candidates = [item for item in interests if not protected(item)]
         candidates.sort(key=_archive_rank_key)
         to_archive = candidates[:archive_count]
         if len(to_archive) < archive_count and not report.inventory_reason:
@@ -941,6 +951,8 @@ class ProfileConsolidator:
                 else (existing, item)
             )
             merged = dict(winner)
+            if loser.get("card_explicit") is True:
+                merged.update(card_explicit=True, state="active")
             merged["weight"] = max(
                 _coerce_float(winner.get("weight")), _coerce_float(loser.get("weight"))
             )

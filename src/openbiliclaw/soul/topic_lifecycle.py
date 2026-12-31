@@ -278,6 +278,9 @@ def scan_lifecycle(
             _safe_delta(current, ref).total_seconds() / 86400.0 if ref is not None else None
         )
 
+        if item.get("card_explicit") is True and state == ACTIVE:
+            result.append(item)
+            continue
         if state == TRIAL:
             first_seen = _parse_dt(item.get("first_seen"))
             if (
@@ -344,6 +347,7 @@ def archive_topics(
         if name.lower() in wanted and get_state(item) != ARCHIVED:
             prev = get_state(item)
             item["state"] = ARCHIVED
+            item.pop("card_explicit", None)
             transitions.append(
                 LifecycleTransition(name, prev, ARCHIVED, "disliked topic archived (避雷)")
             )

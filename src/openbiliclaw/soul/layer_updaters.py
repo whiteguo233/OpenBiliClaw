@@ -7,6 +7,7 @@ delegates to PreferenceAnalyzer, Role/Values/Core use LLM with diff protection.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from datetime import datetime
@@ -20,6 +21,8 @@ from openbiliclaw.llm.json_utils import (
     parse_llm_json_tolerant,
 )
 from openbiliclaw.soul.dislike_writeback import purge_pool_for_new_dislikes
+from openbiliclaw.soul.event_provenance import event_metadata
+from openbiliclaw.soul.meta_usage import is_dialogue_source
 
 if TYPE_CHECKING:
     from openbiliclaw.memory.manager import MemoryManager
@@ -35,6 +38,83 @@ logger = logging.getLogger(__name__)
 # FEEDBACK signal inherits the retired feedback batch's privileges — dislike
 # archive, gated soul rebuild, held replay — and its ledger provenance.
 _FEEDBACK_LEDGER_SOURCE = "feedback"
+
+
+def _preference_event(sig: dict[str, object], payload: dict[str, Any]) -> dict[str, Any]:
+    """Map the flat card signal to the same metadata as a stored feedback event."""
+    event = dict(payload)
+    if sig.get("signal_type") == SignalType.FEEDBACK.value and "feedback_type" in payload:
+        event["event_type"] = "feedback"
+        event["metadata"] = {
+            **event_metadata(payload),
+            "feedback_type": event.pop("feedback_type"),
+            "feedback_note": event.pop("note", ""),
+        }
+    return event
+
+
+# Only whole statements with an explicit recurring intent qualify. The topic
+# must also match one actual interest, never the card title or a batch neighbour.
+_CARD_REQUEST = re.compile(
+    r"(?:我(?:一直|长期|一向)(?:都)?喜欢|"
+    r"(?:请|希望你)?(?:以后|今后|长期|持续|以后请)(?:可以)?(?:多多|多|优先|继续)?"
+    r"(?:给我)?推(?:荐)?(?:给我)?(?:一些|一点|点)?|"
+    r"(?P<withdraw>(?:请)?(?:撤回长期偏好[：:]|以后别再推荐|我不再喜欢)))"
+    r"(?P<topic>[a-z0-9一-鿿+·-]+)"
+)
+
+
+def _protect_card_requests(
+    comments: list[str],
+    preference: dict[str, Any],
+    frozen: set[str],
+    *,
+    effective_dislikes: set[str] | None = None,
+) -> None:
+    """Only the card marker belongs to this path. Leave dialogue and pins intact."""
+
+    def key(value: object) -> str:
+        return "".join(str(value).casefold().split())
+
+    topics: dict[str, list[dict[str, Any]]] = {}
+    for item in preference.get("interests", []):
+        if not isinstance(item, dict) or item.get("state") == "archived":
+            continue
+        name = key(item.get("name", ""))
+        base = re.sub(r"[（(][^()（）]*[）)]$", "", name)
+        topics.setdefault(base, []).append(item)
+
+    blocked = {key(t) for t in frozen}
+    if effective_dislikes is None:
+        effective_dislikes = _string_set(preference.get("disliked_topics"))
+    dislikes = {key(t) for t in effective_dislikes if t.strip()}
+    for note in comments:
+        match = _CARD_REQUEST.fullmatch(key(note).rstrip("。！!~～"))
+        if not match:
+            continue
+        topic = match["topic"]
+        rows = topics.get(topic, [])
+        if match["withdraw"]:
+            # A later batch can introduce a second topic with the same base.
+            rows = [item for item in rows if item.get("card_explicit") is True]
+        if len(rows) != 1:
+            continue
+        row = rows[0]
+        if match["withdraw"]:
+            row.pop("card_explicit", None)
+            continue
+        name = key(row["name"])
+        if topic in blocked or name in blocked:
+            continue
+        if re.search("不|别|暂时|今天|这次|这条|这个|这部|这种|最近|但是|除外|仅限", topic):
+            continue
+        if any(t in name or topic in t for t in dislikes):
+            continue
+        if is_dialogue_source(str(row.get("source", ""))):
+            continue
+        if row.get("explicit_protected") or row.get("memory_layer") == "explicit":
+            continue
+        row.update(card_explicit=True, state="active")
 
 
 def _feedback_signal_ids(signals: list[dict[str, object]]) -> list[str]:
@@ -300,10 +380,17 @@ async def _update_interest(
     """
     # Convert signals back to event format for PreferenceAnalyzer
     events: list[dict[str, Any]] = []
+    comments: list[str] = []
     for sig in signals:
         payload = sig.get("payload", {})
         if isinstance(payload, dict):
-            events.append(dict(payload))
+            events.append(_preference_event(sig, payload))
+            if (
+                sig.get("signal_type") == SignalType.FEEDBACK.value
+                and payload.get("feedback_type") == "comment"
+                and isinstance(payload.get("note"), str)
+            ):
+                comments.append(payload["note"])
 
     if not events:
         return LayerUpdateResult(layer=OnionLayer.INTEREST, changed=False)
@@ -333,6 +420,7 @@ async def _update_interest(
 
     # Topic freeze (Phase 2): hold back new/upgraded weights on topics under an
     # open confusion so main behavior/feedback updates cannot bypass the freeze.
+    frozen_topics: set[str] = set()
     database = getattr(memory, "_database", None)
     if database is not None:
         try:
@@ -373,6 +461,15 @@ async def _update_interest(
             feedback_hooks.archive_dislikes(updated_preference, sorted(newly_added_dislikes))
         except Exception:
             logger.debug("feedback dislike archive hook failed", exc_info=True)
+
+    if comments:
+        read_dislikes = getattr(feedback_hooks, "effective_dislikes", None)
+        effective = (
+            set(read_dislikes()) | newly_added_dislikes if callable(read_dislikes) else new_dislikes
+        )
+        _protect_card_requests(
+            comments, updated_preference, frozen_topics, effective_dislikes=effective
+        )
 
     # Persist flat preference (unchanged pipeline)
     preference_layer.data.clear()

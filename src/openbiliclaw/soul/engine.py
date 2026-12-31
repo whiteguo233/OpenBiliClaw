@@ -643,6 +643,7 @@ class SoulEngine:
                 FeedbackConsumerHooks(
                     archive_dislikes=self._archive_disliked_topics,
                     after_update=self._after_pipeline_feedback_interest,
+                    effective_dislikes=self.get_effective_disliked_topics,
                 )
             )
         # Held-replay crash recovery (Wave B, r5/R4-1): any held update left in

@@ -281,6 +281,7 @@ class FeedbackConsumerHooks:
 
     archive_dislikes: Callable[[dict[str, Any], list[str]], None]
     after_update: Callable[..., Awaitable[None]]
+    effective_dislikes: Callable[[], list[str]] | None = None
 
 
 @dataclass

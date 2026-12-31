@@ -2381,3 +2381,21 @@ async def test_consolidation_judge_opts_out_of_core_memory_injection(tmp_path: P
     assert "智能体开发" in llm.last_user_input
     assert "PORTRAIT_SENTINEL_XYZ" not in llm.last_user_input
     assert report.merges and report.merges[0]["canonical"] == "智能体开发"
+
+
+async def test_card_request_keeps_its_name_and_survives_inventory_pressure(tmp_path: Path) -> None:
+    names = ["风光摄影", "天文摄影"]
+    interests = [_interest(names[0], 0.9), _interest(names[1], 0.01), _interest("其他", 0.4)]
+    interests[1].update(card_explicit=True, state="active")
+    memory = _FakeMemory({"interests": interests}, data_dir=tmp_path)
+    report = await ProfileConsolidator(
+        memory=memory,
+        llm_service=_PayloadAwareMergingLLM(),
+        embedding_service=_StubEmbedding([names]),
+        data_dir=tmp_path,
+        like_target_upper=2,
+        like_target_soft=2,
+    ).run(dry_run=False)
+    assert not report.merges
+    assert report.protected_interests == ["天文摄影"]
+    assert report.archived_interests == ["其他"]

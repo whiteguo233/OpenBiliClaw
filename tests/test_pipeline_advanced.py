@@ -4095,3 +4095,28 @@ async def test_feedback_threshold_can_analyze_preferences_with_empty_inventory(
         result = await pipeline.ingest(signal_from_feedback("like", "third"))
     assert OnionLayer.INTEREST in [item.layer for item in result.layers_updated]
     assert len(svc.calls) == gate.background_call_count(60) == 1
+
+
+async def test_card_request_respects_manual_dislikes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openbiliclaw.soul.overrides import apply_edit
+    from openbiliclaw.soul.profile import OnionProfile
+
+    engine, memory = _unified_engine(tmp_path, monkeypatch)
+    memory.get_layer("soul").data.update(OnionProfile().to_dict())
+    overrides, _ = apply_edit(
+        memory.load_profile_overrides(), target="dislikes", op="add", value="城市建筑"
+    )
+    memory.save_profile_overrides(overrides)
+    assert "城市建筑" in engine.get_effective_disliked_topics()
+
+    await engine.pipeline.ingest_batch(
+        [
+            signal_from_feedback("comment", "照片", "以后多推荐城市建筑"),
+            signal_from_feedback("comment", "照片", "以后多推荐结构力学"),
+        ]
+    )
+    await engine.wait_for_pending_edits()
+    rows = memory.get_layer("preference").data["interests"]
+    assert [item["name"] for item in rows if item.get("card_explicit")] == ["结构力学"]

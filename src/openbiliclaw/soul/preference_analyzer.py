@@ -109,6 +109,7 @@ _COMPACT_METADATA_KEYS = frozenset(
         "watch_seconds",
         "video_duration_seconds",
         "feedback_type",
+        "feedback_note",
         "reaction",
         "signal_strength",
         # Retraction discount flag (Phase 0): kept so the budget-overflow /
@@ -1016,7 +1017,7 @@ class PreferenceAnalyzer:
                 value = metadata.get(key)
                 if value in (None, ""):
                     continue
-                if key == "user_message" and isinstance(value, str):
+                if key in {"user_message", "feedback_note"} and isinstance(value, str):
                     compact_metadata[key] = dialogue_excerpt(
                         value.strip(), self.compact_metadata_value_chars
                     )
@@ -1746,7 +1747,7 @@ class PreferenceAnalyzer:
             # Historical background chunks must not decay existing live
             # interests or advance their decay clocks.
             existing_interests = [
-                self._normalize_interest(item)
+                self._normalize_interest(item, stored=True)
                 for item in self._as_list(existing_preference.get("interests", []))
                 if isinstance(item, dict)
             ]
@@ -2009,10 +2010,15 @@ class PreferenceAnalyzer:
         for raw_item in interests:
             if not isinstance(raw_item, dict):
                 continue
-            item = self._normalize_interest(raw_item)
+            item = self._normalize_interest(raw_item, stored=True)
             # Archived topics follow the never-delete contract: preserve them
             # untouched regardless of weight.
             if str(item.get("state", "") or "").strip().lower() == "archived":
+                decayed.append(item)
+                continue
+            if item.get("card_explicit") is True:
+                # Do not charge the protected interval as backdated decay on withdrawal.
+                item["last_decay_at"] = now.isoformat()
                 decayed.append(item)
                 continue
             decay_reference_text = str(item.get("last_decay_at") or item.get("last_seen") or "")
@@ -2175,7 +2181,9 @@ class PreferenceAnalyzer:
             logger.info("preference analysis: dropped %d dialogue meta-usage interest(s)", dropped)
         return kept
 
-    def _normalize_interest(self, raw_item: dict[str, object]) -> dict[str, object]:
+    def _normalize_interest(
+        self, raw_item: dict[str, object], *, stored: bool = False
+    ) -> dict[str, object]:
         name = model_text(raw_item.get("name"))
         normalized: dict[str, object] = {
             "name": name,
@@ -2191,6 +2199,11 @@ class PreferenceAnalyzer:
         last_decay_at = raw_item.get("last_decay_at")
         if last_decay_at:
             normalized["last_decay_at"] = last_decay_at
+        # Only local state can grant protection. Ignore model echoes and guesses.
+        if stored:
+            for field in ("card_explicit", "explicit_protected", "memory_layer"):
+                if field in raw_item:
+                    normalized[field] = raw_item[field]
         for field in _LIFECYCLE_INTEREST_FIELDS:
             if field in raw_item:
                 normalized[field] = raw_item[field]
