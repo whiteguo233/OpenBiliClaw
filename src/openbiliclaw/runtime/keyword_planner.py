@@ -51,7 +51,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, TypeVar, cast
 
 from openbiliclaw.config import InspirationBreadthParams, derive_inspiration_breadth_params
 from openbiliclaw.discovery.inspiration import (
@@ -83,18 +83,30 @@ from openbiliclaw.llm.prompts import (
     parse_merged_keywords_with_presence_and_explore_domains,
 )
 from openbiliclaw.llm.task_options import without_core_memory_kwargs
+from openbiliclaw.runtime.task_registry import finish_thread_work
 from openbiliclaw.soul.profile_views import (
     prioritize_automatic_search_terms,
     query_interest_name_groups,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from openbiliclaw.config import Config, DiscoveryConfig
     from openbiliclaw.soul.profile import SoulProfile
 
 logger = logging.getLogger(__name__)
 
 _INSPIRATION_PROVIDER_TIMEOUT_SECONDS = 8.0
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def _planner_io(fn: Callable[_P, _T], *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Keep single-flight protection until the current SQLite batch has stopped."""
+    return await finish_thread_work(asyncio.to_thread(fn, *args, **kwargs))
 
 
 def _ledger_int(value: object) -> int:
@@ -1208,7 +1220,7 @@ class KeywordPlanner:
         while True:
             if self.enabled:
                 try:
-                    self.reclaim_leases()
+                    await _planner_io(self.reclaim_leases)
                 except Exception:
                     logger.exception("keyword planner lease reclaim failed")
                 try:
@@ -1275,19 +1287,14 @@ class KeywordPlanner:
         if not self.enabled:
             return {}
 
-        # P1.8: retire demonstrably-barren search words (``used`` with yield 0
-        # past a conservative age floor) every pass. Cheap single UPDATE, runs
-        # before the due short-circuit so it fires even when nothing is due, and
-        # decoupled from generation/fetch. The age floor protects freshly-used
-        # words still pending their async (X / YT / XHS) admit.
-        self.retire_zero_yield()
-
         # In-process single-flight: a second overlapping pass on this instance
         # bails immediately (the DB lock is re-entrant for our own owner).
         if self._inflight_lock.locked():
             logger.debug("keyword planner pass skipped: a pass is already in flight")
             return {}
         async with self._inflight_lock:
+            # Retire aged zero-yield words even when no platform is due.
+            await _planner_io(self.retire_zero_yield)
             return await self._run_once_locked()
 
     async def _run_once_locked(self) -> dict[str, int]:
@@ -1298,49 +1305,61 @@ class KeywordPlanner:
             return {}
 
         digest = profile_kw_digest(profile)
-        hints_by_platform = self._avoid_hints(profile)
-        self._reconcile_pending_inventory(
+        hints_by_platform = await _planner_io(self._avoid_hints, profile)
+        reconciled = await _planner_io(
+            self._reconcile_pending_inventory,
             digest=digest,
             hints_by_platform=hints_by_platform,
         )
-        due = self._due_platforms(digest)
+        self.last_digest_grace_ledger = {
+            platform: row for platform, row in reconciled.items() if any(row.values())
+        }
+        ready = set(reconciled)
+        due = await _planner_io(self._due_platforms, digest, ready)
+        self._grace_inventory_ready = ready
         if not due:
             return {}
 
-        # Single-flight: short CAS lock, released BEFORE the LLM call.
+        # Only the short CAS transaction ends before generation. Hold the lease
+        # across the LLM call and drain an in-flight acquisition on cancellation.
         lease_seconds = max(1.0, float(self._discovery.claim_lease_minutes) * 60.0)
-        if not self._acquire_lock(lease_seconds):
+
+        def return_lease(acquired: bool) -> None:
+            if acquired:
+                self._release_lock()
+
+        if not await finish_thread_work(
+            asyncio.to_thread(self._acquire_lock, lease_seconds), on_cancel=return_lease
+        ):
             logger.debug("keyword planner pass skipped: another owner holds the lock")
             return {}
-
-        ledger: dict[str, int] = {}
         try:
-            ledger = await self._generate_for(
+            return await self._generate_for(
                 due,
                 profile=profile,
                 digest=digest,
                 hints_by_platform=hints_by_platform,
             )
         finally:
-            self._release_lock()
-        return ledger
+            await _planner_io(self._release_lock)
 
-    async def _generate_for(
+    def _generation_inputs(
         self,
         due: list[str],
-        *,
-        profile: SoulProfile,
         digest: str,
         hints_by_platform: dict[str, dict[str, object]],
-    ) -> dict[str, int]:
+        ready: set[str],
+    ) -> tuple[list[dict[str, object]], dict[str, int], int]:
         supply_by_platform = self._supply_hints(hints_by_platform)
+        contexts = self._custom_keyword_sources()
         blocks: list[dict[str, object]] = []
         needs: dict[str, int] = {}
         total_ask = 0
         gen_batch = max(0, int(self._discovery.gen_batch))
         for platform in due:
-            current_pending = self._count_pending(platform, digest)
-            need = max(0, self._target_high(platform) - current_pending)
+            current_pending = self._count_pending(platform, digest, ready)
+            target_high = self._target_high(platform)
+            need = max(0, target_high - current_pending)
             # Never ask the model for more than we keep this cycle: insertion caps
             # each platform at gen_batch, so asking for the full (possibly dynamic,
             # up to high × _DYNAMIC_HIGH_CAP_MULT) gap only bloats the merged JSON
@@ -1356,9 +1375,9 @@ class KeywordPlanner:
             blocks.append(
                 {
                     "platform": platform,
-                    **self._platform_context(platform),
+                    **contexts.get(platform, {}),
                     "need": shown_need,
-                    "recent_keywords": self._history(platform),
+                    "recent_keywords": self._history(platform, ready=ready),
                     "avoid_topics": _as_str_list(avoid.get("avoid_topics")),
                     "avoid_styles": _as_str_list(avoid.get("avoid_styles")),
                     "avoid_franchises": _as_str_list(avoid.get("avoid_franchises")),
@@ -1368,8 +1387,25 @@ class KeywordPlanner:
                 }
             )
 
+        return blocks, needs, total_ask
+
+    async def _generate_for(
+        self,
+        due: list[str],
+        *,
+        profile: SoulProfile,
+        digest: str,
+        hints_by_platform: dict[str, dict[str, object]],
+    ) -> dict[str, int]:
+        # Workers may drop platforms from the local snapshot on a counting
+        # error. Publish only complete snapshots on the event loop.
+        ready = self._grace_inventory_ready.copy()
+        blocks, needs, total_ask = await _planner_io(
+            self._generation_inputs, due, digest, hints_by_platform, ready
+        )
+        self._grace_inventory_ready = ready
+        explore_request = await _planner_io(self._explore_domains_request) if blocks else None
         if self._inspiration_replaces_merged_keywords():
-            explore_request = self._explore_domains_request() if needs else None
             if explore_request is not None:
                 (
                     inspiration_only_ledger,
@@ -1396,7 +1432,7 @@ class KeywordPlanner:
                 inspiration_only_ledger[platform] = (
                     inspiration_only_ledger.get(platform, 0) + inserted
                 )
-            self._emit_cycle_ledger(inspiration_only_ledger, digest)
+            await self._emit_cycle_ledger(inspiration_only_ledger, digest)
             return inspiration_only_ledger
 
         generated: dict[str, list[str]] = {}
@@ -1407,12 +1443,11 @@ class KeywordPlanner:
         # declined, skip it without a fallback). It stays False when there was
         # nothing to call (``blocks`` empty) — no failure, just nothing to do.
         call_failed = False
-        explore_request = self._explore_domains_request() if blocks else None
         explore_domains: list[dict[str, object]] = []
         if blocks:
             target_platforms = [str(block["platform"]) for block in blocks]
             cache_key = self._generation_cache_key(digest, blocks, explore_request)
-            cached = self._cached_generation(cache_key)
+            cached = await self._cached_generation(cache_key)
             if cached is not None:
                 generated, present, explore_domains = cached
             else:
@@ -1476,7 +1511,9 @@ class KeywordPlanner:
                         name: prioritize_automatic_search_terms(profile, terms)
                         for name, terms in generated.items()
                     }
-                    self._store_generation(cache_key, blocks, generated, present, explore_domains)
+                    await self._store_generation(
+                        cache_key, blocks, generated, present, explore_domains
+                    )
                 except Exception:
                     logger.exception(
                         "keyword planner merged generation failed; "
@@ -1487,6 +1524,48 @@ class KeywordPlanner:
                     present = set()
                     call_failed = True
 
+        ready = self._grace_inventory_ready.copy()
+        ledger, inspiration_platforms = await _planner_io(
+            self._insert_regular, needs, generated, present, call_failed, profile, digest, ready
+        )
+        self._grace_inventory_ready = ready
+
+        if explore_request is not None and explore_domains:
+            covered = _as_str_list(explore_request.get("covered_topic_groups"))
+            explore_ledger = await self._run_coexist_explore(
+                profile=profile,
+                digest=digest,
+                explore_domains=explore_domains,
+                covered_topic_groups=covered,
+            )
+            for platform, inserted in explore_ledger.items():
+                ledger[platform] = int(ledger.get(platform, 0)) + int(inserted)
+
+        inspiration_ledger = await self._run_inspiration_stage(
+            inspiration_platforms,
+            profile=profile,
+            digest=digest,
+        )
+        for platform, inserted in inspiration_ledger.items():
+            ledger[platform] = int(ledger.get(platform, 0)) + int(inserted)
+
+        custom_explore = await self._generate_custom_explore(due, profile=profile, digest=digest)
+        for platform, inserted in custom_explore.items():
+            ledger[platform] = ledger.get(platform, 0) + inserted
+        await self._emit_cycle_ledger(ledger, digest)
+        return ledger
+
+    def _insert_regular(
+        self,
+        needs: dict[str, int],
+        generated: dict[str, list[str]],
+        present: set[str],
+        call_failed: bool,
+        profile: SoulProfile,
+        digest: str,
+        ready: set[str],
+    ) -> tuple[dict[str, int], list[str]]:
+        gen_batch = max(0, int(self._discovery.gen_batch))
         low = int(self._discovery.kw_cache_low)
         ledger: dict[str, int] = {}
         # Only platforms with a real need (need > 0) generate / insert. A
@@ -1535,35 +1614,12 @@ class KeywordPlanner:
                 # it up from its oldest used words (no extra LLM call) so
                 # variety keeps flowing. Conservative: only the remaining gap to
                 # low, and never for a declined platform (handled above).
-                shortfall = low - self._count_pending(platform, digest)
+                shortfall = low - self._count_pending(platform, digest, ready)
                 if shortfall > 0:
                     inserted += self._recycle(platform, shortfall, digest)
             ledger[platform] = inserted
 
-        if explore_request is not None and explore_domains:
-            covered = _as_str_list(explore_request.get("covered_topic_groups"))
-            explore_ledger = await self._run_coexist_explore(
-                profile=profile,
-                digest=digest,
-                explore_domains=explore_domains,
-                covered_topic_groups=covered,
-            )
-            for platform, inserted in explore_ledger.items():
-                ledger[platform] = int(ledger.get(platform, 0)) + int(inserted)
-
-        inspiration_ledger = await self._run_inspiration_stage(
-            inspiration_platforms,
-            profile=profile,
-            digest=digest,
-        )
-        for platform, inserted in inspiration_ledger.items():
-            ledger[platform] = int(ledger.get(platform, 0)) + int(inserted)
-
-        custom_explore = await self._generate_custom_explore(due, profile=profile, digest=digest)
-        for platform, inserted in custom_explore.items():
-            ledger[platform] = ledger.get(platform, 0) + inserted
-        self._emit_cycle_ledger(ledger, digest)
-        return ledger
+        return ledger, inspiration_platforms
 
     async def _run_coexist_explore(
         self,
@@ -1618,7 +1674,9 @@ class KeywordPlanner:
             self.last_explore_inspiration_degraded = True
 
         explore_queries = self._explore_domain_queries(explore_domains)
-        inserted = self._insert(_BILIBILI, explore_queries, digest, keyword_kind="explore")
+        inserted = await _planner_io(
+            self._insert, _BILIBILI, explore_queries, digest, keyword_kind="explore"
+        )
         if inserted > 0:
             ledger[_BILIBILI] = int(ledger.get(_BILIBILI, 0)) + inserted
             self._mark_explore_planned()
@@ -1653,7 +1711,14 @@ class KeywordPlanner:
     def _generation_cache_ttl_seconds(self) -> float:
         return max(1.0, float(self._discovery.plan_ttl_hours) * 60.0 * 60.0)
 
-    def _cached_generation(
+    def _inflight_snapshot(self, generated: dict[str, list[str]]) -> dict[str, list[str]]:
+        return {
+            platform: self._inflight_keywords(platform)
+            for platform, words in generated.items()
+            if words
+        }
+
+    async def _cached_generation(
         self,
         cache_key: str,
     ) -> tuple[dict[str, list[str]], set[str], list[dict[str, object]]] | None:
@@ -1664,6 +1729,7 @@ class KeywordPlanner:
         if time.monotonic() >= expires_at:
             self._generation_cache.pop(cache_key, None)
             return None
+        inflight = await _planner_io(self._inflight_snapshot, generated)
         remaining: dict[str, list[str]] = {}
         for platform, words in generated.items():
             if not words:
@@ -1671,14 +1737,14 @@ class KeywordPlanner:
                 continue
             # The prompt history (part of the key) can omit older active
             # work. Exhaustion is not a deliberate empty-array response.
-            available = self._new_keyword_families(words, self._inflight_keywords(platform))
+            available = self._new_keyword_families(words, inflight[platform])
             if not available:
                 self._generation_cache.pop(cache_key, None)
                 return None
             remaining[platform] = available
         return remaining, set(present), copy.deepcopy(explore_domains)
 
-    def _store_generation(
+    async def _store_generation(
         self,
         cache_key: str,
         blocks: list[dict[str, object]],
@@ -1689,6 +1755,7 @@ class KeywordPlanner:
         """Cache only complete replies with reusable work for this history."""
         if not any(generated.values()) and not explore_domains:
             return
+        inflight = await _planner_io(self._inflight_snapshot, generated)
         selected: dict[str, list[str]] = {}
         for block in blocks:
             platform = str(block["platform"])
@@ -1700,7 +1767,7 @@ class KeywordPlanner:
             # but let the next cycle try again. Insertion rechecks live history.
             history = _as_str_list(block.get("recent_keywords"))
             if words:
-                history.extend(self._inflight_keywords(platform))
+                history.extend(inflight[platform])
             fresh = self._new_keyword_families(words, history)
             if words and not fresh:
                 return
@@ -1720,7 +1787,7 @@ class KeywordPlanner:
 
     # ── per-cycle observability ledger (P1.9) ───────────────────────────
 
-    def _emit_cycle_ledger(
+    async def _emit_cycle_ledger(
         self, generated: dict[str, int], digest: str
     ) -> dict[str, dict[str, int]]:
         """Record + log the per-platform production/yield ledger for this cycle.
@@ -1738,12 +1805,14 @@ class KeywordPlanner:
         emitted as one ``logger.info`` structured line. Returns the structured
         ``{platform: {"generated": n, "yield": y}}`` dict.
         """
-        structured: dict[str, dict[str, int]] = {}
-        for platform, count in generated.items():
-            structured[platform] = {
-                "generated": int(count),
-                "yield": self._yield_total(platform),
+
+        def cycle_counts() -> dict[str, dict[str, int]]:
+            return {
+                platform: {"generated": int(count), "yield": self._yield_total(platform)}
+                for platform, count in generated.items()
             }
+
+        structured = await _planner_io(cycle_counts)
         self.last_cycle_ledger = structured
         if structured:
             logger.info(
@@ -1838,7 +1907,7 @@ class KeywordPlanner:
         profile: SoulProfile,
         digest: str,
     ) -> dict[str, int]:
-        due = self._custom_explore_due(platforms, digest)
+        due = await _planner_io(self._custom_explore_due, platforms, digest)
         if not due:
             return {}
         return await self._run_inspiration_stage(
@@ -1848,12 +1917,14 @@ class KeywordPlanner:
             query_kind="explore",
         )
 
-    def _due_platforms(self, digest: str) -> list[str]:
+    def _due_platforms(self, digest: str, ready: set[str] | None = None) -> list[str]:
+        if ready is None:
+            ready = self._grace_inventory_ready.copy()
         low = int(self._discovery.kw_cache_low)
         due: list[str] = []
         custom_explore_due = set(self._custom_explore_due(self._planner_platforms(), digest))
         for platform in self._planner_platforms():
-            cache_below_low = self._count_pending(platform, digest) < low
+            cache_below_low = self._count_pending(platform, digest, ready) < low
             has_deficit = self._real_deficit(platform) > 0
             platform_due = (cache_below_low and has_deficit) or platform in custom_explore_due
             if platform == _BILIBILI and not platform_due and self._bilibili_catalyst():
@@ -1948,13 +2019,14 @@ class KeywordPlanner:
         *,
         digest: str,
         hints_by_platform: dict[str, dict[str, object]],
-    ) -> None:
-        """Prepare safe usable inventory before due calculation.
+    ) -> dict[str, dict[str, int]]:
+        """Return successful reconciliations, including platforms with zero inventory.
 
         Both reconciliation and all-digest counting must be available. Any
         missing/raising capability falls back to the legacy hard-expiration +
         exact-digest count path for that platform.
         """
+        reconciled: dict[str, dict[str, int]] = {}
         reconcile = getattr(self._db, "reconcile_pending_keyword_digests", None)
         count_all = getattr(self._db, "count_pending_keywords_all_digests", None)
         grace_hours = int(getattr(self._discovery, "keyword_digest_grace_hours", 0))
@@ -1999,9 +2071,7 @@ class KeywordPlanner:
                 )
                 self._legacy_expire_pending(platform, digest)
                 continue
-            self._grace_inventory_ready.add(platform)
-            if any(ledger.values()):
-                self.last_digest_grace_ledger[platform] = ledger
+            reconciled[platform] = ledger
             if any(ledger[key] for key in ledger if key != "current"):
                 logger.info(
                     "keyword digest reconciliation: platform=%s current=%d reused=%d "
@@ -2014,14 +2084,16 @@ class KeywordPlanner:
                     ledger["expired_excess"],
                 )
 
+        return reconciled
+
     def _legacy_expire_pending(self, platform: str, digest: str) -> None:
         try:
             self._db.expire_pending_by_digest(platform, digest)
         except Exception:
             logger.exception("expire_pending_by_digest failed for %s", platform)
 
-    def _count_pending(self, platform: str, digest: str) -> int:
-        if platform in self._grace_inventory_ready:
+    def _count_pending(self, platform: str, digest: str, ready: set[str]) -> int:
+        if platform in ready:
             try:
                 return int(
                     self._db.count_pending_keywords_all_digests(
@@ -2034,7 +2106,7 @@ class KeywordPlanner:
                     "all-digest pending count failed for %s; using hard expiration",
                     platform,
                 )
-                self._grace_inventory_ready.discard(platform)
+                ready.discard(platform)
                 self._legacy_expire_pending(platform, digest)
         try:
             return int(self._db.count_pending_keywords(platform, digest))
@@ -2042,10 +2114,14 @@ class KeywordPlanner:
             logger.exception("count_pending_keywords failed for %s", platform)
             return 0
 
-    def _history(self, platform: str, *, keyword_kind: str = "regular") -> list[str]:
+    def _history(
+        self, platform: str, *, keyword_kind: str = "regular", ready: set[str] | None = None
+    ) -> list[str]:
+        if ready is None:
+            ready = self._grace_inventory_ready
         include_pending = (
             keyword_kind == "regular"
-            and platform in self._grace_inventory_ready
+            and platform in ready
             and int(getattr(self._discovery, "keyword_digest_grace_hours", 0)) > 0
         )
         try:

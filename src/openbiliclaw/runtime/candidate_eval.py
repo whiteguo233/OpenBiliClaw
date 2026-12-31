@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from openbiliclaw.llm.base import classify_llm_failure_kind
+from openbiliclaw.runtime.task_registry import finish_thread_work
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ class CandidateEvalCoordinator:
         pipeline: Any,
         snapshot_provider: Any,
         profile_provider: Any,
+        async_snapshot_provider: Callable[[], Awaitable[CandidateEvalSnapshot]] | None = None,
         worker_count: int = 3,
         batch_size: int = 30,
         supply_callback: Any | None = None,
@@ -103,6 +105,7 @@ class CandidateEvalCoordinator:
     ) -> None:
         self.pipeline = pipeline
         self.snapshot_provider = snapshot_provider
+        self.async_snapshot_provider = async_snapshot_provider
         self.profile_provider = profile_provider
         # Pool-share fairness (spec 2026-07-20, D7): a per-tick hook run right
         # before admission — the controller wires its share rebalance + deficit
@@ -128,7 +131,6 @@ class CandidateEvalCoordinator:
         self.time_fn = time_fn
 
         self._wake_event = asyncio.Event()
-        self._generation = 0
         self._workers: dict[asyncio.Task[Any], Any] = {}
         self._supply_task: asyncio.Task[Any] | None = None
         self._post_commit_task: asyncio.Task[Any] | None = None
@@ -157,7 +159,6 @@ class CandidateEvalCoordinator:
     def notify(self, reason: str) -> None:
         """Publish a level-triggered wake-up without losing boundary races."""
 
-        self._generation += 1
         self.last_wake_reason = str(reason)
         self._supply_cooldown_until = 0.0
         resume_notification = self._resume_notification(reason)
@@ -188,6 +189,8 @@ class CandidateEvalCoordinator:
         self.notify("startup")
         try:
             while not self._stopping:
+                # Preserve wakeups that arrive while a database worker is busy.
+                self._wake_event.clear()
                 try:
                     await self._commit_finished_workers()
                     if self._stopping:
@@ -195,7 +198,9 @@ class CandidateEvalCoordinator:
 
                     await self._settle_supply_task()
                     await self._settle_post_commit_task()
-                    if self.work_allowed is not None and not bool(self.work_allowed()):
+                    if self.work_allowed is not None and not await asyncio.to_thread(
+                        self.work_allowed
+                    ):
                         self.state = "paused"
                         await self._wait_for_activity(self.safety_wake_seconds)
                         continue
@@ -213,15 +218,22 @@ class CandidateEvalCoordinator:
                     self._backoff_until = 0.0
 
                     await self._refresh_evaluation_context()
-                    self._run_pre_admit_hook()
-                    snapshot = self._snapshot()
+                    if self.pre_admit_hook is not None:
+                        await finish_thread_work(asyncio.to_thread(self._run_pre_admit_hook))
+                    snapshot = await self._snapshot_async()
+                    if self._stopping:
+                        break
                     self._admit_evaluated(snapshot)
-                    snapshot = self._snapshot()
+                    snapshot = await self._snapshot_async()
+                    if self._stopping:
+                        break
                     if self._projected_inventory(snapshot) >= snapshot.target:
                         self.state = "idle"
                     else:
-                        coalescing_wait = self._fill_open_slots()
-                        snapshot = self._snapshot()
+                        coalescing_wait = await self._fill_open_slots()
+                        snapshot = await self._snapshot_async()
+                        if self._stopping:
+                            break
                         if not self._workers and snapshot.pending_eval <= 0:
                             supply_cooldown_remaining = self._supply_cooldown_until - now
                             if supply_cooldown_remaining > 0:
@@ -317,6 +329,11 @@ class CandidateEvalCoordinator:
             "candidate_eval_last_rejected": self.last_rejected,
         }
 
+    async def _snapshot_async(self) -> CandidateEvalSnapshot:
+        if self.async_snapshot_provider is not None:
+            return await self.async_snapshot_provider()
+        return self._snapshot()
+
     def _snapshot(self) -> CandidateEvalSnapshot:
         value = self.snapshot_provider()
         if isinstance(value, CandidateEvalSnapshot):
@@ -353,9 +370,11 @@ class CandidateEvalCoordinator:
         except Exception:
             logger.warning("input budget recovery context unavailable")
 
-    def _fill_open_slots(self) -> float | None:
+    async def _fill_open_slots(self) -> float | None:
         while not self._stopping and len(self._workers) < self.worker_count:
-            snapshot = self._snapshot()
+            snapshot = await self._snapshot_async()
+            if self._stopping:
+                return None
             if self._projected_inventory(snapshot) >= snapshot.target or snapshot.pending_eval <= 0:
                 return None
             claim_ready = getattr(self.pipeline, "claim_ready_batch", None)
@@ -422,19 +441,21 @@ class CandidateEvalCoordinator:
     async def _commit_finished_workers(self) -> None:
         done = [task for task in self._workers if task.done()]
         for task in done:
-            claim = self._workers.pop(task)
-            try:
-                outcome = task.result()
-            except asyncio.CancelledError:
+            if self._stopping or task not in self._workers:
+                return
+            claim = self._workers[task]
+            if task.cancelled():
+                del self._workers[task]
                 self._release_once(claim, reason="evaluation cancelled", cancelled=True)
-                continue
-            except Exception as exc:
-                self._release_once(claim, reason=str(exc))
-                self._record_failure(exc)
                 continue
 
             try:
-                snapshot = self._snapshot()
+                # Keep the claim visible to stop() while waiting for SQLite.
+                outcome = task.result()
+                snapshot = await self._snapshot_async()
+                if self._stopping or task not in self._workers:
+                    return
+                del self._workers[task]
                 admission_headroom = max(
                     0,
                     snapshot.target
@@ -446,13 +467,17 @@ class CandidateEvalCoordinator:
                     admission_limit=admission_headroom,
                 )
             except asyncio.CancelledError:
+                self._workers.pop(task, None)
                 self._release_once(claim, reason="evaluation cancelled", cancelled=True)
                 raise
             except Exception as exc:
+                self._workers.pop(task, None)
                 self._release_once(claim, reason=str(exc))
                 self._record_failure(exc)
                 continue
 
+            if self._stopping:
+                return
             self.last_batch_seconds = float(getattr(outcome, "elapsed_seconds", 0.0) or 0.0)
             self.last_cached = int(result.get("cached", 0))
             self.last_rejected = int(result.get("rejected", 0))
@@ -554,9 +579,7 @@ class CandidateEvalCoordinator:
         return self._backoff_until - now
 
     async def _wait_for_activity(self, timeout: float) -> None:
-        observed_generation = self._generation
-        self._wake_event.clear()
-        if observed_generation != self._generation:
+        if self._stopping or self._wake_event.is_set():
             return
         wake_task = asyncio.create_task(self._wake_event.wait())
         waiters: set[asyncio.Task[Any]] = {wake_task, *self._workers.keys()}

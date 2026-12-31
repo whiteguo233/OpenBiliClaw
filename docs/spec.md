@@ -473,6 +473,10 @@ Windows 主 API、推荐及图片进程 → Uvicorn + 当前 Proactor 的 Accept
   使用代理的普通封面 → 同代理并行查询 A 和 AAAA，Cloudflare 不可用时改查 Google
   仅发送域名，两个解析服务共享 5 秒。拒绝非公网和不合法回答
 
+发现进程 / 账号同步进程 → 独立心跳 → API 按循环临时接管 → 连续两次恢复后归还
+  刷新控制器 → 后台线程检查库存与来源缺口，处理关键词读写
+  库存维护线程 → 分批恢复和裁剪 → 无净进展时等待库存变化或 10 分钟巡检
+
 runtime-stream clients → API PresenceTracker (connect/disconnect; 20s heartbeat)
                       → atomic data/runtime/extension_presence.json (60s active lease)
                       → full/discovery worker presence gate → browser task queues

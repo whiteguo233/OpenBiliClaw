@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -162,7 +163,7 @@ def test_effective_candidate_eval_workers_reserves_one_llm_slot() -> None:
     assert effective_candidate_eval_workers(0, 99) == 1
 
 
-def test_coordinator_uses_pipeline_coalescing_claim() -> None:
+async def test_coordinator_uses_pipeline_coalescing_claim() -> None:
     pipeline = _FakeStagedPipeline(candidate_count=3)
     ready_calls: list[int] = []
 
@@ -174,7 +175,7 @@ def test_coordinator_uses_pipeline_coalescing_claim() -> None:
     pipeline.eval_ready_in_seconds = lambda *, limit: 42.0  # type: ignore[attr-defined]
     coordinator = _coordinator(pipeline, worker_count=1)
 
-    delay = coordinator._fill_open_slots()  # noqa: SLF001
+    delay = await coordinator._fill_open_slots()  # noqa: SLF001
 
     assert ready_calls == [30]
     assert delay == pytest.approx(42.0)
@@ -501,6 +502,11 @@ async def test_coordinator_runs_pre_admit_hook_before_admission_each_tick() -> N
     pipeline.evaluated_pending_admission = 5
     events: list[str] = []
     original_admit = pipeline.admit_evaluated
+    hook_threads: list[int] = []
+
+    def _hook() -> None:
+        events.append("hook")
+        hook_threads.append(threading.get_ident())
 
     def _spy_admit(*, limit: int) -> dict[str, int]:
         events.append("admit")
@@ -519,7 +525,7 @@ async def test_coordinator_runs_pre_admit_hook_before_admission_each_tick() -> N
             admitted_pending_copy=pipeline.admitted_pending_copy,
         ),
         profile_provider=lambda: object(),
-        pre_admit_hook=lambda: events.append("hook"),
+        pre_admit_hook=_hook,
         safety_wake_seconds=60.0,
     )
     task = asyncio.create_task(coordinator.run_forever())
@@ -529,6 +535,7 @@ async def test_coordinator_runs_pre_admit_hook_before_admission_each_tick() -> N
     await coordinator.stop()
     await task
 
+    assert threading.get_ident() not in hook_threads
     assert events[0] == "hook"
     assert events[:2] == ["hook", "admit"]
 
@@ -568,6 +575,62 @@ async def test_serial_worker_commits_use_remaining_copy_aware_headroom() -> None
     assert admitted == [10]
     await coordinator.stop()
     await task
+
+
+@pytest.mark.asyncio
+async def test_cancel_waits_for_pre_admission_write_before_handing_back() -> None:
+    pipeline = _FakeStagedPipeline(candidate_count=0)
+    coordinator = _coordinator(pipeline)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def maintain() -> None:
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+
+    coordinator.pre_admit_hook = maintain
+    task = asyncio.create_task(coordinator.run_forever())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished.is_set()
+    assert not pipeline.admit_limits
+
+
+@pytest.mark.asyncio
+async def test_stop_during_commit_snapshot_releases_all_claims_without_admission() -> None:
+    pipeline = _FakeStagedPipeline(candidate_count=60)
+    coordinator = _coordinator(pipeline, worker_count=2)
+    await coordinator._fill_open_slots()  # noqa: SLF001
+    pipeline.finish(0, cached=10)
+    pipeline.finish(1, cached=10)
+    await asyncio.gather(*coordinator._workers)  # noqa: SLF001
+    reading = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def delayed_snapshot() -> CandidateEvalSnapshot:
+        reading.set()
+        await resume.wait()
+        return coordinator.snapshot_provider()
+
+    coordinator.async_snapshot_provider = delayed_snapshot
+    commit = asyncio.create_task(coordinator._commit_finished_workers())  # noqa: SLF001
+    async with asyncio.timeout(2):
+        await reading.wait()
+        await coordinator.stop()
+        resume.set()
+        await commit
+    assert pipeline.completion_limits == []
+    assert sorted(pipeline.released_tokens) == ["claim-0", "claim-1"]
+    assert pipeline.pending_eval == 60
 
 
 @pytest.mark.asyncio

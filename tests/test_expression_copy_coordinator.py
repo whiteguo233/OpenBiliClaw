@@ -315,6 +315,28 @@ async def test_stop_consumes_already_failed_callback_without_raising() -> None:
 
 
 @pytest.mark.asyncio
+async def test_expression_copy_can_resume_after_worker_handback() -> None:
+    pending = _Pending(0)
+    drained = asyncio.Event()
+
+    async def drain(limit: int) -> int:
+        pending.value = 0
+        drained.set()
+        return limit
+
+    coordinator = _coordinator(pending, drain)
+    for _ in range(2):
+        drained.clear()
+        pending.value = 8
+        task = asyncio.create_task(coordinator.run_forever())
+        try:
+            await asyncio.wait_for(drained.wait(), timeout=2)
+        finally:
+            await coordinator.stop()
+            await asyncio.wait_for(task, timeout=2)
+
+
+@pytest.mark.asyncio
 async def test_stale_generation_notification_cannot_wake_replacement() -> None:
     old_pending = _Pending(0)
     new_pending = _Pending(0)

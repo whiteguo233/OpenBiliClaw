@@ -11240,6 +11240,8 @@ class Database:
         conn: sqlite3.Connection,
         *,
         deficit: int,
+        available_rows: Sequence[Mapping[str, Any]],
+        raw_rows: Sequence[Mapping[str, Any]],
         source_share_quotas: Mapping[str, int],
         xhs_self_nickname: str,
         max_restore: int = _POOL_MAINTENANCE_BATCH_SIZE,
@@ -11262,21 +11264,28 @@ class Database:
         if clean_deficit <= 0 or clean_limit <= 0:
             return []
 
-        available_rows = self._load_available_pool_candidate_rows_on(
-            conn,
-            xhs_self_nickname=xhs_self_nickname,
-            _viewed_content_keys=_viewed_content_keys,
-            _now=_now,
-            _delight_threshold=_delight_threshold,
-        )
         desired_available = len(available_rows) + clean_deficit
         current_family_count: dict[str, int] = defaultdict(int)
         current_topic_count: dict[str, int] = defaultdict(int)
-        for row in available_rows:
-            current_family_count[_pool_row_source_family(row)] += 1
-            topic = str(row.get("topic_group", "") or "").strip().lower()
+        for available in available_rows:
+            current_family_count[_pool_row_source_family(available)] += 1
+            topic = str(available.get("topic_group", "") or "").strip().lower()
             if topic:
                 current_topic_count[topic] += 1
+
+        # Source trimming counts all ready rows, including those outside the
+        # visible topic window and those reserved for delight. Restoring into
+        # their slots can suppress an existing reserve every batch (#391).
+        # Keep the global-gap fallback only where no reserve would be displaced.
+        ready_count: dict[str, int] = defaultdict(int)
+        for raw in raw_rows:
+            if self._content_is_ready_reserve(raw):
+                ready_count[_pool_row_source_family(raw)] += 1
+        restore_limits = {
+            family: quota - ready_count[family]
+            for family, quota in source_share_quotas.items()
+            if quota == 0 or ready_count[family] > current_family_count[family]
+        }
 
         where_clause, where_params = self._pool_servable_where_clause_on(
             conn,
@@ -11327,7 +11336,8 @@ class Database:
             fillable_rows = [
                 row
                 for row in remaining_rows
-                if current_topic_count[str(row.get("topic_group", "") or "").strip().lower()]
+                if restore_limits.get(_pool_row_source_family(row), 1) > 0
+                and current_topic_count[str(row.get("topic_group", "") or "").strip().lower()]
                 < availability_topic_cap
             ]
             if not fillable_rows:
@@ -11362,7 +11372,10 @@ class Database:
                 topic = str(row.get("topic_group", "") or "").strip().lower()
                 simulated_available += 1
                 current_topic_count[topic] += 1
-                current_family_count[_pool_row_source_family(row)] += 1
+                family = _pool_row_source_family(row)
+                current_family_count[family] += 1
+                if family in restore_limits:
+                    restore_limits[family] -= 1
         return restored_ids
 
     def maintain_pool_inventory(
@@ -11479,10 +11492,13 @@ class Database:
             )
             available_before = len(before_rows)
             snapshot_acquired = True
-            raw_before = self._count_pool_raw_material_on(
+            raw_rows = self._load_pool_raw_material_rows_on(
                 conn,
                 _viewed_content_keys=viewed_content_keys,
                 _now=maintenance_now,
+            )
+            raw_before = len(raw_rows) + len(
+                self._load_temporally_eligible_admission_waiting_rows_on(conn, _now=maintenance_now)
             )
             protected_ids = {
                 str(row["bvid"]) for row in before_rows[: min(len(before_rows), clean_target)]
@@ -11500,6 +11516,8 @@ class Database:
                 recovered_ids = self._recover_suppressed_pool_inventory_on(
                     conn,
                     deficit=max(0, clean_target - available_before),
+                    available_rows=before_rows,
+                    raw_rows=raw_rows,
                     source_share_quotas=clean_source_quotas,
                     xhs_self_nickname=xhs_self_nickname,
                     max_restore=recovery_budget,
@@ -11586,7 +11604,9 @@ class Database:
             phase_started = time.perf_counter()
             source_plan = self._plan_source_trim_on(
                 conn,
-                protected_ids=protected_ids,
+                # Suppressing the reserved delight leaders would immediately
+                # promote another slice of the ordinary pool at the next scan.
+                protected_ids=protected_ids.union(delight_threshold.bvids),
                 source_share_quotas=clean_source_quotas,
                 _viewed_content_keys=viewed_content_keys,
                 _now=maintenance_now,

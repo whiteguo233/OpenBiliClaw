@@ -27,12 +27,37 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
 
 logger = logging.getLogger(__name__)
+
+
+_T = TypeVar("_T")
+
+
+async def finish_thread_work(
+    operation: Coroutine[Any, Any, _T], *, on_cancel: Callable[[_T], None] | None = None
+) -> _T:
+    """Drain a thread operation before cancellation releases its owner's lock.
+
+    If a worker acquired a resource, return it off-loop even when the caller
+    was cancelled before receiving the result.
+    """
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            result = await task
+            if on_cancel is not None:
+                await asyncio.to_thread(on_cancel, result)
+        except Exception:
+            # A late worker failure must not turn shutdown into a normal retry.
+            logger.warning("Thread operation failed during cancellation", exc_info=True)
+        raise
 
 
 class BackgroundTaskRegistry:

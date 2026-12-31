@@ -354,9 +354,9 @@ def _schedule_delegated_loop_takeover(ctx: Any, app: FastAPI) -> None:
     "delegated" forever.
 
     The watchdog waits out a cold-start grace period, then takes ownership of
-    any loop whose owner is not heartbeating. Takeover is once per process
-    lifetime so a flapping child cannot start and stop discovery underneath
-    live HTTP traffic.
+    each missing loop independently until its worker recovers. Only the
+    temporary tasks are touched. A full restart would also start auto-update
+    and post-reload work, and interrupt a second, still-needed fallback.
     """
 
     existing = getattr(app.state, "delegated_takeover_task", None)
@@ -376,58 +376,60 @@ def _schedule_delegated_loop_takeover(ctx: Any, app: FastAPI) -> None:
     )
 
 
-async def _delegated_loop_takeover_loop(ctx: Any, app: FastAPI) -> None:
-    """Poll the delegated owners and take over the ones that never reported."""
+_DELEGATED_LOOP_OWNERS = {"refresh": "runtime_controller", "account_sync": "account_sync_service"}
 
+
+def _local_delegated_loops(app: FastAPI) -> frozenset[str]:
+    return frozenset(
+        name
+        for name in _DELEGATED_LOOP_OWNERS
+        if (task := getattr(app.state, f"{name}_task", None)) is not None and not task.done()
+    )
+
+
+async def _delegated_loop_takeover_loop(ctx: Any, app: FastAPI) -> None:
+    """Reconcile each owner until shutdown, including repeated child outages."""
     remaining = max(
         0.0,
         _DELEGATED_TAKEOVER_GRACE_SECONDS - (time.monotonic() - _DELEGATED_OWNER_GRACE_STARTED_AT),
     )
     await asyncio.sleep(remaining)
-    health_fn = getattr(ctx, "delegated_owner_health", None)
-    if not callable(health_fn):
-        return
+    recovered: set[str] = set()
     while True:
         try:
-            health = health_fn()
-        except Exception:
-            logger.debug("Delegated owner health probe failed", exc_info=True)
-            return
-        if not isinstance(health, dict):
-            return
-        missing = [name for name, alive in health.items() if not alive]
-        if missing:
+            local = _local_delegated_loops(app)
+            health = await asyncio.to_thread(ctx.delegated_owner_health, recovering=local)
+            # Two consecutive fresh samples avoid handing back to a worker
+            # that published only a startup heartbeat before stalling again.
+            fresh = {name for name in local if health.get(name) is True}
+            for name in recovered & fresh:
+                await ctx.task_registry.cancel(f"{name}_loop")
+                task = getattr(app.state, f"{name}_task")
+                if task.done():
+                    setattr(app.state, f"{name}_task", None)
+                    logger.info("Returned delegated %s loop to recovered worker", name)
+            recovered = fresh
             await _take_over_delegated_loops(ctx, app, health)
-            return
+        except Exception:
+            recovered.clear()
+            logger.exception("Delegated loop ownership check failed, will retry")
         await asyncio.sleep(_DELEGATED_TAKEOVER_POLL_SECONDS)
 
 
 async def _take_over_delegated_loops(ctx: Any, app: FastAPI, health: dict[str, bool]) -> None:
-    """Run the loops this process had delegated to a worker that is now dead."""
-
-    missing = ", ".join(name for name, alive in health.items() if not alive)
-    logger.error(
-        "Delegated background loop owner(s) [%s] have no live heartbeat after %.0fs; "
-        "this API process is taking those loops over for the rest of its lifetime "
-        "(they were running in no process, so nothing could refill the pool)",
-        missing,
-        _DELEGATED_TAKEOVER_GRACE_SECONDS,
-    )
-    restart = getattr(ctx, "restart_background_tasks", None)
-    if not callable(restart):
-        logger.error("Cannot take over delegated loops: no restart_background_tasks")
-        return
-    try:
-        await restart(
-            app,
-            start_refresh_controller=not bool(health.get("refresh", True)),
-            start_account_sync=not bool(health.get("account_sync", True)),
-        )
-    except Exception:
-        logger.exception("Delegated loop takeover failed; discovery remains stopped")
-        return
-    app.state.delegated_takeover_active = True
-    logger.warning("Delegated loop takeover complete; this process now runs [%s]", missing)
+    """Start only missing delegated loops and keep any still-running fallback."""
+    local = _local_delegated_loops(app)
+    for name, owner in _DELEGATED_LOOP_OWNERS.items():
+        if name in local or health.get(name) is not False:
+            continue
+        run = getattr(getattr(ctx, owner, None), "run_forever", None)
+        if not callable(run):
+            logger.error("Cannot take over delegated %s loop, missing %s", name, owner)
+            continue
+        task = ctx.task_registry.track(f"{name}_loop", run())
+        setattr(app.state, f"{name}_task", task)
+        logger.warning("Worker heartbeat stale, API temporarily running %s loop", name)
+    app.state.delegated_takeover_active = bool(_local_delegated_loops(app))
 
 
 def _config_llm_probe_timeout_seconds(configured_timeout: object) -> float:
@@ -10093,6 +10095,11 @@ def create_app(
             event_recovery_task.cancel()
             with suppress(asyncio.CancelledError):
                 await event_recovery_task
+        watchdog = getattr(app.state, "delegated_takeover_task", None)
+        if watchdog is not None:
+            watchdog.cancel()
+            with suppress(asyncio.CancelledError):
+                await watchdog
         refresh_task = getattr(app.state, "refresh_task", None)
         if refresh_task is not None:
             refresh_task.cancel()

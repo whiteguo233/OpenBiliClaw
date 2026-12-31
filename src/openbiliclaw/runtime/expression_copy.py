@@ -51,7 +51,7 @@ class ExpressionCopyCoordinator:
         self._first_pending_at: float | None = None
         self._retry_not_before = 0.0
         self._wake_event = asyncio.Event()
-        self._generation = 0
+        self._started = False
         self._copy_task: asyncio.Task[int] | None = None
         self._running = False
         self._stopping = False
@@ -71,7 +71,6 @@ class ExpressionCopyCoordinator:
             self._paused = False
             self._retry_not_before = 0.0
             logger.info("expression copy resumed on %s", reason)
-        self._generation += 1
         self.last_wake_reason = str(reason)
         if self._first_pending_at is None:
             self._first_pending_at = float(self.time_fn())
@@ -80,22 +79,30 @@ class ExpressionCopyCoordinator:
     async def run_forever(self) -> None:
         """Run one collector/copy task until :meth:`stop` is called."""
 
-        if self._running or self._stopping:
+        if self._running or (self._stopping and not self._started):
             return
+        # After a temporary API takeover stops, the same controller may own
+        # another outage. Still respect stop() before the first scheduled run.
+        self._stopping = False
+        self._started = True
         self._running = True
         self.notify("startup")
         try:
             while not self._stopping:
+                # Preserve wakeups that arrive while a database worker is busy.
+                self._wake_event.clear()
                 if self._copy_task is not None and self._copy_task.done():
                     await self._settle_copy_task()
                     if self._stopping:
                         break
-                if self.work_allowed is not None and not bool(self.work_allowed()):
+                if self.work_allowed is not None and not await asyncio.to_thread(self.work_allowed):
                     self.state = "paused"
                     await self._wait_for_activity(self.safety_wake_seconds)
                     continue
 
-                pending = self._pending_count()
+                pending = await asyncio.to_thread(self._pending_count)
+                if self._stopping:
+                    break
                 now = float(self.time_fn())
                 if self._copy_task is None:
                     self._schedule(pending=pending, now=now)
@@ -189,7 +196,7 @@ class ExpressionCopyCoordinator:
                     "expression copy paused on %s (pending=%d); waiting for a "
                     "startup/config_*/manual_* wake: %s",
                     kind,
-                    self._pending_count(),
+                    await asyncio.to_thread(self._pending_count),
                     self.last_error,
                 )
             elif kind in {
@@ -214,7 +221,7 @@ class ExpressionCopyCoordinator:
                     "(pending=%d, streak=%d): %s",
                     kind,
                     backoff_delay,
-                    self._pending_count(),
+                    await asyncio.to_thread(self._pending_count),
                     self._transient_streak,
                     self.last_error,
                 )
@@ -223,13 +230,13 @@ class ExpressionCopyCoordinator:
                 logger.info(
                     "expression copy recovered: completed=%d pending=%d",
                     completed,
-                    self._pending_count(),
+                    await asyncio.to_thread(self._pending_count),
                 )
             self.last_error = ""
             self._transient_streak = 0
         self.last_completed = completed
         now = float(self.time_fn())
-        pending = self._pending_count()
+        pending = await asyncio.to_thread(self._pending_count)
         if failure_kind in {
             "rate_limited",
             "budget_exhausted",
@@ -261,9 +268,7 @@ class ExpressionCopyCoordinator:
             self._first_pending_at = now if 0 < pending < self.min_items else None
 
     async def _wait_for_activity(self, now: float) -> None:
-        observed_generation = self._generation
-        self._wake_event.clear()
-        if observed_generation != self._generation:
+        if self._stopping or self._wake_event.is_set():
             return
         delay = self.safety_wake_seconds
         if self._copy_task is None and self._deadline > now:

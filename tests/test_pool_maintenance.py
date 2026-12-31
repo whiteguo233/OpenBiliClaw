@@ -842,6 +842,52 @@ def test_recover_suppressed_allows_over_quota_source_to_fill_global_gap(
     )
 
 
+def test_recovery_does_not_trade_reserved_delights_for_suppressed_rows(tmp_path: Path) -> None:
+    """A new top slice must not replace the old one on every quota scan (#391)."""
+    db = _database(tmp_path)
+    for index in range(25):
+        bvid = f"BV_QUOTA_{index:02d}"
+        _seed_ready(db, bvid, topic_group=bvid)
+        db.update_delight_score(
+            bvid, delight_score=0.95, delight_reason="测试推荐文案", delight_hook="测试主题"
+        )
+        if index >= 20:
+            _suppress(db, bvid)
+    assert db.count_pool_candidates() == 18
+    for _ in range(3):
+        result = db.maintain_pool_inventory(
+            target=20,
+            raw_ceiling=40,
+            source_share_quotas={"bilibili": 15, "zhihu": 5},
+            max_mutations=3,
+        )
+        assert not result.rolled_back
+        assert result.recovered_suppressed == result.trimmed_ready_reserve == 0
+        assert result.mutation_count == 0
+        assert not result.has_more
+        assert db.count_pool_candidates() == 18
+
+
+def test_recovery_stops_when_ready_reserves_exhaust_source_quota(tmp_path: Path) -> None:
+    db = _database(tmp_path)
+    for index in range(4):
+        _seed_ready(db, f"BV_SAME_TOPIC_{index}", topic_group="same")
+    for index in range(3):
+        bvid = f"BV_RECOVER_QUOTA_{index}"
+        _seed_ready(db, bvid, topic_group=bvid)
+        _suppress(db, bvid)
+    result = db.maintain_pool_inventory(
+        target=7,
+        raw_ceiling=20,
+        source_share_quotas={"bilibili": 5, "zhihu": 2},
+        max_per_topic_group=7,
+    )
+    assert result.recovered_suppressed == 1
+    assert result.trimmed_ready_reserve == 0
+    assert result.available_after == 4
+    assert not result.has_more
+
+
 def test_recover_suppressed_uses_seen_filtered_topic_headroom_without_oscillation(
     tmp_path: Path,
 ) -> None:

@@ -37,6 +37,7 @@ from openbiliclaw.runtime.presence import (
     manual_peak_active,
 )
 from openbiliclaw.runtime.source_policy import SOURCE_ORDER as _PLATFORM_SOURCE_ORDER
+from openbiliclaw.runtime.task_registry import finish_thread_work
 from openbiliclaw.soul.avoidance_speculator import choose_next_avoidance_candidate
 from openbiliclaw.soul.speculator import (
     _normalize_probe_mode,
@@ -506,6 +507,7 @@ class ContinuousRefreshController:
         init=False,
     )
     _last_pool_maintenance_scan_at: datetime | None = field(default=None, init=False)
+    _pool_maintenance_stalled: bool = field(default=False, init=False)
     _last_empty_plan_diag_at: datetime | None = field(default=None, init=False)
     _last_empty_plan_fingerprint: tuple[int] | None = field(default=None, init=False)
     _suppressed_empty_plan_count: int = field(default=0, init=False)
@@ -583,7 +585,9 @@ class ContinuousRefreshController:
         allowed = background_llm_work_allowed(
             self.scheduler_config,
             self.presence,
-            pool_available=None if maintenance else self._peak_refill_pool_available(),
+            pool_available=(
+                self._peak_refill_pool_available() if peak_active and not maintenance else None
+            ),
             peak_active=peak_active,
         )
         if allowed:
@@ -624,7 +628,7 @@ class ContinuousRefreshController:
         if self._peak_pool_available_at and now - self._peak_pool_available_at < 30:
             return self._peak_pool_available
         try:
-            counts = self._pool_readiness_counts()
+            counts = self._read_pool_readiness()
             available = int(counts.get("available", 0) or 0)
         except Exception:
             logger.debug("peak pool available read failed", exc_info=True)
@@ -735,8 +739,8 @@ class ContinuousRefreshController:
             return ""
         return str(info.get("nickname", "") or "").strip()
 
-    def _pool_readiness_counts(self) -> dict[str, int]:
-        """Return normalized pool readiness counts for status payloads."""
+    def _read_pool_readiness(self) -> dict[str, int]:
+        """Read counts without touching asyncio waiters from a database thread."""
         nickname = self._xhs_self_nickname()
         try:
             readiness = self.database.count_pool_readiness(xhs_self_nickname=nickname)
@@ -752,6 +756,11 @@ class ContinuousRefreshController:
                 "pending_eval": 0,
                 "evaluated_pending": 0,
             }
+        return counts
+
+    def _pool_readiness_counts(self) -> dict[str, int]:
+        """Return normalized pool readiness counts for status payloads."""
+        counts = self._read_pool_readiness()
         self._update_llm_inventory_state(counts["available"])
         return counts
 
@@ -782,9 +791,11 @@ class ContinuousRefreshController:
         except Exception:
             logger.debug("isolated runtime pool status read failed", exc_info=True)
             readiness = None
-        if readiness is None:
-            return await asyncio.to_thread(self._pool_readiness_counts)
-        counts = self._normalize_pool_readiness(readiness)
+        counts = (
+            await asyncio.to_thread(self._read_pool_readiness)
+            if readiness is None
+            else self._normalize_pool_readiness(readiness)
+        )
         self._update_llm_inventory_state(counts["available"])
         return counts
 
@@ -960,7 +971,7 @@ class ContinuousRefreshController:
         ``refresh_if_needed`` entry does, so callers reaching it from
         different paths can't double-acquire.
         """
-        if not self._llm_work_allowed():
+        if not await asyncio.to_thread(self._llm_work_allowed):
             return {"refreshed": False, "strategies": [], "reason": "llm_paused"}
 
         if self._refresh_lock.locked():
@@ -1000,7 +1011,7 @@ class ContinuousRefreshController:
                     planner.bind_deficit_source(self)
                     await planner.run_once()
                 custom_results = await self._tick_custom_source_producers()
-            plan = self._build_refresh_plan(state)
+            plan = await asyncio.to_thread(self._build_refresh_plan, state)
             if not plan:
                 result: dict[str, object] = {
                     "refreshed": False,
@@ -1075,7 +1086,7 @@ class ContinuousRefreshController:
             for source, label, producer in init_producers:
                 if sources is None or source not in sources:
                     continue
-                current = self.database.count_pool_candidates()
+                current = await asyncio.to_thread(self.database.count_pool_candidates)
                 self._update_llm_inventory_state(current)
                 if current < target and producer is not None:
                     await _report(0, 4, f"正在基于完整画像发现 {label} 内容")
@@ -1110,13 +1121,14 @@ class ContinuousRefreshController:
             # strategy bundle as an accidental fallback.
             bili_plan = _INIT_DISCOVERY_PLAN if sources is None or "bilibili" in sources else []
             for strategies in bili_plan:
-                current = self.database.count_pool_candidates()
+                current = await asyncio.to_thread(self.database.count_pool_candidates)
                 self._update_llm_inventory_state(current)
                 if current >= target:
                     break
                 await _report(0, 4, "正在基于完整画像生成发现方向并抓取候选")
                 request_limit = max(20, target - current)
-                pool_snapshot = self._build_init_pool_snapshot(
+                pool_snapshot = await asyncio.to_thread(
+                    self._build_init_pool_snapshot,
                     profile,
                     current_pool_count=current,
                     target_pool_count=target,
@@ -1129,7 +1141,7 @@ class ContinuousRefreshController:
                     pool_snapshot=pool_snapshot,
                 )
                 discovered_count += len(discovered)
-                current = self.database.count_pool_candidates()
+                current = await asyncio.to_thread(self.database.count_pool_candidates)
                 self._update_llm_inventory_state(current)
                 await _report(
                     2,
@@ -1148,7 +1160,7 @@ class ContinuousRefreshController:
                     except Exception as exc:
                         copy_error = exc
                         copied = max(0, int(getattr(exc, "completed", 0) or 0))
-                    current = self.database.count_pool_candidates()
+                    current = await asyncio.to_thread(self.database.count_pool_candidates)
                     self._update_llm_inventory_state(current)
                     await _report(
                         3,
@@ -1159,13 +1171,15 @@ class ContinuousRefreshController:
                 if current >= target:
                     break
 
-            available = self.database.count_pool_candidates()
+            available = await asyncio.to_thread(self.database.count_pool_candidates)
             # A one-item cold pool belongs entirely to delight. It is still
             # browseable supply, even though the ordinary-feed count is zero.
             ranked_delights = getattr(self.database, "get_ranked_delight_candidates", None)
             if available <= 0 and callable(ranked_delights):
                 available = len(
-                    ranked_delights(limit=1, include_liked=True, include_delivered=True)
+                    await asyncio.to_thread(
+                        ranked_delights, limit=1, include_liked=True, include_delivered=True
+                    )
                 )
             self._update_llm_inventory_state(available)
             if available <= 0:
@@ -1173,7 +1187,9 @@ class ContinuousRefreshController:
                 count_readiness = getattr(self.database, "count_pool_readiness", None)
                 if callable(count_readiness):
                     with suppress(Exception):
-                        readiness = count_readiness(xhs_self_nickname=self._xhs_self_nickname())
+                        readiness = await asyncio.to_thread(
+                            count_readiness, xhs_self_nickname=self._xhs_self_nickname()
+                        )
                         if isinstance(readiness, dict):
                             pending = int(readiness.get("pending", 0) or 0)
                 if copy_error is not None:
@@ -1298,7 +1314,7 @@ class ContinuousRefreshController:
                 replenished += self._int_state_value(state, "last_replenished_count")
         # Recompute after explicit producer waves; every source shares the same
         # durable inventory and quotas with the established Bilibili plan.
-        plan = self._build_source_replenishment_plan()
+        plan = await asyncio.to_thread(self._build_source_replenishment_plan)
         if plan:
             refresh_result = await self._run_refresh_plan(
                 state=self.memory_manager.load_discovery_runtime_state(),
@@ -1341,26 +1357,31 @@ class ContinuousRefreshController:
 
     async def _manual_custom_source_refresh(self, *, profile: Any) -> dict[str, object] | None:
         """Finish a bounded explicit wave through the ordinary custom producers."""
+        if self.custom_source_producer_provider is None:
+            return None
         sources = [
             source
-            for source in self._normalized_pool_source_shares()
+            for source in await asyncio.to_thread(self._normalized_pool_source_shares)
             if source.startswith("custom_")
         ]
-        if self.custom_source_producer_provider is None or not sources:
+        if not sources:
             return None
-        before = self._pool_readiness_counts()["available"]
+        before = (await self._pool_readiness_counts_async())["available"]
         planner = self.keyword_planner
         if planner is not None and bool(getattr(planner, "enabled", False)):
             from openbiliclaw.sources.workflow_store import WorkflowStore
 
-            store = WorkflowStore(self.database)
-            if any(
-                workflow.get("query_mode") == "interest"
-                and not store.unavailable_reason(workflow["workflow_id"], force=True)
-                for source in sources
-                if self._source_deficit(source) > 0
-                for workflow in store.list_workflows(source)
-            ):
+            def needs_keywords() -> bool:
+                store = WorkflowStore(self.database)
+                return any(
+                    workflow.get("query_mode") == "interest"
+                    and not store.unavailable_reason(workflow["workflow_id"], force=True)
+                    for source in sources
+                    if self._source_deficit(source) > 0
+                    for workflow in store.list_workflows(source)
+                )
+
+            if await asyncio.to_thread(needs_keywords):
                 try:
                     planner.bind_deficit_source(self)
                     planner.bind_soul_engine(self.soul_engine)
@@ -1398,7 +1419,7 @@ class ContinuousRefreshController:
             except Exception:
                 logger.warning("manual custom-source expression copy failed", exc_info=True)
                 failures.append("copy_failed")
-        after = self._pool_readiness_counts()["available"]
+        after = (await self._pool_readiness_counts_async())["available"]
         state = self.memory_manager.load_discovery_runtime_state()
         state.update(
             last_discovered_count=sum(
@@ -1454,9 +1475,12 @@ class ContinuousRefreshController:
         scheduler. Producer/task/pipeline locks, budgets and source quotas
         still apply. Upstream diagnostics stay in the result, not UI prose.
         """
-        if self.instagram_producer is None or self._source_deficit("instagram") <= 0:
+        if (
+            self.instagram_producer is None
+            or await asyncio.to_thread(self._source_deficit, "instagram") <= 0
+        ):
             return None
-        before = self._pool_readiness_counts()["available"]
+        before = (await self._pool_readiness_counts_async())["available"]
         result = await self._tick_platform_producer(
             source_family="instagram", producer=self.instagram_producer, force=True
         )
@@ -1471,7 +1495,13 @@ class ContinuousRefreshController:
                     profile=profile,
                     flush=True,
                     batch_size=self._bounded_one_shot_inline_eval_limit(
-                        max(1, min(self.discovery_limit, self._source_deficit("instagram")))
+                        max(
+                            1,
+                            min(
+                                self.discovery_limit,
+                                await asyncio.to_thread(self._source_deficit, "instagram"),
+                            ),
+                        )
                     ),
                 )
                 if self._int_state_value(drain_result, "failed") > 0:
@@ -1482,7 +1512,7 @@ class ContinuousRefreshController:
                 copy = getattr(self.recommendation_engine, "drain_pending_expression_copy", None)
                 if callable(copy) and not self._post_admission_copy_stage_is_owned(drain_result):
                     await copy(profile=profile, limit=max(1, self.pool_target_count - before))
-        after = self._pool_readiness_counts()["available"]
+        after = (await self._pool_readiness_counts_async())["available"]
         state = self.memory_manager.load_discovery_runtime_state()
         state["last_discovered_count"] = discovered
         state["last_replenished_count"] = max(0, after - before)
@@ -1539,6 +1569,7 @@ class ContinuousRefreshController:
         kwargs = self._pool_maintenance_kwargs()
         bounded = callable(getattr(self.database, "maintain_pool_inventory_async", None))
         last_at_target = False
+        seen: set[tuple[int, int]] = set()
         try:
             for _batch_index in range(_POOL_MAINTENANCE_MAX_BATCHES_PER_TICK if bounded else 1):
                 call_kwargs = dict(kwargs)
@@ -1547,7 +1578,7 @@ class ContinuousRefreshController:
                 maintain = cast("Any", self.database.maintain_pool_inventory)
                 result = maintain(**call_kwargs)
                 last_at_target = self._record_pool_maintenance_result(result)
-                if not bool(getattr(result, "has_more", False)):
+                if not result.has_more or self._maintenance_stalled(result, seen):
                     break
             return last_at_target
         except Exception:
@@ -1641,6 +1672,22 @@ class ContinuousRefreshController:
         return result.at_target
 
     @staticmethod
+    def _maintenance_stalled(result: PoolMaintenanceResult, seen: set[tuple[int, int]]) -> bool:
+        """Stop when another batch cannot move inventory or revisits a cycle."""
+        before = (result.available_before, result.raw_before)
+        after = (result.available_after, result.raw_after)
+        # Repeated 575 -> 600 with unchanged raw inventory (#391) looks
+        # productive within each transaction. The next batch exposes the
+        # cycle. Keep legitimate batches of expiry-only transitions moving.
+        stalled = result.mutation_count == 0 or (
+            result.recovered_suppressed > 0 and (before == after or before in seen)
+        )
+        seen.add(before)
+        if stalled:
+            logger.warning("Pool maintenance stalled at %s -> %s, deferring retry", before, after)
+        return stalled
+
+    @staticmethod
     def _pool_maintenance_fingerprint(
         counts: dict[str, int],
     ) -> tuple[int, int, int, int, int]:
@@ -1676,7 +1723,7 @@ class ContinuousRefreshController:
             return await asyncio.to_thread(self._enforce_pool_cap)
 
         self._last_pool_maintenance_succeeded = False
-        if not force_scan:
+        if not force_scan or self._pool_maintenance_stalled:
             try:
                 pre_counts = await self._read_isolated_pool_readiness()
             except Exception:
@@ -1702,9 +1749,11 @@ class ContinuousRefreshController:
                     )
                     return pool_available >= self.pool_target_count
 
-        kwargs = self._pool_maintenance_kwargs()
+        kwargs = await asyncio.to_thread(self._pool_maintenance_kwargs)
         last_at_target = False
         has_more = False
+        self._pool_maintenance_stalled = False
+        seen: set[tuple[int, int]] = set()
         for _batch_index in range(_POOL_MAINTENANCE_MAX_BATCHES_PER_TICK):
             try:
                 result = await runner(
@@ -1736,8 +1785,11 @@ class ContinuousRefreshController:
             has_more = bool(getattr(result, "has_more", False))
             if not has_more:
                 break
+            if self._maintenance_stalled(result, seen):
+                self._pool_maintenance_stalled = True
+                break
             await asyncio.sleep(0)
-        if has_more:
+        if has_more and not self._pool_maintenance_stalled:
             self._last_pool_maintenance_fingerprint = None
         elif self._last_pool_maintenance_succeeded:
             try:
@@ -1750,6 +1802,12 @@ class ContinuousRefreshController:
                     after_counts
                 )
                 self._last_pool_maintenance_scan_at = self._now()
+                if self._pool_maintenance_stalled:
+                    # The next live delight reservation may already have
+                    # consumed the apparent gain in the transaction snapshot.
+                    available = self._last_pool_maintenance_fingerprint[0]
+                    self._update_llm_inventory_state(available)
+                    return available >= self.pool_target_count
         return last_at_target
 
     def run_startup_maintenance(self) -> None:
@@ -2030,7 +2088,7 @@ class ContinuousRefreshController:
         executed.
         """
 
-        if not self._llm_work_allowed():
+        if not await asyncio.to_thread(self._llm_work_allowed):
             return {
                 "refreshed": False,
                 "strategies": [],
@@ -2303,11 +2361,14 @@ class ContinuousRefreshController:
             ├─ _loop_image_cache_cleanup() 6h  prune consumed+unsaved covers
             └─ _loop_cover_prefetch()    60s   cache fresh-token covers (XHS)
         """
-        self.run_startup_maintenance()
-        if self._llm_work_allowed():
+        if not self._startup_maintenance_completed:
+            with suppress(Exception):
+                await self._enforce_pool_cap_async(force_scan=True)
+                self._startup_maintenance_completed = self._last_pool_maintenance_succeeded
+        if await asyncio.to_thread(self._llm_work_allowed):
             with suppress(Exception):
                 await self.prepare_delight_candidates()
-        self._warn_on_stranded_source_shares()
+        await asyncio.to_thread(self._warn_on_stranded_source_shares)
         # P1.6: give the keyword planner the controller's deficit / catalyst
         # 口径 so it shares the exact in-flight + raw-headroom accounting that
         # drives pool replenishment (it never recounts visible pool rows).
@@ -2414,7 +2475,7 @@ class ContinuousRefreshController:
                     "Init grace period — skipping first refresh tick to let "
                     "Bilibili WBI bucket cool down (next tick will run normally)"
                 )
-            elif not self._llm_work_allowed():
+            elif not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             else:
@@ -2442,7 +2503,7 @@ class ContinuousRefreshController:
         by ``_run_refresh_plan`` so no LLM token double-spend.
         """
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2452,7 +2513,7 @@ class ContinuousRefreshController:
     async def _loop_candidate_eval(self) -> None:
         """Drain pending discovery-candidate raw rows independently of refresh plans."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 logger.debug("candidate eval drain skipped: reason=llm_paused")
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
@@ -2484,7 +2545,9 @@ class ContinuousRefreshController:
             return
         try:
             before_pool_count = int(
-                self.database.count_pool_candidates(xhs_self_nickname=self._xhs_self_nickname())
+                await asyncio.to_thread(
+                    self.database.count_pool_candidates, xhs_self_nickname=self._xhs_self_nickname()
+                )
             )
             self._update_llm_inventory_state(before_pool_count)
         except Exception:
@@ -2515,7 +2578,7 @@ class ContinuousRefreshController:
     ) -> None:
         """Report candidates that became usable during the standalone drain."""
         try:
-            after_pool_counts = self._pool_readiness_counts()
+            after_pool_counts = await self._pool_readiness_counts_async()
             after_pool_count = int(after_pool_counts["available"])
         except Exception:
             return
@@ -2560,7 +2623,7 @@ class ContinuousRefreshController:
         fallback ``topic_group=title[:N]`` (the ugly "屎屎/165/三花"
         debug we saw on 2026-05-05).
         """
-        if not self._llm_work_allowed(maintenance=True):
+        if not await asyncio.to_thread(self._llm_work_allowed, maintenance=True):
             return
         if self._profile_ready_observed:
             return
@@ -2589,7 +2652,7 @@ class ContinuousRefreshController:
     async def _loop_soul_pipeline(self) -> None:
         """Soul profile pipeline — buffer flushes, speculator, cognition."""
         while True:
-            if not self._llm_work_allowed(maintenance=True):
+            if not await asyncio.to_thread(self._llm_work_allowed, maintenance=True):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2599,7 +2662,7 @@ class ContinuousRefreshController:
     async def _loop_xhs_producer(self) -> None:
         """XHS keyword production — Soul-driven search task generation."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2609,7 +2672,7 @@ class ContinuousRefreshController:
     async def _loop_bilibili_producer(self) -> None:
         """Bilibili extension fallback — only enqueues while API search cools down."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2619,7 +2682,7 @@ class ContinuousRefreshController:
     async def _loop_douyin_producer(self) -> None:
         """Douyin production — plugin/direct discovery when Douyin is below quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2629,7 +2692,7 @@ class ContinuousRefreshController:
     async def _loop_youtube_producer(self) -> None:
         """YouTube production — backend-direct discovery when YouTube is below quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2639,7 +2702,7 @@ class ContinuousRefreshController:
     async def _loop_tiktok_producer(self) -> None:
         """TikTok production — backend-direct discovery when TikTok is below quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2649,7 +2712,7 @@ class ContinuousRefreshController:
     async def _loop_x_producer(self) -> None:
         """X (Twitter) production — server-side cookie-replay discovery when under quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2659,7 +2722,7 @@ class ContinuousRefreshController:
     async def _loop_zhihu_producer(self) -> None:
         """Zhihu production — plugin-backed discovery when under quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2669,7 +2732,7 @@ class ContinuousRefreshController:
     async def _loop_reddit_producer(self) -> None:
         """Reddit production — command-backed discovery when under quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2679,7 +2742,7 @@ class ContinuousRefreshController:
     async def _loop_bangumi_producer(self) -> None:
         """Bangumi production — official anonymous API discovery when under quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2689,7 +2752,7 @@ class ContinuousRefreshController:
     async def _loop_linuxdo_producer(self) -> None:
         """Linux.do production — same-origin extension discovery when under quota."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2699,7 +2762,7 @@ class ContinuousRefreshController:
     async def _loop_v2ex_producer(self) -> None:
         """V2EX production — anonymous/public discovery with optional PAT."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2710,7 +2773,7 @@ class ContinuousRefreshController:
         """Run anonymous Weibo discovery when its source quota is underfilled."""
 
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2720,7 +2783,7 @@ class ContinuousRefreshController:
     async def _loop_instagram_producer(self) -> None:
         """Run public Instagram discovery when its quota is underfilled."""
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2731,7 +2794,7 @@ class ContinuousRefreshController:
         """Run public GitHub repository discovery when its quota is underfilled."""
 
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2742,7 +2805,7 @@ class ContinuousRefreshController:
         """Run bounded anonymous Web recipes when their source quota is underfilled."""
 
         while True:
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(self.check_interval_seconds)
                 continue
             with suppress(Exception):
@@ -2752,7 +2815,7 @@ class ContinuousRefreshController:
     async def _loop_custom_source_producers(self) -> None:
         """Discover each registered website against its own share deficit."""
         while True:
-            if self._llm_work_allowed():
+            if await asyncio.to_thread(self._llm_work_allowed):
                 with suppress(Exception):
                     await self._tick_custom_source_producers()
             await asyncio.sleep(self.check_interval_seconds)
@@ -2766,7 +2829,7 @@ class ContinuousRefreshController:
         result: dict[str, dict[str, object]] = {}
         # Resolve the live registry every tick: toggles, new sources, and share
         # changes take effect in the worker without a runtime rebuild.
-        for source_id in self._normalized_pool_source_shares():
+        for source_id in await asyncio.to_thread(self._normalized_pool_source_shares):
             if not source_id.startswith("custom_"):
                 continue
             try:
@@ -2806,11 +2869,11 @@ class ContinuousRefreshController:
             if not bool(getattr(planner, "enabled", False)):
                 await asyncio.sleep(poll_seconds)
                 continue
-            if not self._llm_work_allowed():
+            if not await asyncio.to_thread(self._llm_work_allowed):
                 await asyncio.sleep(poll_seconds)
                 continue
             with suppress(Exception):
-                planner.reclaim_leases()
+                await finish_thread_work(asyncio.to_thread(planner.reclaim_leases))
             with suppress(Exception):
                 await planner.run_once()
             await asyncio.sleep(poll_seconds)
@@ -2824,7 +2887,7 @@ class ContinuousRefreshController:
         contribute notification fatigue.
         """
         while True:
-            if not self._llm_work_allowed(maintenance=True):
+            if not await asyncio.to_thread(self._llm_work_allowed, maintenance=True):
                 await asyncio.sleep(self.proactive_push_interval_seconds)
                 continue
             # Score un-scored pool items even when the discovery refresh
@@ -2838,14 +2901,14 @@ class ContinuousRefreshController:
             # the up-to-50 un-scored items (relevance >= 0.55).
             # Snapshot delight count BEFORE prepare so we can detect a
             # net new above-threshold delight (popup re-fetch trigger).
-            delight_count_before = self._safe_count_delight_candidates()
+            delight_count_before = await asyncio.to_thread(self._safe_count_delight_candidates)
             with suppress(Exception):
                 await self.prepare_delight_candidates()
             with suppress(Exception):
                 await self._publish_delight_if_available()
             with suppress(Exception):
                 await self._publish_probe_if_available()
-            delight_count_after = self._safe_count_delight_candidates()
+            delight_count_after = await asyncio.to_thread(self._safe_count_delight_candidates)
             net_new_delights = max(0, delight_count_after - delight_count_before)
             if net_new_delights > 0:
                 with suppress(Exception):
@@ -2959,7 +3022,7 @@ class ContinuousRefreshController:
         async with lock:
             # Re-read after acquiring the source lock: another completed tick
             # may have filled the quota between the caller's wake and now.
-            deficit = self._source_deficit(source_family)
+            deficit = await asyncio.to_thread(self._source_deficit, source_family)
             if deficit <= 0:
                 return {"source_family": source_family, "reason": "quota_satisfied"}
             produce_fn = getattr(producer, "produce_if_due", None)
@@ -3153,7 +3216,7 @@ class ContinuousRefreshController:
         pool_available = self.database.count_pool_candidates(
             xhs_self_nickname=self._xhs_self_nickname()
         )
-        self._update_llm_inventory_state(pool_available)
+        # The async caller just published the inventory gate on the event loop.
         pool_below_target = pool_available < self.pool_target_count
 
         plan: list[tuple[list[str], int]] = []
@@ -3183,7 +3246,7 @@ class ContinuousRefreshController:
                 # sources can keep introducing fresh topics and fill the global
                 # pool. Pool-share rebalancing can still demote them later when
                 # the under-share sources recover.
-                readiness = self._pool_readiness_counts()
+                readiness = self._read_pool_readiness()
                 if int(readiness.get("pending_eval", 0) or 0) > 0:
                     self._log_empty_refresh_plan_diagnostics(pool_available=pool_available)
                     return []
@@ -3247,7 +3310,7 @@ class ContinuousRefreshController:
         self._last_empty_plan_fingerprint = fingerprint
         self._suppressed_empty_plan_count = 0
         try:
-            readiness = self._pool_readiness_counts()
+            readiness = self._read_pool_readiness()
         except Exception:
             logger.debug("refresh plan empty readiness diagnostics failed", exc_info=True)
             readiness = {}
@@ -3359,13 +3422,8 @@ class ContinuousRefreshController:
             # slots the same tick so the admission below (and the pool_at_cap
             # gate) reflect the freed room. Shared with the coordinator assembly
             # via the same entry point (D7).
-            self.run_pool_share_maintenance()
-            try:
-                pool_available = self.database.count_pool_candidates(
-                    xhs_self_nickname=self._xhs_self_nickname()
-                )
-            except TypeError:
-                pool_available = self.database.count_pool_candidates()
+            await finish_thread_work(asyncio.to_thread(self.run_pool_share_maintenance))
+            pool_available = await asyncio.to_thread(self._available_pool_count)
             before_pool_count = int(pool_available)
             self._update_llm_inventory_state(before_pool_count)
             if int(pool_available) >= self.pool_target_count:
@@ -3445,7 +3503,7 @@ class ContinuousRefreshController:
                         "type": "refresh.failed",
                         "phase": "failed",
                         "message": failure_message,
-                        **self._pool_count_payload(self._pool_readiness_counts()),
+                        **self._pool_count_payload(await self._pool_readiness_counts_async()),
                     }
                 )
                 return
@@ -3463,7 +3521,7 @@ class ContinuousRefreshController:
                     "type": "refresh.failed",
                     "phase": "failed",
                     "message": self._manual_refresh_message,
-                    **self._pool_count_payload(self._pool_readiness_counts()),
+                    **self._pool_count_payload(await self._pool_readiness_counts_async()),
                 }
             )
             return
@@ -3485,14 +3543,17 @@ class ContinuousRefreshController:
             )
         )
         self._manual_refresh_finished_at = self._now().isoformat()
-        failure_message = str(self.get_runtime_status().get("discovery_failure_message", ""))
+        counts = await self._pool_readiness_counts_async()
+        failure_message = await asyncio.to_thread(
+            self._initial_discovery_failure_message, pool_counts=counts
+        )
         await self._publish_event(
             {
                 "type": "refresh.pool_updated",
                 "phase": "done",
                 "message": self._manual_refresh_message,
                 "discovery_failure_message": failure_message,
-                **self._pool_count_payload(self._pool_readiness_counts()),
+                **self._pool_count_payload(counts),
             }
         )
 
@@ -3504,7 +3565,7 @@ class ContinuousRefreshController:
         plan: list[tuple[list[str], int]],
         reason: str,
     ) -> dict[str, object]:
-        before_pool_counts = self._pool_readiness_counts()
+        before_pool_counts = await self._pool_readiness_counts_async()
         before_pool_count = before_pool_counts["available"]
         initial_pool_below_target = before_pool_count < self.pool_target_count
         all_discovered: list[Any] = []
@@ -3524,7 +3585,7 @@ class ContinuousRefreshController:
         )
 
         for strategies, requested_limit in plan:
-            current_pool_counts = self._pool_readiness_counts()
+            current_pool_counts = await self._pool_readiness_counts_async()
             current_pool_count = current_pool_counts["available"]
             if current_pool_count >= self.pool_target_count and (
                 "search" in strategies or "related_chain" in strategies
@@ -3548,10 +3609,11 @@ class ContinuousRefreshController:
                 pool_below_target=initial_pool_below_target,
             )
             try:
-                pool_snapshot = build_pool_distribution_snapshot(
+                pool_snapshot = await asyncio.to_thread(
+                    build_pool_distribution_snapshot,
                     self.database,
                     pool_target_count=self.pool_target_count,
-                    source_targets=self._source_target_counts(),
+                    source_targets=await asyncio.to_thread(self._source_target_counts),
                 )
             except Exception:
                 logger.exception("Failed to build pool distribution snapshot")
@@ -3574,7 +3636,14 @@ class ContinuousRefreshController:
             )
             effective_strategies = list(strategies)
             if should_claim_search and coordinator is not None:
-                claimed_search = coordinator.claim(_KW_PLATFORM_BILIBILI)
+
+                def return_unused_claim(words: list[Any], owner: Any = coordinator) -> None:
+                    BilibiliSearchBatch(words).settle(owner, batch_result=None)
+
+                claimed_search = await finish_thread_work(
+                    asyncio.to_thread(coordinator.claim, _KW_PLATFORM_BILIBILI),
+                    on_cancel=return_unused_claim,
+                )
                 if not claimed_search:
                     effective_strategies = [
                         strategy for strategy in effective_strategies if strategy != "search"
@@ -3718,7 +3787,11 @@ class ContinuousRefreshController:
                 raise
             finally:
                 if injected_keyword_ids is not None and coordinator is not None:
-                    injected_keyword_ids.settle(coordinator, batch_result=batch_result)
+                    await finish_thread_work(
+                        asyncio.to_thread(
+                            injected_keyword_ids.settle, coordinator, batch_result=batch_result
+                        )
+                    )
             all_discovered.extend(discovered)
             flattened_strategies.extend(effective_strategies)
 
@@ -3732,7 +3805,7 @@ class ContinuousRefreshController:
             # net new above-threshold delights and push a refresh event
             # to the popup (no per-item chrome notification — popup
             # re-fetches /api/delight/pending-batch when this fires).
-            delight_count_before = self._safe_count_delight_candidates()
+            delight_count_before = await asyncio.to_thread(self._safe_count_delight_candidates)
             if self.expression_copy_coordinator is not None:
                 self.expression_copy_coordinator.notify("refresh_complete")
             elif self.one_shot_expression_copy_callback is not None:
@@ -3754,7 +3827,7 @@ class ContinuousRefreshController:
                     "prewarm_pool_mmr_embeddings",
                     self._safe_prewarm_pool_mmr_embeddings(),
                 )
-            delight_count_after = self._safe_count_delight_candidates()
+            delight_count_after = await asyncio.to_thread(self._safe_count_delight_candidates)
             net_new_delights = max(0, delight_count_after - delight_count_before)
             if net_new_delights > 0:
                 await self._publish_event(
@@ -3783,7 +3856,7 @@ class ContinuousRefreshController:
                 logger.exception("post-refresh enforce_pool_cap failed")
 
         now = self._now().isoformat()
-        latest_event_id = self.database.get_latest_event_id()
+        latest_event_id = await asyncio.to_thread(self.database.get_latest_event_id)
         runtime_updates: dict[str, object] = {}
         if "search" in flattened_strategies or "related_chain" in flattened_strategies:
             runtime_updates["last_event_refresh_at"] = now
@@ -3792,7 +3865,7 @@ class ContinuousRefreshController:
             runtime_updates["last_trending_refresh_at"] = now
         if "explore" in flattened_strategies and explore_dispatched_with_budget:
             runtime_updates["last_explore_refresh_at"] = now
-        after_pool_counts = self._pool_readiness_counts()
+        after_pool_counts = await self._pool_readiness_counts_async()
         after_pool_count = after_pool_counts["available"]
         supply_inserted_count = len(all_discovered) + pipeline_discovered_count
         runtime_updates["last_discovered_count"] = supply_inserted_count
@@ -3861,7 +3934,7 @@ class ContinuousRefreshController:
         status_payload = getattr(self.candidate_eval_coordinator, "status_payload", None)
         if callable(status_payload):
             with suppress(Exception):
-                payload.update(status_payload())
+                payload.update(await asyncio.to_thread(status_payload))
         await self._publish_event(payload)
         if current < int(self.pool_target_count):
             notify = getattr(self.candidate_eval_coordinator, "notify", None)
@@ -3890,7 +3963,7 @@ class ContinuousRefreshController:
 
     async def _publish_delight_if_available(self) -> None:
         """Check for a pending delight candidate and push it via WebSocket."""
-        candidate = self.get_pending_delight()
+        candidate = await asyncio.to_thread(self.get_pending_delight)
         if candidate is None:
             return
         await self._publish_event(
@@ -4243,6 +4316,12 @@ class ContinuousRefreshController:
             return {}
         return {str(family): int(count) for family, count in dict(counts).items()}
 
+    def _available_pool_count(self) -> int:
+        try:
+            return self.database.count_pool_candidates(xhs_self_nickname=self._xhs_self_nickname())
+        except TypeError:
+            return self.database.count_pool_candidates()
+
     def _rebalance_pool_shares(self) -> int:
         """Gently free over-share slots for under-share sources with supply waiting.
 
@@ -4258,11 +4337,7 @@ class ContinuousRefreshController:
         if not callable(demote_fn):
             return 0
         try:
-            available_total = self.database.count_pool_candidates(
-                xhs_self_nickname=self._xhs_self_nickname()
-            )
-        except TypeError:
-            available_total = self.database.count_pool_candidates()
+            available_total = self._available_pool_count()
         except Exception:
             logger.debug("pool rebalance pool-count read failed", exc_info=True)
             return 0
@@ -4354,10 +4429,18 @@ class ContinuousRefreshController:
         if not target_counts:
             return
         available_by_source = self._count_pool_available_candidates_by_source()
+        raw_by_source = self._count_pool_raw_material_by_source()
+        raw_targets = self._raw_source_target_counts()
         snapshot: dict[str, tuple[int, int, int]] = {}
         for family, target in target_counts.items():
             available = self._platform_source_count(available_by_source, family)
-            deficit = self._source_deficit(family)
+            deficit = self._source_requested_count(
+                family,
+                source_available_counts=available_by_source,
+                source_raw_counts=raw_by_source,
+                target_counts=target_counts,
+                raw_target_counts=raw_targets,
+            )
             snapshot[family] = (available, int(target), int(deficit))
         if snapshot == self._last_source_deficit_snapshot:
             return
@@ -4396,11 +4479,7 @@ class ContinuousRefreshController:
         just drifted), even if its keyword cache is not below the low watermark.
         """
         try:
-            pool_available = self.database.count_pool_candidates(
-                xhs_self_nickname=self._xhs_self_nickname()
-            )
-        except TypeError:
-            pool_available = self.database.count_pool_candidates()
+            pool_available = self._available_pool_count()
         except Exception:
             logger.exception("keyword_planner_bilibili_catalyst pool count failed")
             return False
@@ -4484,21 +4563,9 @@ class ContinuousRefreshController:
         available_target = int(target_counts.get(source_family, 0))
         current_available = self._platform_source_count(source_available_counts, source_family)
         available_deficit = max(0, available_target - current_available)
-        try:
-            current_global_available = self.database.count_pool_candidates(
-                xhs_self_nickname=self._xhs_self_nickname()
-            )
-        except TypeError:
-            current_global_available = self.database.count_pool_candidates()
-        # Keep the durable inventory observation, but do NOT clamp per-source
-        # deficit by the global headroom. Pool-share fairness spec (2026-07-20,
-        # invariant 2): once the global pool is full, an over-supplied source
-        # (e.g. reddit 169/25) would zero out every under-share source's
-        # deficit via ``min(available_deficit, global_available_deficit)``,
-        # starving its producer forever. Own-share deficit is now bounded only
-        # by the per-source raw ceiling; admission stays globally capped so the
-        # visible pool never overshoots ``pool_target_count``.
-        self._update_llm_inventory_state(current_global_available)
+        # This is a per-source deficit. Global admission and the LLM gate
+        # use the canonical availability snapshot on the event loop. Reading
+        # it again here used to rescan the entire pool once per source.
         raw_target = int(raw_target_counts.get(source_family, 0))
         current_raw = self._platform_source_count(source_raw_counts, source_family)
         raw_headroom = max(0, raw_target - current_raw)

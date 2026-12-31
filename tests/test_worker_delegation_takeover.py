@@ -160,116 +160,118 @@ async def test_delegated_owner_health_flags_stale_heartbeats(tmp_path: Path) -> 
     _write_status(tmp_path, "discovery_worker_status.json", age_seconds=3600)
     assert ctx.delegated_owner_health() == {"refresh": False, "account_sync": True}
 
+    # A single old heartbeat must not count twice when handing back.
+    _write_status(tmp_path, "discovery_worker_status.json", age_seconds=65)
+    assert ctx.delegated_owner_health()["refresh"] is True
+    assert ctx.delegated_owner_health(recovering=frozenset({"refresh"}))["refresh"] is False
+
+
+def test_unreadable_heartbeat_does_not_change_loop_ownership(tmp_path: Path) -> None:
+    """A sharing violation is not evidence that a worker started or stopped."""
+    ctx = _context(tmp_path, refresh=_RecordingLoop(), sync=_RecordingLoop())
+    # Reading a directory as a file reliably raises OSError even as root.
+    (tmp_path / "runtime" / "discovery_worker_status.json").mkdir(parents=True)
+    assert ctx.delegated_owner_health() == {"refresh": True, "account_sync": False}
+    assert ctx.delegated_owner_health(recovering=frozenset({"refresh"}))["refresh"] is False
+
 
 @pytest.mark.asyncio
-async def test_takeover_starts_only_the_loops_whose_owner_is_dead() -> None:
-    calls: list[dict[str, Any]] = []
-
-    class _FakeContext:
-        async def restart_background_tasks(self, app: Any, **kwargs: Any) -> None:
-            calls.append(kwargs)
-
+async def test_takeover_starts_only_the_loops_whose_owner_is_dead(tmp_path: Path) -> None:
+    refresh = _RecordingLoop()
+    sync = _RecordingLoop()
+    ctx = _context(tmp_path, refresh=refresh, sync=sync)
     app = SimpleNamespace(state=SimpleNamespace())
-
-    await _take_over_delegated_loops(_FakeContext(), app, {"refresh": False, "account_sync": True})
-
-    assert calls == [{"start_refresh_controller": True, "start_account_sync": False}]
+    for _ in range(2):
+        await _take_over_delegated_loops(ctx, app, {"refresh": False, "account_sync": True})
+    await asyncio.sleep(0)
+    assert refresh.started == 1
+    assert sync.started == 0
     assert app.state.delegated_takeover_active is True
+    assert ctx.task_registry.stats() == {"refresh_loop": 1}
+    await ctx.task_registry.cancel_all()
 
 
 @pytest.mark.asyncio
-async def test_takeover_loop_takes_over_once_the_owner_is_dead(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_takeover_watches_for_recovery_and_new_outages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[dict[str, Any]] = []
-    slept: list[float] = []
-
-    class _FakeContext:
-        def delegated_owner_health(self) -> dict[str, bool]:
-            return {"refresh": False, "account_sync": True}
-
-        async def restart_background_tasks(self, app: Any, **kwargs: Any) -> None:
-            calls.append(kwargs)
-
-    async def _no_sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("openbiliclaw.api.app._DELEGATED_TAKEOVER_GRACE_SECONDS", 0.0)
-
+    """Each loop returns independently after two consecutive healthy probes."""
+    refresh = _RecordingLoop()
+    sync = _RecordingLoop()
+    ctx = _context(tmp_path, refresh=refresh, sync=sync)
     app = SimpleNamespace(state=SimpleNamespace())
-    await _delegated_loop_takeover_loop(_FakeContext(), app)
+    samples = iter(
+        [
+            (True, True),
+            (False, True),
+            (True, False),
+            None,  # A failed probe breaks the recovery streak, not the watchdog.
+            (True, False),
+            (True, False),
+            (False, True),
+            (False, True),
+            (True, True),
+            (True, True),
+        ]
+    )
+    ownership: list[set[str]] = []
 
-    # Grace period first, then the takeover — never an immediate pre-emption.
-    assert slept == [0.0]
-    assert calls == [{"start_refresh_controller": True, "start_account_sync": False}]
+    def probe(*, recovering: frozenset[str]) -> dict[str, bool]:
+        ownership.append(set(recovering))
+        try:
+            sample = next(samples)
+        except StopIteration:
+            raise asyncio.CancelledError from None
+        if sample is None:
+            raise OSError("transient heartbeat probe failure")
+        return {"refresh": sample[0], "account_sync": sample[1]}
 
-
-@pytest.mark.asyncio
-async def test_takeover_loop_keeps_polling_while_the_owner_is_alive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[dict[str, Any]] = []
-    probes = 0
-
-    class _FakeContext:
-        def delegated_owner_health(self) -> dict[str, bool]:
-            nonlocal probes
-            probes += 1
-            if probes == 1:
-                return {"refresh": True, "account_sync": True}
-            raise RuntimeError("stop polling")
-
-        async def restart_background_tasks(self, app: Any, **kwargs: Any) -> None:
-            calls.append(kwargs)
-
-    async def _no_sleep(_seconds: float) -> None:
-        return
-
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
-    monkeypatch.setattr("openbiliclaw.api.app._DELEGATED_TAKEOVER_GRACE_SECONDS", 0.0)
-
-    await _delegated_loop_takeover_loop(_FakeContext(), SimpleNamespace(state=SimpleNamespace()))
-
-    assert probes == 2
-    assert calls == []
-
-
-@pytest.mark.asyncio
-async def test_takeover_grace_is_anchored_to_process_start(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A config hot reload must not hand a dead owner a fresh grace period.
-
-    Each reload rebuilds the runtime and reschedules the watchdog; timing the
-    grace from watchdog creation would let a user who saves settings every few
-    minutes postpone the takeover forever.
-    """
-
-    calls: list[dict[str, Any]] = []
-    slept: list[float] = []
-
-    class _FakeContext:
-        def delegated_owner_health(self) -> dict[str, bool]:
-            return {"refresh": False, "account_sync": False}
-
-        async def restart_background_tasks(self, app: Any, **kwargs: Any) -> None:
-            calls.append(kwargs)
-
-    async def _no_sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    monkeypatch.setattr(ctx, "delegated_owner_health", probe)
+    monkeypatch.setattr("openbiliclaw.api.app._DELEGATED_TAKEOVER_POLL_SECONDS", 0.0)
+    # Grace is anchored to process start even if a reload just built this watchdog.
     monkeypatch.setattr("openbiliclaw.api.app._DELEGATED_TAKEOVER_GRACE_SECONDS", 600.0)
     monkeypatch.setattr(
         "openbiliclaw.api.app._DELEGATED_OWNER_GRACE_STARTED_AT",
         time.monotonic() - 10_000.0,
     )
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(_delegated_loop_takeover_loop(ctx, app), timeout=3)
+    assert ownership == [
+        set(),
+        set(),
+        {"refresh"},
+        {"refresh", "account_sync"},
+        {"refresh", "account_sync"},
+        {"refresh", "account_sync"},
+        {"account_sync"},
+        {"refresh", "account_sync"},
+        {"refresh"},
+        {"refresh"},
+        set(),
+    ]
+    assert refresh.started == 2
+    assert sync.started == 1
+    assert app.state.delegated_takeover_active is False
+    assert app.state.refresh_task is app.state.account_sync_task is None
+    assert not ctx.task_registry.stats()
 
-    await _delegated_loop_takeover_loop(_FakeContext(), SimpleNamespace(state=SimpleNamespace()))
 
-    assert slept == [0.0]
-    assert calls == [{"start_refresh_controller": True, "start_account_sync": True}]
+@pytest.mark.asyncio
+async def test_takeover_waits_for_cold_start_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _context(tmp_path, refresh=_RecordingLoop(), sync=_RecordingLoop())
+    slept: list[float] = []
+
+    async def stop_after_grace(seconds: float) -> None:
+        slept.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", stop_after_grace)
+    monkeypatch.setattr("openbiliclaw.api.app._DELEGATED_OWNER_GRACE_STARTED_AT", time.monotonic())
+    with pytest.raises(asyncio.CancelledError):
+        await _delegated_loop_takeover_loop(ctx, SimpleNamespace(state=SimpleNamespace()))
+    assert 590 <= slept[0] <= 600
 
 
 @pytest.mark.asyncio

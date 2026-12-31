@@ -101,8 +101,8 @@ class WorkerStatusStore:
             payload.update(extra)
         _atomic_write_json(self.path, payload)
 
-    def read(self) -> dict[str, Any] | None:
-        """Return the latest worker status, or None when missing/unreadable."""
+    def read(self, *, raise_on_io_error: bool = False) -> dict[str, Any] | None:
+        """Read status, optionally distinguishing I/O errors from a missing file."""
         if self.path is None:
             return None
         try:
@@ -110,6 +110,8 @@ class WorkerStatusStore:
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as exc:
+            if raise_on_io_error and isinstance(exc, OSError):
+                raise
             logger.warning("Unable to read worker status: %s", exc)
             return None
         if not isinstance(raw, dict):
@@ -119,14 +121,15 @@ class WorkerStatusStore:
             return None
         return raw
 
-    def read_if_fresh(self) -> dict[str, Any] | None:
+    def read_if_fresh(self, *, raise_on_io_error: bool = False) -> dict[str, Any] | None:
         """Return the latest status only while its heartbeat is within budget.
 
         Callers aggregating cross-process coordinator state must not overlay
         a dead worker's last-known payload over live local values, so a stale
-        or missing heartbeat reads as ``None`` here.
+        or missing heartbeat reads as ``None`` here. Ownership probes can opt
+        into I/O errors to avoid taking over during a transient file lock.
         """
-        data = self.read()
+        data = self.read(raise_on_io_error=raise_on_io_error)
         if data is None:
             return None
         now = time.time() if self._now is None else self._now()

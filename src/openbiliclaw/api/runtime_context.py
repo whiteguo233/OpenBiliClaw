@@ -1212,7 +1212,7 @@ class RuntimeContext:
             logger.debug("Unable to read full worker heartbeat", exc_info=True)
             return {}
 
-    def _delegated_owner_heartbeat_fresh(self, filename: str) -> bool | None:
+    def _delegated_owner_heartbeat_fresh(self, filename: str, *, recovering: bool) -> bool | None:
         """Whether a delegated owner published a fresh heartbeat.
 
         ``None`` means the check is impossible (no data path / unreadable
@@ -1224,16 +1224,24 @@ class RuntimeContext:
         try:
             from openbiliclaw.runtime.worker_status import WorkerStatusStore
 
-            store = WorkerStatusStore(
-                data_path / "runtime" / filename,
-                max_age_seconds=_DELEGATED_OWNER_HEARTBEAT_MAX_AGE_SECONDS,
+            path = data_path / "runtime" / filename
+            # The ordinary 45s liveness window is shorter than the 60s probe
+            # interval. Two positive probes then require distinct heartbeats.
+            store = (
+                WorkerStatusStore(path)
+                if recovering
+                else WorkerStatusStore(
+                    path, max_age_seconds=_DELEGATED_OWNER_HEARTBEAT_MAX_AGE_SECONDS
+                )
             )
-            return store.read_if_fresh() is not None
+            return store.read_if_fresh(raise_on_io_error=True) is not None
         except Exception:
             logger.debug("Unable to read delegated owner heartbeat %s", filename, exc_info=True)
             return None
 
-    def delegated_owner_health(self) -> dict[str, bool]:
+    def delegated_owner_health(
+        self, *, recovering: frozenset[str] = frozenset()
+    ) -> dict[str, bool]:
         """Report whether each delegated loop currently has a live owner.
 
         ``refresh`` is owned by ``openbiliclaw.discovery_worker`` (it is the
@@ -1242,15 +1250,17 @@ class RuntimeContext:
         own status file, so a missing/stale file is the only signal that the
         loop is running nowhere.
 
-        An unknown check reports ``True`` so an unreadable status directory can
-        never provoke a double-run.
+        Unknown checks preserve current ownership. For a loop already
+        running here, only a recent external heartbeat can trigger handback.
         """
-        refresh = self._delegated_owner_heartbeat_fresh("discovery_worker_status.json")
-        account_sync = self._delegated_owner_heartbeat_fresh("worker_status.json")
-        return {
-            "refresh": True if refresh is None else refresh,
-            "account_sync": True if account_sync is None else account_sync,
-        }
+        health = {}
+        for name, filename in (
+            ("refresh", "discovery_worker_status.json"),
+            ("account_sync", "worker_status.json"),
+        ):
+            fresh = self._delegated_owner_heartbeat_fresh(filename, recovering=name in recovering)
+            health[name] = name not in recovering if fresh is None else fresh
+        return health
 
     def warn_if_full_worker_heartbeat_stale(self) -> None:
         """Warn when delegated background loops have no live worker behind them.
@@ -2532,11 +2542,11 @@ class RuntimeContext:
             effective_candidate_eval_workers,
         )
 
-        def _candidate_eval_snapshot() -> CandidateEvalSnapshot:
-            readiness = new_runtime_controller._pool_readiness_counts()  # noqa: SLF001
-            new_runtime_controller._update_llm_inventory_state(  # noqa: SLF001
-                int(readiness.get("available", 0))
-            )
+        def _candidate_eval_snapshot(
+            readiness: dict[str, int] | None = None,
+        ) -> CandidateEvalSnapshot:
+            if readiness is None:
+                readiness = new_runtime_controller._pool_readiness_counts()  # noqa: SLF001
             status_counts = self.database.count_discovery_candidates_by_status()
             return CandidateEvalSnapshot(
                 available=int(readiness.get("available", 0)),
@@ -2556,6 +2566,11 @@ class RuntimeContext:
                 ),
             )
 
+        async def _candidate_eval_snapshot_async() -> CandidateEvalSnapshot:
+            # Publish the inventory gate on its own loop, offload both SQLite reads.
+            readiness = await new_runtime_controller._pool_readiness_counts_async()  # noqa: SLF001
+            return await asyncio.to_thread(_candidate_eval_snapshot, readiness)
+
         async def _request_candidate_supply(reason: str) -> dict[str, object]:
             return await new_runtime_controller.supply_candidates_once(reason=reason)
 
@@ -2568,7 +2583,7 @@ class RuntimeContext:
             profile = await new_soul_engine.get_profile()
             if profile is None:
                 return 0
-            before = int(_candidate_eval_snapshot().available)
+            before = (await new_runtime_controller._pool_readiness_counts_async())["available"]
             completed = await new_recommendation_engine.drain_pending_expression_copy(
                 profile=cast("Any", profile), limit=limit
             )
@@ -2597,6 +2612,7 @@ class RuntimeContext:
         new_candidate_eval_coordinator = CandidateEvalCoordinator(
             pipeline=new_candidate_pipeline,
             snapshot_provider=_candidate_eval_snapshot,
+            async_snapshot_provider=_candidate_eval_snapshot_async,
             profile_provider=cast("Any", getattr(new_soul_engine, "get_profile", lambda: None)),
             worker_count=candidate_eval_workers,
             batch_size=30,

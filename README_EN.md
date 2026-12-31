@@ -440,6 +440,7 @@ Free-model release lock → private build → five signed archives → Core veri
 │                      Local FastAPI Backend & Runtime Loop                     │
 │   Concurrency Gates · Background Refill · Presence · Cross-Process Budgets    │
 │  Feedback threshold met → one idle slot on an empty pool, refill first        │
+│  Stale heartbeat → API covers the missing loop until the worker recovers      │
 │  Bilibili / TikTok cookies → refresh clients → restart affected workers       │
 │  Windows listeners → retry peer resets → report loss of all listeners         │
 │  Image policy → direct Zhihu CDN or proxied DoH → pin public addresses        │

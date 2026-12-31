@@ -1972,9 +1972,9 @@ async def test_managed_refresh_leaves_all_durable_eval_claims_to_coordinator(
         async with asyncio.timeout(2):
             while int(database.count_discovery_candidates_by_status().get("evaluating", 0)) < 90:
                 await asyncio.sleep(0)
-        # Give a competing inline drain one scheduling turn.  On the old path
-        # it grows durable evaluating rows to 180 and keeps refresh blocked.
-        await asyncio.sleep(0.02)
+        # Refresh must finish before the evaluator is released. A fixed sleep
+        # cannot predict when the separate inventory worker will finish.
+        await asyncio.wait_for(asyncio.shield(refresh_task), timeout=2)
         assert enqueue_notifications == [180]
         assert pipeline.inline_drain_calls == 0
         assert int(database.count_discovery_candidates_by_status().get("evaluating", 0)) <= 90
@@ -3430,6 +3430,86 @@ async def test_blocked_maintenance_worker_does_not_block_heartbeat_or_reshuffle(
 
     assert database.count_pool_candidates() == 1
     database.close()
+
+
+@pytest.mark.parametrize(("gain", "batches"), [(0, 1), (25, 2)])
+async def test_pool_recovery_cycle_backs_off_until_inventory_changes(
+    gain: int, batches: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = _FakeDatabase([], pool_count=575, pool_raw_count=692)
+    controller = ContinuousRefreshController(
+        memory_manager=_FakeMemoryManager(),
+        database=database,
+        soul_engine=_FakeSoulEngine(),
+        discovery_engine=_FakeDiscoveryEngine(),
+        recommendation_engine=_FakeRecommendationEngine(),
+        pool_target_count=600,
+    )
+    result = replace(
+        database.maintain_pool_inventory(target=600, raw_ceiling=1200, source_share_quotas={}),
+        available_after=575 + gain,
+        recovered_suppressed=25,
+        trimmed_ready_reserve=25,
+        mutation_count=50,
+        has_more=True,
+    )
+    attempts = 0
+
+    async def stuck_batch(**_kwargs: object) -> PoolMaintenanceResult:
+        nonlocal attempts
+        attempts += 1
+        return result
+
+    async def readiness(**_kwargs: object) -> dict[str, int]:
+        return {"available": database.pool_count, "raw": 692}
+
+    monkeypatch.setattr(database, "maintain_pool_inventory_async", stuck_batch, raising=False)
+    monkeypatch.setattr(database, "count_pool_readiness_isolated_async", readiness, raising=False)
+    assert not await controller._enforce_pool_cap_async()
+    assert attempts == batches
+    assert not await controller._enforce_pool_cap_async()
+    assert not await controller._enforce_pool_cap_async(force_scan=True)
+    assert attempts == batches
+    database.pool_count -= 1
+    await controller._enforce_pool_cap_async()
+    assert attempts == 2 * batches
+
+
+async def test_drain_and_producer_keep_inventory_work_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop_thread = threading.get_ident()
+    threads: dict[str, int] = {}
+    database = _FakeDatabase([], pool_count=30)
+    controller = ContinuousRefreshController(
+        memory_manager=_FakeMemoryManager(),
+        database=database,
+        soul_engine=_FakeSoulEngine(),
+        discovery_engine=_FakeDiscoveryEngine(),
+        recommendation_engine=_FakeRecommendationEngine(),
+        discovery_candidate_pipeline=_DrainSpyCandidatePipeline(),
+        pool_target_count=30,
+    )
+
+    def maintenance() -> None:
+        threads["maintenance"] = threading.get_ident()
+
+    def count(**_kwargs: object) -> int:
+        threads["count"] = threading.get_ident()
+        return 30
+
+    def deficit(_source: str) -> int:
+        threads["deficit"] = threading.get_ident()
+        return 0
+
+    monkeypatch.setattr(controller, "run_pool_share_maintenance", maintenance)
+    monkeypatch.setattr(database, "count_pool_candidates", count)
+    monkeypatch.setattr(controller, "_source_deficit", deficit)
+    await controller.drain_discovery_candidates_once()
+    result = await controller._tick_platform_producer(source_family="zhihu", producer=object())
+    assert result["reason"] == "quota_satisfied"
+    assert set(threads) == {"maintenance", "count", "deficit"}
+    assert loop_thread not in threads.values()
 
 
 async def test_unchanged_pool_skips_heavy_maintenance_until_forced(
@@ -4915,9 +4995,9 @@ async def test_run_forever_drives_pipeline_tick_and_refresh() -> None:
 
     # Run one full iteration of the loop and cancel the second sleep
     task = asyncio.create_task(controller.run_forever())
-    # Yield enough times for the first iteration to complete and reach asyncio.sleep
-    for _ in range(20):
-        await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        while not spy.tick_calls:
+            await asyncio.sleep(0)
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task
@@ -5265,8 +5345,9 @@ async def test_run_forever_continues_when_refresh_raises() -> None:
     )
 
     task = asyncio.create_task(controller.run_forever())
-    for _ in range(20):
-        await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        while not spy.tick_calls:
+            await asyncio.sleep(0)
     # tick() should still have been called even though refresh raised
     assert spy.tick_calls >= 1
     task.cancel()
@@ -5749,6 +5830,56 @@ async def test_bili_search_flag_on_injects_and_marks_used(tmp_path: Path) -> Non
     assert search_calls[0]["keywords"] == ["kw1", "kw2"]
     # Inline-admit success (discovered > 0) → both words USED.
     assert _bili_kw_statuses(kw_db) == {"kw1": "used", "kw2": "used"}
+
+
+@pytest.mark.parametrize("stage", ["claim", "rebalance", "settle"])
+async def test_cancelled_refresh_finishes_keyword_and_pool_writes_before_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    db = Database(tmp_path / "cancel_search.db")
+    db.initialize()
+    db.insert_pending_keywords("bilibili", ["街拍"], "dig")
+    fetch = KeywordFetchCoordinator(database=db, discovery_config=_BiliKwCfg(True))
+    controller = ContinuousRefreshController(
+        memory_manager=_FakeMemoryManager(),
+        database=_KeywordStoreFakeDatabase([], pool_count=0, kw_db=db),
+        soul_engine=_FakeSoulEngine(),
+        discovery_engine=_FakeDiscoveryEngine(),
+        recommendation_engine=_FakeRecommendationEngine(),
+        discovery_candidate_pipeline=_CapturingPipeline(),
+        pool_target_count=30,
+        pool_source_shares=_MULTI_SOURCE_SHARES,
+        keyword_fetch=fetch,
+    )
+    owner, method = {
+        "claim": (fetch, "claim"),
+        "rebalance": (controller, "run_pool_share_maintenance"),
+        "settle": (fetch, "mark_used"),
+    }[stage]
+    original = getattr(owner, method)
+    entered = asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, method, blocked)
+    task = asyncio.create_task(controller.force_refresh())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert controller._refresh_lock.locked()
+        if stage == "rebalance":
+            assert controller._discovery_drain_lock.locked()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    assert _bili_kw_statuses(db) == {"街拍": "used" if stage == "settle" else "pending"}
 
 
 @pytest.mark.parametrize("case", ["partly_dispatched", "already_full", "missing_search", "cancel"])

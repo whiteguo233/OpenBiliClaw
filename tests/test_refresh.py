@@ -285,7 +285,7 @@ def test_empty_plan_diagnostics_throttled_by_fingerprint(
     source_available = Mock(return_value={"bilibili": 10})
     source_raw = Mock(return_value={"bilibili": 20})
     monkeypatch.setattr(ctrl, "_now", lambda: now[0])
-    monkeypatch.setattr(ctrl, "_pool_readiness_counts", readiness)
+    monkeypatch.setattr(ctrl, "_read_pool_readiness", readiness)
     monkeypatch.setattr(ctrl, "_count_pool_available_candidates_by_source", source_available)
     monkeypatch.setattr(ctrl, "_count_pool_raw_material_by_source", source_raw)
     monkeypatch.setattr(ctrl, "_source_target_counts", Mock(return_value={"bilibili": 30}))

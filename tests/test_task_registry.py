@@ -20,7 +20,25 @@ import logging
 
 import pytest
 
-from openbiliclaw.runtime.task_registry import BackgroundTaskRegistry
+from openbiliclaw.runtime.task_registry import BackgroundTaskRegistry, finish_thread_work
+
+
+async def test_late_write_error_does_not_replace_loop_cancellation() -> None:
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def delayed_failure() -> None:
+        started.set()
+        await finish.wait()
+        raise RuntimeError("simulated write failure")
+
+    task = asyncio.create_task(finish_thread_work(delayed_failure()))
+    async with asyncio.timeout(2):
+        await started.wait()
+        task.cancel()
+        finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
 
 async def test_track_returns_task_and_registers_it() -> None:

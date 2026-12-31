@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -3569,6 +3570,77 @@ async def test_malformed_reconciliation_ledger_falls_back_to_hard_expiration(
     assert db.count_pending_keywords(_XHS, old_digest) == 0
     assert _pending(db, _XHS, new_digest) == ["新词"]
     assert _XHS not in planner._grace_inventory_ready
+
+
+async def test_merged_planner_keeps_sqlite_off_event_loop(
+    db: Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise fresh and cached generations, including shortfall recycling."""
+    llm = _FakeLLM(payload={_XHS: ["露营 装备 盘点"]})
+    planner = _make_planner(
+        db,
+        llm=llm,
+        profile=_profile(("露营", 0.9)),
+        deficit=_FakeDeficitSource(deficits={_XHS: 20}),
+    )
+    connection = Database.conn
+    open_connection = db.open_connection
+    threads: set[int] = set()
+
+    def tracked_connection(database: Database) -> Any:
+        threads.add(threading.get_ident())
+        return connection.__get__(database, Database)
+
+    def tracked_transaction() -> Any:
+        threads.add(threading.get_ident())
+        return open_connection()
+
+    monkeypatch.setattr(Database, "conn", property(tracked_connection))
+    monkeypatch.setattr(db, "open_connection", tracked_transaction)
+    for _ in range(2):
+        threads.clear()
+        assert await planner.run_once() == {_XHS: 1}
+        assert threads and threading.get_ident() not in threads
+        for row in db.claim_keywords(_XHS, 10):
+            db.mark_keyword_failed(int(row["id"]))
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("operation", ["acquire_planner_lock", "insert_pending_keywords"])
+async def test_cancellation_drains_planner_write_before_unlock(
+    db: Database, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    planner = _make_planner(
+        db,
+        llm=_FakeLLM(payload={_XHS: ["露营 装备 盘点"]}),
+        profile=_profile(("露营", 0.9)),
+        deficit=_FakeDeficitSource(deficits={_XHS: 20}),
+    )
+    entered = asyncio.Event()
+    resume = threading.Event()
+    loop = asyncio.get_running_loop()
+    original = getattr(db, operation)
+
+    def blocked(*args: Any, **kwargs: Any) -> Any:
+        loop.call_soon_threadsafe(entered.set)
+        assert resume.wait(timeout=5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(db, operation, blocked)
+    task = asyncio.create_task(planner.run_once())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert await planner.run_once() == {}
+        if operation == "insert_pending_keywords":
+            assert not await asyncio.to_thread(db.acquire_planner_lock, "other", 60)
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    assert db.acquire_planner_lock("other", 60)
 
 
 async def test_single_flight_second_concurrent_run_does_not_double_generate(
