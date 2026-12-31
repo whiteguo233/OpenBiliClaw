@@ -364,6 +364,8 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 
 `plan_inspiration_axis_keywords()` 用本轮库和提案解析 `axis_id_or_label`。引用有效时 `MaterializeCandidate.axis_id` 保留真实编号，`axis_label` 供具体性判断和覆盖统计。`unresolved_axis_refs_dropped` 记录跨兴趣或无法解析的编号。模型无权为提案指定写入行。
 
+方向和证据链接各自使用请求内的 `itertools.count(1)` 分配短编号。两个序列彼此独立，都会跳过已保留的编号。编号器与统计平台结果的局部变量 `count` 不同名。
+
 `shortened_axis_ids` 为本轮缩短的不同方向编号数，`misplaced_axis_ids_dropped` 为方向名中混入短编号而被丢弃的提案数。示例和引用逐条清理，核心搜索词误含编号时弃用该候选，仅修饰语误含编号时移除修饰语。重试沿用同一份提示及映射。
 
 `InspirationKeywordPipeline` 持久化方向时先核对同兴趣的有效编号，再对新方向比较向量。选词之前按合并结果还原名称，`axis_coverage`、`angle_id` 与 `angle_label` 使用相同归属。合并方向补词时先试本轮新例，再试库内例子，持久化时保留证据原有顺序。无写入预览不做向量合并，向量服务故障按原名称选词。

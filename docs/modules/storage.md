@@ -9,7 +9,7 @@
 | 跨平台归属 | `get_recent_recommendation_signals()`、`get_recent_recommendation_signals_since()`、`get_feedback_signals()`、`get_recommendation_by_id()` 和推荐历史均按 `item_key` 关联。无键旧记录先查存储键，最后只接受唯一的原生 ID 匹配。`get_feedback_covers()` 与 `get_notification_candidate()` 返回匹配缓存的存储键，供封面去重与通知确认使用。 |
 | 失效卡片与延迟反馈 | `get_recommendation_by_identity(bvid=..., item_key=...)` 以调用者提供的完整键为准。仅提供 `bvid` 时，存在多个目标则返回 `None`。`update_recommendation_feedback()` 保留每张卡自己的备注，按完整内容键更新缓存。带事件 ID 的重试遵循事件顺序，同号的其他平台互不覆盖。 |
 | `project_delight_feedback(event_id, *, duplicate=False)` | 在写事务中读取已提交的惊喜点赞或点踩，按站点与内容定位唯一目标。与普通卡共用较新事件检查。返回应继续处理的存储 BVID。事件过时、目标缺失或重复动作已完成时返回 `None`。 |
-| 惊喜反馈目标 | 按库存 BVID 查找时核对显式平台。按平台和原站编号查找时，仅同一平台前缀表示已给出完整内容键。非法平台字段不更新库存。 |
+| 惊喜反馈目标 | 按库存 BVID 查找时核对显式平台。按 BVID 或完整内容键查找都返回一条 `sqlite3.Row`，未命中则返回 `None`。按平台和原站编号查找时，仅同一平台前缀表示已给出完整内容键。非法平台字段不更新库存。 |
 | `resolve_pending_delight_bvid(*, bvid, content_id, source_platform, permanent=False)` | 按平台定位要处理的存储键。浏览只需未读，永久移除须同时完成已读标记和已看账本。已完成或找不到目标时返回 `None`。 |
 | `enqueue_discovery_candidates()` | 首次写入已有的 `topic_key` 列，未指定时为空。重复入队继续保留首次来源与主题。 |
 | `get_pool_candidates*`、`load_pool_serve_snapshot`、近期和反馈信号、待处理卡片 | 对缺失细主题的旧版 B 站搜索结果，分批核对候选、缓存与普通关键词。匹配成功时仅在返回值填入 `topic_key`。普通历史详情保持原值，内部查找字段不对外返回。 |

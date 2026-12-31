@@ -16,12 +16,12 @@ before insertion. This pipeline spends platform slots on usable terms only.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from itertools import count
 from typing import TYPE_CHECKING, Any, cast
 
 from openbiliclaw.discovery.inspiration import (
@@ -155,7 +155,7 @@ def _compact_evidence_links(
                 known[ref] = ref
     reserved = {ref for known in references.values() for ref in known}
     assigned: dict[tuple[str, str], str] = {}
-    numbers = count(1)
+    numbers = itertools.count(1)
 
     def shorten(row: dict[str, object], url: str) -> str:
         source = _evidence_source(url)
@@ -216,7 +216,7 @@ def _compact_axis_ids(
                 reserved.update(ref.lower() for ref in _SHORT_AXIS_ID.findall(value))
 
     assigned: dict[str, str] = {}
-    numbers = count(1)
+    numbers = itertools.count(1)
     for row in axes:
         real = _as_text(row.get("axis_id"))
         if not re.fullmatch(r"axis:[0-9a-f]{20}", real):

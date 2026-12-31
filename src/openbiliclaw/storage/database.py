@@ -14087,10 +14087,10 @@ class Database:
             item_key = _normalize_content_history_item_key(f"bilibili:{identifier}")
         if not item_key:
             return None
-        row = conn.execute(
+        keyed_row: sqlite3.Row | None = conn.execute(
             fields + " WHERE item_key != '' AND item_key = ?", (item_key,)
         ).fetchone()
-        return row
+        return keyed_row
 
     @classmethod
     def _newer_feedback_on(
