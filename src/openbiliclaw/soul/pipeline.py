@@ -1725,6 +1725,10 @@ class ProfileUpdatePipeline:
         # gated the rebuild on ``_preference_changed_significantly``, not on the
         # rendered change list. Best-effort: never breaks the layer update.
         if update_result.feedback_context and self._feedback_hooks is not None:
+            # The interest write is durable. Checkpoint its drain before a slow
+            # rebuild can be cancelled and leave this batch queued on restart.
+            # A failed checkpoint must propagate, unlike the optional hook.
+            self._save_state()
             try:
                 await self._feedback_hooks.after_update(**update_result.feedback_context)
             except Exception:

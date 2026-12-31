@@ -50,6 +50,18 @@ _IDENTITY_OR_CAPABILITIES = re.compile(
 )
 
 
+_CARD_WITHDRAWAL = re.compile(r"(?:请)?撤回长期偏好[：:]([a-z0-9一-鿿+·-]+)")
+
+
+def card_withdrawal_topic(note: object) -> str | None:
+    """Recognize a standalone card control without inferring a negative opinion."""
+    if not isinstance(note, str):
+        return None
+    normalized = "".join(note.casefold().split()).rstrip("。！!~～")
+    match = _CARD_WITHDRAWAL.fullmatch(normalized)
+    return match[1] if match else None
+
+
 def is_noncommittal_dialogue(user_message: str) -> bool:
     """Recognize whole standalone turns without a statement or verdict."""
     text = user_message.strip()
@@ -130,6 +142,12 @@ def eligible_for_profile_history(event: Mapping[str, Any]) -> bool:
     if kind != "feedback":
         return True
     metadata = event_metadata(event)
+    # The stored context also contains the note. Omit the entire control
+    # from model history, while the durable feedback owner still consumes it.
+    if metadata.get("feedback_type") == "comment" and card_withdrawal_topic(
+        metadata.get("feedback_note")
+    ):
+        return False
     namespace = str(metadata.get("event_namespace") or "").strip().lower()
     if namespace in {"hypothesis", "probe"}:
         return False

@@ -150,3 +150,88 @@ def test_withdrawal_remains_possible_after_a_second_same_name_interest() -> None
     pref = {"interests": [first, second]}
     _protect_card_requests(["撤回长期偏好：天文摄影", "以后多推荐天文摄影"], pref, set())
     assert "card_explicit" not in first and "card_explicit" not in second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_neutral_withdrawal_never_becomes_dislike_evidence(
+    tmp_path: Path, mixed: bool
+) -> None:
+    from copy import deepcopy
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.memory.manager import MemoryManager
+    from openbiliclaw.soul.layer_updaters import _update_interest
+    from openbiliclaw.soul.profile import OnionProfile
+
+    memory = MemoryManager(tmp_path)
+    memory.initialize()
+    preference = memory.get_layer("preference")
+    preference.data.update(
+        interests=[{"name": "天文摄影", "weight": 0.6, "state": "active", "card_explicit": True}],
+        disliked_topics=["剧透"],
+    )
+    preference.save()
+    analyzer = Mock()
+    analyzer.analyze_events = AsyncMock(return_value=deepcopy(preference.data))
+    notes = ["请撤回长期偏好：天文摄影！"]
+    if mixed:
+        notes.extend(["这段海洋科普讲得清楚", "以后别再推荐剧透"])
+    signals = [
+        {
+            "signal_type": "feedback",
+            "id": str(i),
+            "payload": {"feedback_type": "comment", "title": f"卡片{i}", "note": note},
+        }
+        for i, note in enumerate(notes)
+    ]
+    result = await _update_interest(
+        signals=signals,
+        memory=memory,
+        preference_analyzer=analyzer,
+        profile=OnionProfile(),
+    )
+    if mixed:
+        events = analyzer.analyze_events.call_args.kwargs["events"]
+        assert [e["metadata"]["feedback_note"] for e in events] == notes[1:]
+    else:
+        analyzer.analyze_events.assert_not_awaited()
+    assert result.changed and result.signals_consumed == len(notes)
+    assert signals[0]["payload"]["note"] == notes[0]
+    preference.load()
+    item = preference.data["interests"][0]
+    assert "card_explicit" not in item and item["state"] == "active" and item["weight"] == 0.6
+    assert preference.data["disliked_topics"] == ["剧透"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "note", "eligible"),
+    [
+        ("comment", "撤回长期偏好：天文摄影", False),
+        ("comment", "请撤回长期偏好: 天文摄影。", False),
+        ("comment", "以后别再推荐天文摄影", True),
+        ("comment", "他说撤回长期偏好：天文摄影", True),
+        ("dislike", "撤回长期偏好：天文摄影", True),
+    ],
+)
+def test_card_withdrawal_stays_owned_but_out_of_model_history(
+    kind: str, note: str, eligible: bool
+) -> None:
+    import json
+
+    from openbiliclaw.soul.event_filters import eligible_for_profile_history
+    from openbiliclaw.soul.pipeline import is_content_feedback_event
+
+    event = {
+        "event_type": "feedback",
+        "context": "备注" + note,
+        "metadata": json.dumps(
+            {
+                "feedback_type": kind,
+                "feedback_note": note,
+                "profile_update_owner": "content_feedback",
+            }
+        ),
+    }
+    assert is_content_feedback_event(event)
+    assert eligible_for_profile_history(event) is eligible

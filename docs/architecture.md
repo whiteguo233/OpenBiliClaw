@@ -64,8 +64,9 @@ packaged desktop/shared scripts → DesktopAssets (ordered manifest; 2 content v
                                → /web/assets/desktop-bundle.js?v=… → one defer request from /web
 shared sources / original asset paths → mobile / extension; no Node build or install/config changes
 
-推荐卡片评论 → 统一兴趣分析（类型与原话）→ 核对冻结、有效避雷与唯一主题
-             → 本地可撤回标记 → 合并、静默衰减和归档时保留长期兴趣
+推荐卡片评论 → 事件保留类型和原话 → 单独的撤回指令只在本地移除保护标记
+  其余评论 → 统一兴趣分析 → 核对冻结、有效避雷与唯一主题 → 保护明确长期兴趣
+  保存兴趣和消费进度 → 按需重建画像
 
 凭据写入 → API 在配置锁内刷新当前客户端 → 独立的凭据变更计数
   B 站登录变化 → 账号同步和发现 worker    TikTok 登录变化 → 发现 worker

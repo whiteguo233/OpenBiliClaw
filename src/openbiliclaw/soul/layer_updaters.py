@@ -21,6 +21,7 @@ from openbiliclaw.llm.json_utils import (
     parse_llm_json_tolerant,
 )
 from openbiliclaw.soul.dislike_writeback import purge_pool_for_new_dislikes
+from openbiliclaw.soul.event_filters import card_withdrawal_topic
 from openbiliclaw.soul.event_provenance import event_metadata
 from openbiliclaw.soul.meta_usage import is_dialogue_source
 
@@ -59,7 +60,7 @@ _CARD_REQUEST = re.compile(
     r"(?:我(?:一直|长期|一向)(?:都)?喜欢|"
     r"(?:请|希望你)?(?:以后|今后|长期|持续|以后请)(?:可以)?(?:多多|多|优先|继续)?"
     r"(?:给我)?推(?:荐)?(?:给我)?(?:一些|一点|点)?|"
-    r"(?P<withdraw>(?:请)?(?:撤回长期偏好[：:]|以后别再推荐|我不再喜欢)))"
+    r"(?P<withdraw>(?:请)?(?:以后别再推荐|我不再喜欢)))"
     r"(?P<topic>[a-z0-9一-鿿+·-]+)"
 )
 
@@ -70,8 +71,8 @@ def _protect_card_requests(
     frozen: set[str],
     *,
     effective_dislikes: set[str] | None = None,
-) -> None:
-    """Only the card marker belongs to this path. Leave dialogue and pins intact."""
+) -> list[str]:
+    """Apply card protections and report removals. Leave dialogue and pins intact."""
 
     def key(value: object) -> str:
         return "".join(str(value).casefold().split())
@@ -88,20 +89,26 @@ def _protect_card_requests(
     if effective_dislikes is None:
         effective_dislikes = _string_set(preference.get("disliked_topics"))
     dislikes = {key(t) for t in effective_dislikes if t.strip()}
+    removals: list[str] = []
     for note in comments:
-        match = _CARD_REQUEST.fullmatch(key(note).rstrip("。！!~～"))
-        if not match:
-            continue
-        topic = match["topic"]
+        topic = card_withdrawal_topic(note)
+        withdraw = topic is not None
+        if topic is None:
+            match = _CARD_REQUEST.fullmatch(key(note).rstrip("。！!~～"))
+            if not match:
+                continue
+            topic = match["topic"]
+            withdraw = bool(match["withdraw"])
         rows = topics.get(topic, [])
-        if match["withdraw"]:
+        if withdraw:
             # A later batch can introduce a second topic with the same base.
             rows = [item for item in rows if item.get("card_explicit") is True]
         if len(rows) != 1:
             continue
         row = rows[0]
-        if match["withdraw"]:
+        if withdraw:
             row.pop("card_explicit", None)
+            removals.append(f"已撤回“{row['name']}”的卡片长期偏好")
             continue
         name = key(row["name"])
         if topic in blocked or name in blocked:
@@ -115,6 +122,7 @@ def _protect_card_requests(
         if row.get("explicit_protected") or row.get("memory_layer") == "explicit":
             continue
         row.update(card_explicit=True, state="active")
+    return removals
 
 
 def _feedback_signal_ids(signals: list[dict[str, object]]) -> list[str]:
@@ -384,18 +392,37 @@ async def _update_interest(
     for sig in signals:
         payload = sig.get("payload", {})
         if isinstance(payload, dict):
-            events.append(_preference_event(sig, payload))
             if (
                 sig.get("signal_type") == SignalType.FEEDBACK.value
                 and payload.get("feedback_type") == "comment"
                 and isinstance(payload.get("note"), str)
             ):
                 comments.append(payload["note"])
+                # A neutral withdrawal is a local instruction. The model can
+                # misread the comment or the attached title as a dislike.
+                if card_withdrawal_topic(payload["note"]):
+                    continue
+            events.append(_preference_event(sig, payload))
 
-    if not events:
+    if not events and not comments:
         return LayerUpdateResult(layer=OnionLayer.INTEREST, changed=False)
 
     preference_layer = memory.get_layer("preference")
+    if not events:
+        # A control-only batch must not generate lifecycle evidence, change
+        # weights or require a working model to complete.
+        removals = _protect_card_requests(comments, preference_layer.data, set())
+        if removals:
+            preference_layer.save()
+        return LayerUpdateResult(
+            layer=OnionLayer.INTEREST,
+            changed=bool(removals),
+            changes=removals,
+            signals_consumed=len(signals),
+            trigger="撤回卡片长期偏好",
+            timestamp=datetime.now().isoformat(),
+        )
+
     existing_preference = dict(preference_layer.data)
 
     pre_update_profile = deepcopy(profile)
@@ -462,12 +489,13 @@ async def _update_interest(
         except Exception:
             logger.debug("feedback dislike archive hook failed", exc_info=True)
 
+    changes: list[str] = []
     if comments:
         read_dislikes = getattr(feedback_hooks, "effective_dislikes", None)
         effective = (
             set(read_dislikes()) | newly_added_dislikes if callable(read_dislikes) else new_dislikes
         )
-        _protect_card_requests(
+        changes = _protect_card_requests(
             comments, updated_preference, frozen_topics, effective_dislikes=effective
         )
 
@@ -485,7 +513,6 @@ async def _update_interest(
         profile.surface.cognitive_style = [str(s) for s in cs if s]
 
     # Detect changes
-    changes: list[str] = []
     old_interests = {
         str(item.get("name", "")).strip(): _coerce_float(item.get("weight", 0))
         for item in _json_list(existing_preference.get("interests"))

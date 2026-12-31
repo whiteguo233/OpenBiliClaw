@@ -24,6 +24,7 @@ from openbiliclaw.soul.layer_updaters import _update_surface
 from openbiliclaw.soul.pipeline import (
     _BUFFERED_LAYERS,
     DEFAULT_THRESHOLDS,
+    FeedbackConsumerHooks,
     LayerBuffer,
     LayerThreshold,
     OnionLayer,
@@ -693,6 +694,63 @@ async def test_enqueue_is_buffer_only_persistent_and_idempotent(tmp_path: Path) 
         ]
         assert len(matching) == 1
         assert matching[0]["signal_type"] == SignalType.FEEDBACK.value
+
+
+@pytest.mark.asyncio
+async def test_feedback_drain_survives_restart_during_post_write_rebuild(tmp_path: Path) -> None:
+    pipeline, _, _ = _make_low_threshold_pipeline(tmp_path)
+    rebuilding = asyncio.Event()
+
+    async def after_update(**kwargs: Any) -> None:
+        rebuilding.set()
+        await asyncio.Event().wait()
+
+    pipeline.set_feedback_hooks(FeedbackConsumerHooks(lambda *_: None, after_update))
+    await pipeline.checkpointed_enqueue_batch(
+        [
+            signal_from_feedback("comment", "卡片", "以后多推荐AI", signal_id=f"feedback-event-{i}")
+            for i in range(1, 4)
+        ],
+        consumer="content_feedback",
+        cursor=3,
+        owner_version=2,
+    )
+    task = asyncio.create_task(pipeline.tick_if_buffered())
+    try:
+        await asyncio.wait_for(rebuilding.wait(), timeout=5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    restarted, service, memory = _make_low_threshold_pipeline(tmp_path)
+    assert memory.get_layer("preference").data["interests"][0]["card_explicit"]
+    assert restarted.consumer_checkpoint("content_feedback")["cursor"] == 3
+    assert not restarted._buffers[OnionLayer.INTEREST.value].signals
+    await restarted.tick_if_buffered()
+    assert not service.calls
+
+
+@pytest.mark.asyncio
+async def test_feedback_checkpoint_failure_prevents_optional_rebuild(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline, _, _ = _make_low_threshold_pipeline(tmp_path)
+    rebuilding = asyncio.Event()
+
+    async def after_update(**kwargs: Any) -> None:
+        rebuilding.set()
+
+    def fail_save() -> None:
+        raise OSError("feedback drain checkpoint failed")
+
+    pipeline.set_feedback_hooks(FeedbackConsumerHooks(lambda *_: None, after_update))
+    await pipeline.enqueue(signal_from_feedback("like", "卡片"))
+    monkeypatch.setattr(pipeline, "_save_state", fail_save)
+    with pytest.raises(OSError, match="feedback drain checkpoint failed"):
+        await pipeline.tick_if_buffered()
+    assert not rebuilding.is_set()
+    assert len(load_pipeline_state(tmp_path)[OnionLayer.INTEREST.value].signals) == 1
 
 
 @pytest.mark.asyncio
