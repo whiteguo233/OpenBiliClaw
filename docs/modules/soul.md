@@ -1097,7 +1097,7 @@ system prompt 的核心约束是：
 
 ## 公开 API
 
-统一兴趣管线沿用 `signal_from_feedback("comment", title, note)`。更新器将反馈类型与正文放进 `metadata.feedback_type` 和 `metadata.feedback_note`，重试压缩时保留长评论的首尾。只用原始评论判断明确意图，完整匹配“以后多推荐天文摄影”“我一直喜欢天文摄影”等简单句。标题、普通评价、引述、疑问和复杂句不触发保护，也不回放历史。
+统一兴趣管线沿用 `signal_from_feedback("comment", title, note)`。更新器将反馈类型与正文放进 `metadata.feedback_type` 和 `metadata.feedback_note`，重试压缩时保留长评论的首尾。只用原始评论判断明确意图，完整匹配“以后多推荐天文摄影”“我一直喜欢天文摄影”等简单句。标题、普通评价、引述、疑问和复杂句不触发保护。该规则只处理新信号，不自动回放历史评论。
 
 分析后只对唯一匹配的兴趣写入 `card_explicit=true` 并置为活跃。匹配忽略空白、大小写和名称末尾的括号限定。跳过已归档、冻结、来自对话或命中有效避雷的主题。`FeedbackConsumerHooks.effective_dislikes` 可提供包含用户手动编辑的避雷列表，本轮新增避雷一并生效。模型返回的保护字段无效，普通合并和历史导入保留本地标记。保护不保证搜索频率或最终展示。
 
