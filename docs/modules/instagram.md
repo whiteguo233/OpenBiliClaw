@@ -135,7 +135,7 @@ Likes tap 只接受当前 Likes 任务页上 `liked_media_screen / liked_refresh
 
 ## 配置与控制面
 
-封面由 desktop/mobile/popup 的共享 `/api/image-proxy` 路径提供，Instagram CDN 已在 allow-list；contract 明确声明 `media.image="proxy"`。共享传输逐跳检查所有解析地址为公网并固定数字目标 IP，保留 Host、TLS SNI 与证书校验；海外代理通过固定 Cloudflare DoH 获取受校验的公网答案。103 项受控网络安全/API 回归和真实 CDN 下载、popup 图片加载分别验证边界逻辑与可用性；它们不等于对公网进行攻击测试。详见台账及 runtime/隐私文档。
+封面由 desktop/mobile/popup 的共享 `/api/image-proxy` 路径提供，Instagram CDN 已在 allow-list；contract 明确声明 `media.image="proxy"`。共享传输逐跳检查所有解析地址为公网并固定数字目标 IP，保留 Host、TLS SNI 与证书校验；配置代理时，封面服务通过同一代理查询 Cloudflare DoH，遇到传输故障、限流或服务端错误可改查 Google Public DNS。两端都须通过同样的公网地址校验。103 项受控网络安全/API 回归和真实 CDN 下载、popup 图片加载分别验证边界逻辑与可用性；它们不等于对公网进行攻击测试。详见台账及 runtime/隐私文档。
 
 来源默认关闭。配置以实现中的 `SourcesConfig.instagram` 为准，至少包含 enabled、discover modes、分支日预算、每任务 item/page cap 与 producer cadence。候选 pool share 只在来源启用时参与有效份额。关闭状态会阻止后台 discover 生产和领取已有 discover backlog，但用户显式执行 `fetch-instagram` 或 guided init 后已经准入的 `bootstrap_events` 仍可由扩展领取，避免显式任务永久占用全局 bootstrap admission。
 

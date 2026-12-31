@@ -468,6 +468,11 @@ shared sources / original asset paths → mobile / extension; no Node build or i
 Windows 主 API、推荐及图片进程 → Uvicorn + 当前 Proactor 的 AcceptEx 重试
   仅对方断连 → 保留监听并继续接入    全部监听失效 → 关停并让宿主报告故障
 
+图片子进程 → 加载 [network] → 逐跳选择出口 → 校验并固定公网 IP
+  知乎等国内 CDN → 本机 DNS，直连
+  使用代理的普通封面 → 同代理并行查询 A 和 AAAA，Cloudflare 不可用时改查 Google
+  仅发送域名，两个解析服务共享 5 秒。拒绝非公网和不合法回答
+
 runtime-stream clients → API PresenceTracker (connect/disconnect; 20s heartbeat)
                       → atomic data/runtime/extension_presence.json (60s active lease)
                       → full/discovery worker presence gate → browser task queues

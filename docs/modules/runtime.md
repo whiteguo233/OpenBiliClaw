@@ -161,6 +161,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 |---|---|
 | 凭据同步 | `RuntimeContext.try_apply_source_cookie(slug, cookie)` 更新 B 站共享客户端或重建 TikTok 客户端。跨账号时返回 `False`，交给原有任务交接流程处理。 |
 | Windows 监听 | Windows 主 API、独立推荐和图片服务共用连接重试和监听自检。保留异步子进程和管道支持。 |
+| 独立图片服务 | `image_service.main()` 启动时先应用网络配置，再发布端口。知乎图床直连，代理封面的主备 DNS 解析共用 5 秒。 |
 | 关键词备用词 | 合并调用失败或缺少某个来源的结果时，按有效兴趣权重取词。先取没有命中避雷的词，数量不足再按原顺序补入其余词。模型明确返回空数组时沿用原有弃权逻辑。 |
 | 合并搜索排序 | 逐平台优先选择没有命中完整避雷表的常规词，再执行历史冷却、同族去重及配额限制。缓存与首次写入采用相同顺序。 |
 | 规划器备用词补位 | 模型漏答或调用失败时，同轮只整理一次备用兴趣，各站分别排除冷却词及同族词，再按原上限写入。 |
@@ -394,9 +395,7 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 
 返回有效搜索词时先按完整生效偏好排序，保留限定短语以外的相邻词。生成失败时复用 `query_interest_names(profile, count)`，本地选择已有兴趣，无第二次模型调用。
 
-`resolve_public_addresses(host, *, proxy=None, use_public_dns=False)` 的新增开关仅供已识别
-合成 DNS 的调用方显式使用。它使 DNS 验证走固定 Cloudflare DoH；`proxy` 仍控制此查询
-的网络出口。默认行为及封面调用方不变。HTTP 将返回的公共 IP 固定到连接，Ego 仅作预检。
+`resolve_public_addresses(host, *, proxy=None, use_public_dns=False, allow_cdn_fallback=False)` 以 `use_public_dns` 显式处理合成 DNS，`proxy` 控制解析出口。只有实际使用代理的普通封面会启用备用解析。公开 Web 和 Ego 的公共 DNS 验证仍只用 Cloudflare，HTTP 固定连接地址，Ego 仅作预检。
 
 `runtime.image_network.PinnedImageBackend(host, addresses, proxy, *, port=443)` 的隧道底座供封面和公开 Web 来源共用；只接受 80/443，端口及数字 IP 同时冻结。封面入口仍只使用 HTTPS 443，原白名单不变。
 
@@ -712,21 +711,21 @@ API 进程在委派分支不再"打完警告就返回"：`_schedule_delegated_lo
 
 TikTok 的 curl_cffi 图片传输通过 `network.curl_cffi_proxy_kwargs()` 物化 OS/环境代理，并在 direct/custom 模式覆盖 libcurl 环境继承与 NO_PROXY；每跳仍保留 CONNECT_TO 公网地址固定、原始 Host/SNI 和 TLS 校验。Instagram 继续使用上述共享海外图片传输。
 
-`runtime.image_network.resolve_public_addresses(host, *, proxy=None, use_public_dns=False)` 在每次请求及重定向前进行最长 5 秒 DNS 解析；任何 loopback/private/link-local/reserved/multicast、IPv4 映射或 IPv6 过渡地址都会拒绝，混合公网/内网答案也整体拒绝。仅允许标准 HTTPS 443。`ImageTransport` 使用 HTTPCore 的公开 `AsyncNetworkBackend` 接口固定已验证的数字地址，无第二次目标域名解析，HTTP Host 和 TLS server name 始终为原始 CDN；证书校验不关闭。代理只作为可信传输，CONNECT/SOCKS5 发送数字 IP，代理认证只用于隧道握手。每 hop 重算 CN-direct 或海外 `[network]` direct/system/custom 策略，不能跨域重定向继承错误出口。
+`runtime.image_network.resolve_public_addresses(host, *, proxy=None, use_public_dns=False, allow_cdn_fallback=False)` 在每次请求及重定向前进行最长 5 秒 DNS 解析；任何 loopback/private/link-local/reserved/multicast、IPv4 映射或 IPv6 过渡地址都会拒绝，混合公网/内网答案也整体拒绝。仅允许标准 HTTPS 443。`ImageTransport` 使用 HTTPCore 的公开 `AsyncNetworkBackend` 接口固定已验证的数字地址，无第二次目标域名解析，HTTP Host 和 TLS server name 始终为原始 CDN；证书校验不关闭。代理只作为可信传输，CONNECT/SOCKS5 发送数字 IP，代理认证只用于隧道握手。每 hop 重算 CN-direct 或海外 `[network]` direct/system/custom 策略，不能跨域重定向继承错误出口。
 
 TLS 初始化只复用默认 certifi CA 的 `SSLContext`：进程内最多 4 项，以 PID、`trust_env`、证书包路径及设备/inode/大小/mtime/ctime 标识，升级或原地改写证书包后重建，证书包不可读取时沿用 HTTPX 的失败行为。启用 `trust_env` 且配置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 时绕过缓存，保留自定义证书和目录内证书的每次重载；CN direct 仍忽略环境 CA。CDN TLS、HTTPS 代理握手与 DoH 复用这项内部优化，不改变公开 API、不缓存 DNS 答案，也不复用逐 hop 的连接池。`certifi` 从 HTTPX 已有的传递依赖提升为显式声明，现有打包清单已包含它，不增加安装步骤。
 
-封面直连使用本机 DNS；实际选用代理的海外 CDN 通过同一代理向固定、正常 TLS 校验的 `https://1.1.1.1/dns-query` 查询 A/AAAA，避免本机 fake-IP/污染答案破坏数字 IP 隧道。公开 Web / Ego 另在域名的本机答案全部为 `198.18.0.0/15` 时显式启用相同公共 DNS 验证；不会将合成地址直接视为公网。仅发送域名，不发送账号、Cookie、原 URL path/query 或签名。每响应最多 64 KiB，不跟随重定向，校验 Question/Status/答案后再固定地址；DoH 不可达或答案不安全时 fail closed，不降级为未验证域名 CONNECT。Ego 只使用预检结果，不固定其原生 socket。额外 DNS 数据流及 Cloudflare 服务依赖见[隐私政策](../privacy.md)。
+知乎 `zhimg.com` 及子域和其他国内图床使用本机 DNS 直连。普通海外封面实际选用代理时，先经该代理向 `https://1.1.1.1/dns-query` 并行查询 A/AAAA。主端点有 2.5 秒，超时、传输错误、HTTP 429 或 5xx 时在剩余预算内经同一代理改查 `https://dns.google/resolve`。两组查询共用 5 秒，只采用一组通过校验的回答。任一地址不安全或响应格式异常时禁止回退。公开 Web / Ego 另在域名的本机答案全部为 `198.18.0.0/15` 时显式启用相同公共 DNS 验证；不会将合成地址直接视为公网。仅发送域名，不发送账号、Cookie、原 URL path/query 或签名。每响应最多 64 KiB，不跟随重定向，校验 Question/Status/答案后再固定地址；DoH 不可达或答案不安全时 fail closed，不降级为未验证域名 CONNECT。Ego 只使用预检结果，不固定其原生 socket。额外 DNS 数据流及 Cloudflare 和 Google 的服务范围见[隐私政策](../privacy.md)。
 
 实现依据：[HTTPCore network backends](https://www.encode.io/httpcore/network-backends/) 与 [Cloudflare DNS JSON](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)。`httpcore>=1.0,<2` 从 HTTPX 的传递依赖提升为显式依赖，`httpx[socks]>=0.28` 支持 `socks5h`；git、Docker、桌面打包通过现有 Python 依赖安装，不增加本机守护进程或手工安装步骤。
 
-`GET /api/image-proxy?url=<encoded_url>` 只代理明确白名单内的 HTTP(S) 图片 URL，用于移动 Web `/m/` 和浏览器插件 side panel 的推荐、惊喜推荐和消息封面图。白名单按域名边界匹配，当前包含 `hdslb.com`、`xhscdn.com`、`pstatp.com`、`douyinpic.com`、`douyinvod.com`、`ytimg.com`、`ggpht.com` 和微博图片 CDN `sinaimg.cn`，会拒绝非 HTTP(S)、缺 hostname、userinfo、非白名单域名及 `evilsinaimg.cn` 一类后缀伪装。真实 `wx*.sinaimg.cn` 在浏览器 UA 下要求微博 Referer；抓取器只对当前目标 host 为 `sinaimg.cn` 或其子域的请求附 `Referer: https://weibo.com/`，并在每一跳 redirect 后重新计算，因而不会把该头转发给其它白名单 CDN。
+`GET /api/image-proxy?url=<encoded_url>` 只代理明确白名单内的 HTTP(S) 图片 URL，用于移动 Web `/m/` 和浏览器插件 side panel 的推荐、惊喜推荐和消息封面图。白名单按域名边界匹配，包括知乎 `zhimg.com`、`hdslb.com`、`xhscdn.com`、`pstatp.com`、`douyinpic.com`、`douyinvod.com`、`ytimg.com`、`ggpht.com` 和微博图片 CDN `sinaimg.cn`，会拒绝非 HTTP(S)、缺 hostname、userinfo、非白名单域名及 `evilsinaimg.cn` 一类后缀伪装。真实 `wx*.sinaimg.cn` 在浏览器 UA 下要求微博 Referer；抓取器只对当前目标 host 为 `sinaimg.cn` 或其子域的请求附 `Referer: https://weibo.com/`，并在每一跳 redirect 后重新计算，因而不会把该头转发给其它白名单 CDN。
 
 代理不使用自动跳转；`301/302/303/307/308` 最多手动跟随 3 次，每一跳都会重新校验目标 URL。上游响应必须是 2xx 且 `Content-Type` 为 `image/*`。若 `Content-Length` 超过 10MB 会立即返回 413；缺失或伪造长度时，响应体会先流式写入 `SpooledTemporaryFile(max_size=1MB)`，实际读取超过 10MB 同样返回 413，避免在下游响应头已发送后才发现超限。
 
 成功响应会带 `Cache-Control: public, max-age=86400` 和 `X-Content-Type-Options: nosniff`，并写入本地图片缓存。缓存回退只用于上游网络失败、超时或 5xx 类上游错误；URL / redirect 白名单失败、非图片 Content-Type、超过 10MB 等校验类错误会保留 403 / 400 / 413 等明确状态，不会被统一折叠成 502。该接口按本地单用户后端设计，默认只应暴露在 `127.0.0.1` 或用户可信局域网；若用 `--host 0.0.0.0` 对外监听，应在反向代理层自行加访问控制。
 
-独立 `image_service` 子进程承载这套抓取/压缩工作。`OPENBILICLAW_IMAGE_SERVICE_PORT`（默认 8421）只是**偏好**而不是硬性要求：机器上另一个本地监听器（另一个实例、PowerShell 控制面等）占住它时，子进程在 `preferred..preferred+15` 内绑定第一个空闲端口，并把实际端口原子写入 `OPENBILICLAW_IMAGE_SERVICE_PORT_FILE`（默认 `<logs>/image-service.port`）。父进程等该文件出现后再设置 `OPENBILICLAW_IMAGE_SERVICE_URL`，因此 `openbiliclaw start` 与冻结桌面入口在非默认端口上仍能反代封面图。整段窗口都被占用时子进程仍然响亮失败（`RuntimeError`），不会静默降级；父进程在超时内读不到端口时打印告警并退回配置端口，而不是假装反代成功。父侧读取与 URL 组装集中在 `image_service_port.py`，两个启动入口共用，`tests/test_image_service_port.py` 的结构守卫防止任一入口再写死 URL。
+独立 `image_service` 子进程启动时读取配置并通过 `set_outbound_proxy` 应用 direct、system 或 custom 出口，再发布端口并提供抓取与压缩服务。`OPENBILICLAW_IMAGE_SERVICE_PORT`（默认 8421）只是**偏好**而不是硬性要求：机器上另一个本地监听器（另一个实例、PowerShell 控制面等）占住它时，子进程在 `preferred..preferred+15` 内绑定第一个空闲端口，并把实际端口原子写入 `OPENBILICLAW_IMAGE_SERVICE_PORT_FILE`（默认 `<logs>/image-service.port`）。父进程等该文件出现后再设置 `OPENBILICLAW_IMAGE_SERVICE_URL`，因此 `openbiliclaw start` 与冻结桌面入口在非默认端口上仍能反代封面图。整段窗口都被占用时子进程仍然响亮失败（`RuntimeError`），不会静默降级；父进程在超时内读不到端口时打印告警并退回配置端口，而不是假装反代成功。父侧读取与 URL 组装集中在 `image_service_port.py`，两个启动入口共用，`tests/test_image_service_port.py` 的结构守卫防止任一入口再写死 URL。
 
 `tests/test_proc_supervisor.py` 在两种 worker 模式下使用临时项目，模拟图片子进程向父进程指定的文件发布端口 18422，核对 API 代理地址后再验证配置重启和退出。`tests/test_tailnet_cli.py` 另核对启动时等待端口的路径，避免清除本机实例的文件。
 

@@ -10,6 +10,10 @@
 | 发现任务回执 | `GET /api/sources/zhihu/next-task?discovery_lease=true` 返回的令牌须随结果回传。旧扩展可以在首次领取后 15 分钟内凭任务 ID 回传，过期后需由支持租约的扩展接手。 |
 | 失败回调 | `POST /api/sources/zhihu/task-result` 沿用现有任务结构。验证、限流、站点限制及网络失败使用独立错误码。失败回调不携带响应正文或带查询串的登录链接。 |
 
+## 推荐封面
+
+`GET /api/image-proxy` 对 `zhimg.com` 和其子域（包括 `pic1`、`pica`、`picx`）使用本机 DNS 并直连。每次重定向重新判断目标和出口，仍须通过公网地址与 TLS 校验。
+
 ## 原生保存确认
 
 本地 `favorite` 或 `watch_later` 需要同步到知乎时，后端创建 durable native-save job，扩展 runner 先登记其拥有的临时 tab，再导航到精确的 question、answer 或 article URL。任务 tab 在首次加载和复核重载期间都禁用普通行为采集，避免自动化点击进入 `/api/events`。

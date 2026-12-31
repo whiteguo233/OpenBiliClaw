@@ -85,25 +85,38 @@ def is_public_address(value: str) -> bool:
     return True
 
 
+_DNS_TIMEOUT_SECONDS = 5.0
+_PRIMARY_DOH = "https://1.1.1.1/dns-query"
+_BACKUP_DOH = "https://dns.google/resolve"
+
+
 async def resolve_public_addresses(
-    host: str, *, proxy: str | None = None, use_public_dns: bool = False
+    host: str,
+    *,
+    proxy: str | None = None,
+    use_public_dns: bool = False,
+    allow_cdn_fallback: bool = False,
 ) -> tuple[str, ...]:
     """Resolve once; proxied CDNs use bounded, TLS-verified DoH via that proxy.
 
     Local DNS may return a proxy's fake-IP or a poisoned address. Never fall
     back to unvalidated remote hostname resolution: resolve the public CDN
-    hostname (not its path/token) at the fixed Cloudflare 1.1.1.1 endpoint,
+    hostname (not its path/token) at a fixed, trusted DoH endpoint,
     then pin the returned public addresses. Direct traffic stays on local DNS
     unless a caller has positively identified a synthetic proxy DNS answer.
     ``use_public_dns`` changes DNS preflight only, never the destination route.
+    Only proxied covers opt into a second resolver. Public Web and Ego keep
+    their original single-provider privacy boundary.
     """
     if proxy or use_public_dns:
-        addresses = await _resolve_proxy_addresses(host, proxy)
+        addresses = await _resolve_proxy_addresses(
+            host, proxy, allow_cdn_fallback=allow_cdn_fallback
+        )
     else:
         try:
             answers = await asyncio.wait_for(
                 asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM),
-                timeout=5.0,
+                timeout=_DNS_TIMEOUT_SECONDS,
             )
         except TimeoutError as exc:
             raise httpx.ConnectTimeout("Image DNS timed out") from exc
@@ -116,63 +129,107 @@ async def resolve_public_addresses(
     return tuple(sorted(addresses, key=lambda address: ":" in address))[:4]
 
 
-async def _resolve_proxy_addresses(host: str, proxy: str | None) -> tuple[str, ...]:
-    """No redirects, cookies, URL tokens, local DNS or unbounded DNS responses."""
+async def _query_doh(
+    client: httpx.AsyncClient, endpoint: str, host: str, kind: int, timeout: float
+) -> list[str]:
+    """Validate a single bounded DNS response before considering a retry."""
+    params = {"name": host, "type": str(kind)}
+    if endpoint == _BACKUP_DOH:
+        params["edns_client_subnet"] = "0.0.0.0/0"
+    request = client.build_request(
+        "GET",
+        endpoint,
+        params=params,
+        headers={"accept": "application/dns-json", "accept-encoding": "identity"},
+    )
+    request.headers.pop("cookie", None)
+    async with asyncio.timeout(timeout):
+        response = await client.send(request, stream=True)
+        try:
+            response.raise_for_status()
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > 65536:
+                    raise httpx.DecodingError("Image DNS response too large")
+        finally:
+            await response.aclose()
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError) as exc:
+        raise httpx.DecodingError("Invalid image DNS response") from exc
+    if (
+        not isinstance(data, dict)
+        or type(data.get("Status")) is not int
+        or data["Status"] != 0
+        or data.get("TC") is not False
+        or data.get("Question")
+        not in ([{"name": host, "type": kind}], [{"name": f"{host}.", "type": kind}])
+        or type(data["Question"][0]["type"]) is not int
+        or not isinstance(data.get("Answer", []), list)
+    ):
+        raise httpx.DecodingError("Invalid image DNS response")
     addresses: list[str] = []
+    for row in data.get("Answer", []):
+        if not isinstance(row, dict) or type(row.get("type")) is not int:
+            raise httpx.DecodingError("Invalid image DNS answer")
+        if row["type"] not in {1, 28}:
+            continue
+        address = row.get("data")
+        if not isinstance(address, str) or not is_public_address(address):
+            raise UnsafeImageAddressError("Image destination is not public")
+        addresses.append(address)
+    return addresses
+
+
+def _doh_unavailable(error: BaseException) -> bool:
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code == 429 or error.response.is_server_error
+    return isinstance(error, TimeoutError | httpx.TransportError)
+
+
+async def _resolve_proxy_addresses(
+    host: str, proxy: str | None, *, allow_cdn_fallback: bool = False
+) -> tuple[str, ...]:
+    """Retry an unreachable resolver, never an unsafe or malformed answer."""
     try:
         async with (
-            asyncio.timeout(5.0),
+            asyncio.timeout(_DNS_TIMEOUT_SECONDS),
             httpx.AsyncClient(
                 proxy=proxy,
                 verify=_image_ssl_context(trust_env=False),
                 trust_env=False,
-                timeout=5.0,
+                timeout=_DNS_TIMEOUT_SECONDS,
                 follow_redirects=False,
             ) as client,
         ):
             client.headers.clear()
-            for kind in (1, 28):
-                async with client.stream(
-                    "GET",
-                    "https://1.1.1.1/dns-query",
-                    params={"name": host, "type": str(kind)},
-                    headers={"accept": "application/dns-json", "accept-encoding": "identity"},
-                ) as response:
-                    response.raise_for_status()
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        body.extend(chunk)
-                        if len(body) > 65536:
-                            raise httpx.ConnectError("Image DNS response too large")
-                try:
-                    data = json.loads(body)
-                except (ValueError, UnicodeError) as exc:
-                    raise httpx.ConnectError("Invalid image DNS response") from exc
-                if (
-                    not isinstance(data, dict)
-                    or type(data.get("Status")) is not int
-                    or data["Status"] != 0
-                    or data.get("TC") is not False
-                    or data.get("Question")
-                    not in (
-                        [{"name": host, "type": kind}],
-                        [{"name": f"{host}.", "type": kind}],
-                    )
-                    or not isinstance(data.get("Answer", []), list)
-                ):
-                    raise httpx.ConnectError("Invalid image DNS response")
-                for row in data.get("Answer", []):
-                    if not isinstance(row, dict):
-                        raise httpx.ConnectError("Invalid image DNS answer")
-                    if row.get("type") not in {1, 28}:
-                        continue
-                    address = row.get("data")
-                    if not isinstance(address, str) or not is_public_address(address):
-                        raise UnsafeImageAddressError("Image destination is not public")
-                    addresses.append(address)
+            endpoint = _PRIMARY_DOH
+            while True:
+                # Reserve half the existing five-second budget for a blocked
+                # primary. A fast failure leaves the rest for the backup.
+                can_retry = proxy and allow_cdn_fallback and endpoint == _PRIMARY_DOH
+                timeout = _DNS_TIMEOUT_SECONDS / 2 if can_retry else _DNS_TIMEOUT_SECONDS
+                results = await asyncio.gather(
+                    *(_query_doh(client, endpoint, host, kind, timeout) for kind in (1, 28)),
+                    return_exceptions=True,
+                )
+                # Check both families before retrying. A timeout in one must
+                # never mask a private address or malformed reply in the other.
+                addresses: list[str] = []
+                retry = False
+                for result in results:
+                    if isinstance(result, BaseException):
+                        if can_retry and _doh_unavailable(result):
+                            retry = True
+                            continue
+                        raise result
+                    addresses.extend(result)
+                if not retry:
+                    return tuple(dict.fromkeys(addresses))
+                endpoint = _BACKUP_DOH
     except TimeoutError as exc:
         raise httpx.ConnectTimeout("Image DNS timed out") from exc
-    return tuple(dict.fromkeys(addresses))
 
 
 def image_proxy_for_host(host: str, *, direct: bool) -> str | None:

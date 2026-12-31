@@ -15,11 +15,13 @@ import time
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
+from openbiliclaw.config import load_config
 from openbiliclaw.image_service_port import (
     IMAGE_SERVICE_PORT_FILE_ENV,
     preferred_port,
     publish_port,
 )
+from openbiliclaw.network import set_outbound_proxy
 from openbiliclaw.runtime import image_cache
 from openbiliclaw.runtime.api_server import run_api_service
 from openbiliclaw.runtime.image_fetch import ImageFetchCoordinator
@@ -113,6 +115,9 @@ def main() -> None:
             f"OPENBILICLAW_IMAGE_SERVICE_PORT must be an integer, got {raw_preferred!r}"
         ) from None
     host = os.environ.get("OPENBILICLAW_IMAGE_SERVICE_HOST", "127.0.0.1")
+    # The parent's process-local network policy is not inherited by this child.
+    network = load_config().network
+    set_outbound_proxy(network.proxy, mode=network.mode)
     port = resolve_port(host, preferred)
     if port != preferred:
         logger.warning("image-service port %d is busy, falling back to %d", preferred, port)

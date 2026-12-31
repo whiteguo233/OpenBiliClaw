@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from openbiliclaw import image_service
+from openbiliclaw import image_service, network
 from openbiliclaw.image_service_port import (
     DEFAULT_IMAGE_SERVICE_PORT,
     IMAGE_SERVICE_PORT_ENV,
@@ -33,9 +33,18 @@ _LAUNCH_PATHS = (
 
 
 @pytest.fixture(autouse=True)
-def _clear_wiring_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clear_wiring_env(monkeypatch: pytest.MonkeyPatch, isolated_api_runtime: None) -> None:
     """Start every case with no inherited image-service wiring."""
-    for name in (IMAGE_SERVICE_PORT_ENV, IMAGE_SERVICE_PORT_FILE_ENV, IMAGE_SERVICE_URL_ENV):
+    monkeypatch.setattr(network, "_outbound_mode", "direct")
+    monkeypatch.setattr(network, "_outbound_proxy", None)
+    monkeypatch.setattr("openbiliclaw.config.install_sponsored_settings", lambda *a, **kw: None)
+    for name in (
+        IMAGE_SERVICE_PORT_ENV,
+        IMAGE_SERVICE_PORT_FILE_ENV,
+        IMAGE_SERVICE_URL_ENV,
+        "OPENBILICLAW_NETWORK_MODE",
+        "OPENBILICLAW_NETWORK_PROXY",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -209,6 +218,35 @@ def test_resolve_port_rejects_an_out_of_range_preference() -> None:
         image_service.resolve_port("127.0.0.1", 70000)
     with pytest.raises(ValueError, match="within 1..65535"):
         image_service.resolve_port("127.0.0.1", 0)
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("direct", {"trust_env": False}),
+        ("system", {"trust_env": True}),
+        ("custom", {"trust_env": False, "proxy": "http://127.0.0.1:7897"}),
+    ],
+)
+def test_main_applies_network_policy_before_publishing_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, expected: dict[str, object]
+) -> None:
+    (tmp_path / "config.toml").write_text(
+        f'[network]\nmode = "{mode}"\nproxy = "http://127.0.0.1:7897"\n', encoding="utf-8"
+    )
+    network.set_outbound_proxy("", mode="system" if mode == "direct" else "direct")
+    observed: list[dict[str, object]] = []
+
+    def publish(port: int) -> bool:
+        observed.append(network.outbound_httpx_kwargs())
+        return True
+
+    monkeypatch.setenv(IMAGE_SERVICE_PORT_FILE_ENV, str(tmp_path / "image-service.port"))
+    monkeypatch.setattr(image_service, "resolve_port", lambda host, preferred: 18422)
+    monkeypatch.setattr(image_service, "publish_port", publish)
+    monkeypatch.setattr(image_service, "run_api_service", lambda *args, **kwargs: None)
+    image_service.main()
+    assert observed == [expected]
 
 
 def test_main_publishes_the_port_it_resolved(

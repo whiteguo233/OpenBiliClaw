@@ -409,6 +409,7 @@ _DIRECT_FETCH_HOST_SUFFIXES: tuple[str, ...] = (
     "douyinpic.com",
     "douyinvod.com",
     "sinaimg.cn",
+    "zhimg.com",
 )
 
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -552,7 +553,9 @@ async def _send_with_redirects(client: httpx.AsyncClient, url: httpx.URL) -> htt
         seen.add(current_key)
         proxy = image_proxy_for_host(current.host, direct=_is_direct_fetch_host(current.host))
         try:
-            addresses = await resolve_public_addresses(current.host, proxy=proxy)
+            addresses = await resolve_public_addresses(
+                current.host, proxy=proxy, allow_cdn_fallback=True
+            )
         except UnsafeImageAddressError as exc:
             raise CoverFetchError(403, "Image destination is not public") from exc
         request = client.build_request(

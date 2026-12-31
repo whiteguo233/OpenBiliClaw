@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import ssl
 from typing import Any
@@ -18,6 +19,123 @@ from openbiliclaw.runtime import image_network as network
 def isolated_network_policy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("openbiliclaw.network._outbound_mode", "direct")
     monkeypatch.setattr("openbiliclaw.network._outbound_proxy", None)
+
+
+@pytest.mark.parametrize("host", ["pic1.zhimg.com", "pica.zhimg.com", "picx.zhimg.com"])
+async def test_zhihu_cover_bypasses_overseas_proxy_and_doh(
+    monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    monkeypatch.setattr(
+        "openbiliclaw.network.outbound_httpx_kwargs",
+        lambda: pytest.fail("Domestic CDN consulted overseas policy"),
+    )
+
+    def resolve(name: str, *args: Any, **kwargs: Any) -> list[Any]:
+        assert name == host
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]
+
+    async def send(_self: Any, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        assert request.url.host == host
+        assert request.extensions["image_proxy"] is None
+        assert request.extensions["image_addresses"] == ("1.1.1.1",)
+        return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=b"demo")
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    assert await image_cache.fetch_cover_bytes(f"https://{host}/a.jpg") == (b"demo", "image/jpeg")
+
+
+@pytest.mark.parametrize("failure", ["timeout", "connect", "rate_limit", "unavailable"])
+async def test_proxy_cover_retries_both_dns_families_within_one_budget(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    proxy = "http://127.0.0.1:7897"
+    queries: list[tuple[str, int]] = []
+    hosts = {"1.1.1.1": "/dns-query", "dns.google": "/resolve"}
+    both_started = asyncio.Event()
+
+    async def send(_self: Any, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        host = request.url.host
+        if host == "i.ytimg.com":
+            assert request.extensions["image_proxy"] == proxy
+            assert request.extensions["image_addresses"] == ("1.1.1.1", "2606:4700:4700::1111")
+            return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=b"demo")
+        assert request.url.path == hosts[host]
+        assert request.url.params["name"] == "i.ytimg.com"
+        assert "secret" not in str(request.url)
+        assert "cookie" not in request.headers and "authorization" not in request.headers
+        kind = int(request.url.params["type"])
+        queries.append((host, kind))
+        if host == "1.1.1.1":
+            if failure == "timeout":
+                await asyncio.Event().wait()
+            if failure == "connect":
+                raise httpx.ConnectError("unreachable")
+            return httpx.Response(429 if failure == "rate_limit" else 503, request=request)
+        assert request.url.params["edns_client_subnet"] == "0.0.0.0/0"
+        if kind == 28:
+            both_started.set()
+        await both_started.wait()
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "Status": 0,
+                "TC": False,
+                "Question": [{"name": "i.ytimg.com.", "type": kind}],
+                "Answer": [
+                    {"type": kind, "data": "1.1.1.1" if kind == 1 else "2606:4700:4700::1111"}
+                ],
+            },
+        )
+
+    monkeypatch.setattr(network, "_DNS_TIMEOUT_SECONDS", 0.4)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: pytest.fail("No local DNS"))
+    monkeypatch.setattr(image_cache, "image_proxy_for_host", lambda *a, **kw: proxy)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    async with asyncio.timeout(1):
+        assert await image_cache.fetch_cover_bytes(
+            "https://i.ytimg.com/secret.jpg?token=secret"
+        ) == (b"demo", "image/jpeg")
+    assert queries == [(host, kind) for host in hosts for kind in (1, 28)]
+
+
+@pytest.mark.parametrize("fallback", ["private", "timeout", "wrong_question", "disabled"])
+async def test_proxy_dns_never_uses_an_unverified_address_or_an_unapproved_provider(
+    monkeypatch: pytest.MonkeyPatch, fallback: str
+) -> None:
+    queried: set[str] = set()
+
+    async def send(_self: Any, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        queried.add(request.url.host)
+        if request.url.host == "1.1.1.1" or fallback == "timeout":
+            raise httpx.ConnectTimeout("unavailable")
+        kind = int(request.url.params["type"])
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "Status": 0,
+                "TC": False,
+                "Question": [
+                    {
+                        "name": "bad.example" if fallback == "wrong_question" else "i.ytimg.com",
+                        "type": kind,
+                    }
+                ],
+                "Answer": [{"type": 1, "data": "127.0.0.1" if fallback == "private" else "1.1.1.1"}]
+                if kind == 1
+                else [],
+            },
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: pytest.fail("No local DNS"))
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+    with pytest.raises((network.UnsafeImageAddressError, httpx.HTTPError)):
+        await network.resolve_public_addresses(
+            "i.ytimg.com", proxy="http://127.0.0.1:7897", allow_cdn_fallback=fallback != "disabled"
+        )
+    assert queried == ({"1.1.1.1"} if fallback == "disabled" else {"1.1.1.1", "dns.google"})
 
 
 @pytest.mark.parametrize("suffix", ["", "."])
@@ -77,6 +195,7 @@ async def test_proxied_cover_resolves_through_proxy_without_using_poisoned_local
         "private",
         "mixed",
         "private_ipv6",
+        "timeout_and_private",
         "wrong_question",
         "truncated",
         "nxdomain",
@@ -116,7 +235,9 @@ async def test_proxy_dns_fails_closed_without_local_or_hostname_fallback(
             data["Answer"] = [{"type": 1, "data": "127.0.0.1"}]
         if bad == "mixed":
             data["Answer"].append({"type": 1, "data": "169.254.169.254"})
-        if bad == "private_ipv6" and kind == 28:
+        if bad == "timeout_and_private" and kind == 1:
+            raise httpx.ConnectTimeout("primary unavailable")
+        if bad in {"private_ipv6", "timeout_and_private"} and kind == 28:
             data["Answer"] = [{"type": 28, "data": "::ffff:127.0.0.1"}]
         if bad == "wrong_question":
             data["Question"][0]["name"] = "unrelated.example"
@@ -139,7 +260,7 @@ async def test_proxy_dns_fails_closed_without_local_or_hostname_fallback(
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: pytest.fail("No DNS fallback"))
     with pytest.raises((network.UnsafeImageAddressError, httpx.HTTPError)):
         await network.resolve_public_addresses(
-            "media.cdninstagram.com", proxy="http://127.0.0.1:7897"
+            "media.cdninstagram.com", proxy="http://127.0.0.1:7897", allow_cdn_fallback=True
         )
     assert 1 <= len(queried) <= 2
 
@@ -304,7 +425,10 @@ async def test_real_transport_pins_destination_and_keeps_tls_and_host(
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
 
-    async def proxy_resolve(host: str, selected_proxy: str) -> tuple[str, ...]:
+    async def proxy_resolve(
+        host: str, selected_proxy: str, *, allow_cdn_fallback: bool
+    ) -> tuple[str, ...]:
+        assert allow_cdn_fallback
         assert selected_proxy == proxy
         return await network.resolve_public_addresses(host)
 
