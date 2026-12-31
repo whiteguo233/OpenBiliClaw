@@ -89,6 +89,7 @@ class TiktokDiscoveryProducer:
     # path.
     keyword_fetch: Any | None = None
     cooldown_remaining: Callable[[], float] | None = None
+    refresh_credentials: Callable[[], None] | None = None
     _last_run_at: datetime | None = field(default=None, init=False)
     _last_skip_reason: str = field(default="", init=False)
 

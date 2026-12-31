@@ -1671,3 +1671,26 @@ async def test_special_follow_group_has_aggregate_deadline_and_stops_without_ret
         await client.refresh_special_follow_group(owner_mid="1")
         assert calls == ["/x/web-interface/nav", "/x/relation/tag"]
         assert not client.special_follow_group_candidates()
+
+
+@pytest.mark.parametrize("private_message", [False, True])
+async def test_rotated_csrf_never_uses_a_stale_form(
+    monkeypatch: pytest.MonkeyPatch, private_message: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    client = BilibiliAPIClient(cookie="SESSDATA=abc; bili_jct=old; DedeUserID=789")
+    post = AsyncMock()
+    monkeypatch.setattr(client._client, "post", post)
+
+    async def rotate_during_wait() -> None:
+        assert client.try_refresh_cookie("SESSDATA=abc; bili_jct=new; DedeUserID=789")
+
+    monkeypatch.setattr(client, "_respect_rate_limit", rotate_during_wait)
+    with pytest.raises(BilibiliAuthExpiredError, match="session changed"):
+        if private_message:
+            await client.send_private_message(123, "test")
+        else:
+            await client.set_user_follow(123, follow=True)
+    post.assert_not_awaited()
+    await client.close()

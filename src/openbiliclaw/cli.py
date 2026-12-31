@@ -1348,6 +1348,7 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
         ManagedChild,
         backend_child_env,
         backend_config_generation,
+        backend_credential_generation,
     )
     from openbiliclaw.runtime.autostart.guards import snapshot_startup_env
 
@@ -1448,7 +1449,9 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
             )
         )
         child_supervisor = ChildProcessSupervisor(
-            children, config_generation_provider=lambda: backend_config_generation(api_app)
+            children,
+            config_generation_provider=lambda: backend_config_generation(api_app),
+            credential_generation_provider=lambda: backend_credential_generation(api_app),
         )
         child_supervisor.start()
         child_pids = child_supervisor.pids

@@ -424,6 +424,29 @@ class BilibiliAPIClient:
         if cookie:
             self._client.headers["Cookie"] = cookie
 
+    def try_refresh_cookie(self, cookie: str) -> bool:
+        """Rotate one account's session in place; isolate account switches via rebuild."""
+        if self._cookie == cookie:
+            return True
+        if self._cookie and cookie:
+            owner = self.following_owner_mid
+            if not owner or owner != _cookie_value(cookie, "DedeUserID"):
+                return False
+
+        # No await between the explicit header and CSRF/identity state. Discard
+        # response cookies too, so clearing the header really means anonymous.
+        if cookie:
+            self._client.headers["Cookie"] = cookie
+        else:
+            self._client.headers.pop("Cookie", None)
+        self._client.cookies.clear()
+        self._cookie = cookie
+        self._cached_wbi_keys = None
+        self._special_group_cookie = cookie
+        self._special_group_refresh_at = self._special_group_expiry = 0.0
+        self._special_group = ()
+        return True
+
     @property
     def is_authenticated(self) -> bool:
         """Whether we have a valid authentication cookie."""
@@ -730,8 +753,10 @@ class BilibiliAPIClient:
 
     async def _post_json(self, path: str, *, data: dict[str, Any]) -> dict[str, Any]:
         """Perform an authenticated form POST and return its decoded data object."""
-        self._csrf_token()
+        csrf = self._csrf_token()
         await self._respect_rate_limit()
+        if self._csrf_token() != csrf:
+            raise BilibiliAuthExpiredError("Bilibili session changed before POST")
         if self._before_post is not None:
             self._before_post()
         try:
@@ -2168,6 +2193,8 @@ class BilibiliAPIClient:
             )
         csrf = self._csrf_token()
         await self._respect_rate_limit()
+        if self._csrf_token() != csrf or _cookie_value(self._cookie, "DedeUserID") != sender:
+            raise BilibiliAuthExpiredError("Bilibili session changed before POST")
         try:
             resp = await self._client.post(
                 f"{self._VC_BASE_URL}/web_im/v1/web_im/send_msg",

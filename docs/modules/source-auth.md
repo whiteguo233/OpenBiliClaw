@@ -19,6 +19,7 @@
 | 显式验证动作 | `POST /api/sources/{slug}/verify`，所有已注册来源共享三态结果 | ✅ |
 | 并发安全的本地状态读取 | X 健康表首建单飞，读写使用短生命周期 SQLite connection；状态轮询不共享 connection | ✅ |
 | 统一凭据写入 | `POST /api/sources/{slug}/credential`，写入即校验，7 条老端点转发；B 站写入 `config.toml` 时在模块写锁与 `_CONFIG_SAVE_LOCK` 内串行执行并同步 `config_last_good`；`DELETE /api/bilibili/auth/session` 同步清空 `data/bilibili_cookie.json`、`config.toml` 与 `LIVE_PROBES` | ✅ |
+| 凭据局部刷新 | B 站与 TikTok 同步后只更新相关客户端。独立 worker 按登录字段变化合并重载，推荐和图片服务继续运行。 | ✅ |
 | 表单描述符 | `forms.py` 下发每平台表单形态，三端零 per-platform 分支 | ✅ |
 | 三端共享渲染 | `web/shared/source-status.js`，desktop / popup / setup 引导页共用 | ✅ |
 | 证据强度可见 | 状态标签与色调由 `auth` 驱动；`verify_method` 渲染成独立徽章，非纯色编码 | ✅ |
@@ -102,6 +103,8 @@ class SourceAuthContract(BaseModel):
 | `POST /api/sources/{slug}/verify` | 显式验证，返回契约 + `outcome` / `replayed` / `retry_after_seconds` |
 | `POST /api/sources/{slug}/credential` | 统一写入：结构校验 → 活体校验 → 落盘 → 广播 → 返回重算契约 |
 
+`POST /api/sources/{slug}/credential` 及其旧版转发端点沿用原校验和响应。B 站与 TikTok 的 `PersistResult.runtime_dirty` 判断当前客户端是否需要刷新，`login_changed` 使用同一套登录字段指纹决定是否通知独立 worker，`account_changed` 标记 B 站账号切换。统计字段轮换可更新本地请求头，不触发子进程重载。TikTok 配置的环境变量优先于文件。普通设置保存 `PUT /api/config` 继续走配置事务。
+
 GitHub 与 Bangumi 的 optional token 是明确的 config-only 兼容路径：二者在
 `CREDENTIAL_SPECS` 中登记 `kinds=()`，统一 `/credential` 不接收 token；设置页与
 guided init 通过 `PUT /api/config` 的 write-only 字段保存并复用同一只读活体验证门。
@@ -144,7 +147,7 @@ GitHub 还可只从固定的 `OPENBILICLAW_GITHUB_TOKEN` 读取，不接受可�
 
 **init 期间的 B 站 Cookie 暂存而非丢弃。** guided init 活跃时 `/api/bilibili/cookie` 对异值推送返回 200 + `error_code="cookie_staged"` 并把 Cookie 暂存到 `data/runtime/staged_bilibili_cookie.json`（`source_auth/staged.py`），init 终态与 `/api/init-completed` 经 `_write_source_credential` 正常应用；直接落盘成功的写入会清掉更旧的暂存值。`/api/runtime-status` 新增 `bilibili_cookie_staged`（纯增量字段）让桌面 Web 显示「已暂存，初始化完成后自动应用」，而不是只在扩展 service worker 控制台可见。
 
-**凭据落盘即清旧账，重建失败必留痕。** B 站凭据经 `_credential_landed` 真正落盘时，会调用 `AccountSyncService.clear_auth_expired_state()` 清掉 `account_sync_state.json` 里残留的 `auth_expired` issue——持久化的错误不允许活得比它的原因更久（此前唯一清理点是「完整跑完一轮同步」，暂停或崩溃循环的 daemon 永远到不了）。写入后的运行时重建失败不再被 `suppress(Exception)` 吞掉：ERROR 带 traceback 记日志，并把 slug 记入 `pending_runtime_rebuilds`，下一次写入（包括此前是纯 no-op 的相同 Cookie 重投）会重试重建。
+**凭据落盘即清旧账，重建失败必留痕。** B 站凭据经 `_credential_landed` 真正落盘时，会调用 `AccountSyncService.clear_auth_expired_state()` 清掉 `account_sync_state.json` 里残留的 `auth_expired` issue——持久化的错误不允许活得比它的原因更久（此前唯一清理点是「完整跑完一轮同步」，暂停或崩溃循环的 daemon 永远到不了）。写入后的客户端刷新或换号重建失败不再被 `suppress(Exception)` 吞掉：ERROR 带 traceback 记日志，并把 slug 记入 `pending_runtime_rebuilds`，下一次写入（包括此前是纯 no-op 的相同 Cookie 重投）会重试刷新。
 
 **活体缓存按凭据判定，不按平台。** 写入门会复用 60 秒内的**正面**结论（抖音 `msToken` 频繁轮换，插件每次启动都重发整个 jar，每次都探测就是自造风控）。但复用只对**同一份凭据**成立：只按平台取缓存时，旧 cookie 的成功结论会替另一份结构完整却已失效的 cookie 背书，于是无效凭据一个网络请求都不发就落了盘——「无效凭据绝不落盘」在用户唯一看不见的那种情况下失效。`ProbeVerdict.credential_fingerprint` 存的是该平台**登录态字段**的 SHA-256（B 站 `SESSDATA`/`bili_jct`/`DedeUserID`，抖音 `sessionid`/`sessionid_ss`/`sid_tt`），字段名直接取自 `CREDENTIAL_SPECS` 的校验门，所以「什么算同一份凭据」与「校验门要求什么」不可能漂移；`msToken` 不在其中，轮换因此仍然命中缓存。写入门用 `peek_matching()`（**严格**：指纹不符或缺失一律重探，因为猜错的代价是死凭据落盘）；状态端点用 `contradicts()`（**宽松**：只有明确不符才丢弃，缺失指纹仍显示；展示仍受 6 小时可见证据窗口约束，而凭据写入绝不会借用这个长窗口）。命中缓存的结论**不重新记录**，否则每次插件重发都会顺延自己的有效期，一份凭据可以永远「刚刚验证过」而实际从未复验。
 
@@ -362,6 +365,6 @@ TikTok 的 passport heartbeat verified 只证明会话有效；搜索可用性�
 
 ### TikTok Cookie 更新后的客户端刷新
 
-`persist_credential("tiktok", "cookie", ...)` 比较保存前后的有效凭据（env 仍优先于文件），通过 `PersistResult.runtime_dirty` 通知 API。有效值变化后，统一写入口经现有 lane handoff 重建捕获 Cookie 的运行时客户端，挂载登录态搜索；重复上报及 env 覆盖下的文件变更不触发重建。公开请求/响应字段保持兼容。
+`persist_credential("tiktok", "cookie", ...)` 比较保存前后的有效凭据（env 仍优先于文件），通过 `PersistResult.runtime_dirty` 通知 API。有效值变化后，统一写入口刷新 TikTok 生产者的客户端，按凭据重新判断是否挂载登录态搜索；重复上报及 env 覆盖下的文件变更不触发重建。公开请求/响应字段保持兼容。
 
 TikTok 的凭据刷新关闭 `run_post_reload_llm_work`：更新搜索客户端不会顺带发起额外模型预热/画像学习，仍按现有 scheduler 与 lane 策略恢复后台组件。

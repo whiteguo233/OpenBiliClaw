@@ -27,7 +27,7 @@
 | `/api/image-proxy` 光栅白名单与沙箱头 | 进程内回退与独立 `image-service` 转发双路径均强制 `media_type` 属于 `image/jpeg`/`image/png`/`image/webp`/`image/gif`/`image/avif`（拒绝 `image/svg+xml` 返回 `415`），并附带 `Content-Security-Policy: default-src 'none'; sandbox` 与 `X-Content-Type-Options: nosniff`。 |
 | LLM `base_url` 变更防 Key 外泄 | `_apply_llm_update`（覆盖 `PUT /api/config`、`POST /api/config/probe-service`、`POST /api/config/discover-models`）在实例/旧 provider/embedding 变更 `base_url` 或 `provider_type` 且未显式提供新明文 Key 时清空原有 `api_key`。模型发现遵循目标实例的空密钥校验规则。需要密钥时不请求模型列表，允许免密钥时仅使用占位值，不把原地址密钥传给新地址，也不写入草稿。 |
 | 远程配置高危字段限制与 TOCTOU 收敛 | 非可信本机请求通过 `PUT /api/config` 修改 `data_dir`、`bilibili.browser_executable`、`storage.db_path`、`logging.directory`/`filename` 及各平台 `cookie_env`/`token_env` 返回 `403 local_only`；写盘前在 `_CONFIG_SAVE_LOCK` 内重读最新配置并仅合并本请求改动段，防止覆盖并发写入的 `[api.auth]` 或 B 站 Cookie。 |
-| `DELETE /api/bilibili/auth/session` | 在 `_CONFIG_SAVE_LOCK` 内同步清理 `data/bilibili_cookie.json`、staged cookie、`config.toml [bilibili].cookie`、`config_last_good` 与 `LIVE_PROBES`，并重建运行时客户端避免会话复活。 |
+| `DELETE /api/bilibili/auth/session` | 在 `_CONFIG_SAVE_LOCK` 内同步清理 `data/bilibili_cookie.json`、staged cookie、`config.toml [bilibili].cookie`、`config_last_good` 与 `LIVE_PROBES`，同步清空共享客户端会话及排队中的配置副本，通知相关 worker 退出旧账号。 |
 | 中间件顺序与 `lifespan` 迁移 | `CORSMiddleware` 移至最外层，`proxy_recommendation_api` 置于 `_init_active_write_guard` 与 `_degraded_mode_guard` 内层；`api/app.py` 与 `api/custom_sources.py` 全部 7 处已废弃 `on_event` 迁移至 FastAPI `lifespan`，补全停机/热重载/probe 资源与任务清理；scrypt 与同步 Ollama 启停下沉至 `asyncio.to_thread`。 |
 | 日志清理白名单 | `logging_setup.py` 的 `_sweep_unmanaged_logs` 仅操作非符号链接的常规 `*.log*`（或配置日志前缀）文件，绝不截断或删除目录内任意非日志文件。 |
 
@@ -973,9 +973,13 @@ scheme 归一化的前提是入口能算出外部有效 host：反向代理保�
 仅 profile_update、incremental 或当前 init-owned 任务进入画像 ingress；普通 smoke 不写 seen、画像或全局账号绑定。账号身份不冒充上游 verified。协议桥与崩溃恢复测试见 [台账](../platform-source-acceptance.tiktok.md)。
 
 
-### TikTok 凭据同步与运行时刷新
+### B 站和 TikTok 凭据同步与运行时刷新
 
-`POST /api/sources/tiktok/credential` 在真实验证和持久化之后比较有效凭据；发生变化时经现有 lane handoff 重建运行时，使启动时的访客客户端立即切换到登录态搜索。相同 Cookie 重投、或 env 优先导致有效凭据未变时不重启任务。`persist_credential` 用 `PersistResult.runtime_dirty` 传递这一差异。
+| 已实现功能 | 接口与行为 |
+| --- | --- |
+| B 站会话 | `POST /api/sources/bilibili/credential` 与旧入口 `POST /api/bilibili/cookie` 共用校验、暂存与写入流程。同一账号更新请求头、CSRF 和缓存，切换账号仍等待旧任务交接。 |
+| TikTok 会话 | `POST /api/sources/tiktok/credential` 更新有效客户端和搜索策略。如果环境变量优先生效且凭据未变，继续使用原客户端。 |
+| 重试与重启 | `PersistResult.runtime_dirty` 表示本地客户端需要刷新，失败后相同凭据重投也会重试。`login_changed` 和 `account_changed` 决定通知哪些后台进程。仅凭据同步不会递增完整配置版本，响应结构不变。 |
 
 
 ### TikTok 默认账号范围与周期启用（2026-10-13）

@@ -4635,6 +4635,13 @@ class TestBackendAPI:
         monkeypatch.setattr(RuntimeContext, "restart_background_tasks", _fake_restart)
 
         app = create_app(memory_manager=object(), database=object(), soul_engine=object())
+        # Switching accounts must still drain the old account's tasks. Same-account
+        # rotations take the independent fast path covered in source_auth_contract.
+        from openbiliclaw.bilibili.api import BilibiliAPIClient
+
+        app.state.runtime_context.bilibili_client = BilibiliAPIClient(
+            cookie="SESSDATA=old; bili_jct=old; DedeUserID=1"
+        )
         with TestClient(app) as client:
             calls.clear()
             response = client.post(
@@ -4648,6 +4655,7 @@ class TestBackendAPI:
 
         assert response.status_code == 200, response.text
         assert response.json()["ok"] is True
+        assert app.state.backend_config_generation == 0
         assert calls == ["rebuild", "restart"]
 
     def test_bilibili_cookie_sync_skips_hot_reload_when_cookie_unchanged(
@@ -19862,6 +19870,9 @@ class TestGuidedInitEndpoints:
 
         app, _ = self._make_app(tmp_path)
         ctx = app.state.runtime_context
+        from openbiliclaw.bilibili.api import BilibiliAPIClient
+
+        ctx.bilibili_client = BilibiliAPIClient(cookie="SESSDATA=old; bili_jct=old; DedeUserID=1")
         rebuild_calls = 0
 
         async def _flaky_rebuild(new_config: object) -> None:

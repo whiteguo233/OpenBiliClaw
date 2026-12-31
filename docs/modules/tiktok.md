@@ -115,6 +115,7 @@ TikTok 加入七平台扩展保存矩阵（`docs/modules/saved-sync.md`）：本
 | 地区参数配置化 | ✅ | `region` / `tz_name` 配置项注入 `TiktokWebIdentity`，空值回退默认；应匹配网络出口地区 |
 | yt-dlp 轻量 client | ✅ | `TiktokClient` 封装 `tiktok:user` / `tiktok:tag` flat-extract 与单视频 `TikTok` extract；阻塞调用全部跑在线程池 executor，永不下载媒体 |
 | 条目归一化 | ✅ | `normalize_tiktok_video()`（yt-dlp 条目）与 `parse_tiktok_item()`（web itemStruct）产出等价 `DiscoveredContent`；毫秒 duration 启发式换算为秒，`source_metadata.tiktok_aweme_id` 保留稳定身份 |
+| 登录态局部刷新 | ✅ | 扩展同步后原位更新客户端与可用策略，保留生产者的节流和预算。仅独立 discovery worker 需要合并重载。 |
 | 后台 discovery producer | ✅ | `TiktokDiscoveryProducer` 镜像 YouTube producer：`tiktok_discovery_runs` 每日执行 ledger、`min_interval_minutes` 节流、`daily_feed_budget` / `daily_tag_budget` / `daily_user_budget`、pool 缺口门、统一 candidate pipeline 入队 |
 | 平台族注册 | ✅ | `tiktok` 独立平台族（`requires_overseas_network=True`、`routed_by_network_mode=True`、host `tiktok.com`） |
 | source-auth 契约 | ✅ | `auth_tiktok()` 可选凭据语义：无 Cookie 时与 YouTube 同形（公开源 · 无需登录，`verify_method="none"`）；配置 Cookie 后 `credential="present"` + `verify_method="live_probe"`（passport beat 探针）；capability map（`_TIKTOK_CAPABILITY_AUTH_MODES`）逐能力区分 discover（optional-credential，访客就绪）与 profile / bootstrap / incremental / native-save（login-required，随同步 Cookie + 探针 verdict 投影 ready / stale / login_required / unverified），guided init 据此做 bootstrap 准入 |
@@ -169,6 +170,8 @@ items = await web.get_tag_videos("booktok")
 
 router = TiktokRouterClient(web=web, ytdlp=TiktokClient(), mode="auto")
 ```
+
+`build_tiktok_discovery_producer()` 为生产者绑定 `refresh_credentials()` 回调。回调按当前环境变量和凭据文件重新构建客户端，再一起更新搜索可用性和冷却查询。执行中的策略保留旧客户端，后续策略读取新会话。
 
 后台 producer 通常由 `RuntimeContext` 构造（`build_tiktok_discovery_producer`）：
 

@@ -46,6 +46,7 @@
 |------|------|------|
 | 3.1 Cookie 认证 | ✅ | set / load / validate / clear + CLI auth 命令 + 运行时 cookie 回退 |
 | 扩展 Cookie 自动同步 | ✅ | 浏览器扩展可 POST `/api/bilibili/cookie` 持久化 Cookie；后端在 background runtime-stream 连接且缺 Cookie 时会发 `bilibili_cookie_sync_requested` 主动要求扩展回传。guided init 期间异值推送暂存到 `data/runtime/staged_bilibili_cookie.json`、init 完成后自动应用（`runtime-status` 的 `bilibili_cookie_staged` 可见）；写入探针遭遇传输失败时短退避重试后以显式 unverified 标记落盘（账号同步每轮复检兜底），平台明确 -101 仍拒绝；凭据落盘即清 `account_sync_state.json` 残留的 `auth_expired` 横幅状态 |
+| 同账号会话刷新 | ✅ | 同步后更新共享客户端的请求头和 CSRF 状态，保留后台循环。切换账号时先等待旧任务结束。 |
 | 扫码登录 | ✅ | 成功码 0 精确判定，读取本次响应 Set-Cookie，调用方兼容 URL 参数 |
 | 3.2 核心 API | ✅ | 10+ API 方法 + 限流 + 统一错误处理 |
 | 移动端播放画质 | ✅ | DASH 候选先匹配请求的 `qn`，再在同画质内选择 `preferred_codec`；目标画质不可用时保留候选流回退，`video.qn` 始终表示实际返回的画质。 |
@@ -105,6 +106,8 @@ cookie = resolve_runtime_cookie(
 ```
 
 ### BilibiliAPIClient
+
+`BilibiliAPIClient.try_refresh_cookie(cookie)` 在首次登录、同账号更新或退出时返回 `True`，同步清理 HTTP Cookie、WBI 和特别关注缓存。提交操作在限流等待后复核 CSRF，避免把旧令牌发给新会话。换号或无法判定旧账号时返回 `False`，由 API 交接旧任务并重建本地运行时。
 
 ```python
 from openbiliclaw.bilibili import BilibiliAPIClient, BilibiliAuthExpiredError

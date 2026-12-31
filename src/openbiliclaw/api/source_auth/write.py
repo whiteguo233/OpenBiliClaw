@@ -467,9 +467,8 @@ class PersistResult:
     """What a successful write actually did.
 
     ``runtime_dirty`` is separate from ``persisted`` because B站 keeps two
-    stores: rewriting the config mirror while the effective cookie is unchanged
-    still has to rebuild the runtime, and an unchanged cookie must not, since
-    rebuilding cancels and restarts every producer loop for no gain.
+    stores. The local client should see the full new header, but only changes
+    to login-bearing fields warrant reloading the delegated workers.
     """
 
     persisted: bool
@@ -478,6 +477,8 @@ class PersistResult:
     updated_at: str = ""
     upgraded: int = 0
     runtime_dirty: bool = False
+    login_changed: bool = False
+    account_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -927,6 +928,7 @@ def persist_credential(
 
         from openbiliclaw.bilibili.auth import AuthManager
         from openbiliclaw.config import load_config_with_diagnostics, save_config
+        from openbiliclaw.sources.douyin_direct import parse_cookie_header
 
         manager = AuthManager(data_dir=cfg.data_path)
         stored = ""
@@ -948,10 +950,16 @@ def persist_credential(
                 fresh.bilibili.cookie = text
                 save_config(fresh, diagnostics.config_path)
 
+        previous = configured or stored
+        previous_mid = parse_cookie_header(previous).get("DedeUserID")
         return PersistResult(
             persisted=stored != text or configured != text,
             cookie_names=names,
-            runtime_dirty=(configured or stored) != text or configured != text,
+            runtime_dirty=configured != text,
+            login_changed=credential_fingerprint(slug, previous)
+            != credential_fingerprint(slug, text),
+            account_changed=bool(previous_mid)
+            and previous_mid != parse_cookie_header(text).get("DedeUserID"),
         )
 
     if slug == "douyin":
@@ -965,10 +973,13 @@ def persist_credential(
 
         previous = current_credential(slug, cfg=cfg)
         TiktokCookieManager(cfg.data_path).set_cookie(text, source=source)
+        current = current_credential(slug, cfg=cfg)
         return PersistResult(
             persisted=True,
             cookie_names=names,
-            runtime_dirty=previous != current_credential(slug, cfg=cfg),
+            runtime_dirty=previous != current,
+            login_changed=credential_fingerprint(slug, previous)
+            != credential_fingerprint(slug, current),
         )
 
     if slug == "twitter":

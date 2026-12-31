@@ -2795,7 +2795,7 @@ def create_app(
     recommendation_snapshot_lock = asyncio.Lock()
     runtime_status_cache: RuntimeStatusResponse | None = None
     runtime_status_cached_at = 0.0
-    # Slugs whose post-write runtime rebuild failed. A write whose persisted
+    # Slugs whose post-write credential refresh failed. A write whose persisted
     # value already matches the store is otherwise an accepted no-op, so
     # without this debt set a failed rebuild would never be retried and the
     # runtime would keep running on the stale credential.
@@ -2838,9 +2838,13 @@ def create_app(
     config_runtime_reload_lock = asyncio.Lock()
     config_apply_task: asyncio.Task[None] | None = None
     config_apply_pending: _QueuedConfigApply | None = None
+    config_apply_current: _QueuedConfigApply | None = None
     # Parent process supervisors use this committed generation to replace
     # delegated evaluators that otherwise retain stale providers indefinitely.
+    from openbiliclaw.proc import CredentialGeneration
+
     app.state.backend_config_generation = 0
+    app.state.backend_credential_generation = CredentialGeneration()
     config_apply_revision = 0
     config_applied_revision = 0
     config_apply_state: Literal["idle", "queued", "applying", "applied", "failed"] = "idle"
@@ -3804,9 +3808,19 @@ def create_app(
         resume_execution_lanes: bool = True,
         after_rebuild: Any = None,
         progress: Callable[[str], None] | None = None,
+        credential_slug: str | None = None,
     ) -> None:
-        """Quiesce old owners before publishing and recovering a new runtime."""
+        """Refresh a credential in place or quiesce owners before rebuilding."""
         async with config_runtime_reload_lock:
+            if credential_slug is not None:
+                # Read the latest write *inside* the lock. A settings handoff may
+                # have kept several cookie pushes waiting, including an account
+                # switch. Never reapply a stale snapshot after a newer login.
+                cookie = config_last_good.bilibili.cookie if credential_slug == "bilibili" else ""
+                if ctx.try_apply_source_cookie(credential_slug, cookie):
+                    return
+                new_config = _pin_active_runtime_config(ctx.config or config_last_good)
+                new_config.bilibili.cookie = cookie
             if progress is not None:
                 progress("正在等待画像/反馈任务结束，再应用配置；此时仍可继续聊天。")
             await feedback_batch_scheduler.pause_and_drain()
@@ -3837,7 +3851,8 @@ def create_app(
                     run_post_reload_llm_work=run_post_reload_llm_work,
                     resume_execution_lanes=resume_execution_lanes,
                 )
-                app.state.backend_config_generation += 1
+                if credential_slug is None:
+                    app.state.backend_config_generation += 1
             except BaseException:
                 # Rebuild is atomic: on construction failure ctx still exposes the
                 # old runtime; after publication it exposes the new one. Resolve at
@@ -3983,7 +3998,7 @@ def create_app(
 
     async def _run_config_apply_queue() -> None:
         """Apply the newest queued revision; intermediate pending saves coalesce."""
-        nonlocal config_apply_task, config_apply_pending
+        nonlocal config_apply_task, config_apply_pending, config_apply_current
         nonlocal config_applied_revision, config_last_good
         from openbiliclaw.config import save_config
         from openbiliclaw.network import set_outbound_proxy
@@ -3993,6 +4008,7 @@ def create_app(
                 from openbiliclaw.i18n import get_translator
 
                 item = config_apply_pending
+                config_apply_current = item
                 config_apply_pending = None
                 queue_tr = get_translator(_canonical_locale(getattr(item.config, "language", None)))
                 _set_config_apply_status(
@@ -4113,6 +4129,7 @@ def create_app(
                             }
                         )
         finally:
+            config_apply_current = None
             config_apply_task = None
             app.state.config_apply_task = None
 
@@ -8242,10 +8259,8 @@ def create_app(
 
         Persistence: writes to ``data/bilibili_cookie.json`` (the runtime
         cookie source) AND ``config.toml [bilibili].cookie`` (kept in sync
-        as a mirror for ``config-show``). Then rebuilds the runtime
-        BilibiliAPIClient via the same ``rebuild_from_config`` path that
-        the config-update endpoint uses, so any in-flight handlers see
-        the new cookie on their next call.
+        as a mirror for ``config-show``). Refreshes the shared client in place
+        for the same account. Account switches drain the old runtime first.
 
         While guided init runs, a *changed* cookie is staged to
         ``data/runtime/staged_bilibili_cookie.json`` instead of being
@@ -9158,18 +9173,12 @@ def create_app(
                     if str(getattr(disk_cfg.bilibili, "cookie", "") or "").strip():
                         disk_cfg.bilibili.cookie = ""
                         save_config(disk_cfg, diagnostics.config_path)
-                last_good_bili = getattr(config_last_good, "bilibili", None)
-                if last_good_bili is not None:
-                    last_good_bili.cookie = ""
+                _remember_bilibili_cookie("")
+                _notify_credential_workers("bilibili", account_reset=True)
                 with suppress(Exception):
                     LIVE_PROBES.clear("bilibili")
 
-        if getattr(ctx, "bilibili_client", None) is not None:
-            with suppress(Exception):
-                await _rebuild_runtime_with_lane_handoff(
-                    load_config(),
-                    run_post_reload_llm_work=False,
-                )
+        await _rebuild_runtime_with_lane_handoff(None, credential_slug="bilibili")
         return {"ok": True}
 
     # ── Blue Fish Lab ────────────────────────────────────────────────────
@@ -19469,6 +19478,23 @@ def create_app(
                     exc_info=True,
                 )
 
+    def _remember_bilibili_cookie(cookie: str) -> None:
+        """Keep a later rollback or a queued settings apply from undoing this write."""
+        config_last_good.bilibili.cookie = cookie
+        for revision in (config_apply_current, config_apply_pending):
+            if revision is not None:
+                revision.config.bilibili.cookie = cookie
+
+    def _notify_credential_workers(slug: str, *, account_reset: bool) -> None:
+        # Advance independently of the parent refresh. Children read their own
+        # snapshots from disk and must converge even when local rebuilding fails.
+        previous = app.state.backend_credential_generation
+        app.state.backend_credential_generation = CredentialGeneration(
+            bilibili=previous.bilibili + int(slug == "bilibili"),
+            tiktok=previous.tiktok + int(slug == "tiktok"),
+            account_reset=previous.account_reset + int(account_reset),
+        )
+
     async def _write_source_credential(
         slug: str,
         *,
@@ -19541,9 +19567,7 @@ def create_app(
                     token_sink=lambda urls: _backfill_xhs_tokens(ctx.database, urls),
                 )
                 if written.persisted:
-                    last_good_bili = getattr(config_last_good, "bilibili", None)
-                    if last_good_bili is not None:
-                        last_good_bili.cookie = text
+                    _remember_bilibili_cookie(text)
         else:
             written = persist_credential(
                 slug,
@@ -19587,22 +19611,17 @@ def create_app(
 
                 XSourceHealthStore(ctx.database).clear_relogin_block()
 
+        if written.login_changed:
+            _notify_credential_workers(slug, account_reset=written.account_changed)
         runtime_refreshed = False
         if slug in {"bilibili", "tiktok"} and (
             written.runtime_dirty or slug in pending_runtime_rebuilds
         ):
-            # Atomic by contract: a partial ``rebuild_from_config`` leaves the
-            # old runtime intact, so a failure here costs a stale client, never
-            # a broken one. TikTok captures its cookie and search availability
-            # at construction, so a late extension sync must replace it too.
-            # A failure must NOT be swallowed: log it and record the debt in
-            # ``pending_runtime_rebuilds`` so the next write for this slug —
-            # including an identical-cookie push, which is otherwise an
-            # accepted no-op that never reaches the rebuild — retries it.
+            # Keep retry debt even for an otherwise idempotent re-push. The
+            # store is already current, but the local client might still be stale.
+            pending_runtime_rebuilds.add(slug)
             try:
-                await _rebuild_runtime_with_lane_handoff(
-                    load_config(), run_post_reload_llm_work=slug != "tiktok"
-                )
+                await _rebuild_runtime_with_lane_handoff(None, credential_slug=slug)
             except Exception:
                 logger.error(
                     "runtime rebuild after %s credential write failed; "
@@ -19610,7 +19629,6 @@ def create_app(
                     slug,
                     exc_info=True,
                 )
-                pending_runtime_rebuilds.add(slug)
             else:
                 runtime_refreshed = True
                 pending_runtime_rebuilds.discard(slug)

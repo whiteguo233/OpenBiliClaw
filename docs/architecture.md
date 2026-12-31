@@ -67,6 +67,10 @@ shared sources / original asset paths → mobile / extension; no Node build or i
 推荐卡片评论 → 统一兴趣分析（类型与原话）→ 核对冻结、有效避雷与唯一主题
              → 本地可撤回标记 → 合并、静默衰减和归档时保留长期兴趣
 
+凭据写入 → API 在配置锁内刷新当前客户端 → 独立的凭据变更计数
+  B 站登录变化 → 账号同步和发现 worker    TikTok 登录变化 → 发现 worker
+  合并连续变更 → 相关 worker 重读磁盘。完整配置应用仍可重启全部子进程
+
 runtime-stream clients → API PresenceTracker (connect/disconnect; 20s heartbeat)
                       → atomic data/runtime/extension_presence.json (60s active lease)
                       → full/discovery worker presence gate → browser task queues

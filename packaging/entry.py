@@ -57,6 +57,7 @@ from openbiliclaw.proc import (
     ManagedChild,
     backend_child_env,
     backend_config_generation,
+    backend_credential_generation,
 )
 from openbiliclaw.recommendation_runtime import ensure_recommendation_transport_env
 
@@ -1625,7 +1626,9 @@ def main() -> None:
             )
         )
         child_supervisor = ChildProcessSupervisor(
-            children, config_generation_provider=lambda: backend_config_generation(app)
+            children,
+            config_generation_provider=lambda: backend_config_generation(app),
+            credential_generation_provider=lambda: backend_credential_generation(app),
         )
 
         _desktop_startup_stage("start-backend-children")

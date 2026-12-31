@@ -4499,14 +4499,76 @@ def test_a_failing_deferred_credential_write_names_what_landed(contract_env: _En
     assert "disk full" in message, "the real cause has to survive"
 
 
+def test_bilibili_cookie_rotates_in_place_without_interrupting_other_owners(
+    contract_env: _Env,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from openbiliclaw.bilibili.api import BilibiliAPIClient
+    from openbiliclaw.proc import CredentialGeneration
+
+    _stub_live_probe(contract_env)
+    with _write_client(contract_env) as client:
+        state = client.app.state
+        runtime = state.runtime_context
+        runtime.config = contract_env.cfg
+        shared = runtime.bilibili_client = BilibiliAPIClient()
+        rebuild = AsyncMock()
+        contract_env.monkeypatch.setattr(runtime, "rebuild_from_config", rebuild)
+        for cookie, expected in [
+            (_FULL_BILI_COOKIE, 1),
+            (_FULL_BILI_COOKIE, 1),
+            (_FULL_BILI_COOKIE + "; tracker=rotated", 1),
+            (_FULL_BILI_COOKIE.replace("jct-def", "new-csrf"), 2),
+        ]:
+            response = client.post("/api/sources/bilibili/credential", json={"value": cookie})
+            assert response.status_code == 200
+            assert response.json()["accepted"] is True
+            assert runtime.bilibili_client is shared
+            assert shared._client.headers["Cookie"] == runtime.config.bilibili.cookie == cookie
+            assert state.backend_credential_generation == CredentialGeneration(bilibili=expected)
+        assert shared._csrf_token() == "new-csrf"
+        shared._client.cookies.set("SESSDATA", "stale")
+        assert client.delete("/api/bilibili/auth/session").status_code == 200
+        assert not shared.is_authenticated
+        assert "Cookie" not in shared._client.headers
+        assert not shared._client.cookies
+        assert state.backend_credential_generation.account_reset == 1
+        assert state.backend_config_generation == 0
+        rebuild.assert_not_awaited()
+
+
 def test_tiktok_cookie_sync_refreshes_runtime_only_on_effective_change(contract_env: _Env) -> None:
     """Late extension login must replace the guest client without restart loops."""
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
+
+    from openbiliclaw.api.runtime_context import build_tiktok_discovery_producer
+    from openbiliclaw.sources.tiktok_auth import resolve_tiktok_cookie
 
     _stub_live_probe(contract_env)
     contract_env.cfg.sources.tiktok.enabled = True
+
+    def build_client(config: Config, _source: object) -> SimpleNamespace:
+        cookie = resolve_tiktok_cookie(data_dir=config.data_path)
+        return SimpleNamespace(search_available=bool(cookie), cooldown_remaining=lambda: 0)
+
+    factory = Mock(side_effect=build_client)
+    contract_env.monkeypatch.setattr(
+        "openbiliclaw.api.runtime_context._build_tiktok_client", factory
+    )
     with _write_client(contract_env) as client:
-        runtime = client.app.state.runtime_context
+        state = client.app.state
+        runtime = state.runtime_context
+        producer = build_tiktok_discovery_producer(
+            config=contract_env.cfg,
+            database=contract_env.db,
+            soul_engine=runtime.soul_engine,
+            discovery_engine=object(),
+            llm_service=object(),
+            concurrency=object(),
+        )
+        assert "tiktok_search" not in producer.strategies
+        runtime.runtime_controller = SimpleNamespace(tiktok_producer=producer)
         rebuild = AsyncMock()
         contract_env.monkeypatch.setattr(runtime, "rebuild_from_config", rebuild)
         for cookie, expected in [
@@ -4517,7 +4579,11 @@ def test_tiktok_cookie_sync_refreshes_runtime_only_on_effective_change(contract_
             response = client.post("/api/sources/tiktok/credential", json={"value": cookie})
             assert response.status_code == 200
             assert response.json()["accepted"] is True
-            assert rebuild.await_count == expected
+            assert factory.call_count == 1 + expected
+            assert "tiktok_search" in producer.strategies
+            assert state.backend_credential_generation.tiktok == expected
+        assert state.backend_config_generation == 0
+        rebuild.assert_not_awaited()
 
 
 def test_tiktok_cookie_sync_respects_environment_precedence(contract_env: _Env) -> None:
@@ -4535,3 +4601,43 @@ def test_tiktok_cookie_sync_respects_environment_precedence(contract_env: _Env) 
     )
     assert result.persisted
     assert not result.runtime_dirty
+
+
+async def test_bilibili_cookie_survives_overlapping_settings_handoff(contract_env: _Env) -> None:
+    """A just-applied settings revision cannot resurrect its stale cookie."""
+    from openbiliclaw.config import load_config, save_config
+
+    _stub_live_probe(contract_env)
+    cfg = contract_env.cfg
+    cfg.llm.deepseek.api_key = "sk-test-not-used"
+    save_config(cfg, contract_env.tmp_path / "config.toml")
+    app = create_app(memory_manager=object(), database=contract_env.db, soul_engine=object())
+    ctx = app.state.runtime_context
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def rebuild(candidate: Config) -> None:
+        entered.set()
+        await release.wait()
+        ctx.config = candidate
+
+    contract_env.monkeypatch.setattr(ctx, "rebuild_from_config", rebuild)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8420"
+    ) as client:
+        response = await client.put("/api/config", json={"scheduler": {"enabled": False}})
+        assert response.status_code == 202
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        push = asyncio.create_task(
+            client.post("/api/sources/bilibili/credential", json={"value": _FULL_BILI_COOKIE})
+        )
+        try:
+            async with asyncio.timeout(5):
+                while not app.state.backend_credential_generation.bilibili and not push.done():
+                    await asyncio.sleep(0.01)
+            assert load_config().bilibili.cookie == _FULL_BILI_COOKIE
+        finally:
+            release.set()
+        assert (await push).status_code == 200
+        assert app.state.backend_config_generation == 1
+        assert ctx.config.bilibili.cookie == _FULL_BILI_COOKIE
+        assert not ctx.config.scheduler.enabled

@@ -10,9 +10,11 @@ import pytest
 
 from openbiliclaw.proc import (
     ChildProcessSupervisor,
+    CredentialGeneration,
     ManagedChild,
     backend_child_env,
     backend_config_generation,
+    backend_credential_generation,
 )
 
 _ENTRY_PATH = Path(__file__).resolve().parents[1] / "packaging" / "entry.py"
@@ -327,4 +329,104 @@ def test_entry_main_supervises_backend_children() -> None:
     source = _ENTRY_PATH.read_text(encoding="utf-8")
 
     assert "config_generation_provider=lambda: backend_config_generation(app)" in source
+    assert "credential_generation_provider=lambda: backend_credential_generation(app)" in source
     assert "child_supervisor.stop()" in source
+
+
+@pytest.mark.parametrize("worker", ["worker", "full-worker"])
+def test_credential_rotations_are_bounded_and_scoped_per_worker(worker: str) -> None:
+    clock = [0.0]
+    app = SimpleNamespace(state=SimpleNamespace(backend_config_generation=0))
+    _, spawn = _spawn_recorder()
+    names = (worker, "discovery-worker", "recommendation", "image-service")
+    supervisor = ChildProcessSupervisor(
+        [ManagedChild(name, spawn) for name in names],
+        config_generation_provider=lambda: backend_config_generation(app),
+        credential_generation_provider=lambda: backend_credential_generation(app),
+        clock=lambda: clock[0],
+    )
+    supervisor.check_once()
+    original = supervisor.pids
+    for second in range(0, 31, 5):
+        clock[0] = float(second)
+        app.state.backend_credential_generation = CredentialGeneration(tiktok=second + 1)
+        supervisor.check_once()
+        if second < 30:
+            assert supervisor.pids == original
+    after_tiktok = supervisor.pids
+    assert {name for name in names if after_tiktok[name] != original[name]} == {"discovery-worker"}
+
+    app.state.backend_credential_generation = CredentialGeneration(bilibili=1, tiktok=31)
+    supervisor.check_once()
+    clock[0] += 5
+    app.state.backend_credential_generation = CredentialGeneration(bilibili=2, tiktok=31)
+    supervisor.check_once()
+    clock[0] += 5
+    supervisor.check_once()
+    assert supervisor.pids == after_tiktok
+    clock[0] += 5
+    supervisor.check_once()
+    changed = {name for name in names if supervisor.pids[name] != after_tiktok[name]}
+    assert changed == {worker, "discovery-worker"}
+
+    # Account reset is urgent and the next real settings change still reloads all.
+    before_logout = supervisor.pids
+    app.state.backend_credential_generation = CredentialGeneration(account_reset=1)
+    supervisor.check_once()
+    changed = {name for name in names if supervisor.pids[name] != before_logout[name]}
+    assert changed == {worker, "discovery-worker"}
+    before_settings = supervisor.pids
+    app.state.backend_config_generation += 1
+    supervisor.check_once()
+    assert all(supervisor.pids[name] != before_settings[name] for name in names)
+    supervisor.stop()
+
+
+def test_settings_restart_supersedes_pending_credential_restart() -> None:
+    clock = [0.0]
+    generation: list[int | None] = [0]
+    credential = [CredentialGeneration()]
+    spawned, spawn = _spawn_recorder()
+    supervisor = ChildProcessSupervisor(
+        [ManagedChild("worker", spawn)],
+        clock=lambda: clock[0],
+        config_generation_provider=lambda: generation[0],
+        credential_generation_provider=lambda: credential[0],
+    )
+    supervisor.check_once()
+    credential[0] = CredentialGeneration(bilibili=1)
+    supervisor.check_once()
+    generation[0] = None
+    clock[0] = 20.0
+    supervisor.check_once()
+    assert len(spawned) == 1
+    generation[0] = 1
+    supervisor.check_once()
+    supervisor.check_once()
+    assert len(spawned) == 2
+    supervisor.stop()
+
+
+def test_failed_credential_respawn_still_obeys_crash_backoff() -> None:
+    clock = [0.0]
+    generation = [CredentialGeneration()]
+    attempts: list[float] = []
+
+    def spawn() -> FakeProcess:
+        attempts.append(clock[0])
+        if len(attempts) > 1:
+            raise OSError("worker unavailable")
+        return FakeProcess(1000)
+
+    supervisor = ChildProcessSupervisor(
+        [ManagedChild("discovery-worker", spawn)],
+        clock=lambda: clock[0],
+        credential_generation_provider=lambda: generation[0],
+    )
+    supervisor.check_once()
+    generation[0] = CredentialGeneration(tiktok=1)
+    supervisor.check_once()
+    for when in (10.0, 11.0, 12.0, 14.0, 16.0):
+        clock[0] = when
+        supervisor.check_once()
+    assert attempts == [0.0, 10.0, 12.0, 16.0]

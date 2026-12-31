@@ -480,14 +480,25 @@ def build_tiktok_discovery_producer(
             errors=dict(selected_strategy.last_intermediates.get("errors", {})),
         )
 
-    strategies: tuple[str, ...] = (
-        TIKTOK_DISCOVERY_STRATEGIES_WITH_SEARCH
-        if bool(getattr(tt_client, "search_available", False))
-        else TIKTOK_DISCOVERY_STRATEGIES
-    )
-    if str(getattr(tt_cfg, "mode", "auto")) == "ytdlp":
-        strategies = tuple(name for name in strategies if name != "tiktok_feed")
-    return TiktokDiscoveryProducer(
+    def _strategies(client: Any) -> tuple[str, ...]:
+        if str(getattr(tt_cfg, "mode", "auto")) == "ytdlp":
+            return tuple(name for name in TIKTOK_DISCOVERY_STRATEGIES if name != "tiktok_feed")
+        if getattr(client, "search_available", False):
+            return TIKTOK_DISCOVERY_STRATEGIES_WITH_SEARCH
+        return TIKTOK_DISCOVERY_STRATEGIES
+
+    def _refresh_credentials() -> None:
+        # Existing strategy runs keep their old client. The next run takes the
+        # new identity without resetting the producer cadence or daily ledger.
+        nonlocal tt_client
+        replacement = _build_tiktok_client(config, tt_cfg)
+        strategies = _strategies(replacement)
+        producer.cooldown_remaining = getattr(replacement, "cooldown_remaining", None)
+        producer.strategies = strategies
+        tt_client = replacement
+
+    producer = TiktokDiscoveryProducer(
+        refresh_credentials=_refresh_credentials,
         cooldown_remaining=getattr(tt_client, "cooldown_remaining", None),
         database=database,
         soul_engine=soul_engine,
@@ -498,10 +509,11 @@ def build_tiktok_discovery_producer(
         daily_search_budget=int(getattr(tt_cfg, "daily_search_budget", 3)),
         daily_tag_budget=int(getattr(tt_cfg, "daily_tag_budget", 0)),
         daily_user_budget=int(getattr(tt_cfg, "daily_user_budget", 0)),
-        strategies=strategies,
+        strategies=_strategies(tt_client),
         candidate_pipeline=candidate_pipeline,
         keyword_fetch=keyword_fetch,
     )
+    return producer
 
 
 def _build_dialogue_settlement_dispatcher(
@@ -1278,6 +1290,24 @@ class RuntimeContext:
                 "discovery/pool refresh loop (pool cannot refill until the takeover "
                 "watchdog assumes ownership)"
             )
+
+    def try_apply_source_cookie(self, slug: str, cookie: str) -> bool:
+        """Apply a persisted session to its owner under the API reload lock."""
+        if slug == "bilibili":
+            if self.bilibili_client is not None and not self.bilibili_client.try_refresh_cookie(
+                cookie
+            ):
+                return False  # Never change an active account beneath a running job.
+            if self.config is not None:
+                self.config.bilibili.cookie = cookie
+            self._init_prereqs = None
+            return True
+        if slug == "tiktok":
+            producer = getattr(self.runtime_controller, "tiktok_producer", None)
+            if producer is not None:
+                producer.refresh_credentials()
+            return True
+        return False
 
     def try_apply_llm_instance_config(self, new_config: Config) -> bool:
         """Switch the default instance chain without interrupting active learning.

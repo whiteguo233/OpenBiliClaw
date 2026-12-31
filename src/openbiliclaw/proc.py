@@ -68,6 +68,22 @@ def backend_config_generation(app: Any) -> int | None:
     return int(getattr(state, "backend_config_generation", 0))
 
 
+@dataclass(frozen=True)
+class CredentialGeneration:
+    """Non-secret changes to child startup credentials, independent of settings."""
+
+    bilibili: int = 0
+    tiktok: int = 0
+    account_reset: int = 0
+
+
+def backend_credential_generation(app: Any) -> CredentialGeneration:
+    """Read a single, immutable credential revision from the API thread."""
+    state = getattr(app, "state", None)
+    current = getattr(state, "backend_credential_generation", None)
+    return current if isinstance(current, CredentialGeneration) else CredentialGeneration()
+
+
 def no_window_kwargs() -> dict[str, Any]:
     """Return Popen kwargs that keep a child process headless on Windows.
 
@@ -111,6 +127,8 @@ class ManagedChild:
     restart_at: float = 0.0
     exit_handled: bool = False
     restart_requested: bool = False
+    credential_deadline: float | None = None
+    credential_restart_at: float | None = None
 
 
 class ChildProcessSupervisor:
@@ -126,6 +144,8 @@ class ChildProcessSupervisor:
     A changed ``config_generation_provider`` restarts children after confirming
     their previous processes exited. Returning ``None`` defers configuration
     restarts while the API is still applying or rolling back settings.
+    The optional credential provider only schedules affected worker processes.
+    It coalesces bursts independently of full settings changes.
 
     ``check_once`` is the deterministic, injection-friendly core; ``start``
     only adds a daemon thread on top of it.
@@ -141,6 +161,7 @@ class ChildProcessSupervisor:
         healthy_after_seconds: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
         config_generation_provider: Callable[[], int | None] | None = None,
+        credential_generation_provider: Callable[[], CredentialGeneration] | None = None,
     ) -> None:
         self._children = list(children)
         self._poll_interval = max(0.5, float(poll_interval_seconds))
@@ -150,6 +171,8 @@ class ChildProcessSupervisor:
         self._clock = clock
         self.config_generation_provider = config_generation_provider
         self._config_generation: int | None = None
+        self._credential_provider = credential_generation_provider
+        self._credentials: CredentialGeneration | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -236,19 +259,41 @@ class ChildProcessSupervisor:
                     child.process = None
 
     def _check_config_generation_locked(self) -> None:
-        provider = self.config_generation_provider
-        if provider is None:
-            return
-        generation = provider()
+        generation = self.config_generation_provider() if self.config_generation_provider else 0
         if generation is None:
-            return
+            return  # Config queue still applying; do not spawn with uncommitted settings.
         previous = self._config_generation
         self._config_generation = generation
-        if previous is None or generation == previous:
+        before = self._credentials
+        current = self._credential_provider() if self._credential_provider else None
+        self._credentials = current
+        if previous is not None and generation != previous:
+            logger.info("Applied runtime configuration changed; restarting backend children")
+            for child in self._children:
+                child.restart_requested = True
             return
-        logger.info("Applied runtime configuration changed; restarting backend children")
+        if before is None or current is None:
+            return
+
+        # Two ordinary watchdog polls of quiet coalesce extension bursts (#394).
+        # Bound the wait at six polls so a stream of rotations cannot starve a
+        # worker. Account changes/logouts supersede any pending delay.
+        now = self._clock()
         for child in self._children:
-            child.restart_requested = True
+            if child.name not in {"worker", "full-worker", "discovery-worker"}:
+                continue
+            if current.account_reset != before.account_reset:
+                child.restart_requested = True
+            elif current.bilibili != before.bilibili or (
+                child.name == "discovery-worker" and current.tiktok != before.tiktok
+            ):
+                if child.credential_deadline is None:
+                    child.credential_deadline = now + 30.0
+                child.credential_restart_at = min(now + 10.0, child.credential_deadline)
+            if child.credential_restart_at is not None and now >= child.credential_restart_at:
+                child.restart_requested = True
+            if child.restart_requested:
+                logger.info("Refreshing credentials for backend child %s", child.name)
 
     @staticmethod
     def _terminate_child_locked(child: ManagedChild, *, timeout: float) -> bool:
@@ -283,6 +328,10 @@ class ChildProcessSupervisor:
     def _spawn_locked(self, child: ManagedChild) -> bool:
         if self._stop_event.is_set():
             return False
+        # Every spawn reads the latest snapshot. Consume the pending request
+        # even on failure so it cannot reset crash backoff on every poll.
+        child.credential_deadline = None
+        child.credential_restart_at = None
         now = self._clock()
         try:
             child.process = child.spawn()

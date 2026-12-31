@@ -5,6 +5,7 @@
 | 已实现功能 | 公共接口与行为 |
 | --- | --- |
 | `openbiliclaw start` | 与 `serve-api` 对齐接入 `_start_tls_proxy_if_enabled()`，并在退出 `finally` 中安全关闭 TLS 反代句柄；`_run_api_server()` 先安装 `SIGTERM` 清理钩子再启动外部 supervisor，并隔离各子进程停机异常。 |
+| 同步凭据后的进程管理 | `start` 和 `serve-api` 通过 `backend_credential_generation(app)` 单独通知使用凭据的后台进程。推荐和图片服务保持运行。 |
 | 子进程日志 FD 清理 | `_spawn_background_child()` 在 `subprocess.Popen` 后立即关闭父进程日志句柄，消除重启 FD 泄漏与 Windows 日志锁定。 |
 | 凭据隐藏与脱敏 | `auth login` 与交互式引导粘贴 Cookie 使用 `hide_input=True` 禁止终端回显；`config-show` 对 `[network].proxy` URL 中的用户名/密码自动脱敏。 |
 | `docker_runtime.py` | 布尔环境变量解析不再将 `"0"`/`"false"` 误判为真；`_set_toml_string()` 在已存在表节内插入缺失键，不再追加重复 `[section]` 破坏 TOML 语法。 |
@@ -567,6 +568,8 @@ $ openbiliclaw start --host 0.0.0.0 --port 9000
 默认使用四进程后台模式：主 API 之外会拉起 `full worker`、`discovery worker`、独立推荐进程和独立图片代理。需要回退到旧的单 API 进程模式时，设置 `OPENBILICLAW_WORKER=0`（`false` / `no` / `off` 也可）。退出时（含 SIGINT 与 SIGTERM，如 `docker stop` / `pkill` / launchd / systemd）主进程都会 terminate 并回收这四个子进程，不会留下孤儿。
 
 独立推荐进程的传输由 `recommendation_runtime.ensure_recommendation_transport_env()` 在拉起子进程前决定并写入环境变量，主 API 反代与子进程读同一组变量，天然一致：Windows 或显式 `OPENBILICLAW_RECOMMENDATION_PORT` 走 loopback TCP；POSIX 默认用 `<data_dir>/runtime/recommendation.sock`（或显式 `OPENBILICLAW_RECOMMENDATION_SOCK`）Unix socket，但当最终 socket 路径字节长度达到 AF_UNIX `sun_path` 上限（按最严平台 104 字节含 NUL 计，macOS 数据目录稍深即触发）时自动回退 loopback TCP（默认 `127.0.0.1:8423`）并记一条 WARNING（含实际路径长度与所选端口），不再让子进程以 `OSError: AF_UNIX path too long` 崩掉。独立直接运行 `openbiliclaw.recommendation_server`（无继承环境变量）时同样的长度检查在进程内兜底。选 TCP 时父进程会从基准端口（显式值或 8423）起逐个真实 bind 探测，被占则递增（有界 21 个候选），把最终选中的空闲端口写回 `OPENBILICLAW_RECOMMENDATION_PORT`，同机第二个实例因此不会再因 8423 冲突起不来；显式端口被占时同样递增并记 WARNING 说明改选结果（该端口只是内部 loopback IPC，唯一消费者是读同一 env 的反代，硬失败只会复现推荐页 502）；探测耗尽则保留基准端口并 WARNING，由子进程 `_run_tcp` 在 bind 失败时记一条含端口号的 ERROR。探测到子进程 bind 之间存在小概率被抢的竞态，该 ERROR 日志即为此准备。
+
+当 B 站登录字段变化时，主进程只重启账号同步与发现 worker。TikTok 登录字段变化仅影响发现 worker。每个受影响的 worker 在最后一次观察到变化后等待 10 秒合并推送，最多从首次观察起等 30 秒。切换 B 站账号或退出时跳过合并等待。若有配置事务，统一等应用或回滚结束再处理。
 
 四个子进程的 stdout/stderr 会显式重定向落盘到 `logs/child-{worker,discovery-worker,recommendation,image-service}.log`（append）。这是 Windows 桌面包（`pythonw.exe`，无控制台）的必需行为：不显式传标准流时子进程拿不到任何句柄，一写输出就静默退出。`child-*.log` 按 unmanaged 日志策略清理（单文件超 200MB 截断、超 30 天删除、logs/ 总预算 500MB，见 `logs-prune`）。
 
