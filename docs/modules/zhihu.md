@@ -12,7 +12,7 @@
 
 ## 推荐封面
 
-`GET /api/image-proxy` 对 `zhimg.com` 和其子域（包括 `pic1`、`pica`、`picx`）使用本机 DNS 并直连。每次重定向重新判断目标和出口，仍须通过公网地址与 TLS 校验。
+`GET /api/image-proxy` 对 `zhimg.com` 和其子域（包括 `pic1`、`pica`、`picx`）优先使用本机 DNS 并直连。若本机仅返回 `198.18.0.0/15` 合成地址，在 system 或 custom 下可以通过该域名可用的代理复核 DNS，详见[查询范围](../privacy.md)。图片仍按已校验的公网 IP 直连。每次重定向重新判断目标和出口，仍须通过公网地址与 TLS 校验。
 
 ## 原生保存确认
 

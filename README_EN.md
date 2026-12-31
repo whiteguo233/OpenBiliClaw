@@ -443,7 +443,7 @@ Free-model release lock → private build → five signed archives → Core veri
 │  Stale heartbeat → API covers the missing loop until the worker recovers      │
 │  Bilibili / TikTok cookies → refresh clients → restart affected workers       │
 │  Windows listeners → retry peer resets → report loss of all listeners         │
-│  Image policy → direct Zhihu CDN or proxied DoH → pin public addresses        │
+│  Direct CN covers → verify synthetic DNS via available proxy → pin IP         │
 │  Card comments → preserve text and type → reversible, unambiguous requests    │
 ├───────────────────┬───────────────────┬───────────────────┬───────────────────┤
 │    Soul Engine    │   Memory System   │ Discovery Engine  │  Recommendation   │

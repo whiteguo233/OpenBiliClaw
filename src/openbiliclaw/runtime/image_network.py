@@ -86,8 +86,20 @@ def is_public_address(value: str) -> bool:
 
 
 _DNS_TIMEOUT_SECONDS = 5.0
+# Same synthetic address pool as the public-Web preflight. Its addresses
+# are never dialled, even when the whole local answer is synthetic.
+_PROXY_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
 _PRIMARY_DOH = "https://1.1.1.1/dns-query"
 _BACKUP_DOH = "https://dns.google/resolve"
+
+
+def _all_synthetic(addresses: tuple[str, ...]) -> bool:
+    try:
+        return bool(addresses) and all(
+            ipaddress.ip_address(value) in _PROXY_FAKE_IP_NETWORK for value in addresses
+        )
+    except ValueError:
+        return False
 
 
 async def resolve_public_addresses(
@@ -96,6 +108,7 @@ async def resolve_public_addresses(
     proxy: str | None = None,
     use_public_dns: bool = False,
     allow_cdn_fallback: bool = False,
+    direct_cdn: bool = False,
 ) -> tuple[str, ...]:
     """Resolve once; proxied CDNs use bounded, TLS-verified DoH via that proxy.
 
@@ -105,8 +118,9 @@ async def resolve_public_addresses(
     then pin the returned public addresses. Direct traffic stays on local DNS
     unless a caller has positively identified a synthetic proxy DNS answer.
     ``use_public_dns`` changes DNS preflight only, never the destination route.
-    Only proxied covers opt into a second resolver. Public Web and Ego keep
-    their original single-provider privacy boundary.
+    ``direct_cdn`` permits a DNS-only proxy check for an allowlisted domestic
+    CDN with entirely synthetic answers. Only covers opt into a second resolver.
+    Public Web and Ego keep their original single-provider privacy boundary.
     """
     if proxy or use_public_dns:
         addresses = await _resolve_proxy_addresses(
@@ -114,15 +128,26 @@ async def resolve_public_addresses(
         )
     else:
         try:
-            answers = await asyncio.wait_for(
-                asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM),
-                timeout=_DNS_TIMEOUT_SECONDS,
-            )
+            # Local resolution and any verified replacement share one budget.
+            async with asyncio.timeout(_DNS_TIMEOUT_SECONDS):
+                answers = await asyncio.get_running_loop().getaddrinfo(
+                    host, 443, type=socket.SOCK_STREAM
+                )
+                addresses = tuple(dict.fromkeys(str(row[4][0]) for row in answers))
+                if direct_cdn and _all_synthetic(addresses):
+                    # Route matching and NO_PROXY must agree for absolute FQDNs.
+                    dns_host = host.rstrip(".")
+                    dns_proxy = await asyncio.to_thread(
+                        image_proxy_for_host, dns_host, direct=False, dns_only=True
+                    )
+                    if dns_proxy:
+                        addresses = await _resolve_proxy_addresses(
+                            dns_host, dns_proxy, allow_cdn_fallback=allow_cdn_fallback
+                        )
         except TimeoutError as exc:
             raise httpx.ConnectTimeout("Image DNS timed out") from exc
         except OSError as exc:
             raise httpx.ConnectError("Image DNS failed") from exc
-        addresses = tuple(dict.fromkeys(str(row[4][0]) for row in answers))
     if not addresses or not all(is_public_address(address) for address in addresses):
         raise UnsafeImageAddressError("Image destination is not public")
     # Prefer IPv4 on dual-stack consumer networks; keep a bounded fallback set.
@@ -232,7 +257,7 @@ async def _resolve_proxy_addresses(
         raise httpx.ConnectTimeout("Image DNS timed out") from exc
 
 
-def image_proxy_for_host(host: str, *, direct: bool) -> str | None:
+def image_proxy_for_host(host: str, *, direct: bool, dns_only: bool = False) -> str | None:
     """Apply CN-direct / overseas policy per hop, before replacing DNS names."""
     if direct:
         return None
@@ -240,6 +265,10 @@ def image_proxy_for_host(host: str, *, direct: bool) -> str | None:
 
     policy = outbound_httpx_kwargs()
     if policy.get("proxy"):
+        # An explicit overseas route normally overrides NO_PROXY. DNS for a
+        # domestic CDN is optional and must still respect host exclusions.
+        if dns_only and proxy_bypass(host):
+            return None
         return str(policy["proxy"])
     if policy.get("trust_env") and not proxy_bypass(host):
         proxies = getproxies()

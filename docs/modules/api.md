@@ -31,7 +31,7 @@
 
 | 已实现能力 | 行为与契约 |
 | --- | --- |
-| `GET /api/image-proxy` 路由 | 独立进程与进程内回退共用网络策略。知乎图片直连。使用代理的普通海外封面可在解析传输失败、429 或 5xx 后改用备用解析服务，仍验证全部地址。请求、成功响应和错误状态码不变。 |
+| `GET /api/image-proxy` 路由 | 独立进程与进程内回退共用网络策略。知乎图片直连，若本机只返回合成地址且该域名允许使用已配置代理，可通过代理复核 DNS。使用代理的普通海外封面可在解析传输失败、429 或 5xx 后改用备用解析服务，仍验证全部地址。请求、成功响应和错误状态码不变。 |
 | `/api/image-proxy` 光栅白名单与沙箱头 | 进程内回退与独立 `image-service` 转发双路径均强制 `media_type` 属于 `image/jpeg`/`image/png`/`image/webp`/`image/gif`/`image/avif`（拒绝 `image/svg+xml` 返回 `415`），并附带 `Content-Security-Policy: default-src 'none'; sandbox` 与 `X-Content-Type-Options: nosniff`。 |
 | LLM `base_url` 变更防 Key 外泄 | `_apply_llm_update`（覆盖 `PUT /api/config`、`POST /api/config/probe-service`、`POST /api/config/discover-models`）在实例/旧 provider/embedding 变更 `base_url` 或 `provider_type` 且未显式提供新明文 Key 时清空原有 `api_key`。模型发现遵循目标实例的空密钥校验规则。需要密钥时不请求模型列表，允许免密钥时仅使用占位值，不把原地址密钥传给新地址，也不写入草稿。 |
 | 远程配置高危字段限制与 TOCTOU 收敛 | 非可信本机请求通过 `PUT /api/config` 修改 `data_dir`、`bilibili.browser_executable`、`storage.db_path`、`logging.directory`/`filename` 及各平台 `cookie_env`/`token_env` 返回 `403 local_only`；写盘前在 `_CONFIG_SAVE_LOCK` 内重读最新配置并仅合并本请求改动段，防止覆盖并发写入的 `[api.auth]` 或 B 站 Cookie。 |

@@ -45,6 +45,115 @@ async def test_zhihu_cover_bypasses_overseas_proxy_and_doh(
     assert await image_cache.fetch_cover_bytes(f"https://{host}/a.jpg") == (b"demo", "image/jpeg")
 
 
+@pytest.mark.parametrize("mode", ["system", "custom"])
+@pytest.mark.parametrize("host", ["pic1.zhimg.com", "i2.hdslb.com"])
+async def test_synthetic_dns_uses_proxy_only_for_verification_of_direct_cover(
+    monkeypatch: pytest.MonkeyPatch, mode: str, host: str
+) -> None:
+    proxy = "http://127.0.0.1:7897"
+    monkeypatch.setattr("openbiliclaw.network._outbound_mode", mode)
+    monkeypatch.setattr("openbiliclaw.network._outbound_proxy", proxy)
+    monkeypatch.setattr(network, "getproxies", lambda: {"https": proxy})
+    monkeypatch.setattr(network, "proxy_bypass", lambda name: False)
+    resolved: list[str] = []
+    queries: list[int] = []
+    client_class = httpx.AsyncClient
+
+    def resolve(name: str, *args: Any, **kwargs: Any) -> list[Any]:
+        resolved.append(name)
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443))
+            for ip in ["198.18.0.6", "198.19.255.254"]
+        ]
+
+    def client(**kwargs: Any) -> httpx.AsyncClient:
+        if "transport" not in kwargs:
+            assert kwargs.pop("proxy") == proxy
+        assert kwargs["trust_env"] is False and kwargs["follow_redirects"] is False
+        return client_class(**kwargs)
+
+    async def send(_self: Any, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        if request.url.host == host:
+            assert request.extensions["image_proxy"] is None
+            assert request.extensions["image_addresses"] == ("1.1.1.1",)
+            return httpx.Response(200, headers={"content-type": "image/jpeg"}, content=b"demo")
+        assert request.url.host == "1.1.1.1" and request.url.params["name"] == host
+        assert "token" not in str(request.url) and "cookie" not in request.headers
+        kind = int(request.url.params["type"])
+        queries.append(kind)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "Status": 0,
+                "TC": False,
+                "Question": [{"name": host, "type": kind}],
+                "Answer": [{"type": 1, "data": "1.1.1.1"}] if kind == 1 else [],
+            },
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setattr(client_class, "send", send)
+    assert await image_cache.fetch_cover_bytes(f"https://{host}/a.jpg?token=123") == (
+        b"demo",
+        "image/jpeg",
+    )
+    assert resolved == [host] and queries == [1, 28]
+
+
+@pytest.mark.parametrize(
+    ("mode", "bypass", "answers"),
+    [
+        ("system", False, []),
+        ("system", False, ["198.18.1.1", "93.184.215.14"]),
+        ("system", False, ["198.18.1.1", "10.0.0.1"]),
+        ("system", False, ["127.0.0.1"]),
+        ("system", False, ["192.168.0.1"]),
+        ("direct", False, ["198.18.1.1"]),
+        ("system", True, ["198.18.1.1"]),
+        ("custom", True, ["198.18.1.1"]),
+    ],
+)
+async def test_direct_cover_rejects_invalid_dns_or_unapproved_proxy_without_sending(
+    monkeypatch: pytest.MonkeyPatch, mode: str, bypass: bool, answers: list[str]
+) -> None:
+    proxy = "http://127.0.0.1:7897"
+    monkeypatch.setattr("openbiliclaw.network._outbound_mode", mode)
+    monkeypatch.setattr("openbiliclaw.network._outbound_proxy", proxy)
+    monkeypatch.setattr(network, "getproxies", lambda: {"https": proxy})
+    monkeypatch.setattr(network, "proxy_bypass", lambda host: bypass)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 443)) for ip in answers],
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "send", lambda *a, **kw: pytest.fail("No requests"))
+    with pytest.raises(image_cache.CoverFetchError) as error:
+        await image_cache.fetch_cover_bytes("https://pic1.zhimg.com/a.jpg")
+    assert error.value.status_code == 403
+
+
+@pytest.mark.parametrize("mode", ["system", "custom"])
+async def test_fake_ip_absolute_host_respects_no_proxy(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    proxy = "http://127.0.0.1:7897"
+    monkeypatch.setattr("openbiliclaw.network._outbound_mode", mode)
+    monkeypatch.setattr("openbiliclaw.network._outbound_proxy", proxy)
+    monkeypatch.setattr(network, "getproxies", lambda: {"https": proxy})
+    monkeypatch.setattr(network, "proxy_bypass", lambda host: host == "pic1.zhimg.com")
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.7", 443))],
+    )
+    monkeypatch.setattr(httpx.AsyncClient, "send", lambda *a, **kw: pytest.fail("No requests"))
+    with pytest.raises(image_cache.CoverFetchError) as error:
+        await image_cache.fetch_cover_bytes("https://pic1.zhimg.com./a.jpg")
+    assert error.value.status_code == 403
+
+
 @pytest.mark.parametrize("failure", ["timeout", "connect", "rate_limit", "unavailable"])
 async def test_proxy_cover_retries_both_dns_families_within_one_budget(
     monkeypatch: pytest.MonkeyPatch, failure: str

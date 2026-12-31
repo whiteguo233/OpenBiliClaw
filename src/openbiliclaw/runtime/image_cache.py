@@ -551,10 +551,11 @@ async def _send_with_redirects(client: httpx.AsyncClient, url: httpx.URL) -> htt
         if current_key in seen:
             raise CoverFetchError(502, "Redirect loop")
         seen.add(current_key)
-        proxy = image_proxy_for_host(current.host, direct=_is_direct_fetch_host(current.host))
+        direct = _is_direct_fetch_host(current.host)
+        proxy = image_proxy_for_host(current.host, direct=direct)
         try:
             addresses = await resolve_public_addresses(
-                current.host, proxy=proxy, allow_cdn_fallback=True
+                current.host, proxy=proxy, allow_cdn_fallback=True, direct_cdn=direct
             )
         except UnsafeImageAddressError as exc:
             raise CoverFetchError(403, "Image destination is not public") from exc

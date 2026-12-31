@@ -1023,7 +1023,7 @@ iframe 打开笔记页（单任务最多 5 条、并发 2），读取 `__INITIAL
 | `mode` | string | `"system"`（v0.3.175 起；此前为 `"direct"`） | `system` 继承 `HTTP(S)_PROXY` / OS 代理（macOS 还含系统偏好设置里的代理）；`direct` 显式忽略环境 / 系统代理；`custom` 只使用下方 `proxy` |
 | `proxy` | string | `""` | `custom` 模式的代理 URL。支持 `http://` / `https://` / `socks5://` / `socks5h://`，如 `"socks5://127.0.0.1:1080"` |
 
-独立图片服务在发布端口前加载本节配置。知乎 `zhimg.com` 等国内 CDN 使用本机 DNS 并直连。通过代理下载的普通海外封面先向 Cloudflare 查询 A 与 AAAA，遇传输故障、HTTP 429 或 5xx 时可经同一代理改查 Google Public DNS。两端共用 5 秒预算。非公网或格式异常的回答会导致请求失败。公开 Web、Ego 和 TikTok 专用下载路径不启用此备用服务。
+独立图片服务在发布端口前加载本节配置。知乎 `zhimg.com` 等国内 CDN 优先使用本机 DNS 并直连。如果本机地址全部属于 `198.18.0.0/15`，且该域名在 system 或 custom 下可用代理，才通过该代理按下述规则复核域名，图片仍直连。direct 和代理排除项不复核。通过代理下载的普通海外封面先向 Cloudflare 查询 A 与 AAAA，遇传输故障、HTTP 429 或 5xx 时可经同一代理改查 Google Public DNS。两端共用 5 秒预算。非公网或格式异常的回答会导致请求失败。公开 Web、Ego 和 TikTok 专用下载路径不启用此备用服务。
 
 **TikTok / Instagram 海外路由**：TikTok 后端 Web API、登录验证与封面使用上述默认 `system` 策略。curl_cffi 会话显式物化 macOS/环境代理，不依赖 libcurl 自行发现系统设置；显式 `direct` 不继承环境代理，`custom` 不被环境 NO_PROXY 覆盖。Instagram 的采集，以及 TikTok 的本人列表/站内收藏由浏览器发出，沿用浏览器/系统代理；后端的海外网络选项不能替 Chrome 切换出口。Instagram 封面由后端共享图片代理按本节配置请求。没有配置任何系统/环境代理时，`system` 不会凭空创建代理。
 

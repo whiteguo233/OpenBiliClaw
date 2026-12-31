@@ -161,7 +161,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 |---|---|
 | 凭据同步 | `RuntimeContext.try_apply_source_cookie(slug, cookie)` 更新 B 站共享客户端或重建 TikTok 客户端。跨账号时返回 `False`，交给原有任务交接流程处理。 |
 | Windows 监听 | Windows 主 API、独立推荐和图片服务共用连接重试和监听自检。保留异步子进程和管道支持。 |
-| 独立图片服务 | `image_service.main()` 启动时先应用网络配置，再发布端口。知乎图床直连，代理封面的主备 DNS 解析共用 5 秒。 |
+| 独立图片服务 | `image_service.main()` 启动时先应用网络配置，再发布端口。知乎图床直连。国内图床的本机 DNS 和必要时的主备复核共用 5 秒。 |
 | 刷新与任务交接 | 发现和账号同步分别临时接管与归还。刷新协程在线程中执行库存、来源配额、关键词和门控相关的 SQLite 访问。候选评估通过 `async_snapshot_provider` 读取库存，等待快照时如遇任务归还，由停止流程释放未提交批次。 `task_registry.finish_thread_work(operation, *, on_cancel=None)` 在取消期间等待后台写入结束。若有未消费的搜索词或刚获得的规划租约，调用方用 `on_cancel` 在线程中归还。 |
 | 关键词备用词 | 合并调用失败或缺少某个来源的结果时，按有效兴趣权重取词。先取没有命中避雷的词，数量不足再按原顺序补入其余词。模型明确返回空数组时沿用原有弃权逻辑。 |
 | 合并搜索排序 | 逐平台优先选择没有命中完整避雷表的常规词，再执行历史冷却、同族去重及配额限制。缓存与首次写入采用相同顺序。 |
@@ -397,7 +397,7 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 
 返回有效搜索词时先按完整生效偏好排序，保留限定短语以外的相邻词。生成失败时复用 `query_interest_names(profile, count)`，本地选择已有兴趣，无第二次模型调用。
 
-`resolve_public_addresses(host, *, proxy=None, use_public_dns=False, allow_cdn_fallback=False)` 以 `use_public_dns` 显式处理合成 DNS，`proxy` 控制解析出口。只有实际使用代理的普通封面会启用备用解析。公开 Web 和 Ego 的公共 DNS 验证仍只用 Cloudflare，HTTP 固定连接地址，Ego 仅作预检。
+`resolve_public_addresses(host, *, proxy=None, use_public_dns=False, allow_cdn_fallback=False, direct_cdn=False)` 以 `use_public_dns` 显式处理合成 DNS，`proxy` 控制解析出口。`direct_cdn=True` 仅用于国内直连白名单，合成地址触发的复核与正常海外封面共用主备解析服务。公开 Web 和 Ego 的公共 DNS 验证仍只用 Cloudflare，HTTP 固定连接地址，Ego 仅作预检。
 
 `runtime.image_network.PinnedImageBackend(host, addresses, proxy, *, port=443)` 的隧道底座供封面和公开 Web 来源共用；只接受 80/443，端口及数字 IP 同时冻结。封面入口仍只使用 HTTPS 443，原白名单不变。
 
@@ -713,11 +713,13 @@ embedding_progress.reset()
 
 TikTok 的 curl_cffi 图片传输通过 `network.curl_cffi_proxy_kwargs()` 物化 OS/环境代理，并在 direct/custom 模式覆盖 libcurl 环境继承与 NO_PROXY；每跳仍保留 CONNECT_TO 公网地址固定、原始 Host/SNI 和 TLS 校验。Instagram 继续使用上述共享海外图片传输。
 
-`runtime.image_network.resolve_public_addresses(host, *, proxy=None, use_public_dns=False, allow_cdn_fallback=False)` 在每次请求及重定向前进行最长 5 秒 DNS 解析；任何 loopback/private/link-local/reserved/multicast、IPv4 映射或 IPv6 过渡地址都会拒绝，混合公网/内网答案也整体拒绝。仅允许标准 HTTPS 443。`ImageTransport` 使用 HTTPCore 的公开 `AsyncNetworkBackend` 接口固定已验证的数字地址，无第二次目标域名解析，HTTP Host 和 TLS server name 始终为原始 CDN；证书校验不关闭。代理只作为可信传输，CONNECT/SOCKS5 发送数字 IP，代理认证只用于隧道握手。每 hop 重算 CN-direct 或海外 `[network]` direct/system/custom 策略，不能跨域重定向继承错误出口。
+`runtime.image_network.resolve_public_addresses(host, *, proxy=None, use_public_dns=False, allow_cdn_fallback=False, direct_cdn=False)` 在每次请求及重定向前进行最长 5 秒 DNS 解析；任何 loopback/private/link-local/reserved/multicast、IPv4 映射或 IPv6 过渡地址都会拒绝，混合公网/内网答案也整体拒绝。仅允许标准 HTTPS 443。`ImageTransport` 使用 HTTPCore 的公开 `AsyncNetworkBackend` 接口固定已验证的数字地址，无第二次目标域名解析，HTTP Host 和 TLS server name 始终为原始 CDN；证书校验不关闭。代理只作为可信传输，CONNECT/SOCKS5 发送数字 IP，代理认证只用于隧道握手。每 hop 重算 CN-direct 或海外 `[network]` direct/system/custom 策略，不能跨域重定向继承错误出口。
 
 TLS 初始化只复用默认 certifi CA 的 `SSLContext`：进程内最多 4 项，以 PID、`trust_env`、证书包路径及设备/inode/大小/mtime/ctime 标识，升级或原地改写证书包后重建，证书包不可读取时沿用 HTTPX 的失败行为。启用 `trust_env` 且配置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 时绕过缓存，保留自定义证书和目录内证书的每次重载；CN direct 仍忽略环境 CA。CDN TLS、HTTPS 代理握手与 DoH 复用这项内部优化，不改变公开 API、不缓存 DNS 答案，也不复用逐 hop 的连接池。`certifi` 从 HTTPX 已有的传递依赖提升为显式声明，现有打包清单已包含它，不增加安装步骤。
 
-知乎 `zhimg.com` 及子域和其他国内图床使用本机 DNS 直连。普通海外封面实际选用代理时，先经该代理向 `https://1.1.1.1/dns-query` 并行查询 A/AAAA。主端点有 2.5 秒，超时、传输错误、HTTP 429 或 5xx 时在剩余预算内经同一代理改查 `https://dns.google/resolve`。两组查询共用 5 秒，只采用一组通过校验的回答。任一地址不安全或响应格式异常时禁止回退。公开 Web / Ego 另在域名的本机答案全部为 `198.18.0.0/15` 时显式启用相同公共 DNS 验证；不会将合成地址直接视为公网。仅发送域名，不发送账号、Cookie、原 URL path/query 或签名。每响应最多 64 KiB，不跟随重定向，校验 Question/Status/答案后再固定地址；DoH 不可达或答案不安全时 fail closed，不降级为未验证域名 CONNECT。Ego 只使用预检结果，不固定其原生 socket。额外 DNS 数据流及 Cloudflare 和 Google 的服务范围见[隐私政策](../privacy.md)。
+知乎 `zhimg.com` 及子域和其他国内白名单图床优先使用本机 DNS。只有非空结果全部属于 `198.18.0.0/15`，才调用 `image_proxy_for_host(host, direct=False, dns_only=True)` 查询复核出口。system 和 custom 均尊重代理排除项。有可用代理时，经代理向下述解析服务复核 CDN 域名。本机查询和主备复核合计最多 5 秒。图片始终固定到验证过的公网 IP 直连，保留原 Host、SNI 和证书验证。direct、排除项或无可用代理时拒绝合成地址。空结果、混合地址和其他非公网答案不触发复核。
+
+普通海外封面实际选用代理时，先经该代理向 `https://1.1.1.1/dns-query` 并行查询 A/AAAA。主端点有 2.5 秒，超时、传输错误、HTTP 429 或 5xx 时在剩余预算内经同一代理改查 `https://dns.google/resolve`。两组查询共用 5 秒，只采用一组通过校验的回答。任一地址不安全或响应格式异常时禁止回退。公开 Web / Ego 另在域名的本机答案全部为 `198.18.0.0/15` 时显式启用相同公共 DNS 验证；不会将合成地址直接视为公网。仅发送域名，不发送账号、Cookie、原 URL path/query 或签名。每响应最多 64 KiB，不跟随重定向，校验 Question/Status/答案后再固定地址；DoH 不可达或答案不安全时 fail closed，不降级为未验证域名 CONNECT。Ego 只使用预检结果，不固定其原生 socket。额外 DNS 数据流及 Cloudflare 和 Google 的服务范围见[隐私政策](../privacy.md)。
 
 实现依据：[HTTPCore network backends](https://www.encode.io/httpcore/network-backends/) 与 [Cloudflare DNS JSON](https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/make-api-requests/dns-json/)。`httpcore>=1.0,<2` 从 HTTPX 的传递依赖提升为显式依赖，`httpx[socks]>=0.28` 支持 `socks5h`；git、Docker、桌面打包通过现有 Python 依赖安装，不增加本机守护进程或手工安装步骤。
 

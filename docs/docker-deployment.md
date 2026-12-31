@@ -79,7 +79,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t openbiliclaw-backend:v
 
 ## 多源接入前置：登录态来源使用宿主机浏览器
 
-Instagram 分支的共享封面传输依赖 `httpx[socks]>=0.28` 与显式 `httpcore>=1.0,<2`，随正常 Python/镜像构建安装，不需要新守护进程。海外图片选择代理时，共享封面服务通过该代理访问 TLS 校验的 `https://1.1.1.1/dns-query`。遇传输故障、HTTP 429 或 5xx 时，可通过同一代理改查 `https://dns.google/resolve`。两者仅查询公开 CDN 域名，再将已验证的公网目的 IP 固定到隧道。direct/国内 CDN 仍使用本机 DNS；DoH 故障应排查代理，不关闭证书或内网地址防护。Instagram 内容任务本身由宿主机浏览器联网，和容器封面链路分开。此说明不代表未发布分支已进入公共镜像。
+Instagram 分支的共享封面传输依赖 `httpx[socks]>=0.28` 与显式 `httpcore>=1.0,<2`，随正常 Python/镜像构建安装，不需要新守护进程。海外图片选择代理时，共享封面服务通过该代理访问 TLS 校验的 `https://1.1.1.1/dns-query`。遇传输故障、HTTP 429 或 5xx 时，可通过同一代理改查 `https://dns.google/resolve`。两者仅查询公开 CDN 域名，再将已验证的公网目的 IP 固定到隧道。国内图床优先使用本机 DNS。若容器只收到 `198.18.0.0/15` 合成地址，且该域名有可用的 system 或 custom 代理，服务通过同一代理复核域名，图片仍直连。direct 和排除项继续拒绝合成地址。DoH 故障应排查代理，保留证书和内网地址防护。Instagram 内容任务本身由宿主机浏览器联网，和容器封面链路分开。此说明不代表未发布分支已进入公共镜像。
 
 - **TikTok / Instagram 插件权限**：扩展默认声明两者的站点访问权限，浏览器在安装/更新时处理；保存来源设置不再单独授权。来源仍需显式启用，浏览器被手动或策略禁止站点访问时需恢复。容器部署不改变浏览器的实际授权状态。
 - **Instagram（默认关闭）**：公开 topic/creator 可选登录，个人 liked/saved/following 初始化需在装扩展的同一浏览器登录。后端只收到布尔心跳与规范化条目，不收到 Cookie；首版 init-only，不周期回拉账号。自动采集授权由部署者确认，详见[验收边界](platform-source-acceptance.instagram.md)。

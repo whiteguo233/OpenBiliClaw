@@ -92,7 +92,9 @@ JavaScript 执行能力。
 
 ## 本地存储与保留
 
-海外封面缓存未命中且项目网络策略实际选用代理时，后端通过同一代理向 Cloudflare 的固定 `https://1.1.1.1/dns-query` 查询公开 CDN 域名的 A/AAAA 地址，再校验为公网 IP 并固定连接，防止重绑定访问内网。Cloudflare 连接或传输失败、返回 HTTP 429 或 5xx 时，普通封面服务会经同一代理改查 [Google Public DNS](https://developers.google.com/speed/public-dns/docs/doh/json) 的 `https://dns.google/resolve`，设置 `edns_client_subnet=0.0.0.0/0`。收到查询的服务可见 CDN 域名、查询时间与代理出口地址，不会收到 Instagram 账号、Cookie、封面 URL 的路径/签名参数或画像。DNS 查询不跟随重定向，失败不绕过安全检查。国内 CDN 和 `network.mode=direct` 使用本机 DNS，不走此 DoH 服务；缓存命中不触发查询。这是封面安全传输依赖，不是统计或遥测。
+海外封面缓存未命中且项目网络策略实际选用代理时，后端通过同一代理向 Cloudflare 的固定 `https://1.1.1.1/dns-query` 查询公开 CDN 域名的 A/AAAA 地址，再校验为公网 IP 并固定连接，防止重绑定访问内网。Cloudflare 连接或传输失败、返回 HTTP 429 或 5xx 时，普通封面服务会经同一代理改查 [Google Public DNS](https://developers.google.com/speed/public-dns/docs/doh/json) 的 `https://dns.google/resolve`，设置 `edns_client_subnet=0.0.0.0/0`。收到查询的服务可见 CDN 域名、查询时间与代理出口地址，不会收到 Instagram 账号、Cookie、封面 URL 的路径/签名参数或画像。DNS 查询不跟随重定向，失败不绕过安全检查。缓存命中不触发查询。
+
+国内白名单图床（如知乎和 B 站）优先使用本机 DNS。只有本机返回的地址全部属于 `198.18.0.0/15`，且 system 或 custom 对该域名有可用代理时，才通过代理向上述解析服务复核 CDN 域名。这些服务可见的信息与海外封面查询相同。图片本身仍按验证后的公网地址直连。`network.mode=direct` 或代理排除项不会触发这项复核，合成地址会被拒绝。
 
 公开 Web / RSS / Atom / JSON Feed 来源在配置实际选择代理时仅复用 Cloudflare DNS。仅查询已批准请求域的公开域名，Cloudflare 可见域名、查询时间及代理出口，不收到订阅路径、文章内容、Cookie 或画像。直连和系统代理排除项通常使用本机 DNS；公开 Web 和 Ego 的公共 DNS 预检若发现域名答案全部为 `198.18.0.0/15` 代理合成地址，也向该服务查询并验证真实公共地址，Cloudflare 可见域名及当前查询出口地址。网站请求仍遵循原路由，Ego 不因此获得 socket pin 保证。文章链接范围本身不触发这些查询或文章抓取。
 
