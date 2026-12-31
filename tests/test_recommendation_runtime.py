@@ -122,8 +122,8 @@ def test_recommendation_server_windows_binds_tcp(monkeypatch) -> None:
     monkeypatch.setattr(recommendation_server.os, "name", "nt")
     monkeypatch.setattr(recommendation_server, "create_app", lambda: fake_app)
     monkeypatch.setattr(
-        recommendation_server.uvicorn,
-        "run",
+        recommendation_server,
+        "run_api_service",
         lambda *args, **kwargs: calls.append({"app": args[0], **kwargs}),
     )
     monkeypatch.setenv(RECOMMENDATION_PORT_ENV, str(DEFAULT_RECOMMENDATION_PORT))
@@ -153,8 +153,8 @@ def test_recommendation_server_posix_binds_unix_socket(monkeypatch, tmp_path: Pa
     monkeypatch.setattr(recommendation_server, "wait_for_buildable_llm", lambda: None)
     monkeypatch.setattr(recommendation_server, "create_app", lambda: fake_app)
     monkeypatch.setattr(
-        recommendation_server.uvicorn,
-        "run",
+        recommendation_server,
+        "run_api_service",
         lambda *args, **kwargs: calls.append({"app": args[0], **kwargs}),
     )
     monkeypatch.setenv(RECOMMENDATION_SOCK_ENV, sock)
@@ -234,8 +234,8 @@ def test_recommendation_server_and_proxy_share_tcp_fallback_on_long_path(
     monkeypatch.setattr(recommendation_server, "wait_for_buildable_llm", lambda: None)
     monkeypatch.setattr(recommendation_server, "create_app", lambda: fake_app)
     monkeypatch.setattr(
-        recommendation_server.uvicorn,
-        "run",
+        recommendation_server,
+        "run_api_service",
         lambda *args, **kwargs: calls.append({"app": args[0], **kwargs}),
     )
 
@@ -268,8 +268,8 @@ def test_recommendation_server_standalone_long_path_binds_tcp(monkeypatch, tmp_p
         lambda: SimpleNamespace(data_path=deep_data_path),
     )
     monkeypatch.setattr(
-        recommendation_server.uvicorn,
-        "run",
+        recommendation_server,
+        "run_api_service",
         lambda *args, **kwargs: calls.append({"app": args[0], **kwargs}),
     )
     monkeypatch.delenv(RECOMMENDATION_SOCK_ENV, raising=False)
@@ -388,8 +388,8 @@ def test_recommendation_server_tcp_bind_failure_logs_clear_error(
     monkeypatch.setattr(recommendation_server, "wait_for_buildable_llm", lambda: None)
     monkeypatch.setattr(recommendation_server, "create_app", lambda: object())
     monkeypatch.setattr(
-        recommendation_server.uvicorn,
-        "run",
+        recommendation_server,
+        "run_api_service",
         lambda *args, **kwargs: (_ for _ in ()).throw(OSError(48, "Address already in use")),
     )
     monkeypatch.setenv(RECOMMENDATION_PORT_ENV, "18425")
@@ -421,8 +421,8 @@ def test_recommendation_server_standalone_fallback_probes_occupied_default_port(
         lambda: SimpleNamespace(data_path=deep_data_path),
     )
     monkeypatch.setattr(
-        recommendation_server.uvicorn,
-        "run",
+        recommendation_server,
+        "run_api_service",
         lambda *args, **kwargs: calls.append({"app": args[0], **kwargs}),
     )
     monkeypatch.delenv(RECOMMENDATION_SOCK_ENV, raising=False)

@@ -290,7 +290,7 @@ def test_cli_wires_config_restarts_and_stops_every_child(
     monkeypatch.setattr(cli, "_start_tailnet_runtime_best_effort", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "ensure_recommendation_transport_env", lambda path: "test")
     monkeypatch.setattr(api_server, "create_wildcard_listener_sockets", lambda *a: None)
-    monkeypatch.setattr("uvicorn.run", serve)
+    monkeypatch.setattr("openbiliclaw.runtime.api_server.run_api_service", serve)
 
     cli._run_api_server()
 

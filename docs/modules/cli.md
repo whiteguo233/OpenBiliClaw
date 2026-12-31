@@ -5,6 +5,7 @@
 | 已实现功能 | 公共接口与行为 |
 | --- | --- |
 | `openbiliclaw start` | 与 `serve-api` 对齐接入 `_start_tls_proxy_if_enabled()`，并在退出 `finally` 中安全关闭 TLS 反代句柄；`_run_api_server()` 先安装 `SIGTERM` 清理钩子再启动外部 supervisor，并隔离各子进程停机异常。 |
+| Windows 监听恢复 | `start` 和 `serve-api` 共用 Windows 监听保护，覆盖指定地址与双栈通配地址。前台服务失去全部监听时以失败退出。命令和参数不变。 |
 | 同步凭据后的进程管理 | `start` 和 `serve-api` 通过 `backend_credential_generation(app)` 单独通知使用凭据的后台进程。推荐和图片服务保持运行。 |
 | 子进程日志 FD 清理 | `_spawn_background_child()` 在 `subprocess.Popen` 后立即关闭父进程日志句柄，消除重启 FD 泄漏与 Windows 日志锁定。 |
 | 凭据隐藏与脱敏 | `auth login` 与交互式引导粘贴 Cookie 使用 `hide_input=True` 禁止终端回显；`config-show` 对 `[network].proxy` URL 中的用户名/密码自动脱敏。 |

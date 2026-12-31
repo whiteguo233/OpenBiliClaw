@@ -896,7 +896,7 @@ def test_main_uses_configured_api_host_when_env_host_unset(
             seen.update(kwargs)
 
     monkeypatch.setattr(uvicorn, "Config", _Config)
-    monkeypatch.setattr(uvicorn, "Server", _Server)
+    monkeypatch.setattr("openbiliclaw.runtime.api_server.create_api_server", _Server)
 
     entry.main()
 
@@ -1048,7 +1048,7 @@ def test_main_opens_setup_after_repairing_unloadable_config(
             pass
 
     monkeypatch.setattr(uvicorn, "Config", _Config)
-    monkeypatch.setattr(uvicorn, "Server", _Server)
+    monkeypatch.setattr("openbiliclaw.runtime.api_server.create_api_server", _Server)
 
     entry.main()
 
@@ -1138,7 +1138,7 @@ def test_main_disables_uvicorn_access_log_in_tray_mode(
             seen["server_config"] = config
 
     monkeypatch.setattr(uvicorn, "Config", _Config)
-    monkeypatch.setattr(uvicorn, "Server", _Server)
+    monkeypatch.setattr("openbiliclaw.runtime.api_server.create_api_server", _Server)
     monkeypatch.setattr(entry, "_run_server_in_tray", lambda *_args: seen.update({"tray": True}))
 
     entry.main()

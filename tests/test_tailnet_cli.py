@@ -201,8 +201,6 @@ def test_run_api_server_stops_tailnet_helper_after_uvicorn_returns(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import uvicorn
-
     import openbiliclaw.api.app as api_app_module
     from openbiliclaw.runtime import api_server
 
@@ -220,7 +218,7 @@ def test_run_api_server_stops_tailnet_helper_after_uvicorn_returns(
         lambda *_args, **_kwargs: supervisor,
     )
     monkeypatch.setattr(api_server, "create_wildcard_listener_sockets", lambda *_args: None)
-    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(api_server, "run_api_service", lambda *_args, **_kwargs: None)
 
     # The real child is spawned below; don't make this unit test wait for it to
     # publish its port (the handoff itself is covered in test_image_service_port).

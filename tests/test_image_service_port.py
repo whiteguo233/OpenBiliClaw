@@ -219,7 +219,7 @@ def test_main_publishes_the_port_it_resolved(
     monkeypatch.setenv(IMAGE_SERVICE_PORT_FILE_ENV, str(tmp_path / "image-service.port"))
     monkeypatch.setattr(image_service, "resolve_port", lambda host, preferred: 18422)
     monkeypatch.setattr(image_service, "publish_port", lambda port: published.append(port) or True)
-    monkeypatch.setattr(image_service.uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(image_service, "run_api_service", lambda *args, **kwargs: None)
 
     image_service.main()
 
@@ -231,7 +231,7 @@ def test_main_has_no_handoff_when_run_standalone(monkeypatch: pytest.MonkeyPatch
     published: list[int] = []
     monkeypatch.setattr(image_service, "resolve_port", lambda host, preferred: 18422)
     monkeypatch.setattr(image_service, "publish_port", lambda port: published.append(port) or False)
-    monkeypatch.setattr(image_service.uvicorn, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(image_service, "run_api_service", lambda *args, **kwargs: None)
 
     image_service.main()
 

@@ -13,7 +13,6 @@ import os
 import socket
 import time
 
-import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Response
 
 from openbiliclaw.image_service_port import (
@@ -22,6 +21,7 @@ from openbiliclaw.image_service_port import (
     publish_port,
 )
 from openbiliclaw.runtime import image_cache
+from openbiliclaw.runtime.api_server import run_api_service
 from openbiliclaw.runtime.image_fetch import ImageFetchCoordinator
 
 logger = logging.getLogger(__name__)
@@ -128,7 +128,7 @@ def main() -> None:
             port,
             port_file,
         )
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    run_api_service(app, host=host, port=port, log_level="warning")
 
 
 if __name__ == "__main__":

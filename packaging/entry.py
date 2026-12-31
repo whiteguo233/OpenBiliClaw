@@ -1544,12 +1544,13 @@ def main() -> None:
     use_tray = _should_use_tray()
     config_kwargs = {"access_log": False} if use_tray else {}
     config = uvicorn.Config(app, host=host, port=port, log_level="info", **config_kwargs)
-    server = uvicorn.Server(config)
     from openbiliclaw.runtime.api_server import (
         close_listener_sockets,
+        create_api_server,
         create_wildcard_listener_sockets,
     )
 
+    server = create_api_server(config)
     listener_sockets: list[Any] | None = None
     tailnet_supervisor: Any = None
     child_supervisor: ChildProcessSupervisor | None = None

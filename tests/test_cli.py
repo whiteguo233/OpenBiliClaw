@@ -2151,7 +2151,7 @@ def test_run_api_server_prints_degraded_mode_panel(
 
     monkeypatch.setattr(api_app, "create_app", create_deployed_app)
     monkeypatch.setattr(
-        "uvicorn.run",
+        "openbiliclaw.runtime.api_server.run_api_service",
         lambda app, **kwargs: run_calls.append({"app": app, **kwargs}),
     )
 

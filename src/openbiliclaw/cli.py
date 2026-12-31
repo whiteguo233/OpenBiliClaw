@@ -1385,7 +1385,9 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
         _print_status_panel("warning", "AI 服务配置有误 / Degraded mode", body)
     from openbiliclaw.runtime.api_server import (
         close_listener_sockets,
+        create_api_server,
         create_wildcard_listener_sockets,
+        run_api_service,
     )
 
     restore_sigterm_handler = _install_sigterm_cleanup_hook()
@@ -1509,11 +1511,11 @@ def _run_api_server(*, host: str = "0.0.0.0", port: int = 8420) -> None:
 
         listeners = create_wildcard_listener_sockets(host, port)
         if listeners is None:
-            uvicorn.run(api_app, host=host, port=port, log_level="info")
+            run_api_service(api_app, host=host, port=port, log_level="info")
             return
 
         config = uvicorn.Config(api_app, host=host, port=port, log_level="info")
-        server = uvicorn.Server(config)
+        server = create_api_server(config)
         try:
             server.run(sockets=listeners)
         finally:

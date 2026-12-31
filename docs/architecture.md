@@ -71,6 +71,9 @@ shared sources / original asset paths → mobile / extension; no Node build or i
   B 站登录变化 → 账号同步和发现 worker    TikTok 登录变化 → 发现 worker
   合并连续变更 → 相关 worker 重读磁盘。完整配置应用仍可重启全部子进程
 
+Windows 主 API、推荐及图片进程 → Uvicorn + 当前 Proactor 的 AcceptEx 重试
+  仅对方断连 → 保留监听并继续接入    全部监听失效 → 关停并让宿主报告故障
+
 runtime-stream clients → API PresenceTracker (connect/disconnect; 20s heartbeat)
                       → atomic data/runtime/extension_presence.json (60s active lease)
                       → full/discovery worker presence gate → browser task queues

@@ -160,6 +160,7 @@ gate 属于 `RuntimeContext` 的稳定部分：热重载构造成功后在同一
 | 本轮修复 | 行为 |
 |---|---|
 | 凭据同步 | `RuntimeContext.try_apply_source_cookie(slug, cookie)` 更新 B 站共享客户端或重建 TikTok 客户端。跨账号时返回 `False`，交给原有任务交接流程处理。 |
+| Windows 监听 | Windows 主 API、独立推荐和图片服务共用连接重试和监听自检。保留异步子进程和管道支持。 |
 | 关键词备用词 | 合并调用失败或缺少某个来源的结果时，按有效兴趣权重取词。先取没有命中避雷的词，数量不足再按原顺序补入其余词。模型明确返回空数组时沿用原有弃权逻辑。 |
 | 合并搜索排序 | 逐平台优先选择没有命中完整避雷表的常规词，再执行历史冷却、同族去重及配额限制。缓存与首次写入采用相同顺序。 |
 | 规划器备用词补位 | 模型漏答或调用失败时，同轮只整理一次备用兴趣，各站分别排除冷却词及同族词，再按原上限写入。 |
@@ -333,6 +334,10 @@ RuntimeContext 重建 RecommendationEngine 时透传视觉开关、帧数、两�
 后新 embedding provenance 会重新筛选待处理池。
 
 ## 公开 API
+
+`runtime.api_server.create_api_server(config)` 构造 CLI 和桌面入口使用的 Uvicorn 实例。`run_api_service(app, **kwargs)` 用于让 Uvicorn 自行绑定地址的入口。Windows 服务只在运行期间包裹当前事件循环的 Proactor 接收操作，监听仍打开时重试 WinError 64 和 10054，取消和其他异常按原路径处理。CPython 内部的接收任务仍可能记录一次断连异常。详见 [CPython 3.12 的监听实现](https://github.com/python/cpython/blob/v3.12.12/Lib/asyncio/proactor_events.py) 和 [Windows 子进程支持](https://docs.python.org/3/library/asyncio-platforms.html#subprocess-support-on-windows)。
+
+服务每秒自检。仍有一个可用监听就继续运行。全部失效时，Uvicorn 先执行关停，未指定请求排空时限时将本次等待限制为 5 秒，随后上报异常。前台进程以失败退出，独立子进程由已有 supervisor 重启，桌面托盘按原有流程报告故障。正常退出不受影响。
 
 `proc.backend_credential_generation(app)` 返回不含凭据的 `CredentialGeneration`。CLI 和桌面入口给 `ChildProcessSupervisor` 传入 `credential_generation_provider`。B 站登录字段变更通知账号同步和发现进程，TikTok 只通知发现进程。每个相关进程在最后一次发现变化后等 10 秒，最长等 30 秒。B 站换号、退出跳过等待。进程启动失败后按原有退避间隔重试。完整设置变更优先，配置应用期间延后处理凭据。
 

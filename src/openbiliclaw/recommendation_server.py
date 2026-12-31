@@ -16,8 +16,6 @@ import os
 import time
 from typing import TYPE_CHECKING
 
-import uvicorn
-
 from openbiliclaw.api.app import create_app
 from openbiliclaw.config import load_config
 from openbiliclaw.recommendation_runtime import (
@@ -29,6 +27,7 @@ from openbiliclaw.recommendation_runtime import (
     recommendation_sock_from_data_path,
     unix_socket_path_too_long,
 )
+from openbiliclaw.runtime.api_server import run_api_service
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -80,7 +79,7 @@ def wait_for_buildable_llm(
 def _run_tcp(app: FastAPI, port: int) -> None:
     """Bind the recommendation API on TCP and preserve the physical IPC peer."""
     try:
-        uvicorn.run(app, host="127.0.0.1", port=port, log_level="info", proxy_headers=False)
+        run_api_service(app, host="127.0.0.1", port=port, log_level="info", proxy_headers=False)
     except OSError as exc:
         logger.error(
             "Recommendation server failed to bind TCP 127.0.0.1:%d: %s. The port "
@@ -120,7 +119,7 @@ def main() -> None:
             return
     os.makedirs(os.path.dirname(sock), mode=0o700, exist_ok=True)
     # Keep the actual IPC peer in the ASGI scope for the proxy proof check.
-    uvicorn.run(app, uds=sock, log_level="info", proxy_headers=False)
+    run_api_service(app, uds=sock, log_level="info", proxy_headers=False)
 
 
 if __name__ == "__main__":
