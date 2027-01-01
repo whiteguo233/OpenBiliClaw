@@ -23,15 +23,6 @@
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo-dark.png">
-    <img src="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo.png" alt="Powered by SiliconFlow" width="260" height="36">
-  </picture>
-  <br>
-  <sub>模型算力支持：感谢 <a href="https://www.siliconflow.cn">硅基流动（SiliconFlow）</a> 提供免费模型额度与推理支持 · <a href="docs/partners.md">合作说明</a></sub>
-</p>
-
 ## 10 秒看懂 OpenBiliClaw
 
 平台的推荐替平台工作，OpenBiliClaw 替你工作。它是一个开源、专做全网内容推荐的 **Personal Agent**，跑在你自己的电脑上，只为你一个人工作：从你的浏览、反馈和对话里持续理解你，把这份理解写成你看得懂、也能随时纠正的画像，再带着它主动去 **B 站、小红书、抖音、YouTube、TikTok、X、知乎、Reddit、Linux.do、Bangumi、V2EX、微博、GitHub、Instagram** 以及你用一句话订阅的**任意网站和 RSS** 里替你找内容，并说清楚每一条为什么适合你。
@@ -49,6 +40,34 @@
   ·
   <a href="https://github.com/whiteguo233/OpenBiliClaw"><b>⭐ Star 支持项目</b></a>
 </p>
+
+### 🤝 项目支持与赞助
+
+<table>
+  <tr>
+    <th align="center" width="200">合作伙伴</th>
+    <th align="left">合作内容</th>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <a href="https://www.siliconflow.cn"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo-dark.png">
+        <img src="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo.png" alt="SiliconFlow" width="160">
+      </picture></a><br>
+      <sub>模型算力支持</sub>
+    </td>
+    <td>感谢硅基流动（SiliconFlow）提供免费模型额度与推理支持。</td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <a href="https://browser302.com/?ref=1cb06290b6b8b9f070"><img src="docs/images/browser302-icon.svg" width="30" height="30" alt="Browser302 logo"><br><b>Browser302</b></a><br>
+      <sub>赞助合作伙伴（Sponsored）</sub>
+    </td>
+    <td>面向多账号工作流与 AI Agent 的云端隔离 Chromium 浏览器，支持远程 CDP、32 项 HTTP MCP 工具及独享静态住宅 IP。<br><b>专属优惠：</b><a href="https://browser302.com/?ref=1cb06290b6b8b9f070">$1 / 24h 体验卡</a>（含 5 小时活跃算力） · 首月 Pro $5（优惠码 <code>NY2027</code>）</td>
+  </tr>
+</table>
+
+<sub><a href="docs/partners.md">合作与赞助说明</a> · Browser302 链接为推广链接</sub>
 
 <p align="center">
   <img src="docs/images/hero-demo-zh.gif" width="820" alt="OpenBiliClaw 跨平台本地推荐 Agent 演示：信号进入本地后端、生成画像、解释推荐理由、根据反馈继续学习" />

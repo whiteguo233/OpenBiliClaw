@@ -21,15 +21,6 @@ China code mirror: [OpenBiliClaw on AtomGit](https://atomgit.com/whiteguo233/Ope
 
 </div>
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo-dark.png">
-    <img src="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo.png" alt="Powered by SiliconFlow" width="260" height="36">
-  </picture>
-  <br>
-  <sub>Model compute support: thanks to <a href="https://www.siliconflow.cn">SiliconFlow</a> for free model credits and inference support · <a href="docs/partners.md">Partnership details</a></sub>
-</p>
-
 ## OpenBiliClaw in 10 Seconds
 
 Platform feeds work for the platform. OpenBiliClaw works for you. It is an open-source **personal agent for content recommendation** that runs on your own machine and works only for you: it learns who you are from your browsing, feedback, and chat, keeps that understanding as a profile you can read and correct, then goes out to **Bilibili, Xiaohongshu (RedNote), Douyin, YouTube, TikTok, X, Zhihu, Reddit, Linux.do, Bangumi, V2EX, Weibo, GitHub, Instagram**, plus **any website or RSS feed** you describe in chat, and tells you why each pick fits you.
@@ -47,6 +38,34 @@ Platform feeds work for the platform. OpenBiliClaw works for you. It is an open-
   ·
   <a href="https://github.com/whiteguo233/OpenBiliClaw"><b>⭐ Star on GitHub</b></a>
 </p>
+
+### 🤝 Project Support & Sponsors
+
+<table>
+  <tr>
+    <th align="center" width="200">Partner</th>
+    <th align="left">Support</th>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <a href="https://www.siliconflow.cn"><picture>
+        <source media="(prefers-color-scheme: dark)" srcset="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo-dark.png">
+        <img src="https://whiteguo233.github.io/OpenBiliClaw/images/siliconflow-logo.png" alt="SiliconFlow" width="160">
+      </picture></a><br>
+      <sub>Model compute support</sub>
+    </td>
+    <td>Thanks to SiliconFlow for free model credits and inference support.</td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle">
+      <a href="https://browser302.com/?ref=1cb06290b6b8b9f070"><img src="docs/images/browser302-icon.svg" width="30" height="30" alt="Browser302 logo"><br><b>Browser302</b></a><br>
+      <sub>Sponsored partner</sub>
+    </td>
+    <td>Isolated cloud Chromium workspaces for multi-account workflows and AI agents, with remote CDP, 32 HTTP MCP tools and dedicated static residential IPs.<br><b>Special offer:</b> <a href="https://browser302.com/?ref=1cb06290b6b8b9f070">$1 / 24h trial pass</a> (5 active compute hours) · $5 first-month Pro (code <code>NY2027</code>)</td>
+  </tr>
+</table>
+
+<sub><a href="docs/partners.md">Partnership and sponsorship details</a> · Browser302 links are referral links</sub>
 
 <p align="center">
   <img src="docs/images/hero-demo-en.gif" width="820" alt="OpenBiliClaw local-first cross-platform AI discovery agent demo: platform signals, local backend, taste profile, reasoned cards, and feedback loop" />
