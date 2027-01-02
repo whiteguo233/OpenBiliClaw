@@ -515,6 +515,8 @@ model = "deepseek-v4-flash"
 base_url = "https://api.deepseek.com"
 ```
 
+**手工添加备用渠道**。以 [Infron](https://infron.ai/docs/frameworks-and-integrations/openai-sdk) 为例，在本机 `config.toml` 中启用 [示例文件](../../config.example.toml) 的 `[llm.instances.infron]`，填写该渠道的密钥，保留 `openai/gpt-4o-mini` 的模型前缀。若已有可用的 `deepseek` 实例，回到文件前面的 `[llm]`，把原有的 `default_chain` 改成 `["deepseek", "infron"]`。只用新渠道时，改成 `["infron"]`。在实例表下另写 `default_chain` 会把它放进该实例，无法改变全局顺序。加入备用渠道之前，确认可以把请求内容发给该服务。
+
 链只在当前实例出现 Provider 级失败、超时、限流或无有效内容时继续；限流冷却按**实例 ID**隔离，同类型的健康备用渠道不会被一起冷却。保存时会阻止空链、重复引用、不存在或停用的实例，以及缺少必要凭据的启用实例。`PUT /api/config` 遇到 blocking issue 返回 400，并保持磁盘和运行时原状。
 
 > DeepSeek 官方 API 对内容安全审核较严，`rebuild-profile` / `init` 偏好分析遇到
