@@ -131,6 +131,8 @@ budget_seconds = 30.0
 routing_version = 2
 # 两个内置免费实例固定存在；不使用时从调用链移除，不能编辑或删除。
 builtin_providers_version = 2
+# 手工添加备用实例时，修改下面这行，例如改成 ["deepseek", "infron"]。
+# default_chain 属于 [llm]。写在实例表下只会给该实例添加同名字段。
 default_chain = ["deepseek"]
 # Shared max concurrency for LLM requests. Higher values replenish faster but
 # may hit provider/local-proxy rate limits sooner.
@@ -174,7 +176,13 @@ catalog_path = ""
 # base_url = "https://relay.example.com/v1"
 # api_flavor = ""
 #
-# default_chain = ["deepseek", "relay-backup"]
+# [llm.instances.infron]
+# name = "Infron"
+# provider_type = "openai_compatible"
+# enabled = true
+# api_key = "your-infron-key"
+# model = "openai/gpt-4o-mini"
+# base_url = "https://llm.onerouter.pro/v1"
 #
 # [llm.instances.orcarouter]
 # name = "OrcaRouter 聚合"
@@ -185,8 +193,6 @@ catalog_path = ""
 # base_url = "https://api.orcarouter.ai/v1"
 # reasoning_effort = "medium"
 #
-# default_chain = ["deepseek", "orcarouter"]
-#
 # [llm.instances.requesty]
 # name = "Requesty 聚合"
 # provider_type = "requesty"
@@ -194,8 +200,6 @@ catalog_path = ""
 # api_key = "rqsty-..."
 # model = "openai/gpt-4o-mini"
 # base_url = "https://router.requesty.ai/v1"
-#
-# default_chain = ["deepseek", "requesty"]
 #
 # [llm.instances.api-route]
 # name = "API Route 聚合"
@@ -205,8 +209,6 @@ catalog_path = ""
 # model = "gpt-5.5"
 # base_url = "https://global.api-route.com/v1"
 #
-# default_chain = ["deepseek", "api-route"]
-#
 # [llm.instances.cheaperinference]
 # name = "Cheaper Inference 聚合"
 # provider_type = "cheaperinference"
@@ -215,8 +217,6 @@ catalog_path = ""
 # model = "gpt-5.4-mini"
 # base_url = "https://api.cheaperinference.com/v1"
 #
-# default_chain = ["deepseek", "cheaperinference"]
-#
 # [llm.instances.opencode-go]
 # name = "OpenCode Go 订阅"
 # provider_type = "opencode_go"
@@ -224,8 +224,6 @@ catalog_path = ""
 # api_key = "your-opencode-go-key"
 # model = "kimi-k3"
 # base_url = "https://opencode.ai/inference/go/openai/v1"
-#
-# default_chain = ["deepseek", "opencode-go"]
 
 # 两个固定免费实例共用普通路由：将所需 ID 加入 default_chain / 模块链。
 # 下列配置由程序管理，不可编辑；可同时加入两个实例并调整顺序。
